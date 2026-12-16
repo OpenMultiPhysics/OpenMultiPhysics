@@ -16,21 +16,25 @@
 
 pub mod axi;
 pub mod biotsavart;
+pub mod defs;
 pub mod fem2d;
 pub mod fem3d_edge;
 pub mod fem3d_scalar;
 pub mod force;
 pub mod gauge;
+pub mod link;
 pub mod loss;
 pub mod magnetostriction;
 pub mod materials;
+pub mod params;
 pub mod reluctance;
 pub mod sliding;
 pub mod templates;
 pub mod viz;
 pub mod wrench;
-pub mod defs;
-pub mod link;
+
+pub use defs::{channel_notes, defs, notes, specific_help};
+pub use link::validate;
 
 /// Vacuum permeability $\mu_0 = 4\pi \times 10^{-7}$ [H/m].
 pub const MU0: f64 = 4.0 * std::f64::consts::PI * 1e-7;
@@ -50,7 +54,7 @@ pub fn signal_channel(kind: &str, interface: &str) -> Option<&'static str> {
 
 /// Whether a component kind belongs to the magnetics domain (`mag_*`).
 pub fn is_magnetic(kind: &str) -> bool {
-    kind.starts_with("mag_")
+    crate::library::is_kind_family(kind, "mag")
 }
 
 /// Shared `faer` 0.24 sparse direct linear algebra helpers with symbolic-pattern, symmetric LLᵀ,
@@ -223,20 +227,14 @@ pub(crate) mod linalg {
         /// Returns whether a numeric factor matching `(n, epoch, num_key)` is ready for direct backsolve.
         #[inline]
         pub fn has_numeric(&self, n: usize, epoch: u64, num_key: u64) -> bool {
-            self.cached.as_ref().is_some_and(|c| {
-                c.n == n && c.epoch == epoch && c.num_key == Some(num_key) && c.num_factor.is_some()
-            })
+            self.cached
+                .as_ref()
+                .is_some_and(|c| c.n == n && c.epoch == epoch && c.num_key == Some(num_key) && c.num_factor.is_some())
         }
 
         /// Solves `A x = rhs` directly using a previously cached numeric LLᵀ or LU factor matching
         /// `(n, epoch, num_key)`, skipping triplet scatter and factorization entirely.
-        pub fn solve_cached_numeric_only(
-            &self,
-            n: usize,
-            epoch: u64,
-            num_key: u64,
-            rhs: &[f64],
-        ) -> Option<Vec<f64>> {
+        pub fn solve_cached_numeric_only(&self, n: usize, epoch: u64, num_key: u64, rhs: &[f64]) -> Option<Vec<f64>> {
             if n == 0 {
                 return Some(Vec::new());
             }
@@ -268,8 +266,7 @@ pub(crate) mod linalg {
                 reused = true;
             }
             if !reused {
-                let mut t: Vec<Triplet<usize, usize, f64>> =
-                    Vec::with_capacity(triplets.len() + extra_pattern.len());
+                let mut t: Vec<Triplet<usize, usize, f64>> = Vec::with_capacity(triplets.len() + extra_pattern.len());
                 for &(i, j, v) in triplets {
                     t.push(Triplet::new(i, j, v));
                 }
@@ -303,17 +300,14 @@ pub(crate) mod linalg {
                     c.sym_llt = SymbolicLlt::try_new(c.csc.symbolic(), Side::Lower).ok();
                 }
                 if let Some(sym_llt) = c.sym_llt.as_ref()
-                    && let Ok(llt) =
-                        Llt::try_new_with_symbolic(sym_llt.clone(), c.csc.as_ref(), Side::Lower)
+                    && let Ok(llt) = Llt::try_new_with_symbolic(sym_llt.clone(), c.csc.as_ref(), Side::Lower)
                 {
                     return Ok(CachedFactor::Llt(llt));
                 }
             }
             if c.sym_lu.is_none() {
-                c.sym_lu = Some(
-                    SymbolicLu::try_new(c.csc.symbolic())
-                        .map_err(|e| format!("symbolic LU failed: {e:?}"))?,
-                );
+                c.sym_lu =
+                    Some(SymbolicLu::try_new(c.csc.symbolic()).map_err(|e| format!("symbolic LU failed: {e:?}"))?);
             }
             // faer 0.24 `Lu::try_new_with_symbolic` takes `SymbolicLu` by value (`Arc` refcount bump).
             let lu = Lu::try_new_with_symbolic(c.sym_lu.as_ref().unwrap().clone(), c.csc.as_ref())
@@ -461,14 +455,12 @@ pub(crate) mod linalg {
                 reused = true;
             }
             if !reused {
-                let t: Vec<Triplet<usize, usize, C64>> = triplets
-                    .iter()
-                    .map(|&(i, j, v)| Triplet::new(i, j, v))
-                    .collect();
+                let t: Vec<Triplet<usize, usize, C64>> =
+                    triplets.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
                 let csc = SparseColMat::<usize, C64>::try_new_from_triplets(n, n, &t)
                     .map_err(|e| format!("complex sparse matrix assembly failed: {e:?}"))?;
-                let sym = SymbolicLu::try_new(csc.symbolic())
-                    .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+                let sym =
+                    SymbolicLu::try_new(csc.symbolic()).map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
                 let (slot_map, slot_coords) = build_slot_map(&csc, triplets);
                 self.cached = Some(CachedComplex { n, epoch, csc, sym, slot_map, slot_coords });
             }

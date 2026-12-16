@@ -1,14 +1,25 @@
 //! Library definitions of the circuit components (`el_*`): passives, sources, semiconductors,
 //! converters, electric machines, controllers, probes and the circuit setup.
 
-use super::devices::{DIODE_PRESETS, IGBT_PRESETS, MOSFET_PRESETS, NMOS_PRESETS, NPN_PRESETS, PMOS_PRESETS, PNP_PRESETS};
+use super::devices::{
+    DIODE_PRESETS, IGBT_PRESETS, MOSFET_PRESETS, NMOS_PRESETS, NPN_PRESETS, PMOS_PRESETS, PNP_PRESETS,
+};
+use super::params::{
+    ElAfeCtrlParams, ElBatteryParams, ElCapacitorParams, ElCccsParams, ElCcvsParams, ElCoupledInductorsParams,
+    ElDabCtrlParams, ElDcCtrlParams, ElFocParams, ElISourceParams, ElIdealTransformerParams, ElInductorParams,
+    ElPeltierParams, ElPvParams, ElPwmParams, ElResistorParams, ElSwitchParams, ElThermostatParams,
+    ElTransformerParams, ElVSourceParams, ElVccsParams, ElVcvsParams, ElVhzParams,
+};
 use super::waveform::Carrier;
-use crate::library::{boolean, choice, func, housing_axis, housing_interface, int, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side, FREQ_STUDY};
+use crate::comp_def::{
+    Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side, boolean, choice, func, housing_axis, housing_interface,
+    int, interface, num, text,
+};
 use crate::model::FnSpec;
 
 /// Whether `kind` is a circuit component.
 pub fn is_circuit(kind: &str) -> bool {
-    kind.starts_with("el_")
+    crate::library::is_kind_family(kind, "circuit")
 }
 
 pub const WAVES: &[&str] = &["DC", "Sine", "Pulse", "Function"];
@@ -16,22 +27,38 @@ pub const WAVES: &[&str] = &["DC", "Sine", "Pulse", "Function"];
 pub const SQUARE_WAVE: &str = "Square wave (phase shift)";
 pub const MODELS: &[&str] = &["Averaged (ideal duty)", "Switching (PWM, power devices)"];
 pub const DEVICES: &[&str] = &["MOSFET", "IGBT", "Ideal switch"];
-pub const PMSM_PRESETS: &[&str] = &["Custom", "2.2 kW / 400 V interior-magnet (generic)", "0.75 kW / 48 V surface-magnet (generic)"];
+pub const PMSM_PRESETS: &[&str] =
+    &["Custom", "2.2 kW / 400 V interior-magnet (generic)", "0.75 kW / 48 V surface-magnet (generic)"];
 pub const IM_PRESETS: &[&str] = &["Custom", "2.2 kW / 400 V / 50 Hz (generic)", "0.37 kW / 230 V / 50 Hz (generic)"];
-pub const DCM_PRESETS: &[&str] = &["Custom", "24 V / 100 W permanent magnet (generic)", "12 V / 20 W permanent magnet (generic)"];
+pub const DCM_PRESETS: &[&str] =
+    &["Custom", "24 V / 100 W permanent magnet (generic)", "12 V / 20 W permanent magnet (generic)"];
 /// Switching actions of a thermostat.
-pub const TSTAT_ACTIONS: &[&str] = &["Opens on rising temperature (heating control, over-temperature cut-out)", "Closes on rising temperature (cooling / fan control)"];
+pub const TSTAT_ACTIONS: &[&str] = &[
+    "Opens on rising temperature (heating control, over-temperature cut-out)",
+    "Closes on rising temperature (cooling / fan control)",
+];
 /// Ways to give the data of a thermoelectric module.
 pub const TEC_SPECS: &[&str] = &["Module parameters (α, R, K)", "Datasheet maxima (I_max, V_max, ΔT_max)"];
 /// Number of RC polarization pairs of a battery model.
 pub const RC_PAIRS: &[&str] = &["0 (R_int only)", "1 RC pair", "2 RC pairs"];
-const RC_1: &[&str] = &["1 RC pair", "2 RC pairs"];
-const RC_2: &[&str] = &["2 RC pairs"];
-const TEC_P: &[&str] = &["Module parameters (α, R, K)"];
-const TEC_D: &[&str] = &["Datasheet maxima (I_max, V_max, ΔT_max)"];
 /// Open-circuit voltage of a generic NMC / graphite Li-ion cell versus state of charge.
 pub fn nmc_ocv() -> FnSpec {
-    FnSpec::Table { pts: vec![[0.0, 3.0], [0.05, 3.3], [0.1, 3.45], [0.2, 3.56], [0.3, 3.62], [0.4, 3.67], [0.5, 3.73], [0.6, 3.81], [0.7, 3.9], [0.8, 3.98], [0.9, 4.07], [1.0, 4.2]] }
+    FnSpec::Table {
+        pts: vec![
+            [0.0, 3.0],
+            [0.05, 3.3],
+            [0.1, 3.45],
+            [0.2, 3.56],
+            [0.3, 3.62],
+            [0.4, 3.67],
+            [0.5, 3.73],
+            [0.6, 3.81],
+            [0.7, 3.9],
+            [0.8, 3.98],
+            [0.9, 4.07],
+            [1.0, 4.2],
+        ],
+    }
 }
 pub const THERMAL_NOTE: &str = "Junction temperature from a two-stage Foster impedance driven by the conduction and switching losses; it feeds back on R_ds,on / V_ce0 / V_f.";
 
@@ -56,33 +83,63 @@ fn engine_object(kind: &str) -> &'static str {
         "el_resistor" => "Circuit engine: resistor element (conductance stamp of the modified nodal analysis)",
         "el_capacitor" => "Circuit engine: capacitor element (companion-model stamp of the modified nodal analysis)",
         "el_inductor" => "Circuit engine: inductor element (branch-current unknown of the modified nodal analysis)",
-        "el_coupled_inductors" => "Circuit engine: mutually coupled inductor branches (inductance matrix in the modified nodal analysis)",
+        "el_coupled_inductors" => {
+            "Circuit engine: mutually coupled inductor branches (inductance matrix in the modified nodal analysis)"
+        }
         "el_transformer" => "Circuit engine: transformer element (coupled windings with magnetizing branch)",
-        "el_ideal_transformer" => "Circuit engine: ideal transformer (turns-ratio constraint of the modified nodal analysis)",
+        "el_ideal_transformer" => {
+            "Circuit engine: ideal transformer (turns-ratio constraint of the modified nodal analysis)"
+        }
         "el_vsource" => "Circuit engine: independent voltage source (branch constraint of the modified nodal analysis)",
-        "el_isource" => "Circuit engine: independent current source (right-hand-side stamp of the modified nodal analysis)",
+        "el_isource" => {
+            "Circuit engine: independent current source (right-hand-side stamp of the modified nodal analysis)"
+        }
         "el_pwm" => "Circuit engine: switched voltage source (carrier-compared PWM waveform)",
         "el_vcvs" | "el_vccs" | "el_ccvs" | "el_cccs" => "Circuit engine: controlled (dependent) source element",
         "el_diode" => "Circuit engine: diode element (piecewise-linear or Shockley, Newton-linearised)",
         "el_switch" => "Circuit engine: ideal switch element (state-dependent conductance)",
-        "el_mosfet" | "el_igbt" => "Circuit engine: power semiconductor switch element (conduction and switching loss model, junction temperature)",
-        "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Circuit engine: converter bridge (averaged or switching power-device model)",
+        "el_mosfet" | "el_igbt" => {
+            "Circuit engine: power semiconductor switch element (conduction and switching loss model, junction temperature)"
+        }
+        "el_half_bridge" | "el_hbridge" | "el_inverter3" => {
+            "Circuit engine: converter bridge (averaged or switching power-device model)"
+        }
         "el_pmsm" => "Circuit engine: permanent-magnet synchronous machine (dq model with flux-linkage states)",
-        "el_induction" => "Circuit engine: squirrel-cage induction machine (inverse-Γ model with stator and rotor flux states)",
+        "el_induction" => {
+            "Circuit engine: squirrel-cage induction machine (inverse-Γ model with stator and rotor flux states)"
+        }
         "el_dc_motor" => "Circuit engine: DC machine model (armature circuit and back-EMF)",
         "el_foc" => "Circuit engine: field-oriented controller block (dq current and speed loops)",
         "el_vhz" => "Circuit engine: open-loop V/Hz controller block",
         "el_dc_ctrl" => "Circuit engine: DC drive controller block (cascaded current and speed loops)",
-        "el_afe_ctrl" => "Circuit engine: grid-converter controller block (PLL, DC link voltage loop and dq current loops)",
-        "el_dab_ctrl" => "Circuit engine: dual-active-bridge controller block (output voltage loop and phase-shift modulator)",
-        "el_thermostat" => "Circuit engine: temperature-controlled switch (two-valued conductance with hysteresis, sensed at the heat interface node)",
-        "el_battery" => "Circuit engine: battery equivalent circuit (OCV(SOC) source, series resistance, RC polarization pairs, Thevenin branch)",
-        "el_pv" => "Circuit engine: photovoltaic single-diode model (photocurrent, diode, shunt and series resistance; Newton-linearized)",
-        "el_peltier" => "Circuit engine: thermoelectric module (Seebeck EMF and series resistance; Peltier, Joule and conduction heat to two thermal nodes)",
-        "el_voice_coil" => "Circuit engine: moving-coil transducer (Bl force factor, coil R and L, mass–spring–damper suspension)",
+        "el_afe_ctrl" => {
+            "Circuit engine: grid-converter controller block (PLL, DC link voltage loop and dq current loops)"
+        }
+        "el_dab_ctrl" => {
+            "Circuit engine: dual-active-bridge controller block (output voltage loop and phase-shift modulator)"
+        }
+        "el_thermostat" => {
+            "Circuit engine: temperature-controlled switch (two-valued conductance with hysteresis, sensed at the heat interface node)"
+        }
+        "el_battery" => {
+            "Circuit engine: battery equivalent circuit (OCV(SOC) source, series resistance, RC polarization pairs, Thevenin branch)"
+        }
+        "el_pv" => {
+            "Circuit engine: photovoltaic single-diode model (photocurrent, diode, shunt and series resistance; Newton-linearized)"
+        }
+        "el_peltier" => {
+            "Circuit engine: thermoelectric module (Seebeck EMF and series resistance; Peltier, Joule and conduction heat to two thermal nodes)"
+        }
+        "el_voice_coil" => {
+            "Circuit engine: moving-coil transducer (Bl force factor, coil R and L, mass–spring–damper suspension)"
+        }
         "el_zprobe" => "Circuit engine: impedance probe (small-signal analysis of the modified nodal analysis)",
-        "el_nmos" | "el_pmos" => "Circuit engine: EKV v2.6 4-terminal MOSFET (channel current, Ward–Dutton charges, body diodes)",
-        "el_npn" | "el_pnp" => "Circuit engine: Gummel–Poon / Ebers–Moll BJT (transport current, Early/Kirk effects, depletion/transit charges)",
+        "el_nmos" | "el_pmos" => {
+            "Circuit engine: EKV v2.6 4-terminal MOSFET (channel current, Ward–Dutton charges, body diodes)"
+        }
+        "el_npn" | "el_pnp" => {
+            "Circuit engine: Gummel–Poon / Ebers–Moll BJT (transport current, Early/Kirk effects, depletion/transit charges)"
+        }
         "el_opamp" => "Circuit engine: behavioral single-pole slew-rate-limited op-amp macromodel",
         "el_comparator" => "Circuit engine: behavioral comparator with hysteresis and push-pull / open-drain output",
         "el_schmitt" => "Circuit engine: behavioral Schmitt trigger with V_T+ / V_T- hysteresis",
@@ -93,14 +150,36 @@ fn engine_object(kind: &str) -> &'static str {
         "el_pattern" => "Circuit engine: multi-bit digital pattern generator",
         "el_adc" => "Circuit engine: N-bit analog-to-digital converter",
         "el_dac" => "Circuit engine: N-bit digital-to-analog converter",
-        "el_saturable_inductor" => "Circuit engine: saturable nonlinear inductor (Core B–H, ψ(i) table, or smooth L(i) with core loss)",
-        "el_solenoid" => "Circuit engine: electro-mechanical solenoid actuator (nonlinear magnetic flux ψ(i,x), co-energy force, plunger dynamics)",
+        "el_saturable_inductor" => {
+            "Circuit engine: saturable nonlinear inductor (Core B–H, ψ(i) table, or smooth L(i) with core loss)"
+        }
+        "el_solenoid" => {
+            "Circuit engine: electro-mechanical solenoid actuator (nonlinear magnetic flux ψ(i,x), co-energy force, plunger dynamics)"
+        }
         _ => "Circuit engine: circuit element of the modified nodal analysis",
     }
 }
 
-fn ce(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, interfaces: Vec<InterfaceDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Electric, also: &[], icon, chrono: engine_object(kind), description, interfaces, params }
+fn ce(
+    kind: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    description: &'static str,
+    interfaces: Vec<InterfaceDef>,
+    params: Vec<ParamDef>,
+) -> CompDef {
+    CompDef {
+        kind,
+        name,
+        dim: Dim::D0,
+        cat: Cat::Electric,
+        also: &[],
+        icon,
+        chrono: engine_object(kind),
+        description,
+        interfaces,
+        params,
+    }
 }
 
 fn pin(name: &str, side: Side) -> InterfaceDef {
@@ -125,28 +204,6 @@ fn two_pin_heat() -> Vec<InterfaceDef> {
     vec![pin("p", Side::Left), pin("n", Side::Right), heat_interface(Side::Bottom)]
 }
 
-fn source_params(unit: &'static str) -> Vec<ParamDef> {
-    vec![
-        choice("wave", "Waveform", "Main", WAVES, "DC").help("Time-domain excitation shape: constant DC, damped/delayed Sine, periodic/single Pulse, or an arbitrary time Function."),
-        num("dc", "DC value", "Main", unit, if unit == "V" { 10.0 } else { 1.0 }).when("wave", &["DC"]).help("Constant DC source value delivered in both DC operating-point and transient studies."),
-        num("amp", "Amplitude", "Main", unit, if unit == "V" { 10.0 } else { 1.0 }).when("wave", &["Sine"]).help("Peak sinusoidal amplitude A in offset + A·exp(−damping·(t − delay))·sin(2π·f·(t − delay) + phase)."),
-        num("freq", "Frequency", "Main", "Hz", 50.0).when("wave", &["Sine"]).help("Sinusoidal oscillation frequency f [Hz] (angular frequency ω = 2πf)."),
-        num("phase", "Phase", "Main", "deg", 0.0).when("wave", &["Sine"]).help("Initial phase angle [deg] of the sine waveform at t = delay (before delay the source holds offset + amp·sin(phase))."),
-        num("offset", "Offset", "Main", unit, 0.0).when("wave", &["Sine"]).help("DC bias added to the sine waveform; also used as the source value in DC operating-point studies."),
-        num("delay", "Delay", "Main", "s", 0.0).when("wave", &["Sine", "Pulse"]).help("Start delay [s] before the sine oscillation or first pulse transition begins (holds initial level for t < delay)."),
-        num("damping", "Damping", "Main", "1/s", 0.0).when("wave", &["Sine"]).help("Exponential decay rate [1/s] multiplying the sine amplitude as exp(−damping·(t − delay)) for t ≥ delay (0 = undamped)."),
-        num("v1", "Initial level", "Main", unit, 0.0).when("wave", &["Pulse"]).help("Baseline pulse level before delay and between pulses; also used in DC operating-point studies."),
-        num("v2", "Pulsed level", "Main", unit, if unit == "V" { 10.0 } else { 1.0 }).when("wave", &["Pulse"]).help("Target level reached during the active pulse duration after the rise transition."),
-        num("rise", "Rise time", "Main", "s", 0.0).when("wave", &["Pulse"]).help("Linear ramp duration [s] from initial level v1 to pulsed level v2 (0 = instantaneous step landed on by the solver)."),
-        num("fall", "Fall time", "Main", "s", 0.0).when("wave", &["Pulse"]).help("Linear ramp duration [s] from pulsed level v2 back to initial level v1 (0 = instantaneous step)."),
-        num("width", "Pulse width", "Main", "s", 5e-4).when("wave", &["Pulse"]).help("Flat-top dwell duration [s] held at pulsed level v2 between the end of rise and the start of fall."),
-        num("period", "Period (0 = single pulse)", "Main", "s", 1e-3).when("wave", &["Pulse"]).help("Repetition period [s] of the pulse train; set to 0 for a single non-repeating pulse."),
-        func("fn", "Time function", "Main", "t [s]", unit, FnSpec::Step { t0: 0.0, y0: 0.0, t1: 1e-6, y1: if unit == "V" { 10.0 } else { 1.0 } }).when("wave", &["Function"]).help("Arbitrary user-defined waveform evaluated as a function of time t [s] (step, ramp, piecewise table, or expression)."),
-        num("ac_mag", "AC magnitude", "AC analysis", unit, 1.0).when("@study", FREQ_STUDY).help("Small-signal excitation of the AC sweep (Steady State study); the transient waveform is not used there."),
-        num("ac_phase", "AC phase", "AC analysis", "deg", 0.0).when("@study", FREQ_STUDY).help("Phase angle [deg] of the small-signal AC phasor in Steady State frequency-sweep studies."),
-    ]
-}
-
 fn mech_params(preset: &'static [&'static str], first: &'static str) -> Vec<ParamDef> {
     let _ = (preset, first);
     vec![
@@ -168,7 +225,9 @@ fn semi_params(kind: &str) -> Vec<ParamDef> {
     let mut v = vec![choice("preset", "Device data", "Main", presets, if kind == "diode" { "Ideal (0.7 V)" } else { "Custom" }).help("Built-in generic device data (order-of-magnitude values, not manufacturer datasheets), or Custom to enter datasheet-style parameters.")];
     match kind {
         "mosfet" => {
-            v.push(num("vth", "Gate threshold", "Channel", "V", 4.0).when("preset", &["Custom"]).help("Gate-source threshold voltage V_th [V] above which the MOSFET channel conducts (v_g − v_s > V_th)."));
+            v.push(num("vth", "Gate threshold", "Channel", "V", 4.0).when("preset", &["Custom"]).help(
+                "Gate-source threshold voltage V_th [V] above which the MOSFET channel conducts (v_g − v_s > V_th).",
+            ));
             v.push(num("rds_on", "R_ds,on at 25 °C", "Channel", "Ω", 0.05).when("preset", &["Custom"]).help("On-state drain-source channel resistance R_ds,on [Ω] at T_j = 25 °C; scales with junction temperature via tc_r."));
             v.push(num("tc_r", "R_ds,on temperature coefficient", "Channel", "1/K", 0.006).when("preset", &["Custom"]).help("Relative temperature coefficient of R_ds,on [1/K]: R_ds,on(T_j) = R_ds,on,25·(1 + tc_r·(T_j − 25 °C)), typically +0.005–0.008/K for Si MOSFETs."));
         }
@@ -176,32 +235,66 @@ fn semi_params(kind: &str) -> Vec<ParamDef> {
             v.push(num("vth", "Gate threshold", "Channel", "V", 5.5).when("preset", &["Custom"]).help("Gate-emitter threshold voltage V_th [V] above which the IGBT conducts forward collector current (v_g − v_e > V_th)."));
             v.push(num("vce0", "V_ce0 (saturation threshold)", "Channel", "V", 0.9).when("preset", &["Custom"]).help("Zero-current collector-emitter saturation threshold voltage V_ce0 [V] at 25 °C in the piecewise-linear on-state drop v_ce = V_ce0(T_j) + r_ce·i."));
             v.push(num("rce", "r_ce (slope resistance)", "Channel", "Ω", 0.02).when("preset", &["Custom"]).help("Differential on-state slope resistance r_ce [Ω] of the IGBT collector-emitter curve v_ce = V_ce0 + r_ce·i."));
-            v.push(num("tc_vce", "V_ce0 temperature coefficient", "Channel", "V/K", 1e-3).when("preset", &["Custom"]).help("Linear temperature drift of V_ce0 [V/K]: V_ce0(T_j) = V_ce0,25 + tc_vce·(T_j − 25 °C)."));
+            v.push(
+                num("tc_vce", "V_ce0 temperature coefficient", "Channel", "V/K", 1e-3)
+                    .when("preset", &["Custom"])
+                    .help("Linear temperature drift of V_ce0 [V/K]: V_ce0(T_j) = V_ce0,25 + tc_vce·(T_j − 25 °C)."),
+            );
         }
         _ => {}
     }
     if kind == "diode" {
         v.push(num("vf", "Forward voltage V_f", "Diode", "V", 0.7).when("preset", &["Custom"]).help("Piecewise-linear forward threshold voltage V_f [V] at 25 °C in v = V_f(T_j) + r_d·i (anode p minus cathode n)."));
-        v.push(num("rd", "Slope resistance", "Diode", "Ω", 0.01).when("preset", &["Custom"]).help("Differential forward on-state resistance r_d [Ω] in the piecewise-linear diode model v = V_f + r_d·i."));
+        v.push(num("rd", "Slope resistance", "Diode", "Ω", 0.01).when("preset", &["Custom"]).help(
+            "Differential forward on-state resistance r_d [Ω] in the piecewise-linear diode model v = V_f + r_d·i.",
+        ));
         v.push(num("tc_vf", "V_f temperature coefficient", "Diode", "V/K", -2e-3).when("preset", &["Custom"]).help("Linear temperature drift of V_f [V/K]: V_f(T_j) = V_f,25 + tc_vf·(T_j − 25 °C) (typically ≈ −2 mV/K for silicon PN diodes)."));
     } else {
         v.push(num("vf", "Body / free-wheeling diode V_f", "Diode", "V", 0.9).when("preset", &["Custom"]).help("Forward threshold voltage V_f [V] of the anti-parallel body or free-wheeling diode conducting reverse current."));
-        v.push(num("rd", "Body diode slope resistance", "Diode", "Ω", 0.02).when("preset", &["Custom"]).help("Differential on-state resistance r_d [Ω] of the anti-parallel body or free-wheeling diode."));
+        v.push(
+            num("rd", "Body diode slope resistance", "Diode", "Ω", 0.02)
+                .when("preset", &["Custom"])
+                .help("Differential on-state resistance r_d [Ω] of the anti-parallel body or free-wheeling diode."),
+        );
     }
     v.push(boolean("use_curve", "Conduction curve (table)", "Channel", false).help("Fit v = V0 + r·i to a measured conduction curve (current → voltage drop), like the linearized models of datasheet databases."));
     v.push(func("curve", "Conduction curve", "Channel", "i [A]", "v [V]", FnSpec::Table { pts: vec![[1.0, 0.1], [10.0, 0.6], [30.0, 1.6], [60.0, 3.2]] }).when("use_curve", &["true"]).help("Tabulated forward conduction characteristic (current i [A] → voltage drop v [V]) fitted to an equivalent piecewise-linear v = V_0 + r·i."));
     v.push(num("eon", "Turn-on energy E_on", "Switching losses", "mJ", 0.2).when("preset", &["Custom"]).help("Reference turn-on switching energy loss E_on [mJ] at i_ref, v_ref, and 25 °C; scaled at each turn-on commutation."));
     v.push(num("eoff", "Turn-off energy E_off", "Switching losses", "mJ", 0.2).when("preset", &["Custom"]).help("Reference turn-off switching energy loss E_off [mJ] at i_ref, v_ref, and 25 °C; scaled at each turn-off commutation."));
     v.push(num("err", "Reverse recovery energy E_rr", "Switching losses", "mJ", 0.05).when("preset", &["Custom"]).help("Reference diode reverse-recovery energy loss E_rr [mJ] at i_ref, v_ref, and 25 °C dissipated when the diode turns off."));
-    v.push(num("i_ref", "Reference current", "Switching losses", "A", 20.0).when("preset", &["Custom"]).help("Test current i_ref [A] at which E_on, E_off, and E_rr are specified for switching-loss scaling."));
-    v.push(num("v_ref", "Reference voltage", "Switching losses", "V", 400.0).when("preset", &["Custom"]).help("Test blocking voltage v_ref [V] at which E_on, E_off, and E_rr are specified for switching-loss scaling."));
-    v.push(num("ke", "Current exponent", "Switching losses", "-", 1.1).when("preset", &["Custom"]).help("E = E_ref·(i/i_ref)^ke·(v/v_ref)^kv·(1 + tc·(Tj − 25 °C))"));
-    v.push(num("kv", "Voltage exponent", "Switching losses", "-", 1.2).when("preset", &["Custom"]).help("Blocking-voltage scaling exponent k_v in E = E_ref·(i/i_ref)^ke·(v/v_ref)^kv·(1 + tc_e·(T_j − 25 °C))."));
+    v.push(
+        num("i_ref", "Reference current", "Switching losses", "A", 20.0)
+            .when("preset", &["Custom"])
+            .help("Test current i_ref [A] at which E_on, E_off, and E_rr are specified for switching-loss scaling."),
+    );
+    v.push(num("v_ref", "Reference voltage", "Switching losses", "V", 400.0).when("preset", &["Custom"]).help(
+        "Test blocking voltage v_ref [V] at which E_on, E_off, and E_rr are specified for switching-loss scaling.",
+    ));
+    v.push(
+        num("ke", "Current exponent", "Switching losses", "-", 1.1)
+            .when("preset", &["Custom"])
+            .help("E = E_ref·(i/i_ref)^ke·(v/v_ref)^kv·(1 + tc·(Tj − 25 °C))"),
+    );
+    v.push(num("kv", "Voltage exponent", "Switching losses", "-", 1.2).when("preset", &["Custom"]).help(
+        "Blocking-voltage scaling exponent k_v in E = E_ref·(i/i_ref)^ke·(v/v_ref)^kv·(1 + tc_e·(T_j − 25 °C)).",
+    ));
     v.push(num("tc_e", "Energy temperature coefficient", "Switching losses", "1/K", 0.003).when("preset", &["Custom"]).help("Relative temperature coefficient tc_e [1/K] scaling switching energies with junction temperature T_j above 25 °C."));
     v.push(boolean("thermal", "Junction temperature model", "Thermal", true).help(THERMAL_NOTE));
     v.push(num("rth_jc", "R_th junction → case", "Thermal", "K/W", 1.0).when("preset", &["Custom"]).when("thermal", &["true"]).help("Total steady-state junction-to-case thermal resistance R_th,jc [K/W] split across the two-stage Foster thermal network."));
-    v.push(num("tau1", "Time constant 1", "Thermal", "s", 2e-3).when("preset", &["Custom"]).when("thermal", &["true"]).help("Fast die-level thermal time constant τ_1 [s] of the first junction-to-case Foster stage."));
-    v.push(num("tau2", "Time constant 2", "Thermal", "s", 0.05).when("preset", &["Custom"]).when("thermal", &["true"]).help("Slower package/baseplate thermal time constant τ_2 [s] of the second junction-to-case Foster stage."));
+    v.push(
+        num("tau1", "Time constant 1", "Thermal", "s", 2e-3)
+            .when("preset", &["Custom"])
+            .when("thermal", &["true"])
+            .help("Fast die-level thermal time constant τ_1 [s] of the first junction-to-case Foster stage."),
+    );
+    v.push(
+        num("tau2", "Time constant 2", "Thermal", "s", 0.05)
+            .when("preset", &["Custom"])
+            .when("thermal", &["true"])
+            .help(
+                "Slower package/baseplate thermal time constant τ_2 [s] of the second junction-to-case Foster stage.",
+            ),
+    );
     v.push(num("r_ca", "R_th case → ambient (heat sink)", "Thermal", "K/W", 0.5).when("thermal", &["true"]).help("Case-to-ambient thermal resistance R_th,ca [K/W] of the heat sink when the heat interface is unwired (ignored when wired to an external thermal network)."));
     v
 }
@@ -217,14 +310,36 @@ fn leg_params() -> Vec<ParamDef> {
     // device data of the legs (MOSFET / IGBT data sets of the semiconductor components)
     v.push(choice("mosfet", "MOSFET data", "Device data", MOSFET_PRESETS, "Generic 650 V / 30 A Si MOSFET").when("model", &["Switching (PWM, power devices)"]).when("device", &["MOSFET"]).help("Built-in generic MOSFET conduction, switching-loss, and thermal impedance preset applied to every switch in the bridge."));
     v.push(choice("igbt", "IGBT data", "Device data", IGBT_PRESETS, "Generic 600 V / 50 A IGBT").when("model", &["Switching (PWM, power devices)"]).when("device", &["IGBT"]).help("Built-in generic IGBT + free-wheeling diode conduction, switching-loss, and thermal impedance preset applied to every switch in the bridge."));
-    v.push(num("r_on", "Ideal switch R_on", "Device data", "Ω", 1e-3).when("device", &["Ideal switch"]).when("model", &["Switching (PWM, power devices)"]).help("On-state resistance R_on [Ω] of each ideal switch in the converter legs."));
-    v.push(boolean("thermal", "Junction temperature model", "Thermal", true).when("model", &["Switching (PWM, power devices)"]).help(THERMAL_NOTE));
-    v.push(num("r_ca", "R_th case → ambient per device", "Thermal", "K/W", 0.5).when("model", &["Switching (PWM, power devices)"]).when("thermal", &["true"]).help("Case-to-ambient heat-sink thermal resistance R_th,ca [K/W] per semiconductor switch in the bridge."));
+    v.push(
+        num("r_on", "Ideal switch R_on", "Device data", "Ω", 1e-3)
+            .when("device", &["Ideal switch"])
+            .when("model", &["Switching (PWM, power devices)"])
+            .help("On-state resistance R_on [Ω] of each ideal switch in the converter legs."),
+    );
+    v.push(
+        boolean("thermal", "Junction temperature model", "Thermal", true)
+            .when("model", &["Switching (PWM, power devices)"])
+            .help(THERMAL_NOTE),
+    );
+    v.push(
+        num("r_ca", "R_th case → ambient per device", "Thermal", "K/W", 0.5)
+            .when("model", &["Switching (PWM, power devices)"])
+            .when("thermal", &["true"])
+            .help("Case-to-ambient heat-sink thermal resistance R_th,ca [K/W] per semiconductor switch in the bridge."),
+    );
     v
 }
 
 fn machine_interfaces() -> Vec<InterfaceDef> {
-    vec![pin("a", Side::Left), pin("b", Side::Left), pin("c", Side::Left), interface("shaft", Domain::Shaft, false, Side::Right), sig("sense", Side::Top), heat_interface(Side::Bottom), housing_interface(Side::Right)]
+    vec![
+        pin("a", Side::Left),
+        pin("b", Side::Left),
+        pin("c", Side::Left),
+        interface("shaft", Domain::Shaft, false, Side::Right),
+        sig("sense", Side::Top),
+        heat_interface(Side::Bottom),
+        housing_interface(Side::Right),
+    ]
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -244,12 +359,7 @@ pub fn defs() -> Vec<CompDef> {
         "⏛",
         "Resistor. Optionally with a self-heating model: the dissipated power v²/R heats a lumped thermal mass that cools to the ambient through a thermal resistance, and the resistance follows the temperature (heaters, power resistors, PTC / NTC elements).",
         two_pin_heat(),
-        {
-            let mut p = vec![num("r", "Resistance", "Main", "Ω", 1e3).help("Ohmic resistance R [Ω] at T_ref: v(p) − v(n) = R·i, dissipating power v²/R.")];
-            p.extend(heat_params(2.0, 20.0, 0.0039));
-            p.push(num("ntc_b", "NTC B constant (0: linear α)", "Thermal", "K", 0.0).help("Thermistor law R(T) = R_ref·exp(B·(1/T − 1/T_ref)) with absolute temperatures (B ≈ 2500–4500 K for NTC thermistors) instead of the linear coefficient α. 0 uses α. Used with the self-heating model on or the heat interface wired."));
-            p
-        },
+        ElResistorParams::param_defs(),
     ));
     v.push(ce(
         "el_thermostat",
@@ -257,14 +367,7 @@ pub fn defs() -> Vec<CompDef> {
         "🌡",
         "Temperature-controlled switch between p and n (bimetal thermostat, thermal cut-out, klixon motor protector, fan switch). The temperature is that of the thermal node wired to the heat interface (a Thermal Mass, a heat sink, a winding, a painted FE surface), or the ambient temperature of the circuit setup with the interface open. The contacts switch with a hysteresis: 'Opens on rising temperature' opens at T ≥ T_upper and closes again at T ≤ T_lower (a heater held between the two temperatures, an over-temperature cut-out); 'Closes on rising temperature' closes at T ≥ T_upper and opens at T ≤ T_lower (a fan or cooling pump switched on when hot). Closed it is the resistance R_on, open R_off. The switch takes the node temperature once per Run Setup step, so the band T_upper − T_lower should exceed the temperature change of one step. Channels: voltage, current, power, contacts closed (1/0), switching operations, sensed temperature.",
         two_pin_heat(),
-        vec![
-            choice("action", "Switching action", "Main", TSTAT_ACTIONS, TSTAT_ACTIONS[0]).help("Opens on rising temperature for heating control or over-temperature protection; closes on rising temperature for cooling/fan actuation."),
-            num("T_hi", "Upper switching temperature", "Main", "K", 333.15).help("Opens (heating action) or closes (cooling action) when the sensed temperature reaches it."),
-            num("T_lo", "Lower switching temperature", "Main", "K", 328.15).help("Closes (heating action) or opens (cooling action) when the sensed temperature falls to it. The difference to the upper temperature is the hysteresis (differential), typically 2–10 K for bimetal thermostats."),
-            boolean("latch", "Manual reset (latches open)", "Main", false).help("Heating action only: once the contacts opened they stay open (one-shot thermal fuse / manual-reset cut-out)."),
-            num("r_on", "Closed resistance R_on", "Contacts", "Ω", 0.01).help("Contact resistance R_on [Ω] between p and n when the thermostat contacts are closed."),
-            num("r_off", "Open resistance R_off", "Contacts", "Ω", 1e8).help("Leakage resistance R_off [Ω] between p and n when the thermostat contacts are open."),
-        ],
+        ElThermostatParams::param_defs(),
     ));
     v.push(ce(
         "el_capacitor",
@@ -272,7 +375,7 @@ pub fn defs() -> Vec<CompDef> {
         "⊣⊢",
         "Ideal capacitor. Open in the DC operating point.",
         two_pin(),
-        vec![num("c", "Capacitance", "Main", "F", 1e-6).help("Linear capacitance C [F]: i = C·dv/dt from p to n, storing energy ½·C·v²."), num("ic", "Initial voltage", "Main", "V", 0.0).help("Voltage across the capacitor at t = 0 (p minus n); used when the circuit starts from zero state.")],
+        ElCapacitorParams::param_defs(),
     ));
     v.push(super::piezo::def());
     v.push(ce(
@@ -281,11 +384,7 @@ pub fn defs() -> Vec<CompDef> {
         "∿",
         "Inductor with optional series resistance (winding resistance). A short circuit in the DC operating point.",
         two_pin_heat(),
-        {
-            let mut p = vec![num("l", "Inductance", "Main", "H", 1e-3).help("Self-inductance L [H]: v(p) − v(n) = L·di/dt + R·i, storing magnetic energy ½·L·i²."), num("r", "Series resistance", "Main", "Ω", 0.0).help("Winding series resistance R [Ω] at T_ref (0 for an ideal lossless inductor)."), num("ic", "Initial current", "Main", "A", 0.0).help("Current from p to n at t = 0.")];
-            p.extend(heat_params(5.0, 10.0, 0.0039));
-            p
-        },
+        ElInductorParams::param_defs(),
     ));
     v.push(ce(
         "el_coupled_inductors",
@@ -293,13 +392,7 @@ pub fn defs() -> Vec<CompDef> {
         "⧖",
         "Two magnetically coupled windings with self inductances L1, L2 and coupling factor k (mutual inductance M = k·√(L1·L2)). Dots at p1 and p2.",
         vec![pin("p1", Side::Left), pin("n1", Side::Left), pin("p2", Side::Right), pin("n2", Side::Right)],
-        vec![
-            num("l1", "Inductance L1", "Main", "H", 1e-3).help("Primary winding self-inductance L_1 [H] between p1 and n1."),
-            num("l2", "Inductance L2", "Main", "H", 1e-3).help("Secondary winding self-inductance L_2 [H] between p2 and n2."),
-            num("k", "Coupling factor k", "Main", "-", 0.95).help("Dimensionless magnetic coupling coefficient k ∈ (−1, 1) setting mutual inductance M = k·√(L_1·L_2) (dots at p1 and p2)."),
-            num("r1", "Resistance R1", "Main", "Ω", 0.0).help("Series winding resistance R_1 [Ω] of the primary winding (p1–n1)."),
-            num("r2", "Resistance R2", "Main", "Ω", 0.0).help("Series winding resistance R_2 [Ω] of the secondary winding (p2–n2)."),
-        ],
+        ElCoupledInductorsParams::param_defs(),
     ));
     v.push(ce(
         "el_transformer",
@@ -307,13 +400,7 @@ pub fn defs() -> Vec<CompDef> {
         "⌬",
         "Transformer with magnetizing / leakage inductance: primary self inductance L1 (open-circuit, referred to the primary), turns ratio n = N1/N2 and coupling factor k (leakage inductance (1 − k)·L). Winding resistances R1, R2.",
         vec![pin("p1", Side::Left), pin("n1", Side::Left), pin("p2", Side::Right), pin("n2", Side::Right)],
-        vec![
-            num("l1", "Primary inductance L1", "Main", "H", 0.1).help("Open-circuit primary self-inductance L_1 [H]; secondary inductance follows as L_1 / n²."),
-            num("ratio", "Turns ratio N1/N2", "Main", "-", 2.0).help("Primary-to-secondary turns ratio n = N_1/N_2 (v_1 ≈ n·v_2 under tight coupling)."),
-            num("k", "Coupling factor k", "Main", "-", 0.99).help("Magnetic coupling coefficient k ∈ (0, 1) between windings; leakage inductance referred to primary is (1 − k)·L_1."),
-            num("r1", "Primary resistance", "Main", "Ω", 0.05).help("Primary winding series resistance R_1 [Ω] between p1 and n1."),
-            num("r2", "Secondary resistance", "Main", "Ω", 0.01).help("Secondary winding series resistance R_2 [Ω] between p2 and n2."),
-        ],
+        ElTransformerParams::param_defs(),
     ));
     v.push(ce(
         "el_ideal_transformer",
@@ -321,7 +408,7 @@ pub fn defs() -> Vec<CompDef> {
         "⌬",
         "Ideal transformer v1 = n·v2, i2 = −n·i1 (n = N1/N2): no magnetizing or leakage inductance.",
         vec![pin("p1", Side::Left), pin("n1", Side::Left), pin("p2", Side::Right), pin("n2", Side::Right)],
-        vec![num("ratio", "Turns ratio N1/N2", "Main", "-", 2.0).help("Ideal primary-to-secondary turns ratio n = N_1/N_2 enforcing v_1 = n·v_2 and i_2 = −n·i_1 without magnetizing or leakage inductance.")],
+        ElIdealTransformerParams::param_defs(),
     ));
     // ---------------------------------------------------------------- sources
     v.push(ce(
@@ -330,7 +417,7 @@ pub fn defs() -> Vec<CompDef> {
         "⊕",
         "Independent voltage source (DC, sine, pulse or any time function). The terminal p is the positive pin. Channel 'current' is the current delivered out of p into the circuit.",
         vec![pin("p", Side::Top), pin("n", Side::Bottom)],
-        source_params("V"),
+        ElVSourceParams::param_defs(),
     ));
     v.push(ce(
         "el_isource",
@@ -338,7 +425,7 @@ pub fn defs() -> Vec<CompDef> {
         "⊙",
         "Independent current source (DC, sine, pulse or any time function). The current flows out of the p pin into the circuit and returns into n.",
         vec![pin("p", Side::Top), pin("n", Side::Bottom)],
-        source_params("A"),
+        ElISourceParams::param_defs(),
     ));
     v.push(ce(
         "el_pwm",
@@ -346,71 +433,57 @@ pub fn defs() -> Vec<CompDef> {
         "⊓",
         "Voltage source whose output switches between a low and a high level by comparing a duty ratio (a function of time) with a carrier. Drives the gate pins of transistors or a switch.",
         vec![pin("p", Side::Top), pin("n", Side::Bottom)],
-        vec![
-            num("lo", "Low level", "Main", "V", 0.0).help("Output voltage v(p) − v(n) [V] while the duty ratio is below the carrier (off state)."),
-            num("hi", "High level", "Main", "V", 10.0).help("Output voltage v(p) − v(n) [V] while the duty ratio exceeds the carrier (on state)."),
-            num("fsw", "Switching frequency", "Main", "Hz", 20e3).help("PWM carrier frequency f_sw [Hz] (switching period T_sw = 1/f_sw)."),
-            func("duty", "Duty ratio", "Main", "t [s]", "-", FnSpec::Const { v: 0.5 }).help("Duty ratio d(t) ∈ [0, 1] compared against the carrier waveform to set the fraction of each period at the high level."),
-            choice("carrier", "Carrier", "Main", Carrier::NAMES, "Sawtooth (trailing edge)").help("Carrier ramp shape compared against duty: centre-aligned triangle or trailing/leading-edge sawtooth."),
-            num("phase", "Carrier phase", "Main", "-", 0.0).help("Shift of the carrier as a fraction of a period."),
-            num("ac_mag", "AC magnitude", "AC analysis", "V", 0.0).when("@study", FREQ_STUDY).help("Small-signal harmonic voltage amplitude [V] used in Steady State AC frequency-sweep studies."),
-        ],
+        ElPwmParams::param_defs(),
     ));
-    for (kind, name, desc, c_interfaces, gain, unit, gain_help) in [
-        ("el_vcvs", "Voltage-Controlled Voltage Source", "Output voltage v(p, n) = μ·v(cp, cn).", true, "mu", "-", "Dimensionless voltage gain μ = v(p, n) / v(cp, cn) relating output voltage to sensed control voltage."),
-        ("el_vccs", "Voltage-Controlled Current Source", "Output current gm·v(cp, cn) delivered out of p into the circuit.", true, "gm", "S", "Transconductance g_m [S = A/V] setting output current i = g_m·v(cp, cn) delivered out of pin p."),
-        ("el_ccvs", "Current-Controlled Voltage Source", "Output voltage v(p, n) = rm·i(c), the current i(c) flowing from cp to cn through the control branch (a 0 V sense branch).", false, "rm", "Ω", "Transresistance r_m [Ω = V/A] setting output voltage v(p, n) = r_m·i(c) from the control current cp → cn."),
-        ("el_cccs", "Current-Controlled Current Source", "Output current β·i(c) delivered out of p, i(c) flowing from cp to cn through the control branch (a 0 V sense branch).", false, "beta", "-", "Dimensionless current gain β = i_out / i(c) multiplying the control branch current cp → cn."),
-    ] {
-        let _ = c_interfaces;
-        v.push(ce(kind, name, "◇", desc, vec![pin("p", Side::Top), pin("n", Side::Bottom), pin("cp", Side::Left), pin("cn", Side::Left)], vec![num(gain, "Gain", "Main", unit, 1.0).help(gain_help)]));
-    }
+    let ctrl_pins = || vec![pin("p", Side::Top), pin("n", Side::Bottom), pin("cp", Side::Left), pin("cn", Side::Left)];
+    v.push(ce(
+        "el_vcvs",
+        "Voltage-Controlled Voltage Source",
+        "◇",
+        "Output voltage v(p, n) = μ·v(cp, cn).",
+        ctrl_pins(),
+        ElVcvsParams::param_defs(),
+    ));
+    v.push(ce(
+        "el_vccs",
+        "Voltage-Controlled Current Source",
+        "◇",
+        "Output current gm·v(cp, cn) delivered out of p into the circuit.",
+        ctrl_pins(),
+        ElVccsParams::param_defs(),
+    ));
+    v.push(ce(
+        "el_ccvs",
+        "Current-Controlled Voltage Source",
+        "◇",
+        "Output voltage v(p, n) = rm·i(c), the current i(c) flowing from cp to cn through the control branch (a 0 V sense branch).",
+        ctrl_pins(),
+        ElCcvsParams::param_defs(),
+    ));
+    v.push(ce(
+        "el_cccs",
+        "Current-Controlled Current Source",
+        "◇",
+        "Output current β·i(c) delivered out of p, i(c) flowing from cp to cn through the control branch (a 0 V sense branch).",
+        ctrl_pins(),
+        ElCccsParams::param_defs(),
+    ));
     // ---------------------------------------------------------------- energy storage and conversion
-    {
-        let mut p = vec![
-            num("capacity", "Cell capacity", "Cell", "A·h", 3.0).help("Rated charge of one cell (≈ 2.5–5 A·h 18650 / 21700, 50–120 A·h prismatic / pouch automotive cells)."),
-            func("ocv", "Open-circuit voltage OCV(SOC)", "Cell", "SOC [0–1]", "V", nmc_ocv()).help("Equilibrium voltage of one cell versus the state of charge (0 empty, 1 full). Default: generic NMC / graphite cell, 3.0–4.2 V. LFP: a flat ≈ 3.3 V plateau."),
-            num("r0", "Series resistance R0", "Cell", "Ω", 0.02).help("Ohmic resistance of one cell (instantaneous voltage drop): ≈ 15–30 mΩ 18650, 0.5–2 mΩ large automotive cells."),
-            choice("n_rc", "Polarization (RC pairs)", "Cell", RC_PAIRS, RC_PAIRS[2]).help("Diffusion and charge-transfer polarization: each pair is a resistance R_k parallel to a capacitance C_k (time constant τ_k = R_k·C_k), the drop after a current step relaxes with these time constants."),
-            num("r1", "R1", "Cell", "Ω", 0.015).when("n_rc", RC_1).help("Resistance R_1 [Ω] of the first (fast charge-transfer) RC polarization branch of one cell."),
-            num("c1", "C1", "Cell", "F", 2000.0).when("n_rc", RC_1).help("τ1 = R1·C1, typically 10–60 s (charge transfer)."),
-            num("r2", "R2", "Cell", "Ω", 0.01).when("n_rc", RC_2).help("Resistance R_2 [Ω] of the second (slow diffusion) RC polarization branch of one cell."),
-            num("c2", "C2", "Cell", "F", 30000.0).when("n_rc", RC_2).help("τ2 = R2·C2, typically 100–1000 s (diffusion)."),
-            num("dudt", "Entropic coefficient dU/dT", "Cell", "mV/K", 0.0).help("Temperature coefficient of the open-circuit voltage of one cell (≈ −0.4 … +0.2 mV/K); gives the reversible heat −I·T·dU/dT."),
-            num("ns", "Cells in series", "Pack", "-", 1.0).help("Number of identical cells connected in series (scales pack OCV by n_s and pack resistance by n_s/n_p)."),
-            num("np", "Cells in parallel", "Pack", "-", 1.0).help("Pack values: OCV × ns, resistances × ns/np, capacitances × np/ns, capacity × np."),
-            num("soc0", "Initial state of charge", "Initial state", "%", 100.0).help("Starting state of charge SOC_0 [%] at t = 0 (0 % = empty, 100 % = full)."),
-        ];
-        p.extend(heat_params(40.0, 8.0, 0.0));
-        v.push(ce(
-            "el_battery",
-            "Battery (Cell / Pack)",
-            "🔋",
-            "Battery cell or pack as an equivalent circuit (Thevenin model): open-circuit voltage OCV(SOC) from a table, series resistance R0 and up to two RC polarization pairs, ns cells in series and np in parallel. The state of charge follows the current, SOC = SOC0 − ∫I dt/Q (Coulomb counting; it may leave 0–100 %, the OCV is then held at the table ends). The heat generation is the Joule heat I²·R0 plus the dissipation v_k²/R_k of the RC pairs plus the reversible heat −I·T·dU/dT. Wire the heat interface to a Thermal Mass (cell mass × c_p ≈ 0.045 kg × 900 J/(kg·K) per 18650 cell) and a cooling path, or switch on the self-heating model. Terminal p is the positive pole; the discharge current flows out of p. Channels: terminal voltage, current and power (discharge positive), state of charge, OCV, RC voltages, heat generation and energy, charge and energy delivered, temperature.",
-            two_pin_heat(),
-            p,
-        ));
-    }
+    v.push(ce(
+        "el_battery",
+        "Battery (Cell / Pack)",
+        "🔋",
+        "Battery cell or pack as an equivalent circuit (Thevenin model): open-circuit voltage OCV(SOC) from a table, series resistance R0 and up to two RC polarization pairs, ns cells in series and np in parallel. The state of charge follows the current, SOC = SOC0 − ∫I dt/Q (Coulomb counting; it may leave 0–100 %, the OCV is then held at the table ends). The heat generation is the Joule heat I²·R0 plus the dissipation v_k²/R_k of the RC pairs plus the reversible heat −I·T·dU/dT. Wire the heat interface to a Thermal Mass (cell mass × c_p ≈ 0.045 kg × 900 J/(kg·K) per 18650 cell) and a cooling path, or switch on the self-heating model. Terminal p is the positive pole; the discharge current flows out of p. Channels: terminal voltage, current and power (discharge positive), state of charge, OCV, RC voltages, heat generation and energy, charge and energy delivered, temperature.",
+        two_pin_heat(),
+        ElBatteryParams::param_defs(),
+    ));
     v.push(ce(
         "el_pv",
         "Photovoltaic Module",
         "☀",
         "Photovoltaic cell or module (ns cells in series), single-diode model: I = I_ph − I_0·(exp((V + I·R_s)/a) − 1) − (V + I·R_s)/R_sh with a = n·ns·k·T/q, I the current delivered out of the + terminal p. The photocurrent follows the irradiance G(t) (I_ph ∝ G/1000 W/m²); I_0 and I_ph are fitted to the datasheet short-circuit current I_sc and open-circuit voltage V_oc at standard test conditions, shifted by their temperature coefficients at the cell temperature (attribute, or the node of the heat interface). With an area and absorptance given and the heat interface wired, the absorbed irradiance α·G·A minus the electrical output heats that node (a module with its mass and convection / radiation to the ambient: the NOCT behaviour). Load lines: a resistor (fixed operating point), a battery (voltage clamped by the battery) or a DC–DC converter. Channels: voltage, current, power, irradiance, energy, cell temperature.",
         two_pin_heat(),
-        vec![
-            num("isc", "Short-circuit current I_sc (STC)", "Datasheet", "A", 9.5).help("At 1000 W/m², 25 °C (≈ 9–14 A for 60–72-cell silicon modules)."),
-            num("voc", "Open-circuit voltage V_oc (STC)", "Datasheet", "V", 38.0).help("Module open-circuit voltage V_oc [V] at standard test conditions (1000 W/m², 25 °C; ≈ 36–48 V for 60–72-cell silicon modules)."),
-            num("ns", "Cells in series", "Datasheet", "-", 60.0).help("Number of photovoltaic cells connected in series within the module; sets the thermal voltage scale a = n·n_s·k·T/q."),
-            num("n_id", "Diode ideality factor n", "Datasheet", "-", 1.2).help("Single-diode ideality factor n (typically 1.0–1.5 for crystalline silicon cells); controls the knee sharpness of the I–V curve."),
-            num("rs", "Series resistance R_s (module)", "Datasheet", "Ω", 0.3).help("Lumped module series resistance R_s [Ω] (contacts, ribbons, emitter); reduces fill factor and voltage under high current."),
-            num("rsh", "Shunt resistance R_sh (module)", "Datasheet", "Ω", 300.0).help("Lumped module parallel shunt resistance R_sh [Ω] representing leakage paths across the junction."),
-            num("a_isc", "Temperature coefficient of I_sc", "Datasheet", "%/K", 0.05).help("Relative temperature coefficient of short-circuit current [%/K] (typically +0.03 to +0.06 %/K for crystalline silicon)."),
-            num("b_voc", "Temperature coefficient of V_oc", "Datasheet", "%/K", -0.3).help("Relative temperature coefficient of open-circuit voltage [%/K] (typically −0.28 to −0.35 %/K for crystalline silicon)."),
-            func("irr", "Irradiance G", "Operation", "t [s]", "W/m²", FnSpec::Const { v: 1000.0 }).help("Plane-of-array solar irradiance G(t) [W/m²]; photocurrent scales linearly with G / 1000 W/m²."),
-            num("T_cell", "Cell temperature (heat interface open)", "Operation", "°C", 25.0).help("Fixed cell operating temperature [°C] used when the heat interface is unwired (overridden by the thermal node temperature when wired)."),
-            num("area", "Area (heat to the heat interface)", "Thermal", "m²", 0.0).help("Absorbing area; 0: no heat to the heat interface (≈ 1.6 m² for a 60-cell module)."),
-            num("absorb", "Absorptance", "Thermal", "-", 0.9).help("Solar optical absorptance α ∈ [0, 1] determining absorbed thermal power α·G·A − P_elec exported to the heat interface."),
-        ],
+        ElPvParams::param_defs(),
     ));
     v.push(ce(
         "el_peltier",
@@ -418,16 +491,7 @@ pub fn defs() -> Vec<CompDef> {
         "❄",
         "Thermoelectric module (Peltier cooler, TEC, or thermoelectric generator, TEG) between the circuit and two heat interfaces. Electrically: the Seebeck voltage α·(T_h − T_c) in series with the resistance R, v(p) − v(n) = α·ΔT + R·I. Thermally, a current I into p pumps heat from the cold to the hot side: Q_c = α·I·T_c − ½·I²·R − K·ΔT is absorbed at the cold side, Q_h = α·I·T_h + ½·I²·R − K·ΔT released at the hot side (Q_h = Q_c + V·I). With a temperature difference and a load resistor it is a generator delivering α·ΔT/(R + R_load). Give α, R, K of the whole module or the datasheet maxima (I_max, V_max, ΔT_max at the rated hot side temperature): α = V_max/T_h, R = V_max·(T_h − ΔT_max)/(I_max·T_h), K = I_max·V_max·(T_h − ΔT_max)/(2·T_h·ΔT_max). Wire 'cold' to the cooled object and 'hot' to the heat sink (Thermal Masses with Convection / Coolant Flow); an open side sits at the ambient temperature of the circuit setup. Channels: voltage, current, electrical power, cooling power Q_c, heat rejected Q_h, COP, side temperatures, ΔT, Seebeck voltage.",
         vec![pin("p", Side::Left), pin("n", Side::Left), interface("cold", Domain::Heat, false, Side::Top), interface("hot", Domain::Heat, false, Side::Bottom)],
-        vec![
-            choice("spec", "Data", "Main", TEC_SPECS, TEC_SPECS[1]).help("Specify the thermoelectric module either directly by lumped (α, R, K) or from datasheet maxima (I_max, V_max, ΔT_max at T_rated)."),
-            num("alpha", "Seebeck coefficient α (module)", "Main", "V/K", 0.05).when("spec", TEC_P).help("Sum over the couples: ≈ 2·N·200 µV/K for N Bi₂Te₃ couples (127 couples: ≈ 0.05 V/K)."),
-            num("r", "Electrical resistance R (module)", "Main", "Ω", 2.0).when("spec", TEC_P).help("Total electrical series resistance R [Ω] of the thermoelectric module (generates ½·I²·R Joule heat to each side)."),
-            num("k", "Thermal conductance K (module)", "Main", "W/K", 0.5).when("spec", TEC_P).help("Internal thermal conductance K [W/K] conducting parasitic heat K·(T_h − T_c) from the hot side back to the cold side."),
-            num("i_max", "Maximum current I_max", "Main", "A", 6.0).when("spec", TEC_D).help("Datasheet of a 40 × 40 mm, 127-couple module (TEC1-12706 class): I_max ≈ 6 A, V_max ≈ 15.4 V, ΔT_max ≈ 68 K, Q_max ≈ 50–60 W at T_h = 300 K."),
-            num("v_max", "Maximum voltage V_max", "Main", "V", 15.4).when("spec", TEC_D).help("Datasheet terminal voltage V_max [V] at I_max and ΔT = ΔT_max; sets α = V_max / T_rated."),
-            num("dt_max", "Maximum temperature difference ΔT_max", "Main", "K", 68.0).when("spec", TEC_D).help("Datasheet zero-load maximum temperature difference ΔT_max [K] at I_max and hot-side temperature T_rated."),
-            num("T_rated", "Hot side temperature of the ratings", "Main", "K", 300.0).when("spec", TEC_D).help("Absolute hot-side temperature T_h [K] at which the datasheet ratings I_max, V_max, and ΔT_max were measured (typically 300 K = 27 °C)."),
-        ],
+        ElPeltierParams::param_defs(),
     ));
     v.push(ce(
         "el_voice_coil",
@@ -483,14 +547,7 @@ pub fn defs() -> Vec<CompDef> {
         "⌿",
         "Voltage-controlled switch between d and s: on (R_on) while the gate pin voltage v(g) − v(s) exceeds the threshold, otherwise off (conductance G_off). Optional anti-parallel diode.",
         vec![pin("d", Side::Left), pin("s", Side::Right), pin("g", Side::Top)],
-        vec![
-            num("r_on", "On resistance", "Main", "Ω", 1e-3).help("Closed-state drain-source resistance R_on [Ω] while v(g) − v(s) > V_th."),
-            num("g_off", "Off conductance", "Main", "S", 1e-9).help("Open-state leakage conductance G_off [S] between d and s while v(g) − v(s) ≤ V_th (default 1 nS = 1 GΩ)."),
-            num("vth", "Threshold voltage", "Main", "V", 2.5).help("Gate-source control threshold V_th [V] above which the switch closes."),
-            boolean("diode", "Anti-parallel diode", "Main", false).help("Include an anti-parallel free-wheeling diode conducting from s to d when the switch is off."),
-            num("vf", "Diode forward voltage", "Main", "V", 0.7).when("diode", &["true"]).help("Forward threshold voltage V_f [V] of the anti-parallel diode (s minus d)."),
-            num("rd", "Diode slope resistance", "Main", "Ω", 1e-3).when("diode", &["true"]).help("Differential on-state resistance r_d [Ω] of the anti-parallel diode."),
-        ],
+        ElSwitchParams::param_defs(),
     ));
     v.push(ce(
         "el_mosfet",
@@ -900,7 +957,10 @@ pub fn defs() -> Vec<CompDef> {
     // ---------------------------------------------------------------- converters
     {
         let mut p = leg_params();
-        p.push(func("duty", "Duty ratio", "Converter", "t [s]", "-", FnSpec::Const { v: 0.5 }).help("Duty ratio of the high-side switch as a function of time (0..1)."));
+        p.push(
+            func("duty", "Duty ratio", "Converter", "t [s]", "-", FnSpec::Const { v: 0.5 })
+                .help("Duty ratio of the high-side switch as a function of time (0..1)."),
+        );
         v.push(ce(
             "el_half_bridge",
             "Half Bridge",
@@ -914,7 +974,10 @@ pub fn defs() -> Vec<CompDef> {
         let mut p = leg_params();
         p.push(choice("ctrl", "Open-loop mode (without controller)", "Converter", &["Complementary legs (duty)", "Zero", SQUARE_WAVE], "Complementary legs (duty)").help("Complementary legs: bipolar PWM with the duty ratio below. Square wave (phase shift): switching model only; both legs run at 50 % duty in anti-phase, so the output is a ±V_dc square wave at the switching frequency, delayed against the common switching clock by the phase shift below (dual-active-bridge operation; every bridge in this mode shares the same clock, the carrier is a sawtooth). A dual-active-bridge controller wired to the cmd interface sets the phase shift instead."));
         p.push(func("shift", "Phase shift (square wave)", "Converter", "t [s]", "deg", FnSpec::Const { v: 0.0 }).help("Delay of the output square wave against the common switching clock as a function of time, in degrees of the switching period (180° = half a period); the power flow of a dual active bridge is positive when the bridge on the power-source side leads.").when("ctrl", &[SQUARE_WAVE]));
-        p.push(func("duty", "Duty ratio of leg A", "Converter", "t [s]", "-", FnSpec::Const { v: 0.75 }).help("Leg B uses 1 − duty (bipolar PWM): the mean output voltage is (2·duty − 1)·V_dc."));
+        p.push(
+            func("duty", "Duty ratio of leg A", "Converter", "t [s]", "-", FnSpec::Const { v: 0.75 })
+                .help("Leg B uses 1 − duty (bipolar PWM): the mean output voltage is (2·duty − 1)·V_dc."),
+        );
         v.push(ce(
             "el_hbridge",
             "H-Bridge",
@@ -928,8 +991,13 @@ pub fn defs() -> Vec<CompDef> {
         let mut p = leg_params();
         p.push(choice("modulation", "Modulation", "Converter", super::control::Modulation::NAMES, "SVPWM (min-max injection)").help("Three-phase carrier modulation strategy: SVPWM (min-max zero-sequence injection, linear up to V_dc/√3), SPWM (sinusoidal, up to V_dc/2), or DPWM (clamped leg for lower switching loss)."));
         p.push(num("vdc_nom", "Nominal DC link voltage", "Converter", "V", 540.0).help("Used by the controller until the DC link voltage is measured (and as the modulator scale if the link is not connected)."));
-        p.push(num("m", "Open-loop modulation index", "Open loop", "-", 0.5).help("Used without a controller: duty = ½ + ½·m·sin(2π·f·t − k·120°)."));
-        p.push(num("f_out", "Open-loop frequency", "Open loop", "Hz", 50.0).help("Fundamental output electrical frequency [Hz] used when no controller is wired to the cmd interface."));
+        p.push(
+            num("m", "Open-loop modulation index", "Open loop", "-", 0.5)
+                .help("Used without a controller: duty = ½ + ½·m·sin(2π·f·t − k·120°)."),
+        );
+        p.push(num("f_out", "Open-loop frequency", "Open loop", "Hz", 50.0).help(
+            "Fundamental output electrical frequency [Hz] used when no controller is wired to the cmd interface.",
+        ));
         v.push(ce(
             "el_inverter3",
             "Three-Phase Inverter",
@@ -985,10 +1053,18 @@ pub fn defs() -> Vec<CompDef> {
     }
     {
         let mut p = vec![
-            choice("preset", "Machine data", "Main", DCM_PRESETS, "24 V / 100 W permanent magnet (generic)").help("Built-in generic permanent-magnet DC motor preset, or Custom to enter R_a, L_a, and k directly."),
-            num("ra", "Armature resistance R_a", "Main", "Ω", 1.0).when("preset", &["Custom"]).help("Armature winding plus brush resistance R_a [Ω] at T_ref (stall current at voltage V is V / R_a)."),
-            num("la", "Armature inductance L_a", "Main", "H", 2e-3).when("preset", &["Custom"]).help("Armature winding inductance L_a [H] setting the electrical time constant τ_e = L_a / R_a."),
-            num("k", "Torque / back-EMF constant", "Main", "N·m/A", 0.1).when("preset", &["Custom"]).help("k = torque per ampere = back-EMF per rad/s (flux constant)."),
+            choice("preset", "Machine data", "Main", DCM_PRESETS, "24 V / 100 W permanent magnet (generic)").help(
+                "Built-in generic permanent-magnet DC motor preset, or Custom to enter R_a, L_a, and k directly.",
+            ),
+            num("ra", "Armature resistance R_a", "Main", "Ω", 1.0).when("preset", &["Custom"]).help(
+                "Armature winding plus brush resistance R_a [Ω] at T_ref (stall current at voltage V is V / R_a).",
+            ),
+            num("la", "Armature inductance L_a", "Main", "H", 2e-3)
+                .when("preset", &["Custom"])
+                .help("Armature winding inductance L_a [H] setting the electrical time constant τ_e = L_a / R_a."),
+            num("k", "Torque / back-EMF constant", "Main", "N·m/A", 0.1)
+                .when("preset", &["Custom"])
+                .help("k = torque per ampere = back-EMF per rad/s (flux constant)."),
         ];
         p.extend(mech_params(DCM_PRESETS, "j"));
         p.extend(heat_params(60.0, 1.5, 0.0039));
@@ -1008,20 +1084,7 @@ pub fn defs() -> Vec<CompDef> {
         "FOC",
         "Field-oriented control (FOC) of a permanent-magnet synchronous machine (PMSM): speed PI → torque → current references (id = 0 or MTPA, optional field weakening) → dq current PI controllers with decoupling and voltage limitation → space-vector PWM (SVPWM) duty ratios. Wire 'meas' to the PMSM's sense interface and 'cmd' to a three-phase inverter. Gains follow from the bandwidths and the machine data (internal-model design).",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
-        vec![
-            choice("mode", "Control mode", "Main", &["Speed", "Torque"], "Speed").help("Speed: outer speed PI loop tracks ref [rpm] via torque/current commands. Torque: bypasses speed loop and tracks ref [N·m] directly."),
-            func("ref", "Reference (speed in rpm, or torque in N·m)", "Main", "t [s]", "rpm / N·m", FnSpec::Step { t0: 0.02, y0: 0.0, t1: 0.03, y1: 1000.0 }).help("Time-varying setpoint tracked by the controller: rotor speed [rpm] in Speed mode or electromagnetic torque [N·m] in Torque mode."),
-            func("enable", "Drive enable", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }).help("1 = running, 0 = torque off: the current loops hold zero current and the speed loop is reset (e.g. after a holding brake has engaged). Default: always on."),
-            num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 300.0).help("Bandwidth of the dq current loops (internal-model design: k_p = 2π·α_c·L, integral gain cancelling the stator pole R/L): the closed current loop is first order with the time constant 1/(2π·α_c) while the voltage is not limited. Keep it below about a tenth of the sampling frequency."),
-            num("alpha_s", "Speed loop bandwidth", "Gains", "Hz", 10.0).help("Speed PI k_p = 2·(2π·α_s)·J_est, k_i = (2π·α_s)²·J_est: a double closed-loop pole at 2π·α_s when J_est is the true inertia. Keep it well below the current loop bandwidth."),
-            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Inertia used for the speed controller gains: the total inertia the motor accelerates, rotor plus load (a load behind a gear counts with the square of the speed ratio). 0 takes the machine's rotor inertia attribute, which is right only for the built-in mechanics: with the machine's shaft interface wired that attribute is not part of the dynamics, and the model check warns. An estimate r times the true inertia gives ζ = √r (r > 1 slower and over-damped, r < 1 faster and oscillatory)."),
-            num("i_max", "Current limit (amplitude)", "Limits", "A", 10.0).help("Largest amplitude of the dq current vector (peak phase current). The torque reference is limited to the torque of i_max on the MTPA curve (or at the fixed d current); the channel 'current limited' shows when the limit acts."),
-            boolean("mtpa", "MTPA (salient machine)", "Limits", true).help("Maximum torque per ampere: the d current of a salient machine (L_d ≠ L_q) is chosen for the least current at the requested torque. Off: the fixed d-axis current reference below, with the q current set for the torque including the reluctance torque of that d current."),
-            boolean("fw", "Field weakening", "Limits", false).help("Above base speed the d current is lowered so that the steady-state stator voltage of the requested torque stays at 95 % of the voltage limit (the rest is headroom for the current loops), with the q current recomputed so that the torque is kept. The d current is found from the machine's steady-state voltage equation at every sample (plus a slow integral trim on the commanded voltage) and is bounded by −i_max and by the maximum-torque-per-voltage (MTPV) point; beyond that the q current is reduced (MTPV operation, shown as voltage limited). The drive then follows the voltage / current-limit envelope at 0.95·v_max; the speed loop has no steady-state error wherever the reference speed can be reached. 'id field weakening' is the weakening share of the d current."),
-            num("id_ref", "d-axis current reference", "Limits", "A", 0.0).when("mtpa", &["false"]).help("Fixed d-axis current command i_d* [A] when MTPA is off (0 for surface-magnet PMSM; negative values weaken air-gap flux)."),
-            num("k_u", "Voltage utilization", "Limits", "-", 0.95).help("Voltage limit of the current controllers as a share of the linear range of the modulator: v_max = k_u·V_dc/√3 (SVPWM, DPWM) or k_u·V_dc/2 (SPWM), with the measured DC link voltage. 'modulation index' is |v|/(V_dc/√3); 'voltage demand / limit' is the largest |v_unlimited|/v_max over each output interval (≥ 1: limited), 'voltage limited' the 0/1 flag of the same interval."),
-            num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0).help("Discrete controller sampling period t_s [s]; 0 synchronizes automatically to one PWM period (1/f_sw) of the connected inverter."),
-        ],
+        ElFocParams::param_defs(),
     ));
     v.push(ce(
         "el_vhz",
@@ -1029,15 +1092,7 @@ pub fn defs() -> Vec<CompDef> {
         "V/f",
         "Open-loop scalar control of an AC machine. The stator frequency follows a reference with a ramp limit. The voltage amplitude is proportional to the frequency (with a low-speed boost) up to the rated voltage. Wire 'cmd' to a three-phase inverter; 'meas' is optional.",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
-        vec![
-            num("v_rated", "Rated line-to-line voltage (RMS)", "Main", "V", 400.0).help("Rated line-to-line RMS stator voltage [V] reached at f_rated; sets the nominal V/Hz slope and upper voltage clamp."),
-            num("f_rated", "Rated frequency", "Main", "Hz", 50.0).help("Base/rated electrical frequency [Hz] at which the commanded voltage reaches v_rated (field weakens above f_rated)."),
-            num("v_boost", "Boost voltage at 0 Hz (peak phase)", "Main", "V", 15.0).help("Low-frequency peak phase voltage boost [V] added at 0 Hz to overcome stator I·R_s drop and preserve starting torque."),
-            func("f_ref", "Frequency reference", "Main", "t [s]", "Hz", FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.01, y1: 50.0 }).help("Target electrical stator frequency f_ref(t) [Hz] before applying the frequency ramp limit."),
-            func("enable", "Drive enable", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }).help("1 = running, 0 = output off: zero voltage and frequency (the frequency ramp starts from zero again when the drive is enabled); there is no current loop, so a machine that is still turning is braked by its own back-EMF through the zero-voltage inverter. Default: always on."),
-            num("ramp", "Frequency ramp limit", "Main", "Hz/s", 50.0).help("Largest rate of change of the stator frequency (0 = no limit). Channels 'modulation index' (|v|/(V_dc/√3)) 'voltage demand / limit' (|v|/linear range of the modulator, ≥ 1: overmodulated) and the 0/1 flag 'voltage limited' show whether the DC link carries the V/Hz voltage."),
-            num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0).help("Controller update interval t_s [s]; 0 synchronizes to one PWM period (1/f_sw) of the connected inverter."),
-        ],
+        ElVhzParams::param_defs(),
     ));
     v.push(ce(
         "el_dc_ctrl",
@@ -1045,15 +1100,7 @@ pub fn defs() -> Vec<CompDef> {
         "PI",
         "Cascaded speed PI → current PI controller of a DC machine behind an H-bridge. Wire 'meas' to the DC motor's sense interface and 'cmd' to the H-bridge.",
         vec![sig("meas", Side::Left), sig("cmd", Side::Right)],
-        vec![
-            func("ref", "Speed reference", "Main", "t [s]", "rpm", FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.06, y1: 1000.0 }).help("Target mechanical rotor speed [rpm] tracked by the outer speed PI controller."),
-            func("enable", "Drive enable", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }).help("1 = running, 0 = torque off: the current loop holds zero current and the speed loop is reset. Default: always on."),
-            num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 400.0).help("Armature current loop (internal-model design, k_p = 2π·α_c·L_a, back-EMF fed forward): first order with the time constant 1/(2π·α_c) while the armature voltage is within ±V_dc."),
-            num("alpha_s", "Speed loop bandwidth", "Gains", "Hz", 15.0).help("Speed PI k_p = 2·(2π·α_s)·J_est/k, k_i = (2π·α_s)²·J_est/k: a double closed-loop pole at 2π·α_s when J_est is the true inertia."),
-            num("j_est", "Total inertia estimate (0 = motor inertia)", "Gains", "kg·m²", 0.0).help("Total inertia the motor accelerates, rotor plus load (a load behind a gear counts with the square of the speed ratio). 0 takes the motor's rotor inertia attribute, which is right only for the built-in mechanics: with the shaft interface wired the model check warns. An estimate r times the true inertia gives ζ = √r."),
-            num("i_max", "Current limit", "Limits", "A", 5.0).help("Limit of the armature current reference. Channels: 'modulation index' |u|/V_dc, 'voltage demand / limit' (largest |u_unlimited|/V_dc over each output interval, ≥ 1: limited), 'current limited' and 'voltage limited' (0/1 flags)."),
-            num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0).help("Discrete controller sampling period t_s [s]; 0 synchronizes automatically to one PWM period (1/f_sw) of the connected H-bridge."),
-        ],
+        ElDcCtrlParams::param_defs(),
     ));
     v.push(ce(
         "el_afe_ctrl",
@@ -1061,20 +1108,7 @@ pub fn defs() -> Vec<CompDef> {
         "AFE",
         "Voltage-oriented control of a grid-connected three-phase PWM rectifier (active front end). The controller has three stages:\n• a synchronous-frame phase-locked loop (PLL) on the sensed grid voltages (pins a, b, c against the neutral pin n; n open = ground)\n• a DC link voltage PI loop whose output is the d-axis current reference (power-balance linearised, so the gains do not depend on the operating point)\n• dq current PI loops with grid-voltage feed-forward and decoupling, followed by space-vector PWM (SVPWM)\nIt measures the converter currents in the legs of the converter. Wire 'cmd' to the three-phase inverter, whose AC side feeds the grid through the boost inductors. Positive d current takes active power from the grid into the DC link. Gains follow from the bandwidths and the filter inductance (internal-model design).",
         vec![pin("a", Side::Top), pin("b", Side::Top), pin("c", Side::Top), pin("n", Side::Top), sig("cmd", Side::Right)],
-        vec![
-            func("ref", "DC link voltage reference", "Main", "t [s]", "V", FnSpec::Const { v: 800.0 }).help("Target DC-link bus voltage V_dc* [V] regulated by the outer voltage PI loop (must exceed the grid peak line-to-line voltage for boost control)."),
-            num("iq_ref", "Reactive current reference (q axis)", "Main", "A", 0.0).help("Amplitude of the reactive current: 0 for unity power factor; positive values draw leading (capacitive) current from the grid: the converter then delivers reactive power to the grid (channel 'reactive power' = −1.5·e_d·i_q, negative) and negative values draw lagging (inductive) current."),
-            num("l", "Filter inductance L", "Plant data", "H", 1e-3).help("Series inductance between grid and converter per phase (used for the current-loop gains and the decoupling)."),
-            num("r", "Filter resistance R", "Plant data", "Ω", 0.01).help("Per-phase series resistance R [Ω] of the grid boost inductor used in the internal-model current loop design."),
-            num("c_dc", "DC link capacitance estimate", "Plant data", "F", 2e-3).help("Used for the gains of the DC link voltage loop."),
-            num("f_grid", "Nominal grid frequency", "Plant data", "Hz", 60.0).help("Feed-forward frequency of the PLL."),
-            num("alpha_c", "Current loop bandwidth", "Gains", "Hz", 400.0).help("dq current loops: k_p = 2π·α_c·L, k_i = (2π·α_c)²·L/4 (closed loop: a double pole at π·α_c, −3 dB near 1.25·α_c, 13.5 % overshoot on a reference step; the reference from the DC voltage loop is smooth). The converter voltage is limited to k_u·V_dc/√3; 'voltage demand / limit' shows the largest demand per limit, 'voltage limited' the 0/1 flag."),
-            num("alpha_v", "DC voltage loop bandwidth", "Gains", "Hz", 25.0).help("Closed-loop bandwidth α_v [Hz] of the outer DC-link voltage PI controller; keep well below α_c and the 2×f_grid ripple frequency."),
-            num("pll_bw", "PLL bandwidth", "Gains", "Hz", 30.0).help("Closed-loop bandwidth [Hz] of the synchronous-reference-frame phase-locked loop tracking the grid voltage angle."),
-            num("i_max", "Current limit (amplitude)", "Limits", "A", 130.0).help("Maximum peak phase current amplitude [A] limiting the dq current vector reference (sets the 'current limited' flag when active)."),
-            num("k_u", "Voltage utilization", "Limits", "-", 0.95).help("Maximum fraction of the linear modulator range (v_max = k_u·V_dc/√3 for SVPWM) allowed for the commanded AC voltage vector."),
-            num("ts", "Sampling time (0 = PWM period)", "Timing", "s", 0.0).help("Discrete controller sampling period t_s [s]; 0 synchronizes to one PWM period (1/f_sw) of the connected three-phase inverter."),
-        ],
+        ElAfeCtrlParams::param_defs(),
     ));
     v.push(ce(
         "el_dab_ctrl",
@@ -1082,19 +1116,17 @@ pub fn defs() -> Vec<CompDef> {
         "DAB",
         "Single-phase-shift controller of a dual active bridge DC-DC converter. An output voltage PI loop (DC voltage of the secondary bridge, wired to 'cmd') gives the output current command, limited to ±i_max. The power-transfer law I₂ = n·V₁·D·(1 − D)/(2·f·L), with the measured primary link voltage V₁, turns that command into the phase shift D (fraction of a half period). The secondary bridge lags the primary bridge (wired to 'pri') by D. The phase shift is limited to d_max, and its change per sampling period is limited too. Both bridges are H-Bridges in the switching model: the secondary one takes the phase from this controller, and the primary one is the reference clock.",
         vec![sig("pri", Side::Left), sig("cmd", Side::Right)],
-        vec![
-            func("ref", "Output voltage reference", "Main", "t [s]", "V", FnSpec::Const { v: 800.0 }).help("Target secondary DC bus voltage V_2* [V] regulated by the output voltage PI loop."),
-            num("lk", "Series inductance L", "Plant data", "H", 50e-6).help("Total series (leakage + added) inductance of the transformer branch, referred to the primary winding."),
-            num("ratio", "Turns ratio N1/N2", "Plant data", "-", 0.8).help("Primary-to-secondary transformer turns ratio n = N_1/N_2 used in the power-transfer inversion I_2 = n·V_1·D·(1 − D)/(2·f·L)."),
-            num("c_out", "Output capacitance estimate", "Plant data", "F", 1e-3).help("Used for the gains of the output voltage loop."),
-            num("alpha_v", "Voltage loop bandwidth", "Gains", "Hz", 100.0).help("Bandwidth of the output voltage loop for an integrating plant (the output capacitor); a stiff battery load makes the closed loop slower."),
-            num("i_max", "Output current limit", "Limits", "A", 80.0).help("Symmetric limit ±i_max [A] on the commanded secondary output current before mapping to phase shift D."),
-            num("d_max", "Maximum phase shift D", "Limits", "-", 0.45).help("Fraction of a half period (0.5 = 90° of the fundamental, the maximum power point)."),
-            num("ts", "Sampling time (0 = switching period)", "Timing", "s", 0.0).help("Discrete controller sampling period t_s [s]; 0 synchronizes to one switching period (1/f_sw) of the connected H-bridge."),
-        ],
+        ElDabCtrlParams::param_defs(),
     ));
     // ---------------------------------------------------------------- probes, setup
-    v.push(ce("el_voltmeter", "Voltmeter", "V", "Measures v(p) − v(n); with n unconnected, relative to ground. Channels: voltage, running RMS and mean value.", two_pin(), vec![]));
+    v.push(ce(
+        "el_voltmeter",
+        "Voltmeter",
+        "V",
+        "Measures v(p) − v(n); with n unconnected, relative to ground. Channels: voltage, running RMS and mean value.",
+        two_pin(),
+        vec![],
+    ));
     v.push(ce("el_ammeter", "Ammeter", "A", "Series current meter (0 V source) between its pins; the current is positive from p to n. Channels: current, running RMS / mean, power v(p)·i with respect to ground, average power, energy.", two_pin(), vec![]));
     v.push(ce(
         "el_zprobe",
@@ -1110,24 +1142,60 @@ pub fn defs() -> Vec<CompDef> {
 /// Usage notes of a circuit component kind (component documentation).
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        "el_ground" => "Electrical connections: interfaces wired together form a node; the node connected to an Electrical Ground is the 0 V reference. Pins of the same node are shorted. All voltage channels refer to ground.",
-        "el_piezo" => "Piezo stack actuator: the clamped capacitance C₀ between p and n and an ideal transformer (n = F_block/V_nom) into a mass–damper–spring loop (force–voltage analogy). Channels: the voltage and current of C₀ (the terminal current is this plus the motional current n·ẋ of the transformer), stack stroke, velocity and elastic force, load-spring force. Wire 'act' to the 'act' interface of a hydraulic Injector Nozzle (needle drive 'Piezo stack (act interface)'): the stack stroke drives the needle and the needle force loads the stack, exchanged once per study step. Resolve the mechanical resonance f₀ = √(k/m)/2π with the circuit step (about 20 steps per period). With the Bouc–Wen hysteresis on, the hysteretic displacement h is advanced over the voltage change of every study step and acts as a force k·h over the next one; the static stroke is x = d·V − h.",
-        "el_resistor" | "el_capacitor" | "el_inductor" => "Passive two-terminal element. Channels: voltage (p − n), current (p → n), power / energy. With the self-heating model on, resistors and inductors also give their temperature and (winding) resistance, and the metrics list the average heat dissipation and the peak temperature.",
-        "el_vsource" | "el_isource" | "el_pwm" => "Sources use the passive sign convention for their channels: 'current' is the current delivered into the circuit. In the Steady State study the AC magnitude and phase attributes define the small-signal excitation.",
-        "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => "Power semiconductors are piecewise-linear: gate edges of PWM converters are landed on exactly, diode and transistor commutations are located inside the step (the step is repeated up to the crossing), and every other on / off decision is iterated until it is consistent with the circuit solution. After a switching event the circuit is restarted with a second-order, L-stable TR-BDF2 step (no numerical ringing, almost no numerical loss).\n\nLosses:\n• conduction loss from the on-state voltage and current\n• switching energies E_on, E_off (transistor) and E_rr (diode recovery), scaled with current, blocking voltage and junction temperature and evaluated at the switching events\nThe average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters.\n\nWire the heat interface to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) and the case sits at that temperature. The junction is then the case plus the junction → case Foster stages, and the losses flow into the heat sink.",
-        "el_pmsm" | "el_induction" | "el_dc_motor" => "Electro-mechanical coupling: wire the shaft interface to a Shaft (or a power-train element). The circuit is advanced in sub-steps within each step of the Run Setup. The motor torque (mean over the step) is applied to the shaft, and the shaft speed is read back with one step of lag. A pure circuit model without mechanical parts runs with the built-in rotor mechanics.\n\nRotor mechanics: with the shaft interface unconnected (or wired to ground only), the built-in mechanics J·dω/dt = T_e − b·ω − T_load − k_fan·ω·|ω| apply with the attributes of the Mechanics group. With the shaft interface wired to a Shaft line, the machine turns with that shaft and the Mechanics attributes (rotor inertia, friction, load torque, fan load, initial speed) are not used: the rotor inertia belongs on the Shaft wired to the machine, loads and friction are components on the shaft line. The same holds for the voice coil (moving mass, suspension) in the transient run.\n\nWith the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup), and the winding resistance follows the temperature. Channels: winding temperature (°C) and resistance.\n\nThe Chrono coupling is staggered, one exchange per Run Setup step: the machines are re-synchronized with the shaft angle and speed at the start of every step, and the torque is the mean over the step at the extrapolated speed. The electromagnetic damping of a voltage-fed machine (back-EMF: k²/R_a of a DC motor, (Bl)²/R_e of a voice coil, 1.5·p²·ψ²/R_r of an induction machine on a V/Hz drive or sine sources) is also given to Chrono implicitly as a damper on the shaft, with the explicit torque corrected by the same amount, so that a stiff motor on a light shaft stays stable at any step when the estimate reaches two thirds of the true damping (transient runs with the direct solvers; drive-controlled and current-fed machines have no such damping; a series impedance in the supply lowers the true damping below the estimate). With the iterative rigid-body solvers (BB, APGD, PSOR) the exchange stays explicit and needs a step below the electromechanical time constant (DC motor on a voltage source: J·R_a/k²); the model check warns.\n\nIn the AC sweep (Steady State study) three-phase machines are open terminals and a DC motor is its armature R_a + jωL_a (locked rotor, no back-EMF); the DC operating point (Static study) applies the stall torque k·i (DC motor) to a connected shaft.",
-        "el_thermostat" => "Thermostat: a two-valued resistance (R_on / R_off) switched by the temperature of the node wired to its heat interface, with a hysteresis band. The node temperature is exchanged once per Run Setup step, so the band T_upper − T_lower should be larger than the temperature change of one step. A heater on a Thermal Mass behind an 'Opens on rising temperature' thermostat cycles between the two temperatures; its duty ratio is the heat loss at the mean temperature divided by the heater power. Channels: contacts closed (1/0), switching operations, sensed temperature (°C).",
-        "el_battery" => "Battery equivalent circuit: v = n_s·OCV(SOC) − R0·I − Σ v_k (I discharge positive), dv_k/dt = (R_k·I − v_k)/(R_k·C_k). The RC voltages are integrated exactly for the current of each circuit step, the state of charge by Coulomb counting. Heat: I²·R0 + Σ v_k²/R_k − I·T·dU/dT (per cell × n_s). Wired to a thermal network, the heat goes to that node and the series resistance follows its temperature through α. For thermal runaway studies, wire an Exothermic Reaction (th_reaction, SEI decomposition) to the same node.",
-        "el_peltier" => "Thermoelectric module: electrically α·(T_h − T_c) + R·I between p and n; the heat flows Q_c = α·I·T_c − ½·I²·R − K·ΔT (absorbed at the cold side) and Q_h = α·I·T_h + ½·I²·R − K·ΔT (released at the hot side) use the side temperatures of the start of each Run Setup step (Peltier and Joule heat as heat sources of the nodes, the conductance K as a heat path between them). Cooling performance at a given current: maximum ΔT = Z·T_c²/2 with Z = α²/(R·K) at the optimum current α·T_c/R. Generator mode: open-circuit voltage α·ΔT, matched-load power (α·ΔT)²/(4R).",
-        "el_pv" => "Photovoltaic module: the single-diode equation is solved for the current inside the device at every Newton iteration of the circuit; I_0 = (I_sc − V_oc/R_sh)/(exp(V_oc/a) − 1) and I_ph = I_sc·(1 + R_s/R_sh) + I_0·(exp(I_sc·R_s/a) − 1) reproduce I_sc and V_oc exactly at standard test conditions. The maximum power point and the fill factor follow from the curve; a directly coupled battery fixes the voltage (no MPP tracking). Wire the heat interface to a Thermal Mass with Convection / Radiation and give the area for the cell temperature to follow the irradiance.",
-        "el_voice_coil" => "Moving-coil transducer: the DC machine equations with translational mechanics (force factor Bl in place of the torque constant). Without the shaft interface the built-in mechanics M_ms·ẍ = Bl·i − R_ms·ẋ − K_ms·x − F_ext applies; with the shaft interface wired the Shaft (as a translational coordinate, e.g. through a Shaft–Body Translation) moves the coil. Wire the optional 'housing' interface to a 3D body so the reaction force −Bl·i acts on the magnet housing along 'housing_axis' (and back-EMF uses the relative velocity). The AC sweep (Steady State study) includes the motional impedance Bl²/(R_ms + jωM_ms + K_ms/jω) of the built-in mechanics, so an Impedance Probe across the coil gives the loudspeaker impedance curve (peak R_e + Bl²/R_ms at f_s).",
-        "el_afe_ctrl" | "el_dab_ctrl" => "Converter controllers are sampled-data blocks: at every sampling instant they read the DC link voltages, the sensed grid voltages or converter leg currents and update the duty ratios (active front end) or the phase shift of the secondary bridge (dual active bridge) held for the next period. The converters must use the switching model. Wire 'cmd' to the controlled converter.\n\nLimits: the active front end has the channels 'modulation index' (|v|/(V_dc/√3)), 'voltage demand / limit' (largest |v_unlimited|/v_max over each output interval, ≥ 1: the converter voltage was limited), 'current limited' and 'voltage limited' (0/1 flags of the interval); the dual active bridge has 'phase shift demand / limit' (largest requested share of the maximum power transfer, ≥ 1: limited by d_max, the slew limit or D = ½), 'current limited' and 'phase shift limited' (flags). The integrators of the outer loops stop while the limited inner quantity falls short of the demand, so they do not wind up. A run-log note lists every controller that was limited for more than 1 % of the run.",
-        "el_foc" | "el_vhz" | "el_dc_ctrl" => "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios, which are applied from that instant and held over the next period (no computation delay; the FOC rotates its voltage with the rotor angle in the middle of that period). The FOC limits the voltage to the linear range of the modulator: V_dc/√3 (SVPWM, DPWM) or V_dc/2 (SPWM). Wire 'meas' to the machine's sense interface and 'cmd' to the converter.\n\nLimits (channels appended after the control signals): 'modulation index' |v|/(V_dc/√3) (DC drive: |u|/V_dc); 'voltage demand / limit', the largest ratio of the unlimited voltage command to the voltage limit over each output interval (≥ 1: the voltage was limited, even for a few samples); the 0/1 flags 'voltage limited' and 'current limited' of the interval; for the FOC also 'realizable torque', the torque the limited current and voltage can deliver (next to the requested 'torque reference' in torque mode), and 'id field weakening'. The metrics give the share of the run at each limit, and the run log notes every drive limited for more than 1 % of the run.\n\nInertia: with the machine's shaft interface wired, the machine's own inertia attribute is not part of the dynamics (the Shaft line is); set 'Total inertia estimate' of a speed controller to the inertia of that line.",
-        "el_nmos" | "el_pmos" => "4-terminal compact EKV v2.6 MOSFET (d, g, s, b) with smooth weak/moderate/strong inversion, DIBL, velocity saturation, Ward–Dutton charge conservation, overlap capacitances, and body diodes.",
-        "el_npn" | "el_pnp" => "Gummel–Poon / Ebers–Moll BJT (c, b, e) with transport currents, Early/Kirk effects, ohmic terminal resistances, depletion and transit charges, and temperature scaling.",
-        "el_opamp" | "el_comparator" | "el_schmitt" => "Behavioral analog IC macromodels with finite bandwidth/slew rate (op-amp) or hysteresis (comparator, Schmitt trigger) and supply rail coupling.",
-        "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac" => "Behavioral digital and mixed-signal cells with rail-referenced thresholds, propagation delays, and timing violation monitoring.",
-        "el_saturable_inductor" | "el_solenoid" => "Circuit-native nonlinear saturable magnetics with B–H / ψ(i) / 2D LUT saturation, Steinmetz/eddy core losses, and co-energy force.",
+        "el_ground" => {
+            "Electrical connections: interfaces wired together form a node; the node connected to an Electrical Ground is the 0 V reference. Pins of the same node are shorted. All voltage channels refer to ground."
+        }
+        "el_piezo" => {
+            "Piezo stack actuator: the clamped capacitance C₀ between p and n and an ideal transformer (n = F_block/V_nom) into a mass–damper–spring loop (force–voltage analogy). Channels: the voltage and current of C₀ (the terminal current is this plus the motional current n·ẋ of the transformer), stack stroke, velocity and elastic force, load-spring force. Wire 'act' to the 'act' interface of a hydraulic Injector Nozzle (needle drive 'Piezo stack (act interface)'): the stack stroke drives the needle and the needle force loads the stack, exchanged once per study step. Resolve the mechanical resonance f₀ = √(k/m)/2π with the circuit step (about 20 steps per period). With the Bouc–Wen hysteresis on, the hysteretic displacement h is advanced over the voltage change of every study step and acts as a force k·h over the next one; the static stroke is x = d·V − h."
+        }
+        "el_resistor" | "el_capacitor" | "el_inductor" => {
+            "Passive two-terminal element. Channels: voltage (p − n), current (p → n), power / energy. With the self-heating model on, resistors and inductors also give their temperature and (winding) resistance, and the metrics list the average heat dissipation and the peak temperature."
+        }
+        "el_vsource" | "el_isource" | "el_pwm" => {
+            "Sources use the passive sign convention for their channels: 'current' is the current delivered into the circuit. In the Steady State study the AC magnitude and phase attributes define the small-signal excitation."
+        }
+        "el_mosfet" | "el_igbt" | "el_diode" | "el_half_bridge" | "el_hbridge" | "el_inverter3" => {
+            "Power semiconductors are piecewise-linear: gate edges of PWM converters are landed on exactly, diode and transistor commutations are located inside the step (the step is repeated up to the crossing), and every other on / off decision is iterated until it is consistent with the circuit solution. After a switching event the circuit is restarted with a second-order, L-stable TR-BDF2 step (no numerical ringing, almost no numerical loss).\n\nLosses:\n• conduction loss from the on-state voltage and current\n• switching energies E_on, E_off (transistor) and E_rr (diode recovery), scaled with current, blocking voltage and junction temperature and evaluated at the switching events\nThe average loss channels are totals over the run divided by the elapsed time. The Foster network turns the losses into a junction temperature that feeds back on the on-state parameters.\n\nWire the heat interface to a heat sink (Heat Transfer components or a painted surface of a thermal FE part) and the case sits at that temperature. The junction is then the case plus the junction → case Foster stages, and the losses flow into the heat sink."
+        }
+        "el_pmsm" | "el_induction" | "el_dc_motor" => {
+            "Electro-mechanical coupling: wire the shaft interface to a Shaft (or a power-train element). The circuit is advanced in sub-steps within each step of the Run Setup. The motor torque (mean over the step) is applied to the shaft, and the shaft speed is read back with one step of lag. A pure circuit model without mechanical parts runs with the built-in rotor mechanics.\n\nRotor mechanics: with the shaft interface unconnected (or wired to ground only), the built-in mechanics J·dω/dt = T_e − b·ω − T_load − k_fan·ω·|ω| apply with the attributes of the Mechanics group. With the shaft interface wired to a Shaft line, the machine turns with that shaft and the Mechanics attributes (rotor inertia, friction, load torque, fan load, initial speed) are not used: the rotor inertia belongs on the Shaft wired to the machine, loads and friction are components on the shaft line. The same holds for the voice coil (moving mass, suspension) in the transient run.\n\nWith the self-heating model on, the copper loss (R·i²) heats the winding (lumped thermal mass and thermal resistance to the ambient of the Run Setup), and the winding resistance follows the temperature. Channels: winding temperature (°C) and resistance.\n\nThe Chrono coupling is staggered, one exchange per Run Setup step: the machines are re-synchronized with the shaft angle and speed at the start of every step, and the torque is the mean over the step at the extrapolated speed. The electromagnetic damping of a voltage-fed machine (back-EMF: k²/R_a of a DC motor, (Bl)²/R_e of a voice coil, 1.5·p²·ψ²/R_r of an induction machine on a V/Hz drive or sine sources) is also given to Chrono implicitly as a damper on the shaft, with the explicit torque corrected by the same amount, so that a stiff motor on a light shaft stays stable at any step when the estimate reaches two thirds of the true damping (transient runs with the direct solvers; drive-controlled and current-fed machines have no such damping; a series impedance in the supply lowers the true damping below the estimate). With the iterative rigid-body solvers (BB, APGD, PSOR) the exchange stays explicit and needs a step below the electromechanical time constant (DC motor on a voltage source: J·R_a/k²); the model check warns.\n\nIn the AC sweep (Steady State study) three-phase machines are open terminals and a DC motor is its armature R_a + jωL_a (locked rotor, no back-EMF); the DC operating point (Static study) applies the stall torque k·i (DC motor) to a connected shaft."
+        }
+        "el_thermostat" => {
+            "Thermostat: a two-valued resistance (R_on / R_off) switched by the temperature of the node wired to its heat interface, with a hysteresis band. The node temperature is exchanged once per Run Setup step, so the band T_upper − T_lower should be larger than the temperature change of one step. A heater on a Thermal Mass behind an 'Opens on rising temperature' thermostat cycles between the two temperatures; its duty ratio is the heat loss at the mean temperature divided by the heater power. Channels: contacts closed (1/0), switching operations, sensed temperature (°C)."
+        }
+        "el_battery" => {
+            "Battery equivalent circuit: v = n_s·OCV(SOC) − R0·I − Σ v_k (I discharge positive), dv_k/dt = (R_k·I − v_k)/(R_k·C_k). The RC voltages are integrated exactly for the current of each circuit step, the state of charge by Coulomb counting. Heat: I²·R0 + Σ v_k²/R_k − I·T·dU/dT (per cell × n_s). Wired to a thermal network, the heat goes to that node and the series resistance follows its temperature through α. For thermal runaway studies, wire an Exothermic Reaction (th_reaction, SEI decomposition) to the same node."
+        }
+        "el_peltier" => {
+            "Thermoelectric module: electrically α·(T_h − T_c) + R·I between p and n; the heat flows Q_c = α·I·T_c − ½·I²·R − K·ΔT (absorbed at the cold side) and Q_h = α·I·T_h + ½·I²·R − K·ΔT (released at the hot side) use the side temperatures of the start of each Run Setup step (Peltier and Joule heat as heat sources of the nodes, the conductance K as a heat path between them). Cooling performance at a given current: maximum ΔT = Z·T_c²/2 with Z = α²/(R·K) at the optimum current α·T_c/R. Generator mode: open-circuit voltage α·ΔT, matched-load power (α·ΔT)²/(4R)."
+        }
+        "el_pv" => {
+            "Photovoltaic module: the single-diode equation is solved for the current inside the device at every Newton iteration of the circuit; I_0 = (I_sc − V_oc/R_sh)/(exp(V_oc/a) − 1) and I_ph = I_sc·(1 + R_s/R_sh) + I_0·(exp(I_sc·R_s/a) − 1) reproduce I_sc and V_oc exactly at standard test conditions. The maximum power point and the fill factor follow from the curve; a directly coupled battery fixes the voltage (no MPP tracking). Wire the heat interface to a Thermal Mass with Convection / Radiation and give the area for the cell temperature to follow the irradiance."
+        }
+        "el_voice_coil" => {
+            "Moving-coil transducer: the DC machine equations with translational mechanics (force factor Bl in place of the torque constant). Without the shaft interface the built-in mechanics M_ms·ẍ = Bl·i − R_ms·ẋ − K_ms·x − F_ext applies; with the shaft interface wired the Shaft (as a translational coordinate, e.g. through a Shaft–Body Translation) moves the coil. Wire the optional 'housing' interface to a 3D body so the reaction force −Bl·i acts on the magnet housing along 'housing_axis' (and back-EMF uses the relative velocity). The AC sweep (Steady State study) includes the motional impedance Bl²/(R_ms + jωM_ms + K_ms/jω) of the built-in mechanics, so an Impedance Probe across the coil gives the loudspeaker impedance curve (peak R_e + Bl²/R_ms at f_s)."
+        }
+        "el_afe_ctrl" | "el_dab_ctrl" => {
+            "Converter controllers are sampled-data blocks: at every sampling instant they read the DC link voltages, the sensed grid voltages or converter leg currents and update the duty ratios (active front end) or the phase shift of the secondary bridge (dual active bridge) held for the next period. The converters must use the switching model. Wire 'cmd' to the controlled converter.\n\nLimits: the active front end has the channels 'modulation index' (|v|/(V_dc/√3)), 'voltage demand / limit' (largest |v_unlimited|/v_max over each output interval, ≥ 1: the converter voltage was limited), 'current limited' and 'voltage limited' (0/1 flags of the interval); the dual active bridge has 'phase shift demand / limit' (largest requested share of the maximum power transfer, ≥ 1: limited by d_max, the slew limit or D = ½), 'current limited' and 'phase shift limited' (flags). The integrators of the outer loops stop while the limited inner quantity falls short of the demand, so they do not wind up. A run-log note lists every controller that was limited for more than 1 % of the run."
+        }
+        "el_foc" | "el_vhz" | "el_dc_ctrl" => {
+            "Controllers are sampled-data blocks: at every sampling instant they read the machine currents, angle and speed and the DC link voltage and update the duty ratios, which are applied from that instant and held over the next period (no computation delay; the FOC rotates its voltage with the rotor angle in the middle of that period). The FOC limits the voltage to the linear range of the modulator: V_dc/√3 (SVPWM, DPWM) or V_dc/2 (SPWM). Wire 'meas' to the machine's sense interface and 'cmd' to the converter.\n\nLimits (channels appended after the control signals): 'modulation index' |v|/(V_dc/√3) (DC drive: |u|/V_dc); 'voltage demand / limit', the largest ratio of the unlimited voltage command to the voltage limit over each output interval (≥ 1: the voltage was limited, even for a few samples); the 0/1 flags 'voltage limited' and 'current limited' of the interval; for the FOC also 'realizable torque', the torque the limited current and voltage can deliver (next to the requested 'torque reference' in torque mode), and 'id field weakening'. The metrics give the share of the run at each limit, and the run log notes every drive limited for more than 1 % of the run.\n\nInertia: with the machine's shaft interface wired, the machine's own inertia attribute is not part of the dynamics (the Shaft line is); set 'Total inertia estimate' of a speed controller to the inertia of that line."
+        }
+        "el_nmos" | "el_pmos" => {
+            "4-terminal compact EKV v2.6 MOSFET (d, g, s, b) with smooth weak/moderate/strong inversion, DIBL, velocity saturation, Ward–Dutton charge conservation, overlap capacitances, and body diodes."
+        }
+        "el_npn" | "el_pnp" => {
+            "Gummel–Poon / Ebers–Moll BJT (c, b, e) with transport currents, Early/Kirk effects, ohmic terminal resistances, depletion and transit charges, and temperature scaling."
+        }
+        "el_opamp" | "el_comparator" | "el_schmitt" => {
+            "Behavioral analog IC macromodels with finite bandwidth/slew rate (op-amp) or hysteresis (comparator, Schmitt trigger) and supply rail coupling."
+        }
+        "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac" => {
+            "Behavioral digital and mixed-signal cells with rail-referenced thresholds, propagation delays, and timing violation monitoring."
+        }
+        "el_saturable_inductor" | "el_solenoid" => {
+            "Circuit-native nonlinear saturable magnetics with B–H / ψ(i) / 2D LUT saturation, Steinmetz/eddy core losses, and co-energy force."
+        }
         _ => "",
     }
 }

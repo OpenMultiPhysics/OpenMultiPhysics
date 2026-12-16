@@ -25,7 +25,7 @@
 //! Swap point: a general conservative mesh-to-mesh mapper (`omp/src/post3d/`) can replace
 //! [`map_pressure_to_nodes`]; the contract is [`FeSurface`] + the scalar field `p(x)` in, nodal forces out.
 
-use crate::cfd::geom::{add, cross, dot, norm, scale, sub, V3};
+use crate::cfd::geom::{V3, add, cross, dot, norm, scale, sub};
 use crate::cfd::viz::VolFrame;
 use rayon::prelude::*;
 
@@ -206,7 +206,9 @@ fn facet_quadrature(nodes: &[V3], f: &[usize]) -> Vec<(Vec<f64>, V3, V3)> {
     let mut out = vec![];
     if f.len() == 3 {
         let (_, a) = facet_vector_area(nodes, f);
-        for q in [[2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0]] {
+        for q in
+            [[2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0]]
+        {
             let x = add(add(scale(nodes[f[0]], q[0]), scale(nodes[f[1]], q[1])), scale(nodes[f[2]], q[2]));
             out.push((q.to_vec(), scale(a, 1.0 / 3.0), x));
         }
@@ -216,8 +218,10 @@ fn facet_quadrature(nodes: &[V3], f: &[usize]) -> Vec<(Vec<f64>, V3, V3)> {
             let n = vec![(1.0 - xi) * (1.0 - eta), xi * (1.0 - eta), xi * eta, (1.0 - xi) * eta];
             let x = (0..4).fold([0.0; 3], |acc, i| add(acc, scale(nodes[f[i]], n[i])));
             // ∂x/∂ξ, ∂x/∂η on the unit square
-            let dxi = (0..4).fold([0.0; 3], |acc, i| add(acc, scale(nodes[f[i]], [-(1.0 - eta), 1.0 - eta, eta, -eta][i])));
-            let deta = (0..4).fold([0.0; 3], |acc, i| add(acc, scale(nodes[f[i]], [-(1.0 - xi), -xi, xi, 1.0 - xi][i])));
+            let dxi =
+                (0..4).fold([0.0; 3], |acc, i| add(acc, scale(nodes[f[i]], [-(1.0 - eta), 1.0 - eta, eta, -eta][i])));
+            let deta =
+                (0..4).fold([0.0; 3], |acc, i| add(acc, scale(nodes[f[i]], [-(1.0 - xi), -xi, xi, 1.0 - xi][i])));
             out.push((n, scale(cross(dxi, deta), 0.25), x));
         }
     }
@@ -280,12 +284,25 @@ pub fn map_pressure_to_nodes(surf: &FeSurface, samples: &WallSamples, opt: &MapO
         pf *= sc;
     }
     let total = force.iter().fold([0.0; 3], |a, f| add(a, *f));
-    Ok(NodalLoads { force, total, pressure_force: pf, p_mean: if parea > 0.0 { pf / (parea * sc) } else { 0.0 }, p_max: pmax, scale: sc })
+    Ok(NodalLoads {
+        force,
+        total,
+        pressure_force: pf,
+        p_mean: if parea > 0.0 { pf / (parea * sc) } else { 0.0 },
+        p_max: pmax,
+        scale: sc,
+    })
 }
 
 /// Pressure (and, when `fill_index` names an extra field of the frame, the VOF fill fraction) of a volume frame of
 /// a CFD domain (blocks of the box `[box_lo, box_lo + box_size]`) at the probe `points`.
-pub fn wall_samples_from_vol_frame(vf: &VolFrame, box_lo: V3, box_size: V3, points: &[V3], fill_index: Option<usize>) -> Result<WallSamples, String> {
+pub fn wall_samples_from_vol_frame(
+    vf: &VolFrame,
+    box_lo: V3,
+    box_size: V3,
+    points: &[V3],
+    fill_index: Option<usize>,
+) -> Result<WallSamples, String> {
     let n = vf.n;
     let nb = n[0] * n[1] * n[2];
     if nb == 0 || vf.p.len() != nb {
@@ -302,7 +319,13 @@ pub fn wall_samples_from_vol_frame(vf: &VolFrame, box_lo: V3, box_size: V3, poin
         }
         None => None,
     };
-    let g = |x: V3| [(x[0] - box_lo[0]) / box_size[0] * n[0] as f64 - 0.5, (x[1] - box_lo[1]) / box_size[1] * n[1] as f64 - 0.5, (x[2] - box_lo[2]) / box_size[2] * n[2] as f64 - 0.5];
+    let g = |x: V3| {
+        [
+            (x[0] - box_lo[0]) / box_size[0] * n[0] as f64 - 0.5,
+            (x[1] - box_lo[1]) / box_size[1] * n[1] as f64 - 0.5,
+            (x[2] - box_lo[2]) / box_size[2] * n[2] as f64 - 0.5,
+        ]
+    };
     Ok(WallSamples {
         pos: points.to_vec(),
         p: points.iter().map(|x| crate::cfd::fwh::trilinear(&p, n, g(*x))).collect(),
@@ -326,7 +349,11 @@ impl LoadHistory {
 
     /// Largest force magnitude over the frames [N] and its frame.
     pub fn peak(&self) -> (f64, usize) {
-        self.loads.iter().enumerate().map(|(i, l)| (norm(l.total), i)).fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a })
+        self.loads
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (norm(l.total), i))
+            .fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a })
     }
 
     /// Force impulse `∫F dt` [N·s] (trapezoidal rule).

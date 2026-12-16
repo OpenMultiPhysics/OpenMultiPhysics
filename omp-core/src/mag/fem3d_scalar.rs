@@ -55,11 +55,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -70,11 +66,7 @@ fn norm3(a: [f64; 3]) -> f64 {
 #[inline]
 fn unit_or_zero3(a: [f64; 3]) -> [f64; 3] {
     let n = norm3(a);
-    if n > 1e-30 {
-        scale3(a, 1.0 / n)
-    } else {
-        [0.0; 3]
-    }
+    if n > 1e-30 { scale3(a, 1.0 / n) } else { [0.0; 3] }
 }
 
 /// 4-point symmetric positive-weight Hammer/Keast quadrature rule on a tetrahedron (degree 2).
@@ -114,24 +106,12 @@ const QUAD14_PTS: [[f64; 4]; 14] = [
     [Q14_H, Q14_G, Q14_H, Q14_G],
     [Q14_H, Q14_H, Q14_G, Q14_G],
 ];
-const QUAD14_WTS: [f64; 14] = [
-    Q14_W1, Q14_W1, Q14_W1, Q14_W1, Q14_W2, Q14_W2, Q14_W2, Q14_W2, Q14_W3, Q14_W3, Q14_W3,
-    Q14_W3, Q14_W3, Q14_W3,
-];
+const QUAD14_WTS: [f64; 14] =
+    [Q14_W1, Q14_W1, Q14_W1, Q14_W1, Q14_W2, Q14_W2, Q14_W2, Q14_W2, Q14_W3, Q14_W3, Q14_W3, Q14_W3, Q14_W3, Q14_W3];
 
 /// 4-point Gauss-Legendre rule on `[0, 1]` for line integrals along curved or straight edges.
-const GL4_T: [f64; 4] = [
-    0.06943184420297371,
-    0.33000947820757187,
-    0.6699905217924281,
-    0.9305681557970262,
-];
-const GL4_W: [f64; 4] = [
-    0.17392742256872693,
-    0.32607257743127307,
-    0.32607257743127307,
-    0.17392742256872693,
-];
+const GL4_T: [f64; 4] = [0.06943184420297371, 0.33000947820757187, 0.6699905217924281, 0.9305681557970262];
+const GL4_W: [f64; 4] = [0.17392742256872693, 0.32607257743127307, 0.32607257743127307, 0.17392742256872693];
 
 /// 6-point Dunavant quadrature on a triangle (barycentric coordinates, weights sum to 1), degree 4.
 const TRI6_QUAD_PTS: [[f64; 3]; 6] = [
@@ -142,14 +122,8 @@ const TRI6_QUAD_PTS: [[f64; 3]; 6] = [
     [0.445948490915965, 0.108103018168070, 0.445948490915965],
     [0.445948490915965, 0.445948490915965, 0.108103018168070],
 ];
-const TRI6_QUAD_WTS: [f64; 6] = [
-    0.109951743655322,
-    0.109951743655322,
-    0.109951743655322,
-    0.223381589678011,
-    0.223381589678011,
-    0.223381589678011,
-];
+const TRI6_QUAD_WTS: [f64; 6] =
+    [0.109951743655322, 0.109951743655322, 0.109951743655322, 0.223381589678011, 0.223381589678011, 0.223381589678011];
 
 /// Local mid-edge corner pairs for `Tet10` matching `ElemShape::Tet10.mid_edges()`.
 const TET10_MIDS: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
@@ -163,8 +137,7 @@ pub(crate) fn tet4_grad_vol(p: [[f64; 3]; 4]) -> Result<([[f64; 3]; 4], f64), St
     let a1 = sub3(p[2], p[0]);
     let a2 = sub3(p[3], p[0]);
     // Columns of J are a0, a1, a2.
-    let det = a0[0] * (a1[1] * a2[2] - a1[2] * a2[1])
-        - a1[0] * (a0[1] * a2[2] - a0[2] * a2[1])
+    let det = a0[0] * (a1[1] * a2[2] - a1[2] * a2[1]) - a1[0] * (a0[1] * a2[2] - a0[2] * a2[1])
         + a2[0] * (a0[1] * a1[2] - a0[2] * a1[1]);
     let scale = dot3(a0, a0).max(dot3(a1, a1)).max(dot3(a2, a2)).powf(1.5);
     if det.abs() <= 1e-14 * scale.max(1e-300) {
@@ -205,10 +178,7 @@ fn tet10_shape_ref(lam: [f64; 4]) -> ([f64; 10], [[f64; 3]; 10]) {
 /// Map `Tet10` reference gradients at barycentric `lam` into physical gradients, physical point `xq`,
 /// and physical Jacobian determinant `|det J|`.
 #[inline]
-fn tet10_physical(
-    xe: &[[f64; 3]; 10],
-    lam: [f64; 4],
-) -> Result<([f64; 10], [[f64; 3]; 10], [f64; 3], f64), String> {
+fn tet10_physical(xe: &[[f64; 3]; 10], lam: [f64; 4]) -> Result<([f64; 10], [[f64; 3]; 10], [f64; 3], f64), String> {
     let (n, dn_dxi) = tet10_shape_ref(lam);
     let mut xq = [0.0; 3];
     // Columns of J = [dx/dxi, dx/deta, dx/dzeta]
@@ -272,12 +242,7 @@ pub struct ScalarRegionSpec {
 
 impl Default for ScalarRegionSpec {
     fn default() -> Self {
-        Self {
-            material_idx: 0,
-            temp_c: 25.0,
-            pm_dir: [0.0, 0.0, 1.0],
-            use_total_potential: false,
-        }
+        Self { material_idx: 0, temp_c: 25.0, pm_dir: [0.0, 0.0, 1.0], use_total_potential: false }
     }
 }
 
@@ -395,23 +360,13 @@ fn eval_mat_mu(mat: &MagMaterial, h2: f64) -> (f64, f64, f64, f64) {
 }
 
 /// Integrate $\int_u^v \mathbf{H}_s\cdot d\mathbf{l}$ along a straight or quadratic `Tet10` edge via 4-pt Gauss-Legendre.
-fn integrate_hs_edge(
-    pu: [f64; 3],
-    pv: [f64; 3],
-    pm: Option<[f64; 3]>,
-    t0: f64,
-    t1: f64,
-    src: &BiotSavartField,
-) -> f64 {
+fn integrate_hs_edge(pu: [f64; 3], pv: [f64; 3], pm: Option<[f64; 3]>, t0: f64, t1: f64, src: &BiotSavartField) -> f64 {
     let dt = t1 - t0;
     let mut sum = 0.0;
     for (&gt, &gw) in GL4_T.iter().zip(GL4_W.iter()) {
         let s = t0 + gt * dt;
         let (x, dx_ds) = match pm {
-            None => (
-                add3(scale3(pu, 1.0 - s), scale3(pv, s)),
-                sub3(pv, pu),
-            ),
+            None => (add3(scale3(pu, 1.0 - s), scale3(pv, s)), sub3(pv, pu)),
             Some(m) => {
                 // Quadratic Lagrange on [0, 1] with nodes at 0, 0.5, 1:
                 let n0 = (1.0 - s) * (1.0 - 2.0 * s);
@@ -506,11 +461,7 @@ fn build_free_map(
 }
 
 /// Assemble Neumann boundary load vector $\int_{\Gamma_N} (\mathbf{B}\cdot\mathbf{n}_{\text{out}}) N_i\, d\Gamma$.
-fn assemble_neumann_loads(
-    mesh: &Mesh,
-    faces: &[ScalarNeumannFace],
-    is_tet10: bool,
-) -> Result<Vec<f64>, String> {
+fn assemble_neumann_loads(mesh: &Mesh, faces: &[ScalarNeumannFace], is_tet10: bool) -> Result<Vec<f64>, String> {
     let mut load = vec![0.0; mesh.nodes.len()];
     for nf in faces {
         if nf.bn_out == 0.0 {
@@ -519,11 +470,7 @@ fn assemble_neumann_loads(
         if nf.nodes.len() < 3 {
             return Err("Neumann face must have at least 3 corner nodes".into());
         }
-        let c = [
-            nf.nodes[0] as usize,
-            nf.nodes[1] as usize,
-            nf.nodes[2] as usize,
-        ];
+        let c = [nf.nodes[0] as usize, nf.nodes[1] as usize, nf.nodes[2] as usize];
         let p = [mesh.nodes[c[0]], mesh.nodes[c[1]], mesh.nodes[c[2]]];
         if !is_tet10 || nf.nodes.len() < 6 {
             let area = 0.5 * norm3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])));
@@ -534,16 +481,9 @@ fn assemble_neumann_loads(
         } else {
             // Order the 3 mid-edge nodes to match edges (0-1, 1-2, 2-0) geometrically
             // because Mesh::finalize() pushes mid-edge nodes in Tet10 global mid-edge order.
-            let mid_targets = [
-                scale3(add3(p[0], p[1]), 0.5),
-                scale3(add3(p[1], p[2]), 0.5),
-                scale3(add3(p[2], p[0]), 0.5),
-            ];
-            let candidates = [
-                nf.nodes[3] as usize,
-                nf.nodes[4] as usize,
-                nf.nodes[5] as usize,
-            ];
+            let mid_targets =
+                [scale3(add3(p[0], p[1]), 0.5), scale3(add3(p[1], p[2]), 0.5), scale3(add3(p[2], p[0]), 0.5)];
+            let candidates = [nf.nodes[3] as usize, nf.nodes[4] as usize, nf.nodes[5] as usize];
             let mut m = [0usize; 3];
             let mut used = [false; 3];
             for (ei, target) in mid_targets.iter().enumerate() {
@@ -574,22 +514,8 @@ fn assemble_neumann_loads(
                     4.0 * l2 * l0,
                 ];
                 // Partial derivatives w.r.t. (l1, l2) with l0 = 1 - l1 - l2:
-                let dn_dl1 = [
-                    -(4.0 * l0 - 1.0),
-                    4.0 * l1 - 1.0,
-                    0.0,
-                    4.0 * (l0 - l1),
-                    4.0 * l2,
-                    -4.0 * l2,
-                ];
-                let dn_dl2 = [
-                    -(4.0 * l0 - 1.0),
-                    0.0,
-                    4.0 * l2 - 1.0,
-                    -4.0 * l1,
-                    4.0 * l1,
-                    4.0 * (l0 - l2),
-                ];
+                let dn_dl1 = [-(4.0 * l0 - 1.0), 4.0 * l1 - 1.0, 0.0, 4.0 * (l0 - l1), 4.0 * l2, -4.0 * l2];
+                let dn_dl2 = [-(4.0 * l0 - 1.0), 0.0, 4.0 * l2 - 1.0, -4.0 * l1, 4.0 * l1, 4.0 * (l0 - l2)];
                 let mut t1 = [0.0; 3];
                 let mut t2 = [0.0; 3];
                 for i in 0..6 {
@@ -741,9 +667,7 @@ pub fn solve_scalar_3d(
         ElemShape::Tet4 => false,
         ElemShape::Tet10 => true,
         other => {
-            return Err(format!(
-                "fem3d_scalar supports Tet4 and Tet10 meshes, got {other:?}"
-            ));
+            return Err(format!("fem3d_scalar supports Tet4 and Tet10 meshes, got {other:?}"));
         }
     };
     if mesh.elems.is_empty() || mesh.nodes.is_empty() {
@@ -771,12 +695,7 @@ pub fn solve_scalar_3d(
             return Err(format!("element {ei} has {} nodes, expected {n_en}", e.len()));
         }
         let reg = mesh.elem_region_of(ei);
-        let spec = cfg
-            .regions
-            .get(reg as usize)
-            .or_else(|| cfg.regions.first())
-            .copied()
-            .unwrap_or_default();
+        let spec = cfg.regions.get(reg as usize).or_else(|| cfg.regions.first()).copied().unwrap_or_default();
         if spec.material_idx >= materials.len() {
             return Err(format!(
                 "region {reg} references material index {} out of {}",
@@ -804,11 +723,7 @@ pub fn solve_scalar_3d(
 
         let br_vec = if let Some(pm) = &mat.pm {
             let br_mag = pm.br(spec.temp_c);
-            let raw_dir = if let Some(f) = cfg.pm_dir_fn {
-                f(reg, centroid)
-            } else {
-                spec.pm_dir
-            };
+            let raw_dir = if let Some(f) = cfg.pm_dir_fn { f(reg, centroid) } else { spec.pm_dir };
             scale3(unit_or_zero3(raw_dir), br_mag)
         } else {
             [0.0; 3]
@@ -892,13 +807,7 @@ pub fn solve_scalar_3d(
 
     // 3. Two-potential interface jump psi (if active).
     let (psi_map, loop_res) = if cfg.formulation == ScalarFormulation::TwoPotential {
-        compute_two_potential_jump(
-            mesh,
-            &is_total_elem,
-            cfg.source,
-            is_tet10,
-            cfg.two_potential_loop_tol,
-        )?
+        compute_two_potential_jump(mesh, &is_total_elem, cfg.source, is_tet10, cfg.two_potential_loop_tol)?
     } else {
         (HashMap::new(), 0.0)
     };
@@ -906,10 +815,7 @@ pub fn solve_scalar_3d(
         .iter()
         .map(|ec| {
             if ec.use_total && !psi_map.is_empty() {
-                ec.nodes
-                    .iter()
-                    .map(|ni| psi_map.get(ni).copied().unwrap_or(0.0))
-                    .collect()
+                ec.nodes.iter().map(|ni| psi_map.get(ni).copied().unwrap_or(0.0)).collect()
             } else {
                 vec![0.0; ec.nodes.len()]
             }
@@ -917,152 +823,137 @@ pub fn solve_scalar_3d(
         .collect();
 
     // 4. Free DOF mapping, Dirichlet imposition, and Neumann loads.
-    let (free_map, _is_dir, dir_val, n_free) = build_free_map(
-        n_nodes,
-        &mesh.elems,
-        cfg.dirichlet,
-        cfg.ground_unpinned_components,
-    )?;
+    let (free_map, _is_dir, dir_val, n_free) =
+        build_free_map(n_nodes, &mesh.elems, cfg.dirichlet, cfg.ground_unpinned_components)?;
     let neumann_load = assemble_neumann_loads(mesh, cfg.neumann, is_tet10)?;
     let mut phi = dir_val;
 
     // 5. Residual + co-energy functional + optional tangent evaluation helper.
-    let assemble = |phi_cur: &[f64], with_tangent: bool| -> Result<(Vec<f64>, f64, Option<SparseColMat<usize, f64>>), String> {
-        let mut r_free = vec![0.0; n_free];
-        for (i, fi) in free_map.iter().enumerate() {
-            if let Some(d) = *fi {
-                r_free[d] += neumann_load[i];
-            }
-        }
-        // Compute element residuals, co-energy, and local tangents in parallel when large.
-        struct ElemOut {
-            re: Vec<f64>,
-            ke: Vec<f64>,
-            pi_e: f64,
-        }
-        let eval_elem = |ei: usize| -> ElemOut {
-            let ec = &elems_cache[ei];
-            let mat = &materials[ec.mat_idx];
-            let m = ec.nodes.len();
-            let mut pe = vec![0.0; m];
-            for (a, &ni) in ec.nodes.iter().enumerate() {
-                pe[a] = phi_cur[ni] - elem_psi[ei][a];
-            }
-            let mut re = vec![0.0; m];
-            let mut ke = if with_tangent {
-                vec![0.0; m * m]
-            } else {
-                Vec::new()
-            };
-            let mut pi_e = 0.0;
-            for qp in 0..ec.n_pts {
-                let g = &ec.q_g[qp];
-                let dv = ec.q_dv[qp];
-                let mut grad_p = [0.0; 3];
-                for a in 0..m {
-                    for d in 0..3 {
-                        grad_p[d] += pe[a] * g[a][d];
-                    }
+    let assemble =
+        |phi_cur: &[f64], with_tangent: bool| -> Result<(Vec<f64>, f64, Option<SparseColMat<usize, f64>>), String> {
+            let mut r_free = vec![0.0; n_free];
+            for (i, fi) in free_map.iter().enumerate() {
+                if let Some(d) = *fi {
+                    r_free[d] += neumann_load[i];
                 }
-                let hs = hs_per_elem[ei][qp];
-                let h_vec = sub3(hs, grad_p);
-                let h2 = dot3(h_vec, h_vec);
-                let (mu, dmu, _, co) = eval_mat_mu(mat, h2);
-                pi_e += dv * (co + dot3(ec.br_vec, h_vec));
-                // Residual: int [ mu * (grad_phi - H_s) - B_r ] . grad N_a dV
-                let flux = sub3(scale3(h_vec, -mu), ec.br_vec);
-                for a in 0..m {
-                    re[a] += dv * dot3(flux, g[a]);
+            }
+            // Compute element residuals, co-energy, and local tangents in parallel when large.
+            struct ElemOut {
+                re: Vec<f64>,
+                ke: Vec<f64>,
+                pi_e: f64,
+            }
+            let eval_elem = |ei: usize| -> ElemOut {
+                let ec = &elems_cache[ei];
+                let mat = &materials[ec.mat_idx];
+                let m = ec.nodes.len();
+                let mut pe = vec![0.0; m];
+                for (a, &ni) in ec.nodes.iter().enumerate() {
+                    pe[a] = phi_cur[ni] - elem_psi[ei][a];
                 }
-                if with_tangent {
-                    // D_T = mu * I + 2 * dmu * H H^T
-                    let d_b_dh = mu + 2.0 * h2 * dmu;
-                    let dmu_eff = if d_b_dh < 0.1 * MU0 {
-                        (0.1 * MU0 - mu) / (2.0 * h2.max(1e-30))
-                    } else {
-                        dmu
-                    };
-                    let dt = [
-                        [
-                            mu + 2.0 * dmu_eff * h_vec[0] * h_vec[0],
-                            2.0 * dmu_eff * h_vec[0] * h_vec[1],
-                            2.0 * dmu_eff * h_vec[0] * h_vec[2],
-                        ],
-                        [
-                            2.0 * dmu_eff * h_vec[1] * h_vec[0],
-                            mu + 2.0 * dmu_eff * h_vec[1] * h_vec[1],
-                            2.0 * dmu_eff * h_vec[1] * h_vec[2],
-                        ],
-                        [
-                            2.0 * dmu_eff * h_vec[2] * h_vec[0],
-                            2.0 * dmu_eff * h_vec[2] * h_vec[1],
-                            mu + 2.0 * dmu_eff * h_vec[2] * h_vec[2],
-                        ],
-                    ];
+                let mut re = vec![0.0; m];
+                let mut ke = if with_tangent { vec![0.0; m * m] } else { Vec::new() };
+                let mut pi_e = 0.0;
+                for qp in 0..ec.n_pts {
+                    let g = &ec.q_g[qp];
+                    let dv = ec.q_dv[qp];
+                    let mut grad_p = [0.0; 3];
                     for a in 0..m {
-                        let ga = g[a];
-                        let dga = [
-                            dt[0][0] * ga[0] + dt[0][1] * ga[1] + dt[0][2] * ga[2],
-                            dt[1][0] * ga[0] + dt[1][1] * ga[1] + dt[1][2] * ga[2],
-                            dt[2][0] * ga[0] + dt[2][1] * ga[1] + dt[2][2] * ga[2],
-                        ];
-                        for b in a..m {
-                            let val = dv * dot3(dga, g[b]);
-                            ke[a * m + b] += val;
-                            if a != b {
-                                ke[b * m + a] += val;
-                            }
+                        for d in 0..3 {
+                            grad_p[d] += pe[a] * g[a][d];
                         }
                     }
-                }
-            }
-            ElemOut { re, ke, pi_e }
-        };
-
-        let outs: Vec<ElemOut> = if n_elems >= 256 {
-            crate::run::run_with_budget(|| (0..n_elems).into_par_iter().map(eval_elem).collect())
-        } else {
-            (0..n_elems).map(eval_elem).collect()
-        };
-
-        let mut pi_val = 0.0;
-        for (i, fi) in free_map.iter().enumerate() {
-            if fi.is_some() {
-                pi_val += neumann_load[i] * phi_cur[i];
-            }
-        }
-        let mut trips = if with_tangent {
-            Vec::with_capacity(n_elems * n_en * n_en)
-        } else {
-            Vec::new()
-        };
-        for (ei, out) in outs.iter().enumerate() {
-            pi_val += out.pi_e;
-            let ec = &elems_cache[ei];
-            let m = ec.nodes.len();
-            for (a, &ni) in ec.nodes.iter().enumerate() {
-                if let Some(di) = free_map[ni] {
-                    r_free[di] += out.re[a];
+                    let hs = hs_per_elem[ei][qp];
+                    let h_vec = sub3(hs, grad_p);
+                    let h2 = dot3(h_vec, h_vec);
+                    let (mu, dmu, _, co) = eval_mat_mu(mat, h2);
+                    pi_e += dv * (co + dot3(ec.br_vec, h_vec));
+                    // Residual: int [ mu * (grad_phi - H_s) - B_r ] . grad N_a dV
+                    let flux = sub3(scale3(h_vec, -mu), ec.br_vec);
+                    for a in 0..m {
+                        re[a] += dv * dot3(flux, g[a]);
+                    }
                     if with_tangent {
-                        for (b, &nj) in ec.nodes.iter().enumerate() {
-                            if let Some(dj) = free_map[nj] {
-                                trips.push(Triplet::new(di, dj, out.ke[a * m + b]));
+                        // D_T = mu * I + 2 * dmu * H H^T
+                        let d_b_dh = mu + 2.0 * h2 * dmu;
+                        let dmu_eff = if d_b_dh < 0.1 * MU0 { (0.1 * MU0 - mu) / (2.0 * h2.max(1e-30)) } else { dmu };
+                        let dt = [
+                            [
+                                mu + 2.0 * dmu_eff * h_vec[0] * h_vec[0],
+                                2.0 * dmu_eff * h_vec[0] * h_vec[1],
+                                2.0 * dmu_eff * h_vec[0] * h_vec[2],
+                            ],
+                            [
+                                2.0 * dmu_eff * h_vec[1] * h_vec[0],
+                                mu + 2.0 * dmu_eff * h_vec[1] * h_vec[1],
+                                2.0 * dmu_eff * h_vec[1] * h_vec[2],
+                            ],
+                            [
+                                2.0 * dmu_eff * h_vec[2] * h_vec[0],
+                                2.0 * dmu_eff * h_vec[2] * h_vec[1],
+                                mu + 2.0 * dmu_eff * h_vec[2] * h_vec[2],
+                            ],
+                        ];
+                        for a in 0..m {
+                            let ga = g[a];
+                            let dga = [
+                                dt[0][0] * ga[0] + dt[0][1] * ga[1] + dt[0][2] * ga[2],
+                                dt[1][0] * ga[0] + dt[1][1] * ga[1] + dt[1][2] * ga[2],
+                                dt[2][0] * ga[0] + dt[2][1] * ga[1] + dt[2][2] * ga[2],
+                            ];
+                            for b in a..m {
+                                let val = dv * dot3(dga, g[b]);
+                                ke[a * m + b] += val;
+                                if a != b {
+                                    ke[b * m + a] += val;
+                                }
+                            }
+                        }
+                    }
+                }
+                ElemOut { re, ke, pi_e }
+            };
+
+            let outs: Vec<ElemOut> = if n_elems >= 256 {
+                crate::run::run_with_budget(|| (0..n_elems).into_par_iter().map(eval_elem).collect())
+            } else {
+                (0..n_elems).map(eval_elem).collect()
+            };
+
+            let mut pi_val = 0.0;
+            for (i, fi) in free_map.iter().enumerate() {
+                if fi.is_some() {
+                    pi_val += neumann_load[i] * phi_cur[i];
+                }
+            }
+            let mut trips = if with_tangent { Vec::with_capacity(n_elems * n_en * n_en) } else { Vec::new() };
+            for (ei, out) in outs.iter().enumerate() {
+                pi_val += out.pi_e;
+                let ec = &elems_cache[ei];
+                let m = ec.nodes.len();
+                for (a, &ni) in ec.nodes.iter().enumerate() {
+                    if let Some(di) = free_map[ni] {
+                        r_free[di] += out.re[a];
+                        if with_tangent {
+                            for (b, &nj) in ec.nodes.iter().enumerate() {
+                                if let Some(dj) = free_map[nj] {
+                                    trips.push(Triplet::new(di, dj, out.ke[a * m + b]));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let k_mat = if with_tangent && n_free > 0 {
-            Some(
-                SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &trips)
-                    .map_err(|e| format!("3D scalar tangent sparse assembly failed: {e:?}"))?,
-            )
-        } else {
-            None
+            let k_mat = if with_tangent && n_free > 0 {
+                Some(
+                    SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &trips)
+                        .map_err(|e| format!("3D scalar tangent sparse assembly failed: {e:?}"))?,
+                )
+            } else {
+                None
+            };
+            Ok((r_free, pi_val, k_mat))
         };
-        Ok((r_free, pi_val, k_mat))
-    };
 
     // 6. Newton–Raphson loop with cached symbolic factorization + Armijo line search.
     let mut sym_llt: Option<SymbolicLlt<usize>> = None;
@@ -1114,11 +1005,8 @@ pub fn solve_scalar_3d(
                                         .map_err(|e| format!("scalar symbolic LU failed: {e:?}"))?,
                                 );
                             }
-                            let lu = Lu::try_new_with_symbolic(
-                                sym_lu.as_ref().unwrap().clone(),
-                                k_mat.as_ref(),
-                            )
-                            .map_err(|e| format!("scalar LU failed: {e:?}"))?;
+                            let lu = Lu::try_new_with_symbolic(sym_lu.as_ref().unwrap().clone(), k_mat.as_ref())
+                                .map_err(|e| format!("scalar LU failed: {e:?}"))?;
                             Solve::solve(&lu, &rhs)
                         }
                     }
@@ -1129,11 +1017,8 @@ pub fn solve_scalar_3d(
                                 .map_err(|e| format!("scalar symbolic LU failed: {e:?}"))?,
                         );
                     }
-                    let lu = Lu::try_new_with_symbolic(
-                        sym_lu.as_ref().unwrap().clone(),
-                        k_mat.as_ref(),
-                    )
-                    .map_err(|e| format!("scalar LU failed: {e:?}"))?;
+                    let lu = Lu::try_new_with_symbolic(sym_lu.as_ref().unwrap().clone(), k_mat.as_ref())
+                        .map_err(|e| format!("scalar LU failed: {e:?}"))?;
                     Solve::solve(&lu, &rhs)
                 }
             };
@@ -1164,9 +1049,7 @@ pub fn solve_scalar_3d(
                     }
                     let (r_t, pi_t, _) = assemble(&phi_next, false)?;
                     let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    if pi_t <= pi_cur + 1e-4 * alpha * slope
-                        || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm)
-                    {
+                    if pi_t <= pi_cur + 1e-4 * alpha * slope || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm) {
                         break;
                     }
                     alpha *= 0.5;
@@ -1204,12 +1087,7 @@ pub fn solve_scalar_3d(
     for (ei, ec) in elems_cache.iter().enumerate() {
         let mat = &materials[ec.mat_idx];
         let m = ec.nodes.len();
-        let pe: Vec<f64> = ec
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(a, &ni)| phi[ni] - elem_psi[ei][a])
-            .collect();
+        let pe: Vec<f64> = ec.nodes.iter().enumerate().map(|(a, &ni)| phi[ni] - elem_psi[ei][a]).collect();
         let mut h_avg = [0.0; 3];
         let mut b_avg = [0.0; 3];
         let ks = mat.k_stack.clamp(1e-6, 1.0);
@@ -1249,28 +1127,13 @@ pub fn solve_scalar_3d(
     }
 
     let node_h: Vec<[f64; 3]> = (0..n_nodes)
-        .map(|i| {
-            if node_vol[i] > 0.0 {
-                scale3(node_h_acc[i], 1.0 / node_vol[i])
-            } else {
-                [0.0; 3]
-            }
-        })
+        .map(|i| if node_vol[i] > 0.0 { scale3(node_h_acc[i], 1.0 / node_vol[i]) } else { [0.0; 3] })
         .collect();
     let node_b: Vec<[f64; 3]> = (0..n_nodes)
-        .map(|i| {
-            if node_vol[i] > 0.0 {
-                scale3(node_b_acc[i], 1.0 / node_vol[i])
-            } else {
-                [0.0; 3]
-            }
-        })
+        .map(|i| if node_vol[i] > 0.0 { scale3(node_b_acc[i], 1.0 / node_vol[i]) } else { [0.0; 3] })
         .collect();
 
-    let mut interface_psi: Vec<(u32, f64)> = psi_map
-        .into_iter()
-        .map(|(k, v)| (k as u32, v))
-        .collect();
+    let mut interface_psi: Vec<(u32, f64)> = psi_map.into_iter().map(|(k, v)| (k as u32, v)).collect();
     interface_psi.sort_unstable_by_key(|a| a.0);
 
     Ok(ScalarResult {

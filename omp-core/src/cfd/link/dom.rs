@@ -1,0 +1,2629 @@
+use super::coupling_math::{
+    DomainAsyncEligibility, actuator_annulus_loads, correlation_heat_injection, effective_batch_max_for,
+    enclosed_fluid_rigid_wrench, gas_inlet_boundary_state, gas_inlet_flow_and_enthalpy,
+    heat_pending_after_thermal_step, ibm_marker_force_si, ibm_marker_pressure_pa, impulse_scale_factor,
+    inlet_sensible_state, inlet_step_injection, lattice_load_scales, remap_gas_species, resolved_heat_robin_bc,
+    resolved_wall_ramp, rotor_load_split, scale_lattice_wrench,
+};
+use super::helpers::{fmt, nusselt, nusselt_natural, perp, ring_dirs, startup_ramp, yaw};
+use super::{
+    ActuatorGeomCache, Dom, DomSaved, HeatMode, LATTICE_SOUND_SPEED, ObjSaved, Src, T_CMD, T_STEP, VolVelGrid,
+    compute_and_apply_cloud_drag,
+};
+use crate::cfd::fsi::Anchor;
+use crate::cfd::geom::{V3, add, cross, dot, norm, qaxis, qmul, qrot, scale, sub, unit};
+use crate::cfd::helper::{self, Reply};
+use crate::cfd::viz::{ExtraPlane, FieldFrame, PartFrame, QField, SurfFrame, VolFrame};
+use crate::cfd::{acoustic, coupling};
+use crate::chrono::Sim;
+use crate::model::FnSpec;
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::sync::Arc;
+use std::time::Duration;
+
+impl Dom {
+    pub(super) fn to_lat(&self, p: V3) -> V3 {
+        let c = scale(sub(p, self.lo), 1.0 / self.dx);
+        if self.dim3 { c } else { [c[0], c[1], 0.5] }
+    }
+
+    /// Moves the box with a followed body and places all objects at the poses of time `t`
+    /// (`initial`: before START).
+    /// Keeps the lattice (helper `SAVE`) and the domain's own call state at the start of a strongly coupled step.
+    pub(super) fn save(&mut self) -> Result<(), String> {
+        self.helper
+            .call("SAVE", None, T_STEP)
+            .map_err(|e| format!("{}: strong fluid–structure coupling: the lattice cannot be saved ({e}); set 'Coupling iterations' to 1", self.comp))?;
+        self.saved = Some(DomSaved {
+            steps: self.steps,
+            frames: self.viz.frames.len(),
+            p_mean: self.probes.iter().map(|p| p.p_mean).collect(),
+            last_ff: self.last_ff,
+            last_gf: self.last_gf,
+            objs: self
+                .objs
+                .iter()
+                .map(|o| ObjSaved {
+                    f_app: o.f_app,
+                    tq_app: o.tq_app,
+                    flex_loads: o.flex.as_ref().map(|fx| (fx.f_nodes.clone(), fx.t_nodes.clone())),
+                    ibm_state: o.ibm.as_ref().map(|ib| (ib.enc_prev, ib.prev, ib.f_enc, ib.t_enc)),
+                    heat_pending: o.heat_pending,
+                    cpl_q: o.cpl_q,
+                    cpl_g: o.cpl_g,
+                    cpl_tf: o.cpl_tf,
+                    cpl_dt: o.cpl_dt,
+                    t_prev: o.t_prev,
+                    t_wall: o.t_wall,
+                    tw_ramp: o.tw_ramp,
+                    q_heat: o.q_heat,
+                    q_fluid: o.q_fluid,
+                    h: o.h,
+                    stiff_warned: o.stiff_warned,
+                    rest: o.rest,
+                    rotor: o.rotor.as_ref().map(|r| (r.angle, r.omega)),
+                })
+                .collect(),
+            fs_metrics: (self.fs_mass, self.fs_vol, self.fs_iface),
+            part_sets: self.part_sets.clone(),
+            frozen_active: self.frozen_active,
+            auto_frozen: self.auto_frozen,
+            auto_freeze_streak: self.auto_freeze_streak,
+            auto_freeze_prev: self.auto_freeze_prev.clone(),
+        });
+        Ok(())
+    }
+
+    /// Returns the lattice and the domain's call state to the last `save`.
+    pub(super) fn restore(&mut self) -> Result<(), String> {
+        self.helper.call("RESTORE", None, T_STEP).map_err(|e| {
+            format!("{}: strong fluid–structure coupling: the lattice cannot be restored ({e})", self.comp)
+        })?;
+        self.batch_dt_acc = 0.0;
+        self.batch_steps_skipped = 0;
+        self.last_rotor_omega.clear();
+        if let Some(s) = self.saved.as_ref() {
+            self.steps = s.steps;
+            self.viz.frames.truncate(s.frames);
+            self.last_ff = s.last_ff;
+            self.last_gf = s.last_gf;
+            (self.fs_mass, self.fs_vol, self.fs_iface) = s.fs_metrics;
+            self.part_sets.clone_from(&s.part_sets);
+            self.frozen_active = s.frozen_active;
+            self.auto_frozen = s.auto_frozen;
+            self.auto_freeze_streak = s.auto_freeze_streak;
+            self.auto_freeze_prev.clone_from(&s.auto_freeze_prev);
+            for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
+                p.p_mean = *m;
+            }
+            for (o, os) in self.objs.iter_mut().zip(&s.objs) {
+                o.f_app = os.f_app;
+                o.tq_app = os.tq_app;
+                if let (Some(fx), Some((fnodes, tnodes))) = (o.flex.as_mut(), &os.flex_loads) {
+                    fx.f_nodes.clone_from(fnodes);
+                    fx.t_nodes.clone_from(tnodes);
+                }
+                if let (Some(ib), Some((enc_prev, prev, f_enc, t_enc))) = (o.ibm.as_mut(), os.ibm_state) {
+                    ib.enc_prev = enc_prev;
+                    ib.prev = prev;
+                    ib.f_enc = f_enc;
+                    ib.t_enc = t_enc;
+                }
+                o.heat_pending = os.heat_pending;
+                o.cpl_q = os.cpl_q;
+                o.cpl_g = os.cpl_g;
+                o.cpl_tf = os.cpl_tf;
+                o.cpl_dt = os.cpl_dt;
+                o.t_prev = os.t_prev;
+                o.t_wall = os.t_wall;
+                o.tw_ramp = os.tw_ramp;
+                o.q_heat = os.q_heat;
+                o.q_fluid = os.q_fluid;
+                o.h = os.h;
+                o.stiff_warned = os.stiff_warned;
+                o.rest = os.rest;
+                if let (Some(r), Some((angle, omega))) = (o.rotor.as_mut(), os.rotor) {
+                    r.angle = angle;
+                    r.omega = omega;
+                    if let Some(a) = r.act.as_mut() {
+                        a.last_vforce = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes dynamic re-voxelization stride for moving voxelized bodies:
+    /// - Single-phase: `clamp(floor(0.25 * dx / (v_max * dt_lbm)), 1, 16)`
+    /// - Free-surface VOF: `clamp(floor(0.15 * dx / (v_max * dt_lbm)), 1, 8)` so moving bodies
+    ///   (e.g. floating buoys) avoid redundant per-LBM-step CPU halo readbacks while conserving
+    ///   pumped liquid mass and momentum accurately whenever cells switch.
+    pub(super) fn effective_revox(&self) -> usize {
+        let base = self.revox.max(1) as usize;
+        let mut any_moving = false;
+        let mut v_max = 0.0_f64;
+        for o in &self.objs {
+            if o.ibm.is_some() || o.rotor.as_ref().is_some_and(|r| r.act.is_some()) {
+                continue;
+            }
+            if o.rest.is_some() {
+                continue;
+            }
+            let mut vb = sub(o.v, self.v_frame);
+            let mut wb = o.w;
+            if !self.dim3 {
+                vb[2] = 0.0;
+                wb = [0.0, 0.0, wb[2]];
+            }
+            let v_surf = norm(vb) + norm(wb) * o.reach;
+            if v_surf > 0.0 {
+                any_moving = true;
+                v_max = v_max.max(v_surf);
+            }
+        }
+        if !any_moving {
+            return if self.free_surface { 1 } else { base };
+        }
+        let disp_per_step = v_max * self.dt;
+        let (frac, cap) = if self.free_surface { (0.15, 8.0) } else { (0.25, 16.0) };
+        if disp_per_step >= frac * self.dx {
+            return 1;
+        }
+        let dyn_revox = ((frac * self.dx) / disp_per_step.max(1e-12)).floor().clamp(1.0, cap) as usize;
+        if !self.free_surface && base > 1 { dyn_revox.max(base) } else { dyn_revox }
+    }
+
+    /// Whether this domain is eligible for automatic `FROZEN_FLOW 1` steady-flow acceleration.
+    /// Allows strictly 1-way coupled Lagrangian particle sets (`!p.coupled`) and 1-way clouds
+    /// (`!c.two_way`) so steady carrier flows can freeze momentum LBM while advancing thermal,
+    /// scalar, reaction, and passive-particle fields.
+    pub(super) fn auto_freeze_eligible(&self) -> bool {
+        self.can_freeze
+            && !self.free_surface
+            && !self.buoyancy_active
+            && self.frozen_flow_after == 0.0
+            && (self.thermal || self.passive || self.sp.is_some() || self.react.is_some() || !self.part_sets.is_empty())
+            && self.follow.is_none()
+            && !self.part_sets.iter().any(|p| p.coupled)
+            && !self.clouds.iter().any(|c| c.two_way)
+    }
+
+    /// Whether any coupled object in this domain is currently moving (or flexible / spinning).
+    pub(super) fn has_moving_body(&self) -> bool {
+        self.objs.iter().any(|o| {
+            if o.flex.is_some() {
+                return true;
+            }
+            if let Some(r) = &o.rotor
+                && r.omega.abs() > 1e-9
+            {
+                return true;
+            }
+            let mut vb = sub(o.v, self.v_frame);
+            let mut wb = o.w;
+            if !self.dim3 {
+                vb[2] = 0.0;
+                wb = [0.0, 0.0, wb[2]];
+            }
+            norm(vb) + norm(wb) * o.reach > 1e-7
+        })
+    }
+
+    pub(super) fn apply_pipelined_replies(&mut self, replies: &[Reply]) {
+        for r in replies {
+            // the size of a thermal shell (the coupling conductance of its wall layer)
+            if let Some(f) = r.first("TWALL") {
+                let id = f.first().and_then(|x| x.parse::<u8>().ok());
+                let nc = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                if let Some(o) = self.objs.iter_mut().find(|o| Some(o.id) == id) {
+                    o.shell_cells = nc;
+                }
+            }
+        }
+    }
+
+    pub(super) fn queue_cmd(&mut self, line: &str, payload: Option<&[f32]>, timeout: Duration) -> Result<(), String> {
+        let drained = self.helper.send_pipelined(line, payload, timeout)?;
+        self.apply_pipelined_replies(&drained);
+        Ok(())
+    }
+
+    pub(super) fn drain_pipelined_replies(&mut self, timeout: Duration) -> Result<(), String> {
+        let drained = self.helper.drain_pipelined(timeout)?;
+        self.apply_pipelined_replies(&drained);
+        Ok(())
+    }
+
+    pub(super) fn place(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        t: f64,
+    ) -> Result<(), String> {
+        let _ = self.place_inner(sim, thermal, t, None, false)?;
+        self.drain_pipelined_replies(T_CMD)?;
+        Ok(())
+    }
+
+    /// Places objects, updates probes / volume forces, and records power-bond port history.
+    ///
+    /// When `predict_dt = Some(dt_pred)` (pipelined async overlap), predicts rigid-body motion over
+    /// `[t, t + dt_pred]` using clamped 2nd-order kinematic Taylor expansion
+    /// `x_pred = x + v·dt + 0.5·a·dt²` (sent to LBM as starting pose `x` with secant velocity
+    /// `v_avg = (x_pred − x)/dt`) and predicts cloud particle probe coordinates at `t + dt_pred`.
+    /// Returns per-object `(v_sent, w_sent)` used by `omp-lbm`.
+    pub(super) fn place_inner(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        t: f64,
+        predict_dt: Option<f64>,
+        want_vol: bool,
+    ) -> Result<Vec<(V3, V3)>, String> {
+        let half = scale([self.n[0] as f64 * self.dx, self.n[1] as f64 * self.dx, self.n[2] as f64 * self.dx], 0.5);
+        let (dx, dt) = (self.dx, self.dt);
+        let clamp_taylor_vel = |v0: V3, a_raw: V3, dt_p: f64| -> V3 {
+            let a_ok = a_raw.iter().all(|x| x.is_finite());
+            let mut disp_acc = if a_ok { scale(a_raw, 0.5 * dt_p * dt_p) } else { [0.0; 3] };
+            let max_acc_disp = (0.5 * norm(v0) * dt_p + 0.5 * dx).min(2.0 * dx);
+            let d_acc_mag = norm(disp_acc);
+            if d_acc_mag > max_acc_disp && d_acc_mag > 1e-30 {
+                disp_acc = scale(disp_acc, max_acc_disp / d_acc_mag);
+            }
+            let mut v_avg = if dt_p > 1e-12 { add(v0, scale(disp_acc, 1.0 / dt_p)) } else { v0 };
+            let v_cap = 0.4 * dx / dt;
+            let v_mag = norm(v_avg);
+            if v_mag > v_cap && v_mag > 1e-30 {
+                v_avg = scale(v_avg, v_cap / v_mag);
+            }
+            v_avg
+        };
+        if let Some((b, off)) = self.follow {
+            let s = sim.body_get(b);
+            self.center = add([s[0], s[1], s[2]], off);
+            self.v_frame = match predict_dt {
+                Some(dt_p) => clamp_taylor_vel([s[7], s[8], s[9]], [s[13], s[14], s[15]], dt_p),
+                None => [s[7], s[8], s[9]],
+            };
+            if !self.dim3 {
+                self.v_frame[2] = 0.0;
+            }
+        }
+        self.lo = sub(self.center, half);
+        let mut lines = vec![];
+        // wall temperatures sent (highest, lowest of the ramp, object) for the range check of the lattice temperature
+        let mut t_sent: Vec<(f64, f64, String)> = vec![];
+        let mut vforces: Vec<(u8, usize, Vec<f32>)> = vec![];
+        let mut samples: Vec<V3> = vec![];
+        let fs = self.rho * dx.powi(4) / (dt * dt);
+        let (n_lat, lo_box) = (self.n, self.lo);
+        // the lattice is at a whole number of LBM steps, up to half a step off `t`
+        let lag_steps = (self.steps as f64 * dt - t) / dt;
+        let (vf, dim3) = (self.v_frame, self.dim3);
+        let ramp_t = self.ramp_t;
+        let mut ibm_cmds: Vec<(String, Vec<f32>)> = vec![];
+        let mut pred_vel: Vec<(V3, V3)> = Vec::with_capacity(self.objs.len());
+        for o in self.objs.iter_mut() {
+            // Save start-of-step power-bond history before updating `o.v`/`o.w`
+            o.bond_f_ext = o.f_app;
+            o.bond_tq_ext = o.tq_app;
+            let (pb, qb, vb, wb, vb_cur, wb_cur) = match (&mut o.flex, o.src) {
+                (Some(fx), _) => {
+                    // FE part: its nodes now, the best-fit rigid motion is the pose of the object (strong coupling: the
+                    // nodal velocities of the sub-iteration's guess)
+                    let mut st = sim.nodes_state(&fx.nodes);
+                    if let Some(g) = o.guess.as_ref() {
+                        for (s, v) in st.iter_mut().zip(g) {
+                            s[3..6].copy_from_slice(v);
+                        }
+                    }
+                    fx.update(&st);
+                    (fx.c, fx.q, fx.v, fx.w, fx.v, fx.w)
+                }
+                (None, Src::Body(b)) => {
+                    let s = sim.body_get(b);
+                    let v_cur = [s[7], s[8], s[9]];
+                    let w_cur = [s[10], s[11], s[12]];
+                    let (vb, wb) = match (o.guess.as_deref(), predict_dt) {
+                        (Some([v, w, ..]), _) => (*v, *w),
+                        (_, Some(dt_p)) => (clamp_taylor_vel(v_cur, [s[13], s[14], s[15]], dt_p), w_cur),
+                        (_, None) => (v_cur, w_cur),
+                    };
+                    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], vb, wb, v_cur, w_cur)
+                }
+                (None, Src::Fixed) => ([0.0; 3], [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
+            };
+            let prev_v_sync = o.v;
+            let prev_w_sync = o.w;
+            o.body_pos = pb;
+            o.body_q = qb;
+            let c = add(pb, qrot(qb, o.off));
+            let mut q = qmul(qb, o.q_off);
+            let v = add(vb, cross(wb, sub(c, pb)));
+            let v_actual_t0 = add(vb_cur, cross(wb_cur, sub(c, pb)));
+            let mut w = wb;
+            let mut w_actual_t0 = wb_cur;
+            if let Some(r) = o.rotor.as_mut() {
+                match r.shaft {
+                    Some((sid, _)) => {
+                        let s = sim.shaft_get(sid);
+                        r.angle = s[0];
+                        r.omega = match predict_dt {
+                            Some(dt_p) if s[2].is_finite() => {
+                                s[1] + (0.5 * s[2] * dt_p).clamp(-0.5 * s[1].abs().max(1.0), 0.5 * s[1].abs().max(1.0))
+                            }
+                            _ => s[1],
+                        };
+                    }
+                    // prescribed speed: the angle is integrated by `step`
+                    None => {
+                        let t_eval = match predict_dt {
+                            Some(dt_p) => t + 0.5 * dt_p,
+                            None => t,
+                        };
+                        r.omega = r.rpm.eval(t_eval) * PI / 30.0 * startup_ramp(t_eval, ramp_t);
+                    }
+                }
+                let axis = qrot(q, [0.0, 0.0, 1.0]);
+                q = qmul(q, qaxis([0.0, 0.0, 1.0], r.sense * r.angle));
+                // a Chrono shaft turns in the inertial frame (its speed already holds the mount's rotation about the
+                // axis); a prescribed speed is relative to the mount
+                if r.shaft.is_some() {
+                    w = sub(w, scale(axis, dot(w, axis)));
+                    w_actual_t0 = sub(w_actual_t0, scale(axis, dot(w_actual_t0, axis)));
+                }
+                w = add(w, scale(axis, r.sense * r.omega));
+                w_actual_t0 = add(w_actual_t0, scale(axis, r.sense * r.omega));
+            }
+            if !c.iter().chain(&q).chain(&v).chain(&w).all(|x| x.is_finite()) {
+                return Err(format!(
+                    "{}: its pose or velocity is not finite at t = {} s (the body or structure diverged): use the strong coupling ('Coupling iterations' 4–8 on the domain; a light body in a dense fluid: see the added-mass note of the run log), a smaller Run Setup step or a lower flow speed",
+                    o.comp,
+                    fmt(t)
+                ));
+            }
+            if predict_dt.is_some() {
+                o.bond_v_prev = v_actual_t0;
+                o.bond_w_prev = w_actual_t0;
+            } else {
+                o.bond_v_prev = prev_v_sync;
+                o.bond_w_prev = prev_w_sync;
+            }
+            o.bond_v_lbm = v;
+            o.bond_w_lbm = w;
+            pred_vel.push((v, w));
+            o.c = c;
+            o.q = q;
+            o.v = v;
+            o.w = w;
+            if let Some(r) = o.rotor.as_mut()
+                && let Some(a) = r.act.as_mut()
+            {
+                // actuator disk: ring samples of the inflow and the volume forces of the last loads
+                let axis = qrot(qmul(qb, o.q_off), [0.0, 0.0, 1.0]);
+                let spin = scale(axis, r.sense);
+                let (e1, e2) = perp(axis);
+                a.s0 = samples.len();
+                for ri in &a.r {
+                    for k in 0..a.n_az {
+                        let th = 2.0 * PI * k as f64 / a.n_az as f64;
+                        samples.push(add(c, add(scale(e1, ri * th.cos()), scale(e2, ri * th.sin()))));
+                    }
+                }
+                let nb = a.r.len();
+                let cl = scale(sub(c, lo_box), 1.0 / dx);
+                let geom_hit = a.cached_geom.as_ref().is_some_and(|cg| {
+                    norm(sub(cl, cg.cl)) < 1e-5 && dot(axis, cg.axis) > 1.0 - 1e-9 && (r.sense - cg.sense).abs() < 1e-12
+                });
+                if !geom_hit {
+                    let (rh, rt) = (a.r[0] - 0.5 * a.dr[0], a.r[nb - 1] + 0.5 * a.dr[nb - 1]);
+                    let reach = rt / dx + 2.0;
+                    let rng = |k: usize| {
+                        (
+                            (cl[k] - reach).floor().max(0.0) as usize,
+                            ((cl[k] + reach).ceil().max(0.0) as usize).min(n_lat[k].saturating_sub(1)),
+                        )
+                    };
+                    let ((x0, x1), (y0, y1), (z0, z1)) = (rng(0), rng(1), rng(2));
+                    let mut cells: Vec<([f32; 3], usize, V3)> = vec![];
+                    let mut count = vec![0usize; nb];
+                    for z in z0..=z1 {
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let p = [x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5];
+                                let rel = sub(p, cl);
+                                let ax = dot(rel, axis);
+                                // a disk two cells thick
+                                if ax.abs() > 1.0 {
+                                    continue;
+                                }
+                                let rad = sub(rel, scale(axis, ax));
+                                let rr = norm(rad) * dx;
+                                if rr < rh || rr >= rt {
+                                    continue;
+                                }
+                                let bin = (((rr - rh) / (rt - rh) * nb as f64) as usize).min(nb - 1);
+                                count[bin] += 1;
+                                cells.push(([p[0] as f32, p[1] as f32, p[2] as f32], bin, unit(cross(spin, rad))));
+                            }
+                        }
+                    }
+                    let pay = Vec::with_capacity(6 * cells.len());
+                    a.cached_geom = Some(ActuatorGeomCache { cl, axis, sense: r.sense, cells, count, pay });
+                    a.last_vforce = None;
+                }
+                let loads_same = geom_hit
+                    && a.last_vforce.as_ref().is_some_and(|(lt, lf)| {
+                        lt.len() == nb
+                            && lf.len() == nb
+                            && lt
+                                .iter()
+                                .zip(&a.thrust)
+                                .all(|(x, y)| (x - y).abs() <= 1e-12 + 1e-9 * x.abs().max(y.abs()))
+                            && lf.iter().zip(&a.ftan).all(|(x, y)| (x - y).abs() <= 1e-12 + 1e-9 * x.abs().max(y.abs()))
+                    });
+                if !loads_same {
+                    let cg = a.cached_geom.as_mut().expect("actuator geom cached");
+                    cg.pay.clear();
+                    cg.pay.reserve(6 * cg.cells.len());
+                    for &(p, bin, eth) in &cg.cells {
+                        let k = 1.0 / (cg.count[bin].max(1) as f64 * fs);
+                        let f = scale(add(scale(axis, a.thrust[bin]), scale(eth, a.ftan[bin])), -k);
+                        cg.pay.extend_from_slice(&[p[0], p[1], p[2], f[0] as f32, f[1] as f32, f[2] as f32]);
+                    }
+                    vforces.push((o.id, cg.cells.len(), cg.pay.clone()));
+                    a.last_vforce = Some((a.thrust.clone(), a.ftan.clone()));
+                }
+                continue;
+            }
+            let mut cl = scale(sub(c, lo_box), 1.0 / dx);
+            let mut vl = scale(sub(v, vf), dt / dx);
+            let mut wl = scale(w, dt);
+            let mut ql = q;
+            if !dim3 {
+                cl[2] = 0.5;
+                vl[2] = 0.0;
+                wl = [0.0, 0.0, wl[2]];
+                ql = qaxis([0.0, 0.0, 1.0], yaw(q));
+            }
+            // at rest (fixed, or wired to a body that holds still up to the solver's round-off: below 10⁻⁷ cells per LBM
+            // step): zero velocities and the same pose as before while it stays within 0.05 cells, so the lattice
+            // voxelizes it once and sums its force over every step (a moving pose is re-voxelized every 'revox' steps)
+            if o.ibm.is_none() && o.rotor.is_none() {
+                let reach_l = (o.reach / dx).max(1.0);
+                if norm(vl) < 1e-7 && norm(wl) * reach_l < 1e-7 {
+                    vl = [0.0; 3];
+                    wl = [0.0; 3];
+                    match o.rest {
+                        Some((c_r, q_r))
+                            if norm(sub(cl, c_r)) < 0.05
+                                && 2.0
+                                    * (q_r[0] * ql[0] + q_r[1] * ql[1] + q_r[2] * ql[2] + q_r[3] * ql[3])
+                                        .abs()
+                                        .min(1.0)
+                                        .acos()
+                                    * reach_l
+                                    < 0.05 =>
+                        {
+                            cl = c_r;
+                            ql = q_r;
+                        }
+                        _ => o.rest = Some((cl, ql)),
+                    }
+                } else {
+                    o.rest = None;
+                }
+            }
+            if o.ibm.is_none() && lag_steps != 0.0 {
+                // the pose at the lattice's time: the helper advances a moving object from its last pose by whole LBM
+                // steps, so a pose of time `t` would move a body in uniform motion back and forth by a fraction of its
+                // step between two placements (cells covered and released again at every exchange)
+                cl = add(cl, scale(vl, lag_steps));
+                let wn = norm(wl);
+                if wn > 0.0 {
+                    ql = qmul(qaxis(wl, wn * lag_steps), ql);
+                }
+            }
+            if let Some(ib) = o.ibm.as_mut() {
+                // detailed coupling: every marker where the structure is now, with its velocity (lattice units)
+                let n = ib.m.len();
+                let mut pay: Vec<f32> = Vec::with_capacity(10 * n);
+                let a_s = if dim3 { 1.0 / (dx * dx) } else { 1.0 / dx };
+                for k in 0..n {
+                    let (x, u, nr) = match (ib.m.at[k], &o.flex) {
+                        (Anchor::Rigid(p), _) => {
+                            let r = qrot(q, p);
+                            (add(c, r), add(v, cross(w, r)), qrot(q, ib.m.normal[k]))
+                        }
+                        (a, Some(fx)) => {
+                            let (x, u) = fx.marker_state(&a);
+                            (x, u, fx.marker_normal(&a, ib.m.normal[k], dim3))
+                        }
+                        _ => (c, v, [0.0; 3]),
+                    };
+                    let xl = scale(sub(x, lo_box), 1.0 / dx);
+                    let ul = scale(sub(u, vf), dt / dx);
+                    let nr = if dim3 { nr } else { [nr[0], nr[1], 0.0] };
+                    pay.extend_from_slice(&[
+                        xl[0] as f32,
+                        xl[1] as f32,
+                        if dim3 { xl[2] as f32 } else { 0.5 },
+                        ul[0] as f32,
+                        ul[1] as f32,
+                        if dim3 { ul[2] as f32 } else { 0.0 },
+                        (ib.m.area[k] * a_s) as f32,
+                        nr[0] as f32,
+                        nr[1] as f32,
+                        nr[2] as f32,
+                    ]);
+                }
+                if pay.iter().any(|x| !x.is_finite()) {
+                    return Err(format!(
+                        "{}: a marker of the immersed boundary has a non-finite position or velocity at t = {} s (the structure diverged; the payload is not sent to the lattice): use the strong coupling ('Coupling iterations' 4–8 on the domain), a smaller Run Setup step, a stiffer or heavier structure or a lower flow speed",
+                        o.comp,
+                        fmt(t)
+                    ));
+                }
+                ibm_cmds.push((
+                    format!(
+                        "IBM {} {n} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {}",
+                        o.id, cl[0], cl[1], cl[2], vl[0], vl[1], vl[2], wl[0], wl[1], wl[2], ib.mode
+                    ),
+                    pay,
+                ));
+                ib.up = (cl, vl);
+            } else {
+                lines.push(format!(
+                    "POSE {} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e}",
+                    o.id, cl[0], cl[1], cl[2], ql[0], ql[1], ql[2], ql[3], vl[0], vl[1], vl[2], wl[0], wl[1], wl[2]
+                ));
+            }
+            if o.heat == HeatMode::Resolved && o.ibm.is_none() {
+                // the lattice wall ramps over the coming call from the present temperature to the one predicted for its end
+                // (linear in time over the call): the function of an unwired body, else the last change of the node
+                // damped by 1/(1 + g·Δt/C), so that a node that relaxes within a step against the fluid is not
+                // over-extrapolated
+                let (tw0, tw1) = match (o.heat_ext, thermal) {
+                    (Some(i), Some(th)) => {
+                        let tw = th.ext_temp(i);
+                        resolved_wall_ramp(
+                            tw,
+                            o.t_prev,
+                            o.cpl_g,
+                            o.cap,
+                            self.step_dt,
+                            o.cpl_dt,
+                            predict_dt.is_some() && self.rt_fast_mode,
+                        )
+                    }
+                    (Some(_), None) => {
+                        let tw = if o.t_wall.is_finite() && o.t_wall > 0.0 { o.t_wall } else { self.t0 };
+                        (tw, tw)
+                    }
+                    (None, _) => (o.t_wall_fn.eval(t), o.t_wall_fn.eval(t + self.step_dt)),
+                };
+                o.t_prev = tw0;
+                o.t_wall = tw0;
+                o.tw_ramp = (tw0, tw1);
+                t_sent.push((tw0.max(tw1), tw0.min(tw1), o.comp.clone()));
+                lines.push(format!(
+                    "TWALL {} {:e} {:e}",
+                    o.id,
+                    1.0 + (tw0 - self.t0) / self.t_span,
+                    1.0 + (tw1 - self.t0) / self.t_span
+                ));
+            }
+            // approach-flow samples (the correlation, and the coupling conductance of resolved walls)
+            if o.heat != HeatMode::None {
+                // approach-flow samples: a ring around the object (local flow direction), then two points upstream
+                // along the flow direction of the last step, one characteristic length and two cells off the object
+                let r = o.reach + 2.0 * dx;
+                let r_up = o.reach + (2.0 * dx).max(o.l_char);
+                let first = samples.len();
+                for d in ring_dirs(self.dim3) {
+                    samples.push(add(c, scale(d, r)));
+                }
+                // far upstream: a cross of points over the object's frontal extent (the mean speed of the flow it meets, also the
+                // flow that passes it at the sides)
+                let up = sub(c, scale(o.flow_dir, r_up));
+                let lat: Vec<V3> = if self.dim3 {
+                    let (e1, e2) = perp(o.flow_dir);
+                    vec![e1, scale(e1, -1.0), e2, scale(e2, -1.0)]
+                } else {
+                    let e = [-o.flow_dir[1], o.flow_dir[0], 0.0];
+                    vec![e, scale(e, -1.0)]
+                };
+                samples.push(up);
+                for e in lat {
+                    samples.push(add(up, scale(e, 0.75 * o.reach)));
+                }
+                samples.push(sub(c, scale(o.flow_dir, r)));
+                o.samples = (first, samples.len() - first);
+            }
+        }
+        for p in self.probes.iter_mut() {
+            p.idx = samples.len();
+            samples.push(add(self.center, p.rel));
+        }
+        // wall-pressure probes of FE solids, the FW-H panels and the droplet parcels
+        for o in self.objs.iter_mut() {
+            if let (Some(v), Some(fx)) = (o.vof.as_mut(), o.flex.as_ref()) {
+                v.first = samples.len();
+                samples.extend(v.points(fx));
+            }
+        }
+        for f in self.fwh.iter_mut() {
+            f.first = samples.len();
+            samples.extend(f.positions());
+        }
+        for sp in self.sprays.iter_mut() {
+            sp.first = samples.len();
+            samples.extend(sp.positions());
+        }
+        // the fluid in front of every inlet opening (back-pressure and temperature for the gas network)
+        for i in self.inlets.iter_mut() {
+            i.sample = samples.len();
+            samples.push(add(self.lo, scale(i.probe, dx)));
+        }
+        // CFD-DEM coupled Chrono particle clouds: sample fluid velocity (and 3-axis finite-difference
+        // gradient probes when coarse VOLUME is absent and n <= 512) at in-domain particles, and
+        // deposit equal-and-opposite drag reaction onto the lattice via VFORCE when two-way is enabled
+        if !self.clouds.is_empty() {
+            let box_hi = add(lo_box, [n_lat[0] as f64 * dx, n_lat[1] as f64 * dx, n_lat[2] as f64 * dx]);
+            let margin = 0.25 * dx;
+            let u_init = scale(self.dir, self.u_inf.eval(t) * startup_ramp(t, ramp_t));
+            let first_step = self.steps == 0;
+            let have_vol_grid = self.last_vol_vel.is_some() || want_vol;
+            for cl in self.clouds.iter_mut() {
+                let pos = sim.particles_get_f64(cl.cloud_id, cl.n);
+                let vel_p = if predict_dt.is_some() { sim.particles_get_vel(cl.cloud_id, cl.n) } else { Vec::new() };
+                cl.s0 = samples.len();
+                cl.s_idx.clear();
+                cl.grad_signs.clear();
+                let use_offset_probes = !have_vol_grid && cl.n <= 512;
+                cl.grad_probes = use_offset_probes;
+                cl.grad_h = dx;
+                let mut cell_f: std::collections::BTreeMap<(usize, usize, usize), V3> =
+                    std::collections::BTreeMap::new();
+                let mut in_now = vec![false; cl.n];
+                for (i, &p) in pos.iter().enumerate() {
+                    if !p.iter().all(|x| x.is_finite()) {
+                        continue;
+                    }
+                    let inside = p[0] >= lo_box[0] + margin
+                        && p[0] <= box_hi[0] - margin
+                        && p[1] >= lo_box[1] + margin
+                        && p[1] <= box_hi[1] - margin
+                        && p[2] >= lo_box[2] + margin
+                        && p[2] <= box_hi[2] - margin;
+                    if inside {
+                        in_now[i] = true;
+                        // In pipelined async mode, probe at predicted end-of-step particle location
+                        // (clamped within the box) so probes evaluated at t1 align with Chrono at t1.
+                        let p_probe = if let Some(dt_p) = predict_dt
+                            && i < vel_p.len()
+                            && vel_p[i].iter().all(|x| x.is_finite())
+                        {
+                            let mut pp = add(p, scale(vel_p[i], dt_p));
+                            for a in 0..3 {
+                                pp[a] = pp[a].clamp(lo_box[a] + margin, box_hi[a] - margin);
+                            }
+                            pp
+                        } else {
+                            p
+                        };
+                        cl.x_sample[i] = p_probe;
+                        samples.push(p_probe);
+                        if use_offset_probes {
+                            let mut sgns = [0.0; 3];
+                            for j in 0..3 {
+                                let mut pj = p_probe;
+                                if p_probe[j] + dx <= box_hi[j] - margin {
+                                    pj[j] += dx;
+                                    sgns[j] = 1.0;
+                                } else if p_probe[j] - dx >= lo_box[j] + margin {
+                                    pj[j] -= dx;
+                                    sgns[j] = -1.0;
+                                }
+                                samples.push(pj);
+                            }
+                            cl.grad_signs.push(sgns);
+                        }
+                        cl.s_idx.push(i);
+                        if cl.two_way && i < cl.last_drag.len() {
+                            let f_reac = scale(cl.last_drag[i], -1.0 / fs);
+                            if f_reac.iter().all(|x| x.is_finite()) && norm(f_reac) > 0.0 {
+                                let pl = scale(sub(p, lo_box), 1.0 / dx);
+                                let ix =
+                                    (pl[0].floor() as isize).clamp(0, n_lat[0].saturating_sub(1) as isize) as usize;
+                                let iy =
+                                    (pl[1].floor() as isize).clamp(0, n_lat[1].saturating_sub(1) as isize) as usize;
+                                let iz =
+                                    (pl[2].floor() as isize).clamp(0, n_lat[2].saturating_sub(1) as isize) as usize;
+                                let e = cell_f.entry((ix, iy, iz)).or_insert([0.0; 3]);
+                                e[0] += f_reac[0];
+                                e[1] += f_reac[1];
+                                e[2] += f_reac[2];
+                            }
+                        }
+                    }
+                }
+                if first_step {
+                    cl.u_fluid.fill(None);
+                    cl.u_grad.fill([[0.0; 3]; 3]);
+                    cl.has_grad = false;
+                    for &pi in &cl.s_idx {
+                        cl.u_fluid[pi] = Some(u_init);
+                        cl.rho_fluid[pi] = self.rho;
+                    }
+                } else {
+                    for (i, &inside) in in_now.iter().enumerate() {
+                        if !inside {
+                            cl.u_fluid[i] = None;
+                            cl.u_grad[i] = [[0.0; 3]; 3];
+                        }
+                    }
+                }
+                if cl.two_way {
+                    // Clamp per-cell lattice force magnitude to <= 0.05 for LBM stability
+                    const MAX_CELL_FORCE_LAT: f64 = 0.05;
+                    let mut pay: Vec<f32> = Vec::with_capacity(6 * cell_f.len());
+                    for ((ix, iy, iz), mut f) in cell_f {
+                        let fm = norm(f);
+                        if fm > MAX_CELL_FORCE_LAT {
+                            f = scale(f, MAX_CELL_FORCE_LAT / fm);
+                        }
+                        pay.extend_from_slice(&[
+                            ix as f32 + 0.5,
+                            iy as f32 + 0.5,
+                            iz as f32 + 0.5,
+                            f[0] as f32,
+                            f[1] as f32,
+                            f[2] as f32,
+                        ]);
+                    }
+                    vforces.push((cl.vforce_id, pay.len() / 6, pay));
+                }
+            }
+        }
+        for l in lines {
+            self.queue_cmd(&l, None, T_CMD)?;
+        }
+        for (hi, lo, what) in t_sent {
+            self.t_guard(hi, &format!("the wall temperature of {what}"))?;
+            self.t_guard(lo, &format!("the wall temperature of {what}"))?;
+        }
+        for (l, pay) in ibm_cmds {
+            self.queue_cmd(&l, Some(&pay), T_CMD)?;
+        }
+        for (id, n, pay) in vforces {
+            self.queue_cmd(&format!("VFORCE {id} {n}"), Some(&pay), T_CMD)?;
+        }
+        if !samples.is_empty() {
+            let flat: Vec<f32> = samples
+                .iter()
+                .flat_map(|p| {
+                    let l = self.to_lat(*p);
+                    [l[0] as f32, l[1] as f32, l[2] as f32]
+                })
+                .collect();
+            self.queue_cmd(&format!("PROBES {}", samples.len()), Some(&flat), T_CMD)?;
+        }
+        self.samples = samples;
+        Ok(pred_vel)
+    }
+
+    /// Lattice units of mass [kg] and of heat (temperature × cell volume) [J] (a 2D lattice stands for the span of the box).
+    pub(super) fn units(&self) -> (f64, f64) {
+        let depth = if self.dim3 { 1.0 } else { self.span / self.dx };
+        let m = self.rho * self.dx.powi(3) * depth;
+        (m, m * self.cp * self.t_span)
+    }
+
+    /// Sanity / divergence guard for temperatures [K] exchanged with or read from the thermal lattice (`omp-lbm`
+    /// stores thermal DDFs in FP32, so there is no FP16 dynamic-range overflow; this catches non-finite values,
+    /// unphysical negative Kelvin temperatures, or runaway numerical blow-up).
+    pub(super) fn t_guard(&mut self, t: f64, what: &str) -> Result<(), String> {
+        if !self.thermal {
+            return Ok(());
+        }
+        if !t.is_finite() {
+            return Err(format!("{what} became non-finite: the thermal lattice of {} diverged", self.comp));
+        }
+        if self.t0 > 0.0 && t < 0.0 {
+            return Err(format!(
+                "{what} fell below absolute zero ({} K): the thermal lattice of {} became numerically unstable; check the reference speed and lattice resolution",
+                fmt(t),
+                self.comp
+            ));
+        }
+        let max_dev = 1e4 * self.t_span.max(50.0);
+        if (t - self.t0).abs() > max_dev {
+            return Err(format!(
+                "{what} reached {} K ({} K from T0): the thermal lattice of {} diverged; check the reference speed, heat sources and lattice resolution",
+                fmt(t),
+                fmt((t - self.t0).abs()),
+                self.comp
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the fluid carries a temperature (the thermal lattice or the passive temperature).
+    pub(super) fn has_t(&self) -> bool {
+        self.thermal || self.passive
+    }
+
+    /// The sources of the coming `nsteps` LBM steps (sent before STEP): the gas of every inlet (what the gas network
+    /// delivered into its reservoir over this study step, or its own flow), and the correlation heat that left the thermal
+    /// node of every body in the last thermal step into the fluid cells next to it. Amounts of a step without LBM steps
+    /// wait for the next one, so the lattice gets exactly what the networks give.
+    pub(super) fn sources(
+        &mut self,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        mut gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+        dt_study: f64,
+        nsteps: u64,
+    ) -> Result<(), String> {
+        let (m_unit, e_unit) = self.units();
+        let (dx, t0d, cp) = (self.dx, self.t0, self.cp);
+        let carry_t = self.has_t();
+        let ramp_t = self.ramp_t;
+        let mut cmds: Vec<(String, Vec<f32>)> = vec![];
+        // equivalent temperatures of the inlet gas [K] (range check of the lattice temperature)
+        let mut t_in: Vec<(f64, String)> = vec![];
+        for inl in self.inlets.iter_mut() {
+            // what enters over this step: mass flow, total enthalpy per kg (absolute, with formation), composition
+            let (mdot, h0, y): (f64, f64, Vec<f64>) = match (inl.gas, gas.as_deref_mut(), self.sp.as_ref()) {
+                (true, Some(g), Some(sp)) => {
+                    let vi = match inl.vi {
+                        Some(v) => v,
+                        None => {
+                            let v = g
+                                .net
+                                .vols
+                                .iter()
+                                .position(|v| v.comp == inl.comp && v.fixed.is_some())
+                                .ok_or_else(|| format!("{}: its reservoir is not in the gas network", inl.comp))?;
+                            inl.vi = Some(v);
+                            v
+                        }
+                    };
+                    let v = &g.net.vols[vi];
+                    // the network may draw gas out of the box through the opening (backflow): the source cells only add gas
+                    let (md, h, bf) =
+                        gas_inlet_flow_and_enthalpy(v.mdot_mean, v.hdot_mean, || sp.mech.mix(&inl.y_own).h(t0d), dt);
+                    inl.backflow += bf;
+                    if v.mdot_mean < -1e-12 && !self.backflow_warned {
+                        self.backflow_warned = true;
+                        self.warnings.push(format!(
+                            "{}: Warning: at t = {} s the gas network draws {} kg/s out of the box through {} (backflow): an inlet only adds gas, so the reverse flow is set to zero (the network's mass and enthalpy of it are not taken from the fluid; the channel 'backflow not taken from the box' of the inlet sums the mass); the pressure behind the inlet must stay above the pressure in the box",
+                            self.comp,
+                            fmt(t0),
+                            fmt(-v.mdot_mean),
+                            inl.comp
+                        ));
+                    }
+                    let y = if md > 0.0 {
+                        let y_gas = g.net.inflow_y(vi);
+                        if Arc::ptr_eq(&g.net.mech, &sp.mech) {
+                            y_gas
+                        } else {
+                            if inl.gas_sp_map.as_ref().map_or(true, |m| m.len() != g.net.mech.n()) {
+                                inl.gas_sp_map =
+                                    Some(g.net.mech.species.iter().map(|s| sp.mech.index(&s.name)).collect());
+                            }
+                            let map = inl.gas_sp_map.as_ref().unwrap();
+                            remap_gas_species(&y_gas, map, sp.mech.n())
+                        }
+                    } else {
+                        inl.y_own.clone()
+                    };
+                    (md, h, y)
+                }
+                (true, None, _) => {
+                    return Err(format!("{}: gas network runtime missing for gas-coupled inlet", inl.comp));
+                }
+                (false, _, Some(sp)) => {
+                    let tm = t0 + 0.5 * dt;
+                    let t_in = inl.t_fn.eval(tm);
+                    // own flow: the startup ramp of the domain, like the far field (an injected mass that starts at once
+                    // sends a pressure wave of its own)
+                    let s_ramp = if inl.ramp { startup_ramp(tm, ramp_t) } else { 1.0 };
+                    (inl.flow.eval(tm).max(0.0) * s_ramp, sp.mech.mix(&inl.y_own).h(t_in), inl.y_own.clone())
+                }
+                _ => (0.0, 0.0, vec![]),
+            };
+            let Some(sp) = self.sp.as_ref() else { continue };
+            // sensible enthalpy above the fluid temperature T0 at the gas's composition; the rest (formation) stays with the species
+            let mix = sp.mech.mix(&y);
+            let (q, q_sens, t_eq, u_jet) =
+                inlet_sensible_state(mdot, h0, mix.h(t0d), t0d, cp, self.rho, inl.area, carry_t);
+            inl.mdot = mdot;
+            inl.q_sens = q_sens;
+            inl.t_gas = if mdot > 0.0 { mix.t_from_h(h0, inl.t_gas.max(200.0)) } else { t0d };
+            inl.t_eq = t_eq;
+            inl.u_jet = u_jet;
+            inl.y_now = y.clone();
+            let npts = inl.points.len() / 3;
+            let inj = inlet_step_injection(
+                inl.pending,
+                mdot,
+                q,
+                dt,
+                self.dt,
+                nsteps,
+                m_unit,
+                cp,
+                t0d,
+                self.t_span,
+                carry_t,
+                inl.per_layer,
+                npts,
+                inl.momentum,
+            );
+            inl.pending = inj.pending_after;
+            if nsteps == 0 {
+                continue;
+            }
+            if let Some(t_k) = inj.t_inj_k {
+                t_in.push((t_k, inl.comp.clone()));
+            }
+            let ys = sp.pick(&y);
+            let mut line = format!("SOURCE {} {npts} {:e} 0 {:e}", inl.src, inj.m_lat, inj.t_lat);
+            for v in &ys {
+                line += &format!(" {v:e}");
+            }
+            cmds.push((line, inl.points.clone()));
+            let f = inj.f_jet_per_cell;
+            let mut pay: Vec<f32> = Vec::with_capacity(6 * npts);
+            for p in inl.points.chunks_exact(3) {
+                pay.extend_from_slice(&[
+                    p[0],
+                    p[1],
+                    p[2],
+                    (f * inl.normal[0]) as f32,
+                    (f * inl.normal[1]) as f32,
+                    (f * inl.normal[2]) as f32,
+                ]);
+            }
+            cmds.push((format!("VFORCE {} {npts}", 1000 + inl.src), pay));
+        }
+        // a fuel-rich inlet gas that burns in the lattice: the constant-density lattice does not expand it
+        if let (Some(rc), Some(sp)) = (self.react.as_mut(), self.sp.as_ref())
+            && !rc.warned
+        {
+            for inl in self.inlets.iter().filter(|i| i.mdot > 0.0) {
+                let dta = rc.tab.dt_ad(&sp.pick(&inl.y_now));
+                if dta > 0.3 * inl.t_eq.max(t0d) {
+                    rc.warned = true;
+                    self.warnings.push(format!(
+                        "{}: Warning: the gas of {} can release heat for a temperature rise of {} K in the lattice (from {} K): the constant-density lattice does not expand the burning gas (velocities too low by up to the density ratio {}); the reactions are meant for low heat release (dilute fuel, afterburning) or volumetric reaction zones",
+                        self.comp,
+                        inl.comp,
+                        fmt(dta),
+                        fmt(inl.t_eq.max(t0d)),
+                        fmt(1.0 + dta / inl.t_eq.max(t0d))
+                    ));
+                }
+            }
+        }
+        // back-pressure and temperature of the fluid at the openings for the next gas step
+        if let Some(g) = gas.as_deref_mut() {
+            for inl in &self.inlets {
+                let (Some(vi), Some(s)) = (inl.vi, self.sampled.get(inl.sample)) else { continue };
+                let (p_abs, tf) = gas_inlet_boundary_state(inl.p_amb, s[0], s[4], t0d, carry_t);
+                g.net.vols[vi].fixed = Some((FnSpec::Const { v: p_abs }, FnSpec::Const { v: tf }));
+            }
+        }
+        for (t, what) in t_in {
+            self.t_guard(t, &format!("the gas of {what}"))?;
+        }
+        // correlation heat into the fluid cells next to the bodies (needs a temperature field): the node's heat over this step predicted with the conductance and fluid temperature
+        // of the last step and the node temperature now, plus what the node gave beyond the earlier predictions
+        // (`heat_pending`, booked at the start of the step); unwired bodies: their wall temperature at mid-step
+        if carry_t {
+            for o in self.objs.iter_mut().filter(|o| o.heat == HeatMode::Corr) {
+                o.q_fluid = 0.0;
+                if nsteps == 0 {
+                    // nothing given: what the node gives waits in `heat_pending`
+                    continue;
+                }
+                let (has_ext, t_wall) = match (o.heat_ext, thermal) {
+                    (Some(i), Some(th)) => (true, th.ext_temp(i)),
+                    (Some(_), None) => (true, if o.t_wall.is_finite() && o.t_wall > 0.0 { o.t_wall } else { self.t0 }),
+                    (None, _) => (false, o.t_wall_fn.eval(t0 + 0.5 * dt)),
+                };
+                let (e, pending_after) =
+                    correlation_heat_injection(has_ext, o.cpl_g, o.cpl_tf, t_wall, dt_study, dt, o.heat_pending);
+                o.heat_pending = pending_after;
+                o.q_fluid = e / dt.max(1e-300);
+                let h_lat = e / (nsteps as f64 * e_unit);
+                if o.ibm.is_some() {
+                    // no voxelized wall: the cells at the markers, one cell out along their normals
+                    let ib = o.ibm.as_ref().unwrap();
+                    let mut pts: Vec<f32> = Vec::with_capacity(3 * ib.m.len());
+                    for k in 0..ib.m.len() {
+                        let (x, nr) = match (ib.m.at[k], &o.flex) {
+                            (Anchor::Rigid(p), _) => (add(o.c, qrot(o.q, p)), qrot(o.q, ib.m.normal[k])),
+                            (a, Some(fx)) => (fx.marker_state(&a).0, fx.marker_normal(&a, ib.m.normal[k], self.dim3)),
+                            _ => (o.c, [0.0; 3]),
+                        };
+                        let l = scale(add(sub(x, self.lo), scale(nr, 1.5 * dx)), 1.0 / dx);
+                        pts.extend([l[0] as f32, l[1] as f32, if self.dim3 { l[2] as f32 } else { 0.5 }]);
+                    }
+                    let npts = pts.len() / 3;
+                    let mut line = format!("SOURCE {} {npts} 0 {:e} 1", 30000 + o.id as u32, h_lat);
+                    for _ in 0..self.sp.as_ref().map_or(0, |s| s.names.len()) {
+                        line += " 0";
+                    }
+                    cmds.push((line, pts));
+                } else {
+                    cmds.push((format!("QWALL {} {:e}", o.id, h_lat), vec![]));
+                }
+            }
+        }
+        for (l, pay) in cmds {
+            let pay_opt = if pay.is_empty() && !l.starts_with("SOURCE") && !l.starts_with("VFORCE") {
+                None
+            } else {
+                Some(pay.as_slice())
+            };
+            self.queue_cmd(&l, pay_opt, T_CMD)?;
+        }
+        Ok(())
+    }
+
+    /// Optional environment override for automatic sub-rate CFD exchange batch size
+    /// (`OMP_CFD_BATCH_MAX`, `1` disables sub-rate batching; `None` uses the mode default:
+    /// `6` in Regular/Opt/MC/V&V, `12` in RT fast mode when `fsi_iter <= 1`).
+    pub(super) fn env_batch_max() -> Option<u64> {
+        static VAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            std::env::var("OMP_CFD_BATCH_MAX").ok().and_then(|s| s.trim().parse::<u64>().ok()).map(|v| v.max(1))
+        })
+    }
+
+    #[inline]
+    pub(super) fn effective_batch_max(&self) -> u64 {
+        effective_batch_max_for(Self::env_batch_max(), self.rt_fast_mode, self.fsi_iter)
+    }
+
+    /// Evaluates whether the current study step `(t0, dt)` should be deferred into a batched
+    /// multi-step CFD IPC exchange to avoid per-step IPC/GPU sync overhead when study `dt` is
+    /// much smaller than the aerodynamic timescale (e.g., 100 us PMSM/FOC steps with actuator-disk
+    /// rotors). Returns `false` whenever accuracy-critical coupling, rapid rotor RPM transients,
+    /// moving-body displacement `> 0.15 dx`, or visualization frames require immediate exchange.
+    pub(super) fn should_defer_batch(&self, sim: &mut Sim, t0: f64, dt: f64, nsteps: u64, field: bool) -> bool {
+        let batch_max = self.effective_batch_max();
+        if batch_max <= 1
+            || field
+            || self.steps == 0
+            || nsteps == 0
+            || nsteps >= batch_max
+            || (self.t_end > 0.0 && t0 + dt >= self.t_end - 1e-12 * self.t_end.abs().max(1.0))
+            || self.fsi_iter > 1
+            || self.free_surface
+            || !self.inlets.is_empty()
+            || !self.fwh.is_empty()
+            || !self.sprays.is_empty()
+            || !self.clouds.is_empty()
+            || !self.part_sets.is_empty()
+            || !(self.dt > 0.0 && dt > 0.0)
+        {
+            return false;
+        }
+        // Keep flexible FE parts, resolved thermal shells, added-mass-sensitive bodies, and
+        // geometry-resolved (non-actuator) spinning rotors at full exchange rate.
+        if self.objs.iter().any(|o| {
+            o.flex.is_some()
+                || o.heat == HeatMode::Resolved
+                || o.r0 >= 0.3
+                || o.rotor.as_ref().is_some_and(|r| r.act.is_none())
+        }) {
+            return false;
+        }
+
+        let dt_next = self.batch_dt_acc + dt;
+        // Aerodynamic half-cell convective transit time cap (hard cap 1 ms).
+        let u_char = self.umax.max(self.viz.u_ref).max(1.0);
+        let mut max_dt = (0.5 * self.dx / u_char).min(0.001);
+        if self.ramp_t > 0.0 && t0 < self.ramp_t {
+            max_dt = max_dt.min(0.05 * self.ramp_t);
+        }
+
+        let v_frame_cur = if let Some((b, _)) = self.follow {
+            let s = sim.body_get(b);
+            let mut vf = [s[7], s[8], s[9]];
+            if !self.dim3 {
+                vf[2] = 0.0;
+            }
+            vf
+        } else {
+            self.v_frame
+        };
+
+        let mut act_idx = 0usize;
+        for o in &self.objs {
+            if let Some(r) = &o.rotor {
+                // Flush immediately if rotor angular speed changed by > 2% since last exchange.
+                let om_now = match r.shaft {
+                    Some((sid, _)) => sim.shaft_get(sid)[1],
+                    None => r.rpm.eval(t0 + dt) * PI / 30.0 * startup_ramp(t0 + dt, self.ramp_t),
+                };
+                if let Some(&om_prev) = self.last_rotor_omega.get(act_idx) {
+                    let denom = om_now.abs().max(om_prev.abs()).max(50.0);
+                    if (om_now - om_prev).abs() > 0.02 * denom {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                act_idx += 1;
+                // Keep >= 8 samples per blade-passing period when acoustic harmonics are active.
+                if r.harmonics > 0 && om_now.abs() > 1.0 && r.blades > 0 {
+                    let bpf1 = (r.blades as f64) * om_now.abs() / (2.0 * PI);
+                    max_dt = max_dt.min(1.0 / (8.0 * bpf1));
+                }
+                continue;
+            }
+            if let Src::Body(b) = o.src {
+                let s = sim.body_get(b);
+                let mut vb = sub([s[7], s[8], s[9]], v_frame_cur);
+                let mut wb = [s[10], s[11], s[12]];
+                if !self.dim3 {
+                    vb[2] = 0.0;
+                    wb = [0.0, 0.0, wb[2]];
+                }
+                let v_surf = norm(vb) + norm(wb) * o.reach;
+                if v_surf > 1e-9 {
+                    max_dt = max_dt.min(0.15 * self.dx / v_surf);
+                }
+            }
+        }
+
+        let target_steps = (max_dt / self.dt).floor().clamp(1.0, batch_max as f64) as u64;
+        nsteps < target_steps && dt_next <= max_dt
+    }
+
+    pub(super) fn record_rotor_omegas(&mut self) {
+        self.last_rotor_omega.clear();
+        for o in &self.objs {
+            if let Some(r) = &o.rotor
+                && r.act.is_some()
+            {
+                self.last_rotor_omega.push(r.omega);
+            }
+        }
+    }
+
+    /// Prepares all pre-`STEP` commands (pipelined without per-command roundtrips) and dispatches
+    /// a non-blocking `STEP` command. Returns `Ok(None)` when `nsteps == 0 && !field` (or when
+    /// sub-rate batching defers the exchange), or `Ok(Some((nsteps, u_world, t0_exch, dt_exch, dt_study)))`
+    /// when a `STEP` reply is in flight for [`Dom::finish_sync_step`].
+    pub(super) fn begin_sync_step(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+        external_permit: bool,
+    ) -> Result<Option<(u64, V3, f64, f64, f64)>, String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        // rotor angles of prescribed-speed rotors: integrate over the previous step
+        let ramp_t = self.ramp_t;
+        for o in self.objs.iter_mut() {
+            if let Some(r) = o.rotor.as_mut()
+                && r.shaft.is_none()
+            {
+                let om1 = r.rpm.eval(t0) * PI / 30.0 * startup_ramp(t0, ramp_t);
+                r.angle += 0.5 * (r.omega + om1) * dt;
+            }
+        }
+        // heat coupling, what the thermal node gave in the last step (Robin condition of the node against the lattice wall): Resolved
+        // walls keep the running total of the lattice heat the node has not paid yet, correlation bodies what the node gave
+        // and the fluid has not got yet
+        if let Some(th) = thermal.as_deref() {
+            let carry_t = self.has_t();
+            for o in self.objs.iter_mut() {
+                let Some(i) = o.heat_ext else { continue };
+                o.heat_pending =
+                    heat_pending_after_thermal_step(o.heat, carry_t, o.heat_pending, o.cpl_q, th.ext_heat(i), o.cpl_dt);
+            }
+        }
+        let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
+        let nsteps = target.saturating_sub(self.steps);
+        if self.should_defer_batch(sim, t0, dt, nsteps, field) {
+            self.batch_dt_acc += dt;
+            self.batch_steps_skipped += 1;
+            let rho = self.rho;
+            for o in self.objs.iter_mut() {
+                if let Some(r) = o.rotor.as_mut() {
+                    if let Some((sid, _)) = r.shaft {
+                        let s = sim.shaft_get(sid);
+                        r.angle = s[0];
+                        r.omega = s[1];
+                    }
+                } else if norm(o.g) > 0.0 {
+                    o.apply_loads(sim, rho).map_err(ctx)?;
+                }
+                if o.heat != HeatMode::None {
+                    o.cpl_dt = dt;
+                }
+            }
+            return Ok(None);
+        }
+        let dt_exch = self.batch_dt_acc + dt;
+        let t0_exch = t0 - self.batch_dt_acc;
+        self.batch_dt_acc = 0.0;
+        self.batch_steps_skipped = 0;
+
+        self.step_dt = dt_exch;
+        let _ = self.place_inner(sim, thermal.as_deref(), t0, None, self.vol.is_some() && field).map_err(ctx)?;
+        self.record_rotor_omegas();
+        // a box that follows an accelerating body is not an inertial frame: the fluid gets the fictitious force −ρ·a
+        if self.gforce
+            && let Some((b, _)) = self.follow
+        {
+            let s = sim.body_get(b);
+            let mut gf = scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx);
+            if !self.dim3 {
+                gf[2] = 0.0;
+            }
+            if gf.iter().all(|x| x.is_finite()) && norm(sub(gf, self.last_gf)) > 1e-9 {
+                self.queue_cmd(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
+                self.last_gf = gf;
+            }
+        }
+        // far field seen in the box frame
+        let u_world = scale(self.dir, self.u_inf.eval(t0 + dt));
+        let mut ff = scale(sub(u_world, self.v_frame), self.dt / self.dx);
+        if !self.dim3 {
+            ff[2] = 0.0;
+        }
+        let mut ff_changed = false;
+        if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
+            self.queue_cmd(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            self.last_ff = ff;
+            ff_changed = true;
+        }
+        if self.frozen_flow_after > 0.0 && !self.frozen_active && t0 + 1e-12 >= self.frozen_flow_after {
+            self.queue_cmd("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = true;
+            self.warnings.push(format!(
+                "{}: froze momentum LBM at t = {} s (FROZEN_FLOW 1); advancing thermal, scalar, and reaction fields on steady velocity field",
+                self.comp,
+                fmt(t0),
+            ));
+        }
+        self.sources(thermal.as_deref(), gas, t0_exch, dt_exch, dt, nsteps).map_err(ctx)?;
+        // Auto-unfreeze: if an inlet/boundary changed or a body started moving while
+        // auto-frozen, immediately issue `FROZEN_FLOW 0` to resume full momentum LBM.
+        let inlet_changed = self.auto_freeze_prev.as_ref().is_some_and(|(_, _, _, prev_mdot)| {
+            self.inlets.iter().enumerate().any(|(i, inl)| {
+                inl.momentum
+                    && prev_mdot
+                        .get(i)
+                        .is_some_and(|&pm| (inl.mdot - pm).abs() > 1e-4 * inl.mdot.abs().max(pm.abs()).max(1e-12))
+            })
+        });
+        let moving_now = self.has_moving_body();
+        if self.auto_frozen && (ff_changed || inlet_changed || moving_now) {
+            self.queue_cmd("FROZEN_FLOW 0", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = false;
+            self.auto_frozen = false;
+            self.auto_freeze_streak = 0;
+            self.auto_freeze_prev = None;
+            self.warnings.push(format!(
+                "{}: resumed momentum LBM at t = {} s (FROZEN_FLOW 0) after boundary/inlet or moving-body change",
+                self.comp,
+                fmt(t0),
+            ));
+        } else if ff_changed || inlet_changed || moving_now {
+            self.auto_freeze_streak = 0;
+        }
+        if nsteps == 0 && !field {
+            self.drain_pipelined_replies(T_CMD).map_err(ctx)?;
+            // buoyancy acts from the start, also before the first lattice step
+            let rho = self.rho;
+            for o in self.objs.iter_mut().filter(|o| o.rotor.is_none() && norm(o.g) > 0.0) {
+                o.apply_loads(sim, rho).map_err(ctx)?;
+            }
+            let (nu, g_dom, dx) = (self.nu, self.g_dom, self.dx);
+            for cl in self.clouds.iter_mut() {
+                compute_and_apply_cloud_drag(cl, sim, nu, rho, g_dom, dx, dt);
+            }
+            // no lattice heat in this step: a resolved wall's node pays only its debt, a correlation body keeps its
+            // coupling (what it gives waits for the next call)
+            for o in self.objs.iter_mut().filter(|o| o.heat != HeatMode::None) {
+                if o.heat == HeatMode::Resolved {
+                    if let (Some(i), Some(th)) = (o.heat_ext, thermal.as_deref_mut()) {
+                        th.ext_set(i, 0.0, o.t_wall, o.heat_pending / dt);
+                    }
+                    o.cpl_q = 0.0;
+                }
+                o.cpl_dt = dt;
+            }
+            return Ok(None);
+        }
+        let revox_eff = self.effective_revox();
+        let step_cmd = format!("STEP {nsteps} {revox_eff} {}", field as i32);
+        if external_permit {
+            self.helper.send_async_with_external_permit(&step_cmd).map_err(ctx)?;
+        } else {
+            self.helper.send_async(&step_cmd).map_err(ctx)?;
+        }
+        Ok(Some((nsteps, u_world, t0_exch, dt_exch, dt)))
+    }
+
+    /// Monitors steady-flow convergence on eligible thermal/species/reaction/1-way-particle domains
+    /// and issues `FROZEN_FLOW 1` once velocity and forces remain stationary within `1e-4` for 5
+    /// exchanges where `umax` was freshly evaluated (or objects/probes were updated).
+    pub(super) fn update_auto_freeze(&mut self, t0: f64, dt: f64, nsteps: u64, umax_fresh: bool) -> Result<(), String> {
+        if nsteps > 0 && !self.frozen_active && self.auto_freeze_eligible() && !self.has_moving_body() {
+            if !umax_fresh && self.objs.is_empty() && self.probes.is_empty() {
+                return Ok(());
+            }
+            let name = self.comp.clone();
+            let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+            let driven =
+                (self.has_ff && norm(self.u_rel) > 1e-9) || self.inlets.iter().any(|i| i.momentum && i.mdot > 1e-12);
+            let cur_obj_f: Vec<V3> = self.objs.iter().map(|o| o.f).collect();
+            let cur_probe_u: Vec<V3> = self.probes.iter().map(|p| [p.vals[0], p.vals[1], p.vals[2]]).collect();
+            let cur_inlet_m: Vec<f64> = self.inlets.iter().map(|i| i.mdot).collect();
+            let flow_ready = !driven || (self.steps >= 10 && self.umax >= 1e-6 * self.viz.u_ref.max(1e-3));
+            let past_ramp = t0 + 1e-12 >= self.ramp_t;
+            if flow_ready
+                && past_ramp
+                && let Some((prev_umax, prev_f, prev_u, _)) = self.auto_freeze_prev.as_ref()
+                && prev_f.len() == cur_obj_f.len()
+                && prev_u.len() == cur_probe_u.len()
+            {
+                let u_ref_scale = self.viz.u_ref.max(1e-3);
+                let mut rel_diff = (self.umax - *prev_umax).abs() / self.umax.max(*prev_umax).max(1e-6 * u_ref_scale);
+                for (o, pf) in self.objs.iter().zip(prev_f) {
+                    let f_floor = 1e-9 * self.rho * u_ref_scale * u_ref_scale * o.a_ref.max(self.dx * self.dx);
+                    let f_den = norm(o.f).max(norm(*pf)).max(f_floor).max(1e-15);
+                    rel_diff = rel_diff.max(norm(sub(o.f, *pf)) / f_den);
+                }
+                for (p, pu) in self.probes.iter().zip(prev_u) {
+                    let u_now = [p.vals[0], p.vals[1], p.vals[2]];
+                    let p_den = norm(u_now).max(norm(*pu)).max(1e-6 * u_ref_scale);
+                    rel_diff = rel_diff.max(norm(sub(u_now, *pu)) / p_den);
+                }
+                if rel_diff.is_finite() && rel_diff < 1e-4 {
+                    self.auto_freeze_streak += 1;
+                } else {
+                    self.auto_freeze_streak = 0;
+                }
+                if self.auto_freeze_streak >= 5 {
+                    self.helper.call("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
+                    self.frozen_active = true;
+                    self.auto_frozen = true;
+                    if !self.auto_freeze_logged {
+                        self.auto_freeze_logged = true;
+                        self.warnings.push(format!(
+                            "{}: auto-froze momentum LBM at t = {} s (FROZEN_FLOW 1, steady flow residual < 1e-4 for 5 exchanges); advancing thermal/scalar/reaction/particle fields on steady velocity field",
+                            self.comp,
+                            fmt(t0 + dt),
+                        ));
+                    }
+                }
+            } else {
+                self.auto_freeze_streak = 0;
+            }
+            self.auto_freeze_prev = Some((self.umax, cur_obj_f, cur_probe_u, cur_inlet_m));
+        }
+        Ok(())
+    }
+
+    /// Collects pipelined pre-`STEP` replies and the in-flight `STEP` reply, updates loads/fields,
+    /// and updates the steady-flow auto-freeze monitor.
+    pub(super) fn finish_sync_step(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0_exch: f64,
+        dt_exch: f64,
+        dt_study: f64,
+        nsteps: u64,
+        field: bool,
+        u_world: V3,
+        g: V3,
+    ) -> Result<(), String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        let (pre, r) = self.helper.recv_async_draining(T_STEP).map_err(ctx)?;
+        self.apply_pipelined_replies(&pre);
+        let umax_fresh = !self.frozen_active && (field || self.step_calls < 4 || (self.step_calls % 8 == 0));
+        self.process_step_reply(sim, thermal, r, t0_exch, dt_exch, dt_study, nsteps, field, u_world, g, false, None)?;
+        self.update_auto_freeze(t0_exch, dt_exch, nsteps, umax_fresh)?;
+        Ok(())
+    }
+
+    /// One study step from `t0` over `dt`: poses at t0, the lattice over the step, loads and heat flows.
+    pub(super) fn step(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+        g: V3,
+    ) -> Result<(), String> {
+        if let Some((nsteps, u_world, t0_exch, dt_exch, dt_study)) =
+            self.begin_sync_step(sim, thermal.as_deref_mut(), gas, t0, dt, field, false)?
+        {
+            self.finish_sync_step(sim, thermal, t0_exch, dt_exch, dt_study, nsteps, field, u_world, g)?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot of domain flags determining staggered async CPU-Chrono / GPU-LBM eligibility.
+    pub(super) fn async_eligibility(&self) -> DomainAsyncEligibility {
+        let max_applied_r0 = self.objs.iter().filter(|o| o.apply).map(|o| o.r0).fold(0.0_f64, f64::max);
+        DomainAsyncEligibility {
+            free_surface: self.free_surface,
+            thermal: self.thermal,
+            passive: self.passive,
+            has_species: self.sp.is_some(),
+            has_reactions: self.react.is_some(),
+            has_inlets: !self.inlets.is_empty(),
+            has_gas_inlets: self.inlets.iter().any(|i| i.gas),
+            has_flex: self.objs.iter().any(|o| o.flex.is_some()),
+            has_ext_thermal: self.objs.iter().any(|o| o.heat_ext.is_some()),
+            max_applied_r0,
+        }
+    }
+
+    /// Prepares predicted poses, boundary updates, thermal/heat sources, frozen-flow transitions,
+    /// and probes for an asynchronous `STEP` command (CPU-Chrono / GPU-LBM pipelining), returning
+    /// `(nsteps, revox_eff, u_world, pred_vel, t0_exch, dt_exch)`.
+    ///
+    /// When `thermal` is supplied (RT fast mode with explicit 1-step thermal wall-temperature hold),
+    /// reconciles `heat_pending` flux debt from the prior step and holds `ext_temp(i)` constant
+    /// over the overlapped macro step so total energy across the fluid-thermal port is conserved.
+    pub(super) fn prepare_async_step(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+    ) -> Result<(u64, usize, V3, Vec<(V3, V3)>, f64, f64), String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        let ramp_t = self.ramp_t;
+        for o in self.objs.iter_mut() {
+            if let Some(r) = o.rotor.as_mut()
+                && r.shaft.is_none()
+            {
+                let om1 = r.rpm.eval(t0) * PI / 30.0 * startup_ramp(t0, ramp_t);
+                r.angle += 0.5 * (r.omega + om1) * dt;
+            }
+        }
+        if let Some(th) = thermal {
+            let carry_t = self.has_t();
+            for o in self.objs.iter_mut() {
+                let Some(i) = o.heat_ext else { continue };
+                o.heat_pending =
+                    heat_pending_after_thermal_step(o.heat, carry_t, o.heat_pending, o.cpl_q, th.ext_heat(i), o.cpl_dt);
+            }
+        }
+        let dt_exch = self.batch_dt_acc + dt;
+        let t0_exch = t0 - self.batch_dt_acc;
+        self.batch_dt_acc = 0.0;
+        self.batch_steps_skipped = 0;
+
+        self.step_dt = dt_exch;
+        let pred_vel = self.place_inner(sim, thermal, t0, Some(dt_exch), self.vol.is_some() && field).map_err(ctx)?;
+        self.record_rotor_omegas();
+        if self.gforce
+            && let Some((b, _)) = self.follow
+        {
+            let s = sim.body_get(b);
+            let mut gf = scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx);
+            if !self.dim3 {
+                gf[2] = 0.0;
+            }
+            if gf.iter().all(|x| x.is_finite()) && norm(sub(gf, self.last_gf)) > 1e-9 {
+                self.queue_cmd(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
+                self.last_gf = gf;
+            }
+        }
+        let u_world = scale(self.dir, self.u_inf.eval(t0 + dt));
+        let mut ff = scale(sub(u_world, self.v_frame), self.dt / self.dx);
+        if !self.dim3 {
+            ff[2] = 0.0;
+        }
+        let mut ff_changed = false;
+        if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
+            self.queue_cmd(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            self.last_ff = ff;
+            ff_changed = true;
+        }
+        let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
+        let nsteps = target.saturating_sub(self.steps);
+        if self.frozen_flow_after > 0.0 && !self.frozen_active && t0 + 1e-12 >= self.frozen_flow_after {
+            self.queue_cmd("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = true;
+            self.warnings.push(format!(
+                "{}: froze momentum LBM at t = {} s (FROZEN_FLOW 1); advancing thermal, scalar, and reaction fields on steady velocity field",
+                self.comp,
+                fmt(t0),
+            ));
+        }
+        // Deposit prescribed-inlet and correlation heat (`QWALL` / `SOURCE`) for unwired bodies
+        // (and 1-step ZOH external-thermal correlation bodies when `thermal` is supplied in RT mode).
+        self.sources(thermal, None, t0_exch, dt_exch, dt, nsteps).map_err(ctx)?;
+        let inlet_changed = self.auto_freeze_prev.as_ref().is_some_and(|(_, _, _, prev_mdot)| {
+            self.inlets.iter().enumerate().any(|(i, inl)| {
+                inl.momentum
+                    && prev_mdot
+                        .get(i)
+                        .is_some_and(|&pm| (inl.mdot - pm).abs() > 1e-4 * inl.mdot.abs().max(pm.abs()).max(1e-12))
+            })
+        });
+        let moving_now = self.has_moving_body();
+        if self.auto_frozen && (ff_changed || inlet_changed || moving_now) {
+            self.queue_cmd("FROZEN_FLOW 0", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = false;
+            self.auto_frozen = false;
+            self.auto_freeze_streak = 0;
+            self.auto_freeze_prev = None;
+            self.warnings.push(format!(
+                "{}: resumed momentum LBM at t = {} s (FROZEN_FLOW 0) after boundary/inlet or moving-body change",
+                self.comp,
+                fmt(t0),
+            ));
+        } else if ff_changed || inlet_changed || moving_now {
+            self.auto_freeze_streak = 0;
+        }
+        let revox_eff = self.effective_revox();
+        Ok((nsteps, revox_eff, u_world, pred_vel, t0_exch, dt_exch))
+    }
+
+    /// Processes a completed `STEP` reply block for both synchronous `step` and asynchronous
+    /// `finish_async_step`: validates finiteness, updates forces/torques, Robin drag impedance,
+    /// Chrono loads, probes, particle clouds (with spatial-gradient Taylor tensors), and fields.
+    pub(super) fn process_step_reply(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        r: Reply,
+        t0: f64,
+        dt: f64,
+        dt_study: f64,
+        nsteps: u64,
+        field: bool,
+        u_world: V3,
+        g: V3,
+        is_async: bool,
+        pred_vel: Option<&[(V3, V3)]>,
+    ) -> Result<(), String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        let had_prev_steps = self.steps > 0;
+        self.steps += nsteps;
+        self.step_calls += 1;
+        if let Some(f) = r.first("STEP") {
+            let ul = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            if !ul.is_finite() {
+                return Err(ctx(format!(
+                    "the lattice diverged at t = {} s (non-finite flow velocity): use more cells, a smaller lattice velocity or a larger 'Reference speed' (the flow was faster than expected), or a smaller Run Setup step for moving bodies",
+                    fmt(t0 + dt)
+                )));
+            }
+            // beyond the lattice speed of sound the distribution functions are garbage and its loads would blow up the
+            // coupled structures a few steps later (non-finite poses): stop at the cause
+            if ul > LATTICE_SOUND_SPEED {
+                return Err(ctx(format!(
+                    "the lattice diverged at t = {} s (flow speed {} m/s = {} lattice units, above the lattice speed of sound 0.577): the flow is much faster than the 'Reference speed' of {} m/s (a time-varying free stream, a body that left the box or folded onto a solid), or the relaxation time is too close to 1/2: use more cells, a larger 'Reference speed', a smaller lattice velocity or a smaller Run Setup step",
+                    fmt(t0 + dt),
+                    fmt(ul * self.dx / self.dt),
+                    fmt(ul),
+                    fmt(self.viz.u_ref)
+                )));
+            }
+            if ul > 0.3 && !self.fast_warned {
+                self.fast_warned = true;
+                self.warnings.push(format!(
+                    "{}: Warning: the flow reached {} m/s at t = {} s, lattice velocity {} (> 0.3, Mach {} on the lattice): compressibility errors grow and the lattice may diverge; raise 'Reference speed' to at least {} m/s",
+                    self.comp,
+                    fmt(ul * self.dx / self.dt),
+                    fmt(t0 + dt),
+                    fmt(ul),
+                    fmt(ul * 3f64.sqrt()),
+                    fmt(ul * self.dx / self.dt)
+                ));
+            }
+            self.umax = ul * self.dx / self.dt;
+            self.mlups = f.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            if self.mlups > 0.0 && nsteps > 0 {
+                let cells = (self.n[0] as f64) * (self.n[1] as f64) * (self.n[2] as f64);
+                self.gpu_busy_secs += (cells * (nsteps as f64)) / (self.mlups * 1e6);
+            }
+        }
+        // nothing non-finite may reach Chrono or the thermal network
+        let bad = |tag: &str| {
+            r.all(tag)
+                .iter()
+                .any(|f| f.iter().skip(1).any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)))
+        };
+        let bad_trange =
+            r.all("TRANGE").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
+        let bad_fs =
+            r.all("FS").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
+        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") || bad_trange || bad_fs {
+            return Err(ctx(format!(
+                "the lattice diverged at t = {} s (non-finite loads or probe values): use more cells, a smaller lattice velocity, a smaller Run Setup step or the strong coupling ('Coupling iterations' > 1 on the domain) for light bodies",
+                fmt(t0 + dt)
+            )));
+        }
+        // scales
+        let (dx, dtl, rho) = (self.dx, self.dt, self.rho);
+        let depth = if self.dim3 { 1.0 } else { self.span / dx };
+        let (fs, ts) = lattice_load_scales(rho, dx, dtl, self.span, self.dim3);
+        // heat: the energy the fixed-temperature cells give the fluid per LBM step (temperature × cell volume; the helper's
+        // mean over every LBM step of the call), as a power over the lattice time of the call. The thermal node gets the
+        // energy of the call over the study step instead (× nsteps·Δt_LBM/Δt, the heat block below): the lattice time of a
+        // call differs from the study step by the rounding of the step count, and the energy is what must match
+        let qs = self.units().1 / dtl;
+        // heat content of the fluid relative to T0 (thermal lattice, field frames)
+        if let Some(v) = r.first("HEAT").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())) {
+            self.heat_fluid = Some(v * self.units().1);
+        }
+        if self.free_surface
+            && let Some(f) = r.first("FS")
+        {
+            let vol_lat = f.first().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let mass_lat = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let area_lat = f.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let m_unit = self.units().0;
+            self.fs_vol = vol_lat * (m_unit / self.rho);
+            self.fs_mass = mass_lat * m_unit;
+            self.fs_iface = area_lat;
+        }
+        let us = dx / dtl;
+        let ps = rho * us * us / 3.0;
+        // samples
+        let mut sampled = vec![[rho, 0.0, 0.0, 0.0, self.t0]; self.samples.len()];
+        let n_sp = self.sp.as_ref().map_or(0, |s| s.names.len());
+        let mut sampled_y = vec![vec![0.0; n_sp]; self.samples.len()];
+        for f in r.all("P") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect();
+            if v.len() >= 6 && (v[0] as usize) < sampled.len() {
+                let u = add(scale([v[2], v[3], v[4]], us), self.v_frame);
+                sampled[v[0] as usize] = [ps * (v[1] - 1.0), u[0], u[1], u[2], self.t0 + (v[5] - 1.0) * self.t_span];
+                // species mass fractions follow (with transported species)
+                if v.len() >= 6 + n_sp {
+                    sampled_y[v[0] as usize] = v[6..6 + n_sp].to_vec();
+                }
+            }
+        }
+        self.sampled = sampled;
+        self.sampled_y = sampled_y;
+        // what the transported scalars gave through the far-field faces over the call: species [kg/s], heat [W]
+        if let Some(f) = r.first("SCAL") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            let (m_unit, e_unit) = self.units();
+            let span_t = (nsteps as f64 * dtl).max(1e-30);
+            self.sc_sub = v.first().copied().unwrap_or(0.0);
+            self.sc_out = v
+                .iter()
+                .skip(1)
+                .enumerate()
+                .map(|(k, x)| x * if k < n_sp { m_unit } else { e_unit } / span_t)
+                .collect();
+        }
+        if let Some(f) = r.first("SCALIN") {
+            let (m_unit, e_unit) = self.units();
+            let span_t = (nsteps as f64 * dtl).max(1e-30);
+            self.sc_in = f
+                .iter()
+                .map(|x| x.parse::<f64>().unwrap_or(0.0))
+                .enumerate()
+                .map(|(k, x)| x * if k < n_sp { m_unit } else { e_unit } / span_t)
+                .collect();
+        }
+        // what the reactions burned over the call: fuel [kg/s] and the heat of reaction [W]; the fuel fed through the
+        // far-field faces and the inlets
+        if let (Some(rc), Some(f)) = (self.react.as_mut(), r.first("CHEM")) {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            let m_unit = self.rho * dx.powi(3) * depth;
+            let span_t = (nsteps as f64 * dtl).max(1e-30);
+            rc.sub = v.first().copied().unwrap_or(0.0);
+            rc.q = 0.0;
+            for (q, st) in rc.tab.steps.iter().enumerate() {
+                let b = v.get(1 + q).copied().unwrap_or(0.0) * m_unit / span_t;
+                rc.burned[q] = b;
+                rc.q += st.q * b;
+                let inlets: f64 = self
+                    .inlets
+                    .iter()
+                    .map(|i| i.mdot * self.sp.as_ref().and_then(|s| i.y_now.get(s.idx[st.i_f]).copied()).unwrap_or(0.0))
+                    .sum();
+                rc.fed[q] = self.sc_in.get(st.i_f).copied().unwrap_or(0.0) + inlets;
+            }
+        }
+        // forces
+        let mut fmap: HashMap<u8, [f64; 7]> = HashMap::new();
+        for f in r.all("F") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            if v.len() >= 8 {
+                fmap.insert(v[0] as u8, [v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
+            }
+        }
+        // a voxelized object without a cell of its own inside the box (a slab in a wall layer, or thinner than a cell) has
+        // exactly no force. An object in fluid that is still at rest around it has none either (no flow, uniform
+        // temperature: e.g. a body heated by the correlation, whose heat reaches the fluid one step later, while the plume
+        // of another body already moves the fluid): the check waits until the fluid has moved for as many LBM steps as a
+        // disturbance at the lattice velocity takes to cross the box, and warns about the objects that never had a force
+        if nsteps > 0 && !self.zero_checked {
+            for (id, v) in fmap.iter() {
+                if v[..6].iter().any(|x| *x != 0.0) && !self.zero_seen.contains(id) {
+                    self.zero_seen.push(*id);
+                }
+            }
+            if self.zero_from.is_none() && self.umax > 0.01 * self.viz.u_ref {
+                self.zero_from = Some(self.steps);
+            }
+        }
+        let n_cross =
+            (self.n[0].max(self.n[1]).max(self.n[2]) as f64 / (self.viz.u_ref * self.dt / self.dx).max(1e-3)) as u64;
+        if nsteps > 0 && !self.zero_checked && self.zero_from.is_some_and(|s0| self.steps >= s0 + n_cross) {
+            self.zero_checked = true;
+            for o in self.objs.iter().filter(|o| o.ibm.is_none() && o.rotor.as_ref().is_none_or(|r| r.act.is_none())) {
+                if fmap.contains_key(&o.id) && !self.zero_seen.contains(&o.id) {
+                    self.warnings.push(format!(
+                        "{}: Warning: {} has no lattice cell of its own inside the box (it lies within a face layer of the box, or is thinner than a cell): the fluid exerts no force on it; move it into the box or refine the lattice",
+                        self.comp, o.comp
+                    ));
+                }
+            }
+        }
+        // immersed boundary marker sets: totals (force, torque about the moving reference point) and marker forces
+        let mut ibmt: HashMap<u8, [f64; 6]> = HashMap::new();
+        for f in r.all("IBMT") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            if v.len() >= 7 {
+                ibmt.insert(v[0] as u8, [v[1], v[2], v[3], v[4], v[5], v[6]]);
+            }
+        }
+        // enclosed fluid of closed marker sets: volume, momentum and angular momentum at the start and the end of the call
+        let mut ibmp: HashMap<u8, [f64; 13]> = HashMap::new();
+        for f in r.all("IBMP") {
+            let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect();
+            if v.len() >= 14 && v.iter().all(|x| x.is_finite()) {
+                ibmp.insert(v[0] as u8, std::array::from_fn(|k| v[k + 1]));
+            }
+        }
+        let ibmf: HashMap<u8, Vec<f32>> =
+            r.ibm.iter().filter_map(|(f, b)| Some((f.first()?.parse::<u8>().ok()?, helper::f32s(b)))).collect();
+        if ibmf.values().any(|v| v.iter().any(|x| !x.is_finite())) {
+            return Err(ctx(format!(
+                "the lattice diverged at t = {} s (non-finite immersed boundary loads): use the strong coupling ('Coupling iterations' 4–8 on the domain), a smaller Run Setup step or more cells",
+                fmt(t0 + dt)
+            )));
+        }
+        // the target far field: the lattice reaches it at the end of the startup ramp (coefficients stay normalized by
+        // the free stream asked for, so they rise smoothly from zero during the ramp)
+        let u_rel = sub(u_world, self.v_frame);
+        self.u_rel = u_rel;
+        let u_mag = norm(u_rel);
+        let flow_dir = if u_mag > 1e-9 { scale(u_rel, 1.0 / u_mag) } else { self.dir };
+        let up = if norm(g) > 0.0 { unit(scale(g, -1.0)) } else { [0.0, 0.0, 1.0] };
+        let lift_dir = if self.dim3 {
+            unit(sub(up, scale(flow_dir, dot(up, flow_dir))))
+        } else {
+            [-flow_dir[1], flow_dir[0], 0.0]
+        };
+        let pr = self.nu * self.rho * self.cp / self.k;
+        let alpha = self.k / (self.rho * self.cp);
+        // bounding spheres of the objects (approach-flow samples inside them may be solid)
+        // (actuator disks are not solid)
+        let others: Vec<(u8, V3, f64)> = self
+            .objs
+            .iter()
+            .map(|o| (o.id, o.c, if o.rotor.as_ref().is_some_and(|r| r.act.is_some()) { 0.0 } else { o.reach }))
+            .collect();
+        // the helper reports the mean force over the LBM steps of the call, which span nsteps·Δt_LBM, not the study step:
+        // a re-voxelized moving object gets impulses at its re-placements, so its mean force differs strongly between calls
+        // of 4 and 5 steps, and holding it over the study step would bias the momentum it receives (by +6 % for a cylinder
+        // re-voxelized every 4 steps at 4.8 LBM steps per study step). Its load is the lattice impulse of the call spread
+        // over the study step instead. The markers of the immersed boundary objects take the same form, so that the
+        // structure gets exactly the momentum the lattice lost (momentum telescopes across calls). (Steps shorter than an
+        // LBM step keep the held mean.)
+        let k_mom = impulse_scale_factor(nsteps, dtl, dt);
+        let vf = self.v_frame;
+        // reference temperature and thermal flag, read before the objects are borrowed (`t0` stays the step start time)
+        let (has_t, temp_ref) = (self.has_t(), self.t0);
+        // the temperatures the fluid can reach: between T0, the walls of the heated objects and the inlet gas. The approach
+        // temperature of a body is clamped to them: the one-cell layer that takes the correlation heat of a body on a coarse
+        // lattice can be hotter than its wall (and a cooling body's layer colder than the fluid), which a body downstream
+        // must not take as its approach flow
+        let (t_lo, t_hi) = self
+            .objs
+            .iter()
+            .filter(|o| o.heat != HeatMode::None)
+            .map(|o| o.t_wall)
+            .chain(self.inlets.iter().filter(|i| i.mdot > 0.0).map(|i| i.t_eq))
+            .fold((self.t0, self.t0), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        let u_ff_world = add(self.u_rel, self.v_frame);
+        let dim3 = self.dim3;
+        for (oi, o) in self.objs.iter_mut().enumerate() {
+            if let Some(r) = o.rotor.as_mut()
+                && let Some(a) = r.act.as_mut()
+            {
+                // blade element theory with the inflow the lattice has at the disk
+                let axis = qrot(qmul(o.body_q, o.q_off), [0.0, 0.0, 1.0]);
+                let spin = scale(axis, r.sense);
+                let (e1, e2) = perp(axis);
+                let nb = a.r.len();
+                let rt = a.r[nb - 1] + 0.5 * a.dr[nb - 1];
+                let (mut t_sum, mut tau, mut vin, mut a_sum) = (0.0, 0.0, 0.0, 0.0);
+                for i in 0..nb {
+                    let ri = a.r[i];
+                    let (mut ua, mut ut, mut cnt) = (0.0, 0.0, 0.0);
+                    for k in 0..a.n_az {
+                        let Some(sm) = self.sampled.get(a.s0 + i * a.n_az + k) else { continue };
+                        let th = 2.0 * PI * k as f64 / a.n_az as f64;
+                        let eth = cross(spin, add(scale(e1, th.cos()), scale(e2, th.sin())));
+                        let u = sub([sm[1], sm[2], sm[3]], o.v);
+                        ua += dot(u, axis);
+                        ut += dot(u, eth);
+                        cnt += 1.0;
+                    }
+                    if cnt > 0.0 {
+                        ua /= cnt;
+                        ut /= cnt;
+                    }
+                    // inflow through the disk (against the thrust) and the blade speed relative to the swirl
+                    let v_a = -ua;
+                    let (thr, ft) = actuator_annulus_loads(
+                        ri, a.dr[i], rt, a.chord[i], a.beta[i], r.blades, self.rho, r.omega, ua, ut,
+                    );
+                    // under-relaxed: the lattice answers the loads one exchange later
+                    a.thrust[i] = 0.5 * (a.thrust[i] + thr);
+                    a.ftan[i] = 0.5 * (a.ftan[i] + ft);
+                    t_sum += a.thrust[i];
+                    tau += a.ftan[i] * ri;
+                    // area-weighted mean inflow
+                    vin += v_a * ri * a.dr[i];
+                    a_sum += ri * a.dr[i];
+                }
+                a.v_in = vin / a_sum.max(1e-30);
+                o.f = scale(axis, t_sum);
+                o.tq = scale(spin, tau);
+            }
+            if let Some(v) = fmap.get(&o.id) {
+                let km = if o.ibm.is_none() && (norm(sub(o.v, vf)) > 0.0 || norm(o.w) > 0.0) { k_mom } else { 1.0 };
+                (o.f, o.tq) = scale_lattice_wrench([v[0], v[1], v[2], v[3], v[4], v[5]], fs, ts, km, self.dim3);
+                o.q_heat = v[6] * qs;
+            }
+            let mut ib_corr = ([0.0; 3], [0.0; 3]);
+            if let Some(ib) = o.ibm.as_mut() {
+                // impulse form as for re-voxelized objects (k_mom): the structure gets exactly the momentum the markers
+                // gave the lattice in the call, which a mean force held over the study step does not when the calls
+                // alternate between n and n + 1 LBM steps
+                if let Some(v) = ibmt.get(&o.id) {
+                    (o.f, o.tq) = scale_lattice_wrench(*v, fs, ts, k_mom, self.dim3);
+                }
+                if let Some(mf) = ibmf.get(&o.id)
+                    && mf.len() == 5 * ib.m.len()
+                {
+                    // marker forces come in the frame of the upload (material directions): turned on by half the
+                    // study step, the mean orientation of the structure during the coming Chrono step
+                    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for k in 0..ib.m.len() {
+                        ib.force[k] = ibm_marker_force_si(
+                            [mf[5 * k] as f64, mf[5 * k + 1] as f64, mf[5 * k + 2] as f64],
+                            fs,
+                            k_mom,
+                            o.w,
+                            dt,
+                            self.dim3,
+                        );
+                        // surface pressure from the probes off the surface (shells: + side minus − side)
+                        ib.press_m[k] = ibm_marker_pressure_pa(
+                            mf[5 * k + 3] as f64,
+                            mf[5 * k + 4] as f64,
+                            ib.m.normal[k],
+                            ib.mode & 2 != 0,
+                            ps,
+                        );
+                        if ib.press_m[k].is_finite() {
+                            lo = lo.min(ib.press_m[k]);
+                            hi = hi.max(ib.press_m[k]);
+                        }
+                    }
+                    ib.p_range = if lo <= hi { (lo, hi) } else { (0.0, 0.0) };
+                }
+                // the markers also accelerate the fluid enclosed by a closed surface with the body: its momentum change
+                // belongs to the load of the structure (Kempe & Fröhlich 2012). The change since the end of the
+                // previous call (coupling::enclosed_impulse), so that the momentum of the structure and the outer fluid
+                // holds exactly, spread over the study step (Δt ≥ Δt_LBM, as k_mom) or over the LBM steps of the call
+                // (held mean). Strong coupling: RESTORE returns the previous values
+                if ib.mode & 4 != 0 {
+                    if nsteps == 0 {
+                        // no lattice step (field output of a study step shorter than an LBM step): the held load stays
+                        // (f_enc, t_enc), the enclosed fluid of the new pose is taken at the next call with steps
+                    } else if let Some(e) = ibmp.get(&o.id) {
+                        let n = nsteps as f64;
+                        let (jp, jl) = coupling::enclosed_impulse(&mut ib.enc_prev, e, ib.up.0, ib.up.1, n);
+                        // lattice impulse → load over the study step [N, N·m]
+                        let k_imp = if dt >= dtl { dtl / dt } else { 1.0 / n };
+                        ib.f_enc = scale(jp, fs * k_imp);
+                        ib.t_enc = scale(jl, ts * k_imp);
+                        if !self.dim3 {
+                            ib.f_enc[2] = 0.0;
+                            ib.t_enc = [0.0, 0.0, ib.t_enc[2]];
+                        }
+                    } else {
+                        // not measured in this call: the next measurement takes the whole change since enc_prev
+                        (ib.f_enc, ib.t_enc) = ([0.0; 3], [0.0; 3]);
+                    }
+                    let (fc, tc) = (ib.f_enc, ib.t_enc);
+                    o.f = add(o.f, fc);
+                    o.tq = add(o.tq, tc);
+                    ib_corr = (fc, tc);
+                } else {
+                    ib.f_enc = [0.0; 3];
+                    // older helper: the momentum rate ρ_f·d/dt ∫u dV from the rigid motion of the reference point
+                    let (a, al) = match ib.prev {
+                        Some((v0, w0)) if dt > 0.0 => (scale(sub(o.v, v0), 1.0 / dt), scale(sub(o.w, w0), 1.0 / dt)),
+                        _ => ([0.0; 3], [0.0; 3]),
+                    };
+                    ib.prev = Some((o.v, o.w));
+                    if let Some((vv, cl, jl)) = ib.vol {
+                        let (fc, tc) = enclosed_fluid_rigid_wrench(vv, cl, jl, o.q, a, al, o.w, rho, self.dim3);
+                        o.f = add(o.f, fc);
+                        o.tq = add(o.tq, tc);
+                        ib_corr = (fc, tc);
+                        ib.f_enc = fc;
+                    }
+                }
+            }
+            // nodal loads of an FE part: the marker forces (detailed) or the resultant spread over the nodes
+            if let Some(fx) = o.flex.as_mut() {
+                let (target, torque) = match &o.ibm {
+                    Some(ib) => {
+                        let mut f = fx.gather(&ib.m, &ib.force);
+                        for (a, b) in f.iter_mut().zip(fx.distribute(ib_corr.0, ib_corr.1)) {
+                            *a = add(*a, b);
+                        }
+                        (f, fx.gather_torque(&ib.m, &ib.force))
+                    }
+                    None => match o.vof.as_mut() {
+                        // wall pressure of the liquid at the faces of the FE solid, mapped to its nodes
+                        Some(v) => (v.loads(fx, &self.sampled).map_err(ctx)?, vec![[0.0; 3]; fx.nodes.len()]),
+                        None => (fx.distribute(o.f, o.tq), vec![[0.0; 3]; fx.nodes.len()]),
+                    },
+                };
+                for (a, b) in fx.f_nodes.iter_mut().zip(&target) {
+                    *a = add(scale(*b, o.relax), scale(*a, 1.0 - o.relax));
+                }
+                for (a, b) in fx.t_nodes.iter_mut().zip(&torque) {
+                    *a = add(scale(*b, o.relax), scale(*a, 1.0 - o.relax));
+                }
+                if let Some(ib) = o.ibm.as_mut() {
+                    ib.press = fx.node_pressure(&ib.m, &ib.press_m);
+                }
+            }
+            o.drag = dot(o.f, flow_dir);
+            o.lift = dot(o.f, lift_dir);
+            // loads on Chrono
+            if let Some(r) = o.rotor.as_mut() {
+                if is_async && let Src::Body(b) = o.src {
+                    let s = sim.body_get(b);
+                    o.body_pos = [s[0], s[1], s[2]];
+                    o.body_q = [s[3], s[4], s[5], s[6]];
+                    let vb = [s[7], s[8], s[9]];
+                    let wb = [s[10], s[11], s[12]];
+                    o.c = add(o.body_pos, qrot(o.body_q, o.off));
+                    o.v = add(vb, cross(wb, sub(o.c, o.body_pos)));
+                    o.w = wb;
+                }
+                if is_async && let Some((sid, _)) = r.shaft {
+                    let s = sim.shaft_get(sid);
+                    r.angle = s[0];
+                    r.omega = s[1];
+                }
+                let axis = qrot(qmul(o.body_q, o.q_off), [0.0, 0.0, 1.0]);
+                let split = rotor_load_split(o.f, o.tq, o.c, o.body_pos, o.body_q, o.q_off, r.sense, r.shaft.is_some());
+                r.thrust = split.thrust;
+                r.torque = split.drive_torque;
+                r.side = split.side_force;
+                o.f_app = o.f;
+                o.tq_app = o.tq;
+                if let Some((_, item)) = r.shaft {
+                    sim.shaft_torque_set(item, split.shaft_torque);
+                }
+                if let Some(fns) = o.loads {
+                    // with a shaft the torque about the axis goes to the shaft (its drive reacts on its own housing);
+                    // with a prescribed speed the (implicit) drive sits on the mount, which takes the whole torque:
+                    // the yaw reaction of the rotor
+                    for k in 0..3 {
+                        sim.function_set_const(fns[k], split.mount_force_local[k]);
+                        sim.function_set_const(fns[3 + k], split.mount_torque_local[k]);
+                    }
+                }
+                // tonal noise at the microphone: steady loading and thickness noise of compact rotating blade elements
+                // (FW-H, Farassat 1A) at the blade passing harmonics; the microphone lies in the plane of the thrust
+                // axis and the horizontal normal to it, at mic_dist from the hub and mic_theta from the axis
+                let rot_q = qmul(o.body_q, o.q_off);
+                let side = {
+                    let s = cross([0.0, 0.0, 1.0], axis);
+                    if norm(s) > 1e-6 { unit(s) } else { qrot(rot_q, [1.0, 0.0, 0.0]) }
+                };
+                let mic = add(
+                    o.c,
+                    add(scale(axis, r.mic_dist * r.mic_theta.cos()), scale(side, r.mic_dist * r.mic_theta.sin())),
+                );
+                // the loads are forces on the blades with the tangential one along the positive shaft direction (the
+                // blades' sense); the compact source counts it along the actual motion, which a reversed rotor turns
+                // against: its drag torque is then −r.torque (the thrust stays a force along the axis)
+                let dir = if r.omega < 0.0 { -1.0 } else { 1.0 };
+                let elems: Vec<acoustic::Element> = match &r.act {
+                    Some(a) => (0..a.r.len())
+                        .map(|i| acoustic::Element {
+                            r: a.r[i],
+                            thrust: a.thrust[i],
+                            ftan: dir * a.ftan[i],
+                            volume: acoustic::blade_volume(a.chord[i], r.tc, a.dr[i]),
+                        })
+                        .collect(),
+                    None => vec![acoustic::Element {
+                        r: 0.8 * r.radius,
+                        thrust: r.thrust,
+                        ftan: -dir * r.torque / (0.8 * r.radius),
+                        volume: r.blade_vol,
+                    }],
+                };
+                let rsrc = acoustic::RotorSource {
+                    blades: r.blades,
+                    hub: o.c,
+                    axis,
+                    ref_dir: qrot(rot_q, [1.0, 0.0, 0.0]),
+                    phase: r.sense * r.angle,
+                    spin: if r.sense * r.omega < 0.0 { -1.0 } else { 1.0 },
+                    elems,
+                    c0: r.c0,
+                    rho0: self.rho,
+                };
+                let p = rsrc.harmonics(r.omega, mic, r.harmonics, r.floor.as_ref());
+                // t = 0 of the harmonics is the present blade position: the present pressure is the sum of their real parts
+                r.p_sig = acoustic::signal(&p, 0.0);
+                r.noise = acoustic::rms(&p);
+                r.gutin1 = acoustic::gutin(
+                    r.blades,
+                    r.omega,
+                    r.radius,
+                    r.thrust,
+                    dir * r.torque,
+                    r.mic_dist,
+                    r.mic_theta,
+                    r.c0,
+                    1,
+                )[0];
+                r.tonal.record(acoustic::ToneState {
+                    t: t0,
+                    src: rsrc,
+                    omega: r.omega,
+                    p,
+                    mic,
+                    floor: r.floor,
+                    p_common: vec![],
+                });
+            } else {
+                let v_lbm = pred_vel.and_then(|pv| pv.get(oi)).map(|x| x.0).unwrap_or(o.v);
+                if is_async
+                    && o.flex.is_none()
+                    && let Src::Body(b) = o.src
+                {
+                    let s = sim.body_get(b);
+                    o.body_pos = [s[0], s[1], s[2]];
+                    o.body_q = [s[3], s[4], s[5], s[6]];
+                    let vb = [s[7], s[8], s[9]];
+                    let wb = [s[10], s[11], s[12]];
+                    o.c = add(o.body_pos, qrot(o.body_q, o.off));
+                    o.q = qmul(o.body_q, o.q_off);
+                    o.v = add(vb, cross(wb, sub(o.c, o.body_pos)));
+                    o.w = wb;
+                }
+                if o.loads.is_some() {
+                    o.f_app = add(scale(o.f, o.relax), scale(o.f_app, 1.0 - o.relax));
+                    o.tq_app = add(scale(o.tq, o.relax), scale(o.tq_app, 1.0 - o.relax));
+                }
+                // Robin / impedance splitting for light rigid bodies under stiff drag
+                if o.flex.is_none() && o.loads.is_some() && o.apply {
+                    o.v_pred = v_lbm;
+                    o.d_imp = coupling::drag_impedance(o.f_app, sub(v_lbm, u_ff_world), o.m_s, dt);
+                } else {
+                    o.d_imp = 0.0;
+                }
+                if o.d_imp > 0.0 {
+                    o.refresh_robin_load(sim, self.rho, dt, dim3);
+                } else {
+                    o.apply_loads(sim, self.rho).map_err(ctx)?;
+                }
+            }
+            if nsteps > 0 && (is_async || had_prev_steps) {
+                o.bond_valid = true;
+            }
+            // heat
+            if o.heat != HeatMode::None {
+                let th = thermal.as_deref_mut();
+                let tw = match (o.heat_ext, th.as_deref()) {
+                    (Some(i), Some(t)) => t.ext_temp(i),
+                    (Some(_), None) => {
+                        if o.t_wall.is_finite() && o.t_wall > 0.0 {
+                            o.t_wall
+                        } else {
+                            self.t0
+                        }
+                    }
+                    (None, _) => o.t_wall_fn.eval(t0 + dt),
+                };
+                // the approach flow (correlation, and the coupling conductance of resolved walls)
+                // samples in the fluid: inside the box (a cell from its faces) and two cells off the other objects (outside
+                // their staircase walls and the cell layer their correlation heat goes into)
+                let (a, n) = o.samples;
+                let hi =
+                    add(self.lo, [self.n[0] as f64 * self.dx, self.n[1] as f64 * self.dx, self.n[2] as f64 * self.dx]);
+                let id = o.id;
+                let ok = |p: V3| -> bool {
+                    let dims = if self.dim3 { 3 } else { 2 };
+                    (0..dims).all(|k| p[k] > self.lo[k] + self.dx && p[k] < hi[k] - self.dx)
+                        && others.iter().all(|(oid, oc, orr)| {
+                            let mut d = sub(p, *oc);
+                            if !self.dim3 {
+                                d[2] = 0.0;
+                            }
+                            *oid == id || norm(d) > *orr + if *orr > 0.0 { 2.0 * self.dx } else { 0.0 }
+                        })
+                };
+                let pick: Vec<(V3, [f64; 5])> = (a..(a + n).min(self.sampled.len()).min(self.samples.len()))
+                    .filter(|k| ok(self.samples[*k]))
+                    .map(|k| (self.samples[k], self.sampled[k]))
+                    .collect();
+                let ring = ring_dirs(self.dim3).len().min(n);
+                let far = n.saturating_sub(ring + 1);
+                let rel_u = |s: &[f64; 5]| sub([s[1], s[2], s[3]], o.v);
+                // local flow direction: vector mean of the ring (next step's upstream points)
+                let mut um = [0.0; 3];
+                for k in a..(a + ring).min(self.sampled.len()) {
+                    if ok(self.samples[k]) {
+                        um = add(um, rel_u(&self.sampled[k]));
+                    }
+                }
+                if !self.dim3 {
+                    um[2] = 0.0;
+                }
+                if norm(um) > 1e-9 {
+                    o.flow_dir = unit(um);
+                }
+                // approach flow: the mean over the far upstream points (one characteristic length off), else the
+                // upstream point two cells off, else the mean of the ring
+                let valid = |k: usize| k < self.sampled.len() && k < self.samples.len() && ok(self.samples[k]);
+                let far_pts: Vec<[f64; 5]> =
+                    (a + ring..a + ring + far).filter(|k| valid(*k)).map(|k| self.sampled[k]).collect();
+                let near = a + ring + far;
+                let cnt = pick.len().max(1) as f64;
+                let (u_app, t_app) = if !far_pts.is_empty() {
+                    let nf = far_pts.len() as f64;
+                    // the component along the flow (a fan jet's swirl does not reach the surface)
+                    (
+                        far_pts.iter().map(|s| dot(rel_u(s), o.flow_dir).max(0.0)).sum::<f64>() / nf,
+                        far_pts.iter().map(|s| s[4]).sum::<f64>() / nf,
+                    )
+                } else if valid(near) {
+                    let s = self.sampled[near];
+                    (norm(rel_u(&s)), s[4])
+                } else {
+                    (
+                        pick.iter().map(|(_, s)| norm(rel_u(s))).sum::<f64>() / cnt,
+                        if pick.is_empty() { self.t0 } else { pick.iter().map(|(_, s)| s[4]).sum::<f64>() / cnt },
+                    )
+                };
+                o.u_app = u_app;
+                o.t_app = if has_t { t_app.max(t_lo.min(tw)).min(t_hi.max(tw)) } else { temp_ref };
+                let t_f = o.t_app;
+                let l = o.l_char.max(1e-6);
+                let re = o.u_app * l / self.nu;
+                let ra = norm(o.g) * self.beta * (tw - t_f).abs() * l.powi(3) / (self.nu * alpha);
+                let h_corr = self.k / l * nusselt(o.corr, re, pr).max(nusselt_natural(o.corr, ra, pr));
+                match o.heat {
+                    HeatMode::Corr => {
+                        o.t_wall = tw;
+                        o.h = h_corr;
+                        let g_ha = o.h * o.area;
+                        o.q_heat = g_ha * (tw - t_f);
+                        if let (Some(i), Some(t)) = (o.heat_ext, th) {
+                            t.ext_set(i, g_ha, t_f, 0.0);
+                        }
+                        (o.cpl_g, o.cpl_tf, o.cpl_q, o.cpl_dt) = (g_ha, t_f, 0.0, dt_study);
+                    }
+                    HeatMode::Resolved => {
+                        // the lattice saw the wall ramp; its heat over the call goes to the node over the study step
+                        let rc = resolved_heat_robin_bc(
+                            o.q_heat,
+                            nsteps,
+                            dtl,
+                            dt,
+                            o.tw_ramp,
+                            t_f,
+                            self.t_span,
+                            h_corr,
+                            o.area,
+                            o.shell_cells,
+                            dx,
+                            depth,
+                            rho,
+                            self.cp,
+                            alpha,
+                            o.heat_pending,
+                        );
+                        o.t_wall = rc.twm;
+                        o.h = rc.h_eff;
+                        // Robin with the running debt (eq. 2): heat leaving the node = Q + g·(T − T̄w) + debt/Δt
+                        if let (Some(i), Some(t)) = (o.heat_ext, th) {
+                            t.ext_set(i, rc.g_c, rc.t_ref, rc.q_debt);
+                            let a = rc.g_c * dt / o.cap.max(1e-300);
+                            if a > 1.0 && o.cap.is_finite() && !o.stiff_warned {
+                                o.stiff_warned = true;
+                                self.warnings.push(format!(
+                                    "{}: Warning: the thermal node of {} relaxes within one study step against the fluid (coupling conductance {} W/K, heat capacity {} J/K, g·Δt/C = {}): the run stays stable and conserves the heat, but the node lags the fluid; a study step of at most {} s follows it",
+                                    self.comp,
+                                    o.comp,
+                                    fmt(rc.g_c),
+                                    fmt(o.cap),
+                                    fmt(a),
+                                    fmt(o.cap / rc.g_c)
+                                ));
+                            }
+                        }
+                        if rc.g_c > 0.0 {
+                            o.cpl_g = rc.g_c;
+                        }
+                        (o.cpl_tf, o.cpl_q, o.cpl_dt) = (rc.twm, rc.q_study, dt);
+                        // the channel: the heat flow over the lattice time of the call
+                    }
+                    HeatMode::None => {}
+                }
+            }
+        }
+        // probes
+        for p in self.probes.iter_mut() {
+            let Some(s) = self.sampled.get(p.idx).copied() else { continue };
+            let mean = p.p_mean.get_or_insert(s[0]);
+            let a = dt / (p.tau + dt);
+            *mean += a * (s[0] - *mean);
+            let sp = (s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
+            p.vals = [s[1], s[2], s[3], sp, s[0], s[0] - *mean, s[4]];
+        }
+        // sanity / divergence check on global thermal lattice temperature range (TRANGE) and probe temperatures
+        if self.thermal {
+            if let Some(f) = r.first("TRANGE")
+                && let (Some(tlo), Some(thi)) =
+                    (f.first().and_then(|x| x.parse::<f64>().ok()), f.get(1).and_then(|x| x.parse::<f64>().ok()))
+            {
+                let t_min = self.t0 + (tlo - 1.0) * self.t_span;
+                let t_max = self.t0 + (thi - 1.0) * self.t_span;
+                self.t_guard(t_max, "the peak fluid temperature").map_err(ctx)?;
+                self.t_guard(t_min, "the minimum fluid temperature").map_err(ctx)?;
+            }
+            let t_probe: Vec<(f64, String)> = self.probes.iter().map(|p| (p.vals[6], p.comp.clone())).collect();
+            for (t, c) in t_probe {
+                self.t_guard(t, &format!("the fluid temperature at {c}")).map_err(ctx)?;
+            }
+        }
+        for i in 0..self.probes.len() {
+            if let Some(j) = self.probes[i].reference {
+                let (a, b) = (self.probes[i].vals, self.probes[j].vals);
+                self.probes[i].diff = [a[4] - b[4] + self.probes[i].dp_hydro, a[6] - b[6]];
+            }
+        }
+        // FW-H surfaces take their samples and propagate them to the observers, droplet parcels move with the gas the
+        // lattice has at them
+        let has_t = self.has_t();
+        for f in self.fwh.iter_mut() {
+            f.update(&self.sampled, t0 + dt).map_err(ctx)?;
+        }
+        for sp in self.sprays.iter_mut() {
+            sp.update(&self.sampled, has_t, dt).map_err(ctx)?;
+        }
+        // If a coarse 3D VOLUME payload arrived in this reply and particle clouds are attached,
+        // cache its world-frame velocity grid before updating clouds so spatial velocity gradients
+        // are computed with zero extra IPC.
+        if !self.clouds.is_empty()
+            && let Some(vn) = self.vol
+            && let Some(dims) = r.first("VOLUME")
+            && let Some(b_vol) = r.more.first()
+        {
+            let got: Vec<usize> = dims.iter().take(3).filter_map(|x| x.parse().ok()).collect();
+            let nv = vn[0] * vn[1] * vn[2];
+            if got == vn && nv > 0 {
+                let vv = helper::f32s(b_vol);
+                if vv.len() >= 3 * nv {
+                    let usf = us as f32;
+                    let vf_g = self.v_frame;
+                    let ch = |k: usize| &vv[k * nv..(k + 1) * nv];
+                    let bs = [
+                        (self.n[0] as f64 * dx) / vn[0] as f64,
+                        (self.n[1] as f64 * dx) / vn[1] as f64,
+                        (self.n[2] as f64 * dx) / vn[2] as f64,
+                    ];
+                    self.last_vol_vel = Some(VolVelGrid {
+                        n: vn,
+                        lo: self.lo,
+                        bs,
+                        ux: ch(0).iter().map(|x| x * usf + vf_g[0] as f32).collect(),
+                        uy: ch(1).iter().map(|x| x * usf + vf_g[1] as f32).collect(),
+                        uz: ch(2).iter().map(|x| x * usf + vf_g[2] as f32).collect(),
+                    });
+                }
+            }
+        }
+        // CFD-DEM coupled Chrono particle clouds: update cached fluid velocities + spatial velocity
+        // gradient tensors and apply Schiller–Naumann drag + buoyancy
+        if !self.clouds.is_empty() {
+            let (nu, rho, g_dom, dx_dom) = (self.nu, self.rho, self.g_dom, self.dx);
+            let vol_vel = self.last_vol_vel.as_ref();
+            for cl in self.clouds.iter_mut() {
+                cl.u_fluid.fill(None);
+                cl.u_grad.fill([[0.0; 3]; 3]);
+                cl.has_grad = false;
+                let stride = if cl.grad_probes { 4 } else { 1 };
+                for (k, &pi) in cl.s_idx.iter().enumerate() {
+                    let base = cl.s0 + stride * k;
+                    if let Some(&samp) = self.sampled.get(base) {
+                        let u0 = [samp[1], samp[2], samp[3]];
+                        cl.u_fluid[pi] = Some(u0);
+                        cl.rho_fluid[pi] = rho;
+                        let mut grad = [[0.0; 3]; 3];
+                        if cl.grad_probes {
+                            if let Some(&sgns) = cl.grad_signs.get(k) {
+                                let inv_h = if cl.grad_h > 1e-12 { 1.0 / cl.grad_h } else { 0.0 };
+                                for j in 0..3 {
+                                    if sgns[j] != 0.0
+                                        && let Some(&sj) = self.sampled.get(base + 1 + j)
+                                    {
+                                        for i in 0..3 {
+                                            grad[i][j] = sgns[j] * (sj[1 + i] - u0[i]) * inv_h;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(vg) = vol_vel {
+                            grad = vg.gradient(cl.x_sample[pi]);
+                        }
+                        if grad.iter().flatten().all(|x| x.is_finite()) {
+                            if grad.iter().flatten().any(|x| *x != 0.0) {
+                                cl.has_grad = true;
+                            }
+                            cl.u_grad[pi] = grad;
+                        }
+                    }
+                }
+                compute_and_apply_cloud_drag(cl, sim, nu, rho, g_dom, dx_dom, dt);
+            }
+        }
+        // particles: convert lattice coords -> world [m] and lattice velocity -> [m/s]
+        let mut part_frames: Vec<PartFrame> = Vec::new();
+        if !self.part_sets.is_empty() {
+            let mut pmap: HashMap<u16, (usize, usize, Vec<f32>)> = HashMap::new();
+            for (fields, bytes) in &r.part {
+                let Some(id) = fields.first().and_then(|s| s.parse::<u16>().ok()) else { continue };
+                let n_out = fields.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                let stride = fields.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
+                let vals = helper::f32s(bytes);
+                if vals.iter().any(|x| !x.is_finite()) {
+                    return Err(ctx(format!(
+                        "the particles diverged at t = {} s (non-finite position or velocity)",
+                        fmt(t0 + dt)
+                    )));
+                }
+                pmap.insert(id, (n_out, stride, vals));
+            }
+            for ps_set in self.part_sets.iter_mut() {
+                if let Some((n_out, stride, vals)) = pmap.get(&ps_set.id) {
+                    let count_in = (*n_out).min(vals.len() / 6);
+                    ps_set.active_count = (count_in * *stride) as f64;
+                    if count_in == 0 {
+                        ps_set.mean_pos = [0.0; 3];
+                        ps_set.mean_vel = [0.0; 3];
+                        ps_set.mean_speed = 0.0;
+                        ps_set.max_speed = 0.0;
+                        ps_set.kinetic_energy = 0.0;
+                        if field {
+                            part_frames.push(PartFrame {
+                                set_id: ps_set.id,
+                                pos: vec![],
+                                vel: vec![],
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        let (mut sp_pos, mut sp_vel) = ([0.0; 3], [0.0; 3]);
+                        let (mut sum_spd, mut max_spd, mut sum_v2) = (0.0, 0.0f64, 0.0);
+                        let mut f_pos = if field { Vec::with_capacity(count_in) } else { Vec::new() };
+                        let mut f_vel = if field { Vec::with_capacity(count_in) } else { Vec::new() };
+                        for k in 0..count_in {
+                            let b = 6 * k;
+                            let pw = [
+                                self.lo[0] + vals[b] as f64 * dx,
+                                self.lo[1] + vals[b + 1] as f64 * dx,
+                                self.lo[2] + vals[b + 2] as f64 * dx,
+                            ];
+                            let vw = [
+                                vals[b + 3] as f64 * us + self.v_frame[0],
+                                vals[b + 4] as f64 * us + self.v_frame[1],
+                                vals[b + 5] as f64 * us + self.v_frame[2],
+                            ];
+                            for a in 0..3 {
+                                sp_pos[a] += pw[a];
+                                sp_vel[a] += vw[a];
+                            }
+                            let v2 = vw[0] * vw[0] + vw[1] * vw[1] + vw[2] * vw[2];
+                            let spd = v2.sqrt();
+                            sum_spd += spd;
+                            max_spd = max_spd.max(spd);
+                            sum_v2 += v2;
+                            if field {
+                                f_pos.push([pw[0] as f32, pw[1] as f32, pw[2] as f32]);
+                                f_vel.push([vw[0] as f32, vw[1] as f32, vw[2] as f32]);
+                            }
+                        }
+                        let inv = 1.0 / count_in as f64;
+                        ps_set.mean_pos = scale(sp_pos, inv);
+                        ps_set.mean_vel = scale(sp_vel, inv);
+                        ps_set.mean_speed = sum_spd * inv;
+                        ps_set.max_speed = max_spd;
+                        ps_set.kinetic_energy = 0.5 * ps_set.m_p * sum_v2 * (*stride as f64);
+                        if field {
+                            part_frames.push(PartFrame {
+                                set_id: ps_set.id,
+                                pos: f_pos,
+                                vel: f_vel,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // field frame
+        if let Some(b) = r.payload.as_ref() {
+            let v = helper::f32s(b);
+            let dims = r
+                .first("FIELD")
+                .map(|f| {
+                    (
+                        f.first().and_then(|x| x.parse::<usize>().ok()).unwrap_or(0),
+                        f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0, 0));
+            let (w, h) = dims;
+            let np = w * h;
+            if np > 0 && v.len() >= 6 * np {
+                let (n_, ha, va) = self.plane;
+                let vf = self.v_frame;
+                let usf = us as f32;
+                let plane = |k: usize| &v[k * np..(k + 1) * np];
+                let mut frame_extra: Vec<ExtraPlane> =
+                    match self.sp.as_ref().filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * np) {
+                        Some(s) => {
+                            let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| plane(6 + k)).collect();
+                            s.extras(&ys, np).into_iter().map(|v| ExtraPlane { v }).collect()
+                        }
+                        None => vec![],
+                    };
+                if self.free_surface && v.len() >= 7 * np {
+                    frame_extra.push(ExtraPlane { v: plane(6).to_vec() });
+                }
+                let frame = FieldFrame {
+                    t: t0 + dt,
+                    w,
+                    h,
+                    origin: [self.lo[ha], self.lo[va]],
+                    ua: plane(0).iter().map(|x| x * usf + vf[ha] as f32).collect(),
+                    ub: plane(1).iter().map(|x| x * usf + vf[va] as f32).collect(),
+                    un: if self.dim3 { plane(2).iter().map(|x| x * usf + vf[n_] as f32).collect() } else { vec![] },
+                    p: plane(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect(),
+                    temp: if self.has_t() {
+                        plane(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect()
+                    } else {
+                        vec![]
+                    },
+                    solid: plane(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+                    lo_n: self.lo[n_],
+                    vol: self.vol.and_then(|vn| {
+                        let dims = r.first("VOLUME")?;
+                        let got: Vec<usize> = dims.iter().take(3).filter_map(|x| x.parse().ok()).collect();
+                        let nv = vn[0] * vn[1] * vn[2];
+                        let b = r.more.first()?;
+                        let v = helper::f32s(b);
+                        if got != vn || v.len() < 6 * nv {
+                            return None;
+                        }
+                        let ch = |k: usize| &v[k * nv..(k + 1) * nv];
+                        let vel =
+                            |k: usize| QField::new(&ch(k).iter().map(|x| x * usf + vf[k] as f32).collect::<Vec<f32>>());
+                        let mut vol_extra: Vec<QField> = match self
+                            .sp
+                            .as_ref()
+                            .filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * nv)
+                        {
+                            Some(s) => {
+                                let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| ch(6 + k)).collect();
+                                s.extras(&ys, nv).iter().map(|e| QField::new(e)).collect()
+                            }
+                            None => vec![],
+                        };
+                        if self.free_surface && v.len() >= 7 * nv {
+                            vol_extra.push(QField::new(ch(6)));
+                        }
+                        Some(Box::new(VolFrame {
+                            n: vn,
+                            ux: vel(0),
+                            uy: vel(1),
+                            uz: vel(2),
+                            p: QField::new(
+                                &ch(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect::<Vec<f32>>(),
+                            ),
+                            temp: if self.has_t() {
+                                QField::new(
+                                    &ch(4)
+                                        .iter()
+                                        .map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32)
+                                        .collect::<Vec<f32>>(),
+                                )
+                            } else {
+                                QField::default()
+                            },
+                            solid: ch(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+                            // species or VOF fill-fraction planes follow the six flow volumes
+                            extra: vol_extra,
+                        }))
+                    }),
+                    extra: frame_extra,
+                    particles: part_frames,
+                    surf_p: self
+                        .objs
+                        .iter()
+                        .filter_map(|o| o.ibm.as_ref().filter(|ib| ib.viz.is_some()))
+                        .map(|ib| SurfFrame {
+                            p: ib.press.iter().map(|x| if x.is_finite() { *x as f32 } else { 0.0 }).collect(),
+                        })
+                        .collect(),
+                    poses: self
+                        .objs
+                        .iter()
+                        .map(|o| {
+                            // a 2D lattice: the object in the plane, turned about z only (as the lattice sees it)
+                            let (c, q) = if self.dim3 {
+                                (o.c, o.q)
+                            } else {
+                                ([o.c[0], o.c[1], self.lo[2] + 0.5 * self.dx], qaxis([0.0, 0.0, 1.0], yaw(o.q)))
+                            };
+                            [c[0] as f32, c[1] as f32, c[2] as f32, q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
+                        })
+                        .collect(),
+                };
+                self.viz.frames.push(frame);
+            }
+        }
+        self.helper.recycle_reply(r);
+        Ok(())
+    }
+}

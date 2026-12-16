@@ -22,7 +22,7 @@
 //! `limited_s` and `unmet_wheel_wh`). Friction brakes absorb the braking force the machine does not take. At
 //! standstill the machine is off and only the auxiliary power is drawn.
 
-use crate::run::{empty_result, CaseResult, ChannelMeta};
+use crate::run::{CaseResult, ChannelMeta, empty_result};
 use crate::studies::cycle_data::{FTP75_MPH_X10, US06_MPH_X10, WLTC_CLASS3_KMH_X10};
 use crate::studies::effmap::EffMap;
 use std::collections::BTreeMap;
@@ -44,7 +44,12 @@ pub struct DriveCycle {
 impl DriveCycle {
     /// Cycle from speeds in km/h sampled every `dt` seconds starting at `t = 0`.
     pub fn from_speed_kmh(name: &str, dt: f64, kmh: &[f64]) -> DriveCycle {
-        DriveCycle { name: name.into(), time: (0..kmh.len()).map(|k| dt * k as f64).collect(), speed_ms: kmh.iter().map(|v| v / 3.6).collect(), grade: Vec::new() }
+        DriveCycle {
+            name: name.into(),
+            time: (0..kmh.len()).map(|k| dt * k as f64).collect(),
+            speed_ms: kmh.iter().map(|v| v / 3.6).collect(),
+            grade: Vec::new(),
+        }
     }
 
     /// WLTC class 3b (UN GTR No. 15), 1801 samples.
@@ -68,8 +73,38 @@ impl DriveCycle {
     /// NEDC: four ECE-15 urban cycles (195 s) and the EUDC (400 s), linear between the phase end speeds.
     pub fn nedc() -> DriveCycle {
         // (duration [s], speed at the end of the phase [km/h])
-        let ece: [(usize, f64); 15] = [(11, 0.0), (4, 15.0), (8, 15.0), (5, 0.0), (21, 0.0), (12, 32.0), (24, 32.0), (11, 0.0), (21, 0.0), (26, 50.0), (12, 50.0), (8, 35.0), (13, 35.0), (12, 0.0), (7, 0.0)];
-        let eudc: [(usize, f64); 13] = [(20, 0.0), (41, 70.0), (50, 70.0), (8, 50.0), (69, 50.0), (13, 70.0), (50, 70.0), (35, 100.0), (30, 100.0), (20, 120.0), (10, 120.0), (34, 0.0), (20, 0.0)];
+        let ece: [(usize, f64); 15] = [
+            (11, 0.0),
+            (4, 15.0),
+            (8, 15.0),
+            (5, 0.0),
+            (21, 0.0),
+            (12, 32.0),
+            (24, 32.0),
+            (11, 0.0),
+            (21, 0.0),
+            (26, 50.0),
+            (12, 50.0),
+            (8, 35.0),
+            (13, 35.0),
+            (12, 0.0),
+            (7, 0.0),
+        ];
+        let eudc: [(usize, f64); 13] = [
+            (20, 0.0),
+            (41, 70.0),
+            (50, 70.0),
+            (8, 50.0),
+            (69, 50.0),
+            (13, 70.0),
+            (50, 70.0),
+            (35, 100.0),
+            (30, 100.0),
+            (20, 120.0),
+            (10, 120.0),
+            (34, 0.0),
+            (20, 0.0),
+        ];
         let mut phases: Vec<(usize, f64)> = Vec::new();
         for _ in 0..4 {
             phases.extend_from_slice(&ece);
@@ -169,7 +204,22 @@ impl Default for VehicleSpec {
 
 impl VehicleSpec {
     /// Names accepted by [`VehicleSpec::set`].
-    pub const FIELDS: [&'static str; 14] = ["mass_kg", "cd_a_m2", "c_rr", "rho_air", "wheel_radius_m", "gear_ratio", "gear_eff", "rotating_mass_kg", "motor_inertia", "n_motors", "aux_power_w", "battery_eff_discharge", "battery_eff_charge", "regen_share"];
+    pub const FIELDS: [&'static str; 14] = [
+        "mass_kg",
+        "cd_a_m2",
+        "c_rr",
+        "rho_air",
+        "wheel_radius_m",
+        "gear_ratio",
+        "gear_eff",
+        "rotating_mass_kg",
+        "motor_inertia",
+        "n_motors",
+        "aux_power_w",
+        "battery_eff_discharge",
+        "battery_eff_charge",
+        "regen_share",
+    ];
 
     /// Sets a field by name (for command-line and tool arguments).
     pub fn set(&mut self, key: &str, v: f64) -> Result<(), String> {
@@ -195,7 +245,9 @@ impl VehicleSpec {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let pos = |v: f64, n: &str| if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("vehicle '{n}' must be positive")) };
+        let pos = |v: f64, n: &str| {
+            if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("vehicle '{n}' must be positive")) }
+        };
         pos(self.mass_kg, "mass")?;
         pos(self.wheel_radius_m, "wheel radius")?;
         pos(self.gear_ratio, "gear ratio")?;
@@ -342,7 +394,11 @@ impl DriveCycleResult {
 }
 
 /// Simulates `cycle` with `vehicle` and the machine map.
-pub fn simulate_drive_cycle(cycle: &DriveCycle, vehicle: &VehicleSpec, map: &EffMap) -> Result<DriveCycleResult, String> {
+pub fn simulate_drive_cycle(
+    cycle: &DriveCycle,
+    vehicle: &VehicleSpec,
+    map: &EffMap,
+) -> Result<DriveCycleResult, String> {
     vehicle.validate()?;
     let n = cycle.time.len();
     if n < 2 || cycle.speed_ms.len() != n {
@@ -440,7 +496,8 @@ pub fn simulate_drive_cycle(cycle: &DriveCycle, vehicle: &VehicleSpec, map: &Eff
             res.friction_brake_wh += (f_total * v).abs() * dt / 3600.0;
         }
         let p_bus = p_in + vehicle.aux_power_w;
-        let p_bat = if p_bus >= 0.0 { p_bus / vehicle.battery_eff_discharge } else { p_bus * vehicle.battery_eff_charge };
+        let p_bat =
+            if p_bus >= 0.0 { p_bus / vehicle.battery_eff_discharge } else { p_bus * vehicle.battery_eff_charge };
         e_batt += p_bat * dt / 3600.0;
         dist += v * dt / 1000.0;
         res.auxiliary_wh += vehicle.aux_power_w * dt / 3600.0;
@@ -458,13 +515,22 @@ pub fn simulate_drive_cycle(cycle: &DriveCycle, vehicle: &VehicleSpec, map: &Eff
         res.peak_regen_kw = res.peak_regen_kw.max(-p_bat / 1e3);
     }
     // the last sample repeats the last interval
-    for v in [&mut res.accel_ms2, &mut res.wheel_force_n, &mut res.motor_speed_rpm, &mut res.motor_torque_nm, &mut res.motor_power_in_w, &mut res.motor_loss_w, &mut res.battery_power_w] {
+    for v in [
+        &mut res.accel_ms2,
+        &mut res.wheel_force_n,
+        &mut res.motor_speed_rpm,
+        &mut res.motor_torque_nm,
+        &mut res.motor_power_in_w,
+        &mut res.motor_loss_w,
+        &mut res.battery_power_w,
+    ] {
         let l = v[n - 2];
         v[n - 1] = l;
     }
     res.total_distance_km = dist;
     res.battery_wh = e_batt;
     res.wh_per_km = if dist > 0.0 { e_batt / dist } else { 0.0 };
-    res.mean_motor_efficiency = if shaft_pos_j + loss_pos_j > 0.0 { shaft_pos_j / (shaft_pos_j + loss_pos_j) } else { 0.0 };
+    res.mean_motor_efficiency =
+        if shaft_pos_j + loss_pos_j > 0.0 { shaft_pos_j / (shaft_pos_j + loss_pos_j) } else { 0.0 };
     Ok(res)
 }

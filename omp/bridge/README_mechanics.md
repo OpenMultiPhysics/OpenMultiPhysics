@@ -2,7 +2,7 @@
 
 [Root README](../../README.md) · [User Manual](../README.md) · [Bibliography](../../BIBLIOGRAPHY.md)
 
-This manual covers OpenMultiPhysics's multibody dynamics and mechatronics capabilities: Chrono::Multicore granular/contact acceleration, extended Chrono joints and links, rolling and hydrodynamic journal bearings, floating-body hydrodynamics (`hydro_body`), Chrono::Vehicle, body and contact sensors (`sens_*`, `sensor_contact`), sampled-data and wired control blocks (`ctl_*`), pure-Rust hydroelastic pressure-patch contact (`hydroelastic_contact`), spatial routed tendons and mimic joint couplers (`spatial_tendon`, `mimic_joint`), 3D involute gear rating and NVH (`omp/src/gears/`), off-highway excavation and wind-drivetrain WEC modules (`omp/src/drivetrain/`), and valvetrain dynamics (`vt_*`). All quantities use SI units unless noted otherwise.
+This manual covers OpenMultiPhysics's multibody dynamics and mechatronics capabilities: Chrono::Multicore granular/contact acceleration, extended Chrono joints and links, rolling and hydrodynamic journal bearings, floating-body hydrodynamics (`hydro_body`), Chrono::Vehicle, body and contact sensors (`sens_*`, `sensor_contact`), sampled-data and wired control blocks (`ctl_*`), pure-Rust hydroelastic pressure-patch contact (`hydroelastic_contact`), spatial routed tendons and mimic joint couplers (`spatial_tendon`, `mimic_joint`), 3D involute gear rating and NVH (`omp-core/src/gears/`), off-highway excavation and wind-drivetrain WEC modules (`omp-core/src/drivetrain/`), and valvetrain dynamics (`vt_*`). All quantities use SI units unless noted otherwise.
 
 ---
 
@@ -81,7 +81,7 @@ Full wheeled and tracked vehicle dynamics built on Chrono::Vehicle:
 
 ## Sensors (`sens_*`, `sensor_contact`)
 
-Body-mounted sensors (`omp/src/sensors/`) attach to a rigid body via `body` in Transient studies. Chrono::Sensor components take `offset` [m] in the body frame (plus `yaw` and `pitch` [deg], positive pitch downward, on optical/RF sensors), sample at `rate` [Hz] (at most once per study step), and hold between samples.
+Body-mounted sensors (`omp-core/src/sensors/`) attach to a rigid body via `body` in Transient studies. Chrono::Sensor components take `offset` [m] in the body frame (plus `yaw` and `pitch` [deg], positive pitch downward, on optical/RF sensors), sample at `rate` [Hz] (at most once per study step), and hold between samples.
 
 | Kind | Model & readings | Result channels | Signal outputs (`Domain::Signal`) |
 |---|---|---|---|
@@ -100,7 +100,7 @@ Body-mounted sensors (`omp/src/sensors/`) attach to a rigid body via `body` in T
 
 ## Control blocks (`ctl_*`)
 
-OpenMultiPhysics provides both a wireless cross-domain **PID Controller** (`ctl_pid`, `omp/src/control.rs`) and a full wired/wireless **Control Signal Graph** palette (`omp/src/control_blocks.rs`).
+OpenMultiPhysics provides both a wireless cross-domain **PID Controller** (`ctl_pid`, `omp-core/src/control/mod.rs`) and a full wired/wireless **Control Signal Graph** palette (`omp-core/src/control/blocks.rs`).
 
 ### Cross-domain PID Controller (`ctl_pid`)
 
@@ -130,7 +130,7 @@ Whitelisted `target` inputs:
 
 *Minimum-speed switch-off (`below_min = Switch off` vs. default `Hold minimum`):* implements a two-state hysteresis cycle for variable-speed machines (inverters, compressors, fans) that cannot operate below `u_min`. Using unclamped demand $v = \text{bias} + K_p e + I - K_d dy/dt$, the controller switches OFF when $v < u_{\min} - \text{off\_margin}$ (after `min_on`) and restarts ON when $v \ge u_{\min} + \text{on\_margin}$ (after `min_off`), outputting `off_value` (0) and setting channel `enabled = 0` while OFF. Anti-windup clamps at $u_{\min} - \text{off\_margin}$ so the integral remains continuous and can climb back across the restart threshold. Result channels: `setpoint`, `measurement`, `error`, `output`, `integral`, `enabled`.
 
-### Wired & wireless control signal graph (`omp/src/control_blocks.rs`)
+### Wired & wireless control signal graph (`omp-core/src/control/blocks.rs`)
 
 Blocks connect via `Domain::Signal` interfaces (plus named wireless broadcast tags `ctl_wireless_tx` / `ctl_wireless_rx`). Kahn's topological sort executes acyclic chains with zero-step latency inside each time step and deterministically breaks algebraic loops via previous-step ZOH outputs:
 
@@ -138,14 +138,14 @@ Blocks connect via `Domain::Signal` interfaces (plus named wireless broadcast ta
 * **Dynamics & nonlinearities:** `ctl_filter` (Tustin bilinear 1st/2nd-order & lead-lag), `ctl_state_space` (RK4 or Crank–Nicolson $\dot{x}=Ax+Bu, y=Cx+Du$), `ctl_delay` (linearly interpolated transport delay), `ctl_rate_limit`, `ctl_saturate`, `ctl_relay`, `ctl_switch`, `ctl_state_machine`, `ctl_pid_gs` (gain-scheduled PID with relay-feedback auto-tuning `auto_tune_pid_zn`).
 * **Grid & power electronics:** `ctl_dq0` (amplitude- or power-invariant Clarke–Park), `ctl_pll` (SRF-PLL), `ctl_grid_fault`.
 * **External models & learned policies:** `ctl_fmu` (FMI co-simulation), `ctl_rom` (reduced-order model), `ctl_wasm` (WebAssembly user controller), `ctl_onnx` (ONNX Runtime `.onnx` or pure-Rust JSON MLP with rate decimation and `delay_steps` ring buffer).
-* **Robotics kinematics & dynamics:** `ctl_ik`, `ctl_diff_ik`, and `ctl_osc` (documented in [Robotics Manual](../src/robotics/README_robotics.md)).
+* **Robotics kinematics & dynamics:** `ctl_ik`, `ctl_diff_ik`, and `ctl_osc` (documented in [Robotics Manual](../../omp-core/src/robotics/README_robotics.md)).
 * **Examples:** `ctl_cruise_control`, `ctl_pump_flow_cooling`, `ctl_wired_cascade_and_wireless`, `ctl_smith_predictor_dead_time`, `ctl_thermostat_relay_state_machine`, `ctl_wasm_pi_thermal`, `ctl_grid_pll_lvrt_dq0`, `ref_heat_pump_pid`.
 
 ---
 
 ## Hydroelastic pressure-patch contact (`hydroelastic_contact`)
 
-Pure-Rust compliant surface-patch contact (`omp/src/hydroelastic/`) computing smooth contact wrenches between two rigid bodies (or ground) via analytical 3D Signed Distance Fields or narrow-band voxelized CAD/STL mesh SDFs (`SparseVoxelSdf`).
+Pure-Rust compliant surface-patch contact (`omp-core/src/hydroelastic/`) computing smooth contact wrenches between two rigid bodies (or ground) via analytical 3D Signed Distance Fields or narrow-band voxelized CAD/STL mesh SDFs (`SparseVoxelSdf`).
 
 ### Governing equations
 
@@ -166,7 +166,7 @@ Pure-Rust compliant surface-patch contact (`omp/src/hydroelastic/`) computing sm
 
 ## Spatial routed tendons and mimic couplers (`spatial_tendon`, `mimic_joint`)
 
-Pure-Rust tendon routing and kinematic joint coupling (`omp/src/tendon/`) integrated with Chrono rigid bodies and 1D shafts.
+Pure-Rust tendon routing and kinematic joint coupling (`omp-core/src/tendon/`) integrated with Chrono rigid bodies and 1D shafts.
 
 ### Spatial Tendon (`spatial_tendon`)
 
@@ -194,28 +194,28 @@ When `bilateral = true` (default), the master joint receives the exact virtual-w
 
 ---
 
-## 3D involute gears and e-drive NVH (`omp/src/gears/`)
+## 3D involute gears and e-drive NVH (`omp-core/src/gears/`)
 
 Pure-Rust gear macro/micro-geometry, time-varying mesh stiffness, analytical tooth rating, and structural-acoustic NVH synthesis (in addition to Chrono's 3D kinematic `gear_3d` / `ChLinkLockGear` and 1D `gear` / `elastic_gear` / `gearbox` components):
 
 * **Involute macro/micro-geometry & slice mesh stiffness (`involute.rs`):** computes transverse module, operating pressure angle, operating center distance, transverse/overlap contact ratios ($\varepsilon_\alpha, \varepsilon_\beta, \varepsilon_\gamma$) for spur and helical gears (Litvin & Fuentes 2004). Models tooth bending, shear, axial compression, rim fillet foundation compliance (Weber & Banaschek 1953; Sainsot, Velex & Duverger 2004), and Hertzian line contact across $N_s$ axial slices with micro-geometry modifications (tip/root relief, profile/lead crowning, helix slope / shaft misalignment). Solves unilateral contact equilibrium over the mesh cycle for static transmission error (STE), peak-to-peak transmission error (PPTE), time-varying mesh stiffness $k_m(\phi)$, and face load distribution factor $K_{H\beta}$.
-* **Analytical tooth-root and flank rating (`iso6336.rs`):** open-literature ISO 6336-style formulation derived from Hertz (1882), Lewis (1892), Dolan & Broghamer (1942), Heywood (1952), and Niemann & Winter. Evaluates Hertzian flank contact stress ($\sigma_H, S_H$) and $30^\circ$-tangent tooth-root bending stress ($\sigma_F, S_F$), includes an open-literature FZG Type-C back-to-back gear preset, and links time-varying torque/speed histories directly to ASTM E1049 rainflow + Palmgren–Miner durability in `omp/src/life/`.
+* **Analytical tooth-root and flank rating (`iso6336.rs`):** open-literature ISO 6336-style formulation derived from Hertz (1882), Lewis (1892), Dolan & Broghamer (1942), Heywood (1952), and Niemann & Winter. Evaluates Hertzian flank contact stress ($\sigma_H, S_H$) and $30^\circ$-tangent tooth-root bending stress ($\sigma_F, S_F$), includes an open-literature FZG Type-C back-to-back gear preset, and links time-varying torque/speed histories directly to ASTM E1049 rainflow + Palmgren–Miner durability in `omp-core/src/life/`.
 * **Coupled gear + EM NVH and psychoacoustics (`nvh.rs`):** drives a structural housing modal FRF $H(\omega)$ with gear-mesh whine orders ($h \cdot z_1$), electromagnetic radial/tangential stator force orders, and optional PWM carrier sidebands ($f_{\text{sw}} \pm n f_e$); computes Rayleigh baffled-surface radiated sound power $W_{\text{rad}}(f)$ and hemispherical SPL; synthesizes RPM run-up time histories for Campbell / order-tracking waterfalls and psychoacoustic loudness, sharpness, roughness, and tonality metrics.
 * **Example:** `sic_edrive_800v_nvh_life` (800 V SiC IPM electric drive with 2-stage gearbox, cooling jacket, NVH, and durability).
 
 ---
 
-## Drivetrain, wind WEC, and off-highway excavation (`omp/src/drivetrain/`)
+## Drivetrain, wind WEC, and off-highway excavation (`omp-core/src/drivetrain/`)
 
 * **Off-highway excavation terramechanics (`excavation.rs`):** implements the McKyes & Ali (1977) 3D passive earthmoving soil-wedge limit-equilibrium model for narrow blades and buckets (`SoilProps` presets `dry_sand()`, `loam()`, `stiff_clay()`; `BladeTool`), minimizing total wedge cutting force $P$ over failure plane angle to return horizontal draft $F_H$, vertical force $F_V$, and full dig-cycle energy accounting (`simulate_dig_cycle`). Example: `electric_wheel_loader_dig_cycle`.
-* **Wind turbulence & bearing White-Etching-Crack (WEC) assessment (`wind_wec.rs`):** implements IEC 61400-1 Kaimal 3-component wind PSDs ($S_u, S_v, S_w$, $\Lambda_1 = \min(0.7 z_{\text{hub}}, 42\text{ m})$), deterministic multi-harmonic Shinozuka & Deodatis (1991) turbulent wind synthesis (`synthesize_kaimal_wind`), and the Kruhöffer & Loos (2017) roller-sliding frictional energy density criterion for cylindrical roller bearings under grid-fault torque reversals, linked to `omp/src/bearing/` and `omp/src/life/`. Example: `wind_gearbox_grid_fault_wec`.
+* **Wind turbulence & bearing White-Etching-Crack (WEC) assessment (`wind_wec.rs`):** implements IEC 61400-1 Kaimal 3-component wind PSDs ($S_u, S_v, S_w$, $\Lambda_1 = \min(0.7 z_{\text{hub}}, 42\text{ m})$), deterministic multi-harmonic Shinozuka & Deodatis (1991) turbulent wind synthesis (`synthesize_kaimal_wind`), and the Kruhöffer & Loos (2017) roller-sliding frictional energy density criterion for cylindrical roller bearings under grid-fault torque reversals, linked to `omp-core/src/bearing/` and `omp-core/src/life/`. Example: `wind_gearbox_grid_fault_wec`.
 * **Robotics actuator reducer & thermal co-design (`actuator.rs`):** models Quasi-Direct-Drive (6:1), planetary (20:1), harmonic/strain-wave (80:1), and cycloidal reducers (`ActuatorReducer`) with reflected inertia $J_{\text{refl}} = N^2 J_m + J_g$, torsional compliance/backlash deadband, forward/backdrive efficiencies, and winding-to-housing motor thermal duty-cycle derating (`simulate_actuator_duty_cycle`). Example: `humanoid_leg_actuator_codesign`.
 
 ---
 
 ## Valvetrain dynamics (`vt_*`)
 
-Lumped-parameter dynamic valvetrain domain (`omp/src/valvetrain/`) modeling masses, stiffnesses, clearances (lash), hydraulic chambers, and unilateral compressive contacts along the motion chain from camshaft to poppet valve, sub-stepping internally ($\approx 0.1/\omega_{\max}$ and $\le 0.04^\circ$ cam rotation per substep) to resolve impact, valve float, and seat bounce.
+Lumped-parameter dynamic valvetrain domain (`omp-core/src/valvetrain/`) modeling masses, stiffnesses, clearances (lash), hydraulic chambers, and unilateral compressive contacts along the motion chain from camshaft to poppet valve, sub-stepping internally ($\approx 0.1/\omega_{\max}$ and $\le 0.04^\circ$ cam rotation per substep) to resolve impact, valve float, and seat bounce.
 
 | Component kind | Name | Role and modeling details |
 |---|---|---|

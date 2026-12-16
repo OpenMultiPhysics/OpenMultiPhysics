@@ -23,16 +23,23 @@ mod crack;
 mod cure;
 mod drape;
 mod elastic;
+pub mod params;
 mod rve;
+
+pub use params::{
+    SolidCohesive2dParams, SolidContact2dParams, SolidCrack2dParams, SolidCureParams, SolidDrapeParams,
+    SolidElastic2dParams, SolidRveParams,
+};
 
 use super::mat::{D2, PlaneKind};
 use super::mesh2d::{ElemKind, Mesh2d};
 use super::solid2d::Solid2d;
-use crate::assemble::P;
-use crate::library::{CompDef, Domain, InterfaceDef, Physics, Side, interface};
+use crate::comp_def::{CompDef, Domain, InterfaceDef, Physics, Side, interface};
+use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
+use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::{Issue, analysis_map};
+use crate::validate::analysis_map;
 use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,10 +72,7 @@ pub fn solid_only(p: &Project) -> bool {
 
 /// Optional model-map interfaces shared by all 7 `solid_*` analysis components.
 pub(crate) fn part_interfaces() -> Vec<InterfaceDef> {
-    vec![
-        interface("part", Domain::Mech, false, Side::Left),
-        interface("thermal", Domain::Heat, false, Side::Bottom),
-    ]
+    vec![interface("part", Domain::Mech, false, Side::Left), interface("thermal", Domain::Heat, false, Side::Bottom)]
 }
 
 /// Evaluates a connected thermal boundary temperature [K] wired to `part` or `thermal`, if any.
@@ -85,7 +89,8 @@ pub(crate) fn map_temp(p: &P) -> Option<f64> {
 
 /// Library definitions.
 pub fn defs() -> Vec<CompDef> {
-    let mut list = vec![elastic::def(), contact::def(), crack::def(), cohesive::def(), rve::def(), drape::def(), cure::def()];
+    let mut list =
+        vec![elastic::def(), contact::def(), crack::def(), cohesive::def(), rve::def(), drape::def(), cure::def()];
     for d in &mut list {
         for p in &mut d.params {
             if p.help.is_empty()
@@ -102,150 +107,320 @@ pub fn defs() -> Vec<CompDef> {
 fn param_help_text(kind: &str, key: &str) -> Option<&'static str> {
     Some(match (kind, key) {
         // solid_cohesive_2d
-        (COHESIVE, "specimen") => "Delamination test geometry: DCB (mode I opening of two cantilever arms) or ENF (mode II three-point bending with pre-crack contact).",
-        (COHESIVE, "t_ref") => "Reference temperature T_ref [K] at which the nominal arm moduli and fracture toughnesses apply when a thermal boundary is wired.",
-        (COHESIVE, "beta_e") => "Linear thermal softening coefficient β_E [1/K] scaling arm moduli E(T) = E_ref·max(0.1, 1 − β_E·(T − T_ref)) when a thermal boundary is wired.",
-        (COHESIVE, "beta_g") => "Linear thermal softening coefficient β_G [1/K] scaling fracture toughness G_c(T) = G_c,ref·max(0.1, 1 − β_G·(T − T_ref)) (and strengths by √(s_E·s_G) to preserve cohesive zone length) when a thermal boundary is wired.",
-        (COHESIVE, "alpha1") => "Longitudinal (fibre-direction) thermal expansion coefficient α_1 of the composite arms [1/K].",
-        (COHESIVE, "alpha2") => "Transverse (through-thickness) thermal expansion coefficient α_2 of the composite arms [1/K].",
+        (COHESIVE, "specimen") => {
+            "Delamination test geometry: DCB (mode I opening of two cantilever arms) or ENF (mode II three-point bending with pre-crack contact)."
+        }
+        (COHESIVE, "t_ref") => {
+            "Reference temperature T_ref [K] at which the nominal arm moduli and fracture toughnesses apply when a thermal boundary is wired."
+        }
+        (COHESIVE, "beta_e") => {
+            "Linear thermal softening coefficient β_E [1/K] scaling arm moduli E(T) = E_ref·max(0.1, 1 − β_E·(T − T_ref)) when a thermal boundary is wired."
+        }
+        (COHESIVE, "beta_g") => {
+            "Linear thermal softening coefficient β_G [1/K] scaling fracture toughness G_c(T) = G_c,ref·max(0.1, 1 − β_G·(T − T_ref)) (and strengths by √(s_E·s_G) to preserve cohesive zone length) when a thermal boundary is wired."
+        }
+        (COHESIVE, "alpha1") => {
+            "Longitudinal (fibre-direction) thermal expansion coefficient α_1 of the composite arms [1/K]."
+        }
+        (COHESIVE, "alpha2") => {
+            "Transverse (through-thickness) thermal expansion coefficient α_2 of the composite arms [1/K]."
+        }
         (COHESIVE, "length") => "Total specimen length (DCB) or three-point bending support span (ENF) [m].",
         (COHESIVE, "arm_h") => "Thickness of each laminate arm above and below the cohesive mid-plane [m].",
         (COHESIVE, "width") => "Out-of-plane specimen width b used to scale forces and fracture energy [m].",
         (COHESIVE, "e11") => "Longitudinal Young's modulus along the arm axis (fibre direction) [Pa].",
-        (COHESIVE, "e22") => "Transverse through-thickness Young's modulus perpendicular to the cohesive interface [Pa].",
+        (COHESIVE, "e22") => {
+            "Transverse through-thickness Young's modulus perpendicular to the cohesive interface [Pa]."
+        }
         (COHESIVE, "g12") => "In-plane shear modulus of the orthotropic arm material [Pa].",
         (COHESIVE, "nu12") => "Major Poisson's ratio coupling axial extension to through-thickness contraction [-].",
-        (COHESIVE, "sigma_max") => "Peak normal (mode I) cohesive traction at damage initiation [Pa]. Lower values lengthen the cohesive process zone.",
+        (COHESIVE, "sigma_max") => {
+            "Peak normal (mode I) cohesive traction at damage initiation [Pa]. Lower values lengthen the cohesive process zone."
+        }
         (COHESIVE, "tau_max") => "Peak shear (mode II) cohesive traction at damage initiation [Pa].",
-        (COHESIVE, "g_ic") => "Mode I critical energy release rate (area under the normal traction-separation law) [J/m²].",
-        (COHESIVE, "g_iic") => "Mode II critical energy release rate (area under the shear traction-separation law) [J/m²].",
-        (COHESIVE, "eta_bk") => "Benzeggagh-Kenane mixed-mode fracture exponent η governing G_c = G_Ic + (G_IIc − G_Ic) B^η [-]. Typical values for polymer composites lie in 1.5–3.0.",
-        (COHESIVE, "path") => "Nonlinear continuation scheme: displacement control with viscous regularization, dissipation-based arc length for snap-back, or arc length combined with viscous regularization.",
-        (COHESIVE, "delta_max") => "Final prescribed load-point opening (DCB) or mid-span deflection (ENF) for displacement control [m].",
-        (COHESIVE, "n_steps") => "Number of uniform load increments to reach δ_max under displacement control (step halving is applied automatically if Newton fails).",
+        (COHESIVE, "g_ic") => {
+            "Mode I critical energy release rate (area under the normal traction-separation law) [J/m²]."
+        }
+        (COHESIVE, "g_iic") => {
+            "Mode II critical energy release rate (area under the shear traction-separation law) [J/m²]."
+        }
+        (COHESIVE, "eta_bk") => {
+            "Benzeggagh-Kenane mixed-mode fracture exponent η governing G_c = G_Ic + (G_IIc − G_Ic) B^η [-]. Typical values for polymer composites lie in 1.5–3.0."
+        }
+        (COHESIVE, "path") => {
+            "Nonlinear continuation scheme: displacement control with viscous regularization, dissipation-based arc length for snap-back, or arc length combined with viscous regularization."
+        }
+        (COHESIVE, "delta_max") => {
+            "Final prescribed load-point opening (DCB) or mid-span deflection (ENF) for displacement control [m]."
+        }
+        (COHESIVE, "n_steps") => {
+            "Number of uniform load increments to reach δ_max under displacement control (step halving is applied automatically if Newton fails)."
+        }
         (COHESIVE, "arc_steps") => "Maximum number of dissipation arc-length increments before stopping.",
-        (COHESIVE, "arc_iter") => "Target Newton-Raphson iterations per arc-length step; the dissipation increment Δτ adapts up or down around this target.",
+        (COHESIVE, "arc_iter") => {
+            "Target Newton-Raphson iterations per arc-length step; the dissipation increment Δτ adapts up or down around this target."
+        }
 
         // solid_contact_2d
-        (CONTACT, "config") => "Contact benchmark geometry: quarter cylinder pressed onto a block (checked against Hertz line contact) or an upper block pressed and dragged across a base.",
-        (CONTACT, "radius") => "Radius R of the contacting quarter cylinder in the Hertz line-contact configuration [m].",
-        (CONTACT, "width") => "Horizontal contact width L shared by the upper block and the base in the sliding configuration [m].",
+        (CONTACT, "config") => {
+            "Contact benchmark geometry: quarter cylinder pressed onto a block (checked against Hertz line contact) or an upper block pressed and dragged across a base."
+        }
+        (CONTACT, "radius") => {
+            "Radius R of the contacting quarter cylinder in the Hertz line-contact configuration [m]."
+        }
+        (CONTACT, "width") => {
+            "Horizontal contact width L shared by the upper block and the base in the sliding configuration [m]."
+        }
         (CONTACT, "h_top") => "Height H1 of the upper sliding block [m].",
         (CONTACT, "h_base") => "Height H2 of the stationary base block [m].",
-        (CONTACT, "pressure") => "Uniform compressive normal pressure p applied to the top face of the upper block [Pa].",
-        (CONTACT, "e1") => "Young's modulus of body 1 (cylinder or upper block) [Pa]. Falls back to a connected FE part if left at default.",
+        (CONTACT, "pressure") => {
+            "Uniform compressive normal pressure p applied to the top face of the upper block [Pa]."
+        }
+        (CONTACT, "e1") => {
+            "Young's modulus of body 1 (cylinder or upper block) [Pa]. Falls back to a connected FE part if left at default."
+        }
         (CONTACT, "nu1") => "Poisson's ratio of body 1 (cylinder or upper block), in (−1, 0.5) [-].",
         (CONTACT, "e2") => "Young's modulus of body 2 (lower block or base) [Pa].",
         (CONTACT, "nu2") => "Poisson's ratio of body 2 (lower block or base), in (−1, 0.5) [-].",
-        (CONTACT, "plane") => "2D constitutive assumption: Plane strain (ε_zz = 0, long cylinders/blocks) or Plane stress (σ_zz = 0, thin plates).",
-        (CONTACT, "thickness") => "Out-of-plane thickness used to scale total contact forces and heat transfer rates [m].",
-        (CONTACT, "mode") => "Tangential interface law: Frictionless (zero shear traction), Coulomb friction (|t_t| ≤ μ p_n), or Tied (bonded, zero relative slip).",
-        (CONTACT, "mu") => "Coulomb friction coefficient μ ≥ 0 governing stick-slip transition and frictional heating Q = μ p v [-].",
-        (CONTACT, "thermal") => "Enables steady-state frictional heat generation at the sliding interface and coupled heat conduction across both bodies.",
-        (CONTACT, "speed") => "Relative sliding speed v used to compute frictional heat generation per unit area q = μ p v [m/s].",
+        (CONTACT, "plane") => {
+            "2D constitutive assumption: Plane strain (ε_zz = 0, long cylinders/blocks) or Plane stress (σ_zz = 0, thin plates)."
+        }
+        (CONTACT, "thickness") => {
+            "Out-of-plane thickness used to scale total contact forces and heat transfer rates [m]."
+        }
+        (CONTACT, "mode") => {
+            "Tangential interface law: Frictionless (zero shear traction), Coulomb friction (|t_t| ≤ μ p_n), or Tied (bonded, zero relative slip)."
+        }
+        (CONTACT, "mu") => {
+            "Coulomb friction coefficient μ ≥ 0 governing stick-slip transition and frictional heating Q = μ p v [-]."
+        }
+        (CONTACT, "thermal") => {
+            "Enables steady-state frictional heat generation at the sliding interface and coupled heat conduction across both bodies."
+        }
+        (CONTACT, "speed") => {
+            "Relative sliding speed v used to compute frictional heat generation per unit area q = μ p v [m/s]."
+        }
         (CONTACT, "k1") => "Thermal conductivity of body 1 (upper block) [W/(m·K)].",
-        (CONTACT, "rho1") => "Mass density of body 1, used in the thermal effusivity e1 = √(k1 ρ1 c_p1) for Blok heat partitioning [kg/m³].",
-        (CONTACT, "cp1") => "Specific heat capacity of body 1, used in the thermal effusivity e1 = √(k1 ρ1 c_p1) [J/(kg·K)].",
+        (CONTACT, "rho1") => {
+            "Mass density of body 1, used in the thermal effusivity e1 = √(k1 ρ1 c_p1) for Blok heat partitioning [kg/m³]."
+        }
+        (CONTACT, "cp1") => {
+            "Specific heat capacity of body 1, used in the thermal effusivity e1 = √(k1 ρ1 c_p1) [J/(kg·K)]."
+        }
         (CONTACT, "k2") => "Thermal conductivity of body 2 (base) [W/(m·K)].",
-        (CONTACT, "rho2") => "Mass density of body 2, used in the thermal effusivity e2 = √(k2 ρ2 c_p2) for Blok heat partitioning [kg/m³].",
-        (CONTACT, "cp2") => "Specific heat capacity of body 2, used in the thermal effusivity e2 = √(k2 ρ2 c_p2) [J/(kg·K)].",
-        (CONTACT, "partition") => "Rule splitting interface frictional heat between body 1 and body 2: Blok thermal effusivity ratio e1/(e1 + e2) or a fixed fraction.",
-        (CONTACT, "f_upper") => "Fraction of interface frictional heat directed into body 1 when using a given partition, in [0, 1] [-].",
-        (CONTACT, "tcc") => "Thermal contact conductance model across the interface: None (insulated), constant h_c, or pressure-dependent Cooper-Mikic-Yovanovich.",
-        (CONTACT, "h_c") => "Constant interfacial thermal contact conductance h linking heat flux to the temperature jump q = h ΔT [W/(m²·K)].",
-        (CONTACT, "slope") => "Effective mean absolute surface asperity slope m in the Cooper-Mikic-Yovanovich conductance correlation [-].",
-        (CONTACT, "roughness") => "Effective RMS surface roughness σ in the Cooper-Mikic-Yovanovich conductance correlation [m].",
-        (CONTACT, "hardness") => "Microhardness H_c of the softer contacting surface in the Cooper-Mikic-Yovanovich correlation [Pa].",
-        (CONTACT, "t_sink") => "Fixed heat-sink temperature prescribed on the top of the upper block and bottom of the base [K].",
+        (CONTACT, "rho2") => {
+            "Mass density of body 2, used in the thermal effusivity e2 = √(k2 ρ2 c_p2) for Blok heat partitioning [kg/m³]."
+        }
+        (CONTACT, "cp2") => {
+            "Specific heat capacity of body 2, used in the thermal effusivity e2 = √(k2 ρ2 c_p2) [J/(kg·K)]."
+        }
+        (CONTACT, "partition") => {
+            "Rule splitting interface frictional heat between body 1 and body 2: Blok thermal effusivity ratio e1/(e1 + e2) or a fixed fraction."
+        }
+        (CONTACT, "f_upper") => {
+            "Fraction of interface frictional heat directed into body 1 when using a given partition, in [0, 1] [-]."
+        }
+        (CONTACT, "tcc") => {
+            "Thermal contact conductance model across the interface: None (insulated), constant h_c, or pressure-dependent Cooper-Mikic-Yovanovich."
+        }
+        (CONTACT, "h_c") => {
+            "Constant interfacial thermal contact conductance h linking heat flux to the temperature jump q = h ΔT [W/(m²·K)]."
+        }
+        (CONTACT, "slope") => {
+            "Effective mean absolute surface asperity slope m in the Cooper-Mikic-Yovanovich conductance correlation [-]."
+        }
+        (CONTACT, "roughness") => {
+            "Effective RMS surface roughness σ in the Cooper-Mikic-Yovanovich conductance correlation [m]."
+        }
+        (CONTACT, "hardness") => {
+            "Microhardness H_c of the softer contacting surface in the Cooper-Mikic-Yovanovich correlation [Pa]."
+        }
+        (CONTACT, "t_sink") => {
+            "Fixed heat-sink temperature prescribed on the top of the upper block and bottom of the base [K]."
+        }
 
         // solid_crack_2d
-        (CRACK, "config") => "Cracked plate geometry under remote tension: Centre crack (quarter-symmetry model of crack 2a in width 2b) or Edge crack (half-symmetry model of crack a in width b).",
-        (CRACK, "b") => "Plate half-width (centre crack, full width 2b) or full width (edge crack) [m]. Must exceed crack length a.",
-        (CRACK, "h") => "Plate half-height h measured from the crack plane to the remotely loaded edge [m]. Standard handbook references assume h/b ≥ 1 (h/b ≥ 3 for centre crack).",
-        (CRACK, "a") => "Crack half-length (centre crack, total 2a) or edge-crack depth [m]. Must be strictly smaller than b.",
+        (CRACK, "config") => {
+            "Cracked plate geometry under remote tension: Centre crack (quarter-symmetry model of crack 2a in width 2b) or Edge crack (half-symmetry model of crack a in width b)."
+        }
+        (CRACK, "b") => {
+            "Plate half-width (centre crack, full width 2b) or full width (edge crack) [m]. Must exceed crack length a."
+        }
+        (CRACK, "h") => {
+            "Plate half-height h measured from the crack plane to the remotely loaded edge [m]. Standard handbook references assume h/b ≥ 1 (h/b ≥ 3 for centre crack)."
+        }
+        (CRACK, "a") => {
+            "Crack half-length (centre crack, total 2a) or edge-crack depth [m]. Must be strictly smaller than b."
+        }
         (CRACK, "sigma") => "Uniform remote tensile traction σ applied along the top edge y = h [Pa].",
-        (CRACK, "e") => "Isotropic Young's modulus E of the cracked plate [Pa]. Falls back to a connected FE part if left at default.",
+        (CRACK, "e") => {
+            "Isotropic Young's modulus E of the cracked plate [Pa]. Falls back to a connected FE part if left at default."
+        }
         (CRACK, "nu") => "Isotropic Poisson's ratio ν of the cracked plate, in (−1, 0.5) [-].",
-        (CRACK, "plane") => "2D stress state: Plane strain (thick plates, E′ = E/(1 − ν²)) or Plane stress (thin sheets, E′ = E).",
+        (CRACK, "plane") => {
+            "2D stress state: Plane strain (thick plates, E′ = E/(1 − ν²)) or Plane stress (thin sheets, E′ = E)."
+        }
         (CRACK, "thickness") => "Out-of-plane plate thickness used to scale nodal forces and stored strain energy [m].",
-        (CRACK, "alpha") => "Isotropic thermal expansion coefficient α [1/K] driving thermoelastic expansion ε_th = α·(T − T_ref) (plane stress) or (1 + ν)·α·(T − T_ref) (plane strain) when a thermal boundary is wired. Falls back to a connected FE part if left at default.",
-        (CRACK, "t_ref") => "Stress-free reference temperature T_ref [K] for thermoelastic strain when a thermal boundary is wired.",
+        (CRACK, "alpha") => {
+            "Isotropic thermal expansion coefficient α [1/K] driving thermoelastic expansion ε_th = α·(T − T_ref) (plane stress) or (1 + ν)·α·(T − T_ref) (plane strain) when a thermal boundary is wired. Falls back to a connected FE part if left at default."
+        }
+        (CRACK, "t_ref") => {
+            "Stress-free reference temperature T_ref [K] for thermoelastic strain when a thermal boundary is wired."
+        }
 
         // solid_cure
-        (CURE, "a1") => "Pre-exponential frequency factor A1 of the n-th order Arrhenius rate constant k1 = A1 exp(−E1/(RT)) [1/s].",
+        (CURE, "a1") => {
+            "Pre-exponential frequency factor A1 of the n-th order Arrhenius rate constant k1 = A1 exp(−E1/(RT)) [1/s]."
+        }
         (CURE, "e1") => "Activation energy E1 of the n-th order rate constant k1 [J/mol].",
-        (CURE, "a2") => "Pre-exponential frequency factor A2 of the autocatalytic Arrhenius rate constant k2 = A2 exp(−E2/(RT)) [1/s]. Set 0 for pure n-th order kinetics.",
+        (CURE, "a2") => {
+            "Pre-exponential frequency factor A2 of the autocatalytic Arrhenius rate constant k2 = A2 exp(−E2/(RT)) [1/s]. Set 0 for pure n-th order kinetics."
+        }
         (CURE, "e2") => "Activation energy E2 of the autocatalytic rate constant k2 [J/mol].",
         (CURE, "m") => "Autocatalytic reaction order exponent m in (k1 + k2 α^m)(1 − α)^n [-].",
         (CURE, "n") => "Reaction order exponent n in (k1 + k2 α^m)(1 − α)^n [-].",
-        (CURE, "diff_c") => "Diffusion-control sharpness parameter C in 1/[1 + exp(C(α − α_c(T)))] [-]. Set 0 to disable diffusion-limited vitrification.",
-        (CURE, "alpha_c0") => "Intercept α_c0 of the critical diffusion-control cure degree α_c(T) = α_c0 + α_cT T [-].",
+        (CURE, "diff_c") => {
+            "Diffusion-control sharpness parameter C in 1/[1 + exp(C(α − α_c(T)))] [-]. Set 0 to disable diffusion-limited vitrification."
+        }
+        (CURE, "alpha_c0") => {
+            "Intercept α_c0 of the critical diffusion-control cure degree α_c(T) = α_c0 + α_cT T [-]."
+        }
         (CURE, "alpha0") => "Initial degree of cure α(t = 0) at the start of the cycle, in [0, 1] [-].",
-        (CURE, "mode") => "Thermal boundary regime: Isothermal at T0, linear Ramp and hold to T_hold, or Adiabatic self-heating (c_p dT/dt = H_r dα/dt).",
+        (CURE, "mode") => {
+            "Thermal boundary regime: Isothermal at T0, linear Ramp and hold to T_hold, or Adiabatic self-heating (c_p dT/dt = H_r dα/dt)."
+        }
         (CURE, "t0") => "Initial resin temperature (or constant temperature in Isothermal mode) [K].",
         (CURE, "ramp") => "Constant heating (or cooling) ramp rate from T0 to T_hold in Ramp and hold mode [K/s].",
         (CURE, "t_hold") => "Target dwell temperature maintained once the ramp reaches it in Ramp and hold mode [K].",
-        (CURE, "h_r") => "Total exothermic heat of reaction per unit resin mass released between α = 0 and α = 1 [J/kg].",
-        (CURE, "cp") => "Resin specific heat capacity used to compute adiabatic temperature rise ΔT = (H_r/c_p) Δα [J/(kg·K)].",
+        (CURE, "h_r") => {
+            "Total exothermic heat of reaction per unit resin mass released between α = 0 and α = 1 [J/kg]."
+        }
+        (CURE, "cp") => {
+            "Resin specific heat capacity used to compute adiabatic temperature rise ΔT = (H_r/c_p) Δα [J/(kg·K)]."
+        }
         (CURE, "tg0") => "Glass transition temperature of the uncured resin (α = 0) in the DiBenedetto relation [K].",
-        (CURE, "tg_inf") => "Glass transition temperature of the fully cured resin (α = 1) in the DiBenedetto relation [K].",
-        (CURE, "lambda_tg") => "DiBenedetto curvature parameter λ = Δc_p∞ / Δc_p0 controlling Tg(α) nonlinearity, in (0, 1] [-].",
+        (CURE, "tg_inf") => {
+            "Glass transition temperature of the fully cured resin (α = 1) in the DiBenedetto relation [K]."
+        }
+        (CURE, "lambda_tg") => {
+            "DiBenedetto curvature parameter λ = Δc_p∞ / Δc_p0 controlling Tg(α) nonlinearity, in (0, 1] [-]."
+        }
         (CURE, "e_0") => "Uncured / rubbery resin elastic modulus below the gel point α_gel in the CHILE model [Pa].",
         (CURE, "e_inf") => "Fully cured glassy resin elastic modulus reached at α_diff in the CHILE model [Pa].",
-        (CURE, "alpha_gel") => "Degree of cure at gelation α_gel where resin stiffness begins to develop, in [0, 1) [-].",
+        (CURE, "alpha_gel") => {
+            "Degree of cure at gelation α_gel where resin stiffness begins to develop, in [0, 1) [-]."
+        }
         (CURE, "alpha_diff") => "Degree of cure α_diff where the CHILE modulus reaches E∞ (must exceed α_gel) [-].",
-        (CURE, "gamma_chile") => "CHILE modulus build-up curvature parameter γ (0 gives linear hardening between α_gel and α_diff) [-].",
-        (CURE, "v_sh") => "Total volumetric cure shrinkage V_sh from α = 0 to α = 1; gives isotropic linear strain (1 − V_sh α)^(1/3) − 1 [-].",
+        (CURE, "gamma_chile") => {
+            "CHILE modulus build-up curvature parameter γ (0 gives linear hardening between α_gel and α_diff) [-]."
+        }
+        (CURE, "v_sh") => {
+            "Total volumetric cure shrinkage V_sh from α = 0 to α = 1; gives isotropic linear strain (1 − V_sh α)^(1/3) − 1 [-]."
+        }
 
         // solid_drape
-        (DRAPE, "surface") => "Tool surface geometry over which the woven fabric net is kinematically draped: doubly curved Hemisphere or developable Half cylinder.",
+        (DRAPE, "surface") => {
+            "Tool surface geometry over which the woven fabric net is kinematically draped: doubly curved Hemisphere or developable Half cylinder."
+        }
         (DRAPE, "radius") => "Radius R of the hemispherical dome or half-cylinder tool surface [m].",
         (DRAPE, "length") => "Axial length L of the half-cylinder tool surface along the x axis [m].",
-        (DRAPE, "cell") => "Inextensible yarn spacing (pin-jointed fishnet cell edge length d) between adjacent warp/weft intersections [m].",
-        (DRAPE, "warp_angle") => "Initial orientation of the warp yarn generator at the seed point, measured counterclockwise from the x axis [deg].",
-        (DRAPE, "max_cells") => "Maximum number of fishnet yarn cells marched outward in each direction from the seed point.",
+        (DRAPE, "cell") => {
+            "Inextensible yarn spacing (pin-jointed fishnet cell edge length d) between adjacent warp/weft intersections [m]."
+        }
+        (DRAPE, "warp_angle") => {
+            "Initial orientation of the warp yarn generator at the seed point, measured counterclockwise from the x axis [deg]."
+        }
+        (DRAPE, "max_cells") => {
+            "Maximum number of fishnet yarn cells marched outward in each direction from the seed point."
+        }
         (DRAPE, "t_ply") => "Nominal unsheared thickness of each ply in the laminate layup [m].",
         (DRAPE, "e1") => "Longitudinal Young's modulus of a single ply along its fibre direction [Pa].",
         (DRAPE, "e2") => "Transverse Young's modulus of a single ply perpendicular to its fibre direction [Pa].",
         (DRAPE, "g12") => "In-plane shear modulus of a single ply [Pa].",
         (DRAPE, "nu12") => "Major in-plane Poisson's ratio of a single ply [-].",
-        (DRAPE, "thickness_corr") => "Scales local ply thickness by 1/cos(γ) to conserve yarn volume as the woven fabric shears by angle γ.",
-        (DRAPE, "alpha1") => "Ply longitudinal (fibre-direction) thermal expansion coefficient α_1 [1/K] used in CLT thermal force/moment resultants N^T, M^T when a thermal boundary is wired.",
-        (DRAPE, "alpha2") => "Ply transverse thermal expansion coefficient α_2 [1/K] used in CLT thermal force/moment resultants N^T, M^T when a thermal boundary is wired.",
-        (DRAPE, "t_ref") => "Stress-free reference temperature T_ref [K] for CLT thermal resultants N^T, M^T when a thermal boundary is wired.",
+        (DRAPE, "thickness_corr") => {
+            "Scales local ply thickness by 1/cos(γ) to conserve yarn volume as the woven fabric shears by angle γ."
+        }
+        (DRAPE, "alpha1") => {
+            "Ply longitudinal (fibre-direction) thermal expansion coefficient α_1 [1/K] used in CLT thermal force/moment resultants N^T, M^T when a thermal boundary is wired."
+        }
+        (DRAPE, "alpha2") => {
+            "Ply transverse thermal expansion coefficient α_2 [1/K] used in CLT thermal force/moment resultants N^T, M^T when a thermal boundary is wired."
+        }
+        (DRAPE, "t_ref") => {
+            "Stress-free reference temperature T_ref [K] for CLT thermal resultants N^T, M^T when a thermal boundary is wired."
+        }
 
         // solid_elastic_2d
-        (ELASTIC, "hole_r") => "Radius r of the central circular hole in the square plate 2w × 2w [m]. Must be strictly less than half-width w.",
-        (ELASTIC, "r_in") => "Inner radius of the cyclically symmetric ring sector [m]. Must be positive and strictly less than r_out.",
+        (ELASTIC, "hole_r") => {
+            "Radius r of the central circular hole in the square plate 2w × 2w [m]. Must be strictly less than half-width w."
+        }
+        (ELASTIC, "r_in") => {
+            "Inner radius of the cyclically symmetric ring sector [m]. Must be positive and strictly less than r_out."
+        }
         (ELASTIC, "r_out") => "Outer radius of the cyclically symmetric ring sector [m].",
         (ELASTIC, "n_sectors") => "Number of identical sectors N forming the full 360° ring (sector angle α = 2π/N).",
         (ELASTIC, "e") => "Isotropic Young's modulus E [Pa]. Falls back to a connected FE part if left at default.",
-        (ELASTIC, "nu") => "Isotropic Poisson's ratio ν, in (−1, 0.5) [-]. Falls back to a connected FE part if left at default.",
-        (ELASTIC, "plane") => "2D elasticity state: Plane stress (thin plate/ring, σ_zz = 0) or Plane strain (long cylinder, ε_zz = 0).",
+        (ELASTIC, "nu") => {
+            "Isotropic Poisson's ratio ν, in (−1, 0.5) [-]. Falls back to a connected FE part if left at default."
+        }
+        (ELASTIC, "plane") => {
+            "2D elasticity state: Plane stress (thin plate/ring, σ_zz = 0) or Plane strain (long cylinder, ε_zz = 0)."
+        }
         (ELASTIC, "thickness") => "Out-of-plane thickness scaling nodal forces, stiffness, and modal mass [m].",
-        (ELASTIC, "element") => "2D quadrilateral finite element order: Q8 (8-node quadratic, higher stress accuracy) or Q4 (4-node bilinear).",
-        (ELASTIC, "n_t") => "Number of elements along the 90° hole arc (plate) or circumferentially across one sector (ring).",
-        (ELASTIC, "n_r") => "Number of elements in the radial direction (graded toward the hole for the plate, uniform across the ring wall).",
-        (ELASTIC, "submodel") => "Solves a refined local O-grid submodel around the hole driven by interpolated cut-boundary displacements from the global mesh.",
-        (ELASTIC, "cut_ratio") => "Ratio of the submodel cut-boundary radius to the hole radius r [-]. Values around 3 keep the cut in the accurate global region.",
-        (ELASTIC, "alpha") => "Isotropic thermal expansion coefficient α [1/K] driving thermoelastic expansion when a thermal boundary is wired. Falls back to a connected FE part if left at default.",
-        (ELASTIC, "t_ref") => "Stress-free reference temperature T_ref [K] for thermoelastic strain when a thermal boundary is wired.",
+        (ELASTIC, "element") => {
+            "2D quadrilateral finite element order: Q8 (8-node quadratic, higher stress accuracy) or Q4 (4-node bilinear)."
+        }
+        (ELASTIC, "n_t") => {
+            "Number of elements along the 90° hole arc (plate) or circumferentially across one sector (ring)."
+        }
+        (ELASTIC, "n_r") => {
+            "Number of elements in the radial direction (graded toward the hole for the plate, uniform across the ring wall)."
+        }
+        (ELASTIC, "submodel") => {
+            "Solves a refined local O-grid submodel around the hole driven by interpolated cut-boundary displacements from the global mesh."
+        }
+        (ELASTIC, "cut_ratio") => {
+            "Ratio of the submodel cut-boundary radius to the hole radius r [-]. Values around 3 keep the cut in the accurate global region."
+        }
+        (ELASTIC, "alpha") => {
+            "Isotropic thermal expansion coefficient α [1/K] driving thermoelastic expansion when a thermal boundary is wired. Falls back to a connected FE part if left at default."
+        }
+        (ELASTIC, "t_ref") => {
+            "Stress-free reference temperature T_ref [K] for thermoelastic strain when a thermal boundary is wired."
+        }
 
         // solid_rve
-        (RVE, "inclusion") => "Composite microstructure: periodic voxel RVE (square-array fibres, cubic-array spheres, or layers) or analytic Mori-Tanaka short fibres.",
-        (RVE, "aspect") => "Short-fibre length-to-diameter aspect ratio ℓ/d used in the spheroidal Eshelby tensor (ℓ/d = 1 is spherical, ℓ/d → ∞ approaches continuous fibres) [-].",
-        (RVE, "a11") => "Principal component a11 of the second-order fibre orientation tensor along x (must satisfy a11 ≥ 0 and a11 + a22 ≤ 1) [-].",
-        (RVE, "a22") => "Principal component a22 of the second-order fibre orientation tensor along y; a33 = 1 − a11 − a22 follows from unit trace [-].",
-        (RVE, "closure") => "Closure approximation reconstructing the fourth-order orientation tensor a_ijkl from a_ij: Hybrid (Advani-Tucker), Linear, or Quadratic.",
+        (RVE, "inclusion") => {
+            "Composite microstructure: periodic voxel RVE (square-array fibres, cubic-array spheres, or layers) or analytic Mori-Tanaka short fibres."
+        }
+        (RVE, "aspect") => {
+            "Short-fibre length-to-diameter aspect ratio ℓ/d used in the spheroidal Eshelby tensor (ℓ/d = 1 is spherical, ℓ/d → ∞ approaches continuous fibres) [-]."
+        }
+        (RVE, "a11") => {
+            "Principal component a11 of the second-order fibre orientation tensor along x (must satisfy a11 ≥ 0 and a11 + a22 ≤ 1) [-]."
+        }
+        (RVE, "a22") => {
+            "Principal component a22 of the second-order fibre orientation tensor along y; a33 = 1 − a11 − a22 follows from unit trace [-]."
+        }
+        (RVE, "closure") => {
+            "Closure approximation reconstructing the fourth-order orientation tensor a_ijkl from a_ij: Hybrid (Advani-Tucker), Linear, or Quadratic."
+        }
         (RVE, "em") => "Isotropic Young's modulus of the continuous matrix phase [Pa].",
         (RVE, "num") => "Isotropic Poisson's ratio of the matrix phase, in (−1, 0.5) [-].",
         (RVE, "km") => "Isotropic thermal conductivity of the matrix phase [W/(m·K)].",
         (RVE, "ef") => "Isotropic Young's modulus of the reinforcement / inclusion phase [Pa].",
         (RVE, "nuf") => "Isotropic Poisson's ratio of the reinforcement / inclusion phase, in (−1, 0.5) [-].",
         (RVE, "kf") => "Isotropic thermal conductivity of the reinforcement / inclusion phase [W/(m·K)].",
-        (RVE, "alpha_m") => "Isotropic thermal expansion coefficient α_m of the matrix phase [1/K], used in Levin's exact two-phase effective CTE homogenization.",
-        (RVE, "alpha_f") => "Isotropic thermal expansion coefficient α_f of the inclusion phase [1/K], used in Levin's exact two-phase effective CTE homogenization.",
-        (RVE, "t_ref") => "Stress-free reference temperature T_ref [K] for homogenized macroscopic thermal strain ε_th = α_eff·(T − T_ref) and clamped thermal stress σ_th = −C_eff·ε_th when a thermal boundary is wired.",
+        (RVE, "alpha_m") => {
+            "Isotropic thermal expansion coefficient α_m of the matrix phase [1/K], used in Levin's exact two-phase effective CTE homogenization."
+        }
+        (RVE, "alpha_f") => {
+            "Isotropic thermal expansion coefficient α_f of the inclusion phase [1/K], used in Levin's exact two-phase effective CTE homogenization."
+        }
+        (RVE, "t_ref") => {
+            "Stress-free reference temperature T_ref [K] for homogenized macroscopic thermal strain ε_th = α_eff·(T − T_ref) and clamped thermal stress σ_th = −C_eff·ε_th when a thermal boundary is wired."
+        }
 
         _ => return None,
     })
@@ -285,7 +460,14 @@ fn studies(kind: &str) -> &'static [StudyKind] {
 
 /// Runs every solid-toolkit component of the model for `case`, writing metrics, channels, curves and
 /// fields into `res`.
-pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_solid(&c.kind)).collect();
     let study = project.study.kind;
     let n = comps.len().max(1);
@@ -332,7 +514,10 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     for c in comps {
         let mut v = Checks { out: &mut *out, id: c.id };
         if !studies(&c.kind).contains(&study) {
-            v.err(format!("needs a {} study", studies(&c.kind).iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" or ")));
+            v.err(format!(
+                "needs a {} study",
+                studies(&c.kind).iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" or ")
+            ));
             continue;
         }
         let p = P { comp: c, project, case: 0 };
@@ -384,19 +569,18 @@ impl Checks<'_> {
     }
 }
 
-/// Positive number attribute (run-time check with the component name in the message).
-pub(crate) fn pos(p: &P, key: &str) -> Result<f64, String> {
-    let v = p.num(key)?;
-    if v > 0.0 && v.is_finite() { Ok(v) } else { Err(format!("{}: '{key}' must be positive", p.comp.name)) }
+/// Validates that a typed numeric parameter is finite and > 0.
+pub(crate) fn check_pos(comp: &str, key: &str, v: f64) -> Result<f64, String> {
+    if v > 0.0 && v.is_finite() { Ok(v) } else { Err(format!("{comp}: '{key}' must be positive")) }
 }
 
-/// Integer attribute clamped to [lo, hi].
-pub(crate) fn count(p: &P, key: &str, lo: usize, hi: usize) -> Result<usize, String> {
-    Ok((p.int(key)?.max(0) as usize).clamp(lo, hi))
+/// Clamps a typed integer parameter into `[lo, hi]`.
+pub(crate) fn clamp_count(v: i64, lo: usize, hi: usize) -> usize {
+    (v.max(0) as usize).clamp(lo, hi)
 }
 
-pub(crate) fn plane(p: &P) -> PlaneKind {
-    if p.choice("plane") == PLANES[1] { PlaneKind::Strain } else { PlaneKind::Stress }
+pub(crate) fn plane_of(choice: &str) -> PlaneKind {
+    if choice == PLANES[1] { PlaneKind::Strain } else { PlaneKind::Stress }
 }
 
 /// Result writer of one component.
@@ -432,18 +616,29 @@ impl Out<'_> {
         self.res.channels.push(ChannelMeta { comp: self.comp.clone(), name: name.into(), unit: unit.into() });
         self.res.data.push(data);
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn curve(&mut self, name: impl Into<String>, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>) {
         if x.len() < 2 {
             return;
         }
-        self.res.curves.push(Curve { comp: self.comp.clone(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y: false, domain: CurveDomain::Other });
+        self.res.curves.push(Curve {
+            comp: self.comp.clone(),
+            name: name.into(),
+            x_name: x_name.into(),
+            x_unit: x_unit.into(),
+            unit: unit.into(),
+            x,
+            y,
+            log_x: false,
+            log_y: false,
+            domain: CurveDomain::Other,
+        });
     }
     /// Node fields on a display mesh, one frame per entry of `axis` (Static: [0]; Modal: frequencies).
     pub fn fields(&mut self, fm: &FieldMesh, axis: &[f64], frames: &[Vec<NodeField>], prefix: &str) {
         let Some(first) = frames.first() else { return };
         for (k, f) in first.iter().enumerate() {
-            let values: Vec<Vec<[f32; 2]>> = frames.iter().map(|fr| fr[k].values.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
+            let values: Vec<Vec<[f32; 2]>> =
+                frames.iter().map(|fr| fr[k].values.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
             self.res.fields.push(FieldResult {
                 comp: self.comp.clone(),
                 name: format!("{prefix}{}", f.name),
@@ -573,38 +768,34 @@ fn von_mises_with_sz_offset(s: &[f64; 3], kind: PlaneKind, nu: f64, sz_offset: f
 }
 
 /// Thermal expansion coefficient α [1/K] from a connected `fe_solid` / `fe_shell` part's
-/// `alpha` property when wired (respecting `Value::Param`), otherwise from `alpha_key`.
-pub(crate) fn iso_alpha(p: &P, alpha_key: &str) -> Result<f64, String> {
-    let mut alpha = p.num(alpha_key)?;
-    if let Some(part) = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell"],
-    )
-    .into_iter()
-    .next()
+/// `alpha` property when wired (respecting `Value::Param`), otherwise `alpha_val`.
+pub(crate) fn iso_alpha(p: &P, alpha_key: &str, alpha_val: f64) -> f64 {
+    let mut alpha = alpha_val;
+    if let Some(part) =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell"]).into_iter().next()
         && !analysis_map::is_param_driven(p.comp, alpha_key)
         && let Some(ap) = analysis_map::eval_part_material(p.project, p.case, part, "alpha")
     {
         alpha = ap;
     }
-    Ok(alpha)
+    alpha
 }
 
 /// Isotropic plane material from a connected `fe_solid` / `fe_shell` part when wired (respecting
-/// `Value::Param`), otherwise from attributes `e_key`, `nu_key`. For two-body contact keys
-/// (`e2`, `nu2`), only a second wired part supplies body 2's properties so body 1 never overwrites
-/// body 2 when a single part is wired.
-pub(crate) fn iso(p: &P, e_key: &str, nu_key: &str) -> Result<(D2, f64, f64), String> {
-    let mut e = pos(p, e_key)?;
-    let mut nu = p.num(nu_key)?;
-    let parts = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell"],
-    );
+/// `Value::Param`), otherwise from `e_val`, `nu_val`. For two-body contact keys (`e2`, `nu2`),
+/// only a second wired part supplies body 2's properties so body 1 never overwrites body 2 when a
+/// single part is wired.
+pub(crate) fn iso(
+    p: &P,
+    e_key: &str,
+    nu_key: &str,
+    e_val: f64,
+    nu_val: f64,
+    pk: PlaneKind,
+) -> Result<(D2, f64, f64), String> {
+    let mut e = check_pos(&p.comp.name, e_key, e_val)?;
+    let mut nu = nu_val;
+    let parts = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell"]);
     let part_idx = usize::from(e_key.ends_with('2') || nu_key.ends_with('2'));
     if let Some(part) = parts.get(part_idx).copied() {
         if !analysis_map::is_param_driven(p.comp, e_key)
@@ -624,5 +815,5 @@ pub(crate) fn iso(p: &P, e_key: &str, nu_key: &str) -> Result<(D2, f64, f64), St
     if !(nu > -1.0 && nu < 0.5) {
         return Err(format!("{}: '{nu_key}' must lie in (−1, 0.5)", p.comp.name));
     }
-    Ok((super::mat::iso_plane(e, nu, plane(p)), e, nu))
+    Ok((super::mat::iso_plane(e, nu, pk), e, nu))
 }

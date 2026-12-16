@@ -27,7 +27,7 @@
 //! contacts and needs no iteration for the unilateral conditions (penalty contacts with damping). The camshaft angle
 //! over a study step follows the quadratic extrapolation of the shaft state at its start (angle, speed, acceleration).
 
-use super::cam::{hertz, Geometry, Profile};
+use super::cam::{Geometry, Profile, hertz};
 use crate::model::FnSpec;
 use std::f64::consts::PI;
 
@@ -203,7 +203,9 @@ impl Link {
     pub fn k_max(&self) -> f64 {
         let base = match &self.law {
             Law::Linear => self.k,
-            Law::Table(t) => t.windows(2).map(|w| ((w[1][1] - w[0][1]) / (w[1][0] - w[0][0]).max(1e-30)).abs()).fold(0.0, f64::max),
+            Law::Table(t) => {
+                t.windows(2).map(|w| ((w[1][1] - w[0][1]) / (w[1][0] - w[0][0]).max(1e-30)).abs()).fold(0.0, f64::max)
+            }
             Law::Pneumatic { area, p0, v0, gamma, .. } => {
                 let v = (v0 - area * 0.03).max(0.05 * v0);
                 area * area * gamma * p0 * (v0 / v).powf(*gamma) / v
@@ -449,7 +451,21 @@ impl Default for Runtime {
 
 impl Runtime {
     pub fn new() -> Runtime {
-        Runtime { shafts: vec![], cams: vec![], nodes: vec![], links: vec![], hyds: vec![], acts: vec![], valves: vec![], t: 0.0, h_max: 1e-5, chans: vec![], out: vec![], substeps: 0, last_dt: 0.0 }
+        Runtime {
+            shafts: vec![],
+            cams: vec![],
+            nodes: vec![],
+            links: vec![],
+            hyds: vec![],
+            acts: vec![],
+            valves: vec![],
+            t: 0.0,
+            h_max: 1e-5,
+            chans: vec![],
+            out: vec![],
+            substeps: 0,
+            last_dt: 0.0,
+        }
     }
 
     /// Largest stable sub-step from the stiffnesses and damping rates (call after the model is complete).
@@ -566,7 +582,10 @@ impl Runtime {
 
     /// The cam that feeds the first node of a closing chain.
     fn close_cam_of(&self, node: usize) -> Option<usize> {
-        self.links.iter().find(|l| l.b == node && l.sigma < 0.0).and_then(|l| if let Src::Cam(c) = l.a { Some(c) } else { None })
+        self.links
+            .iter()
+            .find(|l| l.b == node && l.sigma < 0.0)
+            .and_then(|l| if let Src::Cam(c) = l.a { Some(c) } else { None })
     }
 
     /// Advances the valvetrain over one study step. The shaft states (`th0`, `w0`, `a0`) are those of the step start.
@@ -577,7 +596,9 @@ impl Runtime {
         let h_max = self.h_max.min(h_cam);
         let n = (dt / h_max).ceil().max(1.0);
         if n > 5.0e6 {
-            return Err(format!("valvetrain: {n:.0} sub-steps per study step: the stiffness or the camshaft speed is too high for this step (decrease the study step or the contact stiffness)"));
+            return Err(format!(
+                "valvetrain: {n:.0} sub-steps per study step: the stiffness or the camshaft speed is too high for this step (decrease the study step or the contact stiffness)"
+            ));
         }
         let n = n as usize;
         let h = dt / n as f64;
@@ -770,7 +791,8 @@ impl Runtime {
             let g_r = c0 * a.a_drain * (1.0 - a.u) * snub / ((a.p - a.p_return).abs() + P_EPS).sqrt();
             let vol = a.v0 + a.area * xb.max(0.0);
             let kv = a.bulk / vol;
-            let p_new = (a.p + h * kv * (-a.area * vb + g_s * a.p_supply + g_r * a.p_return)) / (1.0 + h * kv * (g_s + g_r));
+            let p_new =
+                (a.p + h * kv * (-a.area * vb + g_s * a.p_supply + g_r * a.p_return)) / (1.0 + h * kv * (g_s + g_r));
             a.p = p_new.max(a.p_return.min(0.0) - 1e5);
             a.force = (a.p - a.p_return) * a.area;
             if a.force.abs() > a.f_step {
@@ -799,7 +821,12 @@ impl Runtime {
             let seat = &self.links[self.valves[vi].seat];
             let seated = seat.force > 0.0;
             let v_in = seat.v_in;
-            let drive: f64 = self.valves[vi].tip_links.iter().chain(self.valves[vi].close_links.iter()).map(|l| self.links[*l].force).sum::<f64>()
+            let drive: f64 = self.valves[vi]
+                .tip_links
+                .iter()
+                .chain(self.valves[vi].close_links.iter())
+                .map(|l| self.links[*l].force)
+                .sum::<f64>()
                 + self.valves[vi].acts.iter().map(|a| self.acts[*a].force.abs()).sum::<f64>()
                 + self.valves[vi].hyds.iter().map(|h| self.hyds[*h].f_out.max(0.0)).sum::<f64>();
             let close_f: f64 = self.valves[vi].close_links.iter().map(|l| self.links[*l].force).sum();
@@ -919,7 +946,10 @@ impl Runtime {
             Ch::ValveSeatVel(i) => self.valves[i].seat_v.abs(),
             Ch::ValveBounces(i) => self.valves[i].bounces as f64,
             Ch::ValveSep(i) => self.valves[i].sep_frac,
-            Ch::ValveTip(i) => self.valves[i].tip_links.iter().map(|l| self.links[*l].f_step).sum::<f64>() + self.valves[i].hyds.iter().map(|h| self.hyds[*h].f_step).sum::<f64>(),
+            Ch::ValveTip(i) => {
+                self.valves[i].tip_links.iter().map(|l| self.links[*l].f_step).sum::<f64>()
+                    + self.valves[i].hyds.iter().map(|h| self.hyds[*h].f_step).sum::<f64>()
+            }
             Ch::ValveClose(i) => self.valves[i].close_links.iter().map(|l| self.links[*l].f_step).sum(),
             Ch::ValveSpring(i) => self.valves[i].spring_links.iter().map(|l| self.links[*l].force).sum(),
         }

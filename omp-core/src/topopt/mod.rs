@@ -42,74 +42,65 @@ pub mod orchestrator;
 
 pub use cad_geom::{
     CadDomainMask2D, CadDomainSdf3D, build_surface_mesh_preview, build_surface_mesh_preview_multi,
-    cad_assembly_to_domain_2d, cad_assembly_to_multiregion_sdf_3d,
-    contours_2d_to_solidcraft_host, export_contours_2d_to_step, export_surface_mesh_3d_to_step,
-    export_surface_mesh_3d_to_step_string, export_volume_field_3d_vtu,
-    export_volume_field_3d_vtu_string, gearbox_params_to_solidcraft_host,
+    cad_assembly_to_domain_2d, cad_assembly_to_multiregion_sdf_3d, contours_2d_to_solidcraft_host,
+    export_contours_2d_to_step, export_surface_mesh_3d_to_step, export_surface_mesh_3d_to_step_string,
+    export_volume_field_3d_vtu, export_volume_field_3d_vtu_string, gearbox_params_to_solidcraft_host,
     promote_snapshot_to_assembly, snapshot_to_surface_mesh_3d,
 };
+pub use comps::{channel_notes, defs, specific_help, validate};
 pub use driver::{DensityMmaConfig, DensityMmaEval, DensityMmaOutcome, LuCache};
 
+pub use crate::pde::topopt::{
+    CadDomainMask3D, DensityFilterHook, TopOptConfig, TopOptFilter, TopOptProblem, TopOptResult, TopOptSolver,
+    TopOptUpdater, elem_von_mises, eval_compliance_and_sensitivity_with_config, solve_topopt, solve_topopt_with_config,
+};
 pub use eval_assembly::{
-    AssemblyHighFidelityReport, CustomSolid3DBcSpec, CustomSolid3DLoadZone,
-    CustomSolid3DParamMode, CustomSolid3DTopOpt, CustomSolid3DZone, GearboxHousingTopOpt,
-    GradedTpmsPanelTopOpt, RebuildBenchmarkReport, ShapeGrads3D, TpmsPanelLoadMode,
-    compute_shape_grads_3d, run_lights_out_rebuild_benchmark,
+    AssemblyHighFidelityReport, CustomSolid3DBcSpec, CustomSolid3DLoadZone, CustomSolid3DParamMode,
+    CustomSolid3DTopOpt, CustomSolid3DZone, GearboxHousingTopOpt, GradedTpmsPanelTopOpt, RebuildBenchmarkReport,
+    ShapeGrads3D, TpmsPanelLoadMode, compute_shape_grads_3d, run_lights_out_rebuild_benchmark,
 };
 pub use eval_fluid_cht::{
-    ChannelParametrization, FlowBoundaryBc, FluidChtEval, FluidChtEval3D, FluidChtFilter3D,
-    FluidChtObjective, FluidChtProblem, FluidChtProblem3D, FluidChtResult, FluidChtResult3D,
-    FluidChtSolverBackend3D, FluidChtSolverCache, FluidChtSolverCache3D, FluidChtSolverOptions,
-    FluidChtTopOptConfig, ImplicitChannelChtPhysics, ThermalBoundaryBc, ThermalConductivityLaw,
-    eval_fluid_cht, eval_fluid_cht_3d, eval_fluid_cht_all_sensitivities,
+    ChannelParametrization, FlowBoundaryBc, FluidChtEval, FluidChtEval3D, FluidChtFilter3D, FluidChtObjective,
+    FluidChtProblem, FluidChtProblem3D, FluidChtResult, FluidChtResult3D, FluidChtSolverBackend3D, FluidChtSolverCache,
+    FluidChtSolverCache3D, FluidChtSolverOptions, FluidChtTopOptConfig, ImplicitChannelChtPhysics, ThermalBoundaryBc,
+    ThermalConductivityLaw, eval_fluid_cht, eval_fluid_cht_3d, eval_fluid_cht_all_sensitivities,
     eval_fluid_cht_all_sensitivities_3d, solve_fluid_cht_topopt, solve_fluid_cht_topopt_3d,
 };
 pub use eval_motor::{
-    BoreBcKind, CachedStatorMotorHarness, HairpinSpec, MagAdjointConfig, MagAdjointObjective,
-    MagAdjointResult, MotorHarnessOptions, MotorHighFidelityReport, MotorParamMode,
-    MotorTopOptSpec, ReluctivityInterpolation, RotorDfmSpec, WltcRopEval, WltcRopPoint,
-    compute_wltc_rop_clusters, eval_nonlinear_mag_adjoint, eval_wltc_rop_from_drive,
-    eval_wltc_rop_from_map, maxwell_stress_band_normals, verify_candidate_high_fidelity_from_spec,
+    BoreBcKind, CachedStatorMotorHarness, HairpinSpec, MagAdjointConfig, MagAdjointObjective, MagAdjointResult,
+    MotorHarnessOptions, MotorHighFidelityReport, MotorParamMode, MotorTopOptSpec, ReluctivityInterpolation,
+    RotorDfmSpec, WltcRopEval, WltcRopPoint, compute_wltc_rop_clusters, eval_nonlinear_mag_adjoint,
+    eval_wltc_rop_from_drive, eval_wltc_rop_from_map, maxwell_stress_band_normals,
+    verify_candidate_high_fidelity_from_spec,
 };
 pub use eval_solid::{
-    BucklingAggregation, BucklingEvalResult, ComplianceAndStressResult, ComplianceResult,
-    ConductivityInterpolation, CyclicStaticReduction, DEFAULT_CHOLESKY_MAX_FREE_DOFS,
-    LinearSolveSummary, LoadCase, MagnetLoadModel, MagnetMaterialSpec, MassInterpolation,
-    MechanismEvalResult, ModalEvalResult, PortSpring, RobinFace, RotorMaterialSpec,
-    RotorStressConfig, RotorStressResult, ShaftBoreBc, SolidFemWorkspace, SolidLinearSolver,
-    SolidSolverCache, SolidSolverOptions, StiffnessInterpolation, StressAggregation,
-    StressEvalResult, ThermalEvalResult, ThermoElasticEvalResult, ThermoElasticObjective,
-    WorkspaceNeeds, eval_buckling_unstructured, eval_compliance_and_ks_stress_unstructured,
-    eval_compliance_density, eval_compliance_unstructured, eval_compliant_mechanism_unstructured,
-    eval_ks_stress_unstructured, eval_modal_unstructured, eval_thermal_conduction_unstructured,
-    eval_thermo_elastic_unstructured, pair_sector_nodes, pair_sector_nodes_at_angle,
-    solve_rotor_centrifugal_stress,
+    BucklingAggregation, BucklingEvalResult, ComplianceAndStressResult, ComplianceResult, ConductivityInterpolation,
+    CyclicStaticReduction, DEFAULT_CHOLESKY_MAX_FREE_DOFS, LinearSolveSummary, LoadCase, MagnetLoadModel,
+    MagnetMaterialSpec, MassInterpolation, MechanismEvalResult, ModalEvalResult, PortSpring, RobinFace,
+    RotorMaterialSpec, RotorStressConfig, RotorStressResult, ShaftBoreBc, SolidFemWorkspace, SolidLinearSolver,
+    SolidSolverCache, SolidSolverOptions, StiffnessInterpolation, StressAggregation, StressEvalResult,
+    ThermalEvalResult, ThermoElasticEvalResult, ThermoElasticObjective, WorkspaceNeeds, eval_buckling_unstructured,
+    eval_compliance_and_ks_stress_unstructured, eval_compliance_density, eval_compliance_unstructured,
+    eval_compliant_mechanism_unstructured, eval_ks_stress_unstructured, eval_modal_unstructured,
+    eval_thermal_conduction_unstructured, eval_thermo_elastic_unstructured, pair_sector_nodes,
+    pair_sector_nodes_at_angle, solve_rotor_centrifugal_stress,
 };
 pub use eval_wave::{
-    AcousticBoundaryConfig, AcousticFreqSample, AcousticFreqSpec, AcousticMaterialLaw,
-    AcousticMufflerImplicitPhysics, AcousticObjective, AcousticObjectiveEval, AcousticTopOptProblem,
-    AcousticTopOptResult, ImplicitWaveParametrization, MultiFreqAggregation, RfFixedRegion,
-    RfFreqSample, RfFreqSpec, RfFreqTarget, RfObjectiveEval, RfPort2Placement, RfSingleFreqEval,
-    RfTopOptProblem, RfTopOptResult, RfWaveguideImplicitPhysics, SparseComplexCache,
-    WaveFilterKind, WaveOptimizerConfig, eval_acoustic_objective, eval_complex_wirtinger_adjoint,
-    eval_rf_objective, eval_rf_single_frequency, solve_acoustic_topopt, solve_rf_topopt,
-    wirtinger_elem_sensitivity,
+    AcousticBoundaryConfig, AcousticFreqSample, AcousticFreqSpec, AcousticMaterialLaw, AcousticMufflerImplicitPhysics,
+    AcousticObjective, AcousticObjectiveEval, AcousticTopOptProblem, AcousticTopOptResult, ImplicitWaveParametrization,
+    MultiFreqAggregation, RfFixedRegion, RfFreqSample, RfFreqSpec, RfFreqTarget, RfObjectiveEval, RfPort2Placement,
+    RfSingleFreqEval, RfTopOptProblem, RfTopOptResult, RfWaveguideImplicitPhysics, SparseComplexCache, WaveFilterKind,
+    WaveOptimizerConfig, eval_acoustic_objective, eval_complex_wirtinger_adjoint, eval_rf_objective,
+    eval_rf_single_frequency, solve_acoustic_topopt, solve_rf_topopt, wirtinger_elem_sensitivity,
 };
 pub use mma::{
-    BetaSchedule, BuildDirection, ConeFilter, DEFAULT_HELMHOLTZ_CHOLESKY_MAX_NODES, DensityFilter,
-    DrawDirectionFilter, DrawMode, HeavisideProjection, HelmholtzSymbolicCache, LangelaarAmFilter,
-    LangelaarState, LocalVolumeCapFilter, MaterialLaw, MmaConfig, MmaSolver, RobustTriplet,
-    UnstructuredHelmholtzFilter, VirtualPoissonVoidConstraint, VirtualVoidEval,
-    VoxelProjectionFilter, mesh_centroids_and_volumes,
-};
-pub use crate::pde::topopt::{
-    CadDomainMask3D, DensityFilterHook, TopOptConfig, TopOptFilter, TopOptProblem, TopOptResult,
-    TopOptSolver, TopOptUpdater, elem_von_mises, eval_compliance_and_sensitivity_with_config,
-    solve_topopt, solve_topopt_with_config,
+    BetaSchedule, BuildDirection, ConeFilter, DEFAULT_HELMHOLTZ_CHOLESKY_MAX_NODES, DensityFilter, DrawDirectionFilter,
+    DrawMode, HeavisideProjection, HelmholtzSymbolicCache, LangelaarAmFilter, LangelaarState, LocalVolumeCapFilter,
+    MaterialLaw, MmaConfig, MmaSolver, RobustTriplet, UnstructuredHelmholtzFilter, VirtualPoissonVoidConstraint,
+    VirtualVoidEval, VoxelProjectionFilter, mesh_centroids_and_volumes,
 };
 pub use orchestrator::{
-    ToleranceUqReport, TopOptCandidate, TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult,
-    run_topopt_study,
+    ToleranceUqReport, TopOptCandidate, TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult, run_topopt_study,
 };
 
 use serde::{Deserialize, Serialize};
@@ -155,23 +146,11 @@ pub struct ConstraintMargin {
 
 impl ConstraintMargin {
     pub fn le(name: impl Into<String>, measured: f64, limit: f64, unit: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            violation: measured - limit,
-            measured,
-            limit,
-            unit: unit.into(),
-        }
+        Self { name: name.into(), violation: measured - limit, measured, limit, unit: unit.into() }
     }
 
     pub fn ge(name: impl Into<String>, measured: f64, limit: f64, unit: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            violation: limit - measured,
-            measured,
-            limit,
-            unit: unit.into(),
-        }
+        Self { name: name.into(), violation: limit - measured, measured, limit, unit: unit.into() }
     }
 
     pub fn is_feasible(&self) -> bool {
@@ -191,62 +170,21 @@ pub struct ContourPoly {
 /// (fixed supports, applied loads, pin/bolt holes, keep-in/keep-out ports, symmetry axes).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TopOptAnnotation2D {
-    FixedEdge {
-        a: [f64; 2],
-        b: [f64; 2],
-        label: String,
-    },
-    ForceArrow {
-        origin: [f64; 2],
-        dir: [f64; 2],
-        label: String,
-    },
-    PinHole {
-        center: [f64; 2],
-        radius: f64,
-        keep_in_radius: Option<f64>,
-        label: String,
-    },
-    SymmetryAxis {
-        a: [f64; 2],
-        b: [f64; 2],
-        label: String,
-    },
-    PortZone {
-        min: [f64; 2],
-        max: [f64; 2],
-        label: String,
-        color: [u8; 4],
-    },
+    FixedEdge { a: [f64; 2], b: [f64; 2], label: String },
+    ForceArrow { origin: [f64; 2], dir: [f64; 2], label: String },
+    PinHole { center: [f64; 2], radius: f64, keep_in_radius: Option<f64>, label: String },
+    SymmetryAxis { a: [f64; 2], b: [f64; 2], label: String },
+    PortZone { min: [f64; 2], max: [f64; 2], label: String, color: [u8; 4] },
 }
 
 /// Compact 3D engineering context annotation overlaid on a [`TopologySnapshot`] in the 3D viewer
 /// (applied loads, fixed supports, keep-in/keep-out zones, bearing/shaft cylinder axes).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TopOptAnnotation3D {
-    ForceArrow {
-        origin: [f32; 3],
-        dir: [f32; 3],
-        label: String,
-    },
-    FixedSupport {
-        center: [f32; 3],
-        half_extents: [f32; 3],
-        label: String,
-    },
-    KeepZone {
-        center: [f32; 3],
-        half_extents: [f32; 3],
-        is_void: bool,
-        label: String,
-    },
-    CylinderAxis {
-        origin: [f32; 3],
-        axis: [f32; 3],
-        radius: f32,
-        length: f32,
-        label: String,
-    },
+    ForceArrow { origin: [f32; 3], dir: [f32; 3], label: String },
+    FixedSupport { center: [f32; 3], half_extents: [f32; 3], label: String },
+    KeepZone { center: [f32; 3], half_extents: [f32; 3], is_void: bool, label: String },
+    CylinderAxis { origin: [f32; 3], axis: [f32; 3], radius: f32, length: f32, label: String },
 }
 
 /// Structured 3D volumetric scalar field stored in a [`TopologySnapshot`] for live 3D
@@ -340,13 +278,7 @@ pub struct TopologySnapshot {
 /// Removes tiny disconnected solid speckles (`< min_cells`) from a column-major 2D density grid
 /// (`ix * ny + iy`) using 4-connected BFS on `rho >= iso`. Keeps the main connected load-bearing
 /// components intact while eliminating noisy single-cell islands before contour extraction.
-pub fn prune_small_islands_2d(
-    nx: usize,
-    ny: usize,
-    rho_col_major: &[f64],
-    iso: f64,
-    min_cells: usize,
-) -> Vec<f64> {
+pub fn prune_small_islands_2d(nx: usize, ny: usize, rho_col_major: &[f64], iso: f64, min_cells: usize) -> Vec<f64> {
     let mut out = rho_col_major[..nx.saturating_mul(ny).min(rho_col_major.len())].to_vec();
     if nx < 2 || ny < 2 || out.len() < nx * ny || min_cells <= 1 {
         return out;
@@ -434,10 +366,7 @@ pub fn extract_density_contours_2d(
             padded[(ix + 1) * pny + (iy + 1)] = cleaned[ix * ny + iy];
         }
     }
-    let pad_bbox = [
-        [bbox.0[0] - dx, bbox.0[1] - dy],
-        [bbox.1[0] + dx, bbox.1[1] + dy],
-    ];
+    let pad_bbox = [[bbox.0[0] - dx, bbox.0[1] - dy], [bbox.1[0] + dx, bbox.1[1] + dy]];
     let iso_sdf = crate::geom::implicit::Implicit2D::DensityGrid2D {
         origin: [pad_bbox[0][0] + 0.5 * dx, pad_bbox[0][1] + 0.5 * dy],
         dx,
@@ -449,14 +378,7 @@ pub fn extract_density_contours_2d(
     };
     let ms_nx = (pnx * 2).clamp(12, 160);
     let ms_ny = (pny * 2).clamp(12, 160);
-    let raw = crate::geom::export_implicit::extract_contours_2d(
-        &iso_sdf,
-        pad_bbox,
-        ms_nx,
-        ms_ny,
-        0.0,
-        0,
-    );
+    let raw = crate::geom::export_implicit::extract_contours_2d(&iso_sdf, pad_bbox, ms_nx, ms_ny, 0.0, 0);
     let pin_tol = 0.65 * dx.max(dy);
     let min_area = 0.35 * dx * dy;
     raw.into_iter()
@@ -483,11 +405,7 @@ pub fn extract_density_contours_2d(
             if c.closed && c.signed_area().abs() < min_area {
                 return None;
             }
-            Some(ContourPoly {
-                region: region.to_string(),
-                closed: c.closed,
-                pts: c.points,
-            })
+            Some(ContourPoly { region: region.to_string(), closed: c.closed, pts: c.points })
         })
         .collect()
 }
@@ -513,10 +431,7 @@ pub struct StageOutcome {
 
 impl StageOutcome {
     pub fn max_violation(&self) -> f64 {
-        self.constraints
-            .iter()
-            .map(|c| c.violation)
-            .fold(f64::NEG_INFINITY, f64::max)
+        self.constraints.iter().map(|c| c.violation).fold(f64::NEG_INFINITY, f64::max)
     }
 
     pub fn is_feasible(&self) -> bool {

@@ -93,9 +93,7 @@ pub fn principal_stresses(s: [f64; 6]) -> [f64; 3] {
     let b01 = txy * inv_p;
     let b02 = txz * inv_p;
     let b12 = tyz * inv_p;
-    let det_b = b00 * (b11 * b22 - b12 * b12)
-        - b01 * (b01 * b22 - b12 * b02)
-        + b02 * (b01 * b12 - b11 * b02);
+    let det_b = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) + b02 * (b01 * b12 - b11 * b02);
     let r = (0.5 * det_b).clamp(-1.0, 1.0);
     let phi = r.acos() / 3.0;
     let eig1 = q + 2.0 * p * phi.cos();
@@ -268,11 +266,7 @@ where
     for i in 0..n {
         let frac = i as f64 / (n - 1) as f64;
         let xi = 2.0 * frac - 1.0;
-        let p = [
-            p_start[0] + frac * dx,
-            p_start[1] + frac * dy,
-            p_start[2] + frac * dz,
-        ];
+        let p = [p_start[0] + frac * dx, p_start[1] + frac * dy, p_start[2] + frac * dz];
         pts.push(p);
         xis.push(xi);
         raw_stresses.push(sampler(p));
@@ -360,8 +354,7 @@ pub enum FeStressField<'a> {
 fn tet_barycentric(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], tol: f64) -> Option<[f64; 4]> {
     let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
     let det3 = |c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]| -> f64 {
-        c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
-            - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+        c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
             + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
     };
     let e1 = sub(b, a);
@@ -377,21 +370,11 @@ fn tet_barycentric(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 
     let l2 = det3(e1, rhs, e3) * inv_vol;
     let l3 = det3(e1, e2, rhs) * inv_vol;
     let l0 = 1.0 - l1 - l2 - l3;
-    if l0 >= -tol && l1 >= -tol && l2 >= -tol && l3 >= -tol {
-        Some([l0, l1, l2, l3])
-    } else {
-        None
-    }
+    if l0 >= -tol && l1 >= -tol && l2 >= -tol && l3 >= -tol { Some([l0, l1, l2, l3]) } else { None }
 }
 
 /// Standard 5-tetrahedra decomposition of a Hex8 corner ordering (Chrono / VTK convention).
-const HEX_TETS: [[usize; 4]; 5] = [
-    [0, 1, 3, 4],
-    [1, 2, 3, 6],
-    [1, 4, 5, 6],
-    [3, 4, 6, 7],
-    [1, 3, 4, 6],
-];
+const HEX_TETS: [[usize; 4]; 5] = [[0, 1, 3, 4], [1, 2, 3, 6], [1, 4, 5, 6], [3, 4, 6, 7], [1, 3, 4, 6]];
 
 fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dx = a[0] - b[0];
@@ -453,12 +436,8 @@ fn eval_fe_stress_at_point(
             }
             ElemShape::Hex8 | ElemShape::Hex20 if elem.len() >= 8 => {
                 for tet in HEX_TETS {
-                    let ids = [
-                        elem[tet[0]] as usize,
-                        elem[tet[1]] as usize,
-                        elem[tet[2]] as usize,
-                        elem[tet[3]] as usize,
-                    ];
+                    let ids =
+                        [elem[tet[0]] as usize, elem[tet[1]] as usize, elem[tet[2]] as usize, elem[tet[3]] as usize];
                     if ids.iter().any(|&i| i >= mesh.nodes.len()) {
                         continue;
                     }
@@ -643,9 +622,7 @@ pub fn linearize_fe_stress_path(
         _ => {}
     }
     let (bboxes, centroids) = build_elem_accel(mesh);
-    linearize_stress_path(p_start, p_end, n_samples, |p| {
-        eval_fe_stress_at_point(mesh, field, &bboxes, &centroids, p)
-    })
+    linearize_stress_path(p_start, p_end, n_samples, |p| eval_fe_stress_at_point(mesh, field, &bboxes, &centroids, p))
 }
 
 // --------------------------------------------------------------------------- 2. Linear Load-Case Combinations
@@ -712,10 +689,7 @@ pub struct CombinedFeField {
 
 /// Combines multiple FE field snapshots under `rule` and recomputes stress invariants
 /// (`von_mises`, `principals`, `stress_intensity`) directly from the combined Voigt stress tensors.
-pub fn combine_fe_fields(
-    fields: &[(f64, &FeFieldSnapshot)],
-    rule: CombinationRule,
-) -> Result<CombinedFeField, String> {
+pub fn combine_fe_fields(fields: &[(f64, &FeFieldSnapshot)], rule: CombinationRule) -> Result<CombinedFeField, String> {
     if fields.is_empty() {
         return Err("at least one FE field snapshot is required for combination".into());
     }
@@ -861,13 +835,7 @@ pub fn combine_load_cases_with_fe(
     // Index lookup maps per case for channels, curves, and metrics
     let ch_maps: Vec<HashMap<(&str, &str), usize>> = cases
         .iter()
-        .map(|(_, r)| {
-            r.channels
-                .iter()
-                .enumerate()
-                .map(|(i, c)| ((c.comp.as_str(), c.name.as_str()), i))
-                .collect()
-        })
+        .map(|(_, r)| r.channels.iter().enumerate().map(|(i, c)| ((c.comp.as_str(), c.name.as_str()), i)).collect())
         .collect();
 
     let mut channels = Vec::new();
@@ -908,9 +876,7 @@ pub fn combine_load_cases_with_fe(
         let matched: Vec<Option<&Curve>> = cases
             .iter()
             .map(|(_, r)| {
-                r.curves
-                    .iter()
-                    .find(|c| c.comp == base_c.comp && c.name == base_c.name && c.x_name == base_c.x_name)
+                r.curves.iter().find(|c| c.comp == base_c.comp && c.name == base_c.name && c.x_name == base_c.x_name)
             })
             .collect();
         for mc in matched.iter().flatten() {
@@ -972,11 +938,7 @@ pub fn combine_load_cases_with_fe(
     // Final-frame nodal scalar field
     let mut nodal_field = Vec::new();
     if cases.iter().all(|(_, r)| r.frames.last().is_some_and(|f| !f.field.is_empty())) {
-        let n_f = cases
-            .iter()
-            .map(|(_, r)| r.frames.last().map_or(0, |f| f.field.len()))
-            .min()
-            .unwrap_or(0);
+        let n_f = cases.iter().map(|(_, r)| r.frames.last().map_or(0, |f| f.field.len())).min().unwrap_or(0);
         nodal_field.reserve(n_f);
         for i in 0..n_f {
             terms.clear();
@@ -990,17 +952,9 @@ pub fn combine_load_cases_with_fe(
     // Final-frame elemental scalar stress envelopes
     let mut stress_envelope = Vec::new();
     if cases.iter().all(|(_, r)| r.frames.last().is_some_and(|f| !f.stress.is_empty())) {
-        let n_parts = cases
-            .iter()
-            .map(|(_, r)| r.frames.last().map_or(0, |f| f.stress.len()))
-            .min()
-            .unwrap_or(0);
+        let n_parts = cases.iter().map(|(_, r)| r.frames.last().map_or(0, |f| f.stress.len())).min().unwrap_or(0);
         for pi in 0..n_parts {
-            let n_el = cases
-                .iter()
-                .map(|(_, r)| r.frames.last().unwrap().stress[pi].len())
-                .min()
-                .unwrap_or(0);
+            let n_el = cases.iter().map(|(_, r)| r.frames.last().unwrap().stress[pi].len()).min().unwrap_or(0);
             let mut part_out = Vec::with_capacity(n_el);
             for ei in 0..n_el {
                 terms.clear();
@@ -1094,11 +1048,7 @@ pub fn mac_matrix_complex(modes_a: &[Vec<Complex64>], modes_b: &[Vec<Complex64>]
 /// Computes the Coordinate Modal Assurance Criterion (COMAC) per DOF over matched mode index pairs
 /// `(idx_a, idx_b)` (Lieven & Ewins, 1988):
 /// $$\text{COMAC}(q) = \frac{\left(\sum_l |\phi_{q,a_l}\,\psi_{q,b_l}|\right)^2}{\left(\sum_l \phi_{q,a_l}^2\right)\left(\sum_l \psi_{q,b_l}^2\right)} \in [0, 1]$$
-pub fn comac(
-    modes_a: &[Vec<f64>],
-    modes_b: &[Vec<f64>],
-    matched_pairs: &[(usize, usize)],
-) -> Vec<f64> {
+pub fn comac(modes_a: &[Vec<f64>], modes_b: &[Vec<f64>], matched_pairs: &[(usize, usize)]) -> Vec<f64> {
     let valid_pairs: Vec<(&[f64], &[f64])> = matched_pairs
         .iter()
         .filter_map(|&(ia, ib)| Some((modes_a.get(ia)?.as_slice(), modes_b.get(ib)?.as_slice())))
@@ -1106,11 +1056,7 @@ pub fn comac(
     if valid_pairs.is_empty() {
         return Vec::new();
     }
-    let n_dof = valid_pairs
-        .iter()
-        .map(|(a, b)| a.len().min(b.len()))
-        .min()
-        .unwrap_or(0);
+    let n_dof = valid_pairs.iter().map(|(a, b)| a.len().min(b.len())).min().unwrap_or(0);
     let mut out = vec![0.0; n_dof];
     for q in 0..n_dof {
         let mut num = 0.0;
@@ -1251,11 +1197,9 @@ fn compile_expr(node: &Node, index: &HashMap<&str, usize>) -> Result<CompiledExp
             Ok(CompiledExpr::Field(idx))
         }
         Node::Neg(a) => Ok(CompiledExpr::Neg(Box::new(compile_expr(a, index)?))),
-        Node::Bin(op, a, b) => Ok(CompiledExpr::Bin(
-            *op,
-            Box::new(compile_expr(a, index)?),
-            Box::new(compile_expr(b, index)?),
-        )),
+        Node::Bin(op, a, b) => {
+            Ok(CompiledExpr::Bin(*op, Box::new(compile_expr(a, index)?), Box::new(compile_expr(b, index)?)))
+        }
         Node::Call(f, args) => {
             let mut cargs = Vec::with_capacity(args.len());
             for a in args {
@@ -1263,11 +1207,7 @@ fn compile_expr(node: &Node, index: &HashMap<&str, usize>) -> Result<CompiledExp
             }
             Ok(CompiledExpr::Call(f.clone(), cargs))
         }
-        Node::Unit(a, u, _) => Ok(CompiledExpr::Unit(
-            Box::new(compile_expr(a, index)?),
-            u.factor,
-            u.offset,
-        )),
+        Node::Unit(a, u, _) => Ok(CompiledExpr::Unit(Box::new(compile_expr(a, index)?), u.factor, u.offset)),
         Node::Str(_) => Err("string literals are not supported in mesh field expressions".into()),
     }
 }
@@ -1355,10 +1295,7 @@ fn eval_compiled(expr: &CompiledExpr, cols: &[&[f64]], row: usize) -> f64 {
 /// All vectors in `fields` must share the same length `count`. Constant expressions with a
 /// non-empty `fields` map broadcast to `count` entries; with an empty map they return a 1-element
 /// result.
-pub fn eval_mesh_field_expr(
-    expr_text: &str,
-    fields: &BTreeMap<String, Vec<f64>>,
-) -> Result<FieldExprResult, String> {
+pub fn eval_mesh_field_expr(expr_text: &str, fields: &BTreeMap<String, Vec<f64>>) -> Result<FieldExprResult, String> {
     let ast = expr::parse(expr_text.trim()).map_err(|e| format!("expression syntax error at {}: {}", e.pos, e.msg))?;
 
     let mut cols: Vec<&[f64]> = Vec::with_capacity(fields.len());
@@ -1369,10 +1306,7 @@ pub fn eval_mesh_field_expr(
         match count {
             None => count = Some(vec.len()),
             Some(n) if n != vec.len() => {
-                return Err(format!(
-                    "mesh field '{name}' has length {}, expected {n}",
-                    vec.len()
-                ));
+                return Err(format!("mesh field '{name}' has length {}, expected {n}", vec.len()));
             }
             _ => {}
         }
@@ -1410,15 +1344,7 @@ pub fn eval_mesh_field_expr(
         (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
     };
 
-    Ok(FieldExprResult {
-        expression: expr_text.to_string(),
-        values,
-        min,
-        max,
-        mean,
-        rms,
-        count: n,
-    })
+    Ok(FieldExprResult { expression: expr_text.to_string(), values, min, max, mean, rms, count: n })
 }
 
 // --------------------------------------------------------------------------- unit tests
@@ -1504,19 +1430,9 @@ mod tests {
             [0.0, 1.0, 1.0],
         ];
         mesh.elems = vec![vec![0, 1, 2, 3, 4, 5, 6, 7]];
-        let nodal: Vec<[f64; 6]> = mesh
-            .nodes
-            .iter()
-            .map(|p| [10.0 + 20.0 * p[0], 0.0, 0.0, 0.0, 0.0, 0.0])
-            .collect();
-        let res = linearize_fe_stress_path(
-            &mesh,
-            &FeStressField::Nodal(&nodal),
-            [0.0, 0.5, 0.5],
-            [1.0, 0.5, 0.5],
-            21,
-        )
-        .unwrap();
+        let nodal: Vec<[f64; 6]> = mesh.nodes.iter().map(|p| [10.0 + 20.0 * p[0], 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        let res = linearize_fe_stress_path(&mesh, &FeStressField::Nodal(&nodal), [0.0, 0.5, 0.5], [1.0, 0.5, 0.5], 21)
+            .unwrap();
         // sigma_xx(x) on [0, 1]: mean = 20, bending at x=1 = +10
         assert!((res.membrane.tensor[0] - 20.0).abs() < 1e-10);
         assert!((res.bending.tensor[0] - 10.0).abs() < 1e-10);
@@ -1561,11 +1477,7 @@ mod tests {
         assert!((cm[1] - 1.0).abs() < 1e-12);
 
         // Complex FRAC: scaled complex FRF => FRAC == 1.0
-        let h_a = vec![
-            Complex64::new(1.0, 2.0),
-            Complex64::new(-0.5, 3.0),
-            Complex64::new(4.0, -1.0),
-        ];
+        let h_a = vec![Complex64::new(1.0, 2.0), Complex64::new(-0.5, 3.0), Complex64::new(4.0, -1.0)];
         let scale = Complex64::new(0.0, 2.5);
         let h_b: Vec<Complex64> = h_a.iter().map(|z| z * scale).collect();
         assert!((frac(&h_a, &h_b) - 1.0).abs() < 1e-12);

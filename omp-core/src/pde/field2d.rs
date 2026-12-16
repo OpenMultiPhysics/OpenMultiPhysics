@@ -43,19 +43,21 @@
 
 use super::assembly::{self, ScalarSolver, ScalarSystem};
 use super::dg::{self, SipgOptions};
-use super::weakform_ast::{self, WeakForm};
+use super::field2d_params::PdeField2dParams;
 use super::mesh::SimplexMesh;
 use super::space::{Space, SpaceKind};
 use super::weakform::{At, Bc, Coef, ScalarPde};
-use crate::assemble::P;
-use crate::library::{choice, file, interface, num, text, vec3, Cat, CompDef, Dim, Domain, ParamDef, Side};
+use super::weakform_ast::{self, WeakForm};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
+use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
+use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::{Issue, analysis_map};
+use crate::validate::analysis_map;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const KIND: &str = "pde_field_2d";
 pub const SHAPES: &[&str] = &["Rectangle", "Annulus", "Geometry"];
@@ -65,7 +67,8 @@ pub const PHYSICS: &[&str] = &["Generic", "Heat conduction", "Electrostatics", "
 pub const SCHEMES: &[&str] = &["Continuous Galerkin", "SIPG discontinuous Galerkin"];
 pub const BC_TYPES: &[&str] = &["Zero flux", "Dirichlet", "Neumann (flux)", "Robin (h, u∞)"];
 /// Linear solver choices (attribute `linear_solver`; models without it read "Auto").
-pub const LIN_SOLVERS: &[&str] = &["Auto", "Direct (sparse LU)", "CG + RS-AMG", "CG + SA-AMG", "CG + Jacobi (GPU auto)"];
+pub const LIN_SOLVERS: &[&str] =
+    &["Auto", "Direct (sparse LU)", "CG + RS-AMG", "CG + SA-AMG", "CG + Jacobi (GPU auto)"];
 /// DOF count from which "Auto" uses CG + Ruge–Stüben AMG instead of the sparse direct solver.
 pub const AUTO_AMG_MIN_DOFS: usize = 150_000;
 /// Vacuum permittivity [F/m] (CODATA 2018).
@@ -73,32 +76,73 @@ pub const EPS0: f64 = 8.8541878128e-12;
 /// Largest number of cells of one component (run time and memory bound).
 const MAX_CELLS: usize = 400_000;
 
-const RECT_GEOM: &[&str] = &["Rectangle", "Geometry"];
-const ANNULUS: &[&str] = &["Annulus"];
-const GEOM: &[&str] = &["Geometry"];
-const WITH_VALUE: &[&str] = &["Dirichlet", "Neumann (flux)", "Robin (h, u∞)"];
-const ROBIN: &[&str] = &["Robin (h, u∞)"];
-
-/// A boundary group: its attributes and the shapes it applies to.
+/// A boundary group: its attributes and labels.
 struct Slot {
     name: &'static str,
     bc: &'static str,
     val: &'static str,
     q: &'static str,
-    bc_label: &'static str,
     val_label: &'static str,
     q_label: &'static str,
-    shapes: &'static [&'static str],
 }
 
 const SLOTS: [Slot; 7] = [
-    Slot { name: "left", bc: "bc_left", val: "left_val", q: "left_q", bc_label: "Left (x min)", val_label: "Left: value (u, inflow or u∞)", q_label: "Left: Robin coefficient q", shapes: RECT_GEOM },
-    Slot { name: "right", bc: "bc_right", val: "right_val", q: "right_q", bc_label: "Right (x max)", val_label: "Right: value (u, inflow or u∞)", q_label: "Right: Robin coefficient q", shapes: RECT_GEOM },
-    Slot { name: "bottom", bc: "bc_bottom", val: "bottom_val", q: "bottom_q", bc_label: "Bottom (y min)", val_label: "Bottom: value (u, inflow or u∞)", q_label: "Bottom: Robin coefficient q", shapes: RECT_GEOM },
-    Slot { name: "top", bc: "bc_top", val: "top_val", q: "top_q", bc_label: "Top (y max)", val_label: "Top: value (u, inflow or u∞)", q_label: "Top: Robin coefficient q", shapes: RECT_GEOM },
-    Slot { name: "inner", bc: "bc_inner", val: "inner_val", q: "inner_q", bc_label: "Inner circle", val_label: "Inner: value (u, inflow or u∞)", q_label: "Inner: Robin coefficient q", shapes: ANNULUS },
-    Slot { name: "outer", bc: "bc_outer", val: "outer_val", q: "outer_q", bc_label: "Outer circle", val_label: "Outer: value (u, inflow or u∞)", q_label: "Outer: Robin coefficient q", shapes: ANNULUS },
-    Slot { name: "other", bc: "bc_other", val: "other_val", q: "other_q", bc_label: "Other edges (holes, curves)", val_label: "Other: value (u, inflow or u∞)", q_label: "Other: Robin coefficient q", shapes: GEOM },
+    Slot {
+        name: "left",
+        bc: "bc_left",
+        val: "left_val",
+        q: "left_q",
+        val_label: "Left: value (u, inflow or u∞)",
+        q_label: "Left: Robin coefficient q",
+    },
+    Slot {
+        name: "right",
+        bc: "bc_right",
+        val: "right_val",
+        q: "right_q",
+        val_label: "Right: value (u, inflow or u∞)",
+        q_label: "Right: Robin coefficient q",
+    },
+    Slot {
+        name: "bottom",
+        bc: "bc_bottom",
+        val: "bottom_val",
+        q: "bottom_q",
+        val_label: "Bottom: value (u, inflow or u∞)",
+        q_label: "Bottom: Robin coefficient q",
+    },
+    Slot {
+        name: "top",
+        bc: "bc_top",
+        val: "top_val",
+        q: "top_q",
+        val_label: "Top: value (u, inflow or u∞)",
+        q_label: "Top: Robin coefficient q",
+    },
+    Slot {
+        name: "inner",
+        bc: "bc_inner",
+        val: "inner_val",
+        q: "inner_q",
+        val_label: "Inner: value (u, inflow or u∞)",
+        q_label: "Inner: Robin coefficient q",
+    },
+    Slot {
+        name: "outer",
+        bc: "bc_outer",
+        val: "outer_val",
+        q: "outer_q",
+        val_label: "Outer: value (u, inflow or u∞)",
+        q_label: "Outer: Robin coefficient q",
+    },
+    Slot {
+        name: "other",
+        bc: "bc_other",
+        val: "other_val",
+        q: "other_q",
+        val_label: "Other: value (u, inflow or u∞)",
+        q_label: "Other: Robin coefficient q",
+    },
 ];
 
 /// Boundary tag of a slot for a shape (rectangle / geometry: left 0, right 1, bottom 2, top 3,
@@ -130,101 +174,8 @@ pub fn pde_only(p: &Project) -> bool {
     analysis_map::is_dedicated_family_only(p, is_pde)
 }
 
-const PHYS_COEF: &[&str] = &["Generic", "Heat conduction", "Electrostatics"];
-const PHYS_MASS: &[&str] = &["Generic", "Heat conduction"];
-const PHYS_GEN: &[&str] = &["Generic"];
-const PHYS_AC: &[&str] = &["Acoustics"];
-const PHYS_WEAK: &[&str] = &["Weak form (expression)"];
-const PHYS_COEF_FORM: &[&str] = &["Generic", "Heat conduction", "Electrostatics", "Acoustics"];
-const SIPG: &[&str] = &["SIPG discontinuous Galerkin"];
-
 /// Library definition.
 pub fn defs() -> Vec<CompDef> {
-    let g_dom = "Domain";
-    let g_eq = "Equation";
-    let g_bc = "Boundary conditions";
-    let g_out = "Output";
-    let g_sol = "Solver";
-    let mut params: Vec<ParamDef> = vec![
-        choice("shape", "Domain shape", g_dom, SHAPES, "Rectangle").help("Rectangle [0, Lx] × [0, Ly]; annulus r_in ≤ r ≤ r_out around the origin; or the bound 2D geometry asset (Geometry: bind one in the property panel)."),
-        num("lx", "Width Lx", g_dom, "m", 1.0).when("shape", &["Rectangle"]).help("Horizontal width Lx of the rectangular 2D domain [0, Lx] × [0, Ly] [m]."),
-        num("ly", "Height Ly", g_dom, "m", 1.0).when("shape", &["Rectangle"]).help("Vertical height Ly of the rectangular 2D domain [0, Lx] × [0, Ly] [m]."),
-        num("r_in", "Inner radius", g_dom, "m", 0.5).when("shape", ANNULUS).help("Inner circular boundary radius r_in of the annular domain centered at the origin (0 < r_in < r_out) [m]."),
-        num("r_out", "Outer radius", g_dom, "m", 1.0).when("shape", ANNULUS).help("Outer circular boundary radius r_out of the annular domain centered at the origin (must exceed r_in) [m]."),
-        choice("element", "Element", g_dom, ELEMENTS, "P2 (Tri6)").help("Lagrange P1 (linear triangles, error O(h²) in u) or P2 (quadratic, isoparametric on curved edges, error O(h³))."),
-        num("h", "Mesh size", g_dom, "m", 0.05).help("Target element edge length. Halving it divides the P2 error by about 8 (P1: 4)."),
-        num("depth", "Out-of-plane depth", g_dom, "m", 1.0).help("Thickness in z: integrated quantities (heat flows, charges) are per unit depth × depth."),
-        choice("physics", "Physics", g_eq, PHYSICS, "Generic").help(
-            "Reading of the coefficient form d_a ∂u/∂t − ∇·(c∇u) + β·∇u + a u = f. Heat conduction: u = T [K], c = k [W/(m·K)], d_a = ρc_p [J/(m³·K)], f = heat source [W/m³], flux values in W/m². \
-             Electrostatics: u = V [V], c = relative permittivity ε_r (×ε₀), f = free charge density [C/m³], inflow = electrode charge. Acoustics: u = p [Pa], Helmholtz −∇²p − (ω/c₀)²p = f.",
-        ),
-        text("c", "Diffusion c (k, ε_r)", g_eq, "1").when("physics", PHYS_COEF).help("Expression of x, y, r [m], t [s] and case parameters, e.g. 1 + 0.5*x."),
-        text("a", "Absorption a", g_eq, "0").when("physics", PHYS_COEF).help("Reaction / absorption coefficient a (a < 0: Helmholtz-type term)."),
-        text("f", "Source f", g_eq, "0").when("physics", PHYS_COEF_FORM).help("Volume source (heat: W/m³, electrostatics: C/m³)."),
-        file(
-            "f_module",
-            "Source module (user code)",
-            g_eq,
-            "WebAssembly module with omp_source (e.g. builtin:physics, a .wasm / .wat file); replaces the expression f: S(t, x, y, 0, 0) in the units of f.",
-            &["wasm", "wat"],
-        )
-        .when("physics", PHYS_COEF_FORM)
-        .help("Optional WebAssembly user-code module (.wasm / .wat, or builtin:physics) exporting omp_source(t, x, y, 0, 0) to replace the volume source expression f."),
-        text("f_params", "Source module parameters", g_eq, "").when("physics", PHYS_COEF_FORM).help("Numbers for the module's omp_init, separated by commas."),
-        text("da", "Mass coefficient d_a (ρc_p)", g_eq, "1").when("physics", PHYS_MASS).help("Coefficient of ∂u/∂t (Transient) and of the eigenvalue (Modal): −∇·(c∇u) + a u = λ d_a u."),
-        text("beta_x", "Convection β_x", g_eq, "0").when("physics", PHYS_GEN).help("Convection velocity, x component (non-symmetric operator: not in Modal studies)."),
-        text("beta_y", "Convection β_y", g_eq, "0").when("physics", PHYS_GEN).help("Convection velocity, y component in the β·∇u advection term (non-symmetric operator: not used in Modal studies)."),
-        num("c0", "Speed of sound c₀", g_eq, "m/s", 343.0).when("physics", PHYS_AC).help("Acoustic phase speed c₀ in the Helmholtz equation −∇²p − (ω/c₀)²p = f [m/s] (air at 20 °C ≈ 343 m/s)."),
-        num("freq", "Frequency (Static study)", g_eq, "Hz", 100.0).when("physics", PHYS_AC).help("Excitation frequency of the Helmholtz problem solved in a Static study (the Frequency study sweeps its own range)."),
-        text("u0", "Initial value u(t=0)", g_eq, "0").when("@study", &["Transient"]).help("Initial field distribution u(x, y, t = 0) at the start of a Transient study; expression of x, y, r [m] and case parameters."),
-        text("weak_form", "Weak form: integrand E(u, v)", g_eq, "dot(grad(u), grad(v)) - v").when("physics", PHYS_WEAK).help(
-            "Integrand of the Galerkin residual ∫_Ω E dΩ = 0 for every test function v (Static study). Write it linear in the unknown u and in v: \
-             u, v, grad(u), grad(v), ux, uy, vx, vy; x, y [m], r = √(x² + y²), t, pi; + − * / ^, dot(a, b), vectors [a, b]; sin cos tan exp ln sqrt tanh abs; \
-             case parameters by name (SI values). Terms without u are the load. Examples: dot(grad(u), grad(v)) - 1*v (Poisson −∇²u = 1); \
-             k*dot(grad(u), grad(v)) + dot([bx, by], grad(u))*v + s*u*v - f*v (convection–diffusion–reaction). \
-             Boundary groups: Dirichlet u = value; Neumann adds −value·v (inflow n·∇u = value for the integrand dot(grad(u), grad(v))); Robin adds q (u − value) v. \
-             The values are expressions of the same grammar (no u, v).",
-        ),
-    ];
-    for s in &SLOTS {
-        params.push(
-            choice(s.bc, s.bc_label, g_bc, BC_TYPES, "Zero flux")
-                .when("shape", s.shapes)
-                .help("Zero flux: n·(c∇u) = 0 (insulated, rigid wall). Dirichlet: u = value. Neumann: n·(c∇u) = value (flow into the domain, e.g. W/m²). Robin: n·(c∇u) = q (value − u) (convection h(T∞ − T))."),
-        );
-        params.push(
-            text(s.val, s.val_label, g_bc, "0")
-                .when(s.bc, WITH_VALUE)
-                .when("shape", s.shapes)
-                .help("Boundary value expression of x, y, r [m], t [s], and case parameters: prescribed field u (Dirichlet), inward flux n·(c∇u) (Neumann), or ambient reference u∞ (Robin)."),
-        );
-        params.push(
-            text(s.q, s.q_label, g_bc, "10")
-                .when(s.bc, ROBIN)
-                .when("shape", s.shapes)
-                .help("Robin transfer coefficient q in n·(c∇u) = q (u∞ − u) (e.g., convective heat transfer coefficient h [W/(m²·K)]); expression of x, y, r, t, and case parameters."),
-        );
-    }
-    params.push(choice("linear_solver", "Linear solver", g_sol, LIN_SOLVERS, "Auto").help(
-        "Solver of the Static and Transient (BDF2 step) systems. Auto: sparse direct (Cholesky / LU) below 150 000 DOFs, CG preconditioned by classical Ruge–Stüben AMG above. \
-         CG + RS-AMG / CG + SA-AMG: conjugate gradients (GMRES with convection β) with one V-cycle of Ruge–Stüben or smoothed-aggregation algebraic multigrid, relative residual 1e-10; \
-         about 10 iterations independent of the mesh size, memory linear in the DOFs. \
-         CG + Jacobi (GPU auto): Jacobi-preconditioned CG (BiCGStab with convection β) on the GPU when an adapter exists and the matrix has more than about 4e5 stored entries, on the CPU otherwise; \
-         it needs about √(condition number) iterations, so RS-AMG is usually faster for Poisson-type problems. \
-         The iterative solvers need a definite operator (c > 0, a ≥ 0): Helmholtz (Acoustics), Modal and Frequency studies always use the direct solver.",
-    ));
-    params.push(choice("scheme", "Discretization", g_sol, SCHEMES, SCHEMES[0]).when("@study", &["Static"]).help(
-        "Static study only. Continuous Galerkin: Lagrange P1 / P2 elements (the element choice above). \
-         SIPG discontinuous Galerkin: symmetric interior penalty on broken P1 / P2 polynomials per cell (Arnold, Brezzi, Cockburn & Marini 2002), \
-         upwind fluxes for the convection β, L² error O(h^(p+1)); locally conservative cell by cell, and the field may jump between cells \
-         (the jumps shrink with h). Curved annulus edges are replaced by straight chords; about 2 (P1) to 1.7 (P2) times the unknowns of \
-         continuous elements, solved by the sparse direct solver. Not for the weak-form physics.",
-    ));
-    params.push(num("dg_eta", "SIPG penalty factor η", g_sol, "", 3.0).when("scheme", SIPG).when("@study", &["Static"]).help(
-        "Safety factor of the interior penalty σ = η c (p+1)(p+2)/2 · |F|/|K| (Warburton & Hesthaven 2003 trace bound). \
-         η > 1 keeps the scheme coercive on shape-regular triangles; 3 is a robust default, larger values enforce continuity more strongly.",
-    ));
-    params.push(vec3("probe", "Probe point", g_out, "m", [0.5, 0.5, 0.0]).help("Point whose value is recorded (x, y; z ignored); the profile curve runs through it along x."));
     vec![CompDef {
         kind: KIND,
         name: "PDE Field 2D (coefficient form)",
@@ -243,7 +194,7 @@ pub fn defs() -> Vec<CompDef> {
             interface("elec", Domain::Electric, false, Side::Top),
             interface("acoustic", Domain::Acoustic, false, Side::Right),
         ],
-        params,
+        params: PdeField2dParams::param_defs(),
     }]
 }
 
@@ -278,12 +229,15 @@ pub struct PdeFrame {
 /// Case parameter values: (name, value as typed, unit).
 type CaseVals = Arc<Vec<(String, f64, String)>>;
 
+fn compile_str(comp: &str, key: &str, raw: &str, vals: &CaseVals, scale: f64) -> Result<(Coef<f64>, bool), String> {
+    let txt = if raw.trim().is_empty() { "0" } else { raw.trim() };
+    compile_text(comp, key, txt, vals, scale)
+}
+
 /// Compiles an expression attribute into a coefficient: constant when it does not refer to x, y,
 /// r or t. Returns the coefficient and whether it depends on time.
 fn compile(p: &P, key: &str, vals: &CaseVals, scale: f64) -> Result<(Coef<f64>, bool), String> {
-    let raw = p.text(key);
-    let txt = if raw.trim().is_empty() { "0".to_string() } else { raw.trim().to_string() };
-    compile_text(&p.comp.name, key, &txt, vals, scale)
+    compile_str(&p.comp.name, key, &p.text(key), vals, scale)
 }
 
 fn compile_text(comp: &str, key: &str, txt: &str, vals: &CaseVals, scale: f64) -> Result<(Coef<f64>, bool), String> {
@@ -291,7 +245,9 @@ fn compile_text(comp: &str, key: &str, txt: &str, vals: &CaseVals, scale: f64) -
     let names = crate::expr::names(txt);
     for n in &names {
         if !matches!(n.as_str(), "x" | "y" | "r" | "t") && !vals.iter().any(|v| v.0 == *n) {
-            return Err(format!("{comp}: '{key}' = '{txt}': unknown name '{n}' (use x, y, r [m], t [s] or a case parameter)"));
+            return Err(format!(
+                "{comp}: '{key}' = '{txt}': unknown name '{n}' (use x, y, r [m], t [s] or a case parameter)"
+            ));
         }
     }
     let spatial = names.iter().any(|n| matches!(n.as_str(), "x" | "y" | "r" | "t"));
@@ -389,29 +345,36 @@ impl Setup {
             _ => {
                 // a negative constant absorption makes the operator indefinite (Helmholtz-type)
                 let a_neg = matches!(self.pde.a, Coef::Const(v) if v < 0.0);
-                if self.space.ndof >= AUTO_AMG_MIN_DOFS && !a_neg { ScalarSolver::rs_amg() } else { ScalarSolver::Direct }
+                if self.space.ndof >= AUTO_AMG_MIN_DOFS && !a_neg {
+                    ScalarSolver::rs_amg()
+                } else {
+                    ScalarSolver::Direct
+                }
             }
         }
     }
 }
 
 fn case_vals(project: &Project, case: usize) -> CaseVals {
-    Arc::new(project.cases.params.iter().map(|p| (p.name.clone(), p.values.get(case).or(p.values.last()).copied().unwrap_or(0.0), p.unit.clone())).collect())
+    Arc::new(
+        project
+            .cases
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.values.get(case).or(p.values.last()).copied().unwrap_or(0.0), p.unit.clone()))
+            .collect(),
+    )
 }
 
-fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, String> {
+fn build_mesh(p: &P, fp: &PdeField2dParams, order: usize, h: f64) -> Result<SimplexMesh, String> {
     let name = &p.comp.name;
-    match shape {
+    match fp.shape.as_str() {
         "Rectangle" => {
-            let (mut lx, mut ly) = (p.num("lx")?, p.num("ly")?);
-            if let Some(part) = analysis_map::connected_by_kinds(
-                p.project,
-                p.comp.id,
-                &["part"],
-                &["fe_solid", "fe_shell", "body"],
-            )
-            .into_iter()
-            .next()
+            let (mut lx, mut ly) = (fp.lx, fp.ly);
+            if let Some(part) =
+                analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell", "body"])
+                    .into_iter()
+                    .next()
                 && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, part)
             {
                 if !analysis_map::is_param_driven(p.comp, "lx") && bx > 1e-6 {
@@ -427,19 +390,25 @@ fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, S
             let nx = (lx / h).ceil().max(2.0) as usize;
             let ny = (ly / h).ceil().max(2.0) as usize;
             if 2 * nx * ny > MAX_CELLS {
-                return Err(format!("{name}: mesh size h = {h} m gives {} cells (limit {MAX_CELLS}): increase h", 2 * nx * ny));
+                return Err(format!(
+                    "{name}: mesh size h = {h} m gives {} cells (limit {MAX_CELLS}): increase h",
+                    2 * nx * ny
+                ));
             }
             SimplexMesh::rectangle(0.0, 0.0, lx, ly, nx, ny)
         }
         "Annulus" => {
-            let (ri, ro) = (p.num("r_in")?, p.num("r_out")?);
+            let (ri, ro) = (fp.r_in, fp.r_out);
             if !(ri > 0.0 && ro > ri) {
                 return Err(format!("{name}: the annulus needs 0 < r_in < r_out"));
             }
             let nr = ((ro - ri) / h).ceil().max(2.0) as usize;
             let nt = (2.0 * std::f64::consts::PI * ro / h).ceil().max(12.0) as usize;
             if 2 * nr * nt > MAX_CELLS {
-                return Err(format!("{name}: mesh size h = {h} m gives {} cells (limit {MAX_CELLS}): increase h", 2 * nr * nt));
+                return Err(format!(
+                    "{name}: mesh size h = {h} m gives {} cells (limit {MAX_CELLS}): increase h",
+                    2 * nr * nt
+                ));
             }
             let mut m = SimplexMesh::annulus(0.0, 0.0, ri, ro, nr, nt)?;
             if order == 1 {
@@ -449,18 +418,19 @@ fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, S
             Ok(m)
         }
         _ => {
-            let connected_geom = analysis_map::connected_by_kinds(
-                p.project,
-                p.comp.id,
-                &["part"],
-                &["fe_solid", "fe_shell", "body"],
-            )
-            .into_iter()
-            .find_map(|c| c.geom.as_ref());
+            let connected_geom =
+                analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell", "body"])
+                    .into_iter()
+                    .find_map(|c| c.geom.as_ref());
             let gr = p.comp.geom.as_ref().or(connected_geom).ok_or_else(|| {
-                format!("{name}: shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected part)")
+                format!(
+                    "{name}: shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected part)"
+                )
             })?;
-            let asset = p.project.geometry(gr.asset_id).ok_or_else(|| format!("{name}: the bound geometry asset {} does not exist", gr.asset_id))?;
+            let asset = p
+                .project
+                .geometry(gr.asset_id)
+                .ok_or_else(|| format!("{name}: the bound geometry asset {} does not exist", gr.asset_id))?;
             if asset.dim != crate::geom::GeomDim::D2 {
                 return Err(format!("{name}: the geometry '{}' is not 2D", asset.name));
             }
@@ -488,19 +458,22 @@ fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, S
                 }
             }
             let tol = 1e-6 * (hi[0] - lo[0]).max(hi[1] - lo[1]);
-            m.tag_boundary(vec!["left".into(), "right".into(), "bottom".into(), "top".into(), "other".into()], |c, n| {
-                if (c[0] - lo[0]).abs() < tol && n[0] < -0.99 {
-                    0
-                } else if (c[0] - hi[0]).abs() < tol && n[0] > 0.99 {
-                    1
-                } else if (c[1] - lo[1]).abs() < tol && n[1] < -0.99 {
-                    2
-                } else if (c[1] - hi[1]).abs() < tol && n[1] > 0.99 {
-                    3
-                } else {
-                    4
-                }
-            });
+            m.tag_boundary(
+                vec!["left".into(), "right".into(), "bottom".into(), "top".into(), "other".into()],
+                |c, n| {
+                    if (c[0] - lo[0]).abs() < tol && n[0] < -0.99 {
+                        0
+                    } else if (c[0] - hi[0]).abs() < tol && n[0] > 0.99 {
+                        1
+                    } else if (c[1] - lo[1]).abs() < tol && n[1] < -0.99 {
+                        2
+                    } else if (c[1] - hi[1]).abs() < tol && n[1] > 0.99 {
+                        3
+                    } else {
+                        4
+                    }
+                },
+            );
             Ok(m)
         }
     }
@@ -509,24 +482,26 @@ fn build_mesh(p: &P, shape: &str, order: usize, h: f64) -> Result<SimplexMesh, S
 fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
     let name = p.comp.name.clone();
     let vals = case_vals(p.project, p.case);
-    let shape = p.choice("shape");
-    if !SHAPES.contains(&shape.as_str()) {
-        return Err(format!("{name}: unknown domain shape '{shape}'"));
+    let fp = PdeField2dParams::try_read(p)?;
+    if !SHAPES.contains(&fp.shape.as_str()) {
+        return Err(format!("{name}: unknown domain shape '{}'", fp.shape));
     }
-    let order = if p.choice("element").starts_with("P1") { 1 } else { 2 };
-    let h = p.num("h")?;
+    let order = if fp.element.starts_with("P1") { 1 } else { 2 };
+    let h = fp.h;
     if !(h > 0.0) {
         return Err(format!("{name}: the mesh size must be positive"));
     }
-    let phys = PHYSICS.iter().position(|x| *x == p.choice("physics")).unwrap_or(0);
-    let dg = if p.choice("scheme") == SCHEMES[1] {
+    let phys = PHYSICS.iter().position(|x| *x == fp.physics).unwrap_or(0);
+    let dg = if fp.scheme == SCHEMES[1] {
         if study != StudyKind::Static {
             return Err(format!("{name}: the SIPG discontinuous Galerkin scheme applies to the Static study only"));
         }
         if phys == 4 {
-            return Err(format!("{name}: the weak-form physics is discretized by continuous Galerkin elements: choose that scheme"));
+            return Err(format!(
+                "{name}: the weak-form physics is discretized by continuous Galerkin elements: choose that scheme"
+            ));
         }
-        let eta = p.num("dg_eta").unwrap_or(3.0);
+        let eta = fp.dg_eta;
         if !(eta > 0.0) {
             return Err(format!("{name}: the SIPG penalty factor η must be positive"));
         }
@@ -535,39 +510,29 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         None
     };
     // dG needs straight cells: the annulus is meshed with chords, a geometry with Tri3
-    let mesh = build_mesh(p, &shape, if dg.is_some() { 1 } else { order }, h)?;
+    let mesh = build_mesh(p, &fp, if dg.is_some() { 1 } else { order }, h)?;
     let space = Space::new(&mesh, if order == 1 { SpaceKind::P1 } else { SpaceKind::P2 });
     // the user-code source module, when given, replaces the expression f
-    let (f, f_t) = match user_source(p)? {
+    let (f, f_t) = match user_source_from(&name, &fp.f_module, &fp.f_params)? {
         Some(x) => x,
-        None => compile(p, "f", &vals, 1.0)?,
+        None => compile_str(&name, "f", &fp.f, &vals, 1.0)?,
     };
-    let mut c0 = p.num("c0").unwrap_or(343.0);
+    let mut c0 = fp.c0;
     if phys == 3
         && !analysis_map::is_param_driven(p.comp, "c0")
-        && let Some(ac) = analysis_map::connected_by_kinds(
-            p.project,
-            p.comp.id,
-            &["acoustic"],
-            &["ac_domain"],
-        )
-        .into_iter()
-        .next()
+        && let Some(ac) =
+            analysis_map::connected_by_kinds(p.project, p.comp.id, &["acoustic"], &["ac_domain"]).into_iter().next()
         && let Some(c_ac) = analysis_map::eval_explicit_num(p.project, p.case, ac, "c")
         && c_ac > 0.0
     {
         c0 = c_ac;
     }
-    let freq = p.num("freq").unwrap_or(0.0);
+    let freq = fp.freq;
     let mut operator_t = false;
-    let connected_part = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell", "body"],
-    )
-    .into_iter()
-    .next();
+    let connected_part =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell", "body"])
+            .into_iter()
+            .next();
     let mut pde = match phys {
         3 => {
             if !(c0 > 0.0) {
@@ -575,27 +540,34 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             }
             let k = 2.0 * std::f64::consts::PI * freq / c0;
             let a = if study == StudyKind::Static { -k * k } else { 0.0 };
-            ScalarPde { c: Coef::constant(1.0), a: Coef::constant(a), beta: None, f, da: Coef::constant(1.0 / (c0 * c0)), bcs: vec![] }
+            ScalarPde {
+                c: Coef::constant(1.0),
+                a: Coef::constant(a),
+                beta: None,
+                f,
+                da: Coef::constant(1.0 / (c0 * c0)),
+                bcs: vec![],
+            }
         }
         // weak form: the coefficient-form PDE is not used (placeholder for the shared output code)
         4 => ScalarPde::poisson(Coef::constant(1.0), Coef::zero()),
         _ => {
-            let (mut c, ct) = compile(p, "c", &vals, if phys == 2 { EPS0 } else { 1.0 })?;
-            let (a, at) = compile(p, "a", &vals, 1.0)?;
-            let (mut da, dt_) = if phys == 2 { (Coef::constant(EPS0), false) } else { compile(p, "da", &vals, 1.0)? };
+            let (mut c, ct) = compile_str(&name, "c", &fp.c, &vals, if phys == 2 { EPS0 } else { 1.0 })?;
+            let (a, at) = compile_str(&name, "a", &fp.a, &vals, 1.0)?;
+            let (mut da, dt_) =
+                if phys == 2 { (Coef::constant(EPS0), false) } else { compile_str(&name, "da", &fp.da, &vals, 1.0)? };
             if let Some(part) = connected_part {
-                let is_driven_expr = |key: &str| {
-                    analysis_map::is_param_driven(p.comp, key)
-                        || !crate::expr::names(&p.text(key)).is_empty()
+                let is_driven_expr = |key: &str, raw: &str| {
+                    analysis_map::is_param_driven(p.comp, key) || !crate::expr::names(raw).is_empty()
                 };
                 if phys == 1 {
-                    if !is_driven_expr("c")
+                    if !is_driven_expr("c", &fp.c)
                         && let Some(k_th) = analysis_map::eval_part_material(p.project, p.case, part, "k")
                         && k_th > 0.0
                     {
                         c = Coef::Const(k_th);
                     }
-                    if !is_driven_expr("da")
+                    if !is_driven_expr("da", &fp.da)
                         && let (Some(rho), Some(cp)) = (
                             analysis_map::eval_part_material(p.project, p.case, part, "rho"),
                             analysis_map::eval_part_material(p.project, p.case, part, "cp"),
@@ -606,7 +578,7 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
                         da = Coef::Const(rho * cp);
                     }
                 } else if phys == 2
-                    && !is_driven_expr("c")
+                    && !is_driven_expr("c", &fp.c)
                     && let Some(er) = analysis_map::eval_part_material(p.project, p.case, part, "eps_r")
                     && er > 0.0
                 {
@@ -615,8 +587,8 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             }
             operator_t |= ct || at || dt_;
             let beta = if phys == 0 {
-                let (bx, bxt) = compile(p, "beta_x", &vals, 1.0)?;
-                let (by, byt) = compile(p, "beta_y", &vals, 1.0)?;
+                let (bx, bxt) = compile_str(&name, "beta_x", &fp.beta_x, &vals, 1.0)?;
+                let (by, byt) = compile_str(&name, "beta_y", &fp.beta_y, &vals, 1.0)?;
                 operator_t |= bxt || byt;
                 if bx.is_zero() && by.is_zero() { None } else { Some([bx, by, Coef::zero()]) }
             } else {
@@ -631,77 +603,101 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         if study != StudyKind::Static {
             return Err(format!("{name}: the weak-form physics applies to the Static study only"));
         }
-        Some(weak_setup(p, &shape, &vals)?)
+        Some(weak_setup_from(&name, &fp, &vals)?)
     } else {
         None
     };
     for s in &SLOTS {
-        let Some(tag) = slot_tag(&shape, s.name) else { continue };
-        let kind = BC_TYPES.iter().position(|x| *x == p.choice(s.bc)).unwrap_or(0);
+        let Some(tag) = slot_tag(&fp.shape, s.name) else { continue };
+        let (bc_str, val_str, q_str) = fp.slot(s.name);
+        let kind = BC_TYPES.iter().position(|x| *x == bc_str).unwrap_or(0);
         groups.push((tag, s.name, kind));
         if weak.is_some() {
             continue;
         }
         match kind {
-            1 => pde.bcs.push((tag, Bc::Dirichlet(compile(p, s.val, &vals, 1.0)?.0))),
-            2 => pde.bcs.push((tag, Bc::Neumann(compile(p, s.val, &vals, 1.0)?.0))),
+            1 => pde.bcs.push((tag, Bc::Dirichlet(compile_str(&name, s.val, val_str, &vals, 1.0)?.0))),
+            2 => pde.bcs.push((tag, Bc::Neumann(compile_str(&name, s.val, val_str, &vals, 1.0)?.0))),
             3 => {
-                let (q, qt) = compile(p, s.q, &vals, 1.0)?;
+                let (q, qt) = compile_str(&name, s.q, q_str, &vals, 1.0)?;
                 operator_t |= qt;
-                pde.bcs.push((tag, Bc::Robin { q, u_inf: compile(p, s.val, &vals, 1.0)?.0 }));
+                pde.bcs.push((tag, Bc::Robin { q, u_inf: compile_str(&name, s.val, val_str, &vals, 1.0)?.0 }));
             }
             _ => {}
         }
     }
-    let probe = p.vec3("probe")?;
-    let depth = p.num("depth")?.max(0.0);
-    let u0 = compile(p, "u0", &vals, 1.0)?.0;
-    let solver = LIN_SOLVERS.iter().position(|x| *x == p.choice("linear_solver")).unwrap_or(0);
-    Ok(Setup { name, phys, shape, mesh, space, pde, probe: [probe[0], probe[1], 0.0], depth, c0, freq, u0, operator_t, groups, solver, dg, weak })
+    let probe = fp.probe;
+    let depth = fp.depth.max(0.0);
+    let u0 = compile_str(&name, "u0", &fp.u0, &vals, 1.0)?.0;
+    let solver = LIN_SOLVERS.iter().position(|x| *x == fp.linear_solver).unwrap_or(0);
+    Ok(Setup {
+        name,
+        phys,
+        shape: fp.shape,
+        mesh,
+        space,
+        pde,
+        probe: [probe[0], probe[1], 0.0],
+        depth,
+        c0,
+        freq,
+        u0,
+        operator_t,
+        groups,
+        solver,
+        dg,
+        weak,
+    })
 }
 
 /// Source from a user-code module (`f_module`, `f_params`; [`crate::usercode::SourceHook`], entry `omp_source` with
 /// input `[t, x, y, z, T]`, here T = 0: the source must not depend on the field). `None` when no module is set. The
 /// module is evaluated once at load, so a missing entry or a trap is a model error; a failure during assembly gives a
 /// NaN source, which the solver reports instead of a silently wrong field.
-fn user_source(p: &P) -> Result<Option<(Coef<f64>, bool)>, String> {
-    let spec = p.text("f_module");
+fn user_source_from(name: &str, spec: &str, raw_params: &str) -> Result<Option<(Coef<f64>, bool)>, String> {
     if spec.trim().is_empty() {
         return Ok(None);
     }
-    let name = p.comp.name.clone();
-    let params = crate::usercode::parse_params(&p.text("f_params")).map_err(|e| format!("{name}: f_params: {e}"))?;
+    let params = crate::usercode::parse_params(raw_params).map_err(|e| format!("{name}: f_params: {e}"))?;
     let hook = crate::usercode::SourceHook::new(spec.trim(), &params).map_err(|e| format!("{name}: f_module: {e}"))?;
     hook.eval(0.0, [0.0; 3], 0.0).map_err(|e| format!("{name}: f_module: {e}"))?;
     Ok(Some((Coef::field(move |at: &At| hook.eval(at.t, at.x, 0.0).unwrap_or(f64::NAN)), true)))
 }
 
+fn user_source(p: &P) -> Result<Option<(Coef<f64>, bool)>, String> {
+    user_source_from(&p.comp.name, &p.text("f_module"), &p.text("f_params"))
+}
+
 /// Parses the weak-form attribute and the boundary groups into weak forms, and collects the coefficients: the case
 /// parameters (SI values) and `r` = √(x² + y²). Every coefficient name used must be one of them.
-fn weak_setup(p: &P, shape: &str, vals: &CaseVals) -> Result<WeakSetup, String> {
-    let name = &p.comp.name;
-    let txt = p.text("weak_form");
+fn weak_setup_from(name: &str, fp: &PdeField2dParams, vals: &CaseVals) -> Result<WeakSetup, String> {
+    let txt = &fp.weak_form;
     if txt.trim().is_empty() {
-        return Err(format!("{name}: the weak form is empty: type the integrand E(u, v), e.g. dot(grad(u), grad(v)) - v"));
+        return Err(format!(
+            "{name}: the weak form is empty: type the integrand E(u, v), e.g. dot(grad(u), grad(v)) - v"
+        ));
     }
     let wrap = |what: &str, src: &str, e: String| format!("{name}: {what} '{}': {e}", src.trim());
-    let mut form = WeakForm::parse(&txt).map_err(|e| wrap("weak form", &txt, e))?;
+    let mut form = WeakForm::parse(txt).map_err(|e| wrap("weak form", txt, e))?;
     if form.volume.iter().all(|t| t.trial.is_none()) {
-        return Err(format!("{name}: the weak form '{}' has no term with u (it must contain the operator, e.g. dot(grad(u), grad(v)))", txt.trim()));
+        return Err(format!(
+            "{name}: the weak form '{}' has no term with u (it must contain the operator, e.g. dot(grad(u), grad(v)))",
+            txt.trim()
+        ));
     }
-    let mut bnd = WeakForm { volume: Vec::new(), boundary: Vec::new(), dirichlet: Vec::new(), extra_degree: form.extra_degree };
+    let mut bnd =
+        WeakForm { volume: Vec::new(), boundary: Vec::new(), dirichlet: Vec::new(), extra_degree: form.extra_degree };
     for s in &SLOTS {
-        let Some(tag) = slot_tag(shape, s.name) else { continue };
-        let kind = BC_TYPES.iter().position(|x| *x == p.choice(s.bc)).unwrap_or(0);
-        let val = p.text(s.val);
-        let val = if val.trim().is_empty() { "0".to_string() } else { val.trim().to_string() };
+        let Some(tag) = slot_tag(&fp.shape, s.name) else { continue };
+        let (bc_str, val_raw, q_raw) = fp.slot(s.name);
+        let kind = BC_TYPES.iter().position(|x| *x == bc_str).unwrap_or(0);
+        let val = if val_raw.trim().is_empty() { "0" } else { val_raw.trim() };
         match kind {
-            1 => form = form.dirichlet(tag, &val).map_err(|e| wrap(s.val_label, &val, e))?,
-            2 => bnd = bnd.boundary(tag, &format!("-({val})*v")).map_err(|e| wrap(s.val_label, &val, e))?,
+            1 => form = form.dirichlet(tag, val).map_err(|e| wrap(s.val_label, val, e))?,
+            2 => bnd = bnd.boundary(tag, &format!("-({val})*v")).map_err(|e| wrap(s.val_label, val, e))?,
             3 => {
-                let q = p.text(s.q);
-                let q = if q.trim().is_empty() { "0".to_string() } else { q.trim().to_string() };
-                bnd = bnd.boundary(tag, &format!("({q})*(u - ({val}))*v")).map_err(|e| wrap(s.q_label, &q, e))?;
+                let q = if q_raw.trim().is_empty() { "0" } else { q_raw.trim() };
+                bnd = bnd.boundary(tag, &format!("({q})*(u - ({val}))*v")).map_err(|e| wrap(s.q_label, q, e))?;
             }
             _ => {}
         }
@@ -713,7 +709,12 @@ fn weak_setup(p: &P, shape: &str, vals: &CaseVals) -> Result<WeakSetup, String> 
     }
     coefs.insert("r".into(), Coef::field(|at: &At| (at.x[0] * at.x[0] + at.x[1] * at.x[1]).sqrt()));
     let mut used: Vec<String> = Vec::new();
-    for t in form.volume.iter().chain(form.boundary.iter().flat_map(|b| b.1.iter())).chain(bnd.boundary.iter().flat_map(|b| b.1.iter())) {
+    for t in form
+        .volume
+        .iter()
+        .chain(form.boundary.iter().flat_map(|b| b.1.iter()))
+        .chain(bnd.boundary.iter().flat_map(|b| b.1.iter()))
+    {
         used.extend(t.coef.coefficients());
     }
     for (_, e) in &form.dirichlet {
@@ -722,17 +723,26 @@ fn weak_setup(p: &P, shape: &str, vals: &CaseVals) -> Result<WeakSetup, String> 
     used.sort();
     used.dedup();
     if let Some(u) = used.iter().find(|u| !coefs.contains_key(u.as_str())) {
-        return Err(format!("{name}: the weak form uses the unknown name '{u}' (use u, v, grad(u), grad(v), x, y, r, t, pi or a case parameter)"));
+        return Err(format!(
+            "{name}: the weak form uses the unknown name '{u}' (use u, v, grad(u), grad(v), x, y, r, t, pi or a case parameter)"
+        ));
     }
     Ok(WeakSetup { form, bnd, coefs })
+}
+
+fn weak_setup(p: &P, vals: &CaseVals) -> Result<WeakSetup, String> {
+    let fp = PdeField2dParams::read(p);
+    weak_setup_from(&p.comp.name, &fp, vals)
 }
 
 /// Assembled system of the weak-form physics: volume form (with the Dirichlet groups) in `k` / `f`, boundary terms
 /// in `kb` / `fb`, so that [`assembly::boundary_inflow`] reports the fluxes implied by the volume form.
 fn weak_system(s: &Setup, w: &WeakSetup) -> Result<ScalarSystem<f64>, String> {
-    let mut sys = weakform_ast::assemble_weak(&s.mesh, &s.space, &w.form, &w.coefs, 0.0).map_err(|e| format!("{}: {e}", s.name))?;
+    let mut sys = weakform_ast::assemble_weak(&s.mesh, &s.space, &w.form, &w.coefs, 0.0)
+        .map_err(|e| format!("{}: {e}", s.name))?;
     if !w.bnd.boundary.is_empty() {
-        let b = weakform_ast::assemble_weak(&s.mesh, &s.space, &w.bnd, &w.coefs, 0.0).map_err(|e| format!("{}: {e}", s.name))?;
+        let b = weakform_ast::assemble_weak(&s.mesh, &s.space, &w.bnd, &w.coefs, 0.0)
+            .map_err(|e| format!("{}: {e}", s.name))?;
         sys.kb = b.k.into_iter().filter(|t| t.2 != 0.0).collect();
         sys.fb = b.f;
         sys.symmetric &= b.symmetric;
@@ -758,8 +768,22 @@ fn viz_base(s: &Setup, axis: &str) -> PdeFieldViz {
             tris.push([d[0], d[1], d[2]]);
         }
     }
-    let outline = s.mesh.outline_segments().iter().map(|e| [[e[0][0] as f32, e[0][1] as f32], [e[1][0] as f32, e[1][1] as f32]]).collect();
-    PdeFieldViz { comp: s.name.clone(), field: s.sym().into(), unit: s.unit().into(), axis: axis.into(), nodes, tris, outline, frames: vec![] }
+    let outline = s
+        .mesh
+        .outline_segments()
+        .iter()
+        .map(|e| [[e[0][0] as f32, e[0][1] as f32], [e[1][0] as f32, e[1][1] as f32]])
+        .collect();
+    PdeFieldViz {
+        comp: s.name.clone(),
+        field: s.sym().into(),
+        unit: s.unit().into(),
+        axis: axis.into(),
+        nodes,
+        tris,
+        outline,
+        frames: vec![],
+    }
 }
 
 fn stats(s: &Setup, u: &[f64]) -> (f64, f64, f64, f64) {
@@ -834,7 +858,10 @@ fn profile_curve_with(s: &Setup, label: &str, value: &dyn Fn([f64; 3]) -> Option
 fn check_unique(s: &Setup) -> Result<(), String> {
     let has_fix = s.pde.bcs.iter().any(|(_, b)| matches!(b, Bc::Dirichlet(_) | Bc::Robin { .. }));
     if !has_fix && s.pde.a.is_zero() {
-        return Err(format!("{}: the stationary problem has no unique solution: give at least one boundary group a Dirichlet or Robin condition (or a ≠ 0)", s.name));
+        return Err(format!(
+            "{}: the stationary problem has no unique solution: give at least one boundary group a Dirichlet or Robin condition (or a ≠ 0)",
+            s.name
+        ));
     }
     Ok(())
 }
@@ -857,7 +884,16 @@ fn stationary(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
         log(format!("{}: {label}, {its} iterations", s.name));
         metric(res, &s.name, "linear solver iterations".into(), its as f64, "");
     }
-    log(format!("{}: {} DOFs solved; {} = {} {} at the probe, range [{}, {}]", s.name, s.space.ndof, s.sym(), crate::model::fmt_num(probe), s.unit(), crate::model::fmt_num(mn), crate::model::fmt_num(mx)));
+    log(format!(
+        "{}: {} DOFs solved; {} = {} {} at the probe, range [{}, {}]",
+        s.name,
+        s.space.ndof,
+        s.sym(),
+        crate::model::fmt_num(probe),
+        s.unit(),
+        crate::model::fmt_num(mn),
+        crate::model::fmt_num(mx)
+    ));
     let sym = s.sym();
     if res.time.is_empty() {
         res.time = vec![0.0];
@@ -886,21 +922,38 @@ fn stationary(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
 
 /// Static problem by SIPG discontinuous Galerkin ([`dg::assemble_sipg`], sparse direct solve). Channels and metrics
 /// as for continuous elements; the inflows are the scheme's conservative boundary fluxes ([`dg::balance`]).
-fn stationary_dg(s: &Setup, o: &SipgOptions, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<PdeFieldViz, String> {
+fn stationary_dg(
+    s: &Setup,
+    o: &SipgOptions,
+    res: &mut CaseResult,
+    log: &mut dyn FnMut(String),
+) -> Result<PdeFieldViz, String> {
     check_unique(s)?;
     let sys = dg::assemble_sipg(&s.mesh, &s.pde, o).map_err(|e| format!("{}: {e}", s.name))?;
     let u = sys.solve().map_err(|e| format!("{}: {e}", s.name))?;
     if u.iter().any(|v| !v.is_finite()) {
-        return Err(format!("{}: the SIPG system is singular (a pure-flux problem needs a Dirichlet or Robin boundary, or a ≠ 0)", s.name));
+        return Err(format!(
+            "{}: the SIPG system is singular (a pure-flux problem needs a Dirichlet or Robin boundary, or a ≠ 0)",
+            s.name
+        ));
     }
     if s.solver >= 2 {
-        log(format!("{}: the SIPG system is solved by the sparse direct solver (the linear-solver choice applies to continuous elements)", s.name));
+        log(format!(
+            "{}: the SIPG system is solved by the sparse direct solver (the linear-solver choice applies to continuous elements)",
+            s.name
+        ));
     }
     let bal = dg::balance(&s.mesh, &s.pde, o, &u);
-    let probe = assembly::locate(&s.mesh, s.probe).map(|(c, _)| dg::eval(&s.mesh, o.order, &u, c, s.probe)).unwrap_or(f64::NAN);
+    let probe =
+        assembly::locate(&s.mesh, s.probe).map(|(c, _)| dg::eval(&s.mesh, o.order, &u, c, s.probe)).unwrap_or(f64::NAN);
     let (mn, mx) = u.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
     let mean = bal.integral / s.mesh.total_measure().max(1e-300);
-    let fl: Vec<(&'static str, f64)> = s.groups.iter().filter(|g| g.2 > 0).map(|&(tag, name, _)| (name, bal.inflow.get(tag as usize).copied().unwrap_or(0.0) * s.depth)).collect();
+    let fl: Vec<(&'static str, f64)> = s
+        .groups
+        .iter()
+        .filter(|g| g.2 > 0)
+        .map(|&(tag, name, _)| (name, bal.inflow.get(tag as usize).copied().unwrap_or(0.0) * s.depth))
+        .collect();
     log(format!(
         "{}: SIPG dG P{} (η = {}), {} DOFs solved; {} = {} {} at the probe, range [{}, {}]",
         s.name,
@@ -938,7 +991,12 @@ fn stationary_dg(s: &Setup, o: &SipgOptions, res: &mut CaseResult, log: &mut dyn
         res.curves.push(c);
     }
     let (nodes, tris, vals) = dg::display_mesh(&s.mesh, o.order, &u);
-    let outline = s.mesh.outline_segments().iter().map(|e| [[e[0][0] as f32, e[0][1] as f32], [e[1][0] as f32, e[1][1] as f32]]).collect();
+    let outline = s
+        .mesh
+        .outline_segments()
+        .iter()
+        .map(|e| [[e[0][0] as f32, e[0][1] as f32], [e[1][0] as f32, e[1][1] as f32]])
+        .collect();
     Ok(PdeFieldViz {
         comp: s.name.clone(),
         field: sym.into(),
@@ -947,7 +1005,11 @@ fn stationary_dg(s: &Setup, o: &SipgOptions, res: &mut CaseResult, log: &mut dyn
         nodes: nodes.iter().map(|q| [q[0] as f32, q[1] as f32]).collect(),
         tris,
         outline,
-        frames: vec![PdeFrame { t: 0.0, label: "stationary (SIPG dG)".into(), values: vals.iter().map(|&x| x as f32).collect() }],
+        frames: vec![PdeFrame {
+            t: 0.0,
+            label: "stationary (SIPG dG)".into(),
+            values: vals.iter().map(|&x| x as f32).collect(),
+        }],
     })
 }
 
@@ -985,7 +1047,14 @@ fn eigen(s: &Setup, nev: usize, res: &mut CaseResult, log: &mut dyn FnMut(String
     let scale = kd.iter().sum::<f64>().abs() / md.iter().sum::<f64>().abs().max(1e-300);
     let sigma = -1e-4 * scale;
     let r = assembly::scalar_eigen(&sys, nev.max(1), sigma, 1e-9)?;
-    log(format!("{}: {} eigenvalues ({} DOFs, {} subspace iterations, residual {:.1e})", s.name, r.values.len(), s.space.ndof, r.iterations, r.residual));
+    log(format!(
+        "{}: {} eigenvalues ({} DOFs, {} subspace iterations, residual {:.1e})",
+        s.name,
+        r.values.len(),
+        s.space.ndof,
+        r.iterations,
+        r.residual
+    ));
     let diffusion = s.phys == 1;
     let mut viz = viz_base(s, "mode");
     let (mut xs, mut ys) = (Vec::new(), Vec::new());
@@ -1026,7 +1095,14 @@ fn eigen(s: &Setup, nev: usize, res: &mut CaseResult, log: &mut dyn FnMut(String
     Ok(viz)
 }
 
-fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<PdeFieldViz, String> {
+fn transient(
+    s: &Setup,
+    project: &Project,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<PdeFieldViz, String> {
     let st = &project.study;
     let (t_end, dt) = (st.t_end, st.dt);
     if !(t_end > 0.0 && dt > 0.0) {
@@ -1046,7 +1122,9 @@ fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
     // Euler) step, which is the mean flow over [0, dt] and keeps the energy balance consistent.
     let mut flows: Vec<Vec<f64>> = vec![vec![0.0]; ng];
     let mut first_flow: Option<Vec<f64>> = None;
-    let stored = |u: &[f64], sys: &ScalarSystem<f64>| -> f64 { super::direct::Csr::from_triplets(sys.n, &sys.m).mul(u).iter().sum::<f64>() * s.depth };
+    let stored = |u: &[f64], sys: &ScalarSystem<f64>| -> f64 {
+        super::direct::Csr::from_triplets(sys.n, &sys.m).mul(u).iter().sum::<f64>() * s.depth
+    };
     let sys0 = assembly::assemble_scalar(&s.mesh, &s.space, &s.pde, 0.0, true)?;
     let mut energy = vec![stored(&u0, &sys0)];
     viz.frames.push(PdeFrame { t: 0.0, label: "t = 0 s".into(), values: u0.iter().map(|&x| x as f32).collect() });
@@ -1095,7 +1173,11 @@ fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
             for (c, v) in cols.iter_mut().zip([p, mn, mx, me]) {
                 c.push(v);
             }
-            viz.frames.push(PdeFrame { t, label: format!("t = {} s", crate::model::fmt_num(t)), values: u.iter().map(|&x| x as f32).collect() });
+            viz.frames.push(PdeFrame {
+                t,
+                label: format!("t = {} s", crate::model::fmt_num(t)),
+                values: u.iter().map(|&x| x as f32).collect(),
+            });
         }
         u_prev = std::mem::replace(&mut u_last, u.to_vec());
         h_prev = h;
@@ -1103,7 +1185,9 @@ fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
         !cancel.load(Ordering::Relaxed)
     };
     let solver = s.linear_solver();
-    let (_, its) = assembly::transient_bdf2_with(&s.mesh, &s.space, &s.pde, &u0, 0.0, t_end, dt, !s.operator_t, solver, &mut cb).map_err(|e| format!("{}: {e}", s.name))?;
+    let (_, its) =
+        assembly::transient_bdf2_with(&s.mesh, &s.space, &s.pde, &u0, 0.0, t_end, dt, !s.operator_t, solver, &mut cb)
+            .map_err(|e| format!("{}: {e}", s.name))?;
     if let Some(e) = err {
         return Err(e);
     }
@@ -1115,7 +1199,14 @@ fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
             col[0] = v;
         }
     }
-    log(format!("{}: {} BDF2 steps of {} s ({} DOFs), {} output frames", s.name, nsteps, crate::model::fmt_num(t_end / nsteps), s.space.ndof, times.len()));
+    log(format!(
+        "{}: {} BDF2 steps of {} s ({} DOFs), {} output frames",
+        s.name,
+        nsteps,
+        crate::model::fmt_num(t_end / nsteps),
+        s.space.ndof,
+        times.len()
+    ));
     if solver.is_iterative() {
         log(format!("{}: {} Krylov iterations in all ({:.1} per step)", s.name, its, its as f64 / nsteps));
     }
@@ -1127,7 +1218,10 @@ fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
         v.resize(n, f64::NAN);
         v
     };
-    for (name, col) in [format!("{sym} probe"), format!("{sym} min"), format!("{sym} max"), format!("{sym} mean")].into_iter().zip(cols) {
+    for (name, col) in [format!("{sym} probe"), format!("{sym} min"), format!("{sym} max"), format!("{sym} mean")]
+        .into_iter()
+        .zip(cols)
+    {
         push_channel(res, &s.name, name, s.unit(), fit(col));
     }
     let gnames: Vec<&str> = s.groups.iter().filter(|g| g.2 > 0).map(|g| g.1).collect();
@@ -1147,7 +1241,14 @@ fn transient(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
     Ok(viz)
 }
 
-fn frequency(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<PdeFieldViz, String> {
+fn frequency(
+    s: &Setup,
+    project: &Project,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<PdeFieldViz, String> {
     if s.phys != 3 {
         return Err(format!("{}: the Frequency study applies to the Acoustics physics (Helmholtz sweep)", s.name));
     }
@@ -1182,11 +1283,27 @@ fn frequency(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
         let pv = assembly::point_value(&s.mesh, &s.space, &u, s.probe).unwrap_or(f64::NAN);
         amp.push(pv.abs());
         if i % stride == 0 || i + 1 == nf {
-            viz.frames.push(PdeFrame { t: f, label: format!("f = {} Hz", crate::model::fmt_num(f)), values: u.iter().map(|&v| v as f32).collect() });
+            viz.frames.push(PdeFrame {
+                t: f,
+                label: format!("f = {} Hz", crate::model::fmt_num(f)),
+                values: u.iter().map(|&v| v as f32).collect(),
+            });
         }
     }
-    log(format!("{}: Helmholtz sweep {}–{} Hz, {} frequencies ({} DOFs)", s.name, crate::model::fmt_num(f0), crate::model::fmt_num(f1), nf, s.space.ndof));
-    if let Some((k, _)) = amp.iter().enumerate().filter(|(_, a)| a.is_finite()).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)) {
+    log(format!(
+        "{}: Helmholtz sweep {}–{} Hz, {} frequencies ({} DOFs)",
+        s.name,
+        crate::model::fmt_num(f0),
+        crate::model::fmt_num(f1),
+        nf,
+        s.space.ndof
+    ));
+    if let Some((k, _)) = amp
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.is_finite())
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+    {
         metric(res, &s.name, "peak response frequency".into(), freqs[k], "Hz");
         metric(res, &s.name, format!("peak |{}| at the probe", s.sym()), amp[k], s.unit());
     }
@@ -1207,7 +1324,14 @@ fn frequency(s: &Setup, project: &Project, res: &mut CaseResult, cancel: &Atomic
 
 /// Runs every `pde_field_2d` component of the model for `case` with the study of the project, writing
 /// channels, metrics and curves into `res`; returns the field visualizations.
-pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<Vec<PdeFieldViz>, String> {
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<Vec<PdeFieldViz>, String> {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_pde(&c.kind)).collect();
     let mut out = Vec::new();
     let study = project.study.kind;
@@ -1243,7 +1367,12 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
             if s.phys == 3 { format!(", c₀ = {} m/s", crate::model::fmt_num(s.c0)) } else { String::new() }
         ));
         if s.phys == 3 && study == StudyKind::Static {
-            log(format!("{}: Helmholtz problem at {} Hz (k = {} 1/m)", s.name, crate::model::fmt_num(s.freq), crate::model::fmt_num(2.0 * std::f64::consts::PI * s.freq / s.c0)));
+            log(format!(
+                "{}: Helmholtz problem at {} Hz (k = {} 1/m)",
+                s.name,
+                crate::model::fmt_num(s.freq),
+                crate::model::fmt_num(2.0 * std::f64::consts::PI * s.freq / s.c0)
+            ));
         }
         let v = match study {
             StudyKind::Static => stationary(&s, res, log)?,
@@ -1267,7 +1396,9 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     if comps.is_empty() {
         return;
     }
-    let err = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
+    let err = |out: &mut Vec<Issue>, c: &Component, msg: String| {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg })
+    };
     if !pde_only(project) {
         for &c in &comps {
             err(out, c, "PDE Field 2D must either run standalone or have all other model components wired to it on the model map".into());
@@ -1278,16 +1409,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     for c in comps {
         let p = P { comp: c, project, case: 0 };
         let shape = p.choice("shape");
-        let has_connected_geom = analysis_map::connected_by_kinds(
-            project,
-            c.id,
-            &["part"],
-            &["fe_solid", "fe_shell", "body"],
-        )
-        .iter()
-        .any(|pc| pc.geom.is_some());
+        let has_connected_geom =
+            analysis_map::connected_by_kinds(project, c.id, &["part"], &["fe_solid", "fe_shell", "body"])
+                .iter()
+                .any(|pc| pc.geom.is_some());
         if shape == "Geometry" && c.geom.is_none() && !has_connected_geom {
-            err(out, c, "shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected part)".into());
+            err(
+                out,
+                c,
+                "shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected part)".into(),
+            );
         }
         let num_ok = |k: &str| p.num(k).map(|v| v > 0.0).unwrap_or(false);
         if !num_ok("h") {
@@ -1334,7 +1465,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             if project.study.kind != StudyKind::Static {
                 err(out, c, "the weak-form physics applies to the Static study only".into());
             }
-            if let Err(e) = weak_setup(&p, &shape, &vals) {
+            if let Err(e) = weak_setup(&p, &vals) {
                 err(out, c, e.trim_start_matches(&format!("{}: ", c.name)).to_string());
             }
         }
@@ -1386,7 +1517,9 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         if !LIN_SOLVERS.contains(&ls.as_str()) {
             err(out, c, format!("unknown linear solver '{ls}' ({})", LIN_SOLVERS.join(", ")));
         }
-        if (ls == LIN_SOLVERS[2] || ls == LIN_SOLVERS[3] || ls == LIN_SOLVERS[4]) && (phys == "Acoustics" || matches!(project.study.kind, StudyKind::Modal | StudyKind::Frequency)) {
+        if (ls == LIN_SOLVERS[2] || ls == LIN_SOLVERS[3] || ls == LIN_SOLVERS[4])
+            && (phys == "Acoustics" || matches!(project.study.kind, StudyKind::Modal | StudyKind::Frequency))
+        {
             out.push(Issue {
                 error: false,
                 comp: Some(c.id),
@@ -1398,7 +1531,11 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             err(out, c, "the Frequency study applies to the Acoustics physics only".into());
         }
         if project.study.kind == StudyKind::DcSweep {
-            err(out, c, "the DC sweep study does not apply to PDE fields: use Static, Modal, Transient or Frequency".into());
+            err(
+                out,
+                c,
+                "the DC sweep study does not apply to PDE fields: use Static, Modal, Transient or Frequency".into(),
+            );
         }
         if project.study.kind == StudyKind::Modal && phys == "Generic" {
             let bx = compile(&p, "beta_x", &vals, 1.0).map(|x| x.0.is_zero()).unwrap_or(true);

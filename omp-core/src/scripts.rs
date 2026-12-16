@@ -83,9 +83,13 @@ impl ScriptLang {
 
     pub fn default_source(self) -> &'static str {
         match self {
-            ScriptLang::StructuredText => "(* IEC 61131-3 Structured Text *)\nPROGRAM Main\nVAR\n    (* local variables *)\nEND_VAR\n\nsafety_ok := TRUE;\nEND_PROGRAM\n",
+            ScriptLang::StructuredText => {
+                "(* IEC 61131-3 Structured Text *)\nPROGRAM Main\nVAR\n    (* local variables *)\nEND_VAR\n\nsafety_ok := TRUE;\nEND_PROGRAM\n"
+            }
             ScriptLang::Ladder => "// IEC 61131-3 Ladder Logic rungs\nRUNG start_btn AND NOT estop -> (motor_run)\n",
-            ScriptLang::Sfc => "// Sequential Function Chart\nSTEP idle INITIAL\nTRANS idle -> run WHEN start_btn\nSTEP run\nTRANS run -> idle WHEN stop_btn\n",
+            ScriptLang::Sfc => {
+                "// Sequential Function Chart\nSTEP idle INITIAL\nTRANS idle -> run WHEN start_btn\nSTEP run\nTRANS run -> idle WHEN stop_btn\n"
+            }
             ScriptLang::Json => "[]\n",
             ScriptLang::Expression => "u1",
             ScriptLang::StateMachine => "idle -> active when u1 > 0.5;\nactive -> idle when u1 < 0.2",
@@ -160,11 +164,8 @@ pub fn find_script<'a>(scripts: &'a [ScriptAsset], name: &str) -> Option<&'a Scr
 
 /// Generates a unique script name derived from `base` (sanitized to identifier characters).
 pub fn unique_script_name(scripts: &[ScriptAsset], base: &str) -> String {
-    let mut clean: String = base
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let mut clean: String =
+        base.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     while clean.contains("__") {
         clean = clean.replace("__", "_");
     }
@@ -199,12 +200,16 @@ pub fn script_field_lang(comp_kind: &str, key: &str, comp: Option<&Component>) -
         ("ctl_plc", "io_map") | ("ctl_plc", "faults") => Some(ScriptLang::Json),
         ("ctl_state_machine", "transitions") | ("ctl_state_machine", "states") => Some(ScriptLang::StateMachine),
         ("ctl_math", "expr") => Some(ScriptLang::Expression),
-        ("pde_field_2d", "weak_form" | "c" | "a" | "f" | "da" | "beta_x" | "beta_y" | "u0") => Some(ScriptLang::Expression),
+        ("pde_field_2d", "weak_form" | "c" | "a" | "f" | "da" | "beta_x" | "beta_y" | "u0") => {
+            Some(ScriptLang::Expression)
+        }
         ("ctl_state_space", "a_mat" | "b_mat" | "c_mat" | "d_mat" | "x0") => Some(ScriptLang::PlainText),
         (_, "program") => Some(ScriptLang::StructuredText),
-        (_, "io_map" | "faults" | "device_json" | "machine_lut" | "rom_data" | "weights_json" | "chain_json" | "path_json" | "regions") => {
-            Some(ScriptLang::Json)
-        }
+        (
+            _,
+            "io_map" | "faults" | "device_json" | "machine_lut" | "rom_data" | "weights_json" | "chain_json"
+            | "path_json" | "regions",
+        ) => Some(ScriptLang::Json),
         (_, "weak_form") => Some(ScriptLang::Expression),
         (_, "layup" | "waypoints" | "polygons") => Some(ScriptLang::PlainText),
         ("point_spline" | "trajectory", "points") => Some(ScriptLang::PlainText),

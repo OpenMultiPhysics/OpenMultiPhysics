@@ -336,13 +336,7 @@ pub fn litz_wire_ac_resistance(spec: &LitzWindingSpec, freq_hz: f64) -> LitzAcRe
     let h_eff = 0.5 * PI.sqrt() * spec.strand_diameter_m.max(1e-9);
     let delta = (h_eff / skin_depth_m) * spec.porosity.clamp(0.05, 1.0).sqrt();
     let f_r = dowell_ac_resistance_factor(delta, m_eff);
-    LitzAcResistanceResult {
-        skin_depth_m,
-        delta,
-        m_eff,
-        f_r,
-        r_ac_ohm: f_r * spec.r_dc_ohm,
-    }
+    LitzAcResistanceResult { skin_depth_m, delta, m_eff, f_r, r_ac_ohm: f_r * spec.r_dc_ohm }
 }
 
 // =================================================================================================
@@ -383,12 +377,7 @@ pub fn mf_transformer_core_loss(
     alpha: f64,
     beta: f64,
 ) -> Result<MfCoreLossResult, String> {
-    if !(v_primary_v > 0.0
-        && n_turns_primary > 0
-        && core_area_m2 > 0.0
-        && core_volume_m3 > 0.0
-        && freq_hz > 0.0)
-    {
+    if !(v_primary_v > 0.0 && n_turns_primary > 0 && core_area_m2 > 0.0 && core_volume_m3 > 0.0 && freq_hz > 0.0) {
         return Err("transformer core geometry, voltage, turns, and frequency must be positive".into());
     }
     let d = duty_eff.clamp(0.05, 0.5);

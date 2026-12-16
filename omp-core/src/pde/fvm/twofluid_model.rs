@@ -17,14 +17,19 @@
 //! analytic drift-flux hold-up and the thermal-equilibrium quality), and axial profile curves.
 
 use super::linalg::SolverControl;
-use super::mesh::{graded, structured_2d, Mesh, V3};
-use super::multiphase::{drift_flux_holdup, BoilingSettings, BubbleSize, Drag, HeatedRegion, HeatedWall, Phase, TfBc, TwoFluid, TwoFluidSettings};
+use super::mesh::{Mesh, V3, graded, structured_2d};
+use super::multiphase::{
+    BoilingSettings, BubbleSize, Drag, HeatedRegion, HeatedWall, Phase, TfBc, TwoFluid, TwoFluidSettings,
+    drift_flux_holdup,
+};
+use super::params::FvmTwoFluid2dParams;
 use super::wall_boiling::{BoilingFluid, RpiParams};
-use crate::assemble::P;
-use crate::library::{boolean, choice, int, interface, num, vec3, Cat, CompDef, Dim, Domain, ParamDef, Side};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
+use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
+use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::{Issue, analysis_map};
+use crate::validate::analysis_map;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const KIND: &str = "fvm_twofluid_2d";
@@ -33,10 +38,6 @@ pub const SIDES: &[&str] = &["Free slip", "No slip (liquid), free slip (disperse
 pub const DRAGS: &[&str] = &["Schiller-Naumann", "Stokes"];
 pub const HEATED: &[&str] = &["None", "Left", "Right", "Both"];
 pub const BUBBLE: &[&str] = &["Fixed (dispersed-phase diameter)", "From the subcooling (Kurul-Podowski)"];
-const COLUMN: &[&str] = &["Bubble column"];
-const TUBE: &[&str] = &["Heated tube (area-averaged)"];
-const TRUE: &[&str] = &["true"];
-const SUBCOOL: &[&str] = &["From the subcooling (Kurul-Podowski)"];
 /// Largest number of cells.
 const MAX_CELLS: usize = 50_000;
 
@@ -52,72 +53,6 @@ pub fn only(p: &Project) -> bool {
 
 /// Library definition.
 pub fn defs() -> Vec<CompDef> {
-    let g_dom = "Domain";
-    let g_ph = "Phases";
-    let g_bc = "Boundary conditions";
-    let g_boil = "Boiling (RPI wall boiling)";
-    let g_sol = "Solver";
-    let params: Vec<ParamDef> = vec![
-        choice("shape", "Geometry", g_dom, SHAPES, "Bubble column").help(
-            "Bubble column: vertical rectangle of width W and height H (y up), both phases enter at the bottom, pressure outlet at the top. \
-             Heated tube (area-averaged): one column of cells along the axis of a vertical tube of diameter D and heated length L (a 1D two-fluid \
-             model); the wall heat flux enters each cell through the wetted perimeter.",
-        ),
-        num("width", "Width W", g_dom, "m", 0.1).when("shape", COLUMN).help("Horizontal width W of the 2D vertical bubble column (hydraulic diameter D_h = 2W) [m]."),
-        num("height", "Height H", g_dom, "m", 1.0).when("shape", COLUMN).help("Vertical height H of the bubble column from the bottom inlet to the top pressure outlet [m]."),
-        int("nx", "Cells across", g_dom, 2).when("shape", COLUMN).help("Number of finite-volume cells across the column width W."),
-        int("ny", "Cells along the height", g_dom, 40).when("shape", COLUMN).help("Number of finite-volume cells along the vertical column height H."),
-        num("depth", "Out-of-plane depth", g_dom, "m", 0.1).when("shape", COLUMN).help("Flows are per depth × depth."),
-        num("tube_d", "Tube diameter D", g_dom, "m", 0.0154).when("shape", TUBE).help("Inner diameter D of the vertical heated tube; sets wetted perimeter-to-area ratio 4/D and hydraulic diameter [m]."),
-        num("tube_l", "Heated length L", g_dom, "m", 2.0).when("shape", TUBE).help("Vertical heated length L of the 1D area-averaged boiling tube [m]."),
-        int("n_axial", "Cells along the tube", g_dom, 100).when("shape", TUBE).help("Number of axial finite-volume cells along the heated tube length L (at least 4)."),
-        num("rho_c", "Liquid density ρ_c", g_ph, "kg/m³", 998.0).help("Constant mass density of the continuous liquid phase [kg/m³]."),
-        num("mu_c", "Liquid viscosity μ_c", g_ph, "Pa·s", 1.0e-3).help("Dynamic viscosity of the continuous liquid phase, used in viscous stresses, drag Reynolds number, and Prandtl number [Pa·s]."),
-        num("rho_d", "Dispersed-phase density ρ_d", g_ph, "kg/m³", 1.2).help("Boiling: the saturated vapour density."),
-        num("mu_d", "Dispersed-phase viscosity μ_d", g_ph, "Pa·s", 1.8e-5).help("Dynamic viscosity of the dispersed phase (bubbles, droplets, or particles) [Pa·s]."),
-        num("d_b", "Dispersed-phase diameter d", g_ph, "m", 2e-3).help("Bubble / drop / particle diameter (boiling with the subcooling model: not used)."),
-        choice("drag", "Drag law", g_ph, DRAGS, "Schiller-Naumann").help(
-            "Schiller-Naumann: C_D = 24/Re (1 + 0.15 Re^0.687), 0.44 above Re = 1000; interfacial area 6 α_d α_c / d. Stokes: C_D = 24/Re.",
-        ),
-        vec3("gravity", "Gravity (model plane)", g_ph, "m/s²", [0.0, -9.81, 0.0]).help("Along the column / tube axis (y) for both geometries."),
-        num("j_c", "Liquid superficial velocity j_c", g_bc, "m/s", 0.1).when("shape", COLUMN).help("Inlet volume flow of the liquid per inlet area."),
-        num("j_d", "Dispersed superficial velocity j_d", g_bc, "m/s", 0.02).when("shape", COLUMN).help("Inlet volumetric flux of the dispersed phase per unit total inlet area (phase velocity is j_d / α_in) [m/s]."),
-        num("alpha_in", "Inlet dispersed volume fraction", g_bc, "-", 0.1).when("shape", COLUMN).help("The inlet phase velocities are j_d/α and j_c/(1 − α)."),
-        num("g_mass", "Mass flux G", g_bc, "kg/(m²·s)", 900.0).when("shape", TUBE).help("Liquid enters at G/ρ_c, without vapour."),
-        choice("side", "Side walls", g_bc, SIDES, "Free slip").when("shape", COLUMN).help("Momentum boundary condition on the vertical column walls: Free slip (symmetry) or No slip for liquid with free slip for bubbles."),
-        num("p_out", "Outlet pressure", g_bc, "Pa", 0.0).help("Fixed static pressure prescribed at the top outlet boundary [Pa]."),
-        boolean("boiling", "Subcooled boiling (energy equation)", g_boil, false).help(
-            "Liquid energy equation with the vapour at saturation, RPI wall boiling on the heated walls (Kurul-Podowski: Tolubinsky-Kostanchuk \
-             departure diameter, Cole frequency, Lemmert-Chawla site density, Del Valle-Kenning area of influence) and Ranz-Marshall bulk \
-             condensation. The dispersed phase is the vapour: its density must be the saturated vapour density.",
-        ),
-        choice("heated", "Heated side walls", g_boil, HEATED, "Both").when("shape", COLUMN).when("boiling", TRUE).help("Selects which vertical walls of the bubble column receive the prescribed wall heat flux q_wall for RPI boiling."),
-        num("t_sat", "Saturation temperature", g_boil, "K", 373.12).when("boiling", TRUE).help("Liquid-vapour saturation temperature T_sat at the operating pressure (vapour is held at T_sat) [K]."),
-        num("h_lv", "Latent heat h_lv", g_boil, "J/kg", 2.257e6).when("boiling", TRUE).help("Latent heat of vaporization h_lv used in RPI evaporation rate and Ranz-Marshall bulk condensation [J/kg]."),
-        num("cp_l", "Liquid specific heat c_p", g_boil, "J/(kg·K)", 4216.0).when("boiling", TRUE).help(
-            "Constant c_p: for large subcoolings choose (h_f − h_in)/(T_sat − T_in), so that saturation is reached where the enthalpy reaches h_f.",
-        ),
-        num("k_l", "Liquid conductivity k_l", g_boil, "W/(m·K)", 0.68).when("boiling", TRUE).help("Liquid thermal conductivity k_l used in energy diffusion, Dittus-Boelter h_c, RPI quenching, and Ranz-Marshall Nusselt number [W/(m·K)]."),
-        num("t_in", "Inlet / initial liquid temperature", g_boil, "K", 363.15).when("boiling", TRUE).help("Temperature of subcooled liquid entering at the bottom inlet and initial uniform liquid temperature [K]."),
-        num("q_wall", "Wall heat flux", g_boil, "W/m²", 1.0e5).when("boiling", TRUE).help("Uniform heat flux applied to the heated tube perimeter or selected column side walls, partitioned by the RPI model [W/m²]."),
-        num("h_c", "Single-phase heat transfer coefficient", g_boil, "W/(m²·K)", 0.0).when("boiling", TRUE).help(
-            "Liquid convection coefficient of the RPI partition. 0: Dittus-Boelter, 0.023 Re^0.8 Pr^0.4 k/D_h with the liquid inlet flow \
-             (D_h = D for the tube, 2W for the column).",
-        ),
-        choice("bubble", "Bubble diameter", g_boil, BUBBLE, "From the subcooling (Kurul-Podowski)").when("boiling", TRUE).help("Bubble diameter closure for drag and condensation: fixed diameter d_b, or linear Kurul-Podowski interpolation with local liquid subcooling."),
-        num("d_min", "Bubble diameter at 13.5 K subcooling", g_boil, "m", 1.5e-4).when("bubble", SUBCOOL).help("Minimum bulk bubble diameter in the Kurul-Podowski subcooling correlation, reached at ΔT_sub ≥ 13.5 K [m]."),
-        num("d_max", "Bubble diameter at saturation", g_boil, "m", 1.0e-3).when("bubble", SUBCOOL).help("Maximum bulk bubble diameter in the Kurul-Podowski correlation at zero liquid subcooling (T_l ≥ T_sat) [m]."),
-        boolean("condensation", "Bulk condensation (Ranz-Marshall)", g_boil, true).when("boiling", TRUE).help("Enables interfacial condensation of saturated vapour bubbles into subcooled bulk liquid using the Ranz-Marshall Nusselt correlation."),
-        num("rpi_d_ref", "RPI departure diameter reference", g_boil, "m", 0.6e-3).when("boiling", TRUE).help("Tolubinsky-Kostanchuk d_w = d_ref exp(−ΔT_sub/ΔT_ref) ≤ d_max."),
-        num("rpi_dt_ref", "RPI departure reference subcooling", g_boil, "K", 45.0).when("boiling", TRUE).help("Reference subcooling scale ΔT_ref in the Tolubinsky-Kostanchuk bubble departure diameter correlation [K]."),
-        num("rpi_dw_max", "RPI maximum departure diameter", g_boil, "m", 1.4e-3).when("boiling", TRUE).help("Upper cap d_max on the Tolubinsky-Kostanchuk bubble departure diameter d_w [m]."),
-        num("rpi_lc_m", "Lemmert-Chawla factor m", g_boil, "1/(m·K)", 210.0).when("boiling", TRUE).help("Site density N_w = (m ΔT_sup)^n [1/m²]."),
-        num("rpi_lc_n", "Lemmert-Chawla exponent n", g_boil, "-", 1.805).when("boiling", TRUE).help("Exponent n in the Lemmert-Chawla active nucleation site density correlation N_w = (m ΔT_sup)^n [-]."),
-        num("rpi_wait", "RPI waiting time factor", g_boil, "-", 0.8).when("boiling", TRUE).help("Waiting time t_w = factor / f."),
-        num("alpha_res", "Residual volume fraction", g_sol, "-", 1e-6).help("Minimum phase volume-fraction threshold below which phase momentum diagonal regularization prevents division by zero, in [1e-12, 1e-2] [-]."),
-        int("n_outer", "Outer iterations per step", g_sol, 1).help("Number of phase-coupled SIMPLE outer iterations performed per time step (clamped to [1, 20]; increase for tighter pressure-velocity-void coupling)."),
-        boolean("upwind", "First-order upwind convection", g_sol, true).help("Off: linear upwind (2nd order) for the momentum and energy equations."),
-    ];
     vec![CompDef {
         kind: KIND,
         name: "Two-phase flow 2D (Euler-Euler, finite volume)",
@@ -135,7 +70,7 @@ pub fn defs() -> Vec<CompDef> {
             interface("fluid", Domain::Fluid, false, Side::Left),
             interface("thermal", Domain::Heat, false, Side::Bottom),
         ],
-        params,
+        params: FvmTwoFluid2dParams::param_defs(),
     }]
 }
 
@@ -174,28 +109,22 @@ fn fail(name: &str, msg: impl std::fmt::Display) -> String {
     format!("{name}: {msg}")
 }
 
-fn pos(p: &P, key: &str) -> Result<f64, String> {
-    let v = p.num(key)?;
+fn check_pos(name: &str, key: &str, v: f64) -> Result<f64, String> {
     if !(v > 0.0 && v.is_finite()) {
-        return Err(fail(&p.comp.name, format!("'{key}' must be positive (got {v})")));
+        return Err(fail(name, format!("'{key}' must be positive (got {v})")));
     }
     Ok(v)
 }
 
 fn setup(p: &P) -> Result<Setup, String> {
     let name = p.comp.name.clone();
-    let tube = p.choice("shape") == SHAPES[1];
+    let tp = FvmTwoFluid2dParams::try_read(p)?;
+    let tube = tp.shape == SHAPES[1];
     let e = 1e-9;
-    let connected_cfd = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["fluid"],
-        &["cfd_domain"],
-    )
-    .into_iter()
-    .next();
+    let connected_cfd =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["fluid"], &["cfd_domain"]).into_iter().next();
     let (mesh, d_h, tube_l_eff): (Mesh, f64, f64) = if tube {
-        let (mut d, mut l) = (pos(p, "tube_d")?, pos(p, "tube_l")?);
+        let (mut d, mut l) = (check_pos(&name, "tube_d", tp.tube_d)?, check_pos(&name, "tube_l", tp.tube_l)?);
         if let Some(dom) = connected_cfd {
             if let Some((r_cyl, l_cyl)) = analysis_map::part_cylinder_dims(p.project, p.case, dom) {
                 if !analysis_map::is_param_driven(p.comp, "tube_d") && r_cyl > 5e-6 {
@@ -213,18 +142,29 @@ fn setup(p: &P) -> Result<Setup, String> {
                 }
             }
         }
-        let n = p.int("n_axial")?.max(4) as usize;
+        let n = tp.n_axial.max(4) as usize;
         if n > MAX_CELLS {
             return Err(fail(&name, format!("{n} cells (limit {MAX_CELLS})")));
         }
         // Extrude with area-equivalent depth π·d/4 so cross-sectional area = π·d²/4 and
         // channel heated area Σ V_cell·(4/d) = π·d·l matches the cylindrical tube wall.
         let m = structured_2d(&graded(1, d, 1.0), &graded(n, l, 1.0), 0.25 * std::f64::consts::PI * d, &|_, _| true)
-            .build(&move |c: V3, _n: V3| if c[1] < e * l { "inlet".into() } else if c[1] > l * (1.0 - e) { "outlet".into() } else { "side".into() }, &[])
+            .build(
+                &move |c: V3, _n: V3| {
+                    if c[1] < e * l {
+                        "inlet".into()
+                    } else if c[1] > l * (1.0 - e) {
+                        "outlet".into()
+                    } else {
+                        "side".into()
+                    }
+                },
+                &[],
+            )
             .map_err(|er| fail(&name, er))?;
         (m, d, l)
     } else {
-        let (mut w, mut h) = (pos(p, "width")?, pos(p, "height")?);
+        let (mut w, mut h) = (check_pos(&name, "width", tp.width)?, check_pos(&name, "height", tp.height)?);
         if let Some(dom) = connected_cfd
             && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
         {
@@ -235,61 +175,62 @@ fn setup(p: &P) -> Result<Setup, String> {
                 h = by;
             }
         }
-        let (nx, ny) = (p.int("nx")?.max(1) as usize, p.int("ny")?.max(2) as usize);
+        let (nx, ny) = (tp.nx.max(1) as usize, tp.ny.max(2) as usize);
         if nx * ny > MAX_CELLS {
             return Err(fail(&name, format!("{} cells (limit {MAX_CELLS})", nx * ny)));
         }
-        let m = structured_2d(&graded(nx, w, 1.0), &graded(ny, h, 1.0), pos(p, "depth")?, &|_, _| true)
-            .build(
-                &move |c: V3, _n: V3| {
-                    if c[1] < e * h {
-                        "inlet".into()
-                    } else if c[1] > h * (1.0 - e) {
-                        "outlet".into()
-                    } else if c[0] < 0.5 * w {
-                        "left".into()
-                    } else {
-                        "right".into()
-                    }
-                },
-                &[],
-            )
-            .map_err(|er| fail(&name, er))?;
+        let m =
+            structured_2d(&graded(nx, w, 1.0), &graded(ny, h, 1.0), check_pos(&name, "depth", tp.depth)?, &|_, _| true)
+                .build(
+                    &move |c: V3, _n: V3| {
+                        if c[1] < e * h {
+                            "inlet".into()
+                        } else if c[1] > h * (1.0 - e) {
+                            "outlet".into()
+                        } else if c[0] < 0.5 * w {
+                            "left".into()
+                        } else {
+                            "right".into()
+                        }
+                    },
+                    &[],
+                )
+                .map_err(|er| fail(&name, er))?;
         (m, 2.0 * w, h)
     };
-    let boiling = p.boolean("boiling");
-    let cont = Phase { rho: pos(p, "rho_c")?, mu: pos(p, "mu_c")? };
-    let disp = Phase { rho: pos(p, "rho_d")?, mu: pos(p, "mu_d")? };
-    let g = p.vec3("gravity")?;
+    let boiling = tp.boiling;
+    let cont = Phase { rho: check_pos(&name, "rho_c", tp.rho_c)?, mu: check_pos(&name, "mu_c", tp.mu_c)? };
+    let disp = Phase { rho: check_pos(&name, "rho_d", tp.rho_d)?, mu: check_pos(&name, "mu_d", tp.mu_d)? };
+    let g = tp.gravity;
     let set = TwoFluidSettings {
         cont,
         disp,
-        diameter: pos(p, "d_b")?,
-        drag: if p.choice("drag") == DRAGS[1] { Drag::Stokes } else { Drag::SchillerNaumann },
+        diameter: check_pos(&name, "d_b", tp.d_b)?,
+        drag: if tp.drag == DRAGS[1] { Drag::Stokes } else { Drag::SchillerNaumann },
         gravity: [g[0], g[1], 0.0],
-        scheme: if p.boolean("upwind") { super::ops::ConvScheme::Upwind } else { super::ops::ConvScheme::LinearUpwind },
-        alpha_residual: p.num("alpha_res")?.clamp(1e-12, 1e-2),
-        n_outer: p.int("n_outer")?.clamp(1, 20) as usize,
+        scheme: if tp.upwind { super::ops::ConvScheme::Upwind } else { super::ops::ConvScheme::LinearUpwind },
+        alpha_residual: tp.alpha_res.clamp(1e-12, 1e-2),
+        n_outer: tp.n_outer.clamp(1, 20) as usize,
         p_ctrl: SolverControl { tol: 1e-13, rel_tol: 0.0, max_iter: 5000 },
         u_ctrl: SolverControl { tol: 1e-13, rel_tol: 0.0, max_iter: 1000 },
         nut_c: None,
     };
-    let p_out = p.num("p_out")?;
+    let p_out = tp.p_out;
     let (a_in, u_c, u_d) = if tube {
-        let u = pos(p, "g_mass")? / cont.rho;
+        let u = check_pos(&name, "g_mass", tp.g_mass)? / cont.rho;
         (0.0, u, u)
     } else {
-        let a = p.num("alpha_in")?;
+        let a = tp.alpha_in;
         if !(0.0..1.0).contains(&a) {
             return Err(fail(&name, "the inlet volume fraction must lie in [0, 1)"));
         }
-        let (jc, jd) = (p.num("j_c")?, p.num("j_d")?);
+        let (jc, jd) = (tp.j_c, tp.j_d);
         if a == 0.0 && jd != 0.0 {
             return Err(fail(&name, "a dispersed superficial velocity needs an inlet volume fraction above 0"));
         }
         (a, jc / (1.0 - a), if a > 0.0 { jd / a } else { jc })
     };
-    let no_slip = !tube && p.choice("side") == SIDES[1];
+    let no_slip = !tube && tp.side == SIDES[1];
     let bc: Vec<TfBc> = mesh
         .patches
         .iter()
@@ -310,7 +251,7 @@ fn setup(p: &P) -> Result<Setup, String> {
     let heated_patches: Vec<usize> = if tube || !boiling {
         vec![]
     } else {
-        let which = p.choice("heated");
+        let which = tp.heated.as_str();
         let mut v = vec![];
         if which == "Left" || which == "Both" {
             v.extend(mesh.patch("left"));
@@ -324,15 +265,17 @@ fn setup(p: &P) -> Result<Setup, String> {
     let mut axial: Vec<usize> = (0..mesh.n_cells()).collect();
     axial.sort_by(|&a, &b| mesh.cell_center[a][1].total_cmp(&mesh.cell_center[b][1]));
     let a0 = if tube { 0.0 } else { 1e-8 };
-    let mut tf = TwoFluid::new(mesh, set, bc, a0, [0.0, u_c * (1.0 - a_in), 0.0], [0.0, u_c * (1.0 - a_in), 0.0]).map_err(|er| fail(&name, er))?;
+    let mut tf = TwoFluid::new(mesh, set, bc, a0, [0.0, u_c * (1.0 - a_in), 0.0], [0.0, u_c * (1.0 - a_in), 0.0])
+        .map_err(|er| fail(&name, er))?;
     let mut analytic_holdup = None;
     if !tube && !boiling && a_in > 0.0 {
         let ur = tf.set.terminal_slip();
-        analytic_holdup = Some((drift_flux_holdup(p.num("j_c")?, p.num("j_d")?, ur), ur));
+        analytic_holdup = Some((drift_flux_holdup(tp.j_c, tp.j_d, ur), ur));
     }
     let mut boil = None;
     if boiling {
-        let (t_sat, mut t_in, mut q_w) = (pos(p, "t_sat")?, pos(p, "t_in")?, p.num("q_wall")?);
+        let (t_sat, mut t_in, mut q_w) =
+            (check_pos(&name, "t_sat", tp.t_sat)?, check_pos(&name, "t_in", tp.t_in)?, tp.q_wall);
         let th_bcs = analysis_map::connected_by_kinds(
             p.project,
             p.comp.id,
@@ -340,20 +283,14 @@ fn setup(p: &P) -> Result<Setup, String> {
             &["th_temperature", "th_heat_source", "temperature_bc", "heat_flux_bc"],
         );
         if !analysis_map::is_param_driven(p.comp, "t_in")
-            && let Some(tv) = th_bcs
-                .iter()
-                .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+            && let Some(tv) = th_bcs.iter().find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
         {
             t_in = tv;
         }
         let heated_area: f64 = if tube {
             std::f64::consts::PI * d_h * tube_l_eff
         } else {
-            heated_patches
-                .iter()
-                .flat_map(|&pi| tf.mesh.patches[pi].faces())
-                .map(|f| tf.mesh.mag_sf[f])
-                .sum()
+            heated_patches.iter().flat_map(|&pi| tf.mesh.patches[pi].faces()).map(|f| tf.mesh.mag_sf[f]).sum()
         };
         if !analysis_map::is_param_driven(p.comp, "q_wall")
             && let Some(qv) = th_bcs.iter().find_map(|c| match c.kind.as_str() {
@@ -365,34 +302,50 @@ fn setup(p: &P) -> Result<Setup, String> {
         {
             q_w = qv;
         }
-        let fluid = BoilingFluid { t_sat, rho_l: cont.rho, rho_v: disp.rho, h_lv: pos(p, "h_lv")?, cp_l: pos(p, "cp_l")?, k_l: pos(p, "k_l")?, g: (g[0] * g[0] + g[1] * g[1]).sqrt() };
-        let mut h_c = p.num("h_c")?;
-        let g_liq = if tube { pos(p, "g_mass")? } else { cont.rho * p.num("j_c")?.abs() };
+        let fluid = BoilingFluid {
+            t_sat,
+            rho_l: cont.rho,
+            rho_v: disp.rho,
+            h_lv: check_pos(&name, "h_lv", tp.h_lv)?,
+            cp_l: check_pos(&name, "cp_l", tp.cp_l)?,
+            k_l: check_pos(&name, "k_l", tp.k_l)?,
+            g: (g[0] * g[0] + g[1] * g[1]).sqrt(),
+        };
+        let mut h_c = tp.h_c;
+        let g_liq = if tube { check_pos(&name, "g_mass", tp.g_mass)? } else { cont.rho * tp.j_c.abs() };
         if h_c <= 0.0 {
             let re = g_liq * d_h / cont.mu;
             let pr = cont.mu * fluid.cp_l / fluid.k_l;
             h_c = 0.023 * re.max(1.0).powf(0.8) * pr.powf(0.4) * fluid.k_l / d_h;
         }
         let rpi = RpiParams {
-            d_ref: pos(p, "rpi_d_ref")?,
-            dt_ref: pos(p, "rpi_dt_ref")?,
-            d_max: pos(p, "rpi_dw_max")?,
-            lc_m: pos(p, "rpi_lc_m")?,
-            lc_n: pos(p, "rpi_lc_n")?,
+            d_ref: check_pos(&name, "rpi_d_ref", tp.rpi_d_ref)?,
+            dt_ref: check_pos(&name, "rpi_dt_ref", tp.rpi_dt_ref)?,
+            d_max: check_pos(&name, "rpi_dw_max", tp.rpi_dw_max)?,
+            lc_m: check_pos(&name, "rpi_lc_m", tp.rpi_lc_m)?,
+            lc_n: check_pos(&name, "rpi_lc_n", tp.rpi_lc_n)?,
             area_k: None,
-            wait_factor: pos(p, "rpi_wait")?,
+            wait_factor: check_pos(&name, "rpi_wait", tp.rpi_wait)?,
         };
         let walls: Vec<HeatedWall> = if tube {
             vec![HeatedWall { region: HeatedRegion::Channel { perimeter_over_area: 4.0 / d_h }, q_w, h_c }]
         } else {
             heated_patches.iter().map(|&pi| HeatedWall { region: HeatedRegion::Patch(pi), q_w, h_c }).collect()
         };
-        let bubble = if p.choice("bubble") == BUBBLE[1] {
-            BubbleSize::Subcooling { d_min: pos(p, "d_min")?, d_max: pos(p, "d_max")?, dt_max: 13.5 }
+        let bubble = if tp.bubble == BUBBLE[1] {
+            BubbleSize::Subcooling {
+                d_min: check_pos(&name, "d_min", tp.d_min)?,
+                d_max: check_pos(&name, "d_max", tp.d_max)?,
+                dt_max: 13.5,
+            }
         } else {
             BubbleSize::Fixed
         };
-        tf.enable_boiling(BoilingSettings { fluid, rpi, bubble, condensation: p.boolean("condensation"), t_inlet: t_in, pr_t: 0.9, walls }, t_in).map_err(|er| fail(&name, er))?;
+        tf.enable_boiling(
+            BoilingSettings { fluid, rpi, bubble, condensation: tp.condensation, t_inlet: t_in, pr_t: 0.9, walls },
+            t_in,
+        )
+        .map_err(|er| fail(&name, er))?;
         boil = Some((t_sat, t_in, g_liq, h_c));
     }
     Ok(Setup { name, tube, tf, d_h, axial, inlet, outlet, analytic_holdup, boil })
@@ -433,7 +386,8 @@ fn channel_values(s: &Setup, sum_err: f64, dt: f64) -> Vec<f64> {
     let ytop = m.cell_center[top][1];
     let ybot = m.cell_center[s.axial[0]][1];
     let upper: Vec<usize> = s.axial.iter().copied().filter(|&c| m.cell_center[c][1] > 0.5 * (ytop + ybot)).collect();
-    let hold = upper.iter().map(|&c| tf.alpha[1][c] * m.cell_volume[c]).sum::<f64>() / upper.iter().map(|&c| m.cell_volume[c]).sum::<f64>().max(1e-300);
+    let hold = upper.iter().map(|&c| tf.alpha[1][c] * m.cell_volume[c]).sum::<f64>()
+        / upper.iter().map(|&c| m.cell_volume[c]).sum::<f64>().max(1e-300);
     let (qd, qc) = (tf.patch_phase_flow(s.outlet, 1), tf.patch_phase_flow(s.outlet, 0));
     let a_out_cells: f64 = {
         let cells: Vec<usize> = m.patches[s.outlet].faces().map(|f| m.owner[f]).collect();
@@ -461,16 +415,42 @@ fn metric(res: &mut CaseResult, comp: &str, name: impl Into<String>, v: f64, uni
     res.metrics.push((comp.to_string(), name.into(), v, unit.to_string()));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn curve(res: &mut CaseResult, comp: &str, name: &str, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>) {
+fn curve(
+    res: &mut CaseResult,
+    comp: &str,
+    name: &str,
+    x_name: &str,
+    x_unit: &str,
+    unit: &str,
+    x: Vec<f64>,
+    y: Vec<f64>,
+) {
     if x.len() < 2 {
         return;
     }
-    res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y: false, domain: CurveDomain::Other });
+    res.curves.push(Curve {
+        comp: comp.into(),
+        name: name.into(),
+        x_name: x_name.into(),
+        x_unit: x_unit.into(),
+        unit: unit.into(),
+        x,
+        y,
+        log_x: false,
+        log_y: false,
+        domain: CurveDomain::Other,
+    });
 }
 
 /// Runs every two-fluid component of the project (Transient study).
-pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_twofluid(&c.kind)).collect();
     let st = &project.study;
     if st.kind != StudyKind::Transient {
@@ -506,7 +486,9 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
             if cancel.load(Ordering::Relaxed) {
                 return Err(crate::run::STOPPED.into());
             }
-            let e = s.tf.step(dt).map_err(|er| fail(&name, format!("t = {} s: {er} (reduce the time step)", crate::model::fmt_num(s.tf.time))))?;
+            let e = s.tf.step(dt).map_err(|er| {
+                fail(&name, format!("t = {} s: {er} (reduce the time step)", crate::model::fmt_num(s.tf.time)))
+            })?;
             sum_err = sum_err.max(e);
             if let Some(au) = s.tf.energy_audit()
                 && au.wall > 0.0
@@ -522,7 +504,10 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
                 }
             }
         }
-        log(format!("{name}: {nsteps} steps in {:.1} s; max |α_c + α_d − 1| = {sum_err:.1e}", t0.elapsed().as_secs_f64()));
+        log(format!(
+            "{name}: {nsteps} steps in {:.1} s; max |α_c + α_d − 1| = {sum_err:.1e}",
+            t0.elapsed().as_secs_f64()
+        ));
         if res.time.is_empty() {
             res.time = times.clone();
         }
@@ -559,33 +544,83 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, max_res: f64, log: &mut dyn Fn
             }
         }
     }
-    let avg = |f: &dyn Fn(usize) -> f64| -> Vec<f64> { groups.iter().map(|g| g.iter().map(|&c| f(c)).sum::<f64>() / g.len() as f64).collect() };
+    let avg = |f: &dyn Fn(usize) -> f64| -> Vec<f64> {
+        groups.iter().map(|g| g.iter().map(|&c| f(c)).sum::<f64>() / g.len() as f64).collect()
+    };
     curve(res, name, "dispersed volume fraction along y", "y", "m", "-", zs.clone(), avg(&|c| tf.alpha[1][c]));
-    curve(res, name, "slip velocity u_d − u_c along y", "y", "m", "m/s", zs.clone(), avg(&|c| tf.u[1][1][c] - tf.u[0][1][c]));
+    curve(
+        res,
+        name,
+        "slip velocity u_d − u_c along y",
+        "y",
+        "m",
+        "m/s",
+        zs.clone(),
+        avg(&|c| tf.u[1][1][c] - tf.u[0][1][c]),
+    );
     if let Some((ex, ur)) = s.analytic_holdup {
         let upper: Vec<usize> = s.axial[s.axial.len() / 2..].to_vec();
         let hold = upper.iter().map(|&c| tf.alpha[1][c]).sum::<f64>() / upper.len().max(1) as f64;
         metric(res, name, "terminal slip (single bubble)", ur, "m/s");
         metric(res, name, "drift-flux hold-up (analytic)", ex, "-");
         metric(res, name, "hold-up / drift-flux hold-up", hold / ex, "-");
-        log(format!("{name}: hold-up {hold:.6} (drift flux {ex:.6}, relative {:.2e}); terminal slip {ur:.5} m/s", hold / ex - 1.0));
+        log(format!(
+            "{name}: hold-up {hold:.6} (drift flux {ex:.6}, relative {:.2e}); terminal slip {ur:.5} m/s",
+            hold / ex - 1.0
+        ));
     }
     if let (Some((t_sat, t_in, g_liq, h_c)), Some(b)) = (s.boil, tf.boiling.as_ref()) {
         let fl = b.set.fluid;
-        curve(res, name, "liquid subcooling T_sat − T_l along y", "y", "m", "K", zs.clone(), avg(&|c| t_sat - tf.t_l[c]));
+        curve(
+            res,
+            name,
+            "liquid subcooling T_sat − T_l along y",
+            "y",
+            "m",
+            "K",
+            zs.clone(),
+            avg(&|c| t_sat - tf.t_l[c]),
+        );
         curve(res, name, "bubble diameter along y", "y", "m", "m", zs.clone(), avg(&|c| tf.d_bubble[c]));
         // wall superheat and evaporative fraction of the sites, by cell height
-        let mut wsites: Vec<(f64, f64, f64)> = b.sites.iter().map(|w| (m.cell_center[w.cell][1], w.part.t_wall - t_sat, w.part.q_evap / w.part.total().max(1e-300))).collect();
+        let mut wsites: Vec<(f64, f64, f64)> = b
+            .sites
+            .iter()
+            .map(|w| (m.cell_center[w.cell][1], w.part.t_wall - t_sat, w.part.q_evap / w.part.total().max(1e-300)))
+            .collect();
         wsites.sort_by(|a, c| a.0.total_cmp(&c.0));
         if !wsites.is_empty() {
-            curve(res, name, "wall superheat T_w − T_sat along y", "y", "m", "K", wsites.iter().map(|w| w.0).collect(), wsites.iter().map(|w| w.1).collect());
-            curve(res, name, "evaporative fraction q_e/q_w along y", "y", "m", "-", wsites.iter().map(|w| w.0).collect(), wsites.iter().map(|w| w.2).collect());
+            curve(
+                res,
+                name,
+                "wall superheat T_w − T_sat along y",
+                "y",
+                "m",
+                "K",
+                wsites.iter().map(|w| w.0).collect(),
+                wsites.iter().map(|w| w.1).collect(),
+            );
+            curve(
+                res,
+                name,
+                "evaporative fraction q_e/q_w along y",
+                "y",
+                "m",
+                "-",
+                wsites.iter().map(|w| w.0).collect(),
+                wsites.iter().map(|w| w.2).collect(),
+            );
         }
         metric(res, name, "single-phase heat transfer coefficient h_c", h_c, "W/(m²·K)");
         metric(res, name, "energy balance residual max (relative to the wall heat)", max_res, "-");
         let au = tf.energy_audit().unwrap_or_default();
         // thermodynamic equilibrium quality at the outlet: x_eq = (wall heat / mass flow − c_p (T_sat − T_in)) / h_lv
-        let mdot = g_liq * if s.tube { std::f64::consts::PI * s.d_h * s.d_h / 4.0 } else { m.patches[s.inlet].faces().map(|f| m.mag_sf[f]).sum::<f64>() };
+        let mdot = g_liq
+            * if s.tube {
+                std::f64::consts::PI * s.d_h * s.d_h / 4.0
+            } else {
+                m.patches[s.inlet].faces().map(|f| m.mag_sf[f]).sum::<f64>()
+            };
         if mdot > 0.0 {
             let x_eq = (au.wall / mdot - fl.cp_l * (t_sat - t_in)) / fl.h_lv;
             metric(res, name, "thermodynamic equilibrium quality at the outlet", x_eq, "-");
@@ -611,8 +646,12 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     if comps.is_empty() {
         return;
     }
-    let err = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
-    let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
+    let err = |out: &mut Vec<Issue>, c: &Component, msg: String| {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg })
+    };
+    let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| {
+        out.push(Issue { error: false, comp: Some(c.id), conn: None, msg })
+    };
     if !only(project) {
         for &c in &comps {
             err(out, c, "Two-phase flow 2D must either run standalone or have all other model components wired to it on the model map".into());
@@ -638,7 +677,11 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             }
         }
         if tube && !p.boolean("boiling") {
-            warn(out, c, "the heated tube without boiling is single-phase liquid flow (switch on 'Subcooled boiling')".into());
+            warn(
+                out,
+                c,
+                "the heated tube without boiling is single-phase liquid flow (switch on 'Subcooled boiling')".into(),
+            );
         }
         if p.boolean("boiling") {
             for k in ["t_sat", "h_lv", "cp_l", "k_l", "t_in"] {
@@ -658,7 +701,11 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         }
         // time step: phase Courant number with the inlet velocities
         let st = &project.study;
-        let (len, n) = if tube { (p.num("tube_l").unwrap_or(1.0), p.int("n_axial").unwrap_or(1).max(1)) } else { (p.num("height").unwrap_or(1.0), p.int("ny").unwrap_or(1).max(1)) };
+        let (len, n) = if tube {
+            (p.num("tube_l").unwrap_or(1.0), p.int("n_axial").unwrap_or(1).max(1))
+        } else {
+            (p.num("height").unwrap_or(1.0), p.int("ny").unwrap_or(1).max(1))
+        };
         let dy = len / n as f64;
         let u = if tube {
             p.num("g_mass").unwrap_or(0.0) / p.num("rho_c").unwrap_or(1.0).max(1e-300)
@@ -668,7 +715,15 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             (p.num("j_c").unwrap_or(0.0) / (1.0 - a)).abs().max(if a > 0.0 { (jd / a).abs() } else { 0.0 })
         };
         if st.dt > 0.0 && u > 0.0 && st.dt * u / dy > 0.8 {
-            warn(out, c, format!("time step {} s gives an inlet Courant number {:.2}: keep it below about 0.5 (volume fractions stay positive for Courant ≤ 1)", st.dt, st.dt * u / dy));
+            warn(
+                out,
+                c,
+                format!(
+                    "time step {} s gives an inlet Courant number {:.2}: keep it below about 0.5 (volume fractions stay positive for Courant ≤ 1)",
+                    st.dt,
+                    st.dt * u / dy
+                ),
+            );
         }
     }
 }

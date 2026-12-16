@@ -140,9 +140,21 @@ impl PlcValue {
 
     pub fn as_real(self) -> f64 {
         match self {
-            Self::Bool(b) => if b { 1.0 } else { 0.0 },
+            Self::Bool(b) => {
+                if b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             Self::Int(i) => i as f64,
-            Self::Real(r) => if r.is_finite() { r } else { 0.0 },
+            Self::Real(r) => {
+                if r.is_finite() {
+                    r
+                } else {
+                    0.0
+                }
+            }
         }
     }
 
@@ -198,11 +210,7 @@ impl IoBinding {
     pub fn omp_spec(&self) -> Option<String> {
         let comp = self.target_component.trim();
         let ch = self.target_channel.trim();
-        if comp.is_empty() || ch.is_empty() {
-            None
-        } else {
-            Some(format!("{comp} | {ch}"))
-        }
+        if comp.is_empty() || ch.is_empty() { None } else { Some(format!("{comp} | {ch}")) }
     }
 }
 
@@ -286,23 +294,10 @@ pub enum BinaryOp {
 pub enum Expr {
     Lit(PlcValue),
     Var(String),
-    FbField {
-        instance: String,
-        field: String,
-    },
-    Unary {
-        op: UnaryOp,
-        expr: Box<Expr>,
-    },
-    Binary {
-        op: BinaryOp,
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
-    },
-    FuncCall {
-        name: String,
-        args: Vec<Expr>,
-    },
+    FbField { instance: String, field: String },
+    Unary { op: UnaryOp, expr: Box<Expr> },
+    Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    FuncCall { name: String, args: Vec<Expr> },
 }
 
 /// Variable declaration in [`ProgramIr`].
@@ -457,11 +452,7 @@ impl PlcRuntime {
             safety_gate,
             scan_count: 0,
             overrun_count: 0,
-            last_trace: ScanTrace {
-                safety_ok: true,
-                active_sfc_step: -1,
-                ..ScanTrace::default()
-            },
+            last_trace: ScanTrace { safety_ok: true, active_sfc_step: -1, ..ScanTrace::default() },
             delay_queues: BTreeMap::new(),
         };
         rt.reset();
@@ -548,14 +539,7 @@ impl PlcRuntime {
         let mut active_sfc_step_name = String::new();
 
         let stmts = self.program.stmts.clone();
-        self.eval_block(
-            &stmts,
-            dt,
-            &mut rung_states,
-            &mut rung_mask,
-            &mut active_sfc_step,
-            &mut active_sfc_step_name,
-        );
+        self.eval_block(&stmts, dt, &mut rung_states, &mut rung_mask, &mut active_sfc_step, &mut active_sfc_step_name);
 
         // Evaluate aggregate safety status from SafetyRelay instances and explicit `safety_ok` tag.
         let mut safety_ok = true;
@@ -649,12 +633,7 @@ impl PlcRuntime {
             if !b.dir.is_output() {
                 continue;
             }
-            let plc_v = self
-                .output_image
-                .get(&b.tag)
-                .copied()
-                .map(PlcValue::as_real)
-                .unwrap_or(b.default_val);
+            let plc_v = self.output_image.get(&b.tag).copied().map(PlcValue::as_real).unwrap_or(b.default_val);
             out.insert(b.tag.clone(), b.scale * plc_v + b.offset);
         }
         out
@@ -681,9 +660,7 @@ impl PlcRuntime {
                     PlcType::Real => PlcValue::Real(fault.value.unwrap_or(1.0)),
                 },
                 FaultMode::StuckLow | FaultMode::OpenCircuit => PlcValue::zero(ty),
-                FaultMode::ForceValue => {
-                    PlcValue::from_f64_typed(ty, fault.value.unwrap_or(0.0), threshold)
-                }
+                FaultMode::ForceValue => PlcValue::from_f64_typed(ty, fault.value.unwrap_or(0.0), threshold),
                 FaultMode::Invert => match val {
                     PlcValue::Bool(b) => PlcValue::Bool(!b),
                     PlcValue::Int(i) => PlcValue::Int(-i),
@@ -696,11 +673,7 @@ impl PlcRuntime {
                     } else {
                         let q = self.delay_queues.entry(tag.to_string()).or_default();
                         q.push_back(val);
-                        if q.len() > n {
-                            q.pop_front().unwrap_or(val)
-                        } else {
-                            PlcValue::zero(ty)
-                        }
+                        if q.len() > n { q.pop_front().unwrap_or(val) } else { PlcValue::zero(ty) }
                     }
                 }
             };
@@ -734,10 +707,8 @@ impl PlcRuntime {
                     }
                 }
                 Stmt::CallFb { instance, kind, inputs } => {
-                    let evaled: Vec<(String, PlcValue)> = inputs
-                        .iter()
-                        .map(|(k, e)| (k.clone(), self.eval_expr(e)))
-                        .collect();
+                    let evaled: Vec<(String, PlcValue)> =
+                        inputs.iter().map(|(k, e)| (k.clone(), self.eval_expr(e))).collect();
                     if !self.fbs.contains_key(instance) {
                         if let Some(k) = kind {
                             if let Ok(fb) = FunctionBlock::from_kind(k) {
@@ -756,27 +727,13 @@ impl PlcRuntime {
                     let mut matched = false;
                     for (cond, body) in branches {
                         if self.eval_expr(cond).as_bool() {
-                            self.eval_block(
-                                body,
-                                dt_s,
-                                rung_states,
-                                rung_mask,
-                                active_sfc_step,
-                                active_sfc_step_name,
-                            );
+                            self.eval_block(body, dt_s, rung_states, rung_mask, active_sfc_step, active_sfc_step_name);
                             matched = true;
                             break;
                         }
                     }
                     if !matched {
-                        self.eval_block(
-                            else_body,
-                            dt_s,
-                            rung_states,
-                            rung_mask,
-                            active_sfc_step,
-                            active_sfc_step_name,
-                        );
+                        self.eval_block(else_body, dt_s, rung_states, rung_mask, active_sfc_step, active_sfc_step_name);
                     }
                 }
                 Stmt::Case { selector, arms, else_body } => {
@@ -784,27 +741,13 @@ impl PlcRuntime {
                     let mut matched = false;
                     for (labels, body) in arms {
                         if labels.contains(&sel) {
-                            self.eval_block(
-                                body,
-                                dt_s,
-                                rung_states,
-                                rung_mask,
-                                active_sfc_step,
-                                active_sfc_step_name,
-                            );
+                            self.eval_block(body, dt_s, rung_states, rung_mask, active_sfc_step, active_sfc_step_name);
                             matched = true;
                             break;
                         }
                     }
                     if !matched {
-                        self.eval_block(
-                            else_body,
-                            dt_s,
-                            rung_states,
-                            rung_mask,
-                            active_sfc_step,
-                            active_sfc_step_name,
-                        );
+                        self.eval_block(else_body, dt_s, rung_states, rung_mask, active_sfc_step, active_sfc_step_name);
                     }
                 }
                 Stmt::RungMark { index, label: _, power_expr } => {
@@ -834,11 +777,9 @@ impl PlcRuntime {
         match expr {
             Expr::Lit(v) => *v,
             Expr::Var(name) => self.vars.get(name).copied().unwrap_or(PlcValue::Bool(false)),
-            Expr::FbField { instance, field } => self
-                .fbs
-                .get(instance)
-                .and_then(|fb| fb.get_field(field))
-                .unwrap_or(PlcValue::Bool(false)),
+            Expr::FbField { instance, field } => {
+                self.fbs.get(instance).and_then(|fb| fb.get_field(field)).unwrap_or(PlcValue::Bool(false))
+            }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(expr);
                 match op {
@@ -870,19 +811,11 @@ impl PlcRuntime {
                     },
                     BinaryOp::Div => {
                         let d = b.as_real();
-                        if d.abs() <= 1e-15 {
-                            PlcValue::Real(0.0)
-                        } else {
-                            PlcValue::Real(a.as_real() / d)
-                        }
+                        if d.abs() <= 1e-15 { PlcValue::Real(0.0) } else { PlcValue::Real(a.as_real() / d) }
                     }
                     BinaryOp::Mod => {
                         let d = b.as_int();
-                        if d == 0 {
-                            PlcValue::Int(0)
-                        } else {
-                            PlcValue::Int(a.as_int() % d)
-                        }
+                        if d == 0 { PlcValue::Int(0) } else { PlcValue::Int(a.as_int() % d) }
                     }
                     BinaryOp::Eq => match (a, b) {
                         (PlcValue::Bool(x), PlcValue::Bool(y)) => PlcValue::Bool(x == y),
@@ -904,21 +837,13 @@ impl PlcRuntime {
                 let vals: Vec<PlcValue> = args.iter().map(|a| self.eval_expr(a)).collect();
                 match name.to_ascii_uppercase().as_str() {
                     "ABS" => PlcValue::Real(vals.first().copied().map_or(0.0, |v| v.as_real().abs())),
-                    "SQRT" => PlcValue::Real(
-                        vals.first().copied().map_or(0.0, |v| v.as_real().max(0.0).sqrt()),
-                    ),
+                    "SQRT" => PlcValue::Real(vals.first().copied().map_or(0.0, |v| v.as_real().max(0.0).sqrt())),
                     "MIN" => {
-                        let v = vals
-                            .iter()
-                            .map(|x| x.as_real())
-                            .fold(f64::INFINITY, f64::min);
+                        let v = vals.iter().map(|x| x.as_real()).fold(f64::INFINITY, f64::min);
                         PlcValue::Real(if v.is_finite() { v } else { 0.0 })
                     }
                     "MAX" => {
-                        let v = vals
-                            .iter()
-                            .map(|x| x.as_real())
-                            .fold(f64::NEG_INFINITY, f64::max);
+                        let v = vals.iter().map(|x| x.as_real()).fold(f64::NEG_INFINITY, f64::max);
                         PlcValue::Real(if v.is_finite() { v } else { 0.0 })
                     }
                     "LIMIT" => {
@@ -937,9 +862,7 @@ impl PlcRuntime {
                             vals.get(1).copied().unwrap_or(PlcValue::Real(0.0))
                         }
                     }
-                    "REAL_TO_INT" | "BOOL_TO_INT" => {
-                        PlcValue::Int(vals.first().copied().map_or(0, PlcValue::as_int))
-                    }
+                    "REAL_TO_INT" | "BOOL_TO_INT" => PlcValue::Int(vals.first().copied().map_or(0, PlcValue::as_int)),
                     "INT_TO_REAL" | "BOOL_TO_REAL" => {
                         PlcValue::Real(vals.first().copied().map_or(0.0, PlcValue::as_real))
                     }
@@ -968,10 +891,7 @@ mod tests {
             fb_decls: vec![],
             stmts: vec![Stmt::Assign {
                 target: "motor_cmd".into(),
-                expr: Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(Expr::Var("zone_2_pe".into())),
-                },
+                expr: Expr::Unary { op: UnaryOp::Not, expr: Box::new(Expr::Var("zone_2_pe".into())) },
             }],
             rung_labels: vec![],
             sfc_step_names: BTreeMap::new(),
@@ -1004,10 +924,9 @@ mod tests {
                 threshold: 0.5,
             },
         ];
-        let faults: Vec<FaultSpec> = serde_json::from_str(
-            r#"[{"tag": "zone_2_pe", "mode": "stuck_high", "t_start": 2.0, "t_end": 5.0}]"#,
-        )
-        .unwrap();
+        let faults: Vec<FaultSpec> =
+            serde_json::from_str(r#"[{"tag": "zone_2_pe", "mode": "stuck_high", "t_start": 2.0, "t_end": 5.0}]"#)
+                .unwrap();
         let mut rt = PlcRuntime::new(ir, bindings, faults, 0.01, 0.05, false).unwrap();
 
         let mut ext = BTreeMap::new();

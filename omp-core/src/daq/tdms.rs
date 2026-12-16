@@ -116,7 +116,11 @@ fn decode_value(t: u32, b: &[u8], be: bool) -> f64 {
             let mut sa = [0u8; 8];
             fa.copy_from_slice(&b[..8]);
             sa.copy_from_slice(&b[8..16]);
-            let (frac, secs) = if be { (u64::from_be_bytes(fa), i64::from_be_bytes(sa)) } else { (u64::from_le_bytes(fa), i64::from_le_bytes(sa)) };
+            let (frac, secs) = if be {
+                (u64::from_be_bytes(fa), i64::from_be_bytes(sa))
+            } else {
+                (u64::from_le_bytes(fa), i64::from_le_bytes(sa))
+            };
             secs as f64 + frac as f64 / 18_446_744_073_709_551_616.0
         }
         _ => f64::NAN,
@@ -239,7 +243,8 @@ fn read_index(r: &mut Rd, first: u32) -> Result<RawIndex, String> {
             let byte_off = r.u32()? as usize;
             let _bitmap = r.u32()?;
             let _scale_id = r.u32()?;
-            let (size, code) = daqmx_type(raw_type).ok_or_else(|| format!("unsupported DAQmx raw data type {raw_type}"))?;
+            let (size, code) =
+                daqmx_type(raw_type).ok_or_else(|| format!("unsupported DAQmx raw data type {raw_type}"))?;
             scalers.push(Scaler { code, size, offset: byte_off });
         }
         let n_widths = r.u32()? as usize;
@@ -400,7 +405,11 @@ pub fn read_tdms(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
                     file.warnings.push(format!("string channel '{}' skipped", o.path));
                     continue;
                 }
-                let mut ch = DaqChannel::new(parts[1].clone(), o.props.get("unit_string").cloned().unwrap_or_default(), o.values.clone());
+                let mut ch = DaqChannel::new(
+                    parts[1].clone(),
+                    o.props.get("unit_string").cloned().unwrap_or_default(),
+                    o.values.clone(),
+                );
                 ch.props = o.props.clone();
                 let inc = o.props.get("wf_increment").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 let off = o.props.get("wf_start_offset").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -414,10 +423,17 @@ pub fn read_tdms(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
     }
     // time channels of a group for channels without waveform timing
     for g in &mut groups {
-        let time_vals: Option<Vec<f64>> = g.channels.iter().find(|c| matches!(c.name.to_lowercase().as_str(), "time" | "t" | "time_s")).map(|c| c.values.clone());
+        let time_vals: Option<Vec<f64>> = g
+            .channels
+            .iter()
+            .find(|c| matches!(c.name.to_lowercase().as_str(), "time" | "t" | "time_s"))
+            .map(|c| c.values.clone());
         if let Some(tv) = time_vals {
             for c in &mut g.channels {
-                if c.dt <= 0.0 && c.values.len() == tv.len() && !matches!(c.name.to_lowercase().as_str(), "time" | "t" | "time_s") {
+                if c.dt <= 0.0
+                    && c.values.len() == tv.len()
+                    && !matches!(c.name.to_lowercase().as_str(), "time" | "t" | "time_s")
+                {
                     c.time = tv.clone();
                 }
             }
@@ -427,8 +443,16 @@ pub fn read_tdms(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
     Ok(file)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn read_raw_chunks(objs: &mut [Obj], active: &[usize], data: &[u8], interleaved: bool, daqmx: bool, be: bool, warnings: &mut Vec<String>, seg_no: usize) -> Result<(), String> {
+fn read_raw_chunks(
+    objs: &mut [Obj],
+    active: &[usize],
+    data: &[u8],
+    interleaved: bool,
+    daqmx: bool,
+    be: bool,
+    warnings: &mut Vec<String>,
+    seg_no: usize,
+) -> Result<(), String> {
     let sizes: Vec<usize> = active.iter().map(|&i| objs[i].index.as_ref().map(chunk_bytes).unwrap_or(0)).collect();
     let chunk_total: usize = sizes.iter().sum();
     if chunk_total == 0 {
@@ -468,9 +492,13 @@ fn read_raw_chunks(objs: &mut [Obj], active: &[usize], data: &[u8], interleaved:
         let base = c * chunk_total;
         if interleaved {
             // sample by sample across the active channels (all numeric, equal counts)
-            let counts: Vec<usize> = active.iter().map(|&i| objs[i].index.as_ref().map(|x| x.n_values as usize).unwrap_or(0)).collect();
+            let counts: Vec<usize> =
+                active.iter().map(|&i| objs[i].index.as_ref().map(|x| x.n_values as usize).unwrap_or(0)).collect();
             let n = counts.iter().copied().max().unwrap_or(0);
-            let types: Vec<(u32, usize)> = active.iter().map(|&i| objs[i].index.as_ref().map(|x| (x.dtype, type_size(x.dtype))).unwrap_or((0, 0))).collect();
+            let types: Vec<(u32, usize)> = active
+                .iter()
+                .map(|&i| objs[i].index.as_ref().map(|x| (x.dtype, type_size(x.dtype))).unwrap_or((0, 0)))
+                .collect();
             let rec: usize = types.iter().map(|t| t.1).sum();
             if rec == 0 {
                 continue;

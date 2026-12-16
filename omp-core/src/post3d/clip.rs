@@ -2,7 +2,7 @@
 //! intersection volumes). The result is always a list of tetrahedra that exactly fill the clipped
 //! convex polyhedron, so integrals of linear functions over it are exact.
 
-use super::{cross, dot, norm, scale, signed_volume, sub, V3};
+use super::{V3, cross, dot, norm, scale, signed_volume, sub};
 
 #[inline]
 fn lerp_edge(a: V3, b: V3, da: f64, db: f64) -> V3 {

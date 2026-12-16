@@ -52,10 +52,11 @@
 //! - Censi, A. (2008). *An ICP variant using a point-to-line metric*. IEEE ICRA, pp. 19–25.
 //! - Huber, P. J. (1981). *Robust Statistics*. Wiley.
 
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::geom::{ParamEnv, eval::eval_preview};
-use crate::library::{Cat, CompDef, Dim, Domain, Side, boolean, int, interface, num, text};
 use crate::model::{Project, Value};
-use crate::run::{CaseResult, ChannelMeta};
+use crate::result::ChannelMeta;
+use crate::run::CaseResult;
 use crate::sensors::LidarPointCloud;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,21 +76,14 @@ pub struct Pose2D {
 
 impl Pose2D {
     pub fn new(x: f64, y: f64, theta: f64) -> Self {
-        Self {
-            x,
-            y,
-            theta: wrap_angle(theta),
-        }
+        Self { x, y, theta: wrap_angle(theta) }
     }
 
     /// Transform a local sensor/body-frame point `[lx, ly]` into world coordinates.
     #[inline]
     pub fn transform_point(&self, local: [f64; 2]) -> [f64; 2] {
         let (s, c) = self.theta.sin_cos();
-        [
-            self.x + c * local[0] - s * local[1],
-            self.y + s * local[0] + c * local[1],
-        ]
+        [self.x + c * local[0] - s * local[1], self.y + s * local[0] + c * local[1]]
     }
 
     /// Propagate pose by a body-frame odometry increment `(dx_body, dy_body, dtheta)`.
@@ -152,11 +146,7 @@ impl Segment2D {
         let dx = self.b[0] - self.a[0];
         let dy = self.b[1] - self.a[1];
         let l = dx.hypot(dy);
-        if l > 1e-12 {
-            [-dy / l, dx / l]
-        } else {
-            [0.0, 1.0]
-        }
+        if l > 1e-12 { [-dy / l, dx / l] } else { [0.0, 1.0] }
     }
 }
 
@@ -222,10 +212,7 @@ impl FloorplanMap2D {
         if (x1 - x0) < 1e-6 || (y1 - y0) < 1e-6 {
             return;
         }
-        self.walls.push(WallAabb2D {
-            min: [x0, y0],
-            max: [x1, y1],
-        });
+        self.walls.push(WallAabb2D { min: [x0, y0], max: [x1, y1] });
         self.add_segment([x0, y0], [x1, y0]);
         self.add_segment([x1, y0], [x1, y1]);
         self.add_segment([x1, y1], [x0, y1]);
@@ -253,10 +240,7 @@ impl FloorplanMap2D {
             if comp.kind != "rigid_body" && comp.kind != "body" {
                 continue;
             }
-            if exclude_names
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(&comp.name))
-            {
+            if exclude_names.iter().any(|ex| ex.eq_ignore_ascii_case(&comp.name)) {
                 continue;
             }
             let fixed = matches!(comp.params.get("fixed"), Some(Value::Bool(true)));
@@ -410,11 +394,7 @@ impl FloorplanMap2D {
             ranges.push(r);
         }
 
-        LidarScan2D {
-            angles,
-            ranges,
-            max_range,
-        }
+        LidarScan2D { angles, ranges, max_range }
     }
 
     /// Signed-distance / closest-point lookup for a 2D point `p` against all floorplan segments.
@@ -469,21 +449,12 @@ fn ray_segment_intersect(o: [f64; 2], d: [f64; 2], a: [f64; 2], b: [f64; 2]) -> 
     let ry = a[1] - o[1];
     let t = (rx * sy - ry * sx) / denom;
     let u = (rx * d[1] - ry * d[0]) / denom;
-    if t >= 0.0 && (-1e-9..=1.0 + 1e-9).contains(&u) {
-        Some(t)
-    } else {
-        None
-    }
+    if t >= 0.0 && (-1e-9..=1.0 + 1e-9).contains(&u) { Some(t) } else { None }
 }
 
 /// Project a 3D [`LidarPointCloud`] (from `sens_lidar`) into a planar [`LidarScan2D`] by keeping
 /// returns whose sensor-frame height `z` falls inside `[z_min, z_max]` (`m`).
-pub fn project_3d_cloud_to_2d(
-    cloud: &LidarPointCloud,
-    z_min: f64,
-    z_max: f64,
-    max_range: f64,
-) -> LidarScan2D {
+pub fn project_3d_cloud_to_2d(cloud: &LidarPointCloud, z_min: f64, z_max: f64, max_range: f64) -> LidarScan2D {
     let mut angles = Vec::with_capacity(cloud.points.len());
     let mut ranges = Vec::with_capacity(cloud.points.len());
     for &[x, y, z, _intensity] in &cloud.points {
@@ -499,11 +470,7 @@ pub fn project_3d_cloud_to_2d(
             ranges.push(r);
         }
     }
-    LidarScan2D {
-        angles,
-        ranges,
-        max_range,
-    }
+    LidarScan2D { angles, ranges, max_range }
 }
 
 // =========================================================================
@@ -611,11 +578,7 @@ impl LidarLocalizer {
         for i in 0..n_in {
             let r = ranges[i];
             let a = angles[i];
-            if r.is_finite()
-                && a.is_finite()
-                && r >= self.config.min_range_m
-                && r < range_cap
-            {
+            if r.is_finite() && a.is_finite() && r >= self.config.min_range_m && r < range_cap {
                 valid_rays.push((r, a));
             }
         }
@@ -708,11 +671,7 @@ impl LidarLocalizer {
                     let e = a.normal[0] * rx + a.normal[1] * ry;
                     let w = huber_weight(e, delta);
                     cur_cost += huber_loss(e, delta);
-                    let j = [
-                        a.normal[0],
-                        a.normal[1],
-                        a.normal[0] * (-dy) + a.normal[1] * dx,
-                    ];
+                    let j = [a.normal[0], a.normal[1], a.normal[0] * (-dy) + a.normal[1] * dx];
                     accumulate_normal(&mut h, &mut g, j, e, w);
                 } else {
                     // Corner point-to-point anchor (weighted 0.5 to prevent corner noise dominating walls).
@@ -734,9 +693,7 @@ impl LidarLocalizer {
             g[0] += info_p * odom_ex;
             g[1] += info_p * odom_ey;
             g[2] += info_th * odom_eth;
-            cur_cost += 0.5
-                * (info_p * (odom_ex * odom_ex + odom_ey * odom_ey)
-                    + info_th * odom_eth * odom_eth);
+            cur_cost += 0.5 * (info_p * (odom_ex * odom_ex + odom_ey * odom_ey) + info_th * odom_eth * odom_eth);
 
             // Levenberg–Marquardt inner damping loop on fixed correspondences.
             let mut accepted = false;
@@ -760,11 +717,8 @@ impl LidarLocalizer {
                 } else {
                     1.0
                 };
-                let trial = Pose2D::new(
-                    pose.x + scale * dx_vec[0],
-                    pose.y + scale * dx_vec[1],
-                    pose.theta + scale * dx_vec[2],
-                );
+                let trial =
+                    Pose2D::new(pose.x + scale * dx_vec[0], pose.y + scale * dx_vec[1], pose.theta + scale * dx_vec[2]);
 
                 // Evaluate objective at trial pose on same correspondences.
                 let mut trial_cost = 0.0;
@@ -801,9 +755,7 @@ impl LidarLocalizer {
             if !accepted {
                 break;
             }
-            if step_norm_pos < self.config.conv_tol_pos_m
-                && step_norm_ang < self.config.conv_tol_ang_rad
-            {
+            if step_norm_pos < self.config.conv_tol_pos_m && step_norm_ang < self.config.conv_tol_ang_rad {
                 converged = true;
                 break;
             }
@@ -823,16 +775,8 @@ impl LidarLocalizer {
                 n_inliers += 1;
             }
         }
-        let residual_rms_m = if n_inliers > 0 {
-            (sq_sum / n_inliers as f64).sqrt()
-        } else {
-            0.0
-        };
-        let inlier_frac = if n_valid > 0 {
-            n_inliers as f64 / n_valid as f64
-        } else {
-            0.0
-        };
+        let residual_rms_m = if n_inliers > 0 { (sq_sum / n_inliers as f64).sqrt() } else { 0.0 };
+        let inlier_frac = if n_valid > 0 { n_inliers as f64 / n_valid as f64 } else { 0.0 };
 
         ScanMatchReport {
             est_pose: pose,
@@ -855,11 +799,7 @@ fn huber_weight(e: f64, delta: f64) -> f64 {
 #[inline]
 fn huber_loss(e: f64, delta: f64) -> f64 {
     let ae = e.abs();
-    if ae <= delta {
-        0.5 * ae * ae
-    } else {
-        delta * (ae - 0.5 * delta)
-    }
+    if ae <= delta { 0.5 * ae * ae } else { delta * (ae - 0.5 * delta) }
 }
 
 #[inline]
@@ -927,10 +867,7 @@ struct Rng64 {
 
 impl Rng64 {
     fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-            spare: None,
-        }
+        Self { state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15), spare: None }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -1162,8 +1099,7 @@ pub fn run_amr_localization_route(
                 cfg.lidar_noise_std_m,
                 cfg.seed.wrapping_add(1),
             );
-            let (matched, rms, inl) =
-                localizer.match_scan(est_pose, &scan.ranges, &scan.angles, map);
+            let (matched, rms, inl) = localizer.match_scan(est_pose, &scan.ranges, &scan.angles, map);
             est_pose = matched;
             (rms, inl)
         } else {
@@ -1181,8 +1117,7 @@ pub fn run_amr_localization_route(
             let trans_sigma = cfg.odom_trans_noise_m * ds.sqrt().max(0.05);
             let dx_meas = dx_true_body * (1.0 + cfg.odom_slip_bias) + trans_sigma * rng.next_gaussian();
             let dy_meas = dy_true_body + 0.25 * trans_sigma * rng.next_gaussian();
-            let dth_meas =
-                dth_true + cfg.gyro_bias_radps * dt + cfg.odom_yaw_noise_rad * rng.next_gaussian();
+            let dth_meas = dth_true + cfg.gyro_bias_radps * dt + cfg.odom_yaw_noise_rad * rng.next_gaussian();
 
             // Pure dead-reckoning pose drifts unboundedly.
             odom_pose = odom_pose.compose_odom(dx_meas, dy_meas, dth_meas);
@@ -1197,8 +1132,7 @@ pub fn run_amr_localization_route(
                 cfg.lidar_noise_std_m,
                 cfg.seed.wrapping_add((i as u64).wrapping_mul(1_000_003)),
             );
-            let (matched, rms, inl) =
-                localizer.match_scan(pred_pose, &scan.ranges, &scan.angles, map);
+            let (matched, rms, inl) = localizer.match_scan(pred_pose, &scan.ranges, &scan.angles, map);
             est_pose = matched;
             (rms, inl)
         };
@@ -1227,11 +1161,7 @@ pub fn run_amr_localization_route(
         inlier_frac.push(inliers);
     }
 
-    let rms_pos_err_m = if n > 0 {
-        (sq_pos_err / n as f64).sqrt()
-    } else {
-        0.0
-    };
+    let rms_pos_err_m = if n > 0 { (sq_pos_err / n as f64).sqrt() } else { 0.0 };
     let final_odom_err_m = odom_err_m.last().copied().unwrap_or(0.0);
 
     AmrLocalizationTrace {
@@ -1297,13 +1227,10 @@ pub fn run_amr_localization_mc(
     }
 
     all_pos_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p95_idx = ((all_pos_errs.len() as f64 * 0.95).floor() as usize)
-        .min(all_pos_errs.len().saturating_sub(1));
+    let p95_idx = ((all_pos_errs.len() as f64 * 0.95).floor() as usize).min(all_pos_errs.len().saturating_sub(1));
     let p95_pos_err_m = all_pos_errs.get(p95_idx).copied().unwrap_or(0.0);
-    let mean_rms_pos_err_m =
-        trials.iter().map(|t| t.rms_pos_err_m).sum::<f64>() / trials.len() as f64;
-    let mean_final_odom_err_m =
-        trials.iter().map(|t| t.final_odom_err_m).sum::<f64>() / trials.len() as f64;
+    let mean_rms_pos_err_m = trials.iter().map(|t| t.rms_pos_err_m).sum::<f64>() / trials.len() as f64;
+    let mean_final_odom_err_m = trials.iter().map(|t| t.final_odom_err_m).sum::<f64>() / trials.len() as f64;
 
     AmrMonteCarloSummary {
         n_trials: trials.len(),
@@ -1337,49 +1264,20 @@ pub fn append_trace_channels(trace: &AmrLocalizationTrace, comp_name: &str, res:
         ("scan_match_rms_m", "m", &trace.scan_match_rms_m),
     ];
     for (name, unit, series) in pairs {
-        res.channels.push(ChannelMeta {
-            comp: comp_name.to_string(),
-            name: name.to_string(),
-            unit: unit.to_string(),
-        });
+        res.channels.push(ChannelMeta { comp: comp_name.to_string(), name: name.to_string(), unit: unit.to_string() });
         res.data.push(resample_series_to_time(&trace.time, series, &res.time));
     }
-    res.metrics.push((
-        comp_name.to_string(),
-        "rms_pos_err_m".into(),
-        trace.rms_pos_err_m,
-        "m".into(),
-    ));
-    res.metrics.push((
-        comp_name.to_string(),
-        "max_pos_err_m".into(),
-        trace.max_pos_err_m,
-        "m".into(),
-    ));
-    res.metrics.push((
-        comp_name.to_string(),
-        "final_odom_err_m".into(),
-        trace.final_odom_err_m,
-        "m".into(),
-    ));
-    res.metrics.push((
-        comp_name.to_string(),
-        "max_heading_err_deg".into(),
-        trace.max_heading_err_deg,
-        "deg".into(),
-    ));
+    res.metrics.push((comp_name.to_string(), "rms_pos_err_m".into(), trace.rms_pos_err_m, "m".into()));
+    res.metrics.push((comp_name.to_string(), "max_pos_err_m".into(), trace.max_pos_err_m, "m".into()));
+    res.metrics.push((comp_name.to_string(), "final_odom_err_m".into(), trace.final_odom_err_m, "m".into()));
+    res.metrics.push((comp_name.to_string(), "max_heading_err_deg".into(), trace.max_heading_err_deg, "deg".into()));
 }
 
 /// Post-step evaluator for `ctl_lidar_localize` components: extracts the simulated body's planar
 /// path and factory floorplan obstacles, runs 2D LiDAR scan-matching localization, and appends all
 /// canonical localization channels and scalar error metrics into `res`.
 pub fn evaluate_localize_blocks(project: &Project, res: &mut CaseResult) {
-    let locs: Vec<_> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == CTL_LIDAR_LOCALIZE)
-        .cloned()
-        .collect();
+    let locs: Vec<_> = project.components.iter().filter(|c| c.kind == CTL_LIDAR_LOCALIZE).cloned().collect();
     if locs.is_empty() || res.time.len() < 2 {
         return;
     }
@@ -1420,9 +1318,10 @@ pub fn evaluate_localize_blocks(project: &Project, res: &mut CaseResult) {
         for i in (0..n).step_by(stride) {
             if xs[i].is_finite() && ys[i].is_finite() {
                 let p = [xs[i], ys[i]];
-                if waypoints.last().is_none_or(|&q: &[f64; 2]| {
-                    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() > 1e-3
-                }) {
+                if waypoints
+                    .last()
+                    .is_none_or(|&q: &[f64; 2]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() > 1e-3)
+                {
                     waypoints.push(p);
                 }
             }
@@ -1430,9 +1329,7 @@ pub fn evaluate_localize_blocks(project: &Project, res: &mut CaseResult) {
         let last_p = [xs[n - 1], ys[n - 1]];
         if last_p[0].is_finite()
             && last_p[1].is_finite()
-            && waypoints.last().is_none_or(|&q| {
-                ((last_p[0] - q[0]).powi(2) + (last_p[1] - q[1]).powi(2)).sqrt() > 1e-3
-            })
+            && waypoints.last().is_none_or(|&q| ((last_p[0] - q[0]).powi(2) + (last_p[1] - q[1]).powi(2)).sqrt() > 1e-3)
         {
             waypoints.push(last_p);
         }
@@ -1475,10 +1372,8 @@ pub fn evaluate_localize_blocks(project: &Project, res: &mut CaseResult) {
         }
         let t_start = res.time[0];
         let t_span = (res.time[n - 1] - t_start).max(1e-3);
-        let path_len: f64 = waypoints
-            .windows(2)
-            .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
-            .sum();
+        let path_len: f64 =
+            waypoints.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).sum();
         let mut cfg = AmrDriveConfig::default();
         cfg.speed_mps = (path_len / t_span).clamp(0.1, 10.0);
         cfg.scan_rate_hz = 5.0;
@@ -1519,11 +1414,7 @@ fn resample_series_to_time(src_t: &[f64], src_y: &[f64], dst_t: &[f64]) -> Vec<f
             } else {
                 let t0 = src_t[idx - 1];
                 let t1 = src_t[idx];
-                let f = if (t1 - t0).abs() > 1e-12 {
-                    ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let f = if (t1 - t0).abs() > 1e-12 { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) } else { 0.0 };
                 src_y[idx - 1] + f * (src_y[idx] - src_y[idx - 1])
             }
         })
@@ -1533,6 +1424,57 @@ fn resample_series_to_time(src_t: &[f64], src_y: &[f64], dst_t: &[f64]) -> Vec<f
 // =========================================================================
 // Component Definition (`ctl_lidar_localize`)
 // =========================================================================
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_lidar_localize`.
+    pub struct LidarLocalizeParams {
+        lidar_comp: text("LiDAR sensor component", "Source", "")
+            .help("Name of the sens_lidar component supplying raw point clouds (leave empty for standalone floorplan simulation)."),
+        body_comp: text("Tracked robot body", "Source", "")
+            .help("Name of the moving AMR rigid body (excluded when building the static floorplan obstacle map)."),
+        z_slice_m: num("Floorplan slice height", "Map", "m", 0.35)
+            .help("World Z elevation at which fixed rigid bodies and CAD obstacles are projected into the 2D floorplan map."),
+        z_band_m: num("3D LiDAR slice half-band", "Map", "m", 0.15)
+            .help("Vertical half-band [z_slice - z_band, z_slice + z_band] used when projecting 3D sens_lidar clouds to 2D."),
+        n_rays: int("Planar scan rays", "Lidar", 720)
+            .help("Number of rays per simulated 2D planar scan (720 = 0.5 deg angular resolution over 360 deg)."),
+        fov_deg: num("Horizontal FOV", "Lidar", "deg", 360.0)
+            .help("Horizontal angular span [deg] of simulated 2D planar LiDAR scans (clamped to [30, 360]; 360 deg = full spinning sweep)."),
+        max_range_m: num("Maximum range", "Lidar", "m", 30.0)
+            .help("Maximum valid LiDAR detection range [m]; returns at or beyond this distance are treated as misses and excluded from scan matching."),
+        lidar_noise_m: num("Range noise (σ)", "Lidar", "m", 0.015)
+            .help("Standard deviation σ [m] of zero-mean Gaussian range noise added to simulated 2D LiDAR rays (0 = noiseless)."),
+        correspondence_dist_m: num("Association radius", "Matcher", "m", 0.75)
+            .help("Maximum point-to-wall association distance on coarse ICP iterations."),
+        huber_delta_m: num("Huber threshold δ", "Matcher", "m", 0.08)
+            .help("Robust Huber M-estimator cutoff rejecting dynamic obstacles and range outliers."),
+        max_iters: int("Max ICP iterations", "Matcher", 25)
+            .help("Maximum number of outer PL-ICP correspondence and Levenberg–Marquardt pose-refinement iterations per scan."),
+        point_to_line: boolean("Point-to-line metric (PL-ICP)", "Matcher", true)
+            .help("Use Chen-Medioni / Censi point-to-line metric on wall interiors for quadratic convergence."),
+        odom_prior_pos_sigma_m: num("Odometry position prior σ", "Fusion", "m", 2.0)
+            .help("Position prior standard deviation σ_p [m] anchoring the pose to the odometry prediction; regularizes longitudinal drift in featureless corridors (larger = trust LiDAR more)."),
+        odom_prior_ang_sigma_rad: num("Odometry heading prior σ", "Fusion", "rad", 0.50)
+            .help("Heading prior standard deviation σ_θ [rad] anchoring yaw to the odometry prediction in the Gauss–Newton normal equations (larger = weaker odometry prior)."),
+        seed: int("Random seed", "Simulation", 42)
+            .help("Deterministic PRNG seed for simulated LiDAR range noise and odometry slip/drift perturbations."),
+    }
+}
+
+/// Per-attribute help overrides for `ctl_lidar_localize` (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `ctl_lidar_localize`.
+pub fn channel_notes(_kind: &str) -> Option<&'static str> {
+    Some(
+        "2D/3D LiDAR scan-matching localization block that fuses wheel-odometry dead-reckoning with planar or height-sliced 3D LiDAR scans against a floorplan map (extracted from fixed rigid-body bounding boxes or explicit wall segments).\n\n\
+- Algorithm: point-to-line ICP (PL-ICP) with Huber robust outlier weighting and Levenberg–Marquardt damped Gauss–Newton pose refinement.\n\
+- Inputs: wire a rigid body or reference a sens_lidar component (`lidar_comp`) with raw point clouds enabled (`store_raw = true`); leaving `lidar_comp` empty runs standalone floorplan ray-casting with configurable range noise (`lidar_noise_m`).\n\
+- Channels: `x_true`, `y_true`, `x_est`, `y_est`, `x_odom`, `y_odom`, `pos_err_m`, `odom_err_m` [m], `heading_err_deg` [deg], `scan_match_rms_m` [m].",
+    )
+}
 
 /// Library definition for the 2D/3D LiDAR Scan-Matching Localizer (`ctl_lidar_localize`).
 pub fn def() -> CompDef {
@@ -1551,38 +1493,7 @@ pub fn def() -> CompDef {
             interface("theta_est", Domain::Signal, true, Side::Right),
             interface("pos_err", Domain::Signal, true, Side::Right),
         ],
-        params: vec![
-            text("lidar_comp", "LiDAR sensor component", "Source", "")
-                .help("Name of the sens_lidar component supplying raw point clouds (leave empty for standalone floorplan simulation)."),
-            text("body_comp", "Tracked robot body", "Source", "")
-                .help("Name of the moving AMR rigid body (excluded when building the static floorplan obstacle map)."),
-            num("z_slice_m", "Floorplan slice height", "Map", "m", 0.35)
-                .help("World Z elevation at which fixed rigid bodies and CAD obstacles are projected into the 2D floorplan map."),
-            num("z_band_m", "3D LiDAR slice half-band", "Map", "m", 0.15)
-                .help("Vertical half-band [z_slice - z_band, z_slice + z_band] used when projecting 3D sens_lidar clouds to 2D."),
-            int("n_rays", "Planar scan rays", "Lidar", 720)
-                .help("Number of rays per simulated 2D planar scan (720 = 0.5 deg angular resolution over 360 deg)."),
-            num("fov_deg", "Horizontal FOV", "Lidar", "deg", 360.0)
-                .help("Horizontal angular span [deg] of simulated 2D planar LiDAR scans (clamped to [30, 360]; 360 deg = full spinning sweep)."),
-            num("max_range_m", "Maximum range", "Lidar", "m", 30.0)
-                .help("Maximum valid LiDAR detection range [m]; returns at or beyond this distance are treated as misses and excluded from scan matching."),
-            num("lidar_noise_m", "Range noise (σ)", "Lidar", "m", 0.015)
-                .help("Standard deviation σ [m] of zero-mean Gaussian range noise added to simulated 2D LiDAR rays (0 = noiseless)."),
-            num("correspondence_dist_m", "Association radius", "Matcher", "m", 0.75)
-                .help("Maximum point-to-wall association distance on coarse ICP iterations."),
-            num("huber_delta_m", "Huber threshold δ", "Matcher", "m", 0.08)
-                .help("Robust Huber M-estimator cutoff rejecting dynamic obstacles and range outliers."),
-            int("max_iters", "Max ICP iterations", "Matcher", 25)
-                .help("Maximum number of outer PL-ICP correspondence and Levenberg–Marquardt pose-refinement iterations per scan."),
-            boolean("point_to_line", "Point-to-line metric (PL-ICP)", "Matcher", true)
-                .help("Use Chen-Medioni / Censi point-to-line metric on wall interiors for quadratic convergence."),
-            num("odom_prior_pos_sigma_m", "Odometry position prior σ", "Fusion", "m", 2.0)
-                .help("Position prior standard deviation σ_p [m] anchoring the pose to the odometry prediction; regularizes longitudinal drift in featureless corridors (larger = trust LiDAR more)."),
-            num("odom_prior_ang_sigma_rad", "Odometry heading prior σ", "Fusion", "rad", 0.50)
-                .help("Heading prior standard deviation σ_θ [rad] anchoring yaw to the odometry prediction in the Gauss–Newton normal equations (larger = weaker odometry prior)."),
-            int("seed", "Random seed", "Simulation", 42)
-                .help("Deterministic PRNG seed for simulated LiDAR range noise and odometry slip/drift perturbations."),
-        ],
+        params: LidarLocalizeParams::param_defs(),
     }
 }
 
@@ -1615,15 +1526,7 @@ mod tests {
     fn lidar_720_ray_scan_matching_achieves_sub_15mm_over_45m_factory_route() {
         let map = make_factory_floorplan();
         // ~48 m closed factory loop weaving through perimeter and central cross-aisle.
-        let waypoints = [
-            [2.0, 1.5],
-            [21.5, 1.5],
-            [21.5, 7.5],
-            [11.5, 7.5],
-            [11.5, 14.2],
-            [2.0, 14.2],
-            [2.0, 1.5],
-        ];
+        let waypoints = [[2.0, 1.5], [21.5, 1.5], [21.5, 7.5], [11.5, 7.5], [11.5, 14.2], [2.0, 14.2], [2.0, 1.5]];
         let cfg = AmrDriveConfig {
             speed_mps: 1.5,
             scan_rate_hz: 10.0,
@@ -1640,40 +1543,20 @@ mod tests {
         };
 
         let trace = run_amr_localization_route(&map, &waypoints, &cfg);
-        assert!(
-            trace.route_length_m > 45.0,
-            "route length should exceed 45 m, got {:.2} m",
-            trace.route_length_m
-        );
+        assert!(trace.route_length_m > 45.0, "route length should exceed 45 m, got {:.2} m", trace.route_length_m);
         assert!(
             trace.final_odom_err_m > 1.5,
             "uncorrected dead-reckoning should drift > 1.5 m, got {:.3} m",
             trace.final_odom_err_m
         );
-        assert!(
-            trace.rms_pos_err_m < 0.010,
-            "LiDAR localized RMS error {:.4} m exceeds 10 mm",
-            trace.rms_pos_err_m
-        );
-        assert!(
-            trace.max_pos_err_m < 0.015,
-            "LiDAR localized max error {:.4} m exceeds 15 mm",
-            trace.max_pos_err_m
-        );
-        assert!(
-            trace.max_heading_err_deg < 0.5,
-            "heading error {:.3} deg exceeds 0.5 deg",
-            trace.max_heading_err_deg
-        );
+        assert!(trace.rms_pos_err_m < 0.010, "LiDAR localized RMS error {:.4} m exceeds 10 mm", trace.rms_pos_err_m);
+        assert!(trace.max_pos_err_m < 0.015, "LiDAR localized max error {:.4} m exceeds 15 mm", trace.max_pos_err_m);
+        assert!(trace.max_heading_err_deg < 0.5, "heading error {:.3} deg exceeds 0.5 deg", trace.max_heading_err_deg);
 
         // Verify Monte Carlo multi-seed helper maintains tight error bounds across 5 drives.
         let mc = run_amr_localization_mc(&map, &waypoints, &cfg, 5);
         assert_eq!(mc.n_trials, 5);
-        assert!(
-            mc.max_pos_err_m < 0.015,
-            "Monte Carlo max error {:.4} m exceeds 15 mm",
-            mc.max_pos_err_m
-        );
+        assert!(mc.max_pos_err_m < 0.015, "Monte Carlo max error {:.4} m exceeds 15 mm", mc.max_pos_err_m);
         assert!(
             mc.mean_final_odom_err_m > 1.5,
             "Monte Carlo mean odom drift {:.3} m unexpectedly small",

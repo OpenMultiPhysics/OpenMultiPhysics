@@ -117,10 +117,7 @@ impl ReluctanceBranch {
                     (g / (MU0 * area), 1.0 / (MU0 * area))
                 }
             }
-            FringingModel::Carter {
-                slot_pitch,
-                slot_opening,
-            } => {
+            FringingModel::Carter { slot_pitch, slot_opening } => {
                 if slot_pitch <= 0.0 || slot_opening <= 0.0 {
                     return (g / (MU0 * area), 1.0 / (MU0 * area));
                 }
@@ -180,14 +177,7 @@ pub struct CoreBranch {
 }
 
 impl CoreBranch {
-    pub fn new(
-        u: MagNode,
-        v: MagNode,
-        length: f64,
-        area: f64,
-        k_stack: f64,
-        bh: BhCurve,
-    ) -> Self {
+    pub fn new(u: MagNode, v: MagNode, length: f64, area: f64, k_stack: f64, bh: BhCurve) -> Self {
         Self {
             u,
             v,
@@ -468,11 +458,7 @@ impl ReluctanceNetwork {
     }
 
     pub fn mmf_branch_indices(&self) -> Vec<usize> {
-        self.branches
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| matches!(b, MagBranch::Mmf(_)).then_some(i))
-            .collect()
+        self.branches.iter().enumerate().filter_map(|(i, b)| matches!(b, MagBranch::Mmf(_)).then_some(i)).collect()
     }
 
     /// Commits current state vectors and any Jiles–Atherton hysteresis states after an accepted time step.
@@ -486,10 +472,8 @@ impl ReluctanceNetwork {
             self.phi_prev[b] = self.phi_curr[b];
             self.dphi_dt_prev[b] = dphi;
 
-            let di = cf.a0 * self.i_curr[b]
-                + cf.a1 * self.i_prev[b]
-                + cf.a2 * self.i_prev2[b]
-                + cf.b1 * self.di_dt_prev[b];
+            let di =
+                cf.a0 * self.i_curr[b] + cf.a1 * self.i_prev[b] + cf.a2 * self.i_prev2[b] + cf.b1 * self.di_dt_prev[b];
             self.i_prev2[b] = self.i_prev[b];
             self.i_prev[b] = self.i_curr[b];
             self.di_dt_prev[b] = di;
@@ -550,12 +534,8 @@ impl ReluctanceNetwork {
         let mut res = vec![0.0; n_tot];
         let mut trips: Vec<(usize, usize, f64)> = Vec::with_capacity(self.branches.len() * 8);
 
-        let u_val = |node: MagNode| -> f64 {
-            if node == 0 { 0.0 } else { x[node - 1] }
-        };
-        let row_of = |node: MagNode| -> Option<usize> {
-            if node == 0 { None } else { Some(node - 1) }
-        };
+        let u_val = |node: MagNode| -> f64 { if node == 0 { 0.0 } else { x[node - 1] } };
+        let row_of = |node: MagNode| -> Option<usize> { if node == 0 { None } else { Some(node - 1) } };
 
         let mut add_jac = |r: Option<usize>, c: Option<usize>, val: f64| {
             if let (Some(ri), Some(ci)) = (r, c) {
@@ -712,10 +692,7 @@ impl ReluctanceNetwork {
             .iter()
             .filter(|b| matches!(b, MagBranch::Core(_) | MagBranch::Mmf(_) | MagBranch::Probe(_)))
             .count();
-        let n_volt = mmf_mode
-            .iter()
-            .filter(|e| matches!(e, TransientMmfExcitation::Voltage(_)))
-            .count();
+        let n_volt = mmf_mode.iter().filter(|e| matches!(e, TransientMmfExcitation::Voltage(_))).count();
         let n_tot = n_u + n_flux + n_volt;
         if n_tot == 0 {
             return Ok((vec![], vec![], vec![], 0));
@@ -751,8 +728,7 @@ impl ReluctanceNetwork {
 
         for it in 0..50 {
             iters = it + 1;
-            let (res, trips, flux_branches, volt_vars) =
-                self.assemble_mmna(&x, branch_disp, mmf_mode, cf, dt);
+            let (res, trips, flux_branches, volt_vars) = self.assemble_mmna(&x, branch_disp, mmf_mode, cf, dt);
             last_flux_branches = flux_branches;
             last_volt_vars = volt_vars;
 
@@ -775,8 +751,7 @@ impl ReluctanceNetwork {
                 for k in 0..n_tot {
                     x_try[k] += alpha * dx[k];
                 }
-                let (res_try, _, _, _) =
-                    self.assemble_mmna(&x_try, branch_disp, mmf_mode, cf, dt);
+                let (res_try, _, _, _) = self.assemble_mmna(&x_try, branch_disp, mmf_mode, cf, dt);
                 let r_try2: f64 = res_try.iter().map(|v| v * v).sum();
                 if r_try2 < (1.0 - 1e-4 * alpha) * r_norm2 || r_try2.sqrt() <= 1e-12 {
                     x = x_try;
@@ -791,9 +766,7 @@ impl ReluctanceNetwork {
                 }
             }
             let step_norm: f64 = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
-            if step_norm <= 1e-13 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
-                && r_norm <= 1e-9
-            {
+            if step_norm <= 1e-13 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt()) && r_norm <= 1e-9 {
                 break;
             }
         }
@@ -801,9 +774,7 @@ impl ReluctanceNetwork {
         let (final_res, _, _, _) = self.assemble_mmna(&x, branch_disp, mmf_mode, cf, dt);
         let final_norm = final_res.iter().map(|v| v * v).sum::<f64>().sqrt();
         if final_norm > 1e-6 {
-            return Err(format!(
-                "reluctance Newton-Raphson did not converge (residual {final_norm:.3e})"
-            ));
+            return Err(format!("reluctance Newton-Raphson did not converge (residual {final_norm:.3e})"));
         }
         Ok((x, last_flux_branches, last_volt_vars, iters))
     }
@@ -925,11 +896,8 @@ impl ReluctanceNetwork {
                     out.mmf_drop = du;
                     out.b = b_val;
                     out.h = h_val;
-                    out.reluctance = if phi.abs() > 1e-18 {
-                        du.abs() / phi.abs()
-                    } else {
-                        cb.length * cb.bh.dh_db(0.0) / a_eff
-                    };
+                    out.reluctance =
+                        if phi.abs() > 1e-18 { du.abs() / phi.abs() } else { cb.length * cb.bh.dh_db(0.0) / a_eff };
                     out.energy = e;
                     out.core_loss = cl;
                     total_energy += e;
@@ -982,11 +950,8 @@ impl ReluctanceNetwork {
                         TransientMmfExcitation::Current(_) => r_t * i_val + mb.l_end * di_dt + emf,
                         TransientMmfExcitation::ImposedMmf(_) => 0.0,
                     };
-                    let cu = if matches!(exc, TransientMmfExcitation::ImposedMmf(_)) {
-                        0.0
-                    } else {
-                        r_t * i_val * i_val
-                    };
+                    let cu =
+                        if matches!(exc, TransientMmfExcitation::ImposedMmf(_)) { 0.0 } else { r_t * i_val * i_val };
                     let e_end = 0.5 * mb.l_end * i_val * i_val;
                     out.flux = phi;
                     out.mmf_drop = du;
@@ -1120,8 +1085,7 @@ impl ReluctanceNetwork {
             }
         }
 
-        let (x, flux_branches, _, _) =
-            self.solve_mmna_newton(branch_disp, &mmf_mode, Some(cf), dt)?;
+        let (x, flux_branches, _, _) = self.solve_mmna_newton(branch_disp, &mmf_mode, Some(cf), dt)?;
         let n_u = self.num_nodes.saturating_sub(1);
         let (_, trips, _, _) = self.assemble_mmna(&x, branch_disp, &mmf_mode, Some(cf), dt);
         let n_tot = x.len();
@@ -1145,9 +1109,7 @@ impl ReluctanceNetwork {
             if r == flux_row_of[b_k] { -turns } else { 0.0 }
         });
 
-        let dx_di = self
-            .cache_real
-            .solve_multi(n_tot, self.epoch, &trips, &rhs)?;
+        let dx_di = self.cache_real.solve_multi(n_tot, self.epoch, &trips, &rhs)?;
 
         let mut psi = vec![0.0; n_ports];
         let mut l_inc = vec![vec![0.0; n_ports]; n_ports];
@@ -1175,12 +1137,8 @@ impl ReluctanceNetwork {
 
             // Exact voltage at current i: v_op = R i + a0 L_end i + L_end h_i + N (a0 phi + h_phi)
             // Linearize around i_op: v = Z_th * i_next + (v_op - Z_th * i_op)
-            let h_phi = cf.a1 * self.phi_prev[b_j]
-                + cf.a2 * self.phi_prev2[b_j]
-                + cf.b1 * self.dphi_dt_prev[b_j];
-            let h_i = cf.a1 * self.i_prev[b_j]
-                + cf.a2 * self.i_prev2[b_j]
-                + cf.b1 * self.di_dt_prev[b_j];
+            let h_phi = cf.a1 * self.phi_prev[b_j] + cf.a2 * self.phi_prev2[b_j] + cf.b1 * self.dphi_dt_prev[b_j];
+            let h_i = cf.a1 * self.i_prev[b_j] + cf.a2 * self.i_prev2[b_j] + cf.b1 * self.di_dt_prev[b_j];
             let v_op = r_t * i_j + mb.l_end * (cf.a0 * i_j + h_i) + mb.turns * (cf.a0 * phi_j + h_phi);
             let mut z_i = 0.0;
             for (k, &(idx_k, _)) in port_indices.iter().enumerate() {
@@ -1211,13 +1169,7 @@ impl ReluctanceNetwork {
             }
         }
 
-        Ok(WindingPortCompanion {
-            n_ports,
-            psi,
-            l_inc,
-            z_th,
-            v_hist,
-        })
+        Ok(WindingPortCompanion { n_ports, psi, l_inc, z_th, v_hist })
     }
 
     /// Computes incremental inductance matrix $L_{jk}$ [H] at DC operating point `dc_op`.
@@ -1249,8 +1201,7 @@ impl ReluctanceNetwork {
                 }
             }
         }
-        let (_, trips, flux_branches, _) =
-            self.assemble_mmna(&x, branch_disp, &mmf_mode, None, 0.0);
+        let (_, trips, flux_branches, _) = self.assemble_mmna(&x, branch_disp, &mmf_mode, None, 0.0);
         let n_u = self.num_nodes.saturating_sub(1);
         let mut flux_row = vec![0usize; self.branches.len()];
         for (k, &b) in flux_branches.iter().enumerate() {
@@ -1269,9 +1220,7 @@ impl ReluctanceNetwork {
             };
             if r == flux_row[b_k] { -turns } else { 0.0 }
         });
-        let sol = self
-            .cache_real
-            .solve_multi(n_tot, self.epoch, &trips, &rhs)?;
+        let sol = self.cache_real.solve_multi(n_tot, self.epoch, &trips, &rhs)?;
         let mut lmat = vec![vec![0.0; nw]; nw];
         for (i, &bi) in mmf_branches.iter().enumerate() {
             let (ni, l_end) = match &self.branches[bi] {
@@ -1318,9 +1267,7 @@ impl ReluctanceNetwork {
             }
         }
         let n_tot = n_u + flux_branches.len() + n_volt;
-        let row_of = |node: MagNode| -> Option<usize> {
-            if node == 0 { None } else { Some(node - 1) }
-        };
+        let row_of = |node: MagNode| -> Option<usize> { if node == 0 { None } else { Some(node - 1) } };
         let mut trips: Vec<(usize, usize, C64)> = Vec::new();
         let mut rhs = vec![C64::new(0.0, 0.0); n_tot];
         let mut add_c = |r: Option<usize>, c: Option<usize>, v: C64| {
@@ -1371,10 +1318,8 @@ impl ReluctanceNetwork {
                     add_c(row_of(mb.v), Some(fv), C64::new(-1.0, 0.0));
                     add_c(Some(fv), row_of(mb.u), C64::new(1.0, 0.0));
                     add_c(Some(fv), row_of(mb.v), C64::new(-1.0, 0.0));
-                    let exc = ac_excitations
-                        .get(mmf_i)
-                        .copied()
-                        .unwrap_or(AcMmfExcitation::Current(C64::new(0.0, 0.0)));
+                    let exc =
+                        ac_excitations.get(mmf_i).copied().unwrap_or(AcMmfExcitation::Current(C64::new(0.0, 0.0)));
                     mmf_i += 1;
                     match exc {
                         AcMmfExcitation::ImposedMmf(f_ac) => {
@@ -1395,9 +1340,7 @@ impl ReluctanceNetwork {
             }
         }
 
-        let sol = self
-            .cache_cplx
-            .solve(n_tot, self.epoch + (n_volt as u64) * 1000, &trips, &rhs)?;
+        let sol = self.cache_cplx.solve(n_tot, self.epoch + (n_volt as u64) * 1000, &trips, &rhs)?;
         let mut node_mmf = vec![C64::new(0.0, 0.0); self.num_nodes];
         for i in 1..self.num_nodes {
             node_mmf[i] = sol[i - 1];
@@ -1431,8 +1374,7 @@ impl ReluctanceNetwork {
                     winding_voltages.push(v_ac);
                 }
                 Some(AcMmfExcitation::Current(i_ac)) => {
-                    let v = i_ac * C64::new(mb.r_at_temp(), omega * mb.l_end)
-                        + C64::new(0.0, omega * mb.turns) * phi;
+                    let v = i_ac * C64::new(mb.r_at_temp(), omega * mb.l_end) + C64::new(0.0, omega * mb.turns) * phi;
                     winding_currents.push(i_ac);
                     winding_voltages.push(v);
                 }

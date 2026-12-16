@@ -84,7 +84,10 @@ pub fn segment(deg: usize) -> QuadRule {
 
 /// Rule on the reference triangle exact to degree `deg`.
 pub fn triangle(deg: usize) -> QuadRule {
-    let tri = |pts: &[[f64; 2]], w: &[f64]| QuadRule { pts: pts.iter().map(|p| [p[0], p[1], 0.0]).collect(), w: w.iter().map(|x| 0.5 * x).collect() };
+    let tri = |pts: &[[f64; 2]], w: &[f64]| QuadRule {
+        pts: pts.iter().map(|p| [p[0], p[1], 0.0]).collect(),
+        w: w.iter().map(|x| 0.5 * x).collect(),
+    };
     match deg {
         0 | 1 => tri(&[[1.0 / 3.0, 1.0 / 3.0]], &[1.0]),
         2 => tri(&[[1.0 / 6.0, 1.0 / 6.0], [2.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 2.0 / 3.0]], &[1.0 / 3.0; 3]),
@@ -173,7 +176,8 @@ mod tests {
             for p in 0..=deg {
                 for r in 0..=(deg - p) {
                     let exact = fact(p) * fact(r) / fact(p + r + 2);
-                    let num: f64 = q.pts.iter().zip(&q.w).map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32)).sum();
+                    let num: f64 =
+                        q.pts.iter().zip(&q.w).map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32)).sum();
                     assert!((num - exact).abs() < 1e-14, "deg {deg} x^{p} y^{r}: {num} vs {exact}");
                 }
             }
@@ -188,7 +192,12 @@ mod tests {
                 for r in 0..=(deg - p) {
                     for s in 0..=(deg - p - r) {
                         let exact = fact(p) * fact(r) * fact(s) / fact(p + r + s + 3);
-                        let num: f64 = q.pts.iter().zip(&q.w).map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32) * x[2].powi(s as i32)).sum();
+                        let num: f64 = q
+                            .pts
+                            .iter()
+                            .zip(&q.w)
+                            .map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32) * x[2].powi(s as i32))
+                            .sum();
                         assert!((num - exact).abs() < 1e-14, "deg {deg}: {num} vs {exact}");
                     }
                 }

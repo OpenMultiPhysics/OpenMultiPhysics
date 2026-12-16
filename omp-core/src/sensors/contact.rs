@@ -35,11 +35,13 @@
 //! Exposes `fn`, `ft`, `fx`, `fy`, `fz` on the right side so `ctl_*` blocks (such as hybrid force
 //! controllers or grasp monitors) can wire directly to `sensor_contact`.
 
-use crate::assemble::{Anchor, ArrowMeta, ArrowSrc, Ctx, P, Target, Visual};
+use crate::assemble::{Ctx, Target, Visual};
 use crate::chrono::Sim;
-use crate::library::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, interface, num, text};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, interface};
+use crate::issue::Issue;
 use crate::model::{Component, Project};
-use crate::validate::Issue;
+use crate::params::P;
+use crate::scene::{Anchor, ArrowMeta, ArrowSrc};
 use std::collections::HashMap;
 
 /// Component kind identifier for the contact wrench sensor.
@@ -59,13 +61,7 @@ pub const CHANNELS: &[(&str, &str)] = &[
 ];
 
 /// Control-signal outputs of `sensor_contact`: `(interface_name, result_channel_name)`.
-pub const SIGNALS: &[(&str, &str)] = &[
-    ("fn", "fn"),
-    ("ft", "ft"),
-    ("fx", "fx"),
-    ("fy", "fy"),
-    ("fz", "fz"),
-];
+pub const SIGNALS: &[(&str, &str)] = &[("fn", "fn"), ("ft", "ft"), ("fx", "fx"), ("fy", "fy"), ("fz", "fz")];
 
 /// Runtime state of one `sensor_contact` instance.
 #[derive(Clone, Debug)]
@@ -121,6 +117,16 @@ impl ContactSensorItem {
     }
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `sensor_contact`.
+    pub struct ContactSensorParams {
+        counterpart: text("Counterpart body (optional)", "Contact", "")
+            .help("Exact component name of a counterpart rigid body, floor or vehicle chassis. Leave empty to sum all contacts on the target body."),
+        rate: num("Sample rate (0 = every step)", "Sampling", "Hz", 0.0)
+            .help("0 samples at every Chrono step. A positive rate samples with zero-order hold at that frequency."),
+    }
+}
+
 /// Library definition for `sensor_contact`.
 pub fn def() -> CompDef {
     let mut interfaces: Vec<InterfaceDef> = vec![interface("body", Domain::Mech, false, Side::Left)];
@@ -137,12 +143,7 @@ pub fn def() -> CompDef {
         chrono: "Chrono ChContactContainer::ReportAllContacts (per-body / per-pair contact wrench)",
         description: "Measures the contact wrench acting on the wired rigid body ('body'), optionally filtered to contacts against a single named counterpart body ('counterpart'; empty sums all contacts on the body). Reports summed normal force magnitude fn [N], summed tangential friction magnitude ft [N], net world-frame contact force fx, fy, fz [N], net world-frame contact torque tx, ty, tz [N·m] about the body center of mass, and the active contact count n_contacts [-]. Exposes fn, ft, fx, fy, fz as control-signal outputs for ctl_* blocks (hybrid force control, grasp or foot-contact monitoring). Works in any Transient study without requiring Chrono::Sensor or ray tracing.",
         interfaces,
-        params: vec![
-            text("counterpart", "Counterpart body (optional)", "Contact", "")
-                .help("Exact component name of a counterpart rigid body, floor or vehicle chassis. Leave empty to sum all contacts on the target body."),
-            num("rate", "Sample rate (0 = every step)", "Sampling", "Hz", 0.0)
-                .help("0 samples at every Chrono step. A positive rate samples with zero-order hold at that frequency."),
-        ],
+        params: ContactSensorParams::param_defs(),
     }
 }
 
@@ -179,7 +180,10 @@ pub fn validate(c: &Component, p: &Project, out: &mut Vec<Issue>) {
                 || (k.b.comp == c.id && k.b.interface == "body" && k.a.comp == target_comp.id)
         });
         if wired_to_self {
-            warn(out, format!("counterpart '{cp}' is the same body wired to 'body': a rigid body does not self-contact"));
+            warn(
+                out,
+                format!("counterpart '{cp}' is the same body wired to 'body': a rigid body does not self-contact"),
+            );
         }
     }
 }
@@ -188,18 +192,8 @@ pub fn validate(c: &Component, p: &Project, out: &mut Vec<Issue>) {
 /// (`ArrowSrc::Contact(body)`) for a `sensor_contact` component during assembly.
 pub(crate) fn register_visuals(cx: &mut Ctx, comp: &Component, body: i32) {
     let at = Anchor { body, local: [0.0; 3] };
-    cx.visuals.push(Visual::Marker {
-        at,
-        comp: comp.id,
-        name: comp.name.clone(),
-        kind: 's',
-    });
-    cx.arrows.push(ArrowMeta {
-        comp: comp.id,
-        name: comp.name.clone(),
-        at,
-        src: ArrowSrc::Contact(body),
-    });
+    cx.visuals.push(Visual::Marker { at, comp: comp.id, name: comp.name.clone(), kind: 's' });
+    cx.arrows.push(ArrowMeta { comp: comp.id, name: comp.name.clone(), at, src: ArrowSrc::Contact(body) });
 }
 
 /// Resolves an optional `counterpart` component name to its Chrono body handle (`-1` when empty).

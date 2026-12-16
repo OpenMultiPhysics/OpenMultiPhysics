@@ -210,11 +210,7 @@ impl GasParams {
     pub fn relax(&self, theta: f64, p: f64, h: f64) -> f64 {
         let eq = self.theta_eq(p);
         let tau = if eq > theta { self.tau_rel } else { self.tau_abs };
-        if tau <= 0.0 {
-            eq
-        } else {
-            eq + (theta - eq) * (-h / tau).exp()
-        }
+        if tau <= 0.0 { eq } else { eq + (theta - eq) * (-h / tau).exp() }
     }
 }
 
@@ -274,8 +270,21 @@ pub fn equilibrium_radius(pv_gas: f64, p: f64, p_vap: f64, sigma: f64) -> f64 {
 }
 
 /// One backward Euler substep `d` of a bubble coupled to its node: returns the new radius and wall speed.
-#[allow(clippy::too_many_arguments)]
-fn be_bubble(rk: f64, uk: f64, c: f64, kappa: f64, count: f64, p_star: f64, z: f64, d: f64, rho: f64, mu: f64, sigma: f64, pv: f64, rmin: f64) -> (f64, f64) {
+fn be_bubble(
+    rk: f64,
+    uk: f64,
+    c: f64,
+    kappa: f64,
+    count: f64,
+    p_star: f64,
+    z: f64,
+    d: f64,
+    rho: f64,
+    mu: f64,
+    sigma: f64,
+    pv: f64,
+    rmin: f64,
+) -> (f64, f64) {
     let vk = FOUR3PI * rk.powi(3);
     let pg = |r: f64| c / (FOUR3PI * r.powi(3)).powf(kappa);
     let mut r1 = (rk + d * uk).max(rmin);
@@ -283,9 +292,11 @@ fn be_bubble(rk: f64, uk: f64, c: f64, kappa: f64, count: f64, p_star: f64, z: f
         let u1 = (r1 - rk) / d;
         let v1 = FOUR3PI * r1.powi(3);
         let p = p_star + 0.5 * z * count * (v1 - vk) / d;
-        let f = rho * r1 * (u1 - uk) / d + 1.5 * rho * u1 * u1 - (pv + pg(r1) - 2.0 * sigma / r1 - 4.0 * mu * u1 / r1) + p;
+        let f =
+            rho * r1 * (u1 - uk) / d + 1.5 * rho * u1 * u1 - (pv + pg(r1) - 2.0 * sigma / r1 - 4.0 * mu * u1 / r1) + p;
         let du = 1.0 / d;
-        let df = rho * (u1 - uk) / d + rho * r1 * du / d + 3.0 * rho * u1 * du - (-3.0 * kappa * pg(r1) / r1 + 2.0 * sigma / (r1 * r1) - 4.0 * mu * (du / r1 - u1 / (r1 * r1)))
+        let df = rho * (u1 - uk) / d + rho * r1 * du / d + 3.0 * rho * u1 * du
+            - (-3.0 * kappa * pg(r1) / r1 + 2.0 * sigma / (r1 * r1) - 4.0 * mu * (du / r1 - u1 / (r1 * r1)))
             + 0.5 * z * count * 4.0 * PI * r1 * r1 / d;
         let rn = if df.is_finite() && df != 0.0 { (r1 - f / df).clamp(0.5 * r1, 2.0 * r1) } else { r1 };
         if (rn - r1).abs() < 1e-12 * r1 {
@@ -300,8 +311,21 @@ fn be_bubble(rk: f64, uk: f64, c: f64, kappa: f64, count: f64, p_star: f64, z: f
 
 /// Advances the bubbles of a node over the step `h` with the node relation P = P* + (Z/2)·N·dV_b/dt (absolute
 /// pressures). Returns the radius, wall speed, step-mean node pressure and the number of substeps.
-#[allow(clippy::too_many_arguments)]
-pub fn bubble_node_step(r0: f64, u0: f64, c: f64, kappa: f64, count: f64, p_star: f64, z: f64, h: f64, rho: f64, mu: f64, sigma: f64, pv: f64, rmin: f64) -> (f64, f64, f64, usize) {
+pub fn bubble_node_step(
+    r0: f64,
+    u0: f64,
+    c: f64,
+    kappa: f64,
+    count: f64,
+    p_star: f64,
+    z: f64,
+    h: f64,
+    rho: f64,
+    mu: f64,
+    sigma: f64,
+    pv: f64,
+    rmin: f64,
+) -> (f64, f64, f64, usize) {
     let (mut t, mut r, mut u, mut d, mut n) = (0.0_f64, r0, u0, h, 0usize);
     while t < h * (1.0 - 1e-12) && n < 100_000 {
         d = d.min(h - t);
@@ -381,8 +405,20 @@ pub struct Moc {
 impl Moc {
     /// Builds the pipe for the step `dt`: the number of reaches is round(L/(a·Δt)) (at least one) and the wave
     /// speed becomes L/(N·Δt). The wave speed `a` is the nominal one of the fluid and the pipe wall.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(name: &str, node: [usize; 2], len: f64, d: f64, rough: f64, corr: Corr, dz: f64, rho: f64, mu: f64, p_vap: f64, a_nominal: f64, dt: f64) -> Moc {
+    pub fn new(
+        name: &str,
+        node: [usize; 2],
+        len: f64,
+        d: f64,
+        rough: f64,
+        corr: Corr,
+        dz: f64,
+        rho: f64,
+        mu: f64,
+        p_vap: f64,
+        a_nominal: f64,
+        dt: f64,
+    ) -> Moc {
         let area = PI * d * d / 4.0;
         let n = ((len / (a_nominal * dt)).round() as usize).max(1);
         let a = len / (n as f64 * dt);
@@ -468,7 +504,16 @@ impl Moc {
     pub fn set_bubbly(&mut self, par: GasParams) {
         let v_liq = self.area * self.len / self.n as f64;
         let n1 = self.n + 1;
-        self.bubbly = Some(Bubbly { par, count: (par.n_nuc * v_liq).max(1e-30), v_liq, r: vec![par.r_min; n1], u: vec![0.0; n1], c: vec![0.0; n1], theta: vec![par.theta0.max(par.theta_floor()); n1], max_sub: 0 });
+        self.bubbly = Some(Bubbly {
+            par,
+            count: (par.n_nuc * v_liq).max(1e-30),
+            v_liq,
+            r: vec![par.r_min; n1],
+            u: vec![0.0; n1],
+            c: vec![0.0; n1],
+            theta: vec![par.theta0.max(par.theta_floor()); n1],
+            max_sub: 0,
+        });
     }
 
     /// Reach friction pressure drop R(Q) [Pa] at flow `q` (Darcy–Weisbach and the share of the minor losses).
@@ -538,10 +583,12 @@ impl Moc {
         let n = self.n;
         for i in 0..=n {
             if i >= 1 {
-                self.cp[i] = self.p[i - 1] + self.z * self.qd[i - 1] - self.friction(self.qd[i - 1]) - self.unsteady_p(i - 1);
+                self.cp[i] =
+                    self.p[i - 1] + self.z * self.qd[i - 1] - self.friction(self.qd[i - 1]) - self.unsteady_p(i - 1);
             }
             if i < n {
-                self.cm[i] = self.p[i + 1] - self.z * self.qu[i + 1] + self.friction(self.qu[i + 1]) + self.unsteady_p(i + 1);
+                self.cm[i] =
+                    self.p[i + 1] - self.z * self.qu[i + 1] + self.friction(self.qu[i + 1]) + self.unsteady_p(i + 1);
             }
         }
         // wall creep over the step: ε_k(new) = c_k·ΔP + (ε_k − c_k·ΔP)·e^(−Δt/τ_k) with the new pressure (implicit,
@@ -611,7 +658,21 @@ impl Moc {
                 b.c[i] = (b.c[i] + d_pv * vb.powf(b.par.kappa - 1.0)).max(1e-300);
                 b.theta[i] = th;
                 let z_eff = z / (1.0 + s1);
-                let (r, u, p_bar, ns) = bubble_node_step(b.r[i], b.u[i], b.c[i], b.par.kappa, b.count, p_star - og, z_eff, self.dt, self.rho, self.mu, b.par.sigma, self.p_vap, b.par.r_min);
+                let (r, u, p_bar, ns) = bubble_node_step(
+                    b.r[i],
+                    b.u[i],
+                    b.c[i],
+                    b.par.kappa,
+                    b.count,
+                    p_star - og,
+                    z_eff,
+                    self.dt,
+                    self.rho,
+                    self.mu,
+                    b.par.sigma,
+                    self.p_vap,
+                    b.par.r_min,
+                );
                 b.r[i] = r;
                 b.u[i] = u;
                 b.max_sub = b.max_sub.max(ns);
@@ -719,7 +780,15 @@ impl Moc {
         match &self.visco {
             Some(v) => {
                 let dx = self.len / self.n as f64;
-                (0..=self.n).map(|i| v.eps[i].iter().sum::<f64>() * 2.0 * self.area * dx * if i == 0 || i == self.n { 0.5 } else { 1.0 }).sum()
+                (0..=self.n)
+                    .map(|i| {
+                        v.eps[i].iter().sum::<f64>()
+                            * 2.0
+                            * self.area
+                            * dx
+                            * if i == 0 || i == self.n { 0.5 } else { 1.0 }
+                    })
+                    .sum()
             }
             None => 0.0,
         }

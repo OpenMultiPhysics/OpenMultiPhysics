@@ -10,11 +10,13 @@
 pub mod acoustic;
 pub mod coupling;
 pub mod defs;
+pub mod docs;
 pub mod fsi;
 pub mod fwh;
 pub mod geom;
 pub mod helper;
 pub mod link;
+pub mod params;
 pub mod pd_flutter;
 pub mod post;
 pub mod react;
@@ -24,3 +26,9 @@ pub mod viz;
 pub mod vof_fe;
 
 pub use defs::{defs, is_cfd, notes};
+pub use docs::{channel_notes, specific_help};
+
+/// Unified model validation hook for the CFD domain.
+pub fn validate(p: &crate::model::Project, issues: &mut Vec<crate::issue::Issue>) {
+    link::validate(p, issues);
+}

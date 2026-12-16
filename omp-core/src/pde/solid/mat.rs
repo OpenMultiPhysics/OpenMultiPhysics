@@ -220,7 +220,8 @@ pub fn inv6(c: &C6) -> Result<C6, String> {
 
 /// Inverse of a 3 × 3 matrix.
 pub fn inv3(a: &[[f64; 3]; 3]) -> Result<[[f64; 3]; 3], String> {
-    let det: f64 = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+    let det: f64 = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     let scale: f64 = a.iter().flat_map(|r| r.iter()).fold(0.0f64, |s, v| s.max(v.abs()));
     if !(det.abs() > 1e-14 * scale * scale * scale) {

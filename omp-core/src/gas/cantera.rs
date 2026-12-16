@@ -83,8 +83,24 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: c_int,
     ) -> c_int;
-    fn omp_ct_props(h: c_int, t: c_double, p: c_double, y: *const c_double, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
-    fn omp_ct_mix_diff(h: c_int, t: c_double, p: c_double, y: *const c_double, d: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
+    fn omp_ct_props(
+        h: c_int,
+        t: c_double,
+        p: c_double,
+        y: *const c_double,
+        out: *mut c_double,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> c_int;
+    fn omp_ct_mix_diff(
+        h: c_int,
+        t: c_double,
+        p: c_double,
+        y: *const c_double,
+        d: *mut c_double,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> c_int;
     fn omp_ct_reactor_run(
         h: c_int,
         mode: c_int,
@@ -133,7 +149,15 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: c_int,
     ) -> c_int;
-    fn omp_ct_pure_state(h: c_int, mode: *const c_char, a: c_double, b: c_double, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
+    fn omp_ct_pure_state(
+        h: c_int,
+        mode: *const c_char,
+        a: c_double,
+        b: c_double,
+        out: *mut c_double,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> c_int;
     fn omp_ct_pure_crit(h: c_int, out: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
 }
 
@@ -180,9 +204,10 @@ pub fn version() -> String {
 /// `cantera-data`), else the directory found at build time, else "".
 pub fn data_dir() -> String {
     if let Ok(d) = std::env::var("OMP_CANTERA_DATA")
-        && !d.is_empty() {
-            return d;
-        }
+        && !d.is_empty()
+    {
+        return d;
+    }
     for dir in crate::platform::roots() {
         for rel in ["data/cantera", "cantera-data", "../Resources/data/cantera"] {
             let p: PathBuf = dir.join(rel);
@@ -200,9 +225,10 @@ fn init() {
     INIT.call_once(|| {
         let d = data_dir();
         if !d.is_empty()
-            && let Ok(c) = CString::new(d) {
-                unsafe { omp_ct_add_data_dir(c.as_ptr()) };
-            }
+            && let Ok(c) = CString::new(d)
+        {
+            unsafe { omp_ct_add_data_dir(c.as_ptr()) };
+        }
     });
 }
 
@@ -297,17 +323,54 @@ impl Gas {
     pub fn flame_speed(&self, t: f64, p: f64, y: &[f64], set: &crate::model::ChemSettings) -> Result<f64, String> {
         self.check_len(y)?;
         let mut sl = 0.0;
-        call(|e, l| unsafe { omp_ct_flame_speed(self.h, t, p, y.as_ptr(), set.flame_transport.code(), set.flame_ratio, set.flame_slope, set.flame_curve, &mut sl, e, l) })?;
+        call(|e, l| unsafe {
+            omp_ct_flame_speed(
+                self.h,
+                t,
+                p,
+                y.as_ptr(),
+                set.flame_transport.code(),
+                set.flame_ratio,
+                set.flame_slope,
+                set.flame_curve,
+                &mut sl,
+                e,
+                l,
+            )
+        })?;
         Ok(sl)
     }
 
     /// Constant-volume (`constant_p` false) or constant-pressure adiabatic ignition delay [s] (steepest temperature
     /// rise), None when the mixture does not ignite (T rise < 400 K) within `t_max`.
     /// ODE tolerances and ignition temperature rise from the Run Setup (<= 0: defaults).
-    pub fn ignition_delay_mode(&self, constant_p: bool, t: f64, p: f64, y: &[f64], t_max: f64, set: &crate::model::ChemSettings) -> Result<Option<f64>, String> {
+    pub fn ignition_delay_mode(
+        &self,
+        constant_p: bool,
+        t: f64,
+        p: f64,
+        y: &[f64],
+        t_max: f64,
+        set: &crate::model::ChemSettings,
+    ) -> Result<Option<f64>, String> {
         self.check_len(y)?;
         let mut tau = -1.0;
-        call(|e, l| unsafe { omp_ct_ignition_delay_mode(self.h, constant_p as c_int, t, p, y.as_ptr(), t_max, set.rtol, set.atol, set.ign_rise, &mut tau, e, l) })?;
+        call(|e, l| unsafe {
+            omp_ct_ignition_delay_mode(
+                self.h,
+                constant_p as c_int,
+                t,
+                p,
+                y.as_ptr(),
+                t_max,
+                set.rtol,
+                set.atol,
+                set.ign_rise,
+                &mut tau,
+                e,
+                l,
+            )
+        })?;
         Ok(if tau > 0.0 { Some(tau) } else { None })
     }
 
@@ -330,10 +393,20 @@ impl Gas {
     /// Time history of an adiabatic reactor at the (increasing, from 0) output times `times`: constant pressure
     /// (`constant_p`, `p_or_rho` is the pressure) or constant volume (`p_or_rho` is the density).
     /// `rtol` / `atol` <= 0 select the defaults (1e-9 / 1e-15).
-    pub fn reactor(&self, constant_p: bool, t: f64, p_or_rho: f64, y: &[f64], times: &[f64], rtol: f64, atol: f64) -> Result<ReactorHistory, String> {
+    pub fn reactor(
+        &self,
+        constant_p: bool,
+        t: f64,
+        p_or_rho: f64,
+        y: &[f64],
+        times: &[f64],
+        rtol: f64,
+        atol: f64,
+    ) -> Result<ReactorHistory, String> {
         self.check_len(y)?;
         let n = times.len();
-        let mut r = ReactorHistory { t: vec![0.0; n], p: vec![0.0; n], rho: vec![0.0; n], y: vec![vec![0.0; self.n]; n] };
+        let mut r =
+            ReactorHistory { t: vec![0.0; n], p: vec![0.0; n], rho: vec![0.0; n], y: vec![vec![0.0; self.n]; n] };
         let mut yy = vec![0.0; n * self.n];
         call(|e, l| unsafe {
             omp_ct_reactor_run(
@@ -392,11 +465,39 @@ impl Gas {
     /// and wall conductance h·A has ua = h·A / V). `constant_p`: `p_or_rho` is the pressure (the volume follows),
     /// else the density (the volume is fixed). `y` is the composition (updated). `ua = 0` is the adiabatic reactor.
     /// `rtol` / `atol` <= 0 select the defaults (1e-9 / 1e-15).
-    #[allow(clippy::too_many_arguments)]
-    pub fn reactor_step(&mut self, constant_p: bool, t: f64, p_or_rho: f64, y: &mut [f64], dt: f64, ua: f64, t_wall: f64, rtol: f64, atol: f64) -> Result<StepOut, String> {
+    pub fn reactor_step(
+        &mut self,
+        constant_p: bool,
+        t: f64,
+        p_or_rho: f64,
+        y: &mut [f64],
+        dt: f64,
+        ua: f64,
+        t_wall: f64,
+        rtol: f64,
+        atol: f64,
+    ) -> Result<StepOut, String> {
         self.check_len(y)?;
         let (mut tt, mut p, mut rho, mut de) = (t, 0.0, 0.0, 0.0);
-        call(|e, l| unsafe { omp_ct_reactor_step(self.h, constant_p as c_int, &mut tt, p_or_rho, y.as_mut_ptr(), dt, ua, t_wall, rtol, atol, &mut p, &mut rho, &mut de, e, l) })?;
+        call(|e, l| unsafe {
+            omp_ct_reactor_step(
+                self.h,
+                constant_p as c_int,
+                &mut tt,
+                p_or_rho,
+                y.as_mut_ptr(),
+                dt,
+                ua,
+                t_wall,
+                rtol,
+                atol,
+                &mut p,
+                &mut rho,
+                &mut de,
+                e,
+                l,
+            )
+        })?;
         Ok(StepOut { t: tt, p, rho, de })
     }
 
@@ -409,10 +510,30 @@ impl Gas {
         let cap = cap.max(1);
         let (mut from, mut to, mut flux) = (vec![0 as c_int; cap], vec![0 as c_int; cap], vec![0.0f64; cap]);
         let mut n: c_int = 0;
-        call(|e, l| unsafe { omp_ct_rxn_path(self.h, t, p, y.as_ptr(), el.as_ptr(), cap as c_int, from.as_mut_ptr(), to.as_mut_ptr(), flux.as_mut_ptr(), &mut n, e, l) })?;
+        call(|e, l| unsafe {
+            omp_ct_rxn_path(
+                self.h,
+                t,
+                p,
+                y.as_ptr(),
+                el.as_ptr(),
+                cap as c_int,
+                from.as_mut_ptr(),
+                to.as_mut_ptr(),
+                flux.as_mut_ptr(),
+                &mut n,
+                e,
+                l,
+            )
+        })?;
         let total = n.max(0) as usize;
         let m = total.min(cap);
-        Ok(PathEdges { from: from[..m].iter().map(|k| *k as usize).collect(), to: to[..m].iter().map(|k| *k as usize).collect(), flux: flux[..m].to_vec(), total })
+        Ok(PathEdges {
+            from: from[..m].iter().map(|k| *k as usize).collect(),
+            to: to[..m].iter().map(|k| *k as usize).collect(),
+            flux: flux[..m].to_vec(),
+            total,
+        })
     }
 }
 

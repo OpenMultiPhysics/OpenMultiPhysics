@@ -9,7 +9,7 @@
 //!   when asked.
 
 use super::field_rom::FieldRom;
-use super::io::{from_bytes, read_gz_json, RomFile};
+use super::io::{RomFile, from_bytes, read_gz_json};
 use super::opinf::ReducedSystem;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +28,10 @@ pub fn resolve_rom_path(spec: &str) -> Result<PathBuf, String> {
             return Ok(q);
         }
     }
-    Err(format!("ROM file '{}' not found (a relative path is looked up in the working folder and in OMP_ROM_DIR)", spec.trim()))
+    Err(format!(
+        "ROM file '{}' not found (a relative path is looked up in the working folder and in OMP_ROM_DIR)",
+        spec.trim()
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -79,10 +82,14 @@ impl RomBlock {
     /// From a reduced system.
     pub fn from_system(sys: ReducedSystem) -> Result<RomBlock, String> {
         if sys.m > ROM_BLOCK_INTERFACES || sys.outputs.c.rows > ROM_BLOCK_INTERFACES {
-            return Err(format!("a ctl_rom block has at most {ROM_BLOCK_INTERFACES} inputs and outputs (the ROM has {} inputs, {} outputs)", sys.m, sys.outputs.c.rows));
+            return Err(format!(
+                "a ctl_rom block has at most {ROM_BLOCK_INTERFACES} inputs and outputs (the ROM has {} inputs, {} outputs)",
+                sys.m, sys.outputs.c.rows
+            ));
         }
         let out_names = sys.outputs.names.clone();
-        let out_units = (0..sys.outputs.c.rows).map(|k| sys.outputs.units.get(k).cloned().unwrap_or_default()).collect();
+        let out_units =
+            (0..sys.outputs.c.rows).map(|k| sys.outputs.units.get(k).cloned().unwrap_or_default()).collect();
         let x = sys.x0.clone();
         Ok(RomBlock { n_in: sys.m, out_names, out_units, inner: Inner::System { sys, x, started: false } })
     }
@@ -91,7 +98,10 @@ impl RomBlock {
     pub fn from_field(rom: FieldRom, probes: Vec<usize>, with_std: bool) -> Result<RomBlock, String> {
         let n_out = probes.len() * if with_std { 2 } else { 1 };
         if rom.param_names().len() > ROM_BLOCK_INTERFACES || n_out > ROM_BLOCK_INTERFACES {
-            return Err(format!("a ctl_rom block has at most {ROM_BLOCK_INTERFACES} inputs and outputs (the ROM has {} parameters, {n_out} outputs)", rom.param_names().len()));
+            return Err(format!(
+                "a ctl_rom block has at most {ROM_BLOCK_INTERFACES} inputs and outputs (the ROM has {} parameters, {n_out} outputs)",
+                rom.param_names().len()
+            ));
         }
         let name = rom.meta().name.clone();
         let unit = rom.meta().unit.clone();
@@ -100,7 +110,12 @@ impl RomBlock {
             out_names.extend(probes.iter().map(|i| format!("std {name}[{i}]")));
         }
         let out_units = vec![unit; out_names.len()];
-        Ok(RomBlock { n_in: rom.param_names().len(), out_names, out_units, inner: Inner::Field { rom: Box::new(rom), probes, with_std } })
+        Ok(RomBlock {
+            n_in: rom.param_names().len(),
+            out_names,
+            out_units,
+            inner: Inner::Field { rom: Box::new(rom), probes, with_std },
+        })
     }
 
     /// Sets the inputs of this instant, advances over `dt` [s] (time since the previous sample; the first
@@ -117,7 +132,9 @@ impl RomBlock {
                 y.into_iter().map(|v| if v.is_finite() { v } else { 0.0 }).collect()
             }
             Inner::Field { rom, probes, with_std } => {
-                let p: Vec<f64> = (0..rom.param_names().len()).map(|k| u.get(k).copied().unwrap_or_else(|| rom.defaults()[k])).collect();
+                let p: Vec<f64> = (0..rom.param_names().len())
+                    .map(|k| u.get(k).copied().unwrap_or_else(|| rom.defaults()[k]))
+                    .collect();
                 let (f, s) = rom.predict(&p);
                 let mut y: Vec<f64> = probes.iter().map(|&i| f[i]).collect();
                 if *with_std {

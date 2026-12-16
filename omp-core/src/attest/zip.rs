@@ -31,7 +31,13 @@ pub fn list_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             if p.is_dir() {
                 walk(base, &p, out)?;
             } else {
-                let rel = p.strip_prefix(base).map_err(|e| e.to_string())?.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                let rel = p
+                    .strip_prefix(base)
+                    .map_err(|e| e.to_string())?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 out.push((rel, p));
             }
         }
@@ -123,14 +129,20 @@ fn rd16(b: &[u8], o: usize) -> Result<usize, String> {
 }
 
 fn rd32(b: &[u8], o: usize) -> Result<usize, String> {
-    b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize).ok_or_else(|| "truncated ZIP file".to_string())
+    b.get(o..o + 4)
+        .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize)
+        .ok_or_else(|| "truncated ZIP file".to_string())
 }
 
 /// Extracts a ZIP written by [`write_zip`] (stored entries) into `dest`; returns the single top-level folder
 /// name when all entries share one. Refuses names that would leave `dest` and compressed entries.
 pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<Option<String>, String> {
     let b = std::fs::read(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
-    let eocd = (0..b.len().saturating_sub(21)).rev().take(70_000).find(|&i| b[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]).ok_or("not a ZIP file")?;
+    let eocd = (0..b.len().saturating_sub(21))
+        .rev()
+        .take(70_000)
+        .find(|&i| b[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or("not a ZIP file")?;
     let n = rd16(&b, eocd + 10)?;
     let mut p = rd32(&b, eocd + 16)?;
     let mut tops = std::collections::BTreeSet::new();
@@ -156,7 +168,12 @@ pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<Option<String>, Strin
         }
         // only plain relative names: no drive letters or other ':' (absolute on Windows), no '\\', no '..'
         let plain = Path::new(&name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-        if name.starts_with('/') || name.contains(['\\', ':']) || name.split('/').any(|s| s == ".." || s.is_empty()) || !plain || Path::new(&name).is_absolute() {
+        if name.starts_with('/')
+            || name.contains(['\\', ':'])
+            || name.split('/').any(|s| s == ".." || s.is_empty())
+            || !plain
+            || Path::new(&name).is_absolute()
+        {
             return Err(format!("unsafe entry name '{name}'"));
         }
         let lnlen = rd16(&b, lho + 26)?;

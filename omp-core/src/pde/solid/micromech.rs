@@ -206,7 +206,9 @@ pub fn layered_stiffness(c: &[C6], f: &[f64], normal: usize) -> Result<C6, Strin
         _ => [2, 3, 4],
     };
     let inn: Vec<usize> = (0..6).filter(|i| !out.contains(i)).collect();
-    let sub = |m: &C6, r: &[usize], s: &[usize]| -> Vec<Vec<f64>> { r.iter().map(|&i| s.iter().map(|&j| m[i][j]).collect()).collect() };
+    let sub = |m: &C6, r: &[usize], s: &[usize]| -> Vec<Vec<f64>> {
+        r.iter().map(|&i| s.iter().map(|&j| m[i][j]).collect()).collect()
+    };
     let mm = |a: &[Vec<f64>], b: &[Vec<f64>]| -> Vec<Vec<f64>> {
         (0..a.len()).map(|i| (0..b[0].len()).map(|j| (0..b.len()).map(|k| a[i][k] * b[k][j]).sum()).collect()).collect()
     };
@@ -284,13 +286,20 @@ pub fn closure(a: &[[f64; 3]; 3], kind: Closure) -> A4 {
             for k in 0..3 {
                 for l in 0..3 {
                     lin[i][j][k][l] = -(kd(i, j) * kd(k, l) + kd(i, k) * kd(j, l) + kd(i, l) * kd(j, k)) / 35.0
-                        + (a[i][j] * kd(k, l) + a[i][k] * kd(j, l) + a[i][l] * kd(j, k) + a[k][l] * kd(i, j) + a[j][l] * kd(i, k) + a[j][k] * kd(i, l)) / 7.0;
+                        + (a[i][j] * kd(k, l)
+                            + a[i][k] * kd(j, l)
+                            + a[i][l] * kd(j, k)
+                            + a[k][l] * kd(i, j)
+                            + a[j][l] * kd(i, k)
+                            + a[j][k] * kd(i, l))
+                            / 7.0;
                     quad[i][j][k][l] = a[i][j] * a[k][l];
                 }
             }
         }
     }
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     let f = match kind {
         Closure::Linear => 0.0,
         Closure::Quadratic => 1.0,
@@ -338,7 +347,16 @@ pub fn orientation_average(c_ud: &C6, a2: &[[f64; 3]; 3], a4: &A4) -> C6 {
 /// Effective stiffness of a short-fibre composite: Mori–Tanaka unit cell of aligned spheroids (aspect
 /// ratio `aspect`, volume fraction `vf`, isotropic phases) averaged over the orientation tensor `a2`
 /// with the closure `cl` (two-step method, Camacho et al. 1990).
-pub fn short_fibre_stiffness(em: f64, num: f64, ef: f64, nuf: f64, vf: f64, aspect: f64, a2: &[[f64; 3]; 3], cl: Closure) -> Result<C6, String> {
+pub fn short_fibre_stiffness(
+    em: f64,
+    num: f64,
+    ef: f64,
+    nuf: f64,
+    vf: f64,
+    aspect: f64,
+    a2: &[[f64; 3]; 3],
+    cl: Closure,
+) -> Result<C6, String> {
     let cm = super::mat::iso3d(em, num);
     let cf = super::mat::iso3d(ef, nuf);
     let ud = mori_tanaka(&cm, &cf, vf, &eshelby_spheroid(num, aspect))?;
@@ -357,7 +375,8 @@ pub fn folgar_tucker_rate(a: &[[f64; 3]; 3], l: &[[f64; 3]; 3], ci: f64, lambda:
             d[i][j] = 0.5 * (l[i][j] + l[j][i]);
         }
     }
-    let gd = (2.0 * (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| d[i][j] * d[i][j]).sum::<f64>()).sqrt();
+    let gd =
+        (2.0 * (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| d[i][j] * d[i][j]).sum::<f64>()).sqrt();
     let a4 = closure(a, cl);
     let mut r = [[0.0f64; 3]; 3];
     for i in 0..3 {
@@ -381,7 +400,15 @@ pub fn folgar_tucker_rate(a: &[[f64; 3]; 3], l: &[[f64; 3]; 3], ci: f64, lambda:
 }
 
 /// Integrates the Folgar–Tucker equation with classical RK4 for a constant velocity gradient.
-pub fn folgar_tucker(a0: &[[f64; 3]; 3], l: &[[f64; 3]; 3], ci: f64, aspect: f64, cl: Closure, t_end: f64, n_steps: usize) -> [[f64; 3]; 3] {
+pub fn folgar_tucker(
+    a0: &[[f64; 3]; 3],
+    l: &[[f64; 3]; 3],
+    ci: f64,
+    aspect: f64,
+    cl: Closure,
+    t_end: f64,
+    n_steps: usize,
+) -> [[f64; 3]; 3] {
     let lambda = (aspect * aspect - 1.0) / (aspect * aspect + 1.0);
     let n = n_steps.max(1);
     let h = t_end / n as f64;

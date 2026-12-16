@@ -23,10 +23,9 @@ pub mod machine_tools;
 pub mod welding;
 
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadParam, CadPart, CitedParamRange,
-    ConnectionPort, DimValue, ExposedCadParam, FeatureOp, JointKind, JointMotorKind,
-    JointMotorSpec, PartInstance, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoSignal, PlcIoType,
-    PortKind, SimReadyMetadata, SizePreset, Sketch2D, SketchPlane, Transform3D,
+    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadParam, CadPart, CitedParamRange, ConnectionPort, DimValue,
+    ExposedCadParam, FeatureOp, JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, PlcIoDir,
+    PlcIoProfile, PlcIoSignal, PlcIoType, PortKind, SimReadyMetadata, SizePreset, Sketch2D, SketchPlane, Transform3D,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -114,14 +113,7 @@ pub fn resolve_preset_param(
 }
 
 /// Create a parametric box [`CadPart`] centered at the local origin `[0, 0, 0]`.
-pub fn make_box_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-) -> CadPart {
+pub fn make_box_part(id: &str, name: &str, material: &str, sx: f64, sy: f64, sz: f64) -> CadPart {
     let mut p = CadPart::new(id, name);
     p.material_id = Some(material.into());
     p.add_param(CadParam::new("sx", sx.max(1e-3), "m"));
@@ -131,11 +123,7 @@ pub fn make_box_part(
         "body",
         CadFeatureKind::PrimitiveBox {
             center: [0.0, 0.0, 0.0],
-            size: [
-                DimValue::Param("sx".into()),
-                DimValue::Param("sy".into()),
-                DimValue::Param("sz".into()),
-            ],
+            size: [DimValue::Param("sx".into()), DimValue::Param("sy".into()), DimValue::Param("sz".into())],
             op: FeatureOp::NewBody,
         },
     );
@@ -143,20 +131,11 @@ pub fn make_box_part(
 }
 
 /// Create a composite multi-box [`CadPart`] combining 2–4 overlapping or joined rectangular ribs/bosses.
-pub fn make_multi_box_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    boxes: &[(&str, [f64; 3], [f64; 3])],
-) -> CadPart {
+pub fn make_multi_box_part(id: &str, name: &str, material: &str, boxes: &[(&str, [f64; 3], [f64; 3])]) -> CadPart {
     let mut p = CadPart::new(id, name);
     p.material_id = Some(material.into());
     for (idx, (fname, center, size)) in boxes.iter().enumerate() {
-        let op = if idx == 0 {
-            FeatureOp::NewBody
-        } else {
-            FeatureOp::Add
-        };
+        let op = if idx == 0 { FeatureOp::NewBody } else { FeatureOp::Add };
         p.add_feature(
             *fname,
             CadFeatureKind::PrimitiveBox {
@@ -202,7 +181,6 @@ pub fn make_cyl_part(
 }
 
 /// Create a parametric tapered cone/frustum [`CadPart`] centered at `[0, 0, 0]` along `axis`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_cone_part(
     id: &str,
     name: &str,
@@ -231,13 +209,7 @@ pub fn make_cone_part(
 }
 
 /// Create a parametric sphere [`CadPart`] centered at `[0, 0, 0]`.
-pub fn make_sphere_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    radius: f64,
-    segments: usize,
-) -> CadPart {
+pub fn make_sphere_part(id: &str, name: &str, material: &str, radius: f64, segments: usize) -> CadPart {
     let mut p = CadPart::new(id, name);
     p.material_id = Some(material.into());
     p.add_feature(
@@ -253,7 +225,6 @@ pub fn make_sphere_part(
 }
 
 /// Register a [`CadPart`] (deduplicated by `part.id`) and place one [`PartInstance`] in `asm`.
-#[allow(clippy::too_many_arguments)]
 pub fn place_part(
     asm: &mut AssemblyAsset,
     inst_id: &str,
@@ -280,7 +251,6 @@ pub fn place_part(
 }
 
 /// Place an additional instance of an already-registered [`CadPart`] by `part_id`.
-#[allow(clippy::too_many_arguments)]
 pub fn place_existing_part(
     asm: &mut AssemblyAsset,
     inst_id: &str,
@@ -326,7 +296,6 @@ pub fn expose_param(
 }
 
 /// Add a kinematic [`AssemblyJoint`] with normalized axis and optional travel limits and motor.
-#[allow(clippy::too_many_arguments)]
 pub fn add_joint(
     asm: &mut AssemblyAsset,
     id: &str,
@@ -341,11 +310,7 @@ pub fn add_joint(
     source_mate: &str,
 ) {
     let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-    let unit_ax = if l > 1e-12 {
-        [axis[0] / l, axis[1] / l, axis[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
+    let unit_ax = if l > 1e-12 { [axis[0] / l, axis[1] / l, axis[2] / l] } else { [0.0, 0.0, 1.0] };
     asm.joints.push(AssemblyJoint {
         id: id.into(),
         name: name.into(),
@@ -363,19 +328,11 @@ pub fn add_joint(
 }
 
 pub fn rot_motor(mode: &str, value: f64) -> Option<JointMotorSpec> {
-    Some(JointMotorSpec {
-        kind: JointMotorKind::Rotational,
-        mode: mode.into(),
-        value,
-    })
+    Some(JointMotorSpec { kind: JointMotorKind::Rotational, mode: mode.into(), value })
 }
 
 pub fn lin_motor(mode: &str, value: f64) -> Option<JointMotorSpec> {
-    Some(JointMotorSpec {
-        kind: JointMotorKind::Linear,
-        mode: mode.into(),
-        value,
-    })
+    Some(JointMotorSpec { kind: JointMotorKind::Linear, mode: mode.into(), value })
 }
 
 /// Construct an oriented [`ConnectionPort`] with normalized normal and up vectors.
@@ -389,24 +346,12 @@ pub fn make_port(
 ) -> ConnectionPort {
     let norm = |v: [f64; 3]| {
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if l > 1e-12 {
-            [v[0] / l, v[1] / l, v[2] / l]
-        } else {
-            [0.0, 0.0, 1.0]
-        }
+        if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
     };
-    ConnectionPort {
-        name: name.into(),
-        kind,
-        pos_m,
-        normal: norm(normal),
-        up: norm(up),
-        mating_diameter_m,
-    }
+    ConnectionPort { name: name.into(), kind, pos_m, normal: norm(normal), up: norm(up), mating_diameter_m }
 }
 
 /// Construct a [`PlcIoSignal`] record.
-#[allow(clippy::too_many_arguments)]
 pub fn make_signal(
     tag: &str,
     dir: PlcIoDir,
@@ -430,7 +375,6 @@ pub fn make_signal(
 }
 
 /// Construct a [`SimReadyMetadata`] bundle with standard presets and PBR palette.
-#[allow(clippy::too_many_arguments)]
 pub fn make_metadata(
     asset_id: &str,
     display_name: &str,
@@ -605,28 +549,13 @@ fn register_cyl_params(p: &mut CadPart, radius: f64, height: f64) {
 /// Compute an orthonormal basis `(u, ax)` for revolution around unit axis `ax`.
 fn revolve_plane_for_axis(axis: [f64; 3]) -> (SketchPlane, [f64; 3]) {
     let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-    let ax = if l > 1e-12 {
-        [axis[0] / l, axis[1] / l, axis[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let ref_v = if ax[2].abs() < 0.9 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let raw_u = [
-        ref_v[1] * ax[2] - ref_v[2] * ax[1],
-        ref_v[2] * ax[0] - ref_v[0] * ax[2],
-        ref_v[0] * ax[1] - ref_v[1] * ax[0],
-    ];
+    let ax = if l > 1e-12 { [axis[0] / l, axis[1] / l, axis[2] / l] } else { [0.0, 0.0, 1.0] };
+    let ref_v = if ax[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let raw_u =
+        [ref_v[1] * ax[2] - ref_v[2] * ax[1], ref_v[2] * ax[0] - ref_v[0] * ax[2], ref_v[0] * ax[1] - ref_v[1] * ax[0]];
     let ul = (raw_u[0] * raw_u[0] + raw_u[1] * raw_u[1] + raw_u[2] * raw_u[2]).sqrt();
     let u = [raw_u[0] / ul, raw_u[1] / ul, raw_u[2] / ul];
-    let plane = SketchPlane::Custom {
-        origin: [0.0, 0.0, 0.0],
-        x_axis: u,
-        y_axis: ax,
-    };
+    let plane = SketchPlane::Custom { origin: [0.0, 0.0, 0.0], x_axis: u, y_axis: ax };
     (plane, ax)
 }
 
@@ -634,7 +563,6 @@ fn revolve_plane_for_axis(axis: [f64; 3]) -> (SketchPlane, [f64; 3]) {
 ///
 /// The extruded depth is symmetric along the sketch plane normal; `depth_param` binds the
 /// extrusion depth to one of `"sx"`, `"sy"`, or `"sz"` when parametric sweeps vary that axis.
-#[allow(clippy::too_many_arguments)]
 pub fn make_profile_extrude_part(
     id: &str,
     name: &str,
@@ -685,18 +613,7 @@ pub fn make_chamfered_box_part(
     let hx = 0.5 * sx.max(1e-3);
     let hy = 0.5 * sy.max(1e-3);
     let pts = chamfered_rect_2d(hx, hy, chamfer);
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        SketchPlane::XY { z: 0.0 },
-        &pts,
-        None,
-        "sz",
-        sx,
-        sy,
-        sz,
-    )
+    make_profile_extrude_part(id, name, material, SketchPlane::XY { z: 0.0 }, &pts, None, "sz", sx, sy, sz)
 }
 
 /// Create a 3D multi-station lofted solid [`CadPart`] along Z (or X / Y) with beveled top and
@@ -704,7 +621,6 @@ pub fn make_chamfered_box_part(
 ///
 /// `stations` contains `(z_offset_m, half_x_m, half_y_m, corner_chamfer_m)` ordered with strictly
 /// increasing `z_offset_m` along the loft axis (`axis`: `'x'`, `'y'`, or `'z'`).
-#[allow(clippy::too_many_arguments)]
 pub fn make_lofted_box_part(
     id: &str,
     name: &str,
@@ -720,11 +636,7 @@ pub fn make_lofted_box_part(
     }
     let plane = match axis {
         'x' | 'X' => SketchPlane::YZ { x: 0.0 },
-        'y' | 'Y' => SketchPlane::Custom {
-            origin: [0.0, 0.0, 0.0],
-            x_axis: [0.0, 0.0, 1.0],
-            y_axis: [1.0, 0.0, 0.0],
-        },
+        'y' | 'Y' => SketchPlane::Custom { origin: [0.0, 0.0, 0.0], x_axis: [0.0, 0.0, 1.0], y_axis: [1.0, 0.0, 0.0] },
         _ => SketchPlane::XY { z: 0.0 },
     };
     let mut p = CadPart::new(id, name);
@@ -750,19 +662,12 @@ pub fn make_lofted_box_part(
     if profiles.len() < 2 {
         return make_box_part(id, name, material, sx, sy, sz);
     }
-    p.add_feature(
-        "loft_body",
-        CadFeatureKind::Loft {
-            profiles,
-            op: FeatureOp::NewBody,
-        },
-    );
+    p.add_feature("loft_body", CadFeatureKind::Loft { profiles, op: FeatureOp::NewBody });
     p
 }
 
 /// Create a 3D beveled industrial housing (chamfered on vertical edges + top/bottom perimeter bevels),
 /// fitting strictly inside `[-sx/2, sx/2] x [-sy/2, sy/2] x [-sz/2, sz/2]`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_beveled_housing_part(
     id: &str,
     name: &str,
@@ -792,14 +697,7 @@ pub fn make_beveled_housing_part(
 
 /// Create a stepped, flanged industrial floor pedestal (wide baseplate -> chamfered tapered
 /// column -> top mounting flange), fitting strictly inside `[-sx/2, sx/2] x [-sy/2, sy/2] x [-sz/2, sz/2]`.
-pub fn make_ribbed_pedestal_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-) -> CadPart {
+pub fn make_ribbed_pedestal_part(id: &str, name: &str, material: &str, sx: f64, sy: f64, sz: f64) -> CadPart {
     let hx = 0.5 * sx.max(1e-3);
     let hy = 0.5 * sy.max(1e-3);
     let hz = 0.5 * sz.max(1e-3);
@@ -929,18 +827,7 @@ pub fn make_c_channel_x_part(
             [-hy, -hz + flg_t],
         ]
     };
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        SketchPlane::YZ { x: 0.0 },
-        &pts,
-        None,
-        "sx",
-        sx,
-        sy,
-        sz,
-    )
+    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", sx, sy, sz)
 }
 
 /// Analytical mass (`kg`) of [`make_c_channel_x_part`].
@@ -956,15 +843,7 @@ pub fn c_channel_x_mass(sx: f64, sy: f64, sz: f64, mat: &str) -> f64 {
 
 /// Create a structural I-beam / H-column cross-section extruded along `axis` (`'x'`, `'y'`, or `'z'`),
 /// fitting strictly inside `[-sx/2, sx/2] x [-sy/2, sy/2] x [-sz/2, sz/2]`.
-pub fn make_ibeam_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    axis: char,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-) -> CadPart {
+pub fn make_ibeam_part(id: &str, name: &str, material: &str, axis: char, sx: f64, sy: f64, sz: f64) -> CadPart {
     let (plane, depth_param, w, h) = match axis {
         'x' | 'X' => (SketchPlane::YZ { x: 0.0 }, "sx", sy, sz),
         'y' | 'Y' => (SketchPlane::XZ { y: 0.0 }, "sy", sx, sz),
@@ -1050,30 +929,12 @@ pub fn make_tslot_table_part(
     }
     pts.push([-hy, hz]);
     pts.push([-hy, -hz + apron]);
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        SketchPlane::YZ { x: 0.0 },
-        &pts,
-        None,
-        "sx",
-        sx,
-        sy,
-        sz,
-    )
+    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", sx, sy, sz)
 }
 
 /// Create a stepped cast-iron machine column or C-frame headstock (`YZ` stepped profile extruded
 /// along X, `depth = Param("sx")`), fitting strictly inside `[-sx/2, sx/2] x [-sy/2, sy/2] x [-sz/2, sz/2]`.
-pub fn make_stepped_column_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-) -> CadPart {
+pub fn make_stepped_column_part(id: &str, name: &str, material: &str, sx: f64, sy: f64, sz: f64) -> CadPart {
     let hy = 0.5 * sy.max(1e-3);
     let hz = 0.5 * sz.max(1e-3);
     if sy < 0.10 || sz < 0.20 {
@@ -1092,30 +953,11 @@ pub fn make_stepped_column_part(
         [hy - 0.08 * sy, hz],
         [-hy, hz],
     ];
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        SketchPlane::YZ { x: 0.0 },
-        &pts,
-        None,
-        "sx",
-        sx,
-        sy,
-        sz,
-    )
+    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", sx, sy, sz)
 }
 
 /// Create an L-shaped mounting bracket or fixture stop block extruded along `axis` (`'x'` or `'y'`).
-pub fn make_l_bracket_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    axis: char,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-) -> CadPart {
+pub fn make_l_bracket_part(id: &str, name: &str, material: &str, axis: char, sx: f64, sy: f64, sz: f64) -> CadPart {
     let (plane, depth_param, w, h) = match axis {
         'x' | 'X' => (SketchPlane::YZ { x: 0.0 }, "sx", sy, sz),
         _ => (SketchPlane::XZ { y: 0.0 }, "sy", sx, sz),
@@ -1123,14 +965,7 @@ pub fn make_l_bracket_part(
     let hw = 0.5 * w.max(1e-3);
     let hh = 0.5 * h.max(1e-3);
     let leg_t = (0.34 * w.min(h)).clamp(0.004, 0.45 * w.min(h));
-    let pts = [
-        [-hw, -hh],
-        [hw, -hh],
-        [hw, -hh + leg_t],
-        [-hw + leg_t, -hh + leg_t],
-        [-hw + leg_t, hh],
-        [-hw, hh],
-    ];
+    let pts = [[-hw, -hh], [hw, -hh], [hw, -hh + leg_t], [-hw + leg_t, -hh + leg_t], [-hw + leg_t, hh], [-hw, hh]];
     make_profile_extrude_part(id, name, material, plane, &pts, None, depth_param, sx, sy, sz)
 }
 
@@ -1138,7 +973,6 @@ pub fn make_l_bracket_part(
 /// (using `Extrude` with an outer loop + single inner hole), fitting strictly inside `[-sx/2, sx/2] x [-sy/2, sy/2] x [-sz/2, sz/2]`.
 ///
 /// `normal_axis` is `'x'` (panel in YZ plane, depth along X) or `'y'` (panel in XZ plane, depth along Y).
-#[allow(clippy::too_many_arguments)]
 pub fn make_window_frame_part(
     id: &str,
     name: &str,
@@ -1163,18 +997,7 @@ pub fn make_window_frame_part(
     let iw = hw - fw;
     let ih = hh - fw;
     let hole = [[-iw, -ih], [-iw, ih], [iw, ih], [iw, -ih]];
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        plane,
-        &outer,
-        Some(&hole),
-        depth_param,
-        sx,
-        sy,
-        sz,
-    )
+    make_profile_extrude_part(id, name, material, plane, &outer, Some(&hole), depth_param, sx, sy, sz)
 }
 
 /// Analytical mass (`kg`) of [`make_window_frame_part`].
@@ -1203,72 +1026,25 @@ pub fn make_fillet_weld_bead_part(
     let hl = 0.5 * leg.max(2e-3);
     // In local YZ (u = Y, v = Z), hypotenuse faces away from the web-flange corner with slight weld crown.
     let pts = if pos_y_side {
-        vec![
-            [-hl, -hl],
-            [hl, -hl],
-            [0.08 * hl, 0.08 * hl],
-            [-hl, hl],
-        ]
+        vec![[-hl, -hl], [hl, -hl], [0.08 * hl, 0.08 * hl], [-hl, hl]]
     } else {
-        vec![
-            [-hl, -hl],
-            [hl, -hl],
-            [hl, hl],
-            [-0.08 * hl, 0.08 * hl],
-        ]
+        vec![[-hl, -hl], [hl, -hl], [hl, hl], [-0.08 * hl, 0.08 * hl]]
     };
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        SketchPlane::YZ { x: 0.0 },
-        &pts,
-        None,
-        "sx",
-        len,
-        leg,
-        leg,
-    )
+    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", len, leg, leg)
 }
 
 /// Create a crowned V-groove butt-weld fusion seam (`XZ` crowned profile extruded along Y).
-pub fn make_butt_weld_seam_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    bw: f64,
-    len: f64,
-    bead_h: f64,
-) -> CadPart {
+pub fn make_butt_weld_seam_part(id: &str, name: &str, material: &str, bw: f64, len: f64, bead_h: f64) -> CadPart {
     let hx = 0.5 * bw.max(2e-3);
     let hz = 0.5 * bead_h.max(2e-3);
     let crown = (0.18 * bead_h).clamp(0.0008, 0.30 * bead_h);
     let root = hx * 0.62;
-    let pts = [
-        [-root, -hz],
-        [root, -hz],
-        [hx, hz - crown],
-        [0.45 * hx, hz],
-        [-0.45 * hx, hz],
-        [-hx, hz - crown],
-    ];
-    make_profile_extrude_part(
-        id,
-        name,
-        material,
-        SketchPlane::XZ { y: 0.0 },
-        &pts,
-        None,
-        "sy",
-        bw,
-        len,
-        bead_h,
-    )
+    let pts = [[-root, -hz], [root, -hz], [hx, hz - crown], [0.45 * hx, hz], [-0.45 * hx, hz], [-hx, hz - crown]];
+    make_profile_extrude_part(id, name, material, SketchPlane::XZ { y: 0.0 }, &pts, None, "sy", bw, len, bead_h)
 }
 
 /// Create a 100%-watertight 360-deg revolved solid [`CadPart`] around `axis` from meridian
 /// profile `profile_rh` (`[radius_m, axial_m]`, `radius_m >= 0`).
-#[allow(clippy::too_many_arguments)]
 pub fn make_revolved_profile_part(
     id: &str,
     name: &str,
@@ -1304,7 +1080,6 @@ pub fn make_revolved_profile_part(
 
 /// Create a stepped motor / harmonic-drive joint drum with mounting flange, ribbed waist, and
 /// chamfered end-cap collar, fitting strictly inside `(radius, ±height/2)`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_stepped_drum_part(
     id: &str,
     name: &str,
@@ -1341,7 +1116,6 @@ pub fn make_stepped_drum_part(
 
 /// Create a conveyor roller or crowned drive pulley with recessed axle journals and chamfered
 /// barrel shoulders, fitting strictly inside `(radius, ±height/2)`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_roller_part(
     id: &str,
     name: &str,
@@ -1378,7 +1152,6 @@ pub fn make_roller_part(
 
 /// Create a traction wheel with chamfered tire shoulder, recessed hub dish, and central axle boss,
 /// fitting strictly inside `(radius, ±width/2)`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_wheel_hub_part(
     id: &str,
     name: &str,
@@ -1419,7 +1192,6 @@ pub fn make_wheel_hub_part(
 
 /// Create a stepped machining spindle nose / chuck / nutrunner / extruder cartridge with bearing
 /// collar, stepped body, and tapered tool nose, fitting strictly inside `(radius, ±height/2)`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_spindle_nose_part(
     id: &str,
     name: &str,
@@ -1455,7 +1227,6 @@ pub fn make_spindle_nose_part(
 /// Create a stepped GMAW/WAAM welding torch or fiber laser cutting head with upper mounting
 /// collar, stepped cooling jacket, tapered copper nozzle shroud, and tip orifice, fitting strictly
 /// inside bottom radius `r_bot` and top radius `r_top` across `[-height/2, +height/2]`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_torch_nozzle_part(
     id: &str,
     name: &str,
@@ -1493,7 +1264,6 @@ pub fn make_torch_nozzle_part(
 
 /// Create a hollow ASME-style raised-face pipe flange (`r_bore > 0`) with raised sealing face,
 /// beveled rim, and outer hub fillet, fitting strictly inside `(r_flange, ±thickness/2)`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_pipe_flange_part(
     id: &str,
     name: &str,
@@ -1539,7 +1309,6 @@ pub fn make_pipe_flange_part(
 }
 
 /// Create a hollow annular pipe stub / gasket ring / fume duct (`r_in` to `r_out`) with chamfered ends.
-#[allow(clippy::too_many_arguments)]
 pub fn make_hollow_pipe_part(
     id: &str,
     name: &str,
@@ -1555,14 +1324,7 @@ pub fn make_hollow_pipe_part(
     let hl = 0.5 * length.max(0.003);
     let ch = (0.12 * (ro - ri)).min(0.15 * length);
     let prof = if ch >= 6e-4 {
-        vec![
-            [ri, -hl],
-            [ro - ch, -hl],
-            [ro, -hl + ch],
-            [ro, hl - ch],
-            [ro - ch, hl],
-            [ri, hl],
-        ]
+        vec![[ri, -hl], [ro - ch, -hl], [ro, -hl + ch], [ro, hl - ch], [ro - ch, hl], [ri, hl]]
     } else {
         vec![[ri, -hl], [ro, -hl], [ro, hl], [ri, hl]]
     };
@@ -1571,7 +1333,6 @@ pub fn make_hollow_pipe_part(
 
 /// Create a 360-deg optical LiDAR scanner turret with base collar, recessed optical window band,
 /// and beveled top dome cap, fitting strictly inside `(radius, ±height/2)`.
-#[allow(clippy::too_many_arguments)]
 pub fn make_lidar_head_part(
     id: &str,
     name: &str,
@@ -1622,19 +1383,11 @@ pub fn make_andon_tier_part(
     let h = height;
     let hh = 0.5 * h;
     let r_neck = r * 0.90;
-    let prof = [
-        [0.0, -hh],
-        [r_neck, -hh],
-        [r, -hh + 0.14 * h],
-        [r, hh - 0.14 * h],
-        [r_neck, hh],
-        [0.0, hh],
-    ];
+    let prof = [[0.0, -hh], [r_neck, -hh], [r, -hh + 0.14 * h], [r, hh - 0.14 * h], [r_neck, hh], [0.0, hh]];
     make_revolved_profile_part(id, name, material, [0.0, 0.0, 1.0], &prof, segments, r, h)
 }
 
 /// Create a domed top cap (piezo buzzer cap, protective dome, or E-stop mushroom pushbutton).
-#[allow(clippy::too_many_arguments)]
 pub fn make_domed_cap_part(
     id: &str,
     name: &str,
@@ -1664,7 +1417,6 @@ pub fn make_domed_cap_part(
 }
 
 /// Create a stepped C-mount optical lens barrel with focus ring, knurled collar, and front bezel.
-#[allow(clippy::too_many_arguments)]
 pub fn make_camera_lens_part(
     id: &str,
     name: &str,
@@ -1696,7 +1448,6 @@ pub fn make_camera_lens_part(
 }
 
 /// Create a cylindrical threaded proximity-sensor barrel with dual hex-nut mounting shoulders.
-#[allow(clippy::too_many_arguments)]
 pub fn make_prox_barrel_part(
     id: &str,
     name: &str,
@@ -1731,14 +1482,7 @@ pub fn make_prox_barrel_part(
 }
 
 /// Create a hexagonal fastener head / nut (`6`-sided prism extruded along `axis`).
-pub fn make_hex_nut_part(
-    id: &str,
-    name: &str,
-    material: &str,
-    axis: [f64; 3],
-    radius: f64,
-    height: f64,
-) -> CadPart {
+pub fn make_hex_nut_part(id: &str, name: &str, material: &str, axis: [f64; 3], radius: f64, height: f64) -> CadPart {
     let r = radius.max(0.003);
     let h = height.max(0.003);
     let (plane, depth_param) = if axis[0].abs() > 0.5 {

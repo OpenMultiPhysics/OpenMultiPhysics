@@ -109,9 +109,7 @@ pub fn step_nitinol_1d(params: &NitinolParams, state: &mut NitinolState, new_str
     if sig_trial_abs > fwd_limit && xi < 1.0 {
         // Forward transformation A -> M: solve f(x) = eps_abs - eps_l*x - S(x)*(sig_s_am + d_am*x) = 0 on [xi, 1].
         let d_am = sig_f_am - sig_s_am;
-        let f_at = |x: f64| -> f64 {
-            eps_abs - params.eps_l * x - params.compliance(x) * (sig_s_am + d_am * x)
-        };
+        let f_at = |x: f64| -> f64 { eps_abs - params.eps_l * x - params.compliance(x) * (sig_s_am + d_am * x) };
         if f_at(1.0) >= 0.0 {
             xi = 1.0;
         } else {
@@ -120,9 +118,7 @@ pub fn step_nitinol_1d(params: &NitinolParams, state: &mut NitinolState, new_str
     } else if sig_trial_abs < rev_limit && xi > 0.0 {
         // Reverse transformation M -> A: solve g(x) = eps_abs - eps_l*x - S(x)*(sig_f_ma + d_ma*x) = 0 on [0, xi].
         let d_ma = sig_s_ma - sig_f_ma;
-        let g_at = |x: f64| -> f64 {
-            eps_abs - params.eps_l * x - params.compliance(x) * (sig_f_ma + d_ma * x)
-        };
+        let g_at = |x: f64| -> f64 { eps_abs - params.eps_l * x - params.compliance(x) * (sig_f_ma + d_ma * x) };
         if g_at(0.0) <= 0.0 {
             xi = 0.0;
         } else {
@@ -136,11 +132,7 @@ pub fn step_nitinol_1d(params: &NitinolParams, state: &mut NitinolState, new_str
     state.strain = new_strain;
     state.xi = xi;
     state.dir_sign = sign;
-    state.stress_pa = if new_strain.abs() <= 1e-15 && xi == 0.0 {
-        0.0
-    } else {
-        sign * sig_abs.max(0.0)
-    };
+    state.stress_pa = if new_strain.abs() <= 1e-15 && xi == 0.0 { 0.0 } else { sign * sig_abs.max(0.0) };
 }
 
 fn bisect_root<F>(f: F, mut lo: f64, mut hi: f64, iters: usize) -> f64
@@ -182,11 +174,7 @@ pub fn simulate_uniaxial_cycle(
 
     let mut w_diss = 0.0;
     for i in 1..=2 * n {
-        let frac = if i <= n {
-            i as f64 / n as f64
-        } else {
-            (2 * n - i) as f64 / n as f64
-        };
+        let frac = if i <= n { i as f64 / n as f64 } else { (2 * n - i) as f64 / n as f64 };
         let eps_new = max_strain * frac;
         let eps_prev = state.strain;
         let sig_prev = state.stress_pa;
@@ -266,9 +254,8 @@ impl NitinolStent {
         let n = n_steps.max(12);
         // Strut crown bending curvature change maps diameter reduction -> peak outer fiber strain:
         // epsilon_peak ≈ (t_strut / 2) * (1/R_crown_cur - 1/R_crown_0) ~ k_geom * (D_nom - D) / D_nom
-        let k_strain = (self.strut_thickness_m * self.num_crowns as f64)
-            / (2.0 * PI * self.crown_arm_m.max(1e-5))
-            * 0.65;
+        let k_strain =
+            (self.strut_thickness_m * self.num_crowns as f64) / (2.0 * PI * self.crown_arm_m.max(1e-5)) * 0.65;
 
         // Plastic/bending section modulus of rectangular strut across width x thickness, summed over crowns*rings.
         // Using 4 fiber integration layers across half-thickness (+y only by symmetry, multiplied by 2):
@@ -294,10 +281,7 @@ impl NitinolStent {
             // Virtual work: F_rad * (-dD) = N_rings * (2 * N_crowns) * M_crown * d(theta_crown)
             // With circumference = pi*D = 2*N_crowns * L_arm * sin(theta), F_rad ≈ 2 * pi * N_rings * 2*N_crowns * M_crown / (L_arm * D)
             let d_clamped = d.max(1e-4);
-            let total_radial_force_n = 2.0
-                * self.num_rings as f64
-                * (2.0 * self.num_crowns as f64)
-                * m_crown
+            let total_radial_force_n = 2.0 * self.num_rings as f64 * (2.0 * self.num_crowns as f64) * m_crown
                 / (self.crown_arm_m * 0.5).max(1e-5)
                 * (self.nominal_diameter_m / d_clamped).sqrt();
             let radial_force_per_len_n_m = total_radial_force_n / self.length_m.max(1e-4);
@@ -329,7 +313,11 @@ impl NitinolStent {
     }
 
     /// Interpolates Chronic Outward Force `F_rad` (N) and radial pressure (Pa) at deployed lumen diameter `d`.
-    pub fn chronic_outward_pressure(&self, crimp_diameter_m: f64, deployed_diameter_m: f64) -> Result<(f64, f64), String> {
+    pub fn chronic_outward_pressure(
+        &self,
+        crimp_diameter_m: f64,
+        deployed_diameter_m: f64,
+    ) -> Result<(f64, f64), String> {
         let (_, cof) = self.evaluate_crimp_and_deploy(crimp_diameter_m, 40)?;
         let d = deployed_diameter_m.clamp(crimp_diameter_m, self.nominal_diameter_m);
         for w in cof.windows(2) {

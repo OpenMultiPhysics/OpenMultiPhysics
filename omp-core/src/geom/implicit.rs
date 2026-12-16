@@ -109,11 +109,7 @@ pub fn smin_lse_iter<I: IntoIterator<Item = f64>>(vals: I, k: f64) -> f64 {
             sum_exp = 1.0;
         } else if v < m {
             let d = (m - v) * inv_s;
-            sum_exp = if d <= EXP_CUTOFF {
-                sum_exp * (-d).exp() + 1.0
-            } else {
-                1.0
-            };
+            sum_exp = if d <= EXP_CUTOFF { sum_exp * (-d).exp() + 1.0 } else { 1.0 };
             m = v;
         } else {
             let d = (v - m) * inv_s;
@@ -122,11 +118,7 @@ pub fn smin_lse_iter<I: IntoIterator<Item = f64>>(vals: I, k: f64) -> f64 {
             }
         }
     }
-    if count <= 1 || !m.is_finite() || sum_exp <= 1.0 {
-        m
-    } else {
-        m - s * sum_exp.ln()
-    }
+    if count <= 1 || !m.is_finite() || sum_exp <= 1.0 { m } else { m - s * sum_exp.ln() }
 }
 
 /// Associative, permutation-invariant $C^\infty$ log-sum-exp N-ary smooth minimum over a slice.
@@ -186,10 +178,7 @@ pub fn smin_lse_dual<const N: usize>(vals: &[Dual64<N>], k: f64) -> Dual64<N> {
     for g in &mut grad {
         *g *= inv_sum;
     }
-    Dual64 {
-        val: m - s * sum_w.ln(),
-        grad,
-    }
+    Dual64 { val: m - s * sum_w.ln(), grad }
 }
 
 /// Forward-mode AD (`Dual64`) exact 2D capsule signed distance from point `p` to segment `a..b`
@@ -299,20 +288,13 @@ pub fn shape_velocity_2d(dphi_dtheta: f64, grad_phi: V2) -> f64 {
 /// 3D boundary normal shape velocity `V_n = -(dphi/dtheta) / max(|grad_phi|, 1e-12)`.
 #[inline]
 pub fn shape_velocity_3d(dphi_dtheta: f64, grad_phi: V3) -> f64 {
-    let gnorm =
-        (grad_phi[0] * grad_phi[0] + grad_phi[1] * grad_phi[1] + grad_phi[2] * grad_phi[2]).sqrt();
+    let gnorm = (grad_phi[0] * grad_phi[0] + grad_phi[1] * grad_phi[1] + grad_phi[2] * grad_phi[2]).sqrt();
     shape_velocity(dphi_dtheta, gnorm)
 }
 
 /// Evaluates boundary normal shape velocities `V_n[k]` at boundary point `p` with respect to each
 /// parameter in `theta` using central finite differences of a parameterized 2D implicit builder.
-pub fn parameterized_shape_velocity_2d<F>(
-    builder: F,
-    theta: &[f64],
-    p: V2,
-    grad_eps: f64,
-    param_eps: f64,
-) -> Vec<f64>
+pub fn parameterized_shape_velocity_2d<F>(builder: F, theta: &[f64], p: V2, grad_eps: f64, param_eps: f64) -> Vec<f64>
 where
     F: Fn(&[f64]) -> Implicit2D,
 {
@@ -337,13 +319,7 @@ where
 
 /// Evaluates boundary normal shape velocities `V_n[k]` at boundary point `p` with respect to each
 /// parameter in `theta` using central finite differences of a parameterized 3D implicit builder.
-pub fn parameterized_shape_velocity_3d<F>(
-    builder: F,
-    theta: &[f64],
-    p: V3,
-    grad_eps: f64,
-    param_eps: f64,
-) -> Vec<f64>
+pub fn parameterized_shape_velocity_3d<F>(builder: F, theta: &[f64], p: V3, grad_eps: f64, param_eps: f64) -> Vec<f64>
 where
     F: Fn(&[f64]) -> Implicit3D,
 {
@@ -375,19 +351,9 @@ where
 #[serde(tag = "type")]
 pub enum BSplineDomain2D {
     /// Cartesian rectangle `[x_min, x_max] x [y_min, y_max]` [m].
-    Cartesian {
-        x_min: f64,
-        x_max: f64,
-        y_min: f64,
-        y_max: f64,
-    },
+    Cartesian { x_min: f64, x_max: f64, y_min: f64, y_max: f64 },
     /// Polar sector `[r_min, r_max]` [m] x `[theta_min, theta_max]` [rad].
-    Polar {
-        r_min: f64,
-        r_max: f64,
-        theta_min: f64,
-        theta_max: f64,
-    },
+    Polar { r_min: f64, r_max: f64, theta_min: f64, theta_max: f64 },
 }
 
 /// Radial basis function kernel for [`Implicit2D::RbfField2D`].
@@ -490,11 +456,7 @@ pub enum Implicit2D {
     /// Solid disk centered at `center` with `radius` [m].
     Circle { center: V2, radius: f64 },
     /// Concentric ring `inner_radius <= ||p - center|| <= outer_radius` [m].
-    Annulus {
-        center: V2,
-        inner_radius: f64,
-        outer_radius: f64,
-    },
+    Annulus { center: V2, inner_radius: f64, outer_radius: f64 },
     /// Oriented rectangle centered at `center` with `half_extents` [m] rotated by `angle_rad` [rad].
     OrientedRect {
         center: V2,
@@ -528,12 +490,7 @@ pub enum Implicit2D {
     HalfPlane { point: V2, normal: V2 },
     /// Uniform tensor-product cubic B-spline level-set field on a Cartesian or Polar domain.
     /// Control weights `coeffs` are indexed row-major `i * nv + j` (`0 <= i < nu`, `0 <= j < nv`).
-    BSplineField2D {
-        domain: BSplineDomain2D,
-        nu: usize,
-        nv: usize,
-        coeffs: Vec<f64>,
-    },
+    BSplineField2D { domain: BSplineDomain2D, nu: usize, nv: usize, coeffs: Vec<f64> },
     /// Radial Basis Function level-set field `sum_i w_i * kernel(||p - c_i|| / radius) + a0 + ax*x + ay*y`.
     RbfField2D {
         centers: Vec<V2>,
@@ -559,38 +516,17 @@ pub enum Implicit2D {
 
     // ---- Boolean & smooth compositional ops ----
     /// Sharp set union `min(a, b)`.
-    Union {
-        a: Box<Implicit2D>,
-        b: Box<Implicit2D>,
-    },
+    Union { a: Box<Implicit2D>, b: Box<Implicit2D> },
     /// Sharp set intersection `max(a, b)`.
-    Intersect {
-        a: Box<Implicit2D>,
-        b: Box<Implicit2D>,
-    },
+    Intersect { a: Box<Implicit2D>, b: Box<Implicit2D> },
     /// Sharp set difference `a \ b = max(a, -b)`.
-    Subtract {
-        a: Box<Implicit2D>,
-        b: Box<Implicit2D>,
-    },
+    Subtract { a: Box<Implicit2D>, b: Box<Implicit2D> },
     /// $C^2$ cubic smooth union `smin_cubic(a, b, k)`.
-    SmoothUnion {
-        a: Box<Implicit2D>,
-        b: Box<Implicit2D>,
-        k: f64,
-    },
+    SmoothUnion { a: Box<Implicit2D>, b: Box<Implicit2D>, k: f64 },
     /// $C^2$ cubic smooth intersection `smax_cubic(a, b, k)`.
-    SmoothIntersect {
-        a: Box<Implicit2D>,
-        b: Box<Implicit2D>,
-        k: f64,
-    },
+    SmoothIntersect { a: Box<Implicit2D>, b: Box<Implicit2D>, k: f64 },
     /// $C^2$ cubic smooth difference `smax_cubic(a, -b, k)`.
-    SmoothSubtract {
-        a: Box<Implicit2D>,
-        b: Box<Implicit2D>,
-        k: f64,
-    },
+    SmoothSubtract { a: Box<Implicit2D>, b: Box<Implicit2D>, k: f64 },
     /// $C^2$ cubic smooth union over a list of shapes.
     SmoothUnionAll { items: Vec<Implicit2D>, k: f64 },
 
@@ -598,20 +534,11 @@ pub enum Implicit2D {
     /// Dilate (`d > 0`) or erode (`d < 0`): `inner(p) - d`.
     Offset { inner: Box<Implicit2D>, d: f64 },
     /// Hollow shell of wall thickness `thickness` centered on the boundary: `|inner(p)| - thickness/2`.
-    Shell {
-        inner: Box<Implicit2D>,
-        thickness: f64,
-    },
+    Shell { inner: Box<Implicit2D>, thickness: f64 },
     /// Rigid translation by `offset` [m].
-    Translate {
-        inner: Box<Implicit2D>,
-        offset: V2,
-    },
+    Translate { inner: Box<Implicit2D>, offset: V2 },
     /// Counter-clockwise rigid rotation about the origin by `angle_rad` [rad].
-    Rotate {
-        inner: Box<Implicit2D>,
-        angle_rad: f64,
-    },
+    Rotate { inner: Box<Implicit2D>, angle_rad: f64 },
     /// Uniform positive isotropic scaling by `factor > 0` (exact SDF preservation).
     Scale { inner: Box<Implicit2D>, factor: f64 },
     /// Mirror positive side of line `p · unit(normal) = offset` onto the negative side.
@@ -625,10 +552,7 @@ pub enum Implicit2D {
     PolarArray { inner: Box<Implicit2D>, n: usize },
     /// Rotational periodicity (`n_sectors`) combined with bilateral mirror across the sector
     /// d-axis (`theta = 0`), folding any point into `[0, pi / n_sectors]`.
-    DihedralFold {
-        inner: Box<Implicit2D>,
-        n_sectors: usize,
-    },
+    DihedralFold { inner: Box<Implicit2D>, n_sectors: usize },
 }
 
 #[inline]
@@ -656,11 +580,7 @@ fn seg_dist2_2d(p: V2, a: V2, b: V2) -> f64 {
     let apx = p[0] - a[0];
     let apy = p[1] - a[1];
     let l2 = abx * abx + aby * aby;
-    let t = if l2 > 1e-30 {
-        ((apx * abx + apy * aby) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if l2 > 1e-30 { ((apx * abx + apy * aby) / l2).clamp(0.0, 1.0) } else { 0.0 };
     let dx = apx - t * abx;
     let dy = apy - t * aby;
     dx * dx + dy * dy
@@ -672,12 +592,7 @@ pub fn cubic_bspline_weights(t: f64) -> [f64; 4] {
     let t2 = t * t;
     let t3 = t2 * t;
     let omt = 1.0 - t;
-    [
-        omt * omt * omt / 6.0,
-        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
-        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
-        t3 / 6.0,
-    ]
+    [omt * omt * omt / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0, t3 / 6.0]
 }
 
 /// Analytical first derivatives `[B0'(t), B1'(t), B2'(t), B3'(t)]` of uniform cubic B-spline
@@ -686,25 +601,12 @@ pub fn cubic_bspline_weights(t: f64) -> [f64; 4] {
 pub fn cubic_bspline_derivs(t: f64) -> [f64; 4] {
     let t2 = t * t;
     let omt = 1.0 - t;
-    [
-        -0.5 * omt * omt,
-        0.5 * (3.0 * t2 - 4.0 * t),
-        0.5 * (-3.0 * t2 + 2.0 * t + 1.0),
-        0.5 * t2,
-    ]
+    [-0.5 * omt * omt, 0.5 * (3.0 * t2 - 4.0 * t), 0.5 * (-3.0 * t2 + 2.0 * t + 1.0), 0.5 * t2]
 }
 
 /// Evaluates a 3D uniform cubic B-spline tensor-product field at normalized coordinates
 /// `(u, v, w) in [0, 1]^3`, with control weights indexed `(i * nv + j) * nw + k`.
-pub fn eval_bspline_tensor_3d(
-    nu: usize,
-    nv: usize,
-    nw: usize,
-    coeffs: &[f64],
-    u: f64,
-    v: f64,
-    w: f64,
-) -> f64 {
+pub fn eval_bspline_tensor_3d(nu: usize, nv: usize, nw: usize, coeffs: &[f64], u: f64, v: f64, w: f64) -> f64 {
     if nu == 0 || nv == 0 || nw == 0 || coeffs.len() < nu * nv * nw {
         return f64::INFINITY;
     }
@@ -817,35 +719,16 @@ pub fn eval_bspline_tensor_3d_grad(
         }
     }
 
-    let scale_x = if nu > 1 && (0.0..=1.0).contains(&u_raw) {
-        (nu - 1) as f64 / lx
-    } else {
-        0.0
-    };
-    let scale_y = if nv > 1 && (0.0..=1.0).contains(&v_raw) {
-        (nv - 1) as f64 / ly
-    } else {
-        0.0
-    };
-    let scale_z = if nw > 1 && (0.0..=1.0).contains(&w_raw) {
-        (nw - 1) as f64 / lz
-    } else {
-        0.0
-    };
+    let scale_x = if nu > 1 && (0.0..=1.0).contains(&u_raw) { (nu - 1) as f64 / lx } else { 0.0 };
+    let scale_y = if nv > 1 && (0.0..=1.0).contains(&v_raw) { (nv - 1) as f64 / ly } else { 0.0 };
+    let scale_z = if nw > 1 && (0.0..=1.0).contains(&w_raw) { (nw - 1) as f64 / lz } else { 0.0 };
     (val, [g_u * scale_x, g_v * scale_y, g_w * scale_z])
 }
 
 /// Returns the sparse non-zero control-point sensitivities `(flat_idx, dphi / d(coeffs[flat_idx]))`
 /// of a 3D uniform cubic B-spline scalar field at `p` on `[min, max]` [m] (up to 64 active basis
 /// functions, deduplicated when boundary control indices clamp).
-pub fn bspline_tensor_3d_sensitivities(
-    nu: usize,
-    nv: usize,
-    nw: usize,
-    min: V3,
-    max: V3,
-    p: V3,
-) -> Vec<(usize, f64)> {
+pub fn bspline_tensor_3d_sensitivities(nu: usize, nv: usize, nw: usize, min: V3, max: V3, p: V3) -> Vec<(usize, f64)> {
     if nu == 0 || nv == 0 || nw == 0 {
         return Vec::new();
     }
@@ -926,12 +809,7 @@ pub fn eval_rbf_3d_grad(
 
 /// Evaluates the exact weight sensitivities `dphi / d(w_k) = kernel(||p - c_k|| / radius)`
 /// of a 3D RBF field at point `p` [m].
-pub fn rbf_3d_weight_sensitivities(
-    centers: &[V3],
-    radius: f64,
-    kernel: RbfKernel,
-    p: V3,
-) -> Vec<f64> {
+pub fn rbf_3d_weight_sensitivities(centers: &[V3], radius: f64, kernel: RbfKernel, p: V3) -> Vec<f64> {
     let inv_r = 1.0 / radius.abs().max(1e-12);
     centers
         .iter()
@@ -986,11 +864,7 @@ impl Implicit2D {
                 let dy = p[1] - center[1];
                 (dx * dx + dy * dy).sqrt() - radius
             }
-            Implicit2D::Annulus {
-                center,
-                inner_radius,
-                outer_radius,
-            } => {
+            Implicit2D::Annulus { center, inner_radius, outer_radius } => {
                 let dx = p[0] - center[0];
                 let dy = p[1] - center[1];
                 let r = (dx * dx + dy * dy).sqrt();
@@ -1001,32 +875,17 @@ impl Implicit2D {
                 };
                 (r - ro).max(ri - r)
             }
-            Implicit2D::OrientedRect {
-                center,
-                half_extents,
-                angle_rad,
-            } => {
+            Implicit2D::OrientedRect { center, half_extents, angle_rad } => {
                 let q = rot2_inv([p[0] - center[0], p[1] - center[1]], *angle_rad);
                 sd_box_2d(q, *half_extents)
             }
-            Implicit2D::RoundedRect {
-                center,
-                half_extents,
-                radius,
-                angle_rad,
-            } => {
+            Implicit2D::RoundedRect { center, half_extents, radius, angle_rad } => {
                 let q = rot2_inv([p[0] - center[0], p[1] - center[1]], *angle_rad);
                 let r = radius.clamp(0.0, half_extents[0].min(half_extents[1]).max(0.0));
                 sd_box_2d(q, [half_extents[0] - r, half_extents[1] - r]) - r
             }
             Implicit2D::Capsule { a, b, radius } => seg_dist2_2d(p, *a, *b).sqrt() - radius,
-            Implicit2D::ArcSlot {
-                center,
-                radius,
-                half_angle_rad,
-                half_width,
-                angle_rad,
-            } => {
+            Implicit2D::ArcSlot { center, radius, half_angle_rad, half_width, angle_rad } => {
                 let q0 = rot2_inv([p[0] - center[0], p[1] - center[1]], *angle_rad);
                 let q = [q0[0], q0[1].abs()];
                 let alpha = half_angle_rad.clamp(0.0, PI);
@@ -1056,9 +915,7 @@ impl Implicit2D {
                     let a = vertices[i];
                     let b = vertices[(i + 1) % n];
                     d2 = d2.min(seg_dist2_2d(p, a, b));
-                    if (a[1] > p[1]) != (b[1] > p[1])
-                        && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
-                    {
+                    if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
                         inside = !inside;
                     }
                 }
@@ -1071,29 +928,14 @@ impl Implicit2D {
                 }
                 ((p[0] - point[0]) * normal[0] + (p[1] - point[1]) * normal[1]) / len
             }
-            Implicit2D::BSplineField2D {
-                domain,
-                nu,
-                nv,
-                coeffs,
-            } => {
+            Implicit2D::BSplineField2D { domain, nu, nv, coeffs } => {
                 let (u, v) = match *domain {
-                    BSplineDomain2D::Cartesian {
-                        x_min,
-                        x_max,
-                        y_min,
-                        y_max,
-                    } => {
+                    BSplineDomain2D::Cartesian { x_min, x_max, y_min, y_max } => {
                         let dx = (x_max - x_min).max(1e-30);
                         let dy = (y_max - y_min).max(1e-30);
                         ((p[0] - x_min) / dx, (p[1] - y_min) / dy)
                     }
-                    BSplineDomain2D::Polar {
-                        r_min,
-                        r_max,
-                        theta_min,
-                        theta_max,
-                    } => {
+                    BSplineDomain2D::Polar { r_min, r_max, theta_min, theta_max } => {
                         let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
                         let theta = p[1].atan2(p[0]);
                         let dr = (r_max - r_min).max(1e-30);
@@ -1103,13 +945,7 @@ impl Implicit2D {
                 };
                 eval_bspline_tensor_2d(*nu, *nv, coeffs, u, v)
             }
-            Implicit2D::RbfField2D {
-                centers,
-                weights,
-                radius,
-                kernel,
-                poly,
-            } => {
+            Implicit2D::RbfField2D { centers, weights, radius, kernel, poly } => {
                 let inv_r = 1.0 / radius.abs().max(1e-12);
                 let mut sum = poly[0] + poly[1] * p[0] + poly[2] * p[1];
                 for (c, &w) in centers.iter().zip(weights.iter()) {
@@ -1120,15 +956,7 @@ impl Implicit2D {
                 }
                 sum
             }
-            Implicit2D::DensityGrid2D {
-                origin,
-                dx,
-                dy,
-                nx,
-                ny,
-                rho,
-                iso,
-            } => {
+            Implicit2D::DensityGrid2D { origin, dx, dy, nx, ny, rho, iso } => {
                 if *nx < 2 || *ny < 2 || rho.len() < nx * ny || *dx <= 0.0 || *dy <= 0.0 {
                     return f64::INFINITY;
                 }
@@ -1154,11 +982,7 @@ impl Implicit2D {
                 let r1 = r01 + tx * (r11 - r01);
                 let r_val = r0 + ty * (r1 - r0);
                 let val = iso - r_val;
-                if box_sdf > 0.0 {
-                    val.max(0.0) + box_sdf
-                } else {
-                    val.max(box_sdf)
-                }
+                if box_sdf > 0.0 { val.max(0.0) + box_sdf } else { val.max(box_sdf) }
             }
             Implicit2D::Union { a, b } => a.eval(p).min(b.eval(p)),
             Implicit2D::Intersect { a, b } => a.eval(p).max(b.eval(p)),
@@ -1166,24 +990,16 @@ impl Implicit2D {
             Implicit2D::SmoothUnion { a, b, k } => smin_cubic(a.eval(p), b.eval(p), *k),
             Implicit2D::SmoothIntersect { a, b, k } => smax_cubic(a.eval(p), b.eval(p), *k),
             Implicit2D::SmoothSubtract { a, b, k } => smax_cubic(a.eval(p), -b.eval(p), *k),
-            Implicit2D::SmoothUnionAll { items, k } => {
-                smin_lse_iter(items.iter().map(|item| item.eval(p)), *k)
-            }
+            Implicit2D::SmoothUnionAll { items, k } => smin_lse_iter(items.iter().map(|item| item.eval(p)), *k),
             Implicit2D::Offset { inner, d } => inner.eval(p) - d,
             Implicit2D::Shell { inner, thickness } => inner.eval(p).abs() - 0.5 * thickness.abs(),
-            Implicit2D::Translate { inner, offset } => {
-                inner.eval([p[0] - offset[0], p[1] - offset[1]])
-            }
+            Implicit2D::Translate { inner, offset } => inner.eval([p[0] - offset[0], p[1] - offset[1]]),
             Implicit2D::Rotate { inner, angle_rad } => inner.eval(rot2_inv(p, *angle_rad)),
             Implicit2D::Scale { inner, factor } => {
                 let s = factor.abs().max(1e-12);
                 inner.eval([p[0] / s, p[1] / s]) * s
             }
-            Implicit2D::Mirror {
-                inner,
-                normal,
-                offset,
-            } => {
+            Implicit2D::Mirror { inner, normal, offset } => {
                 let len = (normal[0] * normal[0] + normal[1] * normal[1]).sqrt();
                 if len < 1e-30 {
                     return inner.eval(p);
@@ -1191,11 +1007,7 @@ impl Implicit2D {
                 let nx = normal[0] / len;
                 let ny = normal[1] / len;
                 let d = p[0] * nx + p[1] * ny - offset;
-                let q = if d < 0.0 {
-                    [p[0] - 2.0 * d * nx, p[1] - 2.0 * d * ny]
-                } else {
-                    p
-                };
+                let q = if d < 0.0 { [p[0] - 2.0 * d * nx, p[1] - 2.0 * d * ny] } else { p };
                 inner.eval(q)
             }
             Implicit2D::PolarArray { inner, n } => {
@@ -1236,11 +1048,7 @@ impl Implicit2D {
     pub fn unit_normal(&self, p: V2, eps: f64) -> V2 {
         let g = self.grad(p, eps);
         let len = (g[0] * g[0] + g[1] * g[1]).sqrt();
-        if len < 1e-30 {
-            [1.0, 0.0]
-        } else {
-            [g[0] / len, g[1] / len]
-        }
+        if len < 1e-30 { [1.0, 0.0] } else { [g[0] / len, g[1] / len] }
     }
 
     /// Signed 2D boundary curvature $\kappa = \nabla \cdot (\nabla\phi / \|\nabla\phi\|)$ [1/m].
@@ -1267,11 +1075,7 @@ impl Implicit2D {
 
         let g2 = fx * fx + fy * fy;
         let denom = g2 * g2.sqrt();
-        if denom < 1e-24 {
-            0.0
-        } else {
-            (fxx * fy * fy - 2.0 * fx * fy * fxy + fyy * fx * fx) / denom
-        }
+        if denom < 1e-24 { 0.0 } else { (fxx * fy * fy - 2.0 * fx * fy * fxy + fyy * fx * fx) / denom }
     }
 
     /// Projects `p` onto the `iso` level-set using up to `iters` damped Newton steps,
@@ -1304,53 +1108,32 @@ impl Implicit2D {
 
     /// Convenience constructor for sharp union.
     pub fn union(self, other: Self) -> Self {
-        Implicit2D::Union {
-            a: Box::new(self),
-            b: Box::new(other),
-        }
+        Implicit2D::Union { a: Box::new(self), b: Box::new(other) }
     }
 
     /// Convenience constructor for sharp intersection.
     pub fn intersect(self, other: Self) -> Self {
-        Implicit2D::Intersect {
-            a: Box::new(self),
-            b: Box::new(other),
-        }
+        Implicit2D::Intersect { a: Box::new(self), b: Box::new(other) }
     }
 
     /// Convenience constructor for sharp subtraction (`self \ other`).
     pub fn subtract(self, other: Self) -> Self {
-        Implicit2D::Subtract {
-            a: Box::new(self),
-            b: Box::new(other),
-        }
+        Implicit2D::Subtract { a: Box::new(self), b: Box::new(other) }
     }
 
     /// Convenience constructor for $C^2$ cubic smooth union.
     pub fn smooth_union(self, other: Self, k: f64) -> Self {
-        Implicit2D::SmoothUnion {
-            a: Box::new(self),
-            b: Box::new(other),
-            k,
-        }
+        Implicit2D::SmoothUnion { a: Box::new(self), b: Box::new(other), k }
     }
 
     /// Convenience constructor for $C^2$ cubic smooth intersection.
     pub fn smooth_intersect(self, other: Self, k: f64) -> Self {
-        Implicit2D::SmoothIntersect {
-            a: Box::new(self),
-            b: Box::new(other),
-            k,
-        }
+        Implicit2D::SmoothIntersect { a: Box::new(self), b: Box::new(other), k }
     }
 
     /// Convenience constructor for $C^2$ cubic smooth subtraction.
     pub fn smooth_subtract(self, other: Self, k: f64) -> Self {
-        Implicit2D::SmoothSubtract {
-            a: Box::new(self),
-            b: Box::new(other),
-            k,
-        }
+        Implicit2D::SmoothSubtract { a: Box::new(self), b: Box::new(other), k }
     }
 }
 
@@ -1389,21 +1172,13 @@ struct TriSdfBvh {
 
 #[inline]
 fn cross3_v(a: V3, b: V3) -> V3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
 fn normalize3_v(a: V3, fallback: V3) -> V3 {
     let l = norm3(a);
-    if l.is_finite() && l > 1e-24 {
-        [a[0] / l, a[1] / l, a[2] / l]
-    } else {
-        fallback
-    }
+    if l.is_finite() && l > 1e-24 { [a[0] / l, a[1] / l, a[2] / l] } else { fallback }
 }
 
 impl TriSdfBvh {
@@ -1411,10 +1186,7 @@ impl TriSdfBvh {
     /// pseudonormals for exact signed distance evaluation on a closed triangle mesh.
     fn build(verts: &[V3], tris: &[[u32; 3]]) -> Self {
         if verts.is_empty() || tris.is_empty() {
-            return Self {
-                prims: Vec::new(),
-                nodes: Vec::new(),
-            };
+            return Self { prims: Vec::new(), nodes: Vec::new() };
         }
 
         // Detect global orientation via signed volume; flip face normals if closed mesh is inward.
@@ -1449,11 +1221,7 @@ impl TriSdfBvh {
                 face_normals.push(None);
                 continue;
             }
-            let fn_u = [
-                orient_sign * cr[0] / l,
-                orient_sign * cr[1] / l,
-                orient_sign * cr[2] / l,
-            ];
+            let fn_u = [orient_sign * cr[0] / l, orient_sign * cr[1] / l, orient_sign * cr[2] / l];
             face_normals.push(Some(fn_u));
 
             // Angle-weighted vertex pseudonormals (Bærentzen & Aanæs 2005).
@@ -1486,14 +1254,9 @@ impl TriSdfBvh {
             }
         }
 
-        let vert_unit: Vec<V3> = vert_accum
-            .into_iter()
-            .map(|n| normalize3_v(n, [0.0, 0.0, 1.0]))
-            .collect();
-        let edge_unit: HashMap<(u32, u32), V3> = edge_accum
-            .into_iter()
-            .map(|(k, n)| (k, normalize3_v(n, [0.0, 0.0, 1.0])))
-            .collect();
+        let vert_unit: Vec<V3> = vert_accum.into_iter().map(|n| normalize3_v(n, [0.0, 0.0, 1.0])).collect();
+        let edge_unit: HashMap<(u32, u32), V3> =
+            edge_accum.into_iter().map(|(k, n)| (k, normalize3_v(n, [0.0, 0.0, 1.0]))).collect();
 
         let mut prims = Vec::with_capacity(tris.len());
         for (ti, t) in tris.iter().enumerate() {
@@ -1504,21 +1267,9 @@ impl TriSdfBvh {
             let a = verts[i0];
             let b = verts[i1];
             let c = verts[i2];
-            let bmin = [
-                a[0].min(b[0]).min(c[0]),
-                a[1].min(b[1]).min(c[1]),
-                a[2].min(b[2]).min(c[2]),
-            ];
-            let bmax = [
-                a[0].max(b[0]).max(c[0]),
-                a[1].max(b[1]).max(c[1]),
-                a[2].max(b[2]).max(c[2]),
-            ];
-            let centroid = [
-                (a[0] + b[0] + c[0]) / 3.0,
-                (a[1] + b[1] + c[1]) / 3.0,
-                (a[2] + b[2] + c[2]) / 3.0,
-            ];
+            let bmin = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[2].min(b[2]).min(c[2])];
+            let bmax = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]), a[2].max(b[2]).max(c[2])];
+            let centroid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
             let e_ab = (t[0].min(t[1]), t[0].max(t[1]));
             let e_bc = (t[1].min(t[2]), t[1].max(t[2]));
             let e_ca = (t[2].min(t[0]), t[2].max(t[0]));
@@ -1547,12 +1298,7 @@ impl TriSdfBvh {
         Self { prims, nodes }
     }
 
-    fn build_node(
-        prims: &mut [TriSdfPrim],
-        nodes: &mut Vec<TriSdfBvhNode>,
-        start: usize,
-        end: usize,
-    ) -> u32 {
+    fn build_node(prims: &mut [TriSdfPrim], nodes: &mut Vec<TriSdfBvhNode>, start: usize, end: usize) -> u32 {
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
         let mut cmin = [f64::INFINITY; 3];
@@ -1568,14 +1314,7 @@ impl TriSdfBvh {
         let count = end - start;
         let idx = nodes.len() as u32;
         if count <= 4 {
-            nodes.push(TriSdfBvhNode {
-                bmin,
-                bmax,
-                left: 0,
-                right: 0,
-                start: start as u32,
-                count: count as u32,
-            });
+            nodes.push(TriSdfBvhNode { bmin, bmax, left: 0, right: 0, start: start as u32, count: count as u32 });
             return idx;
         }
         let ex = cmax[0] - cmin[0];
@@ -1589,17 +1328,8 @@ impl TriSdfBvh {
             2
         };
         let mid = start + count / 2;
-        prims[start..end].select_nth_unstable_by(mid - start, |u, v| {
-            u.centroid[axis].total_cmp(&v.centroid[axis])
-        });
-        nodes.push(TriSdfBvhNode {
-            bmin,
-            bmax,
-            left: 0,
-            right: 0,
-            start: 0,
-            count: 0,
-        });
+        prims[start..end].select_nth_unstable_by(mid - start, |u, v| u.centroid[axis].total_cmp(&v.centroid[axis]));
+        nodes.push(TriSdfBvhNode { bmin, bmax, left: 0, right: 0, start: 0, count: 0 });
         let left = Self::build_node(prims, nodes, start, mid);
         let right = Self::build_node(prims, nodes, mid, end);
         nodes[idx as usize].left = left;
@@ -1673,11 +1403,7 @@ impl TriSdfBvh {
         let va = d3 * d6 - d5 * d4;
         if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
             let denom = (d4 - d3) + (d5 - d6);
-            let w = if denom.abs() > 1e-30 {
-                (d4 - d3) / denom
-            } else {
-                0.0
-            };
+            let w = if denom.abs() > 1e-30 { (d4 - d3) / denom } else { 0.0 };
             let bc = sub3(c, b);
             let q = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
             let d = sub3(p, q);
@@ -1688,11 +1414,7 @@ impl TriSdfBvh {
         let denom = if sum.abs() > 1e-30 { 1.0 / sum } else { 0.0 };
         let v = vb * denom;
         let w = vc * denom;
-        let q = [
-            a[0] + ab[0] * v + ac[0] * w,
-            a[1] + ab[1] * v + ac[1] * w,
-            a[2] + ab[2] * v + ac[2] * w,
-        ];
+        let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
         let d = sub3(p, q);
         (dot3(d, d), q, prim.face_normal)
     }
@@ -1728,16 +1450,9 @@ impl TriSdfBvh {
                     }
                 }
             } else {
-                let dl = Self::aabb_dist2(
-                    p,
-                    self.nodes[node.left as usize].bmin,
-                    self.nodes[node.left as usize].bmax,
-                );
-                let dr = Self::aabb_dist2(
-                    p,
-                    self.nodes[node.right as usize].bmin,
-                    self.nodes[node.right as usize].bmax,
-                );
+                let dl = Self::aabb_dist2(p, self.nodes[node.left as usize].bmin, self.nodes[node.left as usize].bmax);
+                let dr =
+                    Self::aabb_dist2(p, self.nodes[node.right as usize].bmin, self.nodes[node.right as usize].bmax);
                 if dl <= dr {
                     if dr < best_d2 && sp < stack.len() {
                         stack[sp] = (node.right, dr);
@@ -1798,9 +1513,7 @@ impl TriSdfCache {
 
 impl fmt::Debug for TriSdfCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TriSdfCache")
-            .field("initialized", &self.0.get().is_some())
-            .finish()
+        f.debug_struct("TriSdfCache").field("initialized", &self.0.get().is_some()).finish()
     }
 }
 
@@ -1821,11 +1534,7 @@ pub enum Implicit3D {
     /// Axis-aligned box centered at `center` with `half_extents` [m].
     Box { center: V3, half_extents: V3 },
     /// Axis-aligned rounded box with edge/corner fillet `radius` [m].
-    RoundedBox {
-        center: V3,
-        half_extents: V3,
-        radius: f64,
-    },
+    RoundedBox { center: V3, half_extents: V3, radius: f64 },
     /// Sphere centered at `center` with `radius` [m].
     Sphere { center: V3, radius: f64 },
     /// Capped circular cylinder along segment `a..b` with `radius` [m].
@@ -1833,25 +1542,11 @@ pub enum Implicit3D {
     /// 3D capsule along segment `a..b` with `radius` [m].
     Capsule3D { a: V3, b: V3, radius: f64 },
     /// Capped circular frustum/cone along `a..b` with end radii `ra`, `rb` [m].
-    Cone {
-        a: V3,
-        b: V3,
-        ra: f64,
-        rb: f64,
-    },
+    Cone { a: V3, b: V3, ra: f64, rb: f64 },
     /// Torus centered at `center` with symmetry `axis`, `major_radius`, and `minor_radius` [m].
-    Torus {
-        center: V3,
-        axis: V3,
-        major_radius: f64,
-        minor_radius: f64,
-    },
+    Torus { center: V3, axis: V3, major_radius: f64, minor_radius: f64 },
     /// Extrusion of a 2D implicit profile along Z over `[z0, z1]` [m].
-    ExtrudeZ {
-        profile: Box<Implicit2D>,
-        z0: f64,
-        z1: f64,
-    },
+    ExtrudeZ { profile: Box<Implicit2D>, z0: f64, z1: f64 },
     /// Axisymmetric revolution of a 2D `(r, y)` profile around the Y axis (`r = hypot(x, z) - offset_r`).
     RevolveY {
         profile: Box<Implicit2D>,
@@ -1890,14 +1585,7 @@ pub enum Implicit3D {
     },
     /// Mode B tensor-product uniform cubic B-spline level-set field on 3D Cartesian box `[min, max]` [m].
     /// Control weights `coeffs` are indexed `(i * nv + j) * nw + k` (`0 <= i < nu`, `0 <= j < nv`, `0 <= k < nw`).
-    BSplineField3D {
-        min: V3,
-        max: V3,
-        nu: usize,
-        nv: usize,
-        nw: usize,
-        coeffs: Vec<f64>,
-    },
+    BSplineField3D { min: V3, max: V3, nu: usize, nv: usize, nw: usize, coeffs: Vec<f64> },
     /// Mode B 3D Radial Basis Function level-set field:
     /// `sum_k w_k * kernel(||p - c_k|| / radius) + poly[0] + poly[1]*x + poly[2]*y + poly[3]*z`.
     RbfField3D {
@@ -1921,38 +1609,17 @@ pub enum Implicit3D {
 
     // ---- Boolean & smooth compositional ops ----
     /// Sharp set union `min(a, b)`.
-    Union {
-        a: Box<Implicit3D>,
-        b: Box<Implicit3D>,
-    },
+    Union { a: Box<Implicit3D>, b: Box<Implicit3D> },
     /// Sharp set intersection `max(a, b)`.
-    Intersect {
-        a: Box<Implicit3D>,
-        b: Box<Implicit3D>,
-    },
+    Intersect { a: Box<Implicit3D>, b: Box<Implicit3D> },
     /// Sharp set difference `a \ b = max(a, -b)`.
-    Subtract {
-        a: Box<Implicit3D>,
-        b: Box<Implicit3D>,
-    },
+    Subtract { a: Box<Implicit3D>, b: Box<Implicit3D> },
     /// $C^2$ cubic smooth union `smin_cubic(a, b, k)`.
-    SmoothUnion {
-        a: Box<Implicit3D>,
-        b: Box<Implicit3D>,
-        k: f64,
-    },
+    SmoothUnion { a: Box<Implicit3D>, b: Box<Implicit3D>, k: f64 },
     /// $C^2$ cubic smooth intersection `smax_cubic(a, b, k)`.
-    SmoothIntersect {
-        a: Box<Implicit3D>,
-        b: Box<Implicit3D>,
-        k: f64,
-    },
+    SmoothIntersect { a: Box<Implicit3D>, b: Box<Implicit3D>, k: f64 },
     /// $C^2$ cubic smooth difference `smax_cubic(a, -b, k)`.
-    SmoothSubtract {
-        a: Box<Implicit3D>,
-        b: Box<Implicit3D>,
-        k: f64,
-    },
+    SmoothSubtract { a: Box<Implicit3D>, b: Box<Implicit3D>, k: f64 },
     /// $C^2$ cubic smooth union over a list of shapes.
     SmoothUnionAll { items: Vec<Implicit3D>, k: f64 },
 
@@ -1960,20 +1627,11 @@ pub enum Implicit3D {
     /// Dilate (`d > 0`) or erode (`d < 0`): `inner(p) - d`.
     Offset { inner: Box<Implicit3D>, d: f64 },
     /// Hollow shell of wall thickness `thickness`: `|inner(p)| - thickness/2`.
-    Shell {
-        inner: Box<Implicit3D>,
-        thickness: f64,
-    },
+    Shell { inner: Box<Implicit3D>, thickness: f64 },
     /// Rigid translation by `offset` [m].
-    Translate {
-        inner: Box<Implicit3D>,
-        offset: V3,
-    },
+    Translate { inner: Box<Implicit3D>, offset: V3 },
     /// Rigid rotation by XYZ intrinsic/extrinsic Euler angles `euler_rad` [rad] (`R = Rz * Ry * Rx`).
-    Rotate {
-        inner: Box<Implicit3D>,
-        euler_rad: V3,
-    },
+    Rotate { inner: Box<Implicit3D>, euler_rad: V3 },
     /// Uniform positive isotropic scaling by `factor > 0` (exact SDF preservation).
     Scale { inner: Box<Implicit3D>, factor: f64 },
     /// Mirror positive half-space of plane `p · unit(normal) = offset` onto negative side.
@@ -1987,10 +1645,7 @@ pub enum Implicit3D {
     PolarArray { inner: Box<Implicit3D>, n: usize },
     /// Rotational periodicity (`n_sectors`) around Z plus bilateral mirror across the sector
     /// d-axis (`y = 0`), folding XY angle into `[0, pi / n_sectors]`.
-    DihedralFold {
-        inner: Box<Implicit3D>,
-        n_sectors: usize,
-    },
+    DihedralFold { inner: Box<Implicit3D>, n_sectors: usize },
 }
 
 #[inline]
@@ -2030,13 +1685,7 @@ fn rot3_inv(p: V3, euler_rad: V3) -> V3 {
     [p2[0], cx * p2[1] + sx * p2[2], -sx * p2[1] + cx * p2[2]]
 }
 
-fn eval_tpms(
-    kind: TpmsKind,
-    cell_size: [f64; 3],
-    thickness: f64,
-    grade_coeffs: Option<&[f64]>,
-    p: V3,
-) -> f64 {
+fn eval_tpms(kind: TpmsKind, cell_size: [f64; 3], thickness: f64, grade_coeffs: Option<&[f64]>, p: V3) -> f64 {
     let kx = TAU / cell_size[0].abs().max(1e-9);
     let ky = TAU / cell_size[1].abs().max(1e-9);
     let kz = TAU / cell_size[2].abs().max(1e-9);
@@ -2071,18 +1720,11 @@ fn eval_tpms(
             let (s2x, c2x) = (2.0 * x).sin_cos();
             let (s2y, c2y) = (2.0 * y).sin_cos();
             let (s2z, c2z) = (2.0 * z).sin_cos();
-            let f = 0.5 * (s2x * cy * sz + s2y * cz * sx + s2z * cx * sy)
-                - 0.5 * (c2x * c2y + c2y * c2z + c2z * c2x)
+            let f = 0.5 * (s2x * cy * sz + s2y * cz * sx + s2z * cx * sy) - 0.5 * (c2x * c2y + c2y * c2z + c2z * c2x)
                 + 0.15;
-            let gx = (c2x * cy * sz + 0.5 * s2y * cz * cx - 0.5 * s2z * sx * sy
-                + s2x * (c2y + c2z))
-                * kx;
-            let gy = (-0.5 * s2x * sy * sz + c2y * cz * sx + 0.5 * s2z * cx * cy
-                + s2y * (c2x + c2z))
-                * ky;
-            let gz = (0.5 * s2x * cy * cz - 0.5 * s2y * sz * sx + c2z * cx * sy
-                + s2z * (c2x + c2y))
-                * kz;
+            let gx = (c2x * cy * sz + 0.5 * s2y * cz * cx - 0.5 * s2z * sx * sy + s2x * (c2y + c2z)) * kx;
+            let gy = (-0.5 * s2x * sy * sz + c2y * cz * sx + 0.5 * s2z * cx * cy + s2y * (c2x + c2z)) * ky;
+            let gz = (0.5 * s2x * cy * cz - 0.5 * s2y * sz * sx + c2z * cx * sy + s2z * (c2x + c2y)) * kz;
             (f, gx, gy, gz)
         }
     };
@@ -2113,9 +1755,7 @@ fn eval_tpms(
     }
     let t = t.max(1e-6);
     let k_min = kx.min(ky).min(kz);
-    let gnorm = (dfdx * dfdx + dfdy * dfdy + dfdz * dfdz)
-        .sqrt()
-        .max(1e-3 * k_min);
+    let gnorm = (dfdx * dfdx + dfdy * dfdy + dfdz * dfdz).sqrt().max(1e-3 * k_min);
     f.abs() / gnorm - 0.5 * t
 }
 
@@ -2123,28 +1763,11 @@ impl Implicit3D {
     /// Evaluates the signed distance $\phi(p)$ [m] (`< 0` inside, `= 0` boundary, `> 0` outside).
     pub fn eval(&self, p: V3) -> f64 {
         match self {
-            Implicit3D::Box {
-                center,
-                half_extents,
-            } => sd_box_3d(sub3(p, *center), *half_extents),
-            Implicit3D::RoundedBox {
-                center,
-                half_extents,
-                radius,
-            } => {
-                let min_h = half_extents[0]
-                    .min(half_extents[1])
-                    .min(half_extents[2])
-                    .max(0.0);
+            Implicit3D::Box { center, half_extents } => sd_box_3d(sub3(p, *center), *half_extents),
+            Implicit3D::RoundedBox { center, half_extents, radius } => {
+                let min_h = half_extents[0].min(half_extents[1]).min(half_extents[2]).max(0.0);
                 let r = radius.clamp(0.0, min_h);
-                sd_box_3d(
-                    sub3(p, *center),
-                    [
-                        half_extents[0] - r,
-                        half_extents[1] - r,
-                        half_extents[2] - r,
-                    ],
-                ) - r
+                sd_box_3d(sub3(p, *center), [half_extents[0] - r, half_extents[1] - r, half_extents[2] - r]) - r
             }
             Implicit3D::Sphere { center, radius } => norm3(sub3(p, *center)) - radius,
             Implicit3D::Cylinder { a, b, radius } => {
@@ -2155,11 +1778,7 @@ impl Implicit3D {
                     return norm3(pa) - radius;
                 }
                 let paba = dot3(pa, ba);
-                let proj = [
-                    pa[0] * baba - ba[0] * paba,
-                    pa[1] * baba - ba[1] * paba,
-                    pa[2] * baba - ba[2] * paba,
-                ];
+                let proj = [pa[0] * baba - ba[0] * paba, pa[1] * baba - ba[1] * paba, pa[2] * baba - ba[2] * paba];
                 let x = norm3(proj) - radius * baba;
                 let y = (paba - 0.5 * baba).abs() - 0.5 * baba;
                 let x2 = x * x;
@@ -2175,11 +1794,7 @@ impl Implicit3D {
                 let pa = sub3(p, *a);
                 let ba = sub3(*b, *a);
                 let baba = dot3(ba, ba);
-                let t = if baba > 1e-30 {
-                    (dot3(pa, ba) / baba).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = if baba > 1e-30 { (dot3(pa, ba) / baba).clamp(0.0, 1.0) } else { 0.0 };
                 let d = [pa[0] - t * ba[0], pa[1] - t * ba[1], pa[2] - t * ba[2]];
                 norm3(d) - radius
             }
@@ -2201,22 +1816,11 @@ impl Implicit3D {
                 let cbx = x - ra - f * rba;
                 let cby = paba - f;
                 let s = if cbx < 0.0 && cay < 0.0 { -1.0 } else { 1.0 };
-                s * (cax * cax + cay * cay * baba)
-                    .min(cbx * cbx + cby * cby * baba)
-                    .sqrt()
+                s * (cax * cax + cay * cay * baba).min(cbx * cbx + cby * cby * baba).sqrt()
             }
-            Implicit3D::Torus {
-                center,
-                axis,
-                major_radius,
-                minor_radius,
-            } => {
+            Implicit3D::Torus { center, axis, major_radius, minor_radius } => {
                 let alen = norm3(*axis);
-                let az = if alen < 1e-30 {
-                    [0.0, 0.0, 1.0]
-                } else {
-                    [axis[0] / alen, axis[1] / alen, axis[2] / alen]
-                };
+                let az = if alen < 1e-30 { [0.0, 0.0, 1.0] } else { [axis[0] / alen, axis[1] / alen, axis[2] / alen] };
                 let d = sub3(p, *center);
                 let z = dot3(d, az);
                 let radial_sq = (dot3(d, d) - z * z).max(0.0);
@@ -2240,37 +1844,11 @@ impl Implicit3D {
                 let r = (p[0] * p[0] + p[1] * p[1]).sqrt() - offset_r;
                 profile.eval([r, p[2]])
             }
-            Implicit3D::Tpms {
-                kind,
-                cell_size,
-                thickness,
-                grade_coeffs,
-            } => eval_tpms(
-                *kind,
-                *cell_size,
-                *thickness,
-                grade_coeffs.as_deref(),
-                p,
-            ),
-            Implicit3D::DensityGrid3D {
-                origin,
-                dx,
-                dy,
-                dz,
-                nx,
-                ny,
-                nz,
-                rho,
-                iso,
-            } => {
-                if *nx < 2
-                    || *ny < 2
-                    || *nz < 2
-                    || rho.len() < nx * ny * nz
-                    || *dx <= 0.0
-                    || *dy <= 0.0
-                    || *dz <= 0.0
-                {
+            Implicit3D::Tpms { kind, cell_size, thickness, grade_coeffs } => {
+                eval_tpms(*kind, *cell_size, *thickness, grade_coeffs.as_deref(), p)
+            }
+            Implicit3D::DensityGrid3D { origin, dx, dy, dz, nx, ny, nz, rho, iso } => {
+                if *nx < 2 || *ny < 2 || *nz < 2 || rho.len() < nx * ny * nz || *dx <= 0.0 || *dy <= 0.0 || *dz <= 0.0 {
                     return f64::INFINITY;
                 }
                 let max_x = origin[0] + (*nx - 1) as f64 * dx;
@@ -2282,11 +1860,7 @@ impl Implicit3D {
                         p[1] - 0.5 * (origin[1] + max_y),
                         p[2] - 0.5 * (origin[2] + max_z),
                     ],
-                    [
-                        0.5 * (max_x - origin[0]),
-                        0.5 * (max_y - origin[1]),
-                        0.5 * (max_z - origin[2]),
-                    ],
+                    [0.5 * (max_x - origin[0]), 0.5 * (max_y - origin[1]), 0.5 * (max_z - origin[2])],
                 );
 
                 let fx = ((p[0] - origin[0]) / dx).clamp(0.0, (*nx - 1) as f64);
@@ -2301,30 +1875,16 @@ impl Implicit3D {
 
                 let idx = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
                 let c00 = rho[idx(ix, iy, iz)] * (1.0 - tx) + rho[idx(ix + 1, iy, iz)] * tx;
-                let c10 =
-                    rho[idx(ix, iy + 1, iz)] * (1.0 - tx) + rho[idx(ix + 1, iy + 1, iz)] * tx;
-                let c01 =
-                    rho[idx(ix, iy, iz + 1)] * (1.0 - tx) + rho[idx(ix + 1, iy, iz + 1)] * tx;
-                let c11 = rho[idx(ix, iy + 1, iz + 1)] * (1.0 - tx)
-                    + rho[idx(ix + 1, iy + 1, iz + 1)] * tx;
+                let c10 = rho[idx(ix, iy + 1, iz)] * (1.0 - tx) + rho[idx(ix + 1, iy + 1, iz)] * tx;
+                let c01 = rho[idx(ix, iy, iz + 1)] * (1.0 - tx) + rho[idx(ix + 1, iy, iz + 1)] * tx;
+                let c11 = rho[idx(ix, iy + 1, iz + 1)] * (1.0 - tx) + rho[idx(ix + 1, iy + 1, iz + 1)] * tx;
                 let c0 = c00 * (1.0 - ty) + c10 * ty;
                 let c1 = c01 * (1.0 - ty) + c11 * ty;
                 let r_val = c0 * (1.0 - tz) + c1 * tz;
                 let val = iso - r_val;
-                if box_sdf > 0.0 {
-                    val.max(0.0) + box_sdf
-                } else {
-                    val.max(box_sdf)
-                }
+                if box_sdf > 0.0 { val.max(0.0) + box_sdf } else { val.max(box_sdf) }
             }
-            Implicit3D::BSplineField3D {
-                min,
-                max,
-                nu,
-                nv,
-                nw,
-                coeffs,
-            } => {
+            Implicit3D::BSplineField3D { min, max, nu, nv, nw, coeffs } => {
                 let lx = (max[0] - min[0]).max(1e-30);
                 let ly = (max[1] - min[1]).max(1e-30);
                 let lz = (max[2] - min[2]).max(1e-30);
@@ -2333,13 +1893,7 @@ impl Implicit3D {
                 let w = (p[2] - min[2]) / lz;
                 eval_bspline_tensor_3d(*nu, *nv, *nw, coeffs, u, v, w)
             }
-            Implicit3D::RbfField3D {
-                centers,
-                weights,
-                radius,
-                kernel,
-                poly,
-            } => {
+            Implicit3D::RbfField3D { centers, weights, radius, kernel, poly } => {
                 let inv_r = 1.0 / radius.abs().max(1e-12);
                 let mut sum = poly[0] + poly[1] * p[0] + poly[2] * p[1] + poly[3] * p[2];
                 for (c, &w) in centers.iter().zip(weights.iter()) {
@@ -2351,18 +1905,14 @@ impl Implicit3D {
                 }
                 sum
             }
-            Implicit3D::TriSurfaceSdf { verts, tris, cache } => {
-                cache.get_or_build(verts, tris).eval_and_grad(p).0
-            }
+            Implicit3D::TriSurfaceSdf { verts, tris, cache } => cache.get_or_build(verts, tris).eval_and_grad(p).0,
             Implicit3D::Union { a, b } => a.eval(p).min(b.eval(p)),
             Implicit3D::Intersect { a, b } => a.eval(p).max(b.eval(p)),
             Implicit3D::Subtract { a, b } => a.eval(p).max(-b.eval(p)),
             Implicit3D::SmoothUnion { a, b, k } => smin_cubic(a.eval(p), b.eval(p), *k),
             Implicit3D::SmoothIntersect { a, b, k } => smax_cubic(a.eval(p), b.eval(p), *k),
             Implicit3D::SmoothSubtract { a, b, k } => smax_cubic(a.eval(p), -b.eval(p), *k),
-            Implicit3D::SmoothUnionAll { items, k } => {
-                smin_lse_iter(items.iter().map(|item| item.eval(p)), *k)
-            }
+            Implicit3D::SmoothUnionAll { items, k } => smin_lse_iter(items.iter().map(|item| item.eval(p)), *k),
             Implicit3D::Offset { inner, d } => inner.eval(p) - d,
             Implicit3D::Shell { inner, thickness } => inner.eval(p).abs() - 0.5 * thickness.abs(),
             Implicit3D::Translate { inner, offset } => inner.eval(sub3(p, *offset)),
@@ -2371,26 +1921,14 @@ impl Implicit3D {
                 let s = factor.abs().max(1e-12);
                 inner.eval([p[0] / s, p[1] / s, p[2] / s]) * s
             }
-            Implicit3D::Mirror {
-                inner,
-                normal,
-                offset,
-            } => {
+            Implicit3D::Mirror { inner, normal, offset } => {
                 let len = norm3(*normal);
                 if len < 1e-30 {
                     return inner.eval(p);
                 }
                 let n = [normal[0] / len, normal[1] / len, normal[2] / len];
                 let d = dot3(p, n) - offset;
-                let q = if d < 0.0 {
-                    [
-                        p[0] - 2.0 * d * n[0],
-                        p[1] - 2.0 * d * n[1],
-                        p[2] - 2.0 * d * n[2],
-                    ]
-                } else {
-                    p
-                };
+                let q = if d < 0.0 { [p[0] - 2.0 * d * n[0], p[1] - 2.0 * d * n[1], p[2] - 2.0 * d * n[2]] } else { p };
                 inner.eval(q)
             }
             Implicit3D::PolarArray { inner, n } => {
@@ -2421,24 +1959,13 @@ impl Implicit3D {
     #[inline]
     pub fn grad(&self, p: V3, eps: f64) -> V3 {
         match self {
-            Implicit3D::BSplineField3D {
-                min,
-                max,
-                nu,
-                nv,
-                nw,
-                coeffs,
-            } => eval_bspline_tensor_3d_grad(*nu, *nv, *nw, coeffs, *min, *max, p).1,
-            Implicit3D::RbfField3D {
-                centers,
-                weights,
-                radius,
-                kernel,
-                poly,
-            } => eval_rbf_3d_grad(centers, weights, *radius, *kernel, *poly, p).1,
-            Implicit3D::TriSurfaceSdf { verts, tris, cache } => {
-                cache.get_or_build(verts, tris).eval_and_grad(p).1
+            Implicit3D::BSplineField3D { min, max, nu, nv, nw, coeffs } => {
+                eval_bspline_tensor_3d_grad(*nu, *nv, *nw, coeffs, *min, *max, p).1
             }
+            Implicit3D::RbfField3D { centers, weights, radius, kernel, poly } => {
+                eval_rbf_3d_grad(centers, weights, *radius, *kernel, *poly, p).1
+            }
+            Implicit3D::TriSurfaceSdf { verts, tris, cache } => cache.get_or_build(verts, tris).eval_and_grad(p).1,
             _ => {
                 let h = eps.abs().max(1e-12);
                 let inv = 0.5 / h;
@@ -2463,11 +1990,7 @@ impl Implicit3D {
     pub fn unit_normal(&self, p: V3, eps: f64) -> V3 {
         let g = self.grad(p, eps);
         let len = norm3(g);
-        if len < 1e-30 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [g[0] / len, g[1] / len, g[2] / len]
-        }
+        if len < 1e-30 { [0.0, 0.0, 1.0] } else { [g[0] / len, g[1] / len, g[2] / len] }
     }
 
     /// Principal curvatures `(\kappa_1, \kappa_2)` [1/m] of the level-set surface at `p` via the
@@ -2533,8 +2056,7 @@ impl Implicit3D {
         let inv_g = 1.0 / gnorm;
         for i in 0..3 {
             for j in 0..3 {
-                s[i][j] =
-                    (pt[i][0] * tmp[0][j] + pt[i][1] * tmp[1][j] + pt[i][2] * tmp[2][j]) * inv_g;
+                s[i][j] = (pt[i][0] * tmp[0][j] + pt[i][1] * tmp[1][j] + pt[i][2] * tmp[2][j]) * inv_g;
             }
         }
         let tr = s[0][0] + s[1][1] + s[2][2];
@@ -2562,11 +2084,7 @@ impl Implicit3D {
             if g2 < 1e-24 {
                 break;
             }
-            let cand = [
-                x[0] - f * g[0] / g2,
-                x[1] - f * g[1] / g2,
-                x[2] - f * g[2] / g2,
-            ];
+            let cand = [x[0] - f * g[0] / g2, x[1] - f * g[1] / g2, x[2] - f * g[2] / g2];
             let diff = sub3(cand, p);
             let shift = norm3(diff);
             if shift > max_shift && shift > 1e-30 {
@@ -2581,53 +2099,32 @@ impl Implicit3D {
 
     /// Convenience constructor for sharp union.
     pub fn union(self, other: Self) -> Self {
-        Implicit3D::Union {
-            a: Box::new(self),
-            b: Box::new(other),
-        }
+        Implicit3D::Union { a: Box::new(self), b: Box::new(other) }
     }
 
     /// Convenience constructor for sharp intersection.
     pub fn intersect(self, other: Self) -> Self {
-        Implicit3D::Intersect {
-            a: Box::new(self),
-            b: Box::new(other),
-        }
+        Implicit3D::Intersect { a: Box::new(self), b: Box::new(other) }
     }
 
     /// Convenience constructor for sharp subtraction (`self \ other`).
     pub fn subtract(self, other: Self) -> Self {
-        Implicit3D::Subtract {
-            a: Box::new(self),
-            b: Box::new(other),
-        }
+        Implicit3D::Subtract { a: Box::new(self), b: Box::new(other) }
     }
 
     /// Convenience constructor for $C^2$ cubic smooth union.
     pub fn smooth_union(self, other: Self, k: f64) -> Self {
-        Implicit3D::SmoothUnion {
-            a: Box::new(self),
-            b: Box::new(other),
-            k,
-        }
+        Implicit3D::SmoothUnion { a: Box::new(self), b: Box::new(other), k }
     }
 
     /// Convenience constructor for $C^2$ cubic smooth intersection.
     pub fn smooth_intersect(self, other: Self, k: f64) -> Self {
-        Implicit3D::SmoothIntersect {
-            a: Box::new(self),
-            b: Box::new(other),
-            k,
-        }
+        Implicit3D::SmoothIntersect { a: Box::new(self), b: Box::new(other), k }
     }
 
     /// Convenience constructor for $C^2$ cubic smooth subtraction.
     pub fn smooth_subtract(self, other: Self, k: f64) -> Self {
-        Implicit3D::SmoothSubtract {
-            a: Box::new(self),
-            b: Box::new(other),
-            k,
-        }
+        Implicit3D::SmoothSubtract { a: Box::new(self), b: Box::new(other), k }
     }
 }
 
@@ -2713,11 +2210,7 @@ impl MultiRegionImplicit2D {
                     }
                 }
                 _ => {
-                    acc = if acc.is_infinite() {
-                        d
-                    } else {
-                        smin_cubic(acc, d, k)
-                    };
+                    acc = if acc.is_infinite() { d } else { smin_cubic(acc, d, k) };
                 }
             }
         }
@@ -2798,12 +2291,7 @@ impl MultiRegionImplicit2D {
     }
 
     /// Integrates per-region areas [m^2] via quasi-Monte Carlo Halton sampling over `bbox`.
-    pub fn region_areas_mc(
-        &self,
-        bbox: [V2; 2],
-        n_samples: usize,
-        seed: u64,
-    ) -> BTreeMap<u32, f64> {
+    pub fn region_areas_mc(&self, bbox: [V2; 2], n_samples: usize, seed: u64) -> BTreeMap<u32, f64> {
         let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
         if n_samples == 0 {
             return BTreeMap::new();
@@ -2821,10 +2309,7 @@ impl MultiRegionImplicit2D {
             }
         }
         let inv = total_area / n_samples as f64;
-        counts
-            .into_iter()
-            .map(|(id, c)| (id, c as f64 * inv))
-            .collect()
+        counts.into_iter().map(|(id, c)| (id, c as f64 * inv)).collect()
     }
 }
 
@@ -2872,11 +2357,7 @@ impl MultiRegionImplicit3D {
                     }
                 }
                 _ => {
-                    acc = if acc.is_infinite() {
-                        d
-                    } else {
-                        smin_cubic(acc, d, k)
-                    };
+                    acc = if acc.is_infinite() { d } else { smin_cubic(acc, d, k) };
                 }
             }
         }
@@ -2936,13 +2417,7 @@ impl MultiRegionImplicit3D {
     }
 
     /// Integrates per-region volumes [m^3] in painter's order on a uniform `nx x ny x nz` midpoint grid.
-    pub fn region_volumes_grid(
-        &self,
-        bbox: [V3; 2],
-        nx: usize,
-        ny: usize,
-        nz: usize,
-    ) -> BTreeMap<u32, f64> {
+    pub fn region_volumes_grid(&self, bbox: [V3; 2], nx: usize, ny: usize, nz: usize) -> BTreeMap<u32, f64> {
         let mut vols = BTreeMap::new();
         if nx == 0 || ny == 0 || nz == 0 {
             return vols;
@@ -2967,12 +2442,7 @@ impl MultiRegionImplicit3D {
     }
 
     /// Integrates per-region volumes [m^3] via quasi-Monte Carlo Halton sampling over `bbox`.
-    pub fn region_volumes_mc(
-        &self,
-        bbox: [V3; 2],
-        n_samples: usize,
-        seed: u64,
-    ) -> BTreeMap<u32, f64> {
+    pub fn region_volumes_mc(&self, bbox: [V3; 2], n_samples: usize, seed: u64) -> BTreeMap<u32, f64> {
         let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
         if n_samples == 0 {
             return BTreeMap::new();
@@ -2992,10 +2462,7 @@ impl MultiRegionImplicit3D {
             }
         }
         let inv = total_vol / n_samples as f64;
-        counts
-            .into_iter()
-            .map(|(id, c)| (id, c as f64 * inv))
-            .collect()
+        counts.into_iter().map(|(id, c)| (id, c as f64 * inv)).collect()
     }
 }
 
@@ -3092,16 +2559,8 @@ impl IpmRotorParams {
             }],
             barrier_mode: IpmBarrierMode::MmvCapsules {
                 capsules: vec![
-                    MmvCapsule2D {
-                        a: [0.056, 0.005],
-                        b: [0.072, 0.022],
-                        radius: 0.0032,
-                    },
-                    MmvCapsule2D {
-                        a: [0.068, 0.017],
-                        b: [0.074, 0.024],
-                        radius: 0.0024,
-                    },
+                    MmvCapsule2D { a: [0.056, 0.005], b: [0.072, 0.022], radius: 0.0032 },
+                    MmvCapsule2D { a: [0.068, 0.017], b: [0.074, 0.024], radius: 0.0024 },
                 ],
                 blend_k: 0.002,
             },
@@ -3114,11 +2573,8 @@ impl IpmRotorParams {
         let half_sector = PI / 8.0;
         // 5x5 control grid: negative values carve an outer flux barrier near the magnet tip
         let coeffs = vec![
-            0.004, 0.004, 0.003, 0.003, 0.004,
-            0.003, 0.002, -0.002, -0.001, 0.003,
-            0.003, -0.001, -0.004, -0.003, 0.002,
-            0.004, 0.001, -0.002, -0.004, 0.002,
-            0.005, 0.004, 0.002, 0.002, 0.005,
+            0.004, 0.004, 0.003, 0.003, 0.004, 0.003, 0.002, -0.002, -0.001, 0.003, 0.003, -0.001, -0.004, -0.003,
+            0.002, 0.004, 0.001, -0.002, -0.004, 0.002, 0.005, 0.004, 0.002, 0.002, 0.005,
         ];
         Self {
             n_poles: 8,
@@ -3157,36 +2613,20 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
     let n_poles = params.n_poles.max(2);
     let r_out = params.r_outer.abs().max(0.005);
     let r_in = params.r_inner.abs().clamp(0.001, r_out * 0.85);
-    let bridge_out = params
-        .outer_bridge_min
-        .abs()
-        .min(0.25 * (r_out - r_in));
-    let bridge_in = params
-        .inner_bridge_min
-        .abs()
-        .min(0.4 * (r_out - r_in - bridge_out).max(0.0));
+    let bridge_out = params.outer_bridge_min.abs().min(0.25 * (r_out - r_in));
+    let bridge_in = params.inner_bridge_min.abs().min(0.4 * (r_out - r_in - bridge_out).max(0.0));
     let r_safe_in = r_in + bridge_in;
     let r_safe_out = (r_out - bridge_out).max(r_safe_in + 1e-4);
 
     let half_sector = PI / n_poles as f64;
-    let base_annulus = Implicit2D::Annulus {
-        center: [0.0, 0.0],
-        inner_radius: r_in,
-        outer_radius: r_out,
-    };
+    let base_annulus = Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_in, outer_radius: r_out };
 
     let iron_sdf = if params.full_rotor || n_poles <= 2 {
         base_annulus
     } else {
         let (sa, ca) = half_sector.sin_cos();
-        let top_cut = Implicit2D::HalfPlane {
-            point: [0.0, 0.0],
-            normal: [-sa, ca],
-        };
-        let bot_cut = Implicit2D::HalfPlane {
-            point: [0.0, 0.0],
-            normal: [-sa, -ca],
-        };
+        let top_cut = Implicit2D::HalfPlane { point: [0.0, 0.0], normal: [-sa, ca] };
+        let bot_cut = Implicit2D::HalfPlane { point: [0.0, 0.0], normal: [-sa, -ca] };
         base_annulus.intersect(top_cut).intersect(bot_cut)
     };
 
@@ -3201,11 +2641,7 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
         let hx = (0.5 * m.length.abs()).max(1e-4);
         let hy = (0.5 * m.thickness.abs()).max(1e-4);
         let clr = m.clearance.abs();
-        mag_items.push(Implicit2D::OrientedRect {
-            center,
-            half_extents: [hx, hy],
-            angle_rad: m.tilt_rad,
-        });
+        mag_items.push(Implicit2D::OrientedRect { center, half_extents: [hx, hy], angle_rad: m.tilt_rad });
         pocket_items.push(Implicit2D::RoundedRect {
             center,
             half_extents: [hx + clr, hy + clr],
@@ -3214,75 +2650,39 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
         });
     }
 
-    let safe_annulus = Implicit2D::Annulus {
-        center: [0.0, 0.0],
-        inner_radius: r_safe_in,
-        outer_radius: r_safe_out,
-    };
+    let safe_annulus = Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_safe_in, outer_radius: r_safe_out };
 
     let barrier_half = match &params.barrier_mode {
         IpmBarrierMode::MmvCapsules { capsules, blend_k } => {
             let k = blend_k.abs();
             let items: Vec<Implicit2D> = capsules
                 .iter()
-                .map(|c| Implicit2D::Capsule {
-                    a: c.a,
-                    b: c.b,
-                    radius: c.radius.abs().max(1e-4),
-                })
+                .map(|c| Implicit2D::Capsule { a: c.a, b: c.b, radius: c.radius.abs().max(1e-4) })
                 .collect();
             let raw = if items.is_empty() {
-                Implicit2D::Circle {
-                    center: [r_out * 10.0, 0.0],
-                    radius: 1e-6,
-                }
+                Implicit2D::Circle { center: [r_out * 10.0, 0.0], radius: 1e-6 }
             } else {
                 Implicit2D::SmoothUnionAll { items, k }
             };
-            if k > 0.0 {
-                raw.smooth_intersect(safe_annulus, k)
-            } else {
-                raw.intersect(safe_annulus)
-            }
+            if k > 0.0 { raw.smooth_intersect(safe_annulus, k) } else { raw.intersect(safe_annulus) }
         }
-        IpmBarrierMode::BSplinePocket {
-            nu,
-            nv,
-            coeffs,
-            theta_margin_rad,
-            blend_k,
-        } => {
+        IpmBarrierMode::BSplinePocket { nu, nv, coeffs, theta_margin_rad, blend_k } => {
             let margin = theta_margin_rad.abs().min(0.4 * half_sector);
             let t0 = margin;
             let t1 = (half_sector - margin).max(t0 + 1e-4);
             let bsp = Implicit2D::BSplineField2D {
-                domain: BSplineDomain2D::Polar {
-                    r_min: r_safe_in,
-                    r_max: r_safe_out,
-                    theta_min: t0,
-                    theta_max: t1,
-                },
+                domain: BSplineDomain2D::Polar { r_min: r_safe_in, r_max: r_safe_out, theta_min: t0, theta_max: t1 },
                 nu: (*nu).max(2),
                 nv: (*nv).max(2),
                 coeffs: coeffs.clone(),
             };
             let (s0, c0) = t0.sin_cos();
             let (s1, c1) = t1.sin_cos();
-            let lo_plane = Implicit2D::HalfPlane {
-                point: [0.0, 0.0],
-                normal: [s0, -c0],
-            };
-            let hi_plane = Implicit2D::HalfPlane {
-                point: [0.0, 0.0],
-                normal: [-s1, c1],
-            };
+            let lo_plane = Implicit2D::HalfPlane { point: [0.0, 0.0], normal: [s0, -c0] };
+            let hi_plane = Implicit2D::HalfPlane { point: [0.0, 0.0], normal: [-s1, c1] };
             let sector_mask = safe_annulus.intersect(lo_plane).intersect(hi_plane);
             let k = blend_k.abs();
-            if k > 0.0 {
-                bsp.smooth_intersect(sector_mask, k)
-            } else {
-                bsp.intersect(sector_mask)
-            }
+            if k > 0.0 { bsp.smooth_intersect(sector_mask, k) } else { bsp.intersect(sector_mask) }
         }
     };
 
@@ -3290,16 +2690,10 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
     let combined_void_half = if pocket_items.is_empty() {
         barrier_half
     } else {
-        let pockets = Implicit2D::SmoothUnionAll {
-            items: pocket_items,
-            k: 0.0,
-        };
+        let pockets = Implicit2D::SmoothUnionAll { items: pocket_items, k: 0.0 };
         barrier_half.union(pockets)
     };
-    let folded_barriers = Implicit2D::DihedralFold {
-        inner: Box::new(combined_void_half),
-        n_sectors: n_poles,
-    };
+    let folded_barriers = Implicit2D::DihedralFold { inner: Box::new(combined_void_half), n_sectors: n_poles };
 
     let bbox = if params.full_rotor || n_poles <= 2 {
         [[-r_out, -r_out], [r_out, r_out]]
@@ -3310,13 +2704,7 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
     };
 
     let mut regions = vec![
-        ImplicitRegion2D {
-            id: 1,
-            name: "rotor_iron".to_string(),
-            role: DomainRole::DesignZone,
-            sdf: iron_sdf,
-            bbox,
-        },
+        ImplicitRegion2D { id: 1, name: "rotor_iron".to_string(), role: DomainRole::DesignZone, sdf: iron_sdf, bbox },
         ImplicitRegion2D {
             id: 2,
             name: "flux_barriers".to_string(),
@@ -3327,14 +2715,8 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
     ];
 
     if !mag_items.is_empty() {
-        let mag_half = Implicit2D::SmoothUnionAll {
-            items: mag_items,
-            k: 0.0,
-        };
-        let folded_magnets = Implicit2D::DihedralFold {
-            inner: Box::new(mag_half),
-            n_sectors: n_poles,
-        };
+        let mag_half = Implicit2D::SmoothUnionAll { items: mag_items, k: 0.0 };
+        let folded_magnets = Implicit2D::DihedralFold { inner: Box::new(mag_half), n_sectors: n_poles };
         regions.push(ImplicitRegion2D {
             id: 3,
             name: "magnets".to_string(),
@@ -3385,11 +2767,7 @@ pub fn ipm_rotor_cooling_duct_circle(params: &IpmRotorParams) -> Option<(f64, f6
         }
     }
 
-    let safe_margin = params
-        .inner_bridge_min
-        .abs()
-        .max(0.0032)
-        .max(key_depth + 0.0015);
+    let safe_margin = params.inner_bridge_min.abs().max(0.0032).max(key_depth + 0.0015);
     let yoke_span = r_mag_min - r_in - 2.0 * safe_margin;
     if yoke_span <= 0.0045 {
         return None;
@@ -3454,14 +2832,8 @@ pub fn ipm_rotor_engineering_cutouts_2d(params: &IpmRotorParams) -> Implicit2D {
 
     // 2. Per-pole axial cooling / lightening ducts when full radial & barrier clearance holds.
     if let Some((r_duct_center, r_duct)) = ipm_rotor_cooling_duct_circle(params) {
-        let single_duct = Implicit2D::Circle {
-            center: [r_duct_center, 0.0],
-            radius: r_duct,
-        };
-        let ducts = Implicit2D::PolarArray {
-            inner: Box::new(single_duct),
-            n: n_poles,
-        };
+        let single_duct = Implicit2D::Circle { center: [r_duct_center, 0.0], radius: r_duct };
+        let ducts = Implicit2D::PolarArray { inner: Box::new(single_duct), n: n_poles };
         keyway.union(ducts)
     } else {
         keyway
@@ -3559,11 +2931,7 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     let fillet = params.outer_fillet.abs().clamp(0.0, 0.45 * min_h);
 
     let bore_r = params.bearing_bore_radius.abs().clamp(0.002, 0.45 * hy.min(hz));
-    let boss_r = params
-        .bearing_boss_radius
-        .abs()
-        .max(bore_r + 0.002)
-        .min(0.8 * hy.min(hz));
+    let boss_r = params.bearing_boss_radius.abs().max(bore_r + 0.002).min(0.8 * hy.min(hz));
     let boss_ext = params.bearing_boss_protrusion.abs().clamp(0.0, 0.5 * hx);
     let boss_k = params.boss_blend_k.abs().clamp(0.0, 0.5 * min_h);
 
@@ -3586,24 +2954,14 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
                 d: e,
             }
         } else {
-            Implicit3D::Cylinder {
-                a: [-h_safe, yc, zc],
-                b: [h_safe, yc, zc],
-                radius: r_safe,
-            }
+            Implicit3D::Cylinder { a: [-h_safe, yc, zc], b: [h_safe, yc, zc], radius: r_safe }
         }
     };
 
     // 1. Gear-contour-hugging outer shell: smaller input pinion dome (y0) + larger output
     //    bull-gear dome (y1) blended smoothly with a draft-tapered upper crown & lower oil sump.
-    let r_out_0 = (0.62 * hz)
-        .min(hy - y0.abs() + 0.04 * hy)
-        .max(boss_r + 0.5 * wall)
-        .min(0.90 * hz);
-    let r_out_1 = (0.84 * hz)
-        .min(hy - y1.abs() + 0.14 * hy)
-        .max(boss_r + 0.8 * wall)
-        .min(0.95 * hz);
+    let r_out_0 = (0.62 * hz).min(hy - y0.abs() + 0.04 * hy).max(boss_r + 0.5 * wall).min(0.90 * hz);
+    let r_out_1 = (0.84 * hz).min(hy - y1.abs() + 0.14 * hy).max(boss_r + 0.8 * wall).min(0.95 * hz);
     let dome_edge = fillet.min(0.32 * r_out_0).min(0.35 * hx);
     let shell_k = (0.85 * fillet).clamp(0.004, 0.018).min(0.35 * min_h);
 
@@ -3614,12 +2972,8 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     // oil sump cradle, sculpting an organic cast aluminum silhouette while preserving the top wall
     // at `z = +hz` and sump base at `z = -hz`.
     let draft_inset = (2.5_f64).to_radians().tan() * hz;
-    let crown_hy = (0.50 * hy - 0.5 * draft_inset)
-        .max(wall + 0.010)
-        .min(0.72 * hy);
-    let sump_hy = (0.82 * hy + 0.35 * draft_inset)
-        .max(crown_hy + 0.004)
-        .min(0.94 * hy);
+    let crown_hy = (0.50 * hy - 0.5 * draft_inset).max(wall + 0.010).min(0.72 * hy);
+    let sump_hy = (0.82 * hy + 0.35 * draft_inset).max(crown_hy + 0.004).min(0.94 * hy);
     let crown_hz = 0.65 * hz;
     let sump_hz = 0.55 * hz;
     let crown_fillet = fillet.min(0.42 * hx.min(crown_hy).min(crown_hz));
@@ -3655,8 +3009,7 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
 
     let crown_in_hy = (crown_hy - wall).max(0.002);
     let crown_in_hz = (crown_hz - 0.5 * wall).max(0.002);
-    let crown_in_fillet =
-        (crown_fillet - wall).max(0.0).min(0.42 * inner_hx.min(crown_in_hy).min(crown_in_hz));
+    let crown_in_fillet = (crown_fillet - wall).max(0.0).min(0.42 * inner_hx.min(crown_in_hy).min(crown_in_hz));
     let crown_cav = Implicit3D::RoundedBox {
         center: [0.0, 0.0, (hz - wall) - crown_in_hz],
         half_extents: [inner_hx, crown_in_hy, crown_in_hz],
@@ -3665,17 +3018,14 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
 
     let sump_in_hy = (sump_hy - wall).max(0.002);
     let sump_in_hz = (sump_hz - 0.5 * wall).max(0.002);
-    let sump_in_fillet =
-        (sump_fillet - wall).max(0.0).min(0.42 * inner_hx.min(sump_in_hy).min(sump_in_hz));
+    let sump_in_fillet = (sump_fillet - wall).max(0.0).min(0.42 * inner_hx.min(sump_in_hy).min(sump_in_hz));
     let sump_cav = Implicit3D::RoundedBox {
         center: [0.0, 0.0, (-hz + wall) + sump_in_hz],
         half_extents: [inner_hx, sump_in_hy, sump_in_hz],
         radius: sump_in_fillet,
     };
 
-    let cavity = pinion_cav
-        .smooth_union(bull_cav, cav_k)
-        .smooth_union(crown_cav.smooth_union(sump_cav, cav_k), cav_k);
+    let cavity = pinion_cav.smooth_union(bull_cav, cav_k).smooth_union(crown_cav.smooth_union(sump_cav, cav_k), cav_k);
 
     // 3. Bottom mounting flange parameters (needed for gussets and split-case sizing).
     let fl_w = params.flange_width.abs().clamp(0.002, 0.6 * min_h);
@@ -3704,23 +3054,12 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     for &fx in &[-0.68, 0.0, 0.68] {
         let bx = fx * hx;
         for by in [split_y_min + 0.35 * split_w, split_y_max - 0.35 * split_w] {
-            split_bosses.push(Implicit3D::Cylinder {
-                a: [bx, by, -sb_hz],
-                b: [bx, by, sb_hz],
-                radius: sb_r,
-            });
+            split_bosses.push(Implicit3D::Cylinder { a: [bx, by, -sb_hz], b: [bx, by, sb_hz], radius: sb_r });
         }
     }
-    let split_asm = split_flange.union(Implicit3D::SmoothUnionAll {
-        items: split_bosses,
-        k: 0.0,
-    });
+    let split_asm = split_flange.union(Implicit3D::SmoothUnionAll { items: split_bosses, k: 0.0 });
     let split_k = (0.45 * split_t).min(boss_k).min(0.006);
-    housing = if split_k > 0.0 {
-        housing.smooth_union(split_asm, split_k)
-    } else {
-        housing.union(split_asm)
-    };
+    housing = if split_k > 0.0 { housing.smooth_union(split_asm, split_k) } else { housing.union(split_asm) };
 
     // 5. Contour-hugging external stiffening ribs (`rib_count_x`, `rib_count_y`) and diagonal
     //    gusset ribs radiating from bearing bosses down to the base mounting flange.
@@ -3731,20 +3070,13 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     let max_dome_y = y_env_min.abs().max(y_env_max.abs()).max(hy);
 
     if rib_h > 1e-5 && (params.rib_count_x > 0 || params.rib_count_y > 0) {
-        let rib_envelope = Implicit3D::Offset {
-            inner: Box::new(shell_core),
-            d: rib_h,
-        };
+        let rib_envelope = Implicit3D::Offset { inner: Box::new(shell_core), d: rib_h };
         if params.rib_count_x > 0 {
             let nx = params.rib_count_x.min(16);
             let span_x = (lx - 2.0 * fillet - 2.0 * rib_t).max(0.0);
             let mut ribs = Vec::with_capacity(nx);
             for i in 0..nx {
-                let u = if nx == 1 {
-                    0.5
-                } else {
-                    i as f64 / (nx - 1) as f64
-                };
+                let u = if nx == 1 { 0.5 } else { i as f64 / (nx - 1) as f64 };
                 let rx = (u - 0.5) * span_x;
                 ribs.push(Implicit3D::RoundedBox {
                     center: [rx, 0.0, 0.5 * fl_t],
@@ -3752,42 +3084,24 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
                     radius: rib_fillet,
                 });
             }
-            let rib_union = Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 }
-                .intersect(rib_envelope.clone());
-            housing = if rib_k > 0.0 {
-                housing.smooth_union(rib_union, rib_k)
-            } else {
-                housing.union(rib_union)
-            };
+            let rib_union = Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 }.intersect(rib_envelope.clone());
+            housing = if rib_k > 0.0 { housing.smooth_union(rib_union, rib_k) } else { housing.union(rib_union) };
         }
         if params.rib_count_y > 0 {
             let ny = params.rib_count_y.min(16);
             let span_y = (2.0 * crown_hy - 2.0 * rib_t).max(0.0);
             let mut ribs = Vec::with_capacity(ny);
             for j in 0..ny {
-                let v = if ny == 1 {
-                    0.5
-                } else {
-                    j as f64 / (ny - 1) as f64
-                };
+                let v = if ny == 1 { 0.5 } else { j as f64 / (ny - 1) as f64 };
                 let ry = (v - 0.5) * span_y;
                 ribs.push(Implicit3D::RoundedBox {
                     center: [0.0, ry, 0.52 * hz + 0.5 * rib_h],
-                    half_extents: [
-                        (hx - 0.45 * fillet).max(0.005),
-                        0.5 * rib_t,
-                        0.48 * hz + 0.5 * rib_h,
-                    ],
+                    half_extents: [(hx - 0.45 * fillet).max(0.005), 0.5 * rib_t, 0.48 * hz + 0.5 * rib_h],
                     radius: rib_fillet,
                 });
             }
-            let rib_union =
-                Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 }.intersect(rib_envelope);
-            housing = if rib_k > 0.0 {
-                housing.smooth_union(rib_union, rib_k)
-            } else {
-                housing.union(rib_union)
-            };
+            let rib_union = Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 }.intersect(rib_envelope);
+            housing = if rib_k > 0.0 { housing.smooth_union(rib_union, rib_k) } else { housing.union(rib_union) };
         }
     }
 
@@ -3815,10 +3129,7 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
             });
         }
     }
-    let gussets = Implicit3D::SmoothUnionAll {
-        items: gusset_items,
-        k: 0.0,
-    };
+    let gussets = Implicit3D::SmoothUnionAll { items: gusset_items, k: 0.0 };
     let gusset_k = rib_k.max(0.0025).min(0.006);
     housing = housing.smooth_union(gussets, gusset_k);
 
@@ -3865,25 +3176,15 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
             });
         }
     }
-    let bosses = Implicit3D::SmoothUnionAll {
-        items: boss_items,
-        k: 0.0,
-    };
-    housing = if boss_k > 0.0 {
-        housing.smooth_union(bosses, boss_k)
-    } else {
-        housing.union(bosses)
-    };
+    let bosses = Implicit3D::SmoothUnionAll { items: boss_items, k: 0.0 };
+    housing = if boss_k > 0.0 { housing.smooth_union(bosses, boss_k) } else { housing.union(bosses) };
 
     // 7. Bottom-front oil sump drain plug boss (+X lower sump wall).
     let z_drain = (z_flange_top + (0.20 * hz).max(0.010)).min(-0.14 * hz);
     let r_drain = (0.0105_f64).min(0.16 * hz).min(0.26 * sump_hy).max(0.005);
     let drain_ext = (0.55 * boss_ext).clamp(0.005, 0.011);
-    let drain_boss = Implicit3D::Cylinder {
-        a: [hx - 0.004, 0.0, z_drain],
-        b: [hx + drain_ext, 0.0, z_drain],
-        radius: r_drain,
-    };
+    let drain_boss =
+        Implicit3D::Cylinder { a: [hx - 0.004, 0.0, z_drain], b: [hx + drain_ext, 0.0, z_drain], radius: r_drain };
     housing = housing.smooth_union(drain_boss, (0.45 * boss_k).clamp(0.0015, 0.004));
 
     // 8. Bottom mounting flange + sharp bolt holes.
@@ -3894,11 +3195,7 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
         radius: (0.25 * fl_t).min(0.5 * fl_w),
     };
     let fl_k = (0.5 * boss_k).min(0.5 * fl_t);
-    housing = if fl_k > 0.0 {
-        housing.smooth_union(flange, fl_k)
-    } else {
-        housing.union(flange)
-    };
+    housing = if fl_k > 0.0 { housing.smooth_union(flange, fl_k) } else { housing.union(flange) };
 
     let bolt_r = params.bolt_hole_radius.abs().clamp(0.001, 0.35 * fl_w);
     let n_bolts = params.bolt_count_per_side.clamp(1, 12);
@@ -3906,11 +3203,7 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     let bolt_y = (fl_hy - 0.5 * fl_w).max(sump_hy + 0.25 * fl_w);
     let bolt_span_x = (2.0 * hx).max(0.01);
     for i in 0..n_bolts {
-        let u = if n_bolts == 1 {
-            0.5
-        } else {
-            i as f64 / (n_bolts - 1) as f64
-        };
+        let u = if n_bolts == 1 { 0.5 } else { i as f64 / (n_bolts - 1) as f64 };
         let bx = (u - 0.5) * bolt_span_x;
         for &sy in &[-1.0, 1.0] {
             bolt_items.push(Implicit3D::Cylinder {
@@ -3921,25 +3214,13 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
         }
     }
 
-    let max_x = (hx + boss_ext)
-        .max(hx + drain_ext)
-        .max(fl_hx)
-        .max(split_hx + sb_r)
-        + rib_h;
-    let max_y = (max_dome_y + rib_h)
-        .max(fl_hy)
-        .max(split_y_max.abs().max(split_y_min.abs()) + sb_r);
+    let max_x = (hx + boss_ext).max(hx + drain_ext).max(fl_hx).max(split_hx + sb_r) + rib_h;
+    let max_y = (max_dome_y + rib_h).max(fl_hy).max(split_y_max.abs().max(split_y_min.abs()) + sb_r);
     let max_z = hz + rib_h;
     let bbox = [[-max_x, -max_y, -hz], [max_x, max_y, max_z]];
 
     MultiRegionImplicit3D::new(vec![
-        ImplicitRegion3D {
-            id: 1,
-            name: "housing_body".to_string(),
-            role: DomainRole::DesignZone,
-            sdf: housing,
-            bbox,
-        },
+        ImplicitRegion3D { id: 1, name: "housing_body".to_string(), role: DomainRole::DesignZone, sdf: housing, bbox },
         ImplicitRegion3D {
             id: 2,
             name: "interior_cavity".to_string(),
@@ -3951,20 +3232,14 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
             id: 3,
             name: "bearing_bores".to_string(),
             role: DomainRole::PassiveVoid,
-            sdf: Implicit3D::SmoothUnionAll {
-                items: bore_items,
-                k: 0.0,
-            },
+            sdf: Implicit3D::SmoothUnionAll { items: bore_items, k: 0.0 },
             bbox,
         },
         ImplicitRegion3D {
             id: 4,
             name: "bolt_holes".to_string(),
             role: DomainRole::PassiveVoid,
-            sdf: Implicit3D::SmoothUnionAll {
-                items: bolt_items,
-                k: 0.0,
-            },
+            sdf: Implicit3D::SmoothUnionAll { items: bolt_items, k: 0.0 },
             bbox,
         },
     ])
@@ -4037,14 +3312,7 @@ mod tests {
             [dbx, dby],
             dr,
         );
-        let cap = |bx: f64, by: f64, rr: f64| {
-            Implicit2D::Capsule {
-                a,
-                b: [bx, by],
-                radius: rr,
-            }
-            .eval(p)
-        };
+        let cap = |bx: f64, by: f64, rr: f64| Implicit2D::Capsule { a, b: [bx, by], radius: rr }.eval(p);
         assert!((res.val - cap(b[0], b[1], r)).abs() < 1e-12);
         let fd_bx = (cap(b[0] + h, b[1], r) - cap(b[0] - h, b[1], r)) / (2.0 * h);
         let fd_by = (cap(b[0], b[1] + h, r) - cap(b[0], b[1] - h, r)) / (2.0 * h);
@@ -4066,13 +3334,7 @@ mod tests {
                 drad,
             );
             let rbox = |hx: f64, hy: f64, rr: f64| {
-                Implicit2D::RoundedRect {
-                    center: c,
-                    half_extents: [hx, hy],
-                    radius: rr,
-                    angle_rad: 0.0,
-                }
-                .eval(pt)
+                Implicit2D::RoundedRect { center: c, half_extents: [hx, hy], radius: rr, angle_rad: 0.0 }.eval(pt)
             };
             assert!((d.val - rbox(he[0], he[1], rad)).abs() < 1e-12);
             let fd_hx = (rbox(he[0] + h, he[1], rad) - rbox(he[0] - h, he[1], rad)) / (2.0 * h);
@@ -4088,28 +3350,19 @@ mod tests {
     fn primitives_curvature_and_dihedral_symmetry() {
         // Circle curvature == 1/R
         let r = 0.025;
-        let circ = Implicit2D::Circle {
-            center: [0.0, 0.0],
-            radius: r,
-        };
+        let circ = Implicit2D::Circle { center: [0.0, 0.0], radius: r };
         let kappa = circ.curvature_2d([r, 0.0], 1e-5);
         assert!((kappa - 1.0 / r).abs() < 1e-4);
 
         // Sphere principal curvatures == (1/R, 1/R)
-        let sph = Implicit3D::Sphere {
-            center: [0.0, 0.0, 0.0],
-            radius: r,
-        };
+        let sph = Implicit3D::Sphere { center: [0.0, 0.0, 0.0], radius: r };
         let (k1, k2) = sph.principal_curvatures_3d([r, 0.0, 0.0], 1e-5);
         assert!((k1 - 1.0 / r).abs() < 1e-3);
         assert!((k2 - 1.0 / r).abs() < 1e-3);
 
         // DihedralFold symmetry check (8 sectors): p(r, theta) == p(r, -theta) == p(r, theta + pi/4)
         let folded = Implicit2D::DihedralFold {
-            inner: Box::new(Implicit2D::Circle {
-                center: [0.05, 0.01],
-                radius: 0.005,
-            }),
+            inner: Box::new(Implicit2D::Circle { center: [0.05, 0.01], radius: 0.005 }),
             n_sectors: 8,
         };
         let r0 = 0.052;
@@ -4299,19 +3552,11 @@ mod tests {
     fn bspline_3d_rbf_3d_and_tri_surface_sdf_analytic_grads_and_serde() {
         // 1. BSplineField3D analytical gradient & control-point sensitivities vs FD
         let (nu, nv, nw) = (4, 3, 3);
-        let coeffs: Vec<f64> = (0..nu * nv * nw)
-            .map(|i| -0.01 + 0.002 * (i as f64).sin() + 0.001 * (i as f64))
-            .collect();
+        let coeffs: Vec<f64> =
+            (0..nu * nv * nw).map(|i| -0.01 + 0.002 * (i as f64).sin() + 0.001 * (i as f64)).collect();
         let min = [0.0, 0.0, 0.0];
         let max = [0.08, 0.06, 0.04];
-        let bsp = Implicit3D::BSplineField3D {
-            min,
-            max,
-            nu,
-            nv,
-            nw,
-            coeffs: coeffs.clone(),
-        };
+        let bsp = Implicit3D::BSplineField3D { min, max, nu, nv, nw, coeffs: coeffs.clone() };
         let p = [0.031, 0.027, 0.019];
         let (val, g_ana) = eval_bspline_tensor_3d_grad(nu, nv, nw, &coeffs, min, max, p);
         assert!((val - bsp.eval(p)).abs() < 1e-14);
@@ -4332,8 +3577,24 @@ mod tests {
             cp[ci] += h;
             let mut cm = coeffs.clone();
             cm[ci] -= h;
-            let vp = eval_bspline_tensor_3d(nu, nv, nw, &cp, (p[0] - min[0]) / (max[0] - min[0]), (p[1] - min[1]) / (max[1] - min[1]), (p[2] - min[2]) / (max[2] - min[2]));
-            let vm = eval_bspline_tensor_3d(nu, nv, nw, &cm, (p[0] - min[0]) / (max[0] - min[0]), (p[1] - min[1]) / (max[1] - min[1]), (p[2] - min[2]) / (max[2] - min[2]));
+            let vp = eval_bspline_tensor_3d(
+                nu,
+                nv,
+                nw,
+                &cp,
+                (p[0] - min[0]) / (max[0] - min[0]),
+                (p[1] - min[1]) / (max[1] - min[1]),
+                (p[2] - min[2]) / (max[2] - min[2]),
+            );
+            let vm = eval_bspline_tensor_3d(
+                nu,
+                nv,
+                nw,
+                &cm,
+                (p[0] - min[0]) / (max[0] - min[0]),
+                (p[1] - min[1]) / (max[1] - min[1]),
+                (p[2] - min[2]) / (max[2] - min[2]),
+            );
             let fd = (vp - vm) / (2.0 * h);
             assert!((dw - fd).abs() < 1e-8);
         }
@@ -4384,12 +3645,18 @@ mod tests {
             [0.0, 0.04, 0.04],
         ];
         let tris = vec![
-            [0, 2, 1], [0, 3, 2], // -Z
-            [4, 5, 6], [4, 6, 7], // +Z
-            [0, 1, 5], [0, 5, 4], // -Y
-            [2, 3, 7], [2, 7, 6], // +Y
-            [0, 4, 7], [0, 7, 3], // -X
-            [1, 2, 6], [1, 6, 5], // +X
+            [0, 2, 1],
+            [0, 3, 2], // -Z
+            [4, 5, 6],
+            [4, 6, 7], // +Z
+            [0, 1, 5],
+            [0, 5, 4], // -Y
+            [2, 3, 7],
+            [2, 7, 6], // +Y
+            [0, 4, 7],
+            [0, 7, 3], // -X
+            [1, 2, 6],
+            [1, 6, 5], // +X
         ];
         let tri_sdf = Implicit3D::from_tri_surface(verts, tris);
         assert!((tri_sdf.eval([0.02, 0.02, 0.02]) - (-0.02)).abs() < 1e-12);

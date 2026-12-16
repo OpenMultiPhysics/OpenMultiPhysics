@@ -128,16 +128,10 @@ pub fn roots_lobe_polygon(cfg: &RootsLobeConfig, samples_per_arc: usize) -> Resu
     let half_ang = 0.5 * PI / z; // pi/(2z): angular width of one half-addendum or half-dedendum
 
     let epi = |t: f64| -> [f64; 2] {
-        [
-            (rp + rr) * t.cos() - rr * (k_ratio_e * t).cos(),
-            (rp + rr) * t.sin() - rr * (k_ratio_e * t).sin(),
-        ]
+        [(rp + rr) * t.cos() - rr * (k_ratio_e * t).cos(), (rp + rr) * t.sin() - rr * (k_ratio_e * t).sin()]
     };
     let hypo = |t: f64| -> [f64; 2] {
-        [
-            (rp - rr) * t.cos() + rr * (k_ratio_h * t).cos(),
-            (rp - rr) * t.sin() - rr * (k_ratio_h * t).sin(),
-        ]
+        [(rp - rr) * t.cos() + rr * (k_ratio_h * t).cos(), (rp - rr) * t.sin() - rr * (k_ratio_h * t).sin()]
     };
     let rot2 = |p: [f64; 2], a: f64| -> [f64; 2] {
         let (s, c) = a.sin_cos();
@@ -293,9 +287,7 @@ pub fn roots_paired_kinematics(
 /// Evaluates world coordinates of a rotor polygon transformed by `pose`.
 pub fn transform_poly_2d(poly: &[[f64; 2]], pose: &RigidPose2d) -> Vec<[f64; 2]> {
     let (s, c) = pose.angle_rad.sin_cos();
-    poly.iter()
-        .map(|p| [pose.center_m[0] + p[0] * c - p[1] * s, pose.center_m[1] + p[0] * s + p[1] * c])
-        .collect()
+    poly.iter().map(|p| [pose.center_m[0] + p[0] * c - p[1] * s, pose.center_m[1] + p[0] * s + p[1] * c]).collect()
 }
 
 /// Exact minimum vertex-to-edge / vertex-to-vertex Euclidean gap [m] between two closed 2D polygons.
@@ -392,17 +384,11 @@ pub fn scroll_vane_polygon(cfg: &OrbitingScrollConfig, samples: usize) -> Result
 
     let involute_outer = |th: f64| -> [f64; 2] {
         let th_o = th - alpha;
-        [
-            rb * (th.cos() + th_o * th.sin()),
-            rb * (th.sin() - th_o * th.cos()),
-        ]
+        [rb * (th.cos() + th_o * th.sin()), rb * (th.sin() - th_o * th.cos())]
     };
     let involute_inner = |th: f64| -> [f64; 2] {
         let th_i = th + alpha;
-        [
-            rb * (th.cos() + th_i * th.sin()),
-            rb * (th.sin() - th_i * th.cos()),
-        ]
+        [rb * (th.cos() + th_i * th.sin()), rb * (th.sin() - th_i * th.cos())]
     };
 
     let mut poly = Vec::with_capacity(2 * (n + 1));
@@ -416,9 +402,8 @@ pub fn scroll_vane_polygon(cfg: &OrbitingScrollConfig, samples: usize) -> Result
     }
     // Ensure positive CCW signed area
     let n_pts = poly.len();
-    let sa: f64 = (0..n_pts)
-        .map(|i| poly[i][0] * poly[(i + 1) % n_pts][1] - poly[(i + 1) % n_pts][0] * poly[i][1])
-        .sum();
+    let sa: f64 =
+        (0..n_pts).map(|i| poly[i][0] * poly[(i + 1) % n_pts][1] - poly[(i + 1) % n_pts][0] * poly[i][1]).sum();
     if sa < 0.0 {
         poly.reverse();
     }
@@ -485,21 +470,13 @@ pub fn scroll_vane_mesh(cfg: &OrbitingScrollConfig, samples: usize) -> Result<Ve
 }
 
 /// 2D immersed-boundary markers on an involute scroll vane (`fsi::rigid_poly`).
-pub fn scroll_markers_2d(
-    cfg: &OrbitingScrollConfig,
-    samples: usize,
-    marker_spacing_m: f64,
-) -> Result<Markers, String> {
+pub fn scroll_markers_2d(cfg: &OrbitingScrollConfig, samples: usize, marker_spacing_m: f64) -> Result<Markers, String> {
     let poly = scroll_vane_polygon(cfg, samples)?;
     Ok(fsi::rigid_poly(&poly, marker_spacing_m))
 }
 
 /// 3D immersed-boundary markers on an extruded involute scroll wrap (`fsi::rigid_mesh`).
-pub fn scroll_markers_3d(
-    cfg: &OrbitingScrollConfig,
-    samples: usize,
-    marker_spacing_m: f64,
-) -> Result<Markers, String> {
+pub fn scroll_markers_3d(cfg: &OrbitingScrollConfig, samples: usize, marker_spacing_m: f64) -> Result<Markers, String> {
     let mesh = scroll_vane_mesh(cfg, samples)?;
     Ok(fsi::rigid_mesh(&mesh, marker_spacing_m))
 }
@@ -514,12 +491,7 @@ pub fn scroll_kinematics(
 ) -> (RigidPose2d, RigidPose2d) {
     let r_orb = cfg.orbit_radius_m();
     let ang = phi0_rad + omega_rad_s * t;
-    let fixed = RigidPose2d {
-        center_m: [0.0, 0.0, z0_m],
-        angle_rad: PI,
-        vel_m_s: [0.0; 3],
-        omega_rad_s: [0.0; 3],
-    };
+    let fixed = RigidPose2d { center_m: [0.0, 0.0, z0_m], angle_rad: PI, vel_m_s: [0.0; 3], omega_rad_s: [0.0; 3] };
     let orbiting = RigidPose2d {
         center_m: [r_orb * ang.cos(), r_orb * ang.sin(), z0_m],
         angle_rad: 0.0,
@@ -757,11 +729,7 @@ pub fn extract_indicator_diagram(
             &pockets[0]
         };
         prev_c = Some(chosen.centroid_m);
-        points.push(PvPoint {
-            t: snap.t,
-            volume_m3: chosen.volume_m3,
-            pressure_pa: chosen.mean_pressure_pa,
-        });
+        points.push(PvPoint { t: snap.t, volume_m3: chosen.volume_m3, pressure_pa: chosen.mean_pressure_pa });
     }
     let signed_pv = pv_signed_integral_j(&points);
     let v_min = points.iter().map(|p| p.volume_m3).fold(f64::INFINITY, f64::min);
@@ -788,12 +756,7 @@ pub fn ideal_roots_pv_work_j(v_pocket_m3: f64, p_suction_pa: f64, p_discharge_pa
 /// Ideal isentropic/polytropic internal-compression work per pocket (zero clearance volume) [J]:
 /// $W = \frac{k}{k - 1} p_1 V_1 \big[(p_2/p_1)^{(k-1)/k} - 1\big]$.
 #[inline]
-pub fn ideal_polytropic_pv_work_j(
-    v_suction_m3: f64,
-    p_suction_pa: f64,
-    p_discharge_pa: f64,
-    gamma: f64,
-) -> f64 {
+pub fn ideal_polytropic_pv_work_j(v_suction_m3: f64, p_suction_pa: f64, p_discharge_pa: f64, gamma: f64) -> f64 {
     if p_suction_pa <= 0.0 || p_discharge_pa <= 0.0 || v_suction_m3 <= 0.0 {
         return 0.0;
     }
@@ -876,11 +839,7 @@ fn find_parabolic_extrema(t: &[f64], x: &[f64]) -> Vec<(f64, f64, bool)> {
         let denom = x[i - 1] - 2.0 * x[i] + x[i + 1];
         let (t_ext, x_ext) = if denom.abs() > 1e-24 {
             let delta = (0.5 * (x[i - 1] - x[i + 1]) / denom).clamp(-0.5, 0.5);
-            let dt = if delta >= 0.0 {
-                t[i + 1] - t[i]
-            } else {
-                t[i] - t[i - 1]
-            };
+            let dt = if delta >= 0.0 { t[i + 1] - t[i] } else { t[i] - t[i - 1] };
             let xv = x[i] - 0.25 * (x[i - 1] - x[i + 1]) * delta;
             (t[i] + delta * dt, xv)
         } else {
@@ -953,14 +912,14 @@ fn analytic_signal(x_ac: &[f64]) -> Vec<Complex64> {
 /// Extracts signed aero-elastic damping ratio $\zeta$, frequency $f_d$, decay/growth rate $\sigma$,
 /// and equilibrium offset from time series `(t, x)` (supports static offset, positive damping, and
 /// negative flutter growth).
-pub fn extract_flutter_damping(
-    t: &[f64],
-    x: &[f64],
-    method: FlutterMethod,
-) -> Result<FlutterAnalysis, String> {
+pub fn extract_flutter_damping(t: &[f64], x: &[f64], method: FlutterMethod) -> Result<FlutterAnalysis, String> {
     let n = t.len().min(x.len());
     if n < 16 || t.len() != x.len() {
-        return Err(format!("extract_flutter_damping: need matching slices of length >= 16, got {} vs {}", t.len(), x.len()));
+        return Err(format!(
+            "extract_flutter_damping: need matching slices of length >= 16, got {} vs {}",
+            t.len(),
+            x.len()
+        ));
     }
     for i in 1..n {
         if !(t[i].is_finite() && x[i].is_finite() && t[i] > t[i - 1]) {
@@ -1106,12 +1065,7 @@ mod tests {
 
     #[test]
     fn roots_conjugate_gap_and_swept_volume() {
-        let cfg = RootsLobeConfig {
-            z_lobes: 3,
-            pitch_radius_m: 0.06,
-            depth_m: 0.10,
-            clearance_m: 0.0,
-        };
+        let cfg = RootsLobeConfig { z_lobes: 3, pitch_radius_m: 0.06, depth_m: 0.10, clearance_m: 0.0 };
         let poly = roots_lobe_polygon(&cfg, 24).unwrap();
         let v_swept = roots_swept_volume_per_rev(&cfg, 24).unwrap();
         assert!(v_swept > 1e-4);
@@ -1126,10 +1080,7 @@ mod tests {
             assert!(gap < 5e-4, "step {step} conjugation gap {gap} too large");
         }
         // With clearance = 0.002 m, gap stays >= 0.0018 m throughout rotation.
-        let cfg_gap = RootsLobeConfig {
-            clearance_m: 0.002,
-            ..cfg
-        };
+        let cfg_gap = RootsLobeConfig { clearance_m: 0.002, ..cfg };
         let poly_gap = roots_lobe_polygon(&cfg_gap, 24).unwrap();
         for step in 0..8 {
             let t = (step as f64) / 8.0;
@@ -1226,8 +1177,16 @@ mod tests {
         assert!(res_neg.is_fluttering);
 
         let u_f = critical_flutter_speed(&[
-            FlutterSweepPoint { speed_m_s: 20.0, damping_ratio: res_pos.damping_ratio, frequency_hz: res_pos.frequency_hz },
-            FlutterSweepPoint { speed_m_s: 30.0, damping_ratio: res_neg.damping_ratio, frequency_hz: res_neg.frequency_hz },
+            FlutterSweepPoint {
+                speed_m_s: 20.0,
+                damping_ratio: res_pos.damping_ratio,
+                frequency_hz: res_pos.frequency_hz,
+            },
+            FlutterSweepPoint {
+                speed_m_s: 30.0,
+                damping_ratio: res_neg.damping_ratio,
+                frequency_hz: res_neg.frequency_hz,
+            },
         ])
         .unwrap();
         assert!((u_f - 25.909).abs() < 0.05);

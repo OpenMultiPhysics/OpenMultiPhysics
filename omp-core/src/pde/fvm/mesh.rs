@@ -72,7 +72,9 @@ impl CellShape {
     fn faces(&self) -> Vec<Vec<usize>> {
         match self {
             CellShape::Polygon(p) => (0..p.len()).map(|i| vec![p[i], p[(i + 1) % p.len()]]).collect(),
-            CellShape::Tet(n) => vec![vec![n[0], n[2], n[1]], vec![n[0], n[1], n[3]], vec![n[1], n[2], n[3]], vec![n[0], n[3], n[2]]],
+            CellShape::Tet(n) => {
+                vec![vec![n[0], n[2], n[1]], vec![n[0], n[1], n[3]], vec![n[1], n[2], n[3]], vec![n[0], n[3], n[2]]]
+            }
             CellShape::Pyramid(n) => vec![
                 vec![n[0], n[3], n[2], n[1]],
                 vec![n[0], n[1], n[4]],
@@ -318,7 +320,11 @@ impl MeshBuilder {
     /// Builds the mesh. `classify(face_centre, outward_unit_normal)` names the patch of every
     /// boundary face. `periodic` lists patch pairs (a, b, translation) with `x_b = x_a + translation`;
     /// their faces are merged into internal faces.
-    pub fn build(&self, classify: &dyn Fn(V3, V3) -> String, periodic: &[(String, String, V3)]) -> Result<Mesh, String> {
+    pub fn build(
+        &self,
+        classify: &dyn Fn(V3, V3) -> String,
+        periodic: &[(String, String, V3)],
+    ) -> Result<Mesh, String> {
         let dim = self.dim;
         if dim != 2 && dim != 3 {
             return Err("mesh dimension must be 2 or 3".into());
@@ -345,7 +351,9 @@ impl MeshBuilder {
                 CellShape::Pyramid(n) => CellShape::Pyramid(n.map(|i| remap(i, &mut points))),
                 CellShape::Prism(n) => CellShape::Prism(n.map(|i| remap(i, &mut points))),
                 CellShape::Hex(n) => CellShape::Hex(n.map(|i| remap(i, &mut points))),
-                CellShape::Poly(f) => CellShape::Poly(f.iter().map(|ff| ff.iter().map(|&i| remap(i, &mut points)).collect()).collect()),
+                CellShape::Poly(f) => {
+                    CellShape::Poly(f.iter().map(|ff| ff.iter().map(|&i| remap(i, &mut points)).collect()).collect())
+                }
             };
             if dim == 2 && !matches!(cc, CellShape::Polygon(_)) {
                 return Err("a 2D mesh accepts polygon cells only".into());
@@ -471,7 +479,14 @@ impl MeshBuilder {
                     if !bnd.contains_key(&name) {
                         patch_order.push(name.clone());
                     }
-                    bnd.entry(name).or_default().push(F { nodes: rf.nodes, owner: rf.owner, neigh: usize::MAX, sf: s, c, shift: [0.0; 3] });
+                    bnd.entry(name).or_default().push(F {
+                        nodes: rf.nodes,
+                        owner: rf.owner,
+                        neigh: usize::MAX,
+                        sf: s,
+                        c,
+                        shift: [0.0; 3],
+                    });
                 }
             }
         }
@@ -481,7 +496,11 @@ impl MeshBuilder {
             let mut fb = bnd.remove(pb).ok_or_else(|| format!("periodic patch '{pb}' has no faces"))?;
             patch_order.retain(|n| n != pa && n != pb);
             if fa.len() != fb.len() {
-                return Err(format!("periodic patches '{pa}' ({}) and '{pb}' ({}) have different face counts", fa.len(), fb.len()));
+                return Err(format!(
+                    "periodic patches '{pa}' ({}) and '{pb}' ({}) have different face counts",
+                    fa.len(),
+                    fb.len()
+                ));
             }
             let mut scale_len = 0.0f64;
             for f in &fa {
@@ -507,12 +526,22 @@ impl MeshBuilder {
                     }
                 }
                 if best == usize::MAX || bd > 1e-3 * scale_len.max(1e-12) + tol {
-                    return Err(format!("periodic patches '{pa}' / '{pb}': no matching face for the face at {:?}", f.c));
+                    return Err(format!(
+                        "periodic patches '{pa}' / '{pb}': no matching face for the face at {:?}",
+                        f.c
+                    ));
                 }
                 taken[best] = true;
                 let g = &fb[best];
                 // neighbour image next to the owner: x_N − translation
-                internal.push(F { nodes: f.nodes, owner: f.owner, neigh: g.owner, sf: f.sf, c: f.c, shift: scale(*tr, -1.0) });
+                internal.push(F {
+                    nodes: f.nodes,
+                    owner: f.owner,
+                    neigh: g.owner,
+                    sf: f.sf,
+                    c: f.c,
+                    shift: scale(*tr, -1.0),
+                });
             }
             fb.clear();
         }
@@ -525,7 +554,10 @@ impl MeshBuilder {
                 f.shift = scale(f.shift, -1.0);
             }
             if f.owner == f.neigh {
-                return Err("a periodic face connects a cell to itself: use at least two cells across the periodic direction".into());
+                return Err(
+                    "a periodic face connects a cell to itself: use at least two cells across the periodic direction"
+                        .into(),
+                );
             }
         }
         internal.sort_by(|a, b| (a.owner, a.neigh).cmp(&(b.owner, b.neigh)));
@@ -640,7 +672,9 @@ impl Mesh {
                 self.r_nei[f] = sub(xf, xn);
                 let ds = dot(d, s);
                 if ds <= 0.0 {
-                    return Err(format!("face {f}: the owner–neighbour vector does not cross the face (inverted or badly skewed cells)"));
+                    return Err(format!(
+                        "face {f}: the owner–neighbour vector does not cross the face (inverted or badly skewed cells)"
+                    ));
                 }
                 self.weight[f] = (dot(s, sub(xn, xf)) / ds).clamp(0.0, 1.0);
                 let k = sub(xf, add(xp, scale(d, 1.0 - self.weight[f])));
@@ -705,7 +739,8 @@ impl Mesh {
     /// (exact point–segment / point–triangle distances, brute force over the wall faces).
     pub fn wall_distance(&self, wall_patches: &[usize]) -> Vec<f64> {
         let nc = self.n_cells();
-        let faces: Vec<usize> = wall_patches.iter().filter_map(|&p| self.patches.get(p)).flat_map(|p| p.faces()).collect();
+        let faces: Vec<usize> =
+            wall_patches.iter().filter_map(|&p| self.patches.get(p)).flat_map(|p| p.faces()).collect();
         if faces.is_empty() {
             return vec![f64::INFINITY; nc];
         }
@@ -722,7 +757,12 @@ impl Mesh {
                     let c0 = self.face_center[f];
                     let mut m = f64::INFINITY;
                     for i in 0..fn_.len() {
-                        m = m.min(dist_point_triangle(x, c0, self.points[fn_[i]], self.points[fn_[(i + 1) % fn_.len()]]));
+                        m = m.min(dist_point_triangle(
+                            x,
+                            c0,
+                            self.points[fn_[i]],
+                            self.points[fn_[(i + 1) % fn_.len()]],
+                        ));
                     }
                     m
                 };
@@ -798,7 +838,9 @@ pub fn graded_two_sided(n: usize, len: f64, ratio: f64) -> Vec<f64> {
 /// Coordinates from `x0` with the first cell of size `h1` and growth `q` until `len` is covered with `n` cells:
 /// returns the growth ratio q that makes the n cells sum to len (bisection).
 pub fn growth_for_first_cell(n: usize, len: f64, h1: f64) -> f64 {
-    let f = |q: f64| if (q - 1.0).abs() < 1e-12 { h1 * n as f64 - len } else { h1 * (q.powi(n as i32) - 1.0) / (q - 1.0) - len };
+    let f = |q: f64| {
+        if (q - 1.0).abs() < 1e-12 { h1 * n as f64 - len } else { h1 * (q.powi(n as i32) - 1.0) / (q - 1.0) - len }
+    };
     let (mut lo, mut hi) = (1e-3, 10.0);
     for _ in 0..200 {
         let m = 0.5 * (lo + hi);

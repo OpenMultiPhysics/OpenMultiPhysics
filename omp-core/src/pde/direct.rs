@@ -81,7 +81,12 @@ impl Csr {
     /// Diagonal entries.
     pub fn diag(&self) -> Vec<f64> {
         (0..self.n)
-            .map(|i| (self.row_ptr[i]..self.row_ptr[i + 1]).find(|&p| self.col[p] as usize == i).map(|p| self.val[p]).unwrap_or(0.0))
+            .map(|i| {
+                (self.row_ptr[i]..self.row_ptr[i + 1])
+                    .find(|&p| self.col[p] as usize == i)
+                    .map(|p| self.val[p])
+                    .unwrap_or(0.0)
+            })
             .collect()
     }
 }
@@ -98,23 +103,9 @@ pub struct DirectSolver {
 
 enum DirectSolverInner {
     Empty,
-    Llt {
-        factor: Llt<usize, f64>,
-        sym: SymbolicLlt<usize>,
-        csc: SparseColMat<usize, f64>,
-    },
-    Lu {
-        factor: Lu<usize, f64>,
-        sym: SymbolicLu<usize>,
-        csc: SparseColMat<usize, f64>,
-    },
-    Native {
-        factor: NativeSparseFactor,
-        col_ptr: Vec<i64>,
-        row_idx: Vec<i32>,
-        val_buf: Vec<f64>,
-        lower_only: bool,
-    },
+    Llt { factor: Llt<usize, f64>, sym: SymbolicLlt<usize>, csc: SparseColMat<usize, f64> },
+    Lu { factor: Lu<usize, f64>, sym: SymbolicLu<usize>, csc: SparseColMat<usize, f64> },
+    Native { factor: NativeSparseFactor, col_ptr: Vec<i64>, row_idx: Vec<i32>, val_buf: Vec<f64>, lower_only: bool },
 }
 
 #[inline]
@@ -180,26 +171,16 @@ impl DirectSolver {
         if accel::should_use_native_sparse(n) {
             if spd
                 && let Ok((col_ptr, row_idx, val_buf)) = triplets_to_csc(n, t, true)
-                && let Ok(factor) = NativeSparseFactor::factor_from_csc_validated(
-                    n,
-                    &col_ptr,
-                    &row_idx,
-                    &val_buf,
-                    SparseKind::Cholesky,
-                )
+                && let Ok(factor) =
+                    NativeSparseFactor::factor_from_csc_validated(n, &col_ptr, &row_idx, &val_buf, SparseKind::Cholesky)
             {
                 return Ok(DirectSolver {
                     inner: DirectSolverInner::Native { factor, col_ptr, row_idx, val_buf, lower_only: true },
                 });
             }
             if let Ok((col_ptr, row_idx, val_buf)) = triplets_to_csc(n, t, false)
-                && let Ok(factor) = NativeSparseFactor::factor_from_csc_validated(
-                    n,
-                    &col_ptr,
-                    &row_idx,
-                    &val_buf,
-                    SparseKind::Lu,
-                )
+                && let Ok(factor) =
+                    NativeSparseFactor::factor_from_csc_validated(n, &col_ptr, &row_idx, &val_buf, SparseKind::Lu)
             {
                 return Ok(DirectSolver {
                     inner: DirectSolverInner::Native { factor, col_ptr, row_idx, val_buf, lower_only: false },
@@ -383,9 +364,9 @@ impl DirectSolver {
             DirectSolverInner::Empty => b.clone(),
             DirectSolverInner::Llt { factor, .. } => Solve::solve(factor, b),
             DirectSolverInner::Lu { factor, .. } => Solve::solve(factor, b),
-            DirectSolverInner::Native { factor, .. } => factor
-                .solve_mat(b)
-                .unwrap_or_else(|_| Mat::<f64>::from_fn(b.nrows(), b.ncols(), |_, _| f64::NAN)),
+            DirectSolverInner::Native { factor, .. } => {
+                factor.solve_mat(b).unwrap_or_else(|_| Mat::<f64>::from_fn(b.nrows(), b.ncols(), |_, _| f64::NAN))
+            }
         }
     }
 }

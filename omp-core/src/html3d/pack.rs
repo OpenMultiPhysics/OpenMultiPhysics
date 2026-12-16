@@ -53,21 +53,13 @@ pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
 pub(crate) fn norm3(a: [f64; 3]) -> [f64; 3] {
     let l = dot3(a, a).sqrt();
-    if l > 1e-12 && l.is_finite() {
-        [a[0] / l, a[1] / l, a[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l > 1e-12 && l.is_finite() { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 1.0] }
 }
 
 /// World position of an anchor at `snap` (matches `render::scene::anchor_world`).
@@ -275,17 +267,13 @@ pub(crate) struct Manifest {
 
 /// Builds canonical colormap LUT stop tables from [`crate::colormap`] for the manifest.
 fn build_colormaps(default_name: &str) -> ManifestColormaps {
-    let active = crate::colormap::Colormap::parse(default_name)
-        .map(crate::colormap::Colormap::name)
-        .unwrap_or("default");
+    let active =
+        crate::colormap::Colormap::parse(default_name).map(crate::colormap::Colormap::name).unwrap_or("default");
     let mut stops = BTreeMap::new();
     for cmap in crate::colormap::Colormap::ALL {
         stops.insert(cmap.name(), crate::colormap::stops(cmap).to_vec());
     }
-    ManifestColormaps {
-        default_name: active.to_string(),
-        stops,
-    }
+    ManifestColormaps { default_name: active.to_string(), stops }
 }
 
 /// Running axis-aligned bounding box in world meters.
@@ -297,10 +285,7 @@ pub(crate) struct BoundsAcc {
 
 impl Default for BoundsAcc {
     fn default() -> Self {
-        Self {
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
-        }
+        Self { min: [f64::INFINITY; 3], max: [f64::NEG_INFINITY; 3] }
     }
 }
 
@@ -330,11 +315,7 @@ impl BoundsAcc {
         let (min, max) = if self.min[0].is_finite() && self.max[0].is_finite() {
             (self.min, self.max)
         } else {
-            let hs = if fallback_size.is_finite() && fallback_size > 1e-6 {
-                0.5 * fallback_size
-            } else {
-                0.5
-            };
+            let hs = if fallback_size.is_finite() && fallback_size > 1e-6 { 0.5 * fallback_size } else { 0.5 };
             ([-hs, -hs, -hs], [hs, hs, hs])
         };
         let dx = max[0] - min[0];
@@ -356,12 +337,7 @@ struct MaterialRegistry<'a> {
 
 impl<'a> MaterialRegistry<'a> {
     fn new(opts: &'a Html3dOptions) -> Self {
-        Self {
-            opts,
-            materials: Vec::new(),
-            comp_cache: HashMap::new(),
-            data_urls: HashMap::new(),
-        }
+        Self { opts, materials: Vec::new(), comp_cache: HashMap::new(), data_urls: HashMap::new() }
     }
 
     fn resolve_path(&self, path: &str) -> Option<PathBuf> {
@@ -378,9 +354,9 @@ impl<'a> MaterialRegistry<'a> {
         if let Some(cached) = self.data_urls.get(&key) {
             return cached.clone();
         }
-        let encoded = load_glb_image(&file).ok().map(|img: GlbImage| {
-            format!("data:{};base64,{}", img.mime, base64_encode(&img.bytes))
-        });
+        let encoded = load_glb_image(&file)
+            .ok()
+            .map(|img: GlbImage| format!("data:{};base64,{}", img.mime, base64_encode(&img.bytes)));
         self.data_urls.insert(key, encoded.clone());
         encoded
     }
@@ -389,11 +365,7 @@ impl<'a> MaterialRegistry<'a> {
         ManifestMaterialMaps {
             base_color: app.maps.base_color.as_deref().and_then(|p| self.texture_data_url(p)),
             normal: app.maps.normal.as_deref().and_then(|p| self.texture_data_url(p)),
-            roughness_metallic: app
-                .maps
-                .roughness_metallic
-                .as_deref()
-                .and_then(|p| self.texture_data_url(p)),
+            roughness_metallic: app.maps.roughness_metallic.as_deref().and_then(|p| self.texture_data_url(p)),
             opacity: app.maps.opacity.as_deref().and_then(|p| self.texture_data_url(p)),
         }
     }
@@ -406,22 +378,11 @@ impl<'a> MaterialRegistry<'a> {
         }
         let mat = if let Some(app) = self.opts.appearances.get(&comp).cloned() {
             let trans = app.transmission.clamp(0.0, 1.0);
-            let opacity = if trans > 0.0 {
-                1.0
-            } else {
-                app.opacity
-                    .clamp(0.0, 1.0)
-                    .min(app.color[3] as f32 / 255.0)
-            };
+            let opacity = if trans > 0.0 { 1.0 } else { app.opacity.clamp(0.0, 1.0).min(app.color[3] as f32 / 255.0) };
             let maps = self.build_maps(&app);
             ManifestMaterial {
                 name: name.to_string(),
-                color: [
-                    app.color[0] as f32 / 255.0,
-                    app.color[1] as f32 / 255.0,
-                    app.color[2] as f32 / 255.0,
-                    opacity,
-                ],
+                color: [app.color[0] as f32 / 255.0, app.color[1] as f32 / 255.0, app.color[2] as f32 / 255.0, opacity],
                 metallic: app.metallic.clamp(0.0, 1.0),
                 roughness: app.roughness.clamp(0.04, 1.0),
                 opacity,
@@ -468,12 +429,7 @@ impl<'a> MaterialRegistry<'a> {
         let idx = self.materials.len();
         self.materials.push(ManifestMaterial {
             name: name.to_string(),
-            color: [
-                rgb[0] as f32 / 255.0,
-                rgb[1] as f32 / 255.0,
-                rgb[2] as f32 / 255.0,
-                1.0,
-            ],
+            color: [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, 1.0],
             metallic,
             roughness,
             opacity: 1.0,
@@ -523,11 +479,7 @@ fn compute_body_sizes(visuals: &[Visual], fallback_model_size: f64) -> (HashMap<
             2 => {
                 let d = 2.0 * dims[0].abs();
                 let l = dims[1].abs();
-                if d > 1e-9 && l > 1e-9 {
-                    (d * d * l).cbrt()
-                } else {
-                    d.max(l)
-                }
+                if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
             }
             3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
             4 => {
@@ -550,10 +502,7 @@ fn compute_body_sizes(visuals: &[Visual], fallback_model_size: f64) -> (HashMap<
             _ => 0.0,
         };
         if s > 1e-9 && s.is_finite() {
-            sizes
-                .entry(*id)
-                .and_modify(|cur| *cur = cur.max(s))
-                .or_insert(s);
+            sizes.entry(*id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
         }
     }
     let fallback = if !sizes.is_empty() {
@@ -568,18 +517,8 @@ fn compute_body_sizes(visuals: &[Visual], fallback_model_size: f64) -> (HashMap<
     (sizes, fallback.max(1e-4))
 }
 
-fn attached_body_size(
-    sizes: &HashMap<i32, f64>,
-    fallback: f64,
-    a: &Anchor,
-    b: Option<&Anchor>,
-) -> f64 {
-    let lookup = |an: &Anchor| {
-        (an.body >= 0)
-            .then(|| sizes.get(&an.body).copied())
-            .flatten()
-            .filter(|s| *s > 1e-9)
-    };
+fn attached_body_size(sizes: &HashMap<i32, f64>, fallback: f64, a: &Anchor, b: Option<&Anchor>) -> f64 {
+    let lookup = |an: &Anchor| (an.body >= 0).then(|| sizes.get(&an.body).copied()).flatten().filter(|s| *s > 1e-9);
     match (lookup(a), b.and_then(lookup)) {
         (Some(x), Some(y)) => x.min(y),
         (Some(x), None) | (None, Some(x)) => x,
@@ -589,12 +528,7 @@ fn attached_body_size(
 
 // --------------------------------------------------------------------------- FE element-to-node average
 
-fn avg_elem_to_nodes(
-    nv: usize,
-    tris: &[[u32; 3]],
-    tri_elem: &[u32],
-    elem_vals: &[f32],
-) -> Vec<f32> {
+fn avg_elem_to_nodes(nv: usize, tris: &[[u32; 3]], tri_elem: &[u32], elem_vals: &[f32]) -> Vec<f32> {
     let mut sum = vec![0.0f32; nv];
     let mut cnt = vec![0u32; nv];
     for (ti, tri) in tris.iter().enumerate() {
@@ -611,10 +545,7 @@ fn avg_elem_to_nodes(
             }
         }
     }
-    sum.into_iter()
-        .zip(cnt)
-        .map(|(s, c)| if c > 0 { s / c as f32 } else { 0.0 })
-        .collect()
+    sum.into_iter().zip(cnt).map(|(s, c)| if c > 0 { s / c as f32 } else { 0.0 }).collect()
 }
 
 fn parse_label_and_unit(raw: &str, default_label: &str) -> (String, String) {
@@ -627,14 +558,7 @@ fn parse_label_and_unit(raw: &str, default_label: &str) -> (String, String) {
     {
         let label = s[..l].trim().to_string();
         let unit = s[l + 1..r].trim().to_string();
-        return (
-            if label.is_empty() {
-                default_label.into()
-            } else {
-                label
-            },
-            unit,
-        );
+        return (if label.is_empty() { default_label.into() } else { label }, unit);
     }
     (s.to_string(), String::new())
 }
@@ -674,11 +598,7 @@ fn push_tube_mesh(
         return;
     }
     let w = scale3(d, 1.0 / len);
-    let h = if w[2].abs() < 0.9 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
+    let h = if w[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
     let u = norm3(cross3(h, w));
     let v = cross3(w, u);
     let base = (pos.len() / 3) as u32;
@@ -749,20 +669,13 @@ pub(crate) fn slug_key(name: &str) -> String {
     while out.ends_with('_') {
         out.pop();
     }
-    if out.is_empty() {
-        "field".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "field".into() } else { out }
 }
 
 /// Canonical selection key for a CFD extra scalar field (`DomainViz::extras`).
 pub(crate) fn cfd_extra_key(name: &str) -> String {
     let slug = slug_key(name);
-    if matches!(
-        slug.as_str(),
-        "speed" | "ux" | "uy" | "uz" | "p" | "vort" | "q" | "temp" | "particles"
-    ) {
+    if matches!(slug.as_str(), "speed" | "ux" | "uy" | "uz" | "p" | "vort" | "q" | "temp" | "particles") {
         format!("cfd:extra:{slug}")
     } else {
         format!("cfd:{slug}")
@@ -780,12 +693,7 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut push = |key: String, label: String, group: &str, unit: String| {
         if seen.insert(key.clone()) {
-            out.push(Html3dQuantity {
-                key,
-                label,
-                group: group.to_string(),
-                unit,
-            });
+            out.push(Html3dQuantity { key, label, group: group.to_string(), unit });
         }
     };
 
@@ -821,15 +729,7 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
         };
 
         for vis in &res.visuals {
-            let Visual::Mesh {
-                src,
-                nodes,
-                stress,
-                scalar,
-                efield,
-                ..
-            } = vis
-            else {
+            let Visual::Mesh { src, nodes, stress, scalar, efield, .. } = vis else {
                 continue;
             };
             if nodes.is_empty() {
@@ -837,49 +737,36 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
             }
             has_disp = true;
             if let Some(si) = *stress {
-                if !has_stress
-                    && res
-                        .frames
-                        .iter()
-                        .any(|s| s.stress.get(si).is_some_and(|v| !v.is_empty()))
-                {
+                if !has_stress && res.frames.iter().any(|s| s.stress.get(si).is_some_and(|v| !v.is_empty())) {
                     has_stress = true;
                 }
-                if !has_plastic
-                    && res
-                        .frames
-                        .iter()
-                        .any(|s| s.plastic.get(si).is_some_and(|v| !v.is_empty()))
-                {
+                if !has_plastic && res.frames.iter().any(|s| s.plastic.get(si).is_some_and(|v| !v.is_empty())) {
                     has_plastic = true;
                 }
             }
             if let NodeSrc::Mp(m) = *src
                 && !*scalar
                 && !has_temp
-                && res.frames.iter().any(|s| {
-                    s.mp.get(m)
-                        .is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
-                })
+                && res
+                    .frames
+                    .iter()
+                    .any(|s| s.mp.get(m).is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0)))
             {
                 has_temp = true;
             }
             if let Some(ei) = *efield
                 && !has_efield
-                && res
-                    .frames
-                    .iter()
-                    .any(|s| s.efield.get(ei).is_some_and(|v| !v.is_empty()))
+                && res.frames.iter().any(|s| s.efield.get(ei).is_some_and(|v| !v.is_empty()))
             {
                 has_efield = true;
             }
             if *scalar && !has_scalar {
                 has_scalar = match *src {
                     NodeSrc::Global => res.frames.iter().any(|s| !s.field.is_empty()),
-                    NodeSrc::Mp(m) => res.frames.iter().any(|s| {
-                        s.mp.get(m)
-                            .is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
-                    }),
+                    NodeSrc::Mp(m) => res
+                        .frames
+                        .iter()
+                        .any(|s| s.mp.get(m).is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))),
                 };
             }
             if !has_fsi_p
@@ -925,20 +812,10 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
     };
     if !primary_snaps.is_empty() {
         if !res.arrows.is_empty() {
-            push(
-                "arrows:forces".into(),
-                "Force & Moment Vectors".into(),
-                "Forces & Contacts",
-                "N / N·m".into(),
-            );
+            push("arrows:forces".into(), "Force & Moment Vectors".into(), "Forces & Contacts", "N / N·m".into());
         }
         if primary_snaps.iter().any(|s| !s.contacts.is_empty()) {
-            push(
-                "arrows:contacts".into(),
-                "Contact Forces".into(),
-                "Forces & Contacts",
-                "N".into(),
-            );
+            push("arrows:contacts".into(), "Contact Forces".into(), "Forces & Contacts", "N".into());
         }
     }
 
@@ -960,10 +837,7 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
                 continue;
             }
             for fr in &d.frames {
-                let vol_ok = fr
-                    .vol
-                    .as_deref()
-                    .filter(|v| v.n[0] > 0 && v.n[1] > 0 && v.n[2] > 0);
+                let vol_ok = fr.vol.as_deref().filter(|v| v.n[0] > 0 && v.n[1] > 0 && v.n[2] > 0);
                 let pl_ux = !fr.ua.is_empty();
                 let pl_uy = !fr.ub.is_empty();
                 let pl_uz = !fr.un.is_empty();
@@ -999,10 +873,7 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
                 let has_data = d.frames.iter().any(|fr| {
                     fr.extra.get(ei).is_some_and(|ep| !ep.v.is_empty())
                         || fr.vol.as_deref().is_some_and(|v| {
-                            v.n[0] > 0
-                                && v.n[1] > 0
-                                && v.n[2] > 0
-                                && v.extra.get(ei).is_some_and(|q| !q.is_empty())
+                            v.n[0] > 0 && v.n[1] > 0 && v.n[2] > 0 && v.extra.get(ei).is_some_and(|q| !q.is_empty())
                         })
                 });
                 if has_data {
@@ -1046,15 +917,9 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
 
     // 4. Magnetics 3D domains
     if let Some(m3d) = &res.mag_3d {
-        let valid: Vec<_> = m3d
-            .domains
-            .iter()
-            .filter(|d| !d.frames.is_empty() && !d.verts.is_empty())
-            .collect();
+        let valid: Vec<_> = m3d.domains.iter().filter(|d| !d.frames.is_empty() && !d.verts.is_empty()).collect();
         if !valid.is_empty() {
-            let any_f = |f: fn(&crate::mag::viz::Mag3dFrame) -> bool| {
-                valid.iter().any(|d| d.frames.iter().any(f))
-            };
+            let any_f = |f: fn(&crate::mag::viz::Mag3dFrame) -> bool| valid.iter().any(|d| d.frames.iter().any(f));
             let specs: &[(&str, &str, &str, fn(&crate::mag::viz::Mag3dFrame) -> bool)] = &[
                 ("mag3d:b_mag", "Magnetic Flux Density |B|", "T", |fr| !fr.b_mag.is_empty()),
                 ("mag3d:bx", "Magnetic Flux Density B_x", "T", |fr| !fr.bx.is_empty()),
@@ -1079,16 +944,11 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
 
     // 5. Magnetics 2D / Axisymmetric domains & 3D-anchored magnetic actuators
     if let Some(mag) = &res.mag {
-        let valid: Vec<_> = mag
-            .domains
-            .iter()
-            .filter(|d| !d.frames.is_empty() && !d.nodes.is_empty() && !d.tris.is_empty())
-            .collect();
+        let valid: Vec<_> =
+            mag.domains.iter().filter(|d| !d.frames.is_empty() && !d.nodes.is_empty() && !d.tris.is_empty()).collect();
         if !valid.is_empty() {
             let axi = valid[0].axisymmetric;
-            let any_f = |f: fn(&crate::mag::viz::MagFrame) -> bool| {
-                valid.iter().any(|d| d.frames.iter().any(f))
-            };
+            let any_f = |f: fn(&crate::mag::viz::MagFrame) -> bool| valid.iter().any(|d| d.frames.iter().any(f));
             if any_f(|fr| !fr.b_mag.is_empty() || (!fr.bx.is_empty() && !fr.by.is_empty())) {
                 push("mag2d:b_mag".into(), "Magnetic Flux Density |B|".into(), "Magnetics 2D", "T".into());
             }
@@ -1125,17 +985,8 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
                 push("mag2d:energy".into(), "Energy Density".into(), "Magnetics 2D", "J/m³".into());
             }
         }
-        if mag
-            .devices
-            .iter()
-            .any(|d| d.anchor_3d.is_some() && !d.frames.is_empty())
-        {
-            push(
-                "mag2d:actuators".into(),
-                "Magnetic Actuators".into(),
-                "Magnetics 2D",
-                String::new(),
-            );
+        if mag.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty()) {
+            push("mag2d:actuators".into(), "Magnetic Actuators".into(), "Magnetics 2D", String::new());
         }
     }
 
@@ -1151,41 +1002,22 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
             continue;
         }
         for m in &nf.fields {
-            push(
-                nozzle_field_key(&m.name),
-                m.name.clone(),
-                "Nozzle",
-                m.unit.clone(),
-            );
+            push(nozzle_field_key(&m.name), m.name.clone(), "Nozzle", m.unit.clone());
         }
     }
 
     // 7. Acoustics / WBM complex 3D fields
-    let valid_wbm: Vec<_> = res
-        .fields
-        .iter()
-        .filter(|wf| !wf.verts.is_empty() && !wf.values.is_empty())
-        .collect();
+    let valid_wbm: Vec<_> = res.fields.iter().filter(|wf| !wf.verts.is_empty() && !wf.values.is_empty()).collect();
     if let Some(first) = valid_wbm.first() {
-        let unit = if first.unit.is_empty() {
-            "Pa".to_string()
-        } else {
-            first.unit.clone()
-        };
-        let any_pressure = valid_wbm.iter().any(|wf| {
-            wf.unit.eq_ignore_ascii_case("pa")
-                || wf.name.to_ascii_lowercase().contains("pressure")
-        });
+        let unit = if first.unit.is_empty() { "Pa".to_string() } else { first.unit.clone() };
+        let any_pressure = valid_wbm
+            .iter()
+            .any(|wf| wf.unit.eq_ignore_ascii_case("pa") || wf.name.to_ascii_lowercase().contains("pressure"));
         push("wbm:real".into(), "Real Re(p e^{jωt})".into(), "Acoustics (WBM)", unit.clone());
         push("wbm:imag".into(), "Imaginary Im(p)".into(), "Acoustics (WBM)", unit.clone());
         push("wbm:mag".into(), "Magnitude |p|".into(), "Acoustics (WBM)", unit);
         if any_pressure {
-            push(
-                "wbm:spl".into(),
-                "Sound Pressure Level (SPL)".into(),
-                "Acoustics (WBM)",
-                "dB".into(),
-            );
+            push("wbm:spl".into(), "Sound Pressure Level (SPL)".into(), "Acoustics (WBM)", "dB".into());
         }
         push("wbm:phase".into(), "Phase".into(), "Acoustics (WBM)", "rad".into());
     }
@@ -1195,22 +1027,13 @@ pub(crate) fn available_quantities(res: &CaseResult) -> Vec<Html3dQuantity> {
         let is_buckling = res.kind == StudyKind::Buckling;
         push(
             "modes".into(),
-            if is_buckling {
-                "Buckling Modes".into()
-            } else {
-                "Structural Modes".into()
-            },
+            if is_buckling { "Buckling Modes".into() } else { "Structural Modes".into() },
             "Modal / Harmonic",
             if is_buckling { "λ".into() } else { "Hz".into() },
         );
     }
     if !res.harmonics.is_empty() {
-        push(
-            "harmonics".into(),
-            "Harmonic Response (FRF)".into(),
-            "Modal / Harmonic",
-            "Hz".into(),
-        );
+        push("harmonics".into(), "Harmonic Response (FRF)".into(), "Modal / Harmonic", "Hz".into());
     }
 
     out
@@ -1275,11 +1098,7 @@ pub(crate) fn build_manifest(
         }
         let mat_idx = mats.for_component(*comp, *color, name, false);
         let eff_dims = if *shape == 5 {
-            let r = if dims[0].is_finite() && dims[0] > 1e-6 {
-                dims[0]
-            } else {
-                0.02
-            };
+            let r = if dims[0].is_finite() && dims[0] > 1e-6 { dims[0] } else { 0.02 };
             [r, r, r]
         } else {
             dims.map(sanitize_f64)
@@ -1289,11 +1108,7 @@ pub(crate) fn build_manifest(
         // Poses across all selected frames: [px, py, pz, qw, qx, qy, qz]
         let mut poses = Vec::with_capacity(frame_ids.len() * 7);
         for &fi in &frame_ids {
-            let b = primary_snaps[fi]
-                .bodies
-                .get(bid)
-                .copied()
-                .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+            let b = primary_snaps[fi].bodies.get(bid).copied().unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
             for &v in &b {
                 poses.push(sanitize_f32(v as f32));
             }
@@ -1303,10 +1118,9 @@ pub(crate) fn build_manifest(
             match *shape {
                 0 => bounds.expand_radius(center, 0.5 * dot3(eff_dims, eff_dims).sqrt()),
                 1 | 5 => bounds.expand_radius(center, eff_dims[0]),
-                2 => bounds.expand_radius(
-                    center,
-                    (eff_dims[0] * eff_dims[0] + 0.25 * eff_dims[1] * eff_dims[1]).sqrt(),
-                ),
+                2 => {
+                    bounds.expand_radius(center, (eff_dims[0] * eff_dims[0] + 0.25 * eff_dims[1] * eff_dims[1]).sqrt())
+                }
                 3 => bounds.expand_radius(center, eff_dims[0].max(eff_dims[1]).max(eff_dims[2])),
                 4 => {
                     if let Some(ts) = surf {
@@ -1321,11 +1135,7 @@ pub(crate) fn build_manifest(
                 _ => bounds.expand_radius(center, 0.05),
             }
         }
-        let b0 = ref_snap
-            .bodies
-            .get(bid)
-            .copied()
-            .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let b0 = ref_snap.bodies.get(bid).copied().unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
         let anchor0 = add3([b0[0], b0[1], b0[2]], qrot([b0[3], b0[4], b0[5], b0[6]], off));
         record_comp(*comp, name, "body", anchor0);
 
@@ -1416,11 +1226,7 @@ pub(crate) fn build_manifest(
                 let mut poses = Vec::with_capacity(sample_times.len() * 7);
                 for &t in &sample_times {
                     let cfi = nearest_time_index(&cfd_times, t);
-                    let pose = d.frames[cfi]
-                        .poses
-                        .get(si)
-                        .copied()
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+                    let pose = d.frames[cfi].poses.get(si).copied().unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
                     for &v in &pose {
                         poses.push(sanitize_f32(v));
                     }
@@ -1430,11 +1236,7 @@ pub(crate) fn build_manifest(
                         bounds.expand(add3(pos, qrot(q, [v[0] as f64, v[1] as f64, v[2] as f64])));
                     }
                 }
-                let flat_v: Vec<f32> = surf
-                    .verts
-                    .iter()
-                    .flat_map(|p| p.map(sanitize_f32))
-                    .collect();
+                let flat_v: Vec<f32> = surf.verts.iter().flat_map(|p| p.map(sanitize_f32)).collect();
                 let norms = compute_smooth_normals(&surf.verts, &surf.tris);
                 let flat_n: Vec<f32> = norms.iter().flat_map(|n| *n).collect();
                 let flat_t: Vec<u32> = surf.tris.iter().flat_map(|t| *t).collect();
@@ -1529,20 +1331,8 @@ pub(crate) fn build_manifest(
     };
 
     for (vi, vis) in res.visuals.iter().enumerate() {
-        let Visual::Mesh {
-            comp,
-            src,
-            nodes,
-            tris,
-            tri_elem,
-            lines,
-            color,
-            name,
-            stress,
-            scalar,
-            efield,
-            line_radius,
-        } = vis
+        let Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar, efield, line_radius } =
+            vis
         else {
             continue;
         };
@@ -1552,31 +1342,14 @@ pub(crate) fn build_manifest(
         }
         let mat_idx = mats.for_component(*comp, *color, name, true);
         let base_color: [f32; 4] = if let Some(app) = opts.appearances.get(comp) {
-            let opacity = if app.transmission > 0.0 {
-                1.0
-            } else {
-                app.opacity.clamp(0.0, 1.0).min(app.color[3] as f32 / 255.0)
-            };
-            [
-                app.color[0] as f32 / 255.0,
-                app.color[1] as f32 / 255.0,
-                app.color[2] as f32 / 255.0,
-                opacity,
-            ]
+            let opacity =
+                if app.transmission > 0.0 { 1.0 } else { app.opacity.clamp(0.0, 1.0).min(app.color[3] as f32 / 255.0) };
+            [app.color[0] as f32 / 255.0, app.color[1] as f32 / 255.0, app.color[2] as f32 / 255.0, opacity]
         } else {
-            [
-                color[0] as f32 / 255.0,
-                color[1] as f32 / 255.0,
-                color[2] as f32 / 255.0,
-                1.0,
-            ]
+            [color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0, 1.0]
         };
         let eff_line_r = sanitize_f32(*line_radius).max(0.0);
-        let bound_r = if tris.is_empty() && eff_line_r > 0.0 {
-            eff_line_r as f64
-        } else {
-            0.0
-        };
+        let bound_r = if tris.is_empty() && eff_line_r > 0.0 { eff_line_r as f64 } else { 0.0 };
 
         // Reference positions from frame 0
         let mut ref_pos = Vec::with_capacity(nv * 3);
@@ -1597,19 +1370,11 @@ pub(crate) fn build_manifest(
                 ref_pos.push(sanitize_f32(p[ax] as f32));
             }
         }
-        let anchor0 = if n_ref_valid > 0 {
-            scale3(center_acc, 1.0 / n_ref_valid as f64)
-        } else {
-            [0.0; 3]
-        };
+        let anchor0 = if n_ref_valid > 0 { scale3(center_acc, 1.0 / n_ref_valid as f64) } else { [0.0; 3] };
         record_comp(*comp, name, "fe_mesh", anchor0);
 
         // Per-frame node positions (displacement is computed live in JS from framePos - refPos)
-        let mut frame_pos = if inc_fe_disp {
-            Vec::with_capacity(frame_ids.len() * nv * 3)
-        } else {
-            Vec::new()
-        };
+        let mut frame_pos = if inc_fe_disp { Vec::with_capacity(frame_ids.len() * nv * 3) } else { Vec::new() };
         for &fi in &frame_ids {
             let snap = &primary_snaps[fi];
             for k in 0..nv {
@@ -1633,9 +1398,7 @@ pub(crate) fn build_manifest(
         // 2a. von Mises stress (Pa)
         if inc_fe_stress
             && let Some(si) = *stress
-            && frame_ids
-                .iter()
-                .any(|&fi| primary_snaps[fi].stress.get(si).is_some_and(|v| !v.is_empty()))
+            && frame_ids.iter().any(|&fi| primary_snaps[fi].stress.get(si).is_some_and(|v| !v.is_empty()))
         {
             let mut s_lo = f32::INFINITY;
             let mut s_hi = f32::NEG_INFINITY;
@@ -1679,10 +1442,7 @@ pub(crate) fn build_manifest(
             && let NodeSrc::Mp(m) = *src
             && !*scalar
             && frame_ids.iter().any(|&fi| {
-                primary_snaps[fi]
-                    .mp
-                    .get(m)
-                    .is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
+                primary_snaps[fi].mp.get(m).is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
             })
         {
             let mut t_lo = f32::INFINITY;
@@ -1693,10 +1453,7 @@ pub(crate) fn build_manifest(
                 let vals: Vec<f32> = (0..nv)
                     .map(|k| {
                         let id = nodes[k].max(0) as usize;
-                        mp_nodes
-                            .and_then(|v| v.get(id))
-                            .map(|p| sanitize_f32(p[3]))
-                            .unwrap_or(0.0)
+                        mp_nodes.and_then(|v| v.get(id)).map(|p| sanitize_f32(p[3])).unwrap_or(0.0)
                     })
                     .collect();
                 for &v in &vals {
@@ -1729,9 +1486,7 @@ pub(crate) fn build_manifest(
         // 2c. Electric field |E| (V/m)
         if inc_fe_efield
             && let Some(ei) = *efield
-            && frame_ids
-                .iter()
-                .any(|&fi| primary_snaps[fi].efield.get(ei).is_some_and(|v| !v.is_empty()))
+            && frame_ids.iter().any(|&fi| primary_snaps[fi].efield.get(ei).is_some_and(|v| !v.is_empty()))
         {
             let mut e_lo = f32::INFINITY;
             let mut e_hi = f32::NEG_INFINITY;
@@ -1773,9 +1528,7 @@ pub(crate) fn build_manifest(
         // 2d. Equivalent plastic strain ε_p,eq (-)
         if inc_fe_plastic
             && let Some(si) = *stress
-            && frame_ids
-                .iter()
-                .any(|&fi| primary_snaps[fi].plastic.get(si).is_some_and(|v| !v.is_empty()))
+            && frame_ids.iter().any(|&fi| primary_snaps[fi].plastic.get(si).is_some_and(|v| !v.is_empty()))
         {
             let mut p_lo = f32::INFINITY;
             let mut p_hi = f32::NEG_INFINITY;
@@ -1821,10 +1574,7 @@ pub(crate) fn build_manifest(
             && match *src {
                 NodeSrc::Global => frame_ids.iter().any(|&fi| !primary_snaps[fi].field.is_empty()),
                 NodeSrc::Mp(m) => frame_ids.iter().any(|&fi| {
-                    primary_snaps[fi]
-                        .mp
-                        .get(m)
-                        .is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
+                    primary_snaps[fi].mp.get(m).is_some_and(|mp| mp.iter().any(|p| p[3].is_finite() && p[3] != 0.0))
                 }),
             };
         if has_scalar_field {
@@ -1848,10 +1598,7 @@ pub(crate) fn build_manifest(
                         (0..nv)
                             .map(|k| {
                                 let id = nodes[k].max(0) as usize;
-                                mp_nodes
-                                    .and_then(|v| v.get(id))
-                                    .map(|p| sanitize_f32(p[3]))
-                                    .unwrap_or(0.0)
+                                mp_nodes.and_then(|v| v.get(id)).map(|p| sanitize_f32(p[3])).unwrap_or(0.0)
                             })
                             .collect()
                     }
@@ -1894,10 +1641,7 @@ pub(crate) fn build_manifest(
             let mut p_hi = f32::NEG_INFINITY;
             let mut p_frames = Vec::with_capacity(frame_ids.len());
             for m in &fsi_maps {
-                let vals: Vec<f32> = nodes
-                    .iter()
-                    .map(|nid| m.get(nid).copied().unwrap_or(f32::NAN))
-                    .collect();
+                let vals: Vec<f32> = nodes.iter().map(|nid| m.get(nid).copied().unwrap_or(f32::NAN)).collect();
                 for &v in &vals {
                     if v.is_finite() {
                         p_lo = p_lo.min(v);
@@ -1941,21 +1685,15 @@ pub(crate) fn build_manifest(
             obj.insert("framePos".into(), bin.push_f32(&frame_pos));
         }
         if !tris.is_empty() {
-            let flat_t: Vec<u32> = tris
-                .iter()
-                .filter(|t| t.iter().all(|&k| (k as usize) < nv))
-                .flat_map(|t| *t)
-                .collect();
+            let flat_t: Vec<u32> =
+                tris.iter().filter(|t| t.iter().all(|&k| (k as usize) < nv)).flat_map(|t| *t).collect();
             if !flat_t.is_empty() {
                 obj.insert("tris".into(), bin.push_u32(&flat_t));
             }
         }
         if !lines.is_empty() {
-            let flat_l: Vec<u32> = lines
-                .iter()
-                .filter(|l| (l[0] as usize) < nv && (l[1] as usize) < nv)
-                .flat_map(|l| *l)
-                .collect();
+            let flat_l: Vec<u32> =
+                lines.iter().filter(|l| (l[0] as usize) < nv && (l[1] as usize) < nv).flat_map(|l| *l).collect();
             if !flat_l.is_empty() {
                 obj.insert("lines".into(), bin.push_u32(&flat_l));
             }
@@ -1979,43 +1717,19 @@ pub(crate) fn build_manifest(
     // ---- 4. Terrains (`Visual::Terrain`: static heightfield + deformable SCM soil) ----
     let mut terrains: Vec<JsonValue> = Vec::new();
     let mut soil_accum = SoilAccum::default();
-    let has_dyn_terrain = res
-        .visuals
-        .iter()
-        .any(|v| matches!(v, Visual::Terrain { dynamic: Some(_), .. }));
+    let has_dyn_terrain = res.visuals.iter().any(|v| matches!(v, Visual::Terrain { dynamic: Some(_), .. }));
     let accumulated_soil: Vec<Vec<Vec<crate::run::TerrainTile>>> = if has_dyn_terrain && !frame_ids.is_empty() {
-        frame_ids
-            .iter()
-            .map(|&fi| soil_accum.at(primary_snaps, fi))
-            .collect()
+        frame_ids.iter().map(|&fi| soil_accum.at(primary_snaps, fi)).collect()
     } else {
         Vec::new()
     };
 
     for vis in &res.visuals {
-        let Visual::Terrain {
-            comp,
-            dynamic,
-            x0,
-            y0,
-            dx,
-            dy,
-            nx,
-            ny,
-            heights,
-            base,
-            deformable,
-        } = vis
-        else {
+        let Visual::Terrain { comp, dynamic, x0, y0, dx, dy, nx, ny, heights, base, deformable } = vis else {
             continue;
         };
-        let (x0, y0, dx, dy, base) = (
-            sanitize_f64(*x0),
-            sanitize_f64(*y0),
-            sanitize_f64(*dx),
-            sanitize_f64(*dy),
-            sanitize_f64(*base),
-        );
+        let (x0, y0, dx, dy, base) =
+            (sanitize_f64(*x0), sanitize_f64(*y0), sanitize_f64(*dx), sanitize_f64(*dy), sanitize_f64(*base));
         if let Some(k) = *dynamic {
             if *nx < 2 || *ny < 2 || accumulated_soil.is_empty() {
                 continue;
@@ -2065,7 +1779,12 @@ pub(crate) fn build_manifest(
             }
             bounds.expand([x0, y0, base]);
             bounds.expand([x0 + (gnx - 1) as f64 * gdx, y0 + (gny - 1) as f64 * gdy, base]);
-            record_comp(*comp, "Terrain", "terrain", [x0 + 0.5 * (gnx - 1) as f64 * gdx, y0 + 0.5 * (gny - 1) as f64 * gdy, base]);
+            record_comp(
+                *comp,
+                "Terrain",
+                "terrain",
+                [x0 + 0.5 * (gnx - 1) as f64 * gdx, y0 + 0.5 * (gny - 1) as f64 * gdy, base],
+            );
             terrains.push(json!({
                 "compId": *comp,
                 "x0": x0,
@@ -2090,7 +1809,12 @@ pub(crate) fn build_manifest(
             }
             bounds.expand([x0, y0, zlo]);
             bounds.expand([x0 + (*nx - 1) as f64 * dx, y0 + (*ny - 1) as f64 * dy, zhi]);
-            record_comp(*comp, "Terrain", "terrain", [x0 + 0.5 * (*nx - 1) as f64 * dx, y0 + 0.5 * (*ny - 1) as f64 * dy, 0.5 * (zlo + zhi)]);
+            record_comp(
+                *comp,
+                "Terrain",
+                "terrain",
+                [x0 + 0.5 * (*nx - 1) as f64 * dx, y0 + 0.5 * (*ny - 1) as f64 * dy, 0.5 * (zlo + zhi)],
+            );
             terrains.push(json!({
                 "compId": *comp,
                 "x0": x0,
@@ -2216,10 +1940,8 @@ pub(crate) fn build_manifest(
             let pb = anchor_point(at, snap);
             let rel_q = |anc: &Anchor| -> [f64; 4] {
                 if anc.body >= 0
-                    && let (Some(b), Some(b0)) = (
-                        snap.bodies.get(anc.body as usize),
-                        ref_snap.bodies.get(anc.body as usize),
-                    )
+                    && let (Some(b), Some(b0)) =
+                        (snap.bodies.get(anc.body as usize), ref_snap.bodies.get(anc.body as usize))
                 {
                     qmul([b[3], b[4], b[5], b[6]], [b0[3], -b0[4], -b0[5], -b0[6]])
                 } else {
@@ -2324,26 +2046,14 @@ pub(crate) fn build_manifest(
         }
         let r = sanitize_f64(*radius).abs().max(1e-6);
         let pt_col = if let Some(app) = opts.appearances.get(comp) {
-            [
-                app.color[0] as f32 / 255.0,
-                app.color[1] as f32 / 255.0,
-                app.color[2] as f32 / 255.0,
-            ]
+            [app.color[0] as f32 / 255.0, app.color[1] as f32 / 255.0, app.color[2] as f32 / 255.0]
         } else {
-            [
-                color[0] as f32 / 255.0,
-                color[1] as f32 / 255.0,
-                color[2] as f32 / 255.0,
-            ]
+            [color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0]
         };
         let mut p_frames = Vec::with_capacity(frame_ids.len());
         let mut first_pt: Option<[f64; 3]> = None;
         for &fi in &frame_ids {
-            let pts = primary_snaps[fi]
-                .particles
-                .get(*cloud)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
+            let pts = primary_snaps[fi].particles.get(*cloud).map(|v| v.as_slice()).unwrap_or(&[]);
             let mut buf = Vec::with_capacity(pts.len() * 3);
             for p in pts {
                 if !p.iter().all(|v| v.is_finite()) {
@@ -2384,10 +2094,7 @@ pub(crate) fn build_manifest(
         let mut vt_frames = Vec::with_capacity(frame_ids.len());
         for &fi in &frame_ids {
             let snap = &primary_snaps[fi];
-            let vals = snap
-                .scalars
-                .get(viz.slot..viz.slot + viz.n_values)
-                .unwrap_or(&[]);
+            let vals = snap.scalars.get(viz.slot..viz.slot + viz.n_values).unwrap_or(&[]);
             let d = viz.draw(vals);
             let mut pos: Vec<f32> = Vec::new();
             let mut norm: Vec<f32> = Vec::new();
@@ -2477,12 +2184,7 @@ pub(crate) fn build_manifest(
         study_kind: res.kind.key(),
         up_axis: "Z",
         bounds: bounds.to_bounds(res.size),
-        timeline: ManifestTimeline {
-            kind: tl_kind,
-            values: tl_values,
-            unit: tl_unit,
-            label: tl_label,
-        },
+        timeline: ManifestTimeline { kind: tl_kind, values: tl_values, unit: tl_unit, label: tl_label },
         colormaps: build_colormaps(&opts.colormap),
         materials: mats.materials,
         components,
@@ -2526,23 +2228,13 @@ fn build_timeline(
         && !m0.frames.is_empty()
     {
         let m_fids = select_frame_indices(m0.frames.len(), true, opts.max_frames.min(36));
-        let vals: Vec<f64> = m_fids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| TAU * i as f64 / m_fids.len().max(1) as f64)
-            .collect();
-        let lbl = if res.kind == StudyKind::Buckling {
-            "Buckling Mode"
-        } else {
-            "Mode Phase"
-        };
+        let vals: Vec<f64> =
+            m_fids.iter().enumerate().map(|(i, _)| TAU * i as f64 / m_fids.len().max(1) as f64).collect();
+        let lbl = if res.kind == StudyKind::Buckling { "Buckling Mode" } else { "Mode Phase" };
         return ("phase", vals, "rad".into(), lbl.into());
     }
     if !frame_ids.is_empty() {
-        let vals: Vec<f64> = frame_ids
-            .iter()
-            .map(|&fi| sanitize_f64(primary_snaps[fi].t))
-            .collect();
+        let vals: Vec<f64> = frame_ids.iter().map(|&fi| sanitize_f64(primary_snaps[fi].t)).collect();
         return match res.kind {
             StudyKind::Static => ("step", vals, String::new(), "Step".into()),
             StudyKind::Modal => ("phase", vals, "rad".into(), "Mode Phase".into()),
@@ -2580,10 +2272,7 @@ fn build_timeline(
     {
         let fids = select_frame_indices(d.frames.len(), opts.animate, opts.max_frames);
         if d.frames[0].freq.is_some() {
-            let vals: Vec<f64> = fids
-                .iter()
-                .map(|&i| sanitize_f64(d.frames[i].freq.unwrap_or(0.0)))
-                .collect();
+            let vals: Vec<f64> = fids.iter().map(|&i| sanitize_f64(d.frames[i].freq.unwrap_or(0.0))).collect();
             return ("freq", vals, "Hz".into(), "Frequency".into());
         }
         let vals: Vec<f64> = fids.iter().map(|&i| sanitize_f64(d.frames[i].t)).collect();
@@ -2595,10 +2284,7 @@ fn build_timeline(
     {
         let fids = select_frame_indices(d.frames.len(), opts.animate, opts.max_frames);
         if d.frames[0].freq.is_some() {
-            let vals: Vec<f64> = fids
-                .iter()
-                .map(|&i| sanitize_f64(d.frames[i].freq.unwrap_or(0.0)))
-                .collect();
+            let vals: Vec<f64> = fids.iter().map(|&i| sanitize_f64(d.frames[i].freq.unwrap_or(0.0))).collect();
             return ("freq", vals, "Hz".into(), "Frequency".into());
         }
         let vals: Vec<f64> = fids.iter().map(|&i| sanitize_f64(d.frames[i].t)).collect();
@@ -2628,9 +2314,7 @@ fn pack_arrows(
     bin: &mut BinPacker,
     bounds: &mut BoundsAcc,
 ) -> JsonValue {
-    let has_contacts = frame_ids
-        .iter()
-        .any(|&fi| !primary_snaps[fi].contacts.is_empty());
+    let has_contacts = frame_ids.iter().any(|&fi| !primary_snaps[fi].contacts.is_empty());
     let inc_forces = !res.arrows.is_empty() && opts.includes_quantity("arrows:forces");
     let inc_contacts = has_contacts && opts.includes_quantity("arrows:contacts");
     if !inc_forces && !inc_contacts {
@@ -2658,11 +2342,7 @@ fn pack_arrows(
     let n_arrows = if inc_forces { res.arrows.len() } else { 0 };
     let mut origins = Vec::with_capacity(frame_ids.len() * n_arrows * 3);
     let mut vecs = Vec::with_capacity(frame_ids.len() * n_arrows * 6);
-    let mut contacts = if inc_contacts {
-        Vec::with_capacity(frame_ids.len())
-    } else {
-        Vec::new()
-    };
+    let mut contacts = if inc_contacts { Vec::with_capacity(frame_ids.len()) } else { Vec::new() };
 
     for &fi in frame_ids {
         let snap = &primary_snaps[fi];
@@ -2769,9 +2449,7 @@ fn pack_modes(
             "feFramePos": fe_frame_pos,
         });
         if is_buckling {
-            obj.as_object_mut()
-                .unwrap()
-                .insert("lambda".into(), json!(sanitize_f64(m.freq)));
+            obj.as_object_mut().unwrap().insert("lambda".into(), json!(sanitize_f64(m.freq)));
         }
         out.push(obj);
     }
@@ -2795,11 +2473,7 @@ fn pack_harmonics(
         let mut body_re = Vec::with_capacity(body_ids_in_order.len() * 6);
         let mut body_im = Vec::with_capacity(body_ids_in_order.len() * 6);
         for &bid in body_ids_in_order {
-            let hb = h
-                .bodies
-                .get(bid.max(0) as usize)
-                .copied()
-                .unwrap_or([[0.0; 2]; 6]);
+            let hb = h.bodies.get(bid.max(0) as usize).copied().unwrap_or([[0.0; 2]; 6]);
             for k in 0..6 {
                 body_re.push(sanitize_f32(hb[k][0]));
                 body_im.push(sanitize_f32(hb[k][1]));
@@ -2816,16 +2490,7 @@ fn pack_harmonics(
         let mut fe_scalar_im = Vec::with_capacity(fe_visual_indices.len());
 
         for &vi in fe_visual_indices {
-            let Visual::Mesh {
-                src,
-                nodes,
-                tris,
-                tri_elem,
-                stress,
-                scalar,
-                ..
-            } = &res.visuals[vi]
-            else {
+            let Visual::Mesh { src, nodes, tris, tri_elem, stress, scalar, .. } = &res.visuals[vi] else {
                 continue;
             };
             let nv = nodes.len();
@@ -2835,12 +2500,9 @@ fn pack_harmonics(
                 let id = nodes[k].max(0) as usize;
                 let d3: [[f32; 2]; 3] = match *src {
                     NodeSrc::Global => h.nodes.get(id).copied().unwrap_or([[0.0; 2]; 3]),
-                    NodeSrc::Mp(m) => h
-                        .mp
-                        .get(m)
-                        .and_then(|v| v.get(id))
-                        .map(|p| [p[0], p[1], p[2]])
-                        .unwrap_or([[0.0; 2]; 3]),
+                    NodeSrc::Mp(m) => {
+                        h.mp.get(m).and_then(|v| v.get(id)).map(|p| [p[0], p[1], p[2]]).unwrap_or([[0.0; 2]; 3])
+                    }
                 };
                 for ax in 0..3 {
                     pr.push(sanitize_f32(d3[ax][0]));
@@ -3068,28 +2730,11 @@ mod tests {
         let snap0 = Snapshot {
             t: 0.0,
             mp: vec![
-                vec![
-                    [0.0, 0.0, 0.5, 0.0],
-                    [0.5, 0.0, 0.5, 0.0],
-                    [0.5, 0.5, 0.5, 0.0],
-                    [0.0, 0.5, 0.5, 0.0],
-                ],
-                vec![
-                    [0.0, 0.0, 0.0, 10.0],
-                    [0.5, 0.0, 0.2, 25.0],
-                    [1.0, 0.0, 0.0, 40.0],
-                ],
-                vec![
-                    [-0.8, 0.0, 0.0, 300.0],
-                    [-0.6, 0.0, 0.0, 350.0],
-                    [-0.7, 0.2, 0.0, 400.0],
-                ],
+                vec![[0.0, 0.0, 0.5, 0.0], [0.5, 0.0, 0.5, 0.0], [0.5, 0.5, 0.5, 0.0], [0.0, 0.5, 0.5, 0.0]],
+                vec![[0.0, 0.0, 0.0, 10.0], [0.5, 0.0, 0.2, 25.0], [1.0, 0.0, 0.0, 40.0]],
+                vec![[-0.8, 0.0, 0.0, 300.0], [-0.6, 0.0, 0.0, 350.0], [-0.7, 0.2, 0.0, 400.0]],
             ],
-            particles: vec![
-                vec![[-0.4, -0.2, 0.1], [-0.3, -0.2, 0.1]],
-                vec![],
-                large_pts.clone(),
-            ],
+            particles: vec![vec![[-0.4, -0.2, 0.1], [-0.3, -0.2, 0.1]], vec![], large_pts.clone()],
             arrows: vec![[0.0, 0.0, 30.0, 0.0, 0.0, 0.0]],
             contacts: vec![[0.5, 0.2, 0.3, 5.0, -2.0, 50.0]],
             ..Default::default()
@@ -3097,28 +2742,11 @@ mod tests {
         let snap1 = Snapshot {
             t: 0.1,
             mp: vec![
-                vec![
-                    [0.0, 0.0, 0.5, 0.0],
-                    [0.5, 0.0, 0.45, 0.05],
-                    [0.5, 0.5, 0.4, 0.10],
-                    [0.0, 0.5, 0.48, 0.02],
-                ],
-                vec![
-                    [0.0, 0.0, 0.0, 15.0],
-                    [0.5, 0.0, 0.25, 50.0],
-                    [1.0, 0.0, 0.0, 90.0],
-                ],
-                vec![
-                    [-0.8, 0.0, 0.0, 310.0],
-                    [-0.6, 0.0, 0.0, 370.0],
-                    [-0.7, 0.2, 0.0, 420.0],
-                ],
+                vec![[0.0, 0.0, 0.5, 0.0], [0.5, 0.0, 0.45, 0.05], [0.5, 0.5, 0.4, 0.10], [0.0, 0.5, 0.48, 0.02]],
+                vec![[0.0, 0.0, 0.0, 15.0], [0.5, 0.0, 0.25, 50.0], [1.0, 0.0, 0.0, 90.0]],
+                vec![[-0.8, 0.0, 0.0, 310.0], [-0.6, 0.0, 0.0, 370.0], [-0.7, 0.2, 0.0, 420.0]],
             ],
-            particles: vec![
-                vec![[-0.4, -0.2, 0.08], [-0.3, -0.2, 0.08]],
-                vec![],
-                large_pts,
-            ],
+            particles: vec![vec![[-0.4, -0.2, 0.08], [-0.3, -0.2, 0.08]], vec![], large_pts],
             arrows: vec![[4.0, 0.0, 60.0, 0.0, 1.0, 0.0]],
             contacts: vec![[0.5, 0.2, 0.3, 12.0, -4.0, 85.0]],
             ..Default::default()
@@ -3130,8 +2758,8 @@ mod tests {
     #[test]
     fn html3d_pack_parity_vbd_tendon_mpm_markers_contacts() {
         let res = synthetic_html3d_case();
-        let (manifest, bin) = build_manifest("Parity Test", &res, &Html3dOptions::default())
-            .expect("build_manifest should succeed");
+        let (manifest, bin) =
+            build_manifest("Parity Test", &res, &Html3dOptions::default()).expect("build_manifest should succeed");
 
         // Serializes cleanly to valid JSON and non-empty compressed binary payload
         let encoded = serde_json::to_string(&manifest).expect("manifest must serialize to JSON");
@@ -3204,12 +2832,8 @@ mod tests {
     #[test]
     fn html3d_manifest_schema_keys_and_colormap_luts() {
         let res = synthetic_html3d_case();
-        let opts = Html3dOptions {
-            colormap: "viridis".into(),
-            ..Html3dOptions::default()
-        };
-        let (manifest, _bin) = build_manifest("Schema Test", &res, &opts)
-            .expect("build_manifest should succeed");
+        let opts = Html3dOptions { colormap: "viridis".into(), ..Html3dOptions::default() };
+        let (manifest, _bin) = build_manifest("Schema Test", &res, &opts).expect("build_manifest should succeed");
         let v: JsonValue = serde_json::to_value(&manifest).expect("manifest must serialize");
         let obj = v.as_object().expect("manifest root must be a JSON object");
 
@@ -3309,29 +2933,22 @@ mod tests {
         let res = synthetic_html3d_case();
         let avail = crate::html3d::available_quantities(&res);
         let keys: Vec<&str> = avail.iter().map(|q| q.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec!["fe:disp", "fe:temp", "fe:scalar", "arrows:forces", "arrows:contacts"]
-        );
+        assert_eq!(keys, vec!["fe:disp", "fe:temp", "fe:scalar", "arrows:forces", "arrows:contacts"]);
 
         // Exact key, short name, and domain wildcard resolution
-        let resolved = crate::html3d::resolve_quantities(
-            &res,
-            &["TEMP".into(), "arrows:contacts".into()],
-        )
-        .expect("should resolve short and canonical keys");
+        let resolved = crate::html3d::resolve_quantities(&res, &["TEMP".into(), "arrows:contacts".into()])
+            .expect("should resolve short and canonical keys");
         assert!(resolved.contains("fe:temp"));
         assert!(resolved.contains("arrows:contacts"));
         assert_eq!(resolved.len(), 2);
 
-        let wild = crate::html3d::resolve_quantities(&res, &["arrows:*".into()])
-            .expect("domain wildcard should resolve");
+        let wild =
+            crate::html3d::resolve_quantities(&res, &["arrows:*".into()]).expect("domain wildcard should resolve");
         assert!(wild.contains("arrows:forces"));
         assert!(wild.contains("arrows:contacts"));
         assert_eq!(wild.len(), 2);
 
-        let none = crate::html3d::resolve_quantities(&res, &["none".into()])
-            .expect("'none' should yield empty set");
+        let none = crate::html3d::resolve_quantities(&res, &["none".into()]).expect("'none' should yield empty set");
         assert!(none.is_empty());
 
         assert!(
@@ -3340,8 +2957,7 @@ mod tests {
         );
 
         // Full vs filtered payload size & manifest verification
-        let (_, bin_all) =
-            build_manifest("Full", &res, &Html3dOptions::default()).expect("full build");
+        let (_, bin_all) = build_manifest("Full", &res, &Html3dOptions::default()).expect("full build");
         let full_b64 = bin_all.finish_gzip_base64().unwrap();
 
         let opts_temp_only = Html3dOptions {
@@ -3349,8 +2965,7 @@ mod tests {
             initial_field: Some("fe:scalar".into()),
             ..Html3dOptions::default()
         };
-        let (m_temp, bin_temp) =
-            build_manifest("TempOnly", &res, &opts_temp_only).expect("filtered build");
+        let (m_temp, bin_temp) = build_manifest("TempOnly", &res, &opts_temp_only).expect("filtered build");
         let v_temp: JsonValue = serde_json::to_value(&m_temp).unwrap();
         let temp_b64 = bin_temp.finish_gzip_base64().unwrap();
         assert!(temp_b64.len() < full_b64.len(), "filtered payload should shrink");
@@ -3373,10 +2988,7 @@ mod tests {
         assert!(html.contains("\"initialField\":null"));
 
         // Empty allow-list -> geometry/animation only, zero scalar fields
-        let opts_empty = Html3dOptions {
-            include_quantities: Some(HashSet::new()),
-            ..Html3dOptions::default()
-        };
+        let opts_empty = Html3dOptions { include_quantities: Some(HashSet::new()), ..Html3dOptions::default() };
         let (m_empty, _) = build_manifest("GeomOnly", &res, &opts_empty).expect("empty filter");
         let v_empty: JsonValue = serde_json::to_value(&m_empty).unwrap();
         for mesh in v_empty["feMeshes"].as_array().unwrap() {

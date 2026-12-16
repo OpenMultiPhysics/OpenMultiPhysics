@@ -142,14 +142,10 @@ pub fn parse_sfc_text(src: &str) -> Result<SfcProgram, String> {
             let header = line[5..].trim().trim_end_matches(':');
             let parts: Vec<&str> = header.split_whitespace().collect();
             if parts.len() < 2 {
-                return Err(format!(
-                    "SFC line {}: expected 'STEP <id> <name> [INITIAL]'",
-                    line_no + 1
-                ));
+                return Err(format!("SFC line {}: expected 'STEP <id> <name> [INITIAL]'", line_no + 1));
             }
-            let id: i64 = parts[0]
-                .parse()
-                .map_err(|_| format!("SFC line {}: invalid step id '{}'", line_no + 1, parts[0]))?;
+            let id: i64 =
+                parts[0].parse().map_err(|_| format!("SFC line {}: invalid step id '{}'", line_no + 1, parts[0]))?;
             let name = parts[1].to_string();
             let initial = parts[2..].iter().any(|p| p.eq_ignore_ascii_case("INITIAL"));
             steps.push(SfcStep { id, name, initial, actions: Vec::new() });
@@ -157,8 +153,8 @@ pub fn parse_sfc_text(src: &str) -> Result<SfcProgram, String> {
         } else if up.starts_with("TRANS ") {
             cur_step = None;
             let body = line[6..].trim();
-            let (arrow_part, guard_part) = split_when(body)
-                .ok_or_else(|| format!("SFC line {}: missing WHEN guard in TRANS", line_no + 1))?;
+            let (arrow_part, guard_part) =
+                split_when(body).ok_or_else(|| format!("SFC line {}: missing WHEN guard in TRANS", line_no + 1))?;
             let (from_s, to_s) = arrow_part
                 .split_once("->")
                 .ok_or_else(|| format!("SFC line {}: missing '->' in TRANS", line_no + 1))?;
@@ -178,14 +174,10 @@ pub fn parse_sfc_text(src: &str) -> Result<SfcProgram, String> {
             };
             transitions.push(SfcTransition { from_step, to_step, guard_st, priority });
         } else if let Some(idx) = cur_step {
-            let action = parse_action_line(line)
-                .map_err(|e| format!("SFC line {}: {e}", line_no + 1))?;
+            let action = parse_action_line(line).map_err(|e| format!("SFC line {}: {e}", line_no + 1))?;
             steps[idx].actions.push(action);
         } else {
-            return Err(format!(
-                "SFC line {}: unexpected line outside STEP/TRANS: '{line}'",
-                line_no + 1
-            ));
+            return Err(format!("SFC line {}: unexpected line outside STEP/TRANS: '{line}'", line_no + 1));
         }
     }
 
@@ -223,16 +215,10 @@ fn parse_action_line(line: &str) -> Result<SfcAction, String> {
     } else if q_up == "P0" {
         SfcActionQualifier::P0
     } else if let Some(inner) = q_up.strip_prefix("D(").and_then(|x| x.strip_suffix(')')) {
-        let delay_s: f64 = inner
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid delay in qualifier '{q_str}'"))?;
+        let delay_s: f64 = inner.trim().parse().map_err(|_| format!("invalid delay in qualifier '{q_str}'"))?;
         SfcActionQualifier::D { delay_s }
     } else if let Some(inner) = q_up.strip_prefix("L(").and_then(|x| x.strip_suffix(')')) {
-        let limit_s: f64 = inner
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid limit in qualifier '{q_str}'"))?;
+        let limit_s: f64 = inner.trim().parse().map_err(|_| format!("invalid limit in qualifier '{q_str}'"))?;
         SfcActionQualifier::L { limit_s }
     } else {
         return Err(format!("unknown SFC action qualifier '{q_str}'"));
@@ -246,11 +232,7 @@ fn parse_action_line(line: &str) -> Result<SfcAction, String> {
             .map_err(|_| format!("invalid action numeric value '{}'", val_s.trim()))?;
         Ok(SfcAction { qualifier, tag: tag.trim().to_string(), value: Some(val) })
     } else {
-        Ok(SfcAction {
-            qualifier,
-            tag: rest.trim_end_matches(';').trim().to_string(),
-            value: None,
-        })
+        Ok(SfcAction { qualifier, tag: rest.trim_end_matches(';').trim().to_string(), value: None })
     }
 }
 
@@ -269,12 +251,7 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
         });
     }
 
-    let init_step = prog
-        .steps
-        .iter()
-        .find(|s| s.initial)
-        .unwrap_or(&prog.steps[0])
-        .id;
+    let init_step = prog.steps.iter().find(|s| s.initial).unwrap_or(&prog.steps[0]).id;
 
     let mut step_names = BTreeMap::new();
     for s in &prog.steps {
@@ -282,26 +259,10 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
     }
 
     let mut var_decls = vec![
-        VarDecl {
-            name: "__sfc_step".into(),
-            data_type: PlcType::Int,
-            initial: PlcValue::Int(init_step),
-        },
-        VarDecl {
-            name: "step_time".into(),
-            data_type: PlcType::Real,
-            initial: PlcValue::Real(0.0),
-        },
-        VarDecl {
-            name: "__sfc_entered".into(),
-            data_type: PlcType::Bool,
-            initial: PlcValue::Bool(true),
-        },
-        VarDecl {
-            name: "__sfc_first_scan".into(),
-            data_type: PlcType::Bool,
-            initial: PlcValue::Bool(true),
-        },
+        VarDecl { name: "__sfc_step".into(), data_type: PlcType::Int, initial: PlcValue::Int(init_step) },
+        VarDecl { name: "step_time".into(), data_type: PlcType::Real, initial: PlcValue::Real(0.0) },
+        VarDecl { name: "__sfc_entered".into(), data_type: PlcType::Bool, initial: PlcValue::Bool(true) },
+        VarDecl { name: "__sfc_first_scan".into(), data_type: PlcType::Bool, initial: PlcValue::Bool(true) },
     ];
     let mut fb_decls = Vec::new();
     let mut stmts = Vec::new();
@@ -311,25 +272,13 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
         branches: vec![(
             Expr::Var("__sfc_first_scan".into()),
             vec![
-                Stmt::Assign {
-                    target: "__sfc_first_scan".into(),
-                    expr: Expr::Lit(PlcValue::Bool(false)),
-                },
-                Stmt::Assign {
-                    target: "__sfc_entered".into(),
-                    expr: Expr::Lit(PlcValue::Bool(true)),
-                },
-                Stmt::Assign {
-                    target: "step_time".into(),
-                    expr: Expr::Lit(PlcValue::Real(0.0)),
-                },
+                Stmt::Assign { target: "__sfc_first_scan".into(), expr: Expr::Lit(PlcValue::Bool(false)) },
+                Stmt::Assign { target: "__sfc_entered".into(), expr: Expr::Lit(PlcValue::Bool(true)) },
+                Stmt::Assign { target: "step_time".into(), expr: Expr::Lit(PlcValue::Real(0.0)) },
             ],
         )],
         else_body: vec![
-            Stmt::Assign {
-                target: "__sfc_entered".into(),
-                expr: Expr::Lit(PlcValue::Bool(false)),
-            },
+            Stmt::Assign { target: "__sfc_entered".into(), expr: Expr::Lit(PlcValue::Bool(false)) },
             Stmt::Assign {
                 target: "step_time".into(),
                 expr: Expr::Binary {
@@ -361,20 +310,13 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
         }
     }
     for tag in &non_stored_bool_tags {
-        stmts.push(Stmt::Assign {
-            target: tag.clone(),
-            expr: Expr::Lit(PlcValue::Bool(false)),
-        });
+        stmts.push(Stmt::Assign { target: tag.clone(), expr: Expr::Lit(PlcValue::Bool(false)) });
     }
 
     // Phase A: Transition evaluation (grouped by `from_step`, sorted by priority).
     let mut trans_arms = Vec::new();
     for step in &prog.steps {
-        let mut outgoing: Vec<&SfcTransition> = prog
-            .transitions
-            .iter()
-            .filter(|t| t.from_step == step.id)
-            .collect();
+        let mut outgoing: Vec<&SfcTransition> = prog.transitions.iter().filter(|t| t.from_step == step.id).collect();
         outgoing.sort_by_key(|t| t.priority);
         if outgoing.is_empty() {
             continue;
@@ -394,37 +336,21 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
                     body.push(Stmt::Assign { target: act.tag.clone(), expr: Expr::Lit(v) });
                 }
             }
-            body.push(Stmt::Assign {
-                target: "__sfc_step".into(),
-                expr: Expr::Lit(PlcValue::Int(tr.to_step)),
-            });
-            body.push(Stmt::Assign {
-                target: "step_time".into(),
-                expr: Expr::Lit(PlcValue::Real(0.0)),
-            });
-            body.push(Stmt::Assign {
-                target: "__sfc_entered".into(),
-                expr: Expr::Lit(PlcValue::Bool(true)),
-            });
+            body.push(Stmt::Assign { target: "__sfc_step".into(), expr: Expr::Lit(PlcValue::Int(tr.to_step)) });
+            body.push(Stmt::Assign { target: "step_time".into(), expr: Expr::Lit(PlcValue::Real(0.0)) });
+            body.push(Stmt::Assign { target: "__sfc_entered".into(), expr: Expr::Lit(PlcValue::Bool(true)) });
             branches.push((guard, body));
         }
         trans_arms.push((vec![step.id], vec![Stmt::If { branches, else_body: vec![] }]));
     }
     if !trans_arms.is_empty() {
-        stmts.push(Stmt::Case {
-            selector: Expr::Var("__sfc_step".into()),
-            arms: trans_arms,
-            else_body: vec![],
-        });
+        stmts.push(Stmt::Case { selector: Expr::Var("__sfc_step".into()), arms: trans_arms, else_body: vec![] });
     }
 
     // Phase B: Active step actions + SfcStepMark emission.
     let mut action_arms = Vec::new();
     for step in &prog.steps {
-        let mut body = vec![Stmt::SfcStepMark {
-            step_id: step.id,
-            step_name: step.name.clone(),
-        }];
+        let mut body = vec![Stmt::SfcStepMark { step_id: step.id, step_name: step.name.clone() }];
         for act in &step.actions {
             match &act.qualifier {
                 SfcActionQualifier::N => {
@@ -511,8 +437,7 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
                     }
                 }
                 SfcActionQualifier::St { code } => {
-                    let sub = compile_st(code)
-                        .map_err(|e| format!("SFC step '{}' ST action error: {e}", step.name))?;
+                    let sub = compile_st(code).map_err(|e| format!("SFC step '{}' ST action error: {e}", step.name))?;
                     var_decls.extend(sub.var_decls);
                     fb_decls.extend(sub.fb_decls);
                     body.extend(sub.stmts);
@@ -521,11 +446,7 @@ pub fn compile_sfc_program(prog: &SfcProgram) -> Result<ProgramIr, String> {
         }
         action_arms.push((vec![step.id], body));
     }
-    stmts.push(Stmt::Case {
-        selector: Expr::Var("__sfc_step".into()),
-        arms: action_arms,
-        else_body: vec![],
-    });
+    stmts.push(Stmt::Case { selector: Expr::Var("__sfc_step".into()), arms: action_arms, else_body: vec![] });
 
     Ok(ProgramIr {
         name: if prog.name.is_empty() { "SFC".into() } else { prog.name.clone() },

@@ -272,9 +272,7 @@ pub fn build_kit_asset(
         "vision_inspection_tunnel" => automation::build_vision_inspection_tunnel(preset, overrides),
         "bridge_cmm" => automation::build_bridge_cmm(preset, overrides),
         "amr_lidar_platform" => automation::build_amr_lidar_platform(preset, overrides),
-        "battery_module_compression_station" => {
-            battery::build_battery_module_compression_station(preset, overrides)
-        }
+        "battery_module_compression_station" => battery::build_battery_module_compression_station(preset, overrides),
         "battery_fastening_gantry" => battery::build_battery_fastening_gantry(preset, overrides),
         "control_cabinet_din" => components::build_control_cabinet_din(preset, overrides),
         "hmi_pedestal" => components::build_hmi_pedestal(preset, overrides),
@@ -286,10 +284,7 @@ pub fn build_kit_asset(
         "bolted_pipe_flange" => components::build_bolted_pipe_flange(preset, overrides),
         _ => {
             let ids: Vec<&str> = KIT_CATALOG.iter().map(|e| e.id).collect();
-            return Err(format!(
-                "unknown kit asset '{id}'; available assets: {}",
-                ids.join(", ")
-            ));
+            return Err(format!("unknown kit asset '{id}'; available assets: {}", ids.join(", ")));
         }
     };
 
@@ -299,11 +294,7 @@ pub fn build_kit_asset(
 
 /// Apply rigid transform `xf` in-place to every part instance, kinematic joint frame/axis,
 /// and optional [`SimReadyMetadata`] connection port list.
-pub fn apply_assembly_transform(
-    asm: &mut AssemblyAsset,
-    meta: Option<&mut SimReadyMetadata>,
-    xf: &Transform3D,
-) {
+pub fn apply_assembly_transform(asm: &mut AssemblyAsset, meta: Option<&mut SimReadyMetadata>, xf: &Transform3D) {
     for inst in &mut asm.instances {
         inst.transform = xf.compose(&inst.transform);
     }
@@ -369,16 +360,9 @@ pub fn connect_assembly_ports(
     // R = R_target * R_B^T in SO(3).
     let r = mat3_mul_transpose_b(r_target, r_b);
     let quat = mat3_to_quat(r);
-    let rot_only = Transform3D {
-        pos: [0.0; 3],
-        quat,
-    };
+    let rot_only = Transform3D { pos: [0.0; 3], quat };
     let r_pb = rot_only.rotate_dir(pb.pos_m);
-    let pos = [
-        pa.pos_m[0] - r_pb[0],
-        pa.pos_m[1] - r_pb[1],
-        pa.pos_m[2] - r_pb[2],
-    ];
+    let pos = [pa.pos_m[0] - r_pb[0], pa.pos_m[1] - r_pb[1], pa.pos_m[2] - r_pb[2]];
     let delta = Transform3D { pos, quat };
 
     apply_assembly_transform(asm_b, None, &delta);
@@ -395,25 +379,13 @@ fn orthonormal_frame(primary: [f64; 3], up: [f64; 3]) -> [[f64; 3]; 3] {
         norm3(z_raw)
     } else {
         // Deterministic orthogonal fallback when `up` is parallel to `primary`.
-        let fallback = if x[2].abs() < 0.9 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
+        let fallback = if x[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
         let df = dot3(fallback, x);
-        norm3([
-            fallback[0] - df * x[0],
-            fallback[1] - df * x[1],
-            fallback[2] - df * x[2],
-        ])
+        norm3([fallback[0] - df * x[0], fallback[1] - df * x[1], fallback[2] - df * x[2]])
     };
     let y = norm3(cross3(z, x));
     // Columns are [x, y, z], stored row-major `m[row][col]`.
-    [
-        [x[0], y[0], z[0]],
-        [x[1], y[1], z[1]],
-        [x[2], y[2], z[2]],
-    ]
+    [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
 }
 
 fn mat3_mul_transpose_b(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -430,43 +402,19 @@ fn mat3_to_quat(r: [[f64; 3]; 3]) -> [f64; 4] {
     let tr = r[0][0] + r[1][1] + r[2][2];
     let q = if tr > 0.0 {
         let s = (tr + 1.0).sqrt() * 2.0;
-        [
-            0.25 * s,
-            (r[2][1] - r[1][2]) / s,
-            (r[0][2] - r[2][0]) / s,
-            (r[1][0] - r[0][1]) / s,
-        ]
+        [0.25 * s, (r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s]
     } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
         let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
-        [
-            (r[2][1] - r[1][2]) / s,
-            0.25 * s,
-            (r[0][1] + r[1][0]) / s,
-            (r[0][2] + r[2][0]) / s,
-        ]
+        [(r[2][1] - r[1][2]) / s, 0.25 * s, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s]
     } else if r[1][1] > r[2][2] {
         let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
-        [
-            (r[0][2] - r[2][0]) / s,
-            (r[0][1] + r[1][0]) / s,
-            0.25 * s,
-            (r[1][2] + r[2][1]) / s,
-        ]
+        [(r[0][2] - r[2][0]) / s, (r[0][1] + r[1][0]) / s, 0.25 * s, (r[1][2] + r[2][1]) / s]
     } else {
         let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
-        [
-            (r[1][0] - r[0][1]) / s,
-            (r[0][2] + r[2][0]) / s,
-            (r[1][2] + r[2][1]) / s,
-            0.25 * s,
-        ]
+        [(r[1][0] - r[0][1]) / s, (r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, 0.25 * s]
     };
     let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if l > 1e-15 {
-        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
-    } else {
-        [1.0, 0.0, 0.0, 0.0]
-    }
+    if l > 1e-15 { [q[0] / l, q[1] / l, q[2] / l, q[3] / l] } else { [1.0, 0.0, 0.0, 0.0] }
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -474,11 +422,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn len3(v: [f64; 3]) -> f64 {
@@ -487,9 +431,5 @@ fn len3(v: [f64; 3]) -> f64 {
 
 fn norm3(v: [f64; 3]) -> [f64; 3] {
     let l = len3(v);
-    if l > 1e-12 {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
 }

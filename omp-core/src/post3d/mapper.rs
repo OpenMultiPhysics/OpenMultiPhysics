@@ -33,7 +33,7 @@
 
 use super::clip::intersect_tets;
 use super::rbf::{Kernel, Poly, RbfInterpolator};
-use super::{add, cross, dot, norm, scale, signed_volume, sub, tet_boxes, BaryMap, Bvh, TetMesh, V3};
+use super::{BaryMap, Bvh, TetMesh, V3, add, cross, dot, norm, scale, signed_volume, sub, tet_boxes};
 use rayon::prelude::*;
 
 // ----------------------------------------------------------------------------------- nearest / consistent
@@ -57,7 +57,8 @@ impl InterpMap {
     /// Locates every point of `pts` in `src`.
     pub fn build(src: &TetMesh, pts: &[V3]) -> InterpMap {
         let locator = super::TetLocator::new(src);
-        let loc: Vec<Option<(u32, [f64; 4])>> = pts.par_iter().map(|p| locator.locate(*p).map(|(e, l)| (e as u32, l))).collect();
+        let loc: Vec<Option<(u32, [f64; 4])>> =
+            pts.par_iter().map(|p| locator.locate(*p).map(|(e, l)| (e as u32, l))).collect();
         let outside: Vec<usize> = (0..pts.len()).filter(|&i| loc[i].is_none()).collect();
         let mut nearest = vec![0u32; pts.len()];
         if !outside.is_empty() {
@@ -80,7 +81,10 @@ impl InterpMap {
             .map(|i| match &self.loc[i] {
                 Some((e, l)) => {
                     let t = src.tets[*e as usize];
-                    l[0] * f[t[0] as usize] + l[1] * f[t[1] as usize] + l[2] * f[t[2] as usize] + l[3] * f[t[3] as usize]
+                    l[0] * f[t[0] as usize]
+                        + l[1] * f[t[1] as usize]
+                        + l[2] * f[t[2] as usize]
+                        + l[3] * f[t[3] as usize]
                 }
                 None => f[self.nearest[i] as usize],
             })
@@ -286,7 +290,11 @@ fn mass_rows(m: &TetMesh) -> Vec<Vec<(u32, f64)>> {
 /// Jacobi preconditioned conjugate gradients for the SPD matrix given by its rows.
 fn cg_solve(rows: &[Vec<(u32, f64)>], b: &[f64], tol: f64, max_it: usize) -> Vec<f64> {
     let n = b.len();
-    let diag: Vec<f64> = rows.iter().enumerate().map(|(i, r)| r.iter().find(|x| x.0 as usize == i).map(|x| x.1).unwrap_or(1.0)).collect();
+    let diag: Vec<f64> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| r.iter().find(|x| x.0 as usize == i).map(|x| x.1).unwrap_or(1.0))
+        .collect();
     let mut x = vec![0.0; n];
     let mut r = b.to_vec();
     let bnorm = b.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -375,7 +383,13 @@ pub struct MapReport {
 
 /// Maps the nodal field `f` of `src` onto the nodes of `dst`. `rbf_radius` is the Wendland C2
 /// support radius of the RBF method (default: 6 times the mean node spacing of the source).
-pub fn map_nodal(src: &TetMesh, f: &[f64], dst: &TetMesh, method: MapMethod, rbf_radius: Option<f64>) -> Result<MapReport, String> {
+pub fn map_nodal(
+    src: &TetMesh,
+    f: &[f64],
+    dst: &TetMesh,
+    method: MapMethod,
+    rbf_radius: Option<f64>,
+) -> Result<MapReport, String> {
     if f.len() != src.n_nodes() {
         return Err(format!("field has {} values, source mesh {} nodes", f.len(), src.n_nodes()));
     }
@@ -395,7 +409,11 @@ pub fn map_nodal(src: &TetMesh, f: &[f64], dst: &TetMesh, method: MapMethod, rbf
             let sm = Supermesh::build(src, dst);
             unc_s = sm.uncovered_src_volume();
             unc_d = sm.uncovered_dst_volume();
-            if method == MapMethod::ConservativeLumped { sm.map_nodal_lumped(src, dst, f) } else { sm.map_nodal_l2(src, dst, f) }
+            if method == MapMethod::ConservativeLumped {
+                sm.map_nodal_lumped(src, dst, f)
+            } else {
+                sm.map_nodal_l2(src, dst, f)
+            }
         }
         MapMethod::Rbf => {
             let n = src.n_nodes();
@@ -408,11 +426,26 @@ pub fn map_nodal(src: &TetMesh, f: &[f64], dst: &TetMesh, method: MapMethod, rbf
     let integral_src = src.integrate_nodal(f);
     let integral_dst = dst.integrate_nodal(&values);
     let rel = (integral_dst - integral_src).abs() / integral_src.abs().max(1e-300);
-    Ok(MapReport { values, method, n_outside, integral_src, integral_dst, rel_conservation_error: rel, uncovered_src_volume: unc_s, uncovered_dst_volume: unc_d })
+    Ok(MapReport {
+        values,
+        method,
+        n_outside,
+        integral_src,
+        integral_dst,
+        rel_conservation_error: rel,
+        uncovered_src_volume: unc_s,
+        uncovered_dst_volume: unc_d,
+    })
 }
 
 /// Maps a nodal vector field component by component.
-pub fn map_nodal_vec(src: &TetMesh, f: &[V3], dst: &TetMesh, method: MapMethod, rbf_radius: Option<f64>) -> Result<Vec<V3>, String> {
+pub fn map_nodal_vec(
+    src: &TetMesh,
+    f: &[V3],
+    dst: &TetMesh,
+    method: MapMethod,
+    rbf_radius: Option<f64>,
+) -> Result<Vec<V3>, String> {
     let mut out = vec![[0.0; 3]; dst.n_nodes()];
     for c in 0..3 {
         let col: Vec<f64> = f.iter().map(|v| v[c]).collect();

@@ -204,15 +204,7 @@ fn push_timed_half(t: &[f64], a: (usize, f64), b: (usize, f64), end_idx: usize, 
     }
     let dt = (t.get(b.0).copied().unwrap_or(0.0) - t.get(a.0).copied().unwrap_or(0.0)).max(0.0);
     let (t_on_s, t_off_s) = if b.1 >= a.1 { (dt, 0.0) } else { (0.0, dt) };
-    out.push(TimedCycle {
-        range,
-        mean: 0.5 * (a.1 + b.1),
-        count: 0.5,
-        start: a.0,
-        end: end_idx,
-        t_on_s,
-        t_off_s,
-    });
+    out.push(TimedCycle { range, mean: 0.5 * (a.1 + b.1), count: 0.5, start: a.0, end: end_idx, t_on_s, t_off_s });
 }
 
 fn push_timed_full(
@@ -231,15 +223,7 @@ fn push_timed_full(
     let dt01 = (t_b - t_a).max(0.0);
     let dt12 = (t_c - t_b).max(0.0);
     let (t_on_s, t_off_s) = if b.1 >= a.1 { (dt01, dt12) } else { (dt12, dt01) };
-    out.push(TimedCycle {
-        range,
-        mean: 0.5 * (a.1 + b.1),
-        count: 1.0,
-        start: a.0,
-        end: c_idx,
-        t_on_s,
-        t_off_s,
-    });
+    out.push(TimedCycle { range, mean: 0.5 * (a.1 + b.1), count: 1.0, start: a.0, end: c_idx, t_on_s, t_off_s });
 }
 
 /// ASTM E1049 three-point rainflow count preserving per-cycle heating (`t_on_s`) and cooling
@@ -329,11 +313,7 @@ pub fn rainflow_timed_periodic(t: &[f64], y: &[f64], gate: f64) -> Vec<TimedCycl
     for step in 0..=m {
         let orig = (k_max + step) % m;
         let wrapped = k_max + step >= m;
-        let ts = if !wrapped {
-            t[orig] - t_base
-        } else {
-            (t[m - 1] - t_base) + wrap_step + (t[orig] - t[0])
-        };
+        let ts = if !wrapped { t[orig] - t_base } else { (t[m - 1] - t_base) + wrap_step + (t[orig] - t[0]) };
         y_rot.push(y[orig]);
         t_rot.push(ts);
         idx_rot.push(orig);

@@ -18,18 +18,16 @@
 
 use std::collections::HashMap;
 
-use faer::linalg::solvers::Solve;
 use faer::Mat;
+use faer::linalg::solvers::Solve;
 
-use crate::assemble::{NodeSrc, Visual};
-use crate::optics::mtf::{compute_mtf_from_zernike, MtfOptions, MtfResult};
-use crate::optics::raytrace::{
-    FeSagGrid, OpticalMaterial, OpticalSystem, PupilTraceResult, SurfaceInteraction,
-};
-use crate::optics::zernike::{
-    fit_zernike, marechal_strehl, ZernikeConvention, ZernikeFit,
-};
-use crate::run::{CaseResult, Snapshot};
+use crate::assemble::Visual;
+use crate::optics::mtf::{MtfOptions, MtfResult, compute_mtf_from_zernike};
+use crate::optics::raytrace::{FeSagGrid, OpticalMaterial, OpticalSystem, PupilTraceResult, SurfaceInteraction};
+use crate::optics::zernike::{ZernikeConvention, ZernikeFit, fit_zernike, marechal_strehl};
+use crate::result::Snapshot;
+use crate::run::CaseResult;
+use crate::scene::NodeSrc;
 
 /// Maximum number of surface centers solved by dense global TPS factorization;
 /// larger point clouds automatically switch to local weighted quadratic MLS.
@@ -179,11 +177,7 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -193,11 +187,7 @@ fn norm3(a: [f64; 3]) -> f64 {
 
 fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
     let n = norm3(a);
-    if !n.is_finite() || n < 1e-12 {
-        None
-    } else {
-        Some([a[0] / n, a[1] / n, a[2] / n])
-    }
+    if !n.is_finite() || n < 1e-12 { None } else { Some([a[0] / n, a[1] / n, a[2] / n]) }
 }
 
 fn build_orthonormal_frame(
@@ -208,17 +198,9 @@ fn build_orthonormal_frame(
     let n_hat = normalize3(normal).ok_or_else(|| "Surface normal vector is zero or non-finite".to_string())?;
 
     let u_dot_n = dot3(u_axis, n_hat);
-    let u_proj = [
-        u_axis[0] - u_dot_n * n_hat[0],
-        u_axis[1] - u_dot_n * n_hat[1],
-        u_axis[2] - u_dot_n * n_hat[2],
-    ];
+    let u_proj = [u_axis[0] - u_dot_n * n_hat[0], u_axis[1] - u_dot_n * n_hat[1], u_axis[2] - u_dot_n * n_hat[2]];
     let u_hat = normalize3(u_proj).unwrap_or_else(|| {
-        let seed = if n_hat[0].abs() < 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
+        let seed = if n_hat[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
         normalize3(cross3(seed, n_hat)).unwrap_or([1.0, 0.0, 0.0])
     });
 
@@ -229,8 +211,7 @@ fn build_orthonormal_frame(
         v_axis[1] - v_dot_n * n_hat[1] - v_dot_u * u_hat[1],
         v_axis[2] - v_dot_n * n_hat[2] - v_dot_u * u_hat[2],
     ];
-    let v_hat = normalize3(v_proj)
-        .unwrap_or_else(|| normalize3(cross3(n_hat, u_hat)).unwrap_or([0.0, 1.0, 0.0]));
+    let v_hat = normalize3(v_proj).unwrap_or_else(|| normalize3(cross3(n_hat, u_hat)).unwrap_or([0.0, 1.0, 0.0]));
 
     Ok((u_hat, v_hat, n_hat))
 }
@@ -243,17 +224,10 @@ struct ProjectedNode {
     dn: f64,
 }
 
-fn select_surface_nodes(
-    raw: &[ProjectedNode],
-    aperture_radius: f64,
-) -> Vec<(f64, f64, f64)> {
+fn select_surface_nodes(raw: &[ProjectedNode], aperture_radius: f64) -> Vec<(f64, f64, f64)> {
     // Broad radial window covers full clear aperture plus boundary support for slopes.
     let r_cut = (1.6 * aperture_radius).max(aperture_radius + 0.02);
-    let radial: Vec<ProjectedNode> = raw
-        .iter()
-        .copied()
-        .filter(|p| p.u.hypot(p.v) <= r_cut)
-        .collect();
+    let radial: Vec<ProjectedNode> = raw.iter().copied().filter(|p| p.u.hypot(p.v) <= r_cut).collect();
     let pool: &[ProjectedNode] = if radial.len() >= 6 { &radial } else { raw };
 
     // Detect 3D stacked through-thickness layers sharing nearly identical (u, v) coordinates
@@ -280,11 +254,7 @@ fn select_surface_nodes(
 
     let chosen: Vec<ProjectedNode> = if is_3d_stacked {
         let slab_tol = (1.5e-3 * aperture_radius).max(1.5e-4);
-        let plane_nodes: Vec<ProjectedNode> = pool
-            .iter()
-            .copied()
-            .filter(|p| p.w.abs() <= slab_tol)
-            .collect();
+        let plane_nodes: Vec<ProjectedNode> = pool.iter().copied().filter(|p| p.w.abs() <= slab_tol).collect();
         if plane_nodes.len() >= 4 {
             plane_nodes
         } else {
@@ -307,26 +277,15 @@ fn select_surface_nodes(
     } else {
         // Single curved or flat surface sheet: retain all nodes within generous normal envelope.
         let sheet_tol = (0.6 * aperture_radius).max(0.05);
-        let in_sheet: Vec<ProjectedNode> = pool
-            .iter()
-            .copied()
-            .filter(|p| p.w.abs() <= sheet_tol)
-            .collect();
-        if in_sheet.len() >= 3 {
-            in_sheet
-        } else {
-            pool.to_vec()
-        }
+        let in_sheet: Vec<ProjectedNode> = pool.iter().copied().filter(|p| p.w.abs() <= sheet_tol).collect();
+        if in_sheet.len() >= 3 { in_sheet } else { pool.to_vec() }
     };
 
     // Deduplicate coincident (u, v) nodes cleanly so TPS kernel rows never collide.
     let dedup_tol = (1e-8 * aperture_radius).max(1e-11);
     let mut out: Vec<(f64, f64, f64, f64, usize)> = Vec::with_capacity(chosen.len());
     for p in chosen {
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|e| (e.0 - p.u).hypot(e.1 - p.v) <= dedup_tol)
-        {
+        if let Some(existing) = out.iter_mut().find(|e| (e.0 - p.u).hypot(e.1 - p.v) <= dedup_tol) {
             if (p.w - existing.2).abs() <= 1e-6 * aperture_radius.max(1e-3) {
                 let c = existing.4 as f64;
                 existing.0 = (existing.0 * c + p.u) / (c + 1.0);
@@ -453,11 +412,7 @@ fn solve_small_dense_linear(a: &mut [f64], b: &mut [f64], m: usize) -> Option<Ve
 
 #[inline]
 fn tps_kernel(r2: f64) -> f64 {
-    if r2 <= 1e-24 {
-        0.0
-    } else {
-        0.5 * r2 * r2.ln()
-    }
+    if r2 <= 1e-24 { 0.0 } else { 0.5 * r2 * r2.ln() }
 }
 
 struct TpsInterpolator {
@@ -475,17 +430,10 @@ impl TpsInterpolator {
             return None;
         }
         let inv_radius = 1.0 / aperture_radius;
-        let pts_norm: Vec<(f64, f64)> = samples
-            .iter()
-            .map(|&(u, v, _)| (u * inv_radius, v * inv_radius))
-            .collect();
+        let pts_norm: Vec<(f64, f64)> = samples.iter().map(|&(u, v, _)| (u * inv_radius, v * inv_radius)).collect();
         let vals: Vec<f64> = samples.iter().map(|&(_, _, f)| f).collect();
 
-        let val_scale = vals
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max)
-            .max(1e-12);
+        let val_scale = vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1e-12);
 
         // Try quadratic Poly2 -> affine Poly1 -> constant Poly0 augmentation.
         let candidates: &[usize] = if n >= 6 {
@@ -552,18 +500,9 @@ impl TpsInterpolator {
                 continue;
             }
 
-            let interp = Self {
-                centers: pts_norm.clone(),
-                weights,
-                poly_coeffs,
-                poly_terms: m,
-                inv_radius,
-            };
+            let interp = Self { centers: pts_norm.clone(), weights, poly_coeffs, poly_terms: m, inv_radius };
 
-            let max_res = samples
-                .iter()
-                .map(|&(u, v, f)| (interp.eval(u, v) - f).abs())
-                .fold(0.0_f64, f64::max);
+            let max_res = samples.iter().map(|&(u, v, f)| (interp.eval(u, v) - f).abs()).fold(0.0_f64, f64::max);
             if max_res.is_finite() && max_res <= 1e-3 * val_scale + 1e-14 {
                 return Some(interp);
             }
@@ -676,9 +615,7 @@ pub fn extract_surface_sag_grid_from_fe(
         ));
     }
     if !aperture_radius.is_finite() || aperture_radius <= 0.0 {
-        return Err(format!(
-            "aperture_radius must be finite and positive, got {aperture_radius}"
-        ));
+        return Err(format!("aperture_radius must be finite and positive, got {aperture_radius}"));
     }
     if grid_n < 2 {
         return Err(format!("grid_n must be >= 2, got {grid_n}"));
@@ -733,19 +670,13 @@ pub fn extract_surface_sag_grid_from_fe(
     FeSagGrid::new(grid_n, grid_n, aperture_radius, aperture_radius, dz)
 }
 
-fn find_mesh_visual<'a>(
-    res: &'a CaseResult,
-    part_name: &str,
-) -> Result<(NodeSrc, &'a [i32]), String> {
+fn find_mesh_visual<'a>(res: &'a CaseResult, part_name: &str) -> Result<(NodeSrc, &'a [i32]), String> {
     let target = part_name.trim();
     let mut available = Vec::new();
     let mut ci_match: Option<(NodeSrc, &[i32])> = None;
 
     for vis in &res.visuals {
-        if let Visual::Mesh {
-            src, nodes, name, ..
-        } = vis
-        {
+        if let Visual::Mesh { src, nodes, name, .. } = vis {
             if name == target {
                 return Ok((*src, nodes.as_slice()));
             }
@@ -760,23 +691,15 @@ fn find_mesh_visual<'a>(
         return Ok(found);
     }
 
-    Err(format!(
-        "FE mesh part '{part_name}' not found in CaseResult visuals (available meshes: {available:?})"
-    ))
+    Err(format!("FE mesh part '{part_name}' not found in CaseResult visuals (available meshes: {available:?})"))
 }
 
 fn read_node_pos_temp(snap: &Snapshot, src: NodeSrc, id: usize) -> Option<([f64; 3], Option<f64>)> {
     match src {
-        NodeSrc::Global => snap
-            .nodes
-            .get(id)
-            .map(|p| ([p[0] as f64, p[1] as f64, p[2] as f64], None)),
+        NodeSrc::Global => snap.nodes.get(id).map(|p| ([p[0] as f64, p[1] as f64, p[2] as f64], None)),
         NodeSrc::Mp(m) => snap.mp.get(m).and_then(|v| v.get(id)).map(|p| {
             let t = p[3] as f64;
-            (
-                [p[0] as f64, p[1] as f64, p[2] as f64],
-                if t.is_finite() { Some(t) } else { None },
-            )
+            ([p[0] as f64, p[1] as f64, p[2] as f64], if t.is_finite() { Some(t) } else { None })
         }),
     }
 }
@@ -793,12 +716,7 @@ pub fn extract_part_nodes_and_displacements(
     }
     let idx_target = match frame_index {
         Some(idx) if idx < case_result.frames.len() => idx,
-        Some(idx) => {
-            return Err(format!(
-                "frame_index {idx} out of bounds for {} frames",
-                case_result.frames.len()
-            ))
-        }
+        Some(idx) => return Err(format!("frame_index {idx} out of bounds for {} frames", case_result.frames.len())),
         None => case_result.frames.len() - 1,
     };
 
@@ -820,12 +738,10 @@ pub fn extract_part_nodes_and_displacements(
             continue;
         }
         let id = raw_id as usize;
-        let (p0, t0) = read_node_pos_temp(snap_ref, src, id).ok_or_else(|| {
-            format!("Missing reference node index {id} in snapshot 0 for '{part_name}'")
-        })?;
-        let (p1, t1) = read_node_pos_temp(snap_cur, src, id).ok_or_else(|| {
-            format!("Missing deformed node index {id} in snapshot {idx_target} for '{part_name}'")
-        })?;
+        let (p0, t0) = read_node_pos_temp(snap_ref, src, id)
+            .ok_or_else(|| format!("Missing reference node index {id} in snapshot 0 for '{part_name}'"))?;
+        let (p1, t1) = read_node_pos_temp(snap_cur, src, id)
+            .ok_or_else(|| format!("Missing deformed node index {id} in snapshot {idx_target} for '{part_name}'"))?;
         nodes.push(p0);
         displacements.push(sub3(p1, p0));
         match (t0, t1) {
@@ -850,11 +766,7 @@ pub fn extract_part_nodes_and_displacements(
     }
 }
 
-fn auto_detect_surface_frame(
-    nodes: &[[f64; 3]],
-    displacements: &[[f64; 3]],
-    aperture_radius: f64,
-) -> FeSurfaceFrame {
+fn auto_detect_surface_frame(nodes: &[[f64; 3]], displacements: &[[f64; 3]], aperture_radius: f64) -> FeSurfaceFrame {
     let mut min_c = [f64::INFINITY; 3];
     let mut max_c = [f64::NEG_INFINITY; 3];
     for p in nodes {
@@ -863,16 +775,8 @@ fn auto_detect_surface_frame(
             max_c[a] = max_c[a].max(p[a]);
         }
     }
-    let spans = [
-        (max_c[0] - min_c[0]).max(0.0),
-        (max_c[1] - min_c[1]).max(0.0),
-        (max_c[2] - min_c[2]).max(0.0),
-    ];
-    let mids = [
-        0.5 * (min_c[0] + max_c[0]),
-        0.5 * (min_c[1] + max_c[1]),
-        0.5 * (min_c[2] + max_c[2]),
-    ];
+    let spans = [(max_c[0] - min_c[0]).max(0.0), (max_c[1] - min_c[1]).max(0.0), (max_c[2] - min_c[2]).max(0.0)];
+    let mids = [0.5 * (min_c[0] + max_c[0]), 0.5 * (min_c[1] + max_c[1]), 0.5 * (min_c[2] + max_c[2])];
 
     let mut axes = [0usize, 1, 2];
     axes.sort_by(|&a, &b| spans[b].total_cmp(&spans[a]));
@@ -922,19 +826,10 @@ fn auto_detect_surface_frame(
         _ => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
     };
 
-    FeSurfaceFrame {
-        origin,
-        normal,
-        u_axis,
-        v_axis,
-        aperture_radius: aperture_radius.max(1e-5),
-    }
+    FeSurfaceFrame { origin, normal, u_axis, v_axis, aperture_radius: aperture_radius.max(1e-5) }
 }
 
-fn aperture_sag_stats(
-    grid: &FeSagGrid,
-    aperture_radius: f64,
-) -> (f64, f64) {
+fn aperture_sag_stats(grid: &FeSagGrid, aperture_radius: f64) -> (f64, f64) {
     let n = 33usize;
     let r2_lim = aperture_radius * aperture_radius;
     let mut sum_sq = 0.0_f64;
@@ -955,18 +850,10 @@ fn aperture_sag_stats(
             }
         }
     }
-    if count == 0 {
-        (0.0, 0.0)
-    } else {
-        ((sum_sq / count as f64).sqrt(), max_v - min_v)
-    }
+    if count == 0 { (0.0, 0.0) } else { ((sum_sq / count as f64).sqrt(), max_v - min_v) }
 }
 
-fn mean_face_temperature(
-    nodes: &[[f64; 3]],
-    temps: Option<&[f64]>,
-    frame: &FeSurfaceFrame,
-) -> Option<f64> {
+fn mean_face_temperature(nodes: &[[f64; 3]], temps: Option<&[f64]>, frame: &FeSurfaceFrame) -> Option<f64> {
     let ts = temps?;
     let n_hat = normalize3(frame.normal)?;
     let slab = (0.05 * frame.aperture_radius).max(1e-3);
@@ -990,11 +877,7 @@ fn mean_face_temperature(
         Some(sum / cnt as f64)
     } else {
         let m = ts.len();
-        if m > 0 {
-            Some(ts.iter().sum::<f64>() / m as f64)
-        } else {
-            None
-        }
+        if m > 0 { Some(ts.iter().sum::<f64>() / m as f64) } else { None }
     }
 }
 
@@ -1004,19 +887,9 @@ fn evaluate_stage(
     options: &StopFeOptions,
     f_number_override: Option<f64>,
 ) -> Result<StopStageEvaluation, String> {
-    let trace = sys.trace_pupil_grid(
-        options.field_angle_rad,
-        options.wavelength_m,
-        temp_k,
-        options.pupil_grid_n,
-        None,
-    )?;
-    let zernike = fit_zernike(
-        &trace.samples,
-        options.zernike_terms,
-        options.zernike_convention,
-        true,
-    )?;
+    let trace =
+        sys.trace_pupil_grid(options.field_angle_rad, options.wavelength_m, temp_k, options.pupil_grid_n, None)?;
+    let zernike = fit_zernike(&trace.samples, options.zernike_terms, options.zernike_convention, true)?;
     let mut mtf_opts = options.mtf_options;
     mtf_opts.wavelength_m = options.wavelength_m;
     if let Some(fnum) = f_number_override.filter(|v| v.is_finite() && *v > 0.0) {
@@ -1029,11 +902,8 @@ fn evaluate_stage(
     let mtf = compute_mtf_from_zernike(&zernike, mtf_opts, options.remove_piston_tilt_for_mtf)?;
     let ns = mtf.curve.mtf_tangential.len();
     let mid = ns / 2;
-    let mtf_at_half_cutoff_avg = if ns > 0 {
-        0.5 * (mtf.curve.mtf_tangential[mid] + mtf.curve.mtf_sagittal[mid])
-    } else {
-        0.0
-    };
+    let mtf_at_half_cutoff_avg =
+        if ns > 0 { 0.5 * (mtf.curve.mtf_tangential[mid] + mtf.curve.mtf_sagittal[mid]) } else { 0.0 };
 
     Ok(StopStageEvaluation {
         rms_wfe_waves: trace.rms_wfe_waves,
@@ -1063,12 +933,7 @@ fn exit_propagation_sign(sys: &OpticalSystem, up_to_idx: usize) -> f64 {
     sign
 }
 
-fn safe_refocus_bounds(
-    sys: &OpticalSystem,
-    refocus_idx: usize,
-    half_range: f64,
-    exit_sign: f64,
-) -> (f64, f64) {
+fn safe_refocus_bounds(sys: &OpticalSystem, refocus_idx: usize, half_range: f64, exit_sign: f64) -> (f64, f64) {
     let z_ref = sys.surfaces[refocus_idx].z_vertex;
     let mut dz_lo = -half_range.abs();
     let mut dz_hi = half_range.abs();
@@ -1129,11 +994,7 @@ fn optimize_refocus_shift(
 
     let left = grid_dz[best_k.saturating_sub(1)];
     let right = grid_dz[(best_k + 1).min(n_coarse - 1)];
-    let (mut a, mut b) = if (right - left).abs() > 1e-12 {
-        (left, right)
-    } else {
-        (dz_lo, dz_hi)
-    };
+    let (mut a, mut b) = if (right - left).abs() > 1e-12 { (left, right) } else { (dz_lo, dz_hi) };
 
     let inv_phi = 0.5 * (5.0_f64.sqrt() - 1.0);
     let mut c = b - inv_phi * (b - a);
@@ -1161,19 +1022,12 @@ fn optimize_refocus_shift(
     let mid = 0.5 * (a + b);
     let fmid = eval_wfe(mid);
     let zero_val = eval_wfe(0.0);
-    if zero_val < fmid && zero_val <= best_val {
-        0.0
-    } else {
-        mid
-    }
+    if zero_val < fmid && zero_val <= best_val { 0.0 } else { mid }
 }
 
 fn infer_optical_t_ref(sys: &OpticalSystem, default_t_ref: f64) -> f64 {
     for s in &sys.surfaces {
-        if !matches!(
-            s.material_after,
-            OpticalMaterial::Vacuum | OpticalMaterial::Air
-        ) {
+        if !matches!(s.material_after, OpticalMaterial::Vacuum | OpticalMaterial::Air) {
             return s.material_after.t_ref_k();
         }
     }
@@ -1190,14 +1044,7 @@ pub fn evaluate_stop_from_fe_result(
 ) -> Result<StopFeReport, String> {
     let mut opts = StopFeOptions::default();
     opts.t_ref_k = infer_optical_t_ref(optical_system, opts.t_ref_k);
-    evaluate_stop_from_fe_result_with_options(
-        case_result,
-        part_name,
-        optical_system,
-        surface_idx,
-        temp_delta_k,
-        &opts,
-    )
+    evaluate_stop_from_fe_result_with_options(case_result, part_name, optical_system, surface_idx, temp_delta_k, &opts)
 }
 
 /// Evaluates coupled thermo-elastic FE -> STOP optical performance with explicit [`StopFeOptions`].
@@ -1223,19 +1070,15 @@ pub fn evaluate_stop_from_fe_result_with_options(
         extract_part_nodes_and_displacements(case_result, part_name, options.frame_index)?;
 
     let surface_aperture = optical_system.surfaces[surface_idx].semi_diameter.max(1e-5);
-    let surface_frame = options
-        .surface_frame
-        .unwrap_or_else(|| auto_detect_surface_frame(&nodes, &displacements, surface_aperture));
+    let surface_frame =
+        options.surface_frame.unwrap_or_else(|| auto_detect_surface_frame(&nodes, &displacements, surface_aperture));
 
-    let fe_surface_mean_temp_k =
-        mean_face_temperature(&nodes, temps_cur.as_deref(), &surface_frame);
-    let fe_surface_temp_delta_k = match (
-        fe_surface_mean_temp_k,
-        mean_face_temperature(&nodes, temps_ref.as_deref(), &surface_frame),
-    ) {
-        (Some(t1), Some(t0)) => Some(t1 - t0),
-        _ => None,
-    };
+    let fe_surface_mean_temp_k = mean_face_temperature(&nodes, temps_cur.as_deref(), &surface_frame);
+    let fe_surface_temp_delta_k =
+        match (fe_surface_mean_temp_k, mean_face_temperature(&nodes, temps_ref.as_deref(), &surface_frame)) {
+            (Some(t1), Some(t0)) => Some(t1 - t0),
+            _ => None,
+        };
 
     let eff_dt_k = if temp_delta_k.is_finite() {
         temp_delta_k
@@ -1260,18 +1103,9 @@ pub fn evaluate_stop_from_fe_result_with_options(
     // Separate vertex rigid axial piston into `axial_displacements[surface_idx]` so the
     // surface's vertex coordinate `z_vertex` tracks FE translation without double-counting sag.
     let axial_despace_m = raw_fe_sag.eval_with_grad(0.0, 0.0).0;
-    let centered_dz: Vec<f64> = raw_fe_sag
-        .dz
-        .iter()
-        .map(|&v| v - axial_despace_m)
-        .collect();
-    let surface_fe_sag = FeSagGrid::new(
-        raw_fe_sag.nx,
-        raw_fe_sag.ny,
-        raw_fe_sag.half_width_x,
-        raw_fe_sag.half_width_y,
-        centered_dz,
-    )?;
+    let centered_dz: Vec<f64> = raw_fe_sag.dz.iter().map(|&v| v - axial_despace_m).collect();
+    let surface_fe_sag =
+        FeSagGrid::new(raw_fe_sag.nx, raw_fe_sag.ny, raw_fe_sag.half_width_x, raw_fe_sag.half_width_y, centered_dz)?;
     let (fe_surface_rms_sag_m, fe_surface_pv_sag_m) =
         aperture_sag_stats(&surface_fe_sag, surface_frame.aperture_radius);
 
@@ -1281,32 +1115,17 @@ pub fn evaluate_stop_from_fe_result_with_options(
     let mut fe_sags: Vec<Option<FeSagGrid>> = vec![None; n_surf];
     fe_sags[surface_idx] = Some(surface_fe_sag.clone());
 
-    let deformed_system = optical_system.with_thermal_structural(
-        eff_dt_k,
-        &axial_disps,
-        &fe_sags,
-        options.housing_cte,
-    );
+    let deformed_system = optical_system.with_thermal_structural(eff_dt_k, &axial_disps, &fe_sags, options.housing_cte);
 
     let nominal = evaluate_stage(optical_system, options.t_ref_k, options, None)?;
-    let ref_fnum = if options.sync_mtf_f_number {
-        nominal.trace.f_number
-    } else {
-        None
-    };
+    let ref_fnum = if options.sync_mtf_f_number { nominal.trace.f_number } else { None };
     let deformed = evaluate_stage(&deformed_system, eval_temp_k, options, ref_fnum)?;
 
     let refocus_idx = options.refocus_surface_idx.unwrap_or_else(|| {
-        optical_system
-            .surfaces
-            .iter()
-            .rposition(|s| s.interaction == SurfaceInteraction::Image)
-            .unwrap_or(n_surf - 1)
+        optical_system.surfaces.iter().rposition(|s| s.interaction == SurfaceInteraction::Image).unwrap_or(n_surf - 1)
     });
     if refocus_idx >= n_surf {
-        return Err(format!(
-            "refocus_surface_idx {refocus_idx} out of bounds for {n_surf} surfaces"
-        ));
+        return Err(format!("refocus_surface_idx {refocus_idx} out of bounds for {n_surf} surfaces"));
     }
 
     let exit_sign = exit_propagation_sign(optical_system, refocus_idx);
@@ -1348,9 +1167,7 @@ pub fn evaluate_stop_from_fe_result_with_options(
     athermalized_system.surfaces[refocus_idx].z_vertex = z_best_def;
     let athermalized = evaluate_stage(&athermalized_system, eval_temp_k, options, ref_fnum)?;
 
-    let z_span = (optical_system.surfaces[n_surf - 1].z_vertex - optical_system.surfaces[0].z_vertex)
-        .abs()
-        .max(1e-6);
+    let z_span = (optical_system.surfaces[n_surf - 1].z_vertex - optical_system.surfaces[0].z_vertex).abs().max(1e-6);
     let optimal_housing_cte_estimate = if eff_dt_k.abs() > 1e-6 {
         options.housing_cte + (z_best_def - optical_system.surfaces[refocus_idx].z_vertex) / (z_span * eff_dt_k)
     } else {

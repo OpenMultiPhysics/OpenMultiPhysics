@@ -31,10 +31,9 @@ impl HyperelasticModel {
         let lam = lam.clamp(0.2, 10.0);
         match self {
             HyperelasticModel::NeoHookean { mu } => mu * (lam * lam - 1.0 / (lam * lam)),
-            HyperelasticModel::Ogden { terms } => terms
-                .iter()
-                .map(|&(mu_k, alpha_k)| mu_k * (lam.powf(alpha_k) - lam.powf(-alpha_k)))
-                .sum(),
+            HyperelasticModel::Ogden { terms } => {
+                terms.iter().map(|&(mu_k, alpha_k)| mu_k * (lam.powf(alpha_k) - lam.powf(-alpha_k))).sum()
+            }
         }
     }
 }
@@ -172,15 +171,9 @@ impl PneumaticBendingActuator {
 
         let theta = kappa * self.length_m;
         let tip_pos_m = if theta.abs() < 1e-8 {
-            [
-                self.length_m * (1.0 - theta * theta / 6.0),
-                0.5 * self.length_m * theta,
-            ]
+            [self.length_m * (1.0 - theta * theta / 6.0), 0.5 * self.length_m * theta]
         } else {
-            [
-                theta.sin() / kappa,
-                (1.0 - theta.cos()) / kappa,
-            ]
+            [theta.sin() / kappa, (1.0 - theta.cos()) / kappa]
         };
         let v_cav = self.cavity_volume(kappa);
         let abs_p = (self.p_atm_pa + gauge_pressure_pa).max(1.0);
@@ -241,11 +234,8 @@ impl PneumaticBendingActuator {
         };
 
         let mdot_valve = |p_cav_abs: f64| -> f64 {
-            let (p_hi, p_lo, sign) = if p_sup_abs >= p_cav_abs {
-                (p_sup_abs, p_cav_abs, 1.0)
-            } else {
-                (p_cav_abs, p_sup_abs, -1.0)
-            };
+            let (p_hi, p_lo, sign) =
+                if p_sup_abs >= p_cav_abs { (p_sup_abs, p_cav_abs, 1.0) } else { (p_cav_abs, p_sup_abs, -1.0) };
             let pr = (p_lo / p_hi).clamp(1e-6, 1.0);
             let flux = if pr <= crit_ratio {
                 p_hi * (gamma / (self.r_gas * self.temperature_k)).sqrt()
@@ -253,8 +243,8 @@ impl PneumaticBendingActuator {
             } else {
                 p_hi * (2.0 * gamma / ((gamma - 1.0) * self.r_gas * self.temperature_k)
                     * (pr.powf(2.0 / gamma) - pr.powf((gamma + 1.0) / gamma)))
-                    .max(0.0)
-                    .sqrt()
+                .max(0.0)
+                .sqrt()
             };
             sign * orifice_cd_a_m2 * flux
         };

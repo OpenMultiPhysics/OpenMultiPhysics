@@ -600,6 +600,10 @@ const char* omp_chrono_version(void) {
     return CHRONO_VERSION;
 }
 
+int omp_bridge_abi_version(void) {
+    return OMP_BRIDGE_ABI_VERSION;
+}
+
 void omp_set_gravity(OmpSys* s, const double g[3]) {
     if (!s || !g)
         return;

@@ -219,10 +219,7 @@ pub fn hertz_max_pressure_pa(spec: &WecContactSpec, q_n: f64) -> f64 {
 
 /// Integrates the Kruhöffer–Loos WEC frictional energy density $E_f = \int \mu \, p_{\text{Hertz}}(t) |v_{\text{slip}}(t)|\, dt$
 /// over a time-series of `(time_s, radial_load_n, slip_velocity_mps, shaft_rpm)` samples (e.g. a grid-fault LVRT reversal).
-pub fn simulate_wec_transient(
-    spec: &WecContactSpec,
-    history: &[(f64, f64, f64, f64)],
-) -> (Vec<WecSample>, WecSummary) {
+pub fn simulate_wec_transient(spec: &WecContactSpec, history: &[(f64, f64, f64, f64)]) -> (Vec<WecSample>, WecSummary) {
     let mut samples = Vec::with_capacity(history.len());
     let mut e_cum = 0.0_f64;
     let mut peak_p = 0.0_f64;
@@ -303,9 +300,7 @@ mod tests {
         assert!((integ - sigma * sigma).abs() / (sigma * sigma) < 2e-3);
 
         let spec = WecContactSpec::default();
-        let hist: Vec<_> = (0..=100)
-            .map(|k| (k as f64 * 0.01, 50_000.0, 0.5, 1500.0))
-            .collect();
+        let hist: Vec<_> = (0..=100).map(|k| (k as f64 * 0.01, 50_000.0, 0.5, 1500.0)).collect();
         let (_, sum) = simulate_wec_transient(&spec, &hist);
         let exact = spec.friction_coeff * sum.peak_hertz_pressure_pa * 0.5 * 1.0;
         assert!((sum.total_frictional_energy_density_j_m2 - exact).abs() / exact < 1e-12);

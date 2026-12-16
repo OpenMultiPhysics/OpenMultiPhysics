@@ -1,9 +1,9 @@
 //! Evaluation of the life monitor components (`ctl_life_*`) on the result channels of a finished run,
 //! and the channel-level post-processing API ([`analyze_stress_channel`]).
 
-use crate::assemble::P;
+use super::{LifeBatteryParams, LifeBearingParams, LifeSolderParams};
 use crate::life::alt;
-use crate::life::battery::{self, FadeParams, FadeState, NmcFadeState, BATTERY_CHEMISTRIES};
+use crate::life::battery::{self, BATTERY_CHEMISTRIES, FadeParams, FadeState, NmcFadeState};
 use crate::life::bearing::{self, BearingKind};
 use crate::life::capacitor;
 use crate::life::domains;
@@ -11,17 +11,16 @@ use crate::life::mission;
 use crate::life::power_module::{self, cycle_rms_current};
 use crate::life::presets::{resolve_aging_preset, resolve_sn_preset};
 use crate::life::project::{
-    emit_projection, project_from_life_h, project_life, project_startup_steady, select_window,
-    ProjectionSpec,
+    ProjectionSpec, emit_projection, project_from_life_h, project_life, project_startup_steady, select_window,
 };
 use crate::life::rainflow::{self, Cycle, TimedCycle};
 use crate::life::semiconductor;
 use crate::life::sn::{BelowLimit, LcfMeanCorr, MeanStress, SnCurve, StrainLife};
 use crate::life::spectral::{self, Steinberg};
-use crate::life::thermal::{
-    self, Bayerer, Darveaux, Engelmaier, InsulationClass, Lesit, NorrisLandzberg, SolderRef,
-};
-use crate::run::{CaseResult, ChannelMeta};
+use crate::life::thermal::{self, Bayerer, Darveaux, Engelmaier, InsulationClass, Lesit, NorrisLandzberg, SolderRef};
+use crate::params::P;
+use crate::result::ChannelMeta;
+use crate::run::CaseResult;
 
 pub const SN_SOURCES: &[&str] = &["Basquin (σf', b)", "Two points (S1 at N1, S2 at N2)", "Material (E1 library)"];
 pub const MEAN_RULES: &[&str] = &["None", "Goodman", "Gerber", "Soderberg", "Morrow", "Walker"];
@@ -43,12 +42,8 @@ pub const SOLDER_PRESETS: &[&str] = &[
     "Engelmaier (shear strain)",
     "Darveaux (strain energy ΔW)",
 ];
-pub const WIRE_MODELS: &[&str] = &[
-    "LESIT (Coffin-Manson-Arrhenius)",
-    "Bayerer (CIPS 2008)",
-    "SiC MOSFET (Al wire)",
-    "Cu wire / Ag sinter",
-];
+pub const WIRE_MODELS: &[&str] =
+    &["LESIT (Coffin-Manson-Arrhenius)", "Bayerer (CIPS 2008)", "SiC MOSFET (Al wire)", "Cu wire / Ag sinter"];
 pub const AGING_MODELS: &[&str] = &[
     "Arrhenius (insulation)",
     "10 K rule",
@@ -101,24 +96,37 @@ pub fn find_channel<'a>(res: &'a CaseResult, spec: &str) -> Result<(usize, &'a C
     };
     if let Some((c, n)) = pair {
         let (c, n) = (c.trim(), n.trim());
-        let of_comp: Vec<usize> = (0..res.channels.len()).filter(|&i| res.channels[i].comp.trim().eq_ignore_ascii_case(c)).collect();
+        let of_comp: Vec<usize> =
+            (0..res.channels.len()).filter(|&i| res.channels[i].comp.trim().eq_ignore_ascii_case(c)).collect();
         if let Some(&i) = of_comp.iter().find(|&&i| res.channels[i].name.trim().eq_ignore_ascii_case(n)) {
             return hit(i);
         }
         let nl = n.to_lowercase();
-        let part: Vec<usize> = of_comp.iter().copied().filter(|&i| res.channels[i].name.to_lowercase().starts_with(&nl)).collect();
-        let part = if part.len() == 1 { part } else { of_comp.iter().copied().filter(|&i| res.channels[i].name.to_lowercase().contains(&nl)).collect() };
+        let part: Vec<usize> =
+            of_comp.iter().copied().filter(|&i| res.channels[i].name.to_lowercase().starts_with(&nl)).collect();
+        let part = if part.len() == 1 {
+            part
+        } else {
+            of_comp.iter().copied().filter(|&i| res.channels[i].name.to_lowercase().contains(&nl)).collect()
+        };
         if part.len() == 1 {
             return hit(part[0]);
         }
         let names: Vec<String> = of_comp.iter().map(|&i| res.channels[i].name.clone()).collect();
-        return Err(if of_comp.is_empty() { format!("no component '{c}' among the result channels") } else { format!("channel '{n}' of '{c}' not found or ambiguous (channels: {})", names.join(", ")) });
+        return Err(if of_comp.is_empty() {
+            format!("no component '{c}' among the result channels")
+        } else {
+            format!("channel '{n}' of '{c}' not found or ambiguous (channels: {})", names.join(", "))
+        });
     }
-    let all: Vec<usize> = (0..res.channels.len()).filter(|&i| res.channels[i].name.eq_ignore_ascii_case(spec)).collect();
+    let all: Vec<usize> =
+        (0..res.channels.len()).filter(|&i| res.channels[i].name.eq_ignore_ascii_case(spec)).collect();
     if all.len() == 1 {
         return hit(all[0]);
     }
-    if let Some(i) = (0..res.channels.len()).find(|&i| format!("{}.{}", res.channels[i].comp, res.channels[i].name).eq_ignore_ascii_case(spec)) {
+    if let Some(i) = (0..res.channels.len())
+        .find(|&i| format!("{}.{}", res.channels[i].comp, res.channels[i].name).eq_ignore_ascii_case(spec))
+    {
         return hit(i);
     }
     Err(format!("channel '{spec}' not found or ambiguous: write 'Component | channel'"))
@@ -213,7 +221,8 @@ pub fn sn_curve(p: &P) -> Result<(SnCurve, String), String> {
         c
     } else if src == SN_SOURCES[2] {
         let id = p.text("material");
-        let m = p.project.material(id.trim()).ok_or_else(|| format!("material '{}' not found (E1 library)", id.trim()))?;
+        let m =
+            p.project.material(id.trim()).ok_or_else(|| format!("material '{}' not found (E1 library)", id.trim()))?;
         let (c, n) = SnCurve::from_material(&m)?;
         note = n;
         c
@@ -251,7 +260,12 @@ pub fn sn_curve(p: &P) -> Result<(SnCurve, String), String> {
         "Walker" => MeanStress::Walker(p.num("walker_gamma")?.clamp(0.0, 1.0)),
         _ => MeanStress::None,
     };
-    c.k_marin = ["k_surface", "k_size", "k_load", "k_temp", "k_rel", "k_misc"].iter().map(|k| p.num(k)).collect::<Result<Vec<f64>, String>>()?.iter().product();
+    c.k_marin = ["k_surface", "k_size", "k_load", "k_temp", "k_rel", "k_misc"]
+        .iter()
+        .map(|k| p.num(k))
+        .collect::<Result<Vec<f64>, String>>()?
+        .iter()
+        .product();
     if !(c.k_marin > 0.0) {
         return Err("the Marin factors must be positive".into());
     }
@@ -293,11 +307,7 @@ fn analyze_stress_with_spec(
     let span = t[n - 1] - t[0];
     let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: win.start, ..Default::default() };
     if method == METHODS[0] {
-        let cycles = if win.periodic {
-            rainflow::rainflow_periodic(y, a.gate)
-        } else {
-            rainflow::rainflow(y, a.gate)
-        };
+        let cycles = if win.periodic { rainflow::rainflow_periodic(y, a.gate) } else { rainflow::rainflow(y, a.gate) };
         let d = a.curve.miner(&cycles);
         let c_tot = rainflow::total_count(&cycles);
         r.hist = cycle_history(n, &cycles, |c| a.curve.damage_of(c));
@@ -313,7 +323,9 @@ fn analyze_stress_with_spec(
         let rmax = cycles.iter().map(|c| c.range).fold(0.0, f64::max);
         r.m("max stress range", rmax, "Pa");
         r.m("max stress amplitude", 0.5 * rmax, "Pa");
-        if let Some(big) = cycles.iter().max_by(|x, y| x.range.partial_cmp(&y.range).unwrap_or(std::cmp::Ordering::Equal)) {
+        if let Some(big) =
+            cycles.iter().max_by(|x, y| x.range.partial_cmp(&y.range).unwrap_or(std::cmp::Ordering::Equal))
+        {
             let nf = a.curve.life(big.amplitude(), big.mean);
             r.m("cycles to failure at the largest cycle", nf, "-");
         }
@@ -323,7 +335,10 @@ fn analyze_stress_with_spec(
     let dt = span / (n - 1) as f64;
     let max_dev = t.windows(2).map(|w| ((w[1] - w[0]) - dt).abs()).fold(0.0, f64::max);
     if max_dev > 0.01 * dt {
-        r.note = format!("sampling is not uniform (deviation {:.1} %); the PSD assumes the mean step {dt:.3e} s", 100.0 * max_dev / dt);
+        r.note = format!(
+            "sampling is not uniform (deviation {:.1} %); the PSD assumes the mean step {dt:.3e} s",
+            100.0 * max_dev / dt
+        );
     }
     let psd = spectral::welch_psd(y, dt, a.nseg)?;
     let m = spectral::psd_moments(&psd.f, &psd.g, a.f_min, a.f_max);
@@ -408,24 +423,44 @@ fn fatigue(p: &P, res: &CaseResult) -> Result<Report, String> {
             mean: lcf_mean,
         };
         if let Some(ref up) = user_sn {
-            if up.sf > 0.0 { sl.sf = up.sf; }
-            if up.b < 0.0 { sl.b = up.b; }
-            if let Some(v) = up.e_mod { if v > 0.0 { sl.e_mod = v; } }
-            if let Some(v) = up.ef { if v > 0.0 { sl.ef = v; } }
-            if let Some(v) = up.c_exp { if v < 0.0 { sl.c = v; } }
-            if let Some(v) = up.k_prime { if v > 0.0 { sl.k_prime = v; } }
-            if let Some(v) = up.n_prime { if v > 0.0 { sl.n_prime = v; } }
+            if up.sf > 0.0 {
+                sl.sf = up.sf;
+            }
+            if up.b < 0.0 {
+                sl.b = up.b;
+            }
+            if let Some(v) = up.e_mod {
+                if v > 0.0 {
+                    sl.e_mod = v;
+                }
+            }
+            if let Some(v) = up.ef {
+                if v > 0.0 {
+                    sl.ef = v;
+                }
+            }
+            if let Some(v) = up.c_exp {
+                if v < 0.0 {
+                    sl.c = v;
+                }
+            }
+            if let Some(v) = up.k_prime {
+                if v > 0.0 {
+                    sl.k_prime = v;
+                }
+            }
+            if let Some(v) = up.n_prime {
+                if v > 0.0 {
+                    sl.n_prime = v;
+                }
+            }
         }
         let gate = p.num("gate")?.max(0.0);
         let win = select_window(&t_all, &spec);
         let t = &t_all[win.start..win.end];
         let s = &s_all[win.start..win.end];
         let span = t[t.len() - 1] - t[0];
-        let cycles = if win.periodic {
-            rainflow::rainflow_periodic(s, gate)
-        } else {
-            rainflow::rainflow(s, gate)
-        };
+        let cycles = if win.periodic { rainflow::rainflow_periodic(s, gate) } else { rainflow::rainflow(s, gate) };
         let d = sl.miner(&cycles);
         let c_tot = rainflow::total_count(&cycles);
         let mut r = Report {
@@ -449,7 +484,9 @@ fn fatigue(p: &P, res: &CaseResult) -> Result<Report, String> {
         r.m("max stress range", rmax, "Pa");
         r.m("max local notch stress amplitude", sig_loc, "Pa");
         r.m("max local notch strain amplitude", eps_loc, "-");
-        if let Some(big) = cycles.iter().max_by(|x, y| x.range.partial_cmp(&y.range).unwrap_or(std::cmp::Ordering::Equal)) {
+        if let Some(big) =
+            cycles.iter().max_by(|x, y| x.range.partial_cmp(&y.range).unwrap_or(std::cmp::Ordering::Equal))
+        {
             r.m("cycles to failure at the largest cycle", sl.life(big.amplitude(), big.mean), "-");
         }
         r.note = format!(
@@ -478,59 +515,54 @@ fn fatigue(p: &P, res: &CaseResult) -> Result<Report, String> {
 // ------------------------------------------------------------------ thermal cycling
 
 fn solder(p: &P, res: &CaseResult) -> Result<Report, String> {
-    let (_, meta, vals) = find_channel(res, &p.text("meas"))?;
-    let (off, t_all, y) = series(&res.time, vals, p.num("t_skip")?)?;
-    let tk_all = to_kelvin(&y, &meta.unit, &p.choice("t_unit"));
+    let sp = LifeSolderParams::try_read(p)?;
+    let (_, meta, vals) = find_channel(res, &sp.meas)?;
+    let (off, t_all, y) = series(&res.time, vals, sp.t_skip)?;
+    let tk_all = to_kelvin(&y, &meta.unit, &sp.t_unit);
     let spec = ProjectionSpec::from_p(p, 3.5, 0.50);
     let win = select_window(&t_all, &spec);
     let t = &t_all[win.start..win.end];
     let tk = &tk_all[win.start..win.end];
     let span = t[t.len() - 1] - t[0];
 
-    let preset = p.choice("preset");
+    let preset = sp.preset;
     let nl = if preset == SOLDER_PRESETS[1] {
         NorrisLandzberg::SNPB
     } else if preset == SOLDER_PRESETS[2] {
         NorrisLandzberg::SAC
     } else if preset == SOLDER_PRESETS[3] {
-        NorrisLandzberg { n_exp: p.num("n_exp")?, f_exp: p.num("f_exp")?, ea_k: p.num("ea_k")? }
+        NorrisLandzberg { n_exp: sp.n_exp, f_exp: sp.f_exp, ea_k: sp.ea_k }
     } else {
-        NorrisLandzberg::coffin_manson(p.num("n_exp")?)
+        NorrisLandzberg::coffin_manson(sp.n_exp)
     };
-    let sref = SolderRef { n_ref: p.num("n_ref")?, dt_ref: p.num("dt_ref")?, f_ref: p.num("f_ref")?, tmax_ref: p.num("tmax_ref")? };
+    let sref = SolderRef { n_ref: sp.n_ref, dt_ref: sp.dt_ref, f_ref: sp.f_ref, tmax_ref: sp.tmax_ref };
     let is_engelmaier = preset == SOLDER_PRESETS[4];
     let is_darveaux = preset == SOLDER_PRESETS[5];
-    if !is_engelmaier && !is_darveaux && !(sref.n_ref > 0.0 && sref.dt_ref > 0.0 && sref.f_ref > 0.0 && sref.tmax_ref > 0.0) {
+    if !is_engelmaier
+        && !is_darveaux
+        && !(sref.n_ref > 0.0 && sref.dt_ref > 0.0 && sref.f_ref > 0.0 && sref.tmax_ref > 0.0)
+    {
         return Err("the reference life needs n_ref, ΔT_ref, f_ref and Tmax_ref > 0".into());
     }
 
-    let dnp_m = p.get_opt("dnp_mm").and_then(|_| p.num("dnp_mm").ok()).unwrap_or(5.0) * 1e-3;
-    let d_cte = p.get_opt("delta_cte_ppm").and_then(|_| p.num("delta_cte_ppm").ok()).unwrap_or(13.0) * 1e-6;
-    let thick_m = p.get_opt("solder_thick_mm").and_then(|_| p.num("solder_thick_mm").ok()).unwrap_or(0.1) * 1e-3;
-    let crack_mm = p.get_opt("crack_len_mm").and_then(|_| p.num("crack_len_mm").ok()).unwrap_or(2.0);
-    let eng = Engelmaier {
-        dnp_m,
-        delta_cte: d_cte,
-        thickness_m: thick_m,
-        f_factor: p.get_opt("eng_f").and_then(|_| p.num("eng_f").ok()).unwrap_or(1.0),
-        eps_f: p.get_opt("eng_eps_f").and_then(|_| p.num("eng_eps_f").ok()).unwrap_or(0.325),
-    };
+    let dnp_m = sp.dnp_mm * 1e-3;
+    let d_cte = sp.delta_cte_ppm * 1e-6;
+    let thick_m = sp.solder_thick_mm * 1e-3;
+    let crack_mm = sp.crack_len_mm;
+    let eng = Engelmaier { dnp_m, delta_cte: d_cte, thickness_m: thick_m, f_factor: sp.eng_f, eps_f: sp.eng_eps_f };
     let darv = Darveaux::sac305(dnp_m, d_cte, thick_m, crack_mm);
 
-    let gate = p.num("gate")?.max(0.0);
-    let cycles: Vec<Cycle> = if win.periodic {
-        rainflow::rainflow_periodic(tk, gate)
-    } else {
-        rainflow::rainflow(tk, gate)
-    }
-    .into_iter()
-    .filter(|c| c.range > gate)
-    .collect();
+    let gate = sp.gate.max(0.0);
+    let cycles: Vec<Cycle> =
+        if win.periodic { rainflow::rainflow_periodic(tk, gate) } else { rainflow::rainflow(tk, gate) }
+            .into_iter()
+            .filter(|c| c.range > gate)
+            .collect();
     let total = rainflow::total_count(&cycles);
 
     // Explicit mission_cycles_per_day overrides cycles_per_day; both override run-inferred rate.
-    let f_mission = p.get_opt("mission_cycles_per_day").and_then(|_| p.num("mission_cycles_per_day").ok()).unwrap_or(0.0);
-    let f_set = p.num("cycles_per_day")?;
+    let f_mission = sp.mission_cycles_per_day;
+    let f_set = sp.cycles_per_day;
     let mut short_run_warn = "";
     let f_cyc = if f_mission > 0.0 {
         f_mission
@@ -559,10 +591,12 @@ fn solder(p: &P, res: &CaseResult) -> Result<Report, String> {
         if n.is_finite() && n > 0.0 { c.count / n } else { 0.0 }
     };
     let d: f64 = cycles.iter().map(&dmg).sum();
-    let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
+    let mut r =
+        Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
     r.hist = cycle_history(t.len(), &cycles, &dmg);
     if let Some(split) = win.startup_split {
-        let cyc0: Vec<Cycle> = rainflow::rainflow(&tk_all[..=split], gate).into_iter().filter(|c| c.range > gate).collect();
+        let cyc0: Vec<Cycle> =
+            rainflow::rainflow(&tk_all[..=split], gate).into_iter().filter(|c| c.range > gate).collect();
         let d0: f64 = cyc0.iter().map(&dmg).sum();
         let proj = project_startup_steady(d0, d, span, if total > 0.0 { Some(total) } else { None }, &spec);
         emit_projection(&mut r, &proj, span, true);
@@ -670,10 +704,14 @@ fn bondwire(p: &P, res: &CaseResult) -> Result<Report, String> {
     };
     let d: f64 = cycles.iter().map(|c| dmg(c, i_win)).sum();
     let total = rainflow::total_timed_count(&cycles);
-    let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
+    let mut r =
+        Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
     r.hist = timed_cycle_history(t.len(), &cycles, |c| dmg(c, i_win));
     if let Some(split) = win.startup_split {
-        let cyc0: Vec<TimedCycle> = rainflow::rainflow_timed(&t_all[..=split], &tk_all[..=split], gate).into_iter().filter(|c| c.range > gate).collect();
+        let cyc0: Vec<TimedCycle> = rainflow::rainflow_timed(&t_all[..=split], &tk_all[..=split], gate)
+            .into_iter()
+            .filter(|c| c.range > gate)
+            .collect();
         let i_st = i_all.as_deref().map(|v| &v[..=split]);
         let d0: f64 = cyc0.iter().map(|c| dmg(c, i_st)).sum();
         let proj = project_startup_steady(d0, d, span, if total > 0.0 { Some(total) } else { None }, &spec);
@@ -719,11 +757,17 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
     let (mut ea, mut dbl) = (p.num("ea_ev")?, p.num("doubling")?);
     let mut v_exp_override: Option<f64> = None;
     if let Some(ref ua) = user_age {
-        if ua.l_ref_h > 0.0 { l_ref_h = ua.l_ref_h; }
+        if ua.l_ref_h > 0.0 {
+            l_ref_h = ua.l_ref_h;
+        }
         t_ref = ua.t_ref_c + 273.15;
         ea = ua.ea_ev;
-        if ua.doubling_k > 0.0 { dbl = ua.doubling_k; }
-        if ua.v_exp != 0.0 { v_exp_override = Some(ua.v_exp); }
+        if ua.doubling_k > 0.0 {
+            dbl = ua.doubling_k;
+        }
+        if ua.v_exp != 0.0 {
+            v_exp_override = Some(ua.v_exp);
+        }
     }
     if !(l_ref_h > 0.0) && model != AGING_MODELS[4] && model != AGING_MODELS[6] {
         return Err("the reference life must be positive".into());
@@ -737,15 +781,26 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let e_ratio = p.num("v_ratio")?;
         let n_e0 = p.num("v_exp")?;
         let b_t = p.num("simoni_bt")?;
-        let life_s = |tt: f64| 3600.0 * thermal::simoni_electro_thermal_life(l_ref_h, t_class_k, tt, ea, e_ratio, n_e0, b_t);
+        let life_s =
+            |tt: f64| 3600.0 * thermal::simoni_electro_thermal_life(l_ref_h, t_class_k, tt, ea, e_ratio, n_e0, b_t);
         let (d, hist) = thermal::aging_damage(t, tk, life_s);
-        let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, hist, ..Default::default() };
+        let mut r = Report {
+            hist_name: "damage".into(),
+            hist_unit: "-".into(),
+            offset: off + win.start,
+            hist,
+            ..Default::default()
+        };
         life_metrics(&mut r, d, span, None, &spec);
         if span > 0.0 {
             r.m("mean aging acceleration", d * l_ref_h * 3600.0 / span, "-");
         }
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
-        r.note = format!("{}: T_class = {:.0} °C, Ea = {ea:.2} eV, E/E_ref = {e_ratio:.2}", p.choice("insul_class"), t_class_k - 273.15);
+        r.note = format!(
+            "{}: T_class = {:.0} °C, Ea = {ea:.2} eV, E/E_ref = {e_ratio:.2}",
+            p.choice("insul_class"),
+            t_class_k - 273.15
+        );
         return Ok(r);
     }
 
@@ -755,7 +810,13 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let dp_eol = p.num("dp_eol")?.max(50.0);
         let a_dp = p.num("dp_a_per_h")?;
         let (d, final_dp, hist) = thermal::cellulose_dp_damage(t, tk, dp0, dp_eol, a_dp, ea);
-        let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, hist, ..Default::default() };
+        let mut r = Report {
+            hist_name: "damage".into(),
+            hist_unit: "-".into(),
+            offset: off + win.start,
+            hist,
+            ..Default::default()
+        };
         life_metrics(&mut r, d, span, None, &spec);
         r.m("final cellulose DP", final_dp, "-");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
@@ -769,7 +830,13 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let life_s = |tt: f64| 3600.0 * thermal::arrhenius_life(l_ref_h, t_ref, tt, ea);
         let (d, hist) = thermal::aging_damage(t, tk, life_s);
         let cs_end = thermal::elastomer_compression_set(d, cs_eol);
-        let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, hist, ..Default::default() };
+        let mut r = Report {
+            hist_name: "damage".into(),
+            hist_unit: "-".into(),
+            offset: off + win.start,
+            hist,
+            ..Default::default()
+        };
         life_metrics(&mut r, d, span, None, &spec);
         r.m("compression set", cs_end * 100.0, "%");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
@@ -783,7 +850,13 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let x_lim = p.num("ox_xlim_m")?;
         let kp_ref = p.num("ox_kp_ref")?;
         let (d, final_x, hist) = thermal::parabolic_oxidation(t, tk, x0, x_lim, kp_ref, t_ref, ea);
-        let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, hist, ..Default::default() };
+        let mut r = Report {
+            hist_name: "damage".into(),
+            hist_unit: "-".into(),
+            offset: off + win.start,
+            hist,
+            ..Default::default()
+        };
         life_metrics(&mut r, d, span, None, &spec);
         r.m("oxide scale thickness", final_x, "m");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
@@ -797,11 +870,21 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let life_s = |tt: f64| 3600.0 * thermal::arrhenius_life(l_ref_h, t_ref, tt, ea);
         let (d, hist) = thermal::aging_damage(t, tk, life_s);
         let maint = thermal::led_lumen_maintenance(d, lumen_eol);
-        let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, hist, ..Default::default() };
+        let mut r = Report {
+            hist_name: "damage".into(),
+            hist_unit: "-".into(),
+            offset: off + win.start,
+            hist,
+            ..Default::default()
+        };
         life_metrics(&mut r, d, span, None, &spec);
         r.m("lumen maintenance", maint * 100.0, "%");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
-        r.note = format!("LED lumen decay (L{:.0}): L_ref = {l_ref_h:.0} h at {:.0} °C, Ea = {ea:.2} eV", 100.0 * lumen_eol, t_ref - 273.15);
+        r.note = format!(
+            "LED lumen decay (L{:.0}): L_ref = {l_ref_h:.0} h at {:.0} °C, Ea = {ea:.2} eV",
+            100.0 * lumen_eol,
+            t_ref - 273.15
+        );
         return Ok(r);
     }
 
@@ -825,7 +908,13 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
             }
     };
     let (d, hist) = thermal::aging_damage(t, tk, life_s);
-    let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, hist, ..Default::default() };
+    let mut r = Report {
+        hist_name: "damage".into(),
+        hist_unit: "-".into(),
+        offset: off + win.start,
+        hist,
+        ..Default::default()
+    };
     life_metrics(&mut r, d, span, None, &spec);
     if span > 0.0 {
         r.m("mean aging acceleration", d * l_ref_h * 3600.0 / span, "-");
@@ -838,29 +927,31 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
 // ------------------------------------------------------------------ bearing
 
 fn bearing_life(p: &P, res: &CaseResult) -> Result<Report, String> {
-    let (_, _, lv) = find_channel(res, &p.text("meas"))?;
-    let (off, t_all, yl) = series(&res.time, lv, p.num("t_skip")?)?;
+    let bp = LifeBearingParams::try_read(p)?;
+    let (_, _, lv) = find_channel(res, &bp.meas)?;
+    let (off, t_all, yl) = series(&res.time, lv, bp.t_skip)?;
     let n_all = t_all.len();
-    let (sc, of) = (p.num("scale")?, p.num("offset")?);
+    let (sc, of) = (bp.scale, bp.offset);
     let fr_all: Vec<f64> = yl.iter().map(|v| v * sc + of).collect();
-    let ax_q = p.text("ax_meas");
+    let ax_q = bp.ax_meas;
     let fa_all: Vec<f64> = if ax_q.trim().is_empty() {
         vec![0.0; n_all]
     } else {
         let (_, _, av) = find_channel(res, &ax_q)?;
-        let (_, _, ya) = series(&res.time, av, p.num("t_skip")?)?;
-        let k = p.num("ax_scale")?;
+        let (_, _, ya) = series(&res.time, av, bp.t_skip)?;
+        let k = bp.ax_scale;
         ya.iter().map(|v| v * k).collect()
     };
-    let (x, y) = (p.num("x_fac")?, p.num("y_fac")?);
-    let load_all: Vec<f64> = (0..n_all).map(|i| bearing::equivalent_load(fr_all[i], fa_all.get(i).copied().unwrap_or(0.0), x, y)).collect();
-    let sp_q = p.text("speed_meas");
+    let (x, y) = (bp.x_fac, bp.y_fac);
+    let load_all: Vec<f64> =
+        (0..n_all).map(|i| bearing::equivalent_load(fr_all[i], fa_all.get(i).copied().unwrap_or(0.0), x, y)).collect();
+    let sp_q = bp.speed_meas;
     let rpm_all: Vec<f64> = if sp_q.trim().is_empty() {
-        vec![p.num("rpm")?; n_all]
+        vec![bp.rpm; n_all]
     } else {
         let (_, _, sv) = find_channel(res, &sp_q)?;
-        let (_, _, ys) = series(&res.time, sv, p.num("t_skip")?)?;
-        let k = p.num("speed_scale")?;
+        let (_, _, ys) = series(&res.time, sv, bp.t_skip)?;
+        let k = bp.speed_scale;
         ys.iter().map(|v| v * k).collect()
     };
 
@@ -871,8 +962,8 @@ fn bearing_life(p: &P, res: &CaseResult) -> Result<Report, String> {
     let rpm = &rpm_all[win.start..win.end];
     let n = t.len();
 
-    let kind = if p.choice("type") == BEARING_KINDS[1] { BearingKind::Roller } else { BearingKind::Ball };
-    let c = p.num("c_dyn")?;
+    let kind = if bp.bearing_type == BEARING_KINDS[1] { BearingKind::Roller } else { BearingKind::Ball };
+    let c = bp.c_dyn;
     if !(c > 0.0) {
         return Err("the basic dynamic load rating C must be positive".into());
     }
@@ -881,17 +972,18 @@ fn bearing_life(p: &P, res: &CaseResult) -> Result<Report, String> {
         return Err("no load or no rotation in the run: the bearing life is unlimited".into());
     }
     let l10 = bearing::l10_mrev(c, pm, kind);
-    let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
+    let mut r =
+        Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
     r.m("equivalent load", pm, "N");
     r.m("mean speed", nm, "rpm");
     r.m("revolutions in the run", revs, "-");
     r.m("L10", l10, "Mrev");
     r.m("L10h", bearing::mrev_to_hours(l10, nm), "h");
     let mut factor = 1.0;
-    if p.choice("life_mod") == LIFE_MODS[1] {
-        let a1_user = p.num("a1_user")?;
-        let a1 = if a1_user > 0.0 { a1_user } else { bearing::a1_weibull(p.num("reliability")?, p.num("weibull_e")?) };
-        let a_life = p.num("a_life")?;
+    if bp.life_mod == LIFE_MODS[1] {
+        let a1_user = bp.a1_user;
+        let a1 = if a1_user > 0.0 { a1_user } else { bearing::a1_weibull(bp.reliability, bp.weibull_e) };
+        let a_life = bp.a_life;
         if !(a_life > 0.0) {
             return Err("the life modification factor a_life must be positive".into());
         }
@@ -920,23 +1012,24 @@ fn bearing_life(p: &P, res: &CaseResult) -> Result<Report, String> {
 // ------------------------------------------------------------------ battery
 
 fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
-    let (_, _, iv) = find_channel(res, &p.text("meas"))?;
-    let (off, t_all, i_all) = series(&res.time, iv, p.num("t_skip")?)?;
+    let bp = LifeBatteryParams::try_read(p)?;
+    let (_, _, iv) = find_channel(res, &bp.meas)?;
+    let (off, t_all, i_all) = series(&res.time, iv, bp.t_skip)?;
     let n_all = t_all.len();
-    let t_unit = p.choice("t_unit");
-    let t_q = p.text("t_meas");
+    let t_unit = bp.t_unit;
+    let t_q = bp.t_meas;
     let tk_all: Vec<f64> = if t_q.trim().is_empty() {
-        vec![p.num("t_cell")? + 273.15; n_all]
+        vec![bp.t_cell + 273.15; n_all]
     } else {
         let (_, m, tv) = find_channel(res, &t_q)?;
-        let (_, _, y) = series(&res.time, tv, p.num("t_skip")?)?;
+        let (_, _, y) = series(&res.time, tv, bp.t_skip)?;
         to_kelvin(&y, &m.unit, &t_unit)
     };
-    let v_q = p.text("v_meas");
+    let v_q = bp.v_meas;
     let vv_all: Vec<f64> = if v_q.trim().is_empty() {
-        vec![p.num("v_cal")?; n_all]
+        vec![bp.v_cal; n_all]
     } else {
-        let (_, _, y) = series(&res.time, find_channel(res, &v_q)?.2, p.num("t_skip")?)?;
+        let (_, _, y) = series(&res.time, find_channel(res, &v_q)?.2, bp.t_skip)?;
         y
     };
 
@@ -948,16 +1041,16 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
     let vv = &vv_all[win.start..win.end];
     let n = t.len();
 
-    let mut fp = FadeParams::new(p.num("cap_ah")?);
+    let mut fp = FadeParams::new(bp.cap_ah);
     if !(fp.cap_ah > 0.0) {
         return Err("the nominal capacity must be positive".into());
     }
-    fp.cycle_scale = p.num("cycle_scale")?;
-    fp.cal_scale = p.num("cal_scale")?;
-    fp.calendar = p.boolean("calendar");
-    let eol = p.num("eol")?;
-    let chem = p.get_opt("chemistry").map(|_| p.choice("chemistry")).unwrap_or_else(|| BATTERY_CHEMISTRIES[0].into());
-    let soc0 = p.get_opt("soc0").and_then(|_| p.num("soc0").ok()).unwrap_or(0.8);
+    fp.cycle_scale = bp.cycle_scale;
+    fp.cal_scale = bp.cal_scale;
+    fp.calendar = bp.calendar;
+    let eol = bp.eol;
+    let chem = bp.chemistry;
+    let soc0 = bp.soc0;
     let (mean_dod, soc_cycles, soc_span) = battery::rainflow_soc_dod(t, i_a, fp.cap_ah, soc0);
     let (plating_risk, plating_time_s) = battery::li_plating_risk(t, i_a, tk, fp.cap_ah);
 
@@ -972,7 +1065,13 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
             st.step(&fp, mid(i_a), mid(tk), mid(vv), mean_dod, t[k] - t[k - 1]);
             hist[k] = st.loss();
         }
-        let mut r = Report { hist_name: "capacity loss".into(), hist_unit: "%".into(), offset: off + win.start, hist, ..Default::default() };
+        let mut r = Report {
+            hist_name: "capacity loss".into(),
+            hist_unit: "%".into(),
+            offset: off + win.start,
+            hist,
+            ..Default::default()
+        };
         r.m("capacity loss", st.loss(), "%");
         r.m("cycle loss", st.q_cyc, "%");
         r.m("calendar loss", st.q_cal, "%");
@@ -989,7 +1088,14 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
             let life_h = rep * span / 3600.0;
             r.m("repeats to end of life", rep, "-");
             r.m("life", life_h, "h");
-            let proj = project_from_life_h(dmg, span, life_h, rep, if soc_cycles > 0.0 { Some(soc_cycles) } else { None }, &spec);
+            let proj = project_from_life_h(
+                dmg,
+                span,
+                life_h,
+                rep,
+                if soc_cycles > 0.0 { Some(soc_cycles) } else { None },
+                &spec,
+            );
             emit_projection(&mut r, &proj, span, false);
         }
         r.note = format!(
@@ -1009,7 +1115,13 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
         st.step(&fp, mid(i_a), mid(tk), mid(vv), t[k] - t[k - 1]);
         hist[k] = st.loss();
     }
-    let mut r = Report { hist_name: "capacity loss".into(), hist_unit: "%".into(), offset: off + win.start, hist, ..Default::default() };
+    let mut r = Report {
+        hist_name: "capacity loss".into(),
+        hist_unit: "%".into(),
+        offset: off + win.start,
+        hist,
+        ..Default::default()
+    };
     r.m("capacity loss", st.loss(), "%");
     r.m("cycle loss", st.q_cyc, "%");
     r.m("calendar loss", st.q_cal, "%");
@@ -1024,7 +1136,8 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
         let life_h = rep * span / 3600.0;
         r.m("repeats to end of life", rep, "-");
         r.m("life", life_h, "h");
-        let proj = project_from_life_h(dmg, span, life_h, rep, if soc_cycles > 0.0 { Some(soc_cycles) } else { None }, &spec);
+        let proj =
+            project_from_life_h(dmg, span, life_h, rep, if soc_cycles > 0.0 { Some(soc_cycles) } else { None }, &spec);
         emit_projection(&mut r, &proj, span, false);
     }
     r.note = format!("end of life at {eol} % capacity loss; the life repeats this run at constant conditions");
@@ -1056,7 +1169,15 @@ pub fn evaluate(p: &P, res: &CaseResult) -> Result<Report, String> {
 /// Post-processing API: fatigue damage of the stress channel `query` of a result by rainflow + the S-N
 /// curve `curve`, or by a spectral method (any of [`METHODS`]); `scale` and `offset` convert the channel
 /// to stress in Pa. Works on any result channel, with or without a monitor component in the model.
-pub fn analyze_stress_channel(res: &CaseResult, query: &str, scale: f64, offset: f64, method: &str, a: &StressAnalysis, t_skip: f64) -> Result<Report, String> {
+pub fn analyze_stress_channel(
+    res: &CaseResult,
+    query: &str,
+    scale: f64,
+    offset: f64,
+    method: &str,
+    a: &StressAnalysis,
+    t_skip: f64,
+) -> Result<Report, String> {
     let (_, _, vals) = find_channel(res, query)?;
     let (off, t, y) = series(&res.time, vals, t_skip)?;
     let s: Vec<f64> = y.iter().map(|v| v * scale + offset).collect();

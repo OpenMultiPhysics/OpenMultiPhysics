@@ -6,16 +6,14 @@
 //! - `weldment_butt_plate`: Parametric butt-welded plate pair specimen.
 
 use super::{
-    GAP, add_joint, box_mass, cyl_mass, expose_param, lin_motor, make_beveled_housing_part,
-    make_box_part, make_butt_weld_seam_part, make_fillet_weld_bead_part, make_hollow_pipe_part,
-    make_l_bracket_part, make_metadata, make_port, make_ribbed_pedestal_part,
-    make_robot_arm_link_part, make_signal, make_stepped_drum_part, make_torch_nozzle_part,
-    make_tslot_table_part, make_window_frame_part, param_range, place_part, resolve_preset_param,
-    ribbed_pedestal_mass, rot_motor, window_frame_mass,
+    GAP, add_joint, box_mass, cyl_mass, expose_param, lin_motor, make_beveled_housing_part, make_box_part,
+    make_butt_weld_seam_part, make_fillet_weld_bead_part, make_hollow_pipe_part, make_l_bracket_part, make_metadata,
+    make_port, make_ribbed_pedestal_part, make_robot_arm_link_part, make_signal, make_stepped_drum_part,
+    make_torch_nozzle_part, make_tslot_table_part, make_window_frame_part, param_range, place_part,
+    resolve_preset_param, ribbed_pedestal_mass, rot_motor, window_frame_mass,
 };
 use omp_cad::{
-    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind,
-    SimReadyMetadata, SizePreset,
+    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind, SimReadyMetadata, SizePreset,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -73,7 +71,15 @@ pub fn build_robotic_arc_welding_cell(
         &mut asm,
         "robot_track_bed",
         if track_l > 0.05 { "7th-Axis Linear Track Bed" } else { "Robot Floor Base" },
-        make_beveled_housing_part("weld_track_bed", "Robot Base / Track Bed", "steel_s355", base_w, base_l, base_h, 0.025),
+        make_beveled_housing_part(
+            "weld_track_bed",
+            "Robot Base / Track Bed",
+            "steel_s355",
+            base_w,
+            base_l,
+            base_h,
+            0.025,
+        ),
         [x_rob, 0.0, 0.5 * base_h],
         [0.0; 3],
         true,
@@ -207,16 +213,21 @@ pub fn build_robotic_arc_welding_cell(
         * omp_cad::material_density_kg_m3(Some("cu_c11000"));
 
     // Rotary weld positioner on +X side.
-    let x_pos = (x_w5 + 0.05)
-        .max(0.32 * reach)
-        .max(x_rob + 0.5 * base_w + 0.5 * tab_d + 0.12);
+    let x_pos = (x_w5 + 0.05).max(0.32 * reach).max(x_rob + 0.5 * base_w + 0.5 * tab_d + 0.12);
     let pos_base_h = 0.62;
     let pos_base_w = (tab_d * 0.68).max(0.38);
     place_part(
         &mut asm,
         "rotary_pos_base",
         "Rotary Positioner Pedestal",
-        make_ribbed_pedestal_part("weld_pos_base", "Positioner Pedestal", "steel_s355", pos_base_w, pos_base_w, pos_base_h),
+        make_ribbed_pedestal_part(
+            "weld_pos_base",
+            "Positioner Pedestal",
+            "steel_s355",
+            pos_base_w,
+            pos_base_w,
+            pos_base_h,
+        ),
         [x_pos, 0.0, 0.5 * pos_base_h],
         [0.0; 3],
         true,
@@ -257,7 +268,8 @@ pub fn build_robotic_arc_welding_cell(
         true,
         PhysicsRole::RigidBody,
     );
-    let fside = make_window_frame_part("weld_fence_side", "Side Safety Fence", "safety_mesh", 'x', ft, side_len, fh, frame_w);
+    let fside =
+        make_window_frame_part("weld_fence_side", "Side Safety Fence", "safety_mesh", 'x', ft, side_len, fh, frame_w);
     place_part(
         &mut asm,
         "fence_left",
@@ -290,7 +302,15 @@ pub fn build_robotic_arc_welding_cell(
         &mut asm,
         "control_cabinet",
         "Robot & Weld Power Control Cabinet",
-        make_beveled_housing_part("weld_cabinet", "Weld Cell Control Cabinet", "sheet_metal_enclosure", cab_w, cab_d, cab_h, 0.030),
+        make_beveled_housing_part(
+            "weld_cabinet",
+            "Weld Cell Control Cabinet",
+            "sheet_metal_enclosure",
+            cab_w,
+            cab_d,
+            cab_h,
+            0.030,
+        ),
         [x_cab, 0.40, 0.5 * cab_h],
         [0.0; 3],
         true,
@@ -306,7 +326,16 @@ pub fn build_robotic_arc_welding_cell(
         &mut asm,
         "fume_arm",
         "Overhead Fume Extraction Duct Arm",
-        make_hollow_pipe_part("weld_fume_arm", "Fume Extraction Arm", "al_6061_t6", [0.0, 1.0, 0.0], 0.80 * fume_r, fume_r, fume_l, 18),
+        make_hollow_pipe_part(
+            "weld_fume_arm",
+            "Fume Extraction Arm",
+            "al_6061_t6",
+            [0.0, 1.0, 0.0],
+            0.80 * fume_r,
+            fume_r,
+            fume_l,
+            18,
+        ),
         [x_pos, fy - 0.5 * fume_l, z_fume],
         [0.0; 3],
         false,
@@ -315,20 +344,137 @@ pub fn build_robotic_arc_welding_cell(
     mass_est += 0.36 * cyl_mass(fume_r, fume_l, "al_6061_t6");
 
     // Joints (6 arm + 1 positioner + 1 fume arm swivel + optional 7th linear track).
-    add_joint(&mut asm, "j1_turret", "Robot J1 Waist", JointKind::Revolute, Some("robot_carriage"), "arm_j1_base", [x_rob, 0.0, z_car + 0.5 * car_h], [0.0, 0.0, 1.0], Some([-2.97, 2.97]), rot_motor("Angle", 0.0), "kit:weld_j1");
-    add_joint(&mut asm, "j2_shoulder", "Robot J2 Shoulder", JointKind::Revolute, Some("arm_j1_base"), "arm_j2_upper", [x_rob, 0.0, z_j2_piv], [0.0, 1.0, 0.0], Some([-1.57, 2.00]), rot_motor("Angle", 0.0), "kit:weld_j2");
-    add_joint(&mut asm, "j3_elbow", "Robot J3 Elbow", JointKind::Revolute, Some("arm_j2_upper"), "arm_j3_forearm", [x_rob, 0.0, z_j3], [0.0, 1.0, 0.0], Some([-2.09, 1.75]), rot_motor("Angle", 0.0), "kit:weld_j3");
-    add_joint(&mut asm, "j4_roll", "Robot J4 Wrist Roll", JointKind::Revolute, Some("arm_j3_forearm"), "arm_j4_roll", [x_w4, 0.0, z_j3], [1.0, 0.0, 0.0], Some([-3.14, 3.14]), rot_motor("Angle", 0.0), "kit:weld_j4");
-    add_joint(&mut asm, "j5_pitch", "Robot J5 Wrist Pitch", JointKind::Revolute, Some("arm_j4_roll"), "arm_j5_pitch", [x_w5, 0.0, z_j3], [0.0, 1.0, 0.0], Some([-2.09, 2.09]), rot_motor("Angle", 0.0), "kit:weld_j5");
-    add_joint(&mut asm, "j6_torch", "Robot J6 Torch Spin", JointKind::Revolute, Some("arm_j5_pitch"), "gmaw_torch", [x_w5, 0.0, z_j3 - 0.5 * w5_s], [0.0, 0.0, 1.0], Some([-6.28, 6.28]), rot_motor("Angle", 0.0), "kit:weld_j6");
-    add_joint(&mut asm, "j_pos_rot", "Rotary Positioner Axis", JointKind::Revolute, Some("rotary_pos_base"), "rotary_pos_table", [x_pos, 0.0, pos_base_h], [0.0, 0.0, 1.0], None, rot_motor("Angle", 0.0), "kit:weld_pos_rot");
-    add_joint(&mut asm, "j_fume_swivel", "Fume Arm Swivel", JointKind::Revolute, Some("fence_rear"), "fume_arm", [x_pos, fy, z_fume], [0.0, 0.0, 1.0], Some([-1.20, 1.20]), None, "kit:weld_fume_swivel");
+    add_joint(
+        &mut asm,
+        "j1_turret",
+        "Robot J1 Waist",
+        JointKind::Revolute,
+        Some("robot_carriage"),
+        "arm_j1_base",
+        [x_rob, 0.0, z_car + 0.5 * car_h],
+        [0.0, 0.0, 1.0],
+        Some([-2.97, 2.97]),
+        rot_motor("Angle", 0.0),
+        "kit:weld_j1",
+    );
+    add_joint(
+        &mut asm,
+        "j2_shoulder",
+        "Robot J2 Shoulder",
+        JointKind::Revolute,
+        Some("arm_j1_base"),
+        "arm_j2_upper",
+        [x_rob, 0.0, z_j2_piv],
+        [0.0, 1.0, 0.0],
+        Some([-1.57, 2.00]),
+        rot_motor("Angle", 0.0),
+        "kit:weld_j2",
+    );
+    add_joint(
+        &mut asm,
+        "j3_elbow",
+        "Robot J3 Elbow",
+        JointKind::Revolute,
+        Some("arm_j2_upper"),
+        "arm_j3_forearm",
+        [x_rob, 0.0, z_j3],
+        [0.0, 1.0, 0.0],
+        Some([-2.09, 1.75]),
+        rot_motor("Angle", 0.0),
+        "kit:weld_j3",
+    );
+    add_joint(
+        &mut asm,
+        "j4_roll",
+        "Robot J4 Wrist Roll",
+        JointKind::Revolute,
+        Some("arm_j3_forearm"),
+        "arm_j4_roll",
+        [x_w4, 0.0, z_j3],
+        [1.0, 0.0, 0.0],
+        Some([-3.14, 3.14]),
+        rot_motor("Angle", 0.0),
+        "kit:weld_j4",
+    );
+    add_joint(
+        &mut asm,
+        "j5_pitch",
+        "Robot J5 Wrist Pitch",
+        JointKind::Revolute,
+        Some("arm_j4_roll"),
+        "arm_j5_pitch",
+        [x_w5, 0.0, z_j3],
+        [0.0, 1.0, 0.0],
+        Some([-2.09, 2.09]),
+        rot_motor("Angle", 0.0),
+        "kit:weld_j5",
+    );
+    add_joint(
+        &mut asm,
+        "j6_torch",
+        "Robot J6 Torch Spin",
+        JointKind::Revolute,
+        Some("arm_j5_pitch"),
+        "gmaw_torch",
+        [x_w5, 0.0, z_j3 - 0.5 * w5_s],
+        [0.0, 0.0, 1.0],
+        Some([-6.28, 6.28]),
+        rot_motor("Angle", 0.0),
+        "kit:weld_j6",
+    );
+    add_joint(
+        &mut asm,
+        "j_pos_rot",
+        "Rotary Positioner Axis",
+        JointKind::Revolute,
+        Some("rotary_pos_base"),
+        "rotary_pos_table",
+        [x_pos, 0.0, pos_base_h],
+        [0.0, 0.0, 1.0],
+        None,
+        rot_motor("Angle", 0.0),
+        "kit:weld_pos_rot",
+    );
+    add_joint(
+        &mut asm,
+        "j_fume_swivel",
+        "Fume Arm Swivel",
+        JointKind::Revolute,
+        Some("fence_rear"),
+        "fume_arm",
+        [x_pos, fy, z_fume],
+        [0.0, 0.0, 1.0],
+        Some([-1.20, 1.20]),
+        None,
+        "kit:weld_fume_swivel",
+    );
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [x_pos, 0.0, z_fp + 0.5 * fp_h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(tab_d)),
-        make_port("exhaust_port", PortKind::ExhaustPort, [x_pos, fy, z_fume], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], Some(2.0 * fume_r)),
-        make_port("power_inlet", PortKind::PowerInlet, [x_cab - 0.5 * cab_w, 0.40, 0.40], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.05)),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [x_pos, 0.0, z_fp + 0.5 * fp_h],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            Some(tab_d),
+        ),
+        make_port(
+            "exhaust_port",
+            PortKind::ExhaustPort,
+            [x_pos, fy, z_fume],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(2.0 * fume_r),
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [x_cab - 0.5 * cab_w, 0.40, 0.40],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.05),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -339,14 +485,86 @@ pub fn build_robotic_arc_welding_cell(
             arc current/voltage monitoring -> index out and release part."
             .into(),
         signals: vec![
-            make_signal("WLD_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Cell safety E-stop OK", "control_cabinet", "estop_ok"),
-            make_signal("WLD_LIGHT_CURTAIN_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Load-zone optical safety curtain clear", "fence_left", "curtain_ok"),
-            make_signal("WLD_ARC_CMD", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "GMAW arc start command", "gmaw_torch", "arc_cmd"),
-            make_signal("WLD_WFS_CMD", PlcIoDir::Ao, PlcIoType::Real, "m/min", 6.0, "Filler wire feed speed setpoint", "gmaw_torch", "wfs_cmd"),
-            make_signal("WLD_CURRENT_A", PlcIoDir::Ai, PlcIoType::Real, "A", 0.0, "Measured arc current", "gmaw_torch", "current_a"),
-            make_signal("WLD_VOLTAGE_V", PlcIoDir::Ai, PlcIoType::Real, "V", 0.0, "Measured arc voltage", "gmaw_torch", "voltage_v"),
-            make_signal("WLD_POS_ANGLE_CMD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Rotary positioner angle setpoint", "j_pos_rot", "angle_cmd"),
-            make_signal("WLD_FUME_RUN", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Fume extractor blower contactor", "fume_arm", "fan_en"),
+            make_signal(
+                "WLD_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Cell safety E-stop OK",
+                "control_cabinet",
+                "estop_ok",
+            ),
+            make_signal(
+                "WLD_LIGHT_CURTAIN_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Load-zone optical safety curtain clear",
+                "fence_left",
+                "curtain_ok",
+            ),
+            make_signal(
+                "WLD_ARC_CMD",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "GMAW arc start command",
+                "gmaw_torch",
+                "arc_cmd",
+            ),
+            make_signal(
+                "WLD_WFS_CMD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m/min",
+                6.0,
+                "Filler wire feed speed setpoint",
+                "gmaw_torch",
+                "wfs_cmd",
+            ),
+            make_signal(
+                "WLD_CURRENT_A",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "A",
+                0.0,
+                "Measured arc current",
+                "gmaw_torch",
+                "current_a",
+            ),
+            make_signal(
+                "WLD_VOLTAGE_V",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "V",
+                0.0,
+                "Measured arc voltage",
+                "gmaw_torch",
+                "voltage_v",
+            ),
+            make_signal(
+                "WLD_POS_ANGLE_CMD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Rotary positioner angle setpoint",
+                "j_pos_rot",
+                "angle_cmd",
+            ),
+            make_signal(
+                "WLD_FUME_RUN",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Fume extractor blower contactor",
+                "fume_arm",
+                "fan_en",
+            ),
         ],
     };
 
@@ -439,8 +657,32 @@ pub fn build_weld_positioner_2axis(
         PhysicsRole::RigidBody,
     );
 
-    add_joint(&mut asm, "j_tilt", "Trunnion Tilt Axis", JointKind::Revolute, Some("base_pedestal"), "tilt_yoke", [0.0, 0.0, base_h], [0.0, 1.0, 0.0], Some([-2.35, 2.35]), rot_motor("Angle", 0.0), "kit:wpos_tilt");
-    add_joint(&mut asm, "j_rotate", "Faceplate Rotation Axis", JointKind::Revolute, Some("tilt_yoke"), "rotary_faceplate", [0.0, 0.0, z_fp], [0.0, 0.0, 1.0], None, rot_motor("Angle", 0.0), "kit:wpos_rotate");
+    add_joint(
+        &mut asm,
+        "j_tilt",
+        "Trunnion Tilt Axis",
+        JointKind::Revolute,
+        Some("base_pedestal"),
+        "tilt_yoke",
+        [0.0, 0.0, base_h],
+        [0.0, 1.0, 0.0],
+        Some([-2.35, 2.35]),
+        rot_motor("Angle", 0.0),
+        "kit:wpos_tilt",
+    );
+    add_joint(
+        &mut asm,
+        "j_rotate",
+        "Faceplate Rotation Axis",
+        JointKind::Revolute,
+        Some("tilt_yoke"),
+        "rotary_faceplate",
+        [0.0, 0.0, z_fp],
+        [0.0, 0.0, 1.0],
+        None,
+        rot_motor("Angle", 0.0),
+        "kit:wpos_rotate",
+    );
 
     let target_mass_kg = ribbed_pedestal_mass(base_w, base_w, base_h, "steel_s355")
         + 0.94 * box_mass(yoke_w, yoke_w, yoke_h, "cast_iron")
@@ -448,8 +690,22 @@ pub fn build_weld_positioner_2axis(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, 0.0, z_top], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(dia)),
-        make_port("power_inlet", PortKind::PowerInlet, [-0.5 * base_w, 0.0, 0.25], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.032)),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, 0.0, z_top],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            Some(dia),
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [-0.5 * base_w, 0.0, 0.25],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.032),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -459,12 +715,66 @@ pub fn build_weld_positioner_2axis(
             hold at flat (1G/1F) weld orientation -> confirm at-position DI."
             .into(),
         signals: vec![
-            make_signal("POS_BRAKE_REL", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Servo holding brake release", "base_pedestal", "brake_rel"),
-            make_signal("POS_TILT_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Tilt axis target angle", "j_tilt", "angle_cmd"),
-            make_signal("POS_TILT_FB_RAD", PlcIoDir::Ai, PlcIoType::Real, "rad", 0.0, "Tilt encoder feedback", "j_tilt", "angle"),
-            make_signal("POS_ROT_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Rotary faceplate target angle", "j_rotate", "angle_cmd"),
-            make_signal("POS_ROT_FB_RAD", PlcIoDir::Ai, PlcIoType::Real, "rad", 0.0, "Rotary encoder feedback", "j_rotate", "angle"),
-            make_signal("POS_HOME_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Both axes homed status", "base_pedestal", "homed"),
+            make_signal(
+                "POS_BRAKE_REL",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Servo holding brake release",
+                "base_pedestal",
+                "brake_rel",
+            ),
+            make_signal(
+                "POS_TILT_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Tilt axis target angle",
+                "j_tilt",
+                "angle_cmd",
+            ),
+            make_signal(
+                "POS_TILT_FB_RAD",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Tilt encoder feedback",
+                "j_tilt",
+                "angle",
+            ),
+            make_signal(
+                "POS_ROT_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Rotary faceplate target angle",
+                "j_rotate",
+                "angle_cmd",
+            ),
+            make_signal(
+                "POS_ROT_FB_RAD",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Rotary encoder feedback",
+                "j_rotate",
+                "angle",
+            ),
+            make_signal(
+                "POS_HOME_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Both axes homed status",
+                "base_pedestal",
+                "homed",
+            ),
         ],
     };
 
@@ -530,12 +840,7 @@ pub fn build_welding_table_fixture(
     let leg_p = make_ribbed_pedestal_part("wtab_leg", "Tubular Table Leg", "steel_s355", leg_s, leg_s, leg_h);
     let lx = 0.5 * tl - 0.12;
     let ly = 0.5 * tw - 0.12;
-    for (id, sx, sy) in [
-        ("leg_fl", -1.0, -1.0),
-        ("leg_fr", 1.0, -1.0),
-        ("leg_rl", -1.0, 1.0),
-        ("leg_rr", 1.0, 1.0),
-    ] {
+    for (id, sx, sy) in [("leg_fl", -1.0, -1.0), ("leg_fr", 1.0, -1.0), ("leg_rl", -1.0, 1.0), ("leg_rr", 1.0, 1.0)] {
         place_part(
             &mut asm,
             id,
@@ -615,7 +920,14 @@ pub fn build_welding_table_fixture(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, 0.0, z_surf], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, 0.0, z_surf],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -645,10 +957,42 @@ pub fn build_weldment_tjoint(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("length", 0.30, 0.10, 1.00, "m", "Weldment longitudinal length (X)", "AWS D1.1 structural T-joint test coupon"),
-        param_range("flange_width", 0.20, 0.08, 0.50, "m", "Base flange plate width (Y)", "AWS D1.1 structural T-joint test coupon"),
-        param_range("web_height", 0.12, 0.05, 0.35, "m", "Vertical web stiffener height (Z)", "AWS D1.1 structural T-joint test coupon"),
-        param_range("plate_thickness", 0.012, 0.004, 0.035, "m", "Flange and web plate thickness", "AWS D1.1 Table 5.8 minimum fillet sizing"),
+        param_range(
+            "length",
+            0.30,
+            0.10,
+            1.00,
+            "m",
+            "Weldment longitudinal length (X)",
+            "AWS D1.1 structural T-joint test coupon",
+        ),
+        param_range(
+            "flange_width",
+            0.20,
+            0.08,
+            0.50,
+            "m",
+            "Base flange plate width (Y)",
+            "AWS D1.1 structural T-joint test coupon",
+        ),
+        param_range(
+            "web_height",
+            0.12,
+            0.05,
+            0.35,
+            "m",
+            "Vertical web stiffener height (Z)",
+            "AWS D1.1 structural T-joint test coupon",
+        ),
+        param_range(
+            "plate_thickness",
+            0.012,
+            0.004,
+            0.035,
+            "m",
+            "Flange and web plate thickness",
+            "AWS D1.1 Table 5.8 minimum fillet sizing",
+        ),
         param_range("fillet_leg", 0.008, 0.003, 0.020, "m", "Symmetric fillet weld leg size", "AWS D1.1 Table 5.8"),
     ];
 
@@ -710,9 +1054,45 @@ pub fn build_weldment_tjoint(
         PhysicsRole::ThermalSolid,
     );
 
-    add_joint(&mut asm, "j_web_weld", "Web-Flange Weld Fusion", JointKind::Fixed, Some("flange_plate"), "web_plate", [0.0, 0.0, pt], [0.0, 0.0, 1.0], None, None, "kit:tjoint_fusion");
-    add_joint(&mut asm, "j_bead_pos", "Fillet Bead (+Y) Bond", JointKind::Fixed, Some("flange_plate"), "fillet_bead_pos", [0.0, y_bead, pt], [0.0, 0.0, 1.0], None, None, "kit:tjoint_bead_p");
-    add_joint(&mut asm, "j_bead_neg", "Fillet Bead (-Y) Bond", JointKind::Fixed, Some("flange_plate"), "fillet_bead_neg", [0.0, -y_bead, pt], [0.0, 0.0, 1.0], None, None, "kit:tjoint_bead_n");
+    add_joint(
+        &mut asm,
+        "j_web_weld",
+        "Web-Flange Weld Fusion",
+        JointKind::Fixed,
+        Some("flange_plate"),
+        "web_plate",
+        [0.0, 0.0, pt],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:tjoint_fusion",
+    );
+    add_joint(
+        &mut asm,
+        "j_bead_pos",
+        "Fillet Bead (+Y) Bond",
+        JointKind::Fixed,
+        Some("flange_plate"),
+        "fillet_bead_pos",
+        [0.0, y_bead, pt],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:tjoint_bead_p",
+    );
+    add_joint(
+        &mut asm,
+        "j_bead_neg",
+        "Fillet Bead (-Y) Bond",
+        JointKind::Fixed,
+        Some("flange_plate"),
+        "fillet_bead_neg",
+        [0.0, -y_bead, pt],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:tjoint_bead_n",
+    );
 
     let target_mass_kg = box_mass(len, fw, pt, "steel_s355")
         + box_mass(len, pt, wh, "steel_s355")
@@ -720,14 +1100,22 @@ pub fn build_weldment_tjoint(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [-0.5 * len, 0.0, pt], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [-0.5 * len, 0.0, pt],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
     ];
 
     let plc_io = PlcIoProfile {
         plc_ready: false,
         scan_ms: 0.0,
         signals: Vec::new(),
-        cycle_summary: "Passive structural T-joint weldment specimen for FEA and thermo-mechanical welding benchmarks.".into(),
+        cycle_summary: "Passive structural T-joint weldment specimen for FEA and thermo-mechanical welding benchmarks."
+            .into(),
     };
 
     let meta = make_metadata(
@@ -750,10 +1138,34 @@ pub fn build_weldment_butt_plate(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("length", 0.30, 0.10, 1.00, "m", "Weld seam longitudinal length (Y)", "Goldak et al. (1984) weld thermal benchmark coupon"),
-        param_range("plate_width", 0.12, 0.05, 0.35, "m", "Single-side plate width (X)", "Goldak et al. (1984) butt-weld specimen"),
+        param_range(
+            "length",
+            0.30,
+            0.10,
+            1.00,
+            "m",
+            "Weld seam longitudinal length (Y)",
+            "Goldak et al. (1984) weld thermal benchmark coupon",
+        ),
+        param_range(
+            "plate_width",
+            0.12,
+            0.05,
+            0.35,
+            "m",
+            "Single-side plate width (X)",
+            "Goldak et al. (1984) butt-weld specimen",
+        ),
         param_range("plate_thickness", 0.010, 0.003, 0.030, "m", "Plate thickness (Z)", "AWS D1.1 groove weld coupon"),
-        param_range("bead_width", 0.012, 0.005, 0.030, "m", "Weld seam fusion zone width", "AWS D1.1 V-groove cap width"),
+        param_range(
+            "bead_width",
+            0.012,
+            0.005,
+            0.030,
+            "m",
+            "Weld seam fusion zone width",
+            "AWS D1.1 V-groove cap width",
+        ),
     ];
 
     let len = resolve_preset_param(&ranges, "length", preset, 0.20, 0.30, 0.50, overrides);
@@ -799,15 +1211,45 @@ pub fn build_weldment_butt_plate(
         PhysicsRole::ThermalSolid,
     );
 
-    add_joint(&mut asm, "j_seam_left", "Left Fusion Boundary", JointKind::Fixed, Some("plate_left"), "weld_seam", [-0.5 * bw, 0.0, 0.5 * pt], [1.0, 0.0, 0.0], None, None, "kit:butt_fusion_l");
-    add_joint(&mut asm, "j_seam_right", "Right Fusion Boundary", JointKind::Fixed, Some("weld_seam"), "plate_right", [0.5 * bw, 0.0, 0.5 * pt], [1.0, 0.0, 0.0], None, None, "kit:butt_fusion_r");
+    add_joint(
+        &mut asm,
+        "j_seam_left",
+        "Left Fusion Boundary",
+        JointKind::Fixed,
+        Some("plate_left"),
+        "weld_seam",
+        [-0.5 * bw, 0.0, 0.5 * pt],
+        [1.0, 0.0, 0.0],
+        None,
+        None,
+        "kit:butt_fusion_l",
+    );
+    add_joint(
+        &mut asm,
+        "j_seam_right",
+        "Right Fusion Boundary",
+        JointKind::Fixed,
+        Some("weld_seam"),
+        "plate_right",
+        [0.5 * bw, 0.0, 0.5 * pt],
+        [1.0, 0.0, 0.0],
+        None,
+        None,
+        "kit:butt_fusion_r",
+    );
 
-    let target_mass_kg = 2.0 * box_mass(pw, len, pt, "steel_s355")
-        + 0.80 * box_mass(bw, len, bead_h, "steel_aisi304");
+    let target_mass_kg = 2.0 * box_mass(pw, len, pt, "steel_s355") + 0.80 * box_mass(bw, len, bead_h, "steel_aisi304");
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, -0.5 * len, pt], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], None),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, -0.5 * len, pt],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            None,
+        ),
     ];
 
     let plc_io = PlcIoProfile {

@@ -137,7 +137,11 @@ impl Mesh {
                 let nc = self.shape.n_corners();
                 for e in &self.elems {
                     let c: Vec<V3> = e[..nc].iter().map(|k| self.nodes[*k as usize]).collect();
-                    let a = if nc == 3 { cross(sub(c[1], c[0]), sub(c[2], c[0])) } else { cross(sub(c[2], c[0]), sub(c[3], c[1])) };
+                    let a = if nc == 3 {
+                        cross(sub(c[1], c[0]), sub(c[2], c[0]))
+                    } else {
+                        cross(sub(c[2], c[0]), sub(c[3], c[1]))
+                    };
                     g.corners.push(e[..nc].to_vec());
                     g.normal.push(normalized(a));
                 }
@@ -183,7 +187,10 @@ impl Mesh {
     /// The surface facet nearest to `x` (index into `bfaces` for solids, into `elems` for shells).
     pub fn nearest_surface_facet(&self, x: V3) -> Option<usize> {
         let g = self.surface_graph();
-        (0..g.corners.len()).map(|i| (i, self.graph_facet_dist(&g, i, x))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|(i, _)| i)
+        (0..g.corners.len())
+            .map(|i| (i, self.graph_facet_dist(&g, i, x)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
     }
 
     /// CAD face of the surface facet nearest to `x`, if the mesh was made from an imported CAD
@@ -229,7 +236,10 @@ impl Mesh {
                 mark[*n as usize] = true;
             }
         }
-        Picked { nodes: mark.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i as u32).collect(), facets: if self.shape.dim() == 3 { facets.to_vec() } else { vec![] } }
+        Picked {
+            nodes: mark.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i as u32).collect(),
+            facets: if self.shape.dim() == 3 { facets.to_vec() } else { vec![] },
+        }
     }
 
     /// Edges `[a, b]` (corner nodes, with the mid nodes of the adjacent facets) of the part that a
@@ -241,7 +251,9 @@ impl Mesh {
             2 => self.bfaces.iter().map(|f: &BFace| ([f.nodes[0], f.nodes[1]], f.nodes[2..].to_vec())).collect(),
             _ => {
                 let cc = cos_of(crease);
-                let mids = |fs: &[u32]| -> Vec<u32> { fs.iter().flat_map(|i| self.bfaces[*i as usize].nodes[nc..].iter().copied()).collect() };
+                let mids = |fs: &[u32]| -> Vec<u32> {
+                    fs.iter().flat_map(|i| self.bfaces[*i as usize].nodes[nc..].iter().copied()).collect()
+                };
                 g.edges
                     .iter()
                     .filter(|(_, fs)| fs.len() != 2 || dot(g.normal[fs[0] as usize], g.normal[fs[1] as usize]) < cc)
@@ -255,14 +267,24 @@ impl Mesh {
     /// (`f64::INFINITY` if the mesh has none).
     pub fn edge_distance(&self, x: V3, crease: f64) -> f64 {
         let g = self.surface_graph();
-        self.edge_set(&g, crease).iter().map(|(k, _)| seg_dist(x, self.nodes[k[0] as usize], self.nodes[k[1] as usize])).fold(f64::INFINITY, f64::min)
+        self.edge_set(&g, crease)
+            .iter()
+            .map(|(k, _)| seg_dist(x, self.nodes[k[0] as usize], self.nodes[k[1] as usize]))
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Chain of edges from the edge nearest to `seed`; nodes of the chain (mid nodes included).
     fn edge_chain(&self, seed: V3, angle: f64, crease: f64) -> Picked {
         let g = self.surface_graph();
         let es = self.edge_set(&g, crease);
-        let Some((s, _)) = es.iter().enumerate().map(|(i, (k, _))| (i, seg_dist(seed, self.nodes[k[0] as usize], self.nodes[k[1] as usize]))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)) else { return Picked::default() };
+        let Some((s, _)) = es
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| (i, seg_dist(seed, self.nodes[k[0] as usize], self.nodes[k[1] as usize])))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        else {
+            return Picked::default();
+        };
         let mut at: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, (k, _)) in es.iter().enumerate() {
             at.entry(k[0]).or_default().push(i);
@@ -342,7 +364,8 @@ impl Mesh {
             Selector::TangentEdge { seed, angle, crease } => self.edge_chain(*seed, *angle, *crease),
             Selector::CadFace { feature, face } => {
                 let want = CadFaceId { feature: *feature, face: *face };
-                let facets: Vec<usize> = self.cad_face.iter().enumerate().filter(|(_, f)| **f == Some(want)).map(|(i, _)| i).collect();
+                let facets: Vec<usize> =
+                    self.cad_face.iter().enumerate().filter(|(_, f)| **f == Some(want)).map(|(i, _)| i).collect();
                 self.picked_from_facets(&facets)
             }
             _ => Picked::default(),
@@ -355,7 +378,10 @@ impl Mesh {
     /// other selector kinds and meshes without patches). Lets the editor store a painted face as the
     /// face.
     pub fn paint_to_patches(&self, sel: &Selector, dim: PartDim) -> Option<Vec<Selector>> {
-        if self.cad_face.is_empty() || dim != PartDim::Solid || !matches!(sel, Selector::Paint { .. } | Selector::Box { .. } | Selector::Sphere { .. }) {
+        if self.cad_face.is_empty()
+            || dim != PartDim::Solid
+            || !matches!(sel, Selector::Paint { .. } | Selector::Box { .. } | Selector::Sphere { .. })
+        {
             return None;
         }
         let area = Area { name: String::new(), sel: vec![sel.clone()], surface_only: true };
@@ -457,7 +483,8 @@ pub(super) fn tag_cad_faces(m: &mut Mesh, part: &FePart) {
     for c in g.corners.iter() {
         let p = |k: u32| m.nodes[k as usize];
         let centre = scale(c.iter().fold([0.0; 3], |a, k| add(a, p(*k))), 1.0 / c.len() as f64);
-        let size = c.iter().flat_map(|a| c.iter().map(move |b| (*a, *b))).map(|(a, b)| dist(p(a), p(b))).fold(0.0, f64::max);
+        let size =
+            c.iter().flat_map(|a| c.iter().map(move |b| (*a, *b))).map(|(a, b)| dist(p(a), p(b))).fold(0.0, f64::max);
         let mut best: Option<(f64, CadFaceId)> = None;
         for (fi, s) in &surfaces {
             let (_, d, ti) = s.closest_tri(centre);
@@ -468,7 +495,8 @@ pub(super) fn tag_cad_faces(m: &mut Mesh, part: &FePart) {
         tags.push(best.filter(|b| b.0 <= 0.75 * size + 1e-12).map(|b| b.1));
     }
     if m.shape.dim() == 3 {
-        let mut fp = if m.face_patch.len() == m.bfaces.len() { m.face_patch.clone() } else { vec![u32::MAX; m.bfaces.len()] };
+        let mut fp =
+            if m.face_patch.len() == m.bfaces.len() { m.face_patch.clone() } else { vec![u32::MAX; m.bfaces.len()] };
         for (i, t) in tags.iter().enumerate() {
             if let Some(code) = t.and_then(import_patch_code) {
                 fp[i] = code;
@@ -497,7 +525,20 @@ mod tests {
         }
         // node id: level * 2n + 2 i + (0 inner, 1 outer)
         let id = |lvl: usize, i: usize, o: usize| (lvl * 2 * n + 2 * (i % n) + o) as u32;
-        let elems = (0..n).map(|i| vec![id(0, i, 0), id(0, i, 1), id(0, i + 1, 1), id(0, i + 1, 0), id(1, i, 0), id(1, i, 1), id(1, i + 1, 1), id(1, i + 1, 0)]).collect();
+        let elems = (0..n)
+            .map(|i| {
+                vec![
+                    id(0, i, 0),
+                    id(0, i, 1),
+                    id(0, i + 1, 1),
+                    id(0, i + 1, 0),
+                    id(1, i, 0),
+                    id(1, i, 1),
+                    id(1, i + 1, 1),
+                    id(1, i + 1, 0),
+                ]
+            })
+            .collect();
         let mut m = Mesh { nodes, elems, shape: ElemShape::Hex8, ..Default::default() };
         m.finalize();
         m
@@ -518,7 +559,16 @@ mod tests {
         for k in 0..2 {
             for j in 0..2 {
                 for i in 0..2 {
-                    elems.push(vec![id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)]);
+                    elems.push(vec![
+                        id(i, j, k),
+                        id(i + 1, j, k),
+                        id(i + 1, j + 1, k),
+                        id(i, j + 1, k),
+                        id(i, j, k + 1),
+                        id(i + 1, j, k + 1),
+                        id(i + 1, j + 1, k + 1),
+                        id(i, j + 1, k + 1),
+                    ]);
                 }
             }
         }
@@ -556,7 +606,8 @@ mod tests {
     fn tangent_chain_stops_at_cube_edges() {
         let m = cube();
         // centre of the face z = 0
-        let (nodes, facets) = m.select_area(&area(Selector::Tangent { seed: [1.0, 1.0, 0.0], angle: 20.0 }), PartDim::Solid);
+        let (nodes, facets) =
+            m.select_area(&area(Selector::Tangent { seed: [1.0, 1.0, 0.0], angle: 20.0 }), PartDim::Solid);
         assert_eq!(facets.len(), 4);
         assert_eq!(nodes.len(), 9);
         assert!(nodes.iter().all(|n| m.nodes[*n as usize][2] == 0.0));
@@ -569,7 +620,8 @@ mod tests {
     fn tangent_chain_follows_a_cylinder_side() {
         let m = ring(24, 1.0);
         // outer side: 24 quads at 15 degrees from each other; caps and bore are 90 degrees away
-        let (nodes, facets) = m.select_area(&area(Selector::Tangent { seed: [1.0, 0.0, 0.5], angle: 20.0 }), PartDim::Solid);
+        let (nodes, facets) =
+            m.select_area(&area(Selector::Tangent { seed: [1.0, 0.0, 0.5], angle: 20.0 }), PartDim::Solid);
         assert_eq!(facets.len(), 24);
         for f in &facets {
             let c = m.facet_centroid(&m.bfaces[*f]);
@@ -595,7 +647,10 @@ mod tests {
     fn edge_chain_follows_a_cube_edge_and_stops_at_the_corner() {
         let m = cube();
         // the edge y = 0, z = 0 has 3 nodes; the 90 degree corners stop the chain
-        let (nodes, facets) = m.select_area(&area(Selector::TangentEdge { seed: [0.5, 0.0, 0.0], angle: 20.0, crease: 30.0 }), PartDim::Solid);
+        let (nodes, facets) = m.select_area(
+            &area(Selector::TangentEdge { seed: [0.5, 0.0, 0.0], angle: 20.0, crease: 30.0 }),
+            PartDim::Solid,
+        );
         assert!(facets.is_empty());
         assert_eq!(nodes.len(), 3);
         assert!(nodes.iter().all(|n| m.nodes[*n as usize][1] == 0.0 && m.nodes[*n as usize][2] == 0.0));
@@ -605,16 +660,30 @@ mod tests {
     fn edge_chain_follows_a_circle_of_the_ring() {
         let m = ring(24, 1.0);
         // the outer rim at z = 0: 24 nodes, turning by 15 degrees at each
-        let (nodes, _) = m.select_area(&area(Selector::TangentEdge { seed: [1.0, 0.0, 0.0], angle: 20.0, crease: 30.0 }), PartDim::Solid);
+        let (nodes, _) = m.select_area(
+            &area(Selector::TangentEdge { seed: [1.0, 0.0, 0.0], angle: 20.0, crease: 30.0 }),
+            PartDim::Solid,
+        );
         assert_eq!(nodes.len(), 24);
-        assert!(nodes.iter().all(|n| m.nodes[*n as usize][2] == 0.0 && (m.nodes[*n as usize][0].hypot(m.nodes[*n as usize][1]) - 1.0).abs() < 1e-12));
+        assert!(nodes.iter().all(|n| m.nodes[*n as usize][2] == 0.0
+            && (m.nodes[*n as usize][0].hypot(m.nodes[*n as usize][1]) - 1.0).abs() < 1e-12));
     }
 
     #[test]
     fn cad_face_selector_uses_the_tags() {
         let mut m = cube();
         // tag the facets by the plane they lie on: z = 0 -> face 0, other -> none
-        m.cad_face = m.bfaces.iter().map(|f| if f.nodes.iter().all(|n| m.nodes[*n as usize][2] == 0.0) { Some(CadFaceId { feature: 0, face: 0 }) } else { None }).collect();
+        m.cad_face = m
+            .bfaces
+            .iter()
+            .map(|f| {
+                if f.nodes.iter().all(|n| m.nodes[*n as usize][2] == 0.0) {
+                    Some(CadFaceId { feature: 0, face: 0 })
+                } else {
+                    None
+                }
+            })
+            .collect();
         let (nodes, facets) = m.select_area(&area(Selector::CadFace { feature: 0, face: 0 }), PartDim::Solid);
         assert_eq!((facets.len(), nodes.len()), (4, 9));
         assert_eq!(m.cad_face_at([0.5, 0.5, 0.0]), Some(CadFaceId { feature: 0, face: 0 }));
@@ -647,7 +716,16 @@ mod tests {
         for k in 0..n {
             for j in 0..n {
                 for i in 0..n {
-                    elems.push(vec![id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)]);
+                    elems.push(vec![
+                        id(i, j, k),
+                        id(i + 1, j, k),
+                        id(i + 1, j + 1, k),
+                        id(i, j + 1, k),
+                        id(i, j, k + 1),
+                        id(i + 1, j, k + 1),
+                        id(i + 1, j + 1, k + 1),
+                        id(i, j + 1, k + 1),
+                    ]);
                 }
             }
         }
@@ -663,7 +741,8 @@ mod tests {
             }
             None
         };
-        let tags: Vec<Option<CadFaceId>> = m.bfaces.iter().map(|f| face(f).map(|k| CadFaceId { feature: 0, face: k })).collect();
+        let tags: Vec<Option<CadFaceId>> =
+            m.bfaces.iter().map(|f| face(f).map(|k| CadFaceId { feature: 0, face: k })).collect();
         m.face_patch = tags.iter().map(|t| t.and_then(import_patch_code).unwrap_or(u32::MAX)).collect();
         m.cad_face = tags;
         m
@@ -678,13 +757,17 @@ mod tests {
         let c = import_patch_code(CadFaceId { feature: 2, face: 77 }).unwrap();
         assert!(c >= IMPORT_PATCH_BASE && c != u32::MAX);
         assert_eq!(import_patch_code(CadFaceId { feature: 200, face: 0 }), None);
-        assert_ne!(import_patch_code(CadFaceId { feature: 0, face: 1 }), import_patch_code(CadFaceId { feature: 1, face: 0 }));
+        assert_ne!(
+            import_patch_code(CadFaceId { feature: 0, face: 1 }),
+            import_patch_code(CadFaceId { feature: 1, face: 0 })
+        );
     }
 
     #[test]
     fn a_brush_covering_most_of_a_patch_selects_the_whole_patch() {
         let m = tagged_cube(6);
-        let on_z0: Vec<usize> = (0..m.bfaces.len()).filter(|i| m.cad_face[*i] == Some(CadFaceId { feature: 0, face: 4 })).collect();
+        let on_z0: Vec<usize> =
+            (0..m.bfaces.len()).filter(|i| m.cad_face[*i] == Some(CadFaceId { feature: 0, face: 4 })).collect();
         assert_eq!(on_z0.len(), 36);
         // 33 of 36 facets painted (92 % of the area): the face is selected whole
         let most: Vec<usize> = on_z0.iter().copied().skip(3).collect();
@@ -700,7 +783,9 @@ mod tests {
     #[test]
     fn whole_patch_paint_converts_to_patch_selectors() {
         let m = tagged_cube(6);
-        let on = |face: u32| -> Vec<usize> { (0..m.bfaces.len()).filter(|i| m.cad_face[*i] == Some(CadFaceId { feature: 0, face })).collect() };
+        let on = |face: u32| -> Vec<usize> {
+            (0..m.bfaces.len()).filter(|i| m.cad_face[*i] == Some(CadFaceId { feature: 0, face })).collect()
+        };
         let mut both = on(4);
         both.extend(on(5));
         let sel = m.paint_to_patches(&paint_of(&m, &both), PartDim::Solid).unwrap();
@@ -721,7 +806,15 @@ mod tests {
         use crate::fe::{BoolOp, Feature, Plane};
         let (v, t) = cube();
         let path = tmp_file(tag, "stl", stl_solid("cube", &v, &t).as_bytes());
-        FePart { dim: PartDim::Solid, features: vec![Feature { op: BoolOp::Union, shape: Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease } }], plane: Plane::default(), areas: vec![] }
+        FePart {
+            dim: PartDim::Solid,
+            features: vec![Feature {
+                op: BoolOp::Union,
+                shape: Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease },
+            }],
+            plane: Plane::default(),
+            areas: vec![],
+        }
     }
 
     #[test]
@@ -732,11 +825,13 @@ mod tests {
         assert_eq!(list.len(), 6);
         assert!(list.iter().all(|(id, p)| id.feature == 0 && id.face == p.id && p.name.ends_with("(plane)")));
         // the patch whose centroid is at each face centre
-        let centres = [[0.0, 0.5, 0.5], [1.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 0.0], [0.5, 0.5, 1.0]];
+        let centres =
+            [[0.0, 0.5, 0.5], [1.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 0.0], [0.5, 0.5, 1.0]];
         let id_at = |c: V3| list.iter().find(|(_, p)| dist(p.centroid, c) < 1e-9).map(|(id, _)| *id).unwrap();
         let mut seen = vec![];
         for size in [0.2, 0.125] {
-            let m = crate::fe::mesh(&part, &MeshParams { shape: ElemShape::Tet4, size, min_size: size, growth: 1.3 }).unwrap();
+            let m = crate::fe::mesh(&part, &MeshParams { shape: ElemShape::Tet4, size, min_size: size, growth: 1.3 })
+                .unwrap();
             assert!(!m.cad_face.is_empty());
             for c in centres {
                 assert_eq!(m.cad_face_at(c), Some(id_at(c)), "size {size} at {c:?}");
@@ -745,9 +840,11 @@ mod tests {
         }
         assert_eq!(seen[0], seen[1]);
         // a selector by patch picks only nodes on that face
-        let m = crate::fe::mesh(&part, &MeshParams { shape: ElemShape::Tet4, size: 0.2, min_size: 0.2, growth: 1.3 }).unwrap();
+        let m = crate::fe::mesh(&part, &MeshParams { shape: ElemShape::Tet4, size: 0.2, min_size: 0.2, growth: 1.3 })
+            .unwrap();
         let id = id_at([0.5, 0.5, 0.0]);
-        let (nodes, facets) = m.select_area(&area(Selector::CadFace { feature: id.feature, face: id.face }), PartDim::Solid);
+        let (nodes, facets) =
+            m.select_area(&area(Selector::CadFace { feature: id.feature, face: id.face }), PartDim::Solid);
         assert!(!facets.is_empty());
         // the nodes lie on that face (a facet cut across the edge may bring a few from the next one)
         let near = nodes.iter().filter(|n| m.nodes[**n as usize][2].abs() < 1e-3).count();
@@ -757,7 +854,10 @@ mod tests {
     #[test]
     fn a_patch_selector_that_no_longer_matches_is_reported() {
         let mut part = stl_cube_part("sel_check", 30.0);
-        part.areas = vec![Area { name: "ok".into(), sel: vec![Selector::CadFace { feature: 0, face: 5 }], surface_only: true }, Area { name: "gone".into(), sel: vec![Selector::CadFace { feature: 0, face: 9 }], surface_only: true }];
+        part.areas = vec![
+            Area { name: "ok".into(), sel: vec![Selector::CadFace { feature: 0, face: 5 }], surface_only: true },
+            Area { name: "gone".into(), sel: vec![Selector::CadFace { feature: 0, face: 9 }], surface_only: true },
+        ];
         let w = check_patch_selectors(&part);
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("'gone'") && w[0].contains("patch 9"));

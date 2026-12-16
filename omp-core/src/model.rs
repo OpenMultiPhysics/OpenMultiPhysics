@@ -7,21 +7,51 @@ use std::collections::BTreeMap;
 /// Function of time (or of another variable for curves); turned into a ChFunction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FnSpec {
-    Const { v: f64 },
-    Ramp { y0: f64, slope: f64 },
-    Sine { amp: f64, freq: f64, phase: f64, offset: f64 },
+    Const {
+        v: f64,
+    },
+    Ramp {
+        y0: f64,
+        slope: f64,
+    },
+    Sine {
+        amp: f64,
+        freq: f64,
+        phase: f64,
+        offset: f64,
+    },
     /// Smooth (sine) step from (t0, y0) to (t1, y1).
-    Step { t0: f64, y0: f64, t1: f64, y1: f64 },
+    Step {
+        t0: f64,
+        y0: f64,
+        t1: f64,
+        y1: f64,
+    },
     /// Rectangular pulse of `value` between t_on and t_off.
-    Pulse { t_on: f64, t_off: f64, value: f64 },
+    Pulse {
+        t_on: f64,
+        t_off: f64,
+        value: f64,
+    },
     /// Piecewise linear table [x, y].
-    Table { pts: Vec<[f64; 2]> },
+    Table {
+        pts: Vec<[f64; 2]>,
+    },
     /// Polynomial c0 + c1 x + c2 x² ...
-    Poly { c: Vec<f64> },
+    Poly {
+        c: Vec<f64>,
+    },
     /// Piecewise linear data imported from an external file (CSV / TXT / DAT): column `x_col`
     /// against column `y_col`, scaled by `scale`. The points are kept in the model so it runs
     /// without the file; `Reload` re-reads it.
-    File { path: String, x_col: usize, y_col: usize, #[serde(default = "one")] scale: f64, pts: Vec<[f64; 2]> },
+    File {
+        path: String,
+        x_col: usize,
+        y_col: usize,
+        #[serde(default = "one")]
+        scale: f64,
+        pts: Vec<[f64; 2]>,
+    },
 }
 
 fn one() -> f64 {
@@ -44,7 +74,10 @@ pub fn parse_table(text: &str) -> Result<(Vec<String>, Vec<Vec<f64>>), String> {
         if l.is_empty() || l.starts_with('#') || l.starts_with("//") {
             continue;
         }
-        let fields: Vec<&str> = l.split(|c: char| c == ',' || c == ';' || c == '\t' || c.is_whitespace()).filter(|f| !f.is_empty()).collect();
+        let fields: Vec<&str> = l
+            .split(|c: char| c == ',' || c == ';' || c == '\t' || c.is_whitespace())
+            .filter(|f| !f.is_empty())
+            .collect();
         let nums: Vec<Option<f64>> = fields.iter().map(|f| f.trim_matches('"').parse::<f64>().ok()).collect();
         if nums.iter().all(|v| v.is_some()) {
             rows.push(nums.into_iter().map(|v| v.unwrap()).collect());
@@ -67,13 +100,15 @@ pub fn parse_table(text: &str) -> Result<(Vec<String>, Vec<Vec<f64>>), String> {
 
 /// Builds sorted (x, y) points from two columns of a table.
 pub fn table_points(rows: &[Vec<f64>], x_col: usize, y_col: usize, scale: f64) -> Vec<[f64; 2]> {
-    let mut pts: Vec<[f64; 2]> = rows.iter().filter(|r| x_col < r.len() && y_col < r.len()).map(|r| [r[x_col], r[y_col] * scale]).collect();
+    let mut pts: Vec<[f64; 2]> =
+        rows.iter().filter(|r| x_col < r.len() && y_col < r.len()).map(|r| [r[x_col], r[y_col] * scale]).collect();
     pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
     pts
 }
 
 impl FnSpec {
-    pub const KINDS: [&'static str; 8] = ["Constant", "Ramp", "Sine", "Smooth step", "Pulse", "Table", "Polynomial", "Data file (CSV)"];
+    pub const KINDS: [&'static str; 8] =
+        ["Constant", "Ramp", "Sine", "Smooth step", "Pulse", "Table", "Polynomial", "Data file (CSV)"];
 
     pub fn kind_index(&self) -> usize {
         match self {
@@ -96,7 +131,9 @@ impl FnSpec {
             3 => FnSpec::Step { t0: 0.0, y0: 0.0, t1: 1.0, y1: 1.0 },
             4 => FnSpec::Pulse { t_on: 0.0, t_off: 0.1, value: 1.0 },
             5 => FnSpec::Table { pts: vec![[0.0, 0.0], [1.0, 1.0]] },
-            7 => FnSpec::File { path: String::new(), x_col: 0, y_col: 1, scale: 1.0, pts: vec![[0.0, 0.0], [1.0, 0.0]] },
+            7 => {
+                FnSpec::File { path: String::new(), x_col: 0, y_col: 1, scale: 1.0, pts: vec![[0.0, 0.0], [1.0, 0.0]] }
+            }
             _ => FnSpec::Poly { c: vec![0.0, 1.0] },
         }
     }
@@ -119,7 +156,9 @@ impl FnSpec {
         match self {
             FnSpec::Const { v } => *v,
             FnSpec::Ramp { y0, slope } => y0 + slope * x,
-            FnSpec::Sine { amp, freq, phase, offset } => offset + amp * (2.0 * std::f64::consts::PI * freq * x + phase).sin(),
+            FnSpec::Sine { amp, freq, phase, offset } => {
+                offset + amp * (2.0 * std::f64::consts::PI * freq * x + phase).sin()
+            }
             FnSpec::Step { t0, y0, t1, y1 } => {
                 if x <= *t0 {
                     *y0
@@ -161,12 +200,17 @@ impl FnSpec {
             FnSpec::Const { v } => fmt_num(*v).to_string(),
             FnSpec::Ramp { y0, slope } => format!("{} + {}·t", fmt_num(*y0), fmt_num(*slope)),
             FnSpec::Sine { amp, freq, .. } => format!("{}·sin(2π·{}·t)", fmt_num(*amp), fmt_num(*freq)),
-            FnSpec::Step { t0, y0, t1, y1 } => format!("step {}→{} ({}…{} s)", fmt_num(*y0), fmt_num(*y1), fmt_num(*t0), fmt_num(*t1)),
-            FnSpec::Pulse { t_on, t_off, value } => format!("pulse {} ({}…{} s)", fmt_num(*value), fmt_num(*t_on), fmt_num(*t_off)),
+            FnSpec::Step { t0, y0, t1, y1 } => {
+                format!("step {}→{} ({}…{} s)", fmt_num(*y0), fmt_num(*y1), fmt_num(*t0), fmt_num(*t1))
+            }
+            FnSpec::Pulse { t_on, t_off, value } => {
+                format!("pulse {} ({}…{} s)", fmt_num(*value), fmt_num(*t_on), fmt_num(*t_off))
+            }
             FnSpec::Table { pts } => format!("table ({} pts)", pts.len()),
             FnSpec::Poly { c } => format!("poly (deg {})", c.len().saturating_sub(1)),
             FnSpec::File { path, pts, .. } => {
-                let f = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let f =
+                    std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 format!("{f} ({} pts)", pts.len())
             }
         }
@@ -259,7 +303,9 @@ impl FnSpec {
                     _ => None,
                 }
             }),
-            (FnSpec::Poly { c }, n) => n.strip_prefix('c').and_then(|k| k.parse::<usize>().ok()).and_then(|k| c.get_mut(k)),
+            (FnSpec::Poly { c }, n) => {
+                n.strip_prefix('c').and_then(|k| k.parse::<usize>().ok()).and_then(|k| c.get_mut(k))
+            }
             _ => None,
         };
         match slot {
@@ -297,7 +343,9 @@ impl FnSpec {
             (FnSpec::Sine { .. }, "phase") => "rad".into(),
             (FnSpec::Step { .. }, "t0" | "t1") | (FnSpec::Pulse { .. }, "t_on" | "t_off") => x_unit.to_string(),
             (FnSpec::Table { .. }, n) if n.ends_with(".x") => x_unit.to_string(),
-            (FnSpec::Poly { .. }, n) => per(y_unit, x_unit, n.strip_prefix('c').and_then(|k| k.parse().ok()).unwrap_or(0)),
+            (FnSpec::Poly { .. }, n) => {
+                per(y_unit, x_unit, n.strip_prefix('c').and_then(|k| k.parse().ok()).unwrap_or(0))
+            }
             _ => y_unit.to_string(),
         }
     }
@@ -325,7 +373,12 @@ pub const MIN_CIRCUIT_STEP: f64 = 1e-15;
 /// `1e+3`) and the written-out forms `1x10^-6` / `1×10^-6` / `1*10^-6`. Whitespace and a unicode
 /// minus are tolerated; non-finite results are rejected.
 pub fn parse_sci(text: &str) -> Option<f64> {
-    let t: String = text.trim().chars().filter(|c| !c.is_whitespace() && *c != '_').map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let t: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .collect();
     if t.is_empty() {
         return None;
     }
@@ -642,7 +695,14 @@ pub enum StudyKind {
 }
 
 impl StudyKind {
-    pub const ALL: [StudyKind; 6] = [StudyKind::Transient, StudyKind::Static, StudyKind::Modal, StudyKind::Frequency, StudyKind::DcSweep, StudyKind::Buckling];
+    pub const ALL: [StudyKind; 6] = [
+        StudyKind::Transient,
+        StudyKind::Static,
+        StudyKind::Modal,
+        StudyKind::Frequency,
+        StudyKind::DcSweep,
+        StudyKind::Buckling,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             StudyKind::Transient => "Transient (time domain)",
@@ -808,13 +868,23 @@ impl LinearSolver {
     ];
     pub fn name(self) -> &'static str {
         match self {
-            LinearSolver::SparseLU => "SparseLU (direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path)",
-            LinearSolver::SparseQR => "SparseQR (direct, tolerates redundant constraints: equilibrated fast LU / LDL^T, sparse QR only for free motions)",
+            LinearSolver::SparseLU => {
+                "SparseLU (direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path)"
+            }
+            LinearSolver::SparseQR => {
+                "SparseQR (direct, tolerates redundant constraints: equilibrated fast LU / LDL^T, sparse QR only for free motions)"
+            }
             LinearSolver::BarzilaiBorwein => "ChSolverBB (iterative VI, rigid systems only)",
             LinearSolver::Apgd => "ChSolverAPGD (iterative VI, rigid systems only)",
             LinearSolver::Psor => "ChSolverPSOR (iterative VI, rigid systems only)",
             LinearSolver::Admm => "ChSolverADMM (VI with springs / FEA: clutch & brake slip)",
-            LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Apple Accelerate sparse QR (multithreaded direct; replaces Pardiso MKL)" } else { "ChSolverPardisoMKL (Intel oneMKL Pardiso, multithreaded direct)" },
+            LinearSolver::PardisoMkl => {
+                if cfg!(target_os = "macos") {
+                    "Apple Accelerate sparse QR (multithreaded direct; replaces Pardiso MKL)"
+                } else {
+                    "ChSolverPardisoMKL (Intel oneMKL Pardiso, multithreaded direct)"
+                }
+            }
             LinearSolver::Mumps => "ChSolverMumps (MUMPS, direct)",
         }
     }
@@ -827,20 +897,36 @@ impl LinearSolver {
             LinearSolver::Apgd => "ChSolverAPGD",
             LinearSolver::Psor => "ChSolverPSOR",
             LinearSolver::Admm => "ChSolverADMM",
-            LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Apple Accelerate sparse QR" } else { "ChSolverPardisoMKL" },
+            LinearSolver::PardisoMkl => {
+                if cfg!(target_os = "macos") {
+                    "Apple Accelerate sparse QR"
+                } else {
+                    "ChSolverPardisoMKL"
+                }
+            }
             LinearSolver::Mumps => "ChSolverMumps",
         }
     }
     /// What the solver is, shown in a row under the dropdown (plain ASCII: every glyph exists in the GUI fonts).
     pub fn detail(self) -> &'static str {
         match self {
-            LinearSolver::SparseLU => "Direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path.",
-            LinearSolver::SparseQR => "Direct, tolerates redundant constraints: equilibrated fast LU / LDL^T, sparse QR only for free motions.",
+            LinearSolver::SparseLU => {
+                "Direct, Eigen LU of the unscaled system; singular systems go to the SparseQR path."
+            }
+            LinearSolver::SparseQR => {
+                "Direct, tolerates redundant constraints: equilibrated fast LU / LDL^T, sparse QR only for free motions."
+            }
             LinearSolver::BarzilaiBorwein => "Iterative VI solver, rigid systems only.",
             LinearSolver::Apgd => "Iterative VI solver, rigid systems only.",
             LinearSolver::Psor => "Iterative VI solver, rigid systems only.",
             LinearSolver::Admm => "VI solver that also handles springs and FEA: clutch and brake slip.",
-            LinearSolver::PardisoMkl => if cfg!(target_os = "macos") { "Multithreaded direct solver; replaces Pardiso MKL on macOS." } else { "Intel oneMKL Pardiso, multithreaded direct solver." },
+            LinearSolver::PardisoMkl => {
+                if cfg!(target_os = "macos") {
+                    "Multithreaded direct solver; replaces Pardiso MKL on macOS."
+                } else {
+                    "Intel oneMKL Pardiso, multithreaded direct solver."
+                }
+            }
             LinearSolver::Mumps => "MUMPS, direct solver.",
         }
     }
@@ -875,7 +961,9 @@ impl LinearSolver {
             return None;
         }
         let st = &p.study;
-        if !LinearSolver::PardisoMkl.available() || !matches!(st.linear_solver(), LinearSolver::SparseLU | LinearSolver::SparseQR) {
+        if !LinearSolver::PardisoMkl.available()
+            || !matches!(st.linear_solver(), LinearSolver::SparseLU | LinearSolver::SparseQR)
+        {
             return None;
         }
         let kinds = |names: &[&str]| p.components.iter().filter(|c| names.contains(&c.kind.as_str())).count();
@@ -887,7 +975,11 @@ impl LinearSolver {
             return None;
         }
         let name = LinearSolver::PardisoMkl.label();
-        Some(format!("The model has {fe} FE part{} and needs no slipping clutch, brake or freewheel and no NSC contact: {name} (multithreaded direct solver) is usually much faster than {} on large FE systems.", if fe == 1 { "" } else { "s" }, st.linear_solver().label()))
+        Some(format!(
+            "The model has {fe} FE part{} and needs no slipping clutch, brake or freewheel and no NSC contact: {name} (multithreaded direct solver) is usually much faster than {} on large FE systems.",
+            if fe == 1 { "" } else { "s" },
+            st.linear_solver().label()
+        ))
     }
 }
 
@@ -906,7 +998,8 @@ pub enum CircuitMethod {
 }
 
 impl CircuitMethod {
-    pub const ALL: [CircuitMethod; 4] = [CircuitMethod::TrBdf2, CircuitMethod::Trapezoidal, CircuitMethod::Bdf2, CircuitMethod::BackwardEuler];
+    pub const ALL: [CircuitMethod; 4] =
+        [CircuitMethod::TrBdf2, CircuitMethod::Trapezoidal, CircuitMethod::Bdf2, CircuitMethod::BackwardEuler];
     pub fn name(self) -> &'static str {
         match self {
             CircuitMethod::TrBdf2 => "TR-BDF2",
@@ -1012,7 +1105,8 @@ pub enum FlameTransport {
 }
 
 impl FlameTransport {
-    pub const ALL: [FlameTransport; 3] = [FlameTransport::MixtureAveraged, FlameTransport::Multicomponent, FlameTransport::UnityLewis];
+    pub const ALL: [FlameTransport; 3] =
+        [FlameTransport::MixtureAveraged, FlameTransport::Multicomponent, FlameTransport::UnityLewis];
     pub fn name(self) -> &'static str {
         match self {
             FlameTransport::MixtureAveraged => "Mixture-averaged (default)",
@@ -1056,7 +1150,15 @@ pub struct ChemSettings {
 
 impl Default for ChemSettings {
     fn default() -> Self {
-        ChemSettings { rtol: 0.0, atol: 0.0, ign_rise: 400.0, flame_transport: FlameTransport::MixtureAveraged, flame_ratio: 10.0, flame_slope: 0.08, flame_curve: 0.1 }
+        ChemSettings {
+            rtol: 0.0,
+            atol: 0.0,
+            ign_rise: 400.0,
+            flame_transport: FlameTransport::MixtureAveraged,
+            flame_ratio: 10.0,
+            flame_slope: 0.08,
+            flame_curve: 0.1,
+        }
     }
 }
 
@@ -1283,13 +1385,7 @@ impl PhysicsSteps {
     /// Configures real-time multi-rate exchange cadences for particle domains (`sph_dt`, `mpm_dt`)
     /// when a fast peer domain (e.g. circuit or gas) forces sub-500 µs macro steps while SPH/MPM
     /// already maintain internal CFL substepping.
-    pub fn with_rt_particle_cadences(
-        mut self,
-        dt: f64,
-        has_sph: bool,
-        has_mpm: bool,
-        has_fast_peer: bool,
-    ) -> Self {
+    pub fn with_rt_particle_cadences(mut self, dt: f64, has_sph: bool, has_mpm: bool, has_fast_peer: bool) -> Self {
         if has_fast_peer && dt > 0.0 && dt < 5e-4 {
             if has_sph {
                 self.sph_dt = dt.max(1e-3);
@@ -1619,7 +1715,9 @@ impl CaseSetup {
     }
     /// Lookup of the parameters for case `case`: value as typed in the Case Setup and the unit text.
     pub fn lookup(&self, case: usize) -> impl Fn(&str) -> Option<(f64, String)> + '_ {
-        move |n: &str| self.params.iter().find(|p| p.name == n).and_then(|p| p.values.get(case).map(|v| (*v, p.unit.clone())))
+        move |n: &str| {
+            self.params.iter().find(|p| p.name == n).and_then(|p| p.values.get(case).map(|v| (*v, p.unit.clone())))
+        }
     }
     /// Returns a single-case `CaseSetup` containing `base_case` (clamped or empty fallback) as case 0
     /// with all `overrides` applied, without mutating `self`.
@@ -1720,18 +1818,19 @@ impl CaseSetup {
         if self.has_param(name) {
             return;
         }
-        self.params.push(CaseParam { name: name.into(), unit: String::new(), description: String::new(), values: vec![value; self.cases.len()] });
+        self.params.push(CaseParam {
+            name: name.into(),
+            unit: String::new(),
+            description: String::new(),
+            values: vec![value; self.cases.len()],
+        });
     }
     /// Adds a dropdown choice parameter (no-op if a parameter with `name` already exists).
     pub fn add_choice_param(&mut self, name: &str, options: Vec<String>, initial: &str) {
         if self.has_param(name) {
             return;
         }
-        let val = if initial.is_empty() {
-            options.first().cloned().unwrap_or_default()
-        } else {
-            initial.to_string()
-        };
+        let val = if initial.is_empty() { options.first().cloned().unwrap_or_default() } else { initial.to_string() };
         let n = self.cases.len().max(1);
         self.choice_params.push(ChoiceCaseParam {
             name: name.into(),
@@ -1886,10 +1985,7 @@ impl Default for Project {
             next_geom_id: 1,
             opt: None,
             mc: None,
-            physics_flags: PhysicsFlags {
-                baseline_version: crate::VERSION.to_string(),
-                flags: BTreeMap::new(),
-            },
+            physics_flags: PhysicsFlags { baseline_version: crate::VERSION.to_string(), flags: BTreeMap::new() },
             materials: vec![],
             tables: vec![],
             scripts: vec![],
@@ -1917,11 +2013,12 @@ pub struct GeometryUsage {
 
 fn feats_reference_profile(feats: &[crate::geom::GeomFeature], target_id: u32) -> bool {
     feats.iter().any(|f| match &f.shape {
-        crate::geom::GeomOp::Extrude2D { profile, .. }
-        | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
-            crate::geom::ExtrudeTarget::Profile { asset_id, .. } => *asset_id == target_id,
-            crate::geom::ExtrudeTarget::Inline { features } => feats_reference_profile(features, target_id),
-        },
+        crate::geom::GeomOp::Extrude2D { profile, .. } | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+            match profile.as_ref() {
+                crate::geom::ExtrudeTarget::Profile { asset_id, .. } => *asset_id == target_id,
+                crate::geom::ExtrudeTarget::Inline { features } => feats_reference_profile(features, target_id),
+            }
+        }
         _ => false,
     })
 }
@@ -1930,8 +2027,7 @@ fn scrub_feats_profile(feats: &mut [crate::geom::GeomFeature], target_id: u32) -
     let mut changed = false;
     for f in feats {
         match &mut f.shape {
-            crate::geom::GeomOp::Extrude2D { profile, .. }
-            | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+            crate::geom::GeomOp::Extrude2D { profile, .. } | crate::geom::GeomOp::Revolve2D { profile, .. } => {
                 let is_target = matches!(
                     profile.as_ref(),
                     crate::geom::ExtrudeTarget::Profile { asset_id, .. } if *asset_id == target_id
@@ -2160,11 +2256,7 @@ impl Project {
         let id = self.next_geom_id;
         self.next_geom_id += 1;
         asset.id = id;
-        let base = if asset.name.trim().is_empty() {
-            format!("Geometry-{id}")
-        } else {
-            asset.name.trim().to_string()
-        };
+        let base = if asset.name.trim().is_empty() { format!("Geometry-{id}") } else { asset.name.trim().to_string() };
         asset.name = self.unique_geometry_name(&base);
         self.geometries.push(asset);
         id
@@ -2227,9 +2319,7 @@ impl Project {
             if !bound_static.is_empty() {
                 for cn in conns {
                     let touches = [&cn.a, &cn.b].iter().any(|r| {
-                        bound_static
-                            .get(&r.comp)
-                            .is_some_and(|static_names| !static_names.contains(&r.interface))
+                        bound_static.get(&r.comp).is_some_and(|static_names| !static_names.contains(&r.interface))
                     });
                     if touches {
                         connection_count += 1;
@@ -2308,10 +2398,14 @@ impl Project {
         if self.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id)) {
             return true;
         }
-        if self.nav.iter().any(|f| f.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id))) {
+        if self.nav.iter().any(|f| f.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id)))
+        {
             return true;
         }
-        if self.subs.iter().any(|d| !open.contains(d.name.as_str()) && d.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id))) {
+        if self.subs.iter().any(|d| {
+            !open.contains(d.name.as_str())
+                && d.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id))
+        }) {
             return true;
         }
         self.geometries.iter().any(|g| g.id != asset_id && feats_reference_profile(&g.features, asset_id))
@@ -2319,21 +2413,10 @@ impl Project {
 
     /// Binds component `comp_id` to geometry `asset_id` (optionally scoped to `region` / `profile`) and refreshes
     /// cached geometry interfaces for that component.
-    pub fn bind_geometry(
-        &mut self,
-        comp_id: u32,
-        asset_id: u32,
-        region: Option<String>,
-        profile: Option<String>,
-    ) {
+    pub fn bind_geometry(&mut self, comp_id: u32, asset_id: u32, region: Option<String>, profile: Option<String>) {
         let Project { geometries, components, .. } = self;
         if let Some(c) = components.iter_mut().find(|c| c.id == comp_id) {
-            let mut gr = crate::geom::GeomRef {
-                asset_id,
-                region,
-                profile,
-                interfaces: Vec::new(),
-            };
+            let mut gr = crate::geom::GeomRef { asset_id, region, profile, interfaces: Vec::new() };
             if let Some(asset) = geometries.iter().find(|g| g.id == asset_id) {
                 crate::geom::sync::sync_geom_ref(asset, &c.kind, &c.params, &mut gr);
             }
@@ -2355,7 +2438,8 @@ impl Project {
             }
             n += 1;
         };
-        let params = def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
+        let params =
+            def.map(|d| d.params.iter().map(|p| (p.key.to_string(), p.default.clone())).collect()).unwrap_or_default();
         self.components.push(Component {
             id,
             kind: kind.into(),
@@ -2421,7 +2505,9 @@ impl Project {
         if !self.nav.is_empty() {
             crate::subassembly::scrub_component(self, id);
         }
-        if let Some(aid) = orphan_candidate && !self.is_geometry_referenced(aid) {
+        if let Some(aid) = orphan_candidate
+            && !self.is_geometry_referenced(aid)
+        {
             self.geometries.retain(|g| g.id != aid);
         }
         // Scrub dangling references from optimization and Monte Carlo stores.
@@ -2429,16 +2515,14 @@ impl Project {
         // validation reports a blocking error naming the removed component rather than silently
         // leaving an open-loop controller.
         if let Some(old) = removed_name.as_deref() {
-            let still_ref: std::collections::HashSet<String> = if !removed_params.is_empty() && (self.opt.is_some() || self.mc.is_some()) {
-                self.referenced_params().into_iter().collect()
-            } else {
-                std::collections::HashSet::new()
-            };
-            let orphaned: std::collections::HashSet<&str> = removed_params
-                .iter()
-                .map(|s| s.as_str())
-                .filter(|p| !still_ref.contains(*p))
-                .collect();
+            let still_ref: std::collections::HashSet<String> =
+                if !removed_params.is_empty() && (self.opt.is_some() || self.mc.is_some()) {
+                    self.referenced_params().into_iter().collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
+            let orphaned: std::collections::HashSet<&str> =
+                removed_params.iter().map(|s| s.as_str()).filter(|p| !still_ref.contains(*p)).collect();
             if let Some(opt) = &mut self.opt {
                 opt.objectives.retain(|o| !meas_expr_references_comp(&o.expr, old));
                 opt.constraints.retain(|c| !meas_expr_references_comp(&c.expr, old));
@@ -2469,7 +2553,14 @@ impl Project {
         if ca == cb || self.connections.iter().any(|c| (c.a == ca && c.b == cb) || (c.a == cb && c.b == ca)) {
             return false;
         }
-        self.connections.push(Connection { a: ca, b: cb, pts: vec![], ends: None, auto_sides: false, free_segs: vec![] });
+        self.connections.push(Connection {
+            a: ca,
+            b: cb,
+            pts: vec![],
+            ends: None,
+            auto_sides: false,
+            free_segs: vec![],
+        });
         true
     }
 
@@ -2592,7 +2683,8 @@ impl Project {
             }
         };
         // the open level, the definitions of subassemblies (their attributes and the defaults of their exposed parameters)
-        let inner = self.subs.iter().flat_map(|d| d.components.iter()).chain(self.nav.iter().flat_map(|f| f.components.iter()));
+        let inner =
+            self.subs.iter().flat_map(|d| d.components.iter()).chain(self.nav.iter().flat_map(|f| f.components.iter()));
         for c in self.components.iter().chain(inner) {
             for p in c.params.values() {
                 if let Value::Param(n) = p {
@@ -2642,10 +2734,7 @@ impl Project {
                     Some(_) => &self.components,
                     None => &d.components,
                 };
-                let seeds: Vec<u32> = active_comps
-                    .iter()
-                    .filter_map(|c| c.geom.as_ref().map(|g| g.asset_id))
-                    .collect();
+                let seeds: Vec<u32> = active_comps.iter().filter_map(|c| c.geom.as_ref().map(|g| g.asset_id)).collect();
                 let ids = collect_profile_ids(seeds);
                 let names: Vec<&str> = d.params.iter().map(|sp| sp.name.as_str()).collect();
                 (ids, names)
@@ -2682,7 +2771,10 @@ impl Project {
                 continue;
             }
             let unit = f.field_unit(field, &xu, &yu);
-            let v = self.cases.eval_attr(text, case, &unit).map_err(|e| format!("{}: '{key}' {field} [{}]: {e} (Case Setup)", comp.name, text.trim()))?;
+            let v = self
+                .cases
+                .eval_attr(text, case, &unit)
+                .map_err(|e| format!("{}: '{key}' {field} [{}]: {e} (Case Setup)", comp.name, text.trim()))?;
             out.set_field(field, v);
             touched = true;
         }
@@ -2702,17 +2794,28 @@ impl Project {
                 if let Value::Param(text) = v {
                     let is_choice = match &c.sub {
                         Some(r) => crate::subassembly::param_kind(self, &r.def, key).is_some_and(|k| k.is_choice()),
-                        None => crate::library::def(&c.kind).and_then(|d| d.param(key)).is_some_and(|p| p.kind.is_choice()),
+                        None => {
+                            crate::library::def(&c.kind).and_then(|d| d.param(key)).is_some_and(|p| p.kind.is_choice())
+                        }
                     };
                     if is_choice {
                         continue;
                     }
                     // the exposed parameter of a subassembly instance has the unit of the attribute it is tied to
                     let unit = match &c.sub {
-                        Some(r) => crate::subassembly::param_kind(self, &r.def, key).map(crate::subassembly::kind_unit).unwrap_or_default(),
+                        Some(r) => crate::subassembly::param_kind(self, &r.def, key)
+                            .map(crate::subassembly::kind_unit)
+                            .unwrap_or_default(),
                         None => attr_unit(&c.kind, key),
                     };
-                    out.push(ExprSite { comp: c.id, comp_name: c.name.clone(), key: key.clone(), field: None, text: text.clone(), unit });
+                    out.push(ExprSite {
+                        comp: c.id,
+                        comp_name: c.name.clone(),
+                        key: key.clone(),
+                        field: None,
+                        text: text.clone(),
+                        unit,
+                    });
                 }
             }
             for (k, text) in &c.fn_exprs {
@@ -2724,7 +2827,14 @@ impl Project {
                     continue;
                 }
                 let unit = f.field_unit(field, &attr_x_unit(&c.kind, key), &attr_unit(&c.kind, key));
-                out.push(ExprSite { comp: c.id, comp_name: c.name.clone(), key: key.to_string(), field: Some(field.to_string()), text: text.clone(), unit });
+                out.push(ExprSite {
+                    comp: c.id,
+                    comp_name: c.name.clone(),
+                    key: key.to_string(),
+                    field: Some(field.to_string()),
+                    text: text.clone(),
+                    unit,
+                });
             }
         }
         out
@@ -2735,7 +2845,8 @@ impl Project {
     pub fn expr_issues(&self) -> Vec<ExprIssue> {
         // every active case: a function field that fails to resolve in one case would otherwise
         // fall back to its stored number in that case's run without notice
-        let mut cases: Vec<usize> = self.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect();
+        let mut cases: Vec<usize> =
+            self.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect();
         if cases.is_empty() {
             cases.push(0);
         }
@@ -2775,12 +2886,23 @@ impl Project {
                 if let Value::Param(param_name) = v {
                     let opts = match &c.sub {
                         Some(r) => crate::subassembly::param_kind(self, &r.def, key).and_then(|k| k.choice_options()),
-                        None => crate::library::def(&c.kind).and_then(|d| d.param(key)).and_then(|p| p.kind.choice_options()),
+                        None => crate::library::def(&c.kind)
+                            .and_then(|d| d.param(key))
+                            .and_then(|p| p.kind.choice_options()),
                     };
                     if let Some(opts) = opts {
                         let default_val = match &c.sub {
-                            Some(r) => self.subs.iter().find(|d| d.name == r.def).and_then(|d| d.params.iter().find(|sp| sp.name == *key)).map(|sp| sp.default.display()).unwrap_or_default(),
-                            None => crate::library::def(&c.kind).and_then(|d| d.param(key)).map(|p| p.default.display()).unwrap_or_default(),
+                            Some(r) => self
+                                .subs
+                                .iter()
+                                .find(|d| d.name == r.def)
+                                .and_then(|d| d.params.iter().find(|sp| sp.name == *key))
+                                .map(|sp| sp.default.display())
+                                .unwrap_or_default(),
+                            None => crate::library::def(&c.kind)
+                                .and_then(|d| d.param(key))
+                                .map(|p| p.default.display())
+                                .unwrap_or_default(),
                         };
                         out.push(ChoiceParamSite {
                             comp: c.id,
@@ -2829,7 +2951,10 @@ impl Project {
                 // only function (curve) attributes follow a table; a link on any other attribute is ignored
                 let def = crate::library::def(&c.kind);
                 for (key, name) in &c.table_links {
-                    if !def.and_then(|d| d.param(key)).is_some_and(|pd| matches!(pd.kind, crate::library::ParamKind::Func(..))) {
+                    if !def
+                        .and_then(|d| d.param(key))
+                        .is_some_and(|pd| matches!(pd.kind, crate::library::ParamKind::Func(..)))
+                    {
                         continue;
                     }
                     if let Some(f) = crate::materials::find_table(&p.tables, name).and_then(table_as_fn) {
@@ -2890,11 +3015,13 @@ fn table_as_fn(t: &crate::materials::TableAsset) -> Option<FnSpec> {
     let xs = &t.axes[0].coords;
     let (lo, hi) = (*xs.first()?, *xs.last()?);
     let n = (xs.len() * 8).clamp(64, 512);
-    let pts: Vec<[f64; 2]> = (0..=n).filter_map(|k| {
-        // the last sample is exactly `hi`, which rounding could otherwise put outside the table
-        let x = if k == n { hi } else { lo + (hi - lo) * k as f64 / n as f64 };
-        t.eval_1d(x).ok().map(|y| [x, y])
-    }).collect();
+    let pts: Vec<[f64; 2]> = (0..=n)
+        .filter_map(|k| {
+            // the last sample is exactly `hi`, which rounding could otherwise put outside the table
+            let x = if k == n { hi } else { lo + (hi - lo) * k as f64 / n as f64 };
+            t.eval_1d(x).ok().map(|y| [x, y])
+        })
+        .collect();
     (pts.len() >= 2).then_some(FnSpec::Table { pts })
 }
 
@@ -2966,7 +3093,8 @@ pub enum ContactModel {
 }
 
 impl ContactModel {
-    pub const ALL: [ContactModel; 4] = [ContactModel::Hertz, ContactModel::Hooke, ContactModel::Flores, ContactModel::PlainCoulomb];
+    pub const ALL: [ContactModel; 4] =
+        [ContactModel::Hertz, ContactModel::Hooke, ContactModel::Flores, ContactModel::PlainCoulomb];
     pub fn name(&self) -> &'static str {
         match self {
             ContactModel::Hertz => "Hertz (nonlinear)",

@@ -4,9 +4,7 @@
 use num_complex::Complex64;
 use std::f64::consts::LN_10;
 use std::iter::{Product, Sum};
-use std::ops::{
-    Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign,
-};
+use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// Stack-allocated real forward-mode dual number tracking `val` and `N` partial derivatives.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,11 +197,7 @@ impl<const N: usize> Dual64<N> {
             return self;
         }
         let val = self.val.powi(n);
-        let deriv = if n == i32::MIN {
-            (n as f64) * (val / self.val)
-        } else {
-            (n as f64) * self.val.powi(n - 1)
-        };
+        let deriv = if n == i32::MIN { (n as f64) * (val / self.val) } else { (n as f64) * self.val.powi(n - 1) };
         self.chain(val, deriv)
     }
 
@@ -630,18 +624,12 @@ impl<const N: usize> DualC64<N> {
 
     #[inline]
     pub const fn constant(re: f64, im: f64) -> Self {
-        Self {
-            re: Dual64::constant(re),
-            im: Dual64::constant(im),
-        }
+        Self { re: Dual64::constant(re), im: Dual64::constant(im) }
     }
 
     #[inline]
     pub const fn from_real(re: Dual64<N>) -> Self {
-        Self {
-            re,
-            im: Dual64::constant(0.0),
-        }
+        Self { re, im: Dual64::constant(0.0) }
     }
 
     #[inline]
@@ -677,10 +665,7 @@ impl<const N: usize> DualC64<N> {
 
     #[inline]
     pub fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
-        }
+        Self { re: self.re, im: -self.im }
     }
 
     #[inline]
@@ -692,28 +677,19 @@ impl<const N: usize> DualC64<N> {
     pub fn exp(self) -> Self {
         let ea = self.re.exp();
         let (sb, cb) = self.im.sin_cos();
-        Self {
-            re: ea * cb,
-            im: ea * sb,
-        }
+        Self { re: ea * cb, im: ea * sb }
     }
 
     #[inline]
     pub fn sin(self) -> Self {
         let (sa, ca) = self.re.sin_cos();
-        Self {
-            re: sa * self.im.cosh(),
-            im: ca * self.im.sinh(),
-        }
+        Self { re: sa * self.im.cosh(), im: ca * self.im.sinh() }
     }
 
     #[inline]
     pub fn cos(self) -> Self {
         let (sa, ca) = self.re.sin_cos();
-        Self {
-            re: ca * self.im.cosh(),
-            im: -(sa * self.im.sinh()),
-        }
+        Self { re: ca * self.im.cosh(), im: -(sa * self.im.sinh()) }
     }
 }
 
@@ -721,10 +697,7 @@ impl<const N: usize> Neg for DualC64<N> {
     type Output = Self;
     #[inline]
     fn neg(self) -> Self {
-        Self {
-            re: -self.re,
-            im: -self.im,
-        }
+        Self { re: -self.re, im: -self.im }
     }
 }
 
@@ -740,10 +713,7 @@ impl<const N: usize> Add for DualC64<N> {
     type Output = Self;
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        Self {
-            re: self.re + rhs.re,
-            im: self.im + rhs.im,
-        }
+        Self { re: self.re + rhs.re, im: self.im + rhs.im }
     }
 }
 
@@ -751,10 +721,7 @@ impl<const N: usize> Sub for DualC64<N> {
     type Output = Self;
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        Self {
-            re: self.re - rhs.re,
-            im: self.im - rhs.im,
-        }
+        Self { re: self.re - rhs.re, im: self.im - rhs.im }
     }
 }
 
@@ -762,10 +729,7 @@ impl<const N: usize> Mul for DualC64<N> {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
+        Self { re: self.re * rhs.re - self.im * rhs.im, im: self.re * rhs.im + self.im * rhs.re }
     }
 }
 
@@ -777,17 +741,11 @@ impl<const N: usize> Div for DualC64<N> {
         if rhs.re.val.abs() >= rhs.im.val.abs() {
             let r = rhs.im / rhs.re;
             let den = rhs.re + rhs.im * r;
-            Self {
-                re: (self.re + self.im * r) / den,
-                im: (self.im - self.re * r) / den,
-            }
+            Self { re: (self.re + self.im * r) / den, im: (self.im - self.re * r) / den }
         } else {
             let r = rhs.re / rhs.im;
             let den = rhs.im + rhs.re * r;
-            Self {
-                re: (self.re * r + self.im) / den,
-                im: (self.im * r - self.re) / den,
-            }
+            Self { re: (self.re * r + self.im) / den, im: (self.im * r - self.re) / den }
         }
     }
 }
@@ -924,17 +882,11 @@ impl<const N: usize> Div<DualC64<N>> for f64 {
         if rhs.re.val.abs() >= rhs.im.val.abs() {
             let r = rhs.im / rhs.re;
             let den = rhs.re + rhs.im * r;
-            DualC64 {
-                re: self / den,
-                im: (-self * r) / den,
-            }
+            DualC64 { re: self / den, im: (-self * r) / den }
         } else {
             let r = rhs.re / rhs.im;
             let den = rhs.im + rhs.re * r;
-            DualC64 {
-                re: (self * r) / den,
-                im: -self / den,
-            }
+            DualC64 { re: (self * r) / den, im: -self / den }
         }
     }
 }
@@ -1036,17 +988,11 @@ impl<const N: usize> Div<DualC64<N>> for Dual64<N> {
         if rhs.re.val.abs() >= rhs.im.val.abs() {
             let r = rhs.im / rhs.re;
             let den = rhs.re + rhs.im * r;
-            DualC64 {
-                re: self / den,
-                im: -(self * r) / den,
-            }
+            DualC64 { re: self / den, im: -(self * r) / den }
         } else {
             let r = rhs.re / rhs.im;
             let den = rhs.im + rhs.re * r;
-            DualC64 {
-                re: (self * r) / den,
-                im: -self / den,
-            }
+            DualC64 { re: (self * r) / den, im: -self / den }
         }
     }
 }
@@ -1117,10 +1063,7 @@ impl<const N: usize> Mul<Complex64> for DualC64<N> {
         } else if rhs.re == 0.0 {
             Self { re: -self.im * rhs.im, im: self.re * rhs.im }
         } else {
-            Self {
-                re: self.re * rhs.re - self.im * rhs.im,
-                im: self.re * rhs.im + self.im * rhs.re,
-            }
+            Self { re: self.re * rhs.re - self.im * rhs.im, im: self.re * rhs.im + self.im * rhs.re }
         }
     }
 }
@@ -1150,20 +1093,14 @@ impl<const N: usize> Div<Complex64> for DualC64<N> {
             }
             let r = rhs.im / rhs.re;
             let den = rhs.re + rhs.im * r;
-            Self {
-                re: (self.re + self.im * r) / den,
-                im: (self.im - self.re * r) / den,
-            }
+            Self { re: (self.re + self.im * r) / den, im: (self.im - self.re * r) / den }
         } else {
             if rhs.re == 0.0 {
                 return Self { re: self.im / rhs.im, im: -self.re / rhs.im };
             }
             let r = rhs.re / rhs.im;
             let den = rhs.im + rhs.re * r;
-            Self {
-                re: (self.re * r + self.im) / den,
-                im: (self.im * r - self.re) / den,
-            }
+            Self { re: (self.re * r + self.im) / den, im: (self.im * r - self.re) / den }
         }
     }
 }
@@ -1176,38 +1113,23 @@ impl<const N: usize> Div<DualC64<N>> for Complex64 {
             return self.re / rhs;
         }
         if rhs.im.val == 0.0 && rhs.im.grad.iter().all(|&g| g == 0.0) {
-            return DualC64 {
-                re: self.re / rhs.re,
-                im: self.im / rhs.re,
-            };
+            return DualC64 { re: self.re / rhs.re, im: self.im / rhs.re };
         }
         if rhs.re.val.abs() >= rhs.im.val.abs() {
             let r = rhs.im / rhs.re;
             let den = rhs.re + rhs.im * r;
             if self.re == 0.0 {
-                DualC64 {
-                    re: (self.im * r) / den,
-                    im: self.im / den,
-                }
+                DualC64 { re: (self.im * r) / den, im: self.im / den }
             } else {
-                DualC64 {
-                    re: (self.re + self.im * r) / den,
-                    im: (self.im - self.re * r) / den,
-                }
+                DualC64 { re: (self.re + self.im * r) / den, im: (self.im - self.re * r) / den }
             }
         } else {
             let r = rhs.re / rhs.im;
             let den = rhs.im + rhs.re * r;
             if self.re == 0.0 {
-                DualC64 {
-                    re: self.im / den,
-                    im: (self.im * r) / den,
-                }
+                DualC64 { re: self.im / den, im: (self.im * r) / den }
             } else {
-                DualC64 {
-                    re: (self.re * r + self.im) / den,
-                    im: (self.im * r - self.re) / den,
-                }
+                DualC64 { re: (self.re * r + self.im) / den, im: (self.im * r - self.re) / den }
             }
         }
     }

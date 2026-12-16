@@ -63,25 +63,25 @@ use crate::fe::{ElemShape, Mesh, MeshParams, tet_volume};
 use crate::geom::dfm::{DfmSpec, evaluate_dfm_3d_on_grid};
 use crate::geom::export_implicit::{
     IsoExtractMethod, SdfGrid3D, SurfaceMesh3D, extract_contours_2d, extract_surface_3d,
-    extract_surface_3d_dual_contouring_from_grid, extract_surface_3d_from_grid,
-    extract_surface_3d_with_method, fair_surface_taubin,
+    extract_surface_3d_dual_contouring_from_grid, extract_surface_3d_from_grid, extract_surface_3d_with_method,
+    fair_surface_taubin,
 };
 use crate::geom::implicit::{
-    DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, MultiRegionImplicit3D, RbfKernel,
-    TpmsKind, ribbed_gearbox_housing_3d, shape_velocity_3d,
+    DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, MultiRegionImplicit3D, RbfKernel, TpmsKind,
+    ribbed_gearbox_housing_3d, shape_velocity_3d,
 };
 use crate::opt::samplers::SobolSeq;
 use crate::pde::solid::mat::PlaneKind;
 use crate::topopt::driver::count_inverted_tets;
 use crate::topopt::eval_solid::{
     MassInterpolation, SolidFemWorkspace, SolidLinearSolver, SolidSolverCache, SolidSolverOptions,
-    StiffnessInterpolation, StressAggregation, WorkspaceNeeds,
-    eval_compliance_and_ks_stress_unstructured, eval_modal_unstructured,
+    StiffnessInterpolation, StressAggregation, WorkspaceNeeds, eval_compliance_and_ks_stress_unstructured,
+    eval_modal_unstructured,
 };
 use crate::topopt::{
-    CadDomainSdf3D, ContourPoly, ConstraintMargin, EvalStageSpec, StageOutcome, SurfaceMeshPreview,
-    TopOptAnnotation2D, TopOptAnnotation3D, TopOptPhysics, TopologySnapshot, VolumeField3D,
-    build_surface_mesh_preview, build_surface_mesh_preview_multi,
+    CadDomainSdf3D, ConstraintMargin, ContourPoly, EvalStageSpec, StageOutcome, SurfaceMeshPreview, TopOptAnnotation2D,
+    TopOptAnnotation3D, TopOptPhysics, TopologySnapshot, VolumeField3D, build_surface_mesh_preview,
+    build_surface_mesh_preview_multi,
 };
 
 // =================================================================================================
@@ -94,10 +94,7 @@ use crate::topopt::{
 #[inline]
 fn pad_bbox_3d(bbox: [[f64; 3]; 2], pad: f64) -> [[f64; 3]; 2] {
     let p = pad.abs();
-    [
-        [bbox[0][0] - p, bbox[0][1] - p, bbox[0][2] - p],
-        [bbox[1][0] + p, bbox[1][1] + p, bbox[1][2] + p],
-    ]
+    [[bbox[0][0] - p, bbox[0][1] - p, bbox[0][2] - p], [bbox[1][0] + p, bbox[1][1] + p, bbox[1][2] + p]]
 }
 
 /// Retains only the largest 3-node face-connected component of strictly positive-volume `Tet4`
@@ -193,15 +190,9 @@ fn retain_largest_rigid_component(mesh: &Mesh) -> (Mesh, usize, f64) {
     }
 
     let mut out = mesh.clone();
-    out.elems = best_comp
-        .iter()
-        .map(|&li| mesh.elems[valid_idx[li]].clone())
-        .collect();
+    out.elems = best_comp.iter().map(|&li| mesh.elems[valid_idx[li]].clone()).collect();
     if mesh.elem_region.len() == n_raw {
-        out.elem_region = best_comp
-            .iter()
-            .map(|&li| mesh.elem_region[valid_idx[li]])
-            .collect();
+        out.elem_region = best_comp.iter().map(|&li| mesh.elem_region[valid_idx[li]]).collect();
     } else {
         out.elem_region.clear();
     }
@@ -228,12 +219,7 @@ fn mesh_solid_connected_tet(
     let regs: [(u32, &(dyn Fn([f64; 3]) -> f64 + Sync)); 1] = [(1u32, &sdf_fn)];
 
     let run_once = |h: f64, h_min: f64, passes: usize| -> Result<(Mesh, usize, usize, f64), String> {
-        let params = MeshParams {
-            shape,
-            size: h,
-            min_size: h_min.min(h),
-            growth: 1.35,
-        };
+        let params = MeshParams { shape, size: h, min_size: h_min.min(h), growth: 1.35 };
         let raw = mesh_implicit_multiregion_3d(&regs, (bbox[0], bbox[1]), &params, passes, Some(cancel))?;
         let raw_inv = count_inverted_tets(&raw);
         let (clean, pruned, kept_frac) = retain_largest_rigid_component(&raw);
@@ -241,8 +227,7 @@ fn mesh_solid_connected_tet(
     };
 
     const MIN_KEPT_FRAC: f64 = 0.98;
-    let (mut clean, mut raw_inv, mut pruned, mut kept_frac) =
-        run_once(size, min_size, refine_passes)?;
+    let (mut clean, mut raw_inv, mut pruned, mut kept_frac) = run_once(size, min_size, refine_passes)?;
 
     let needs_retry = clean.elems.len() < 16 || kept_frac < MIN_KEPT_FRAC || raw_inv > 0;
     if needs_retry && !cancel.load(Ordering::Relaxed) {
@@ -346,24 +331,13 @@ fn extract_cross_section_snapshot(
         }
     }
 
-    let slice_2d = Implicit2D::DensityGrid2D {
-        origin: [u_min, v_min],
-        dx: du,
-        dy: dv,
-        nx: nu,
-        ny: nv,
-        rho: neg_phi,
-        iso: 0.0,
-    };
+    let slice_2d =
+        Implicit2D::DensityGrid2D { origin: [u_min, v_min], dx: du, dy: dv, nx: nu, ny: nv, rho: neg_phi, iso: 0.0 };
     let bbox_2d = [[u_min, v_min], [u_max, v_max]];
     let raw_contours = extract_contours_2d(&slice_2d, bbox_2d, nu - 1, nv - 1, 0.0, 0);
     let contours: Vec<ContourPoly> = raw_contours
         .into_iter()
-        .map(|c| ContourPoly {
-            region: region_name.to_string(),
-            closed: c.closed,
-            pts: c.points,
-        })
+        .map(|c| ContourPoly { region: region_name.to_string(), closed: c.closed, pts: c.points })
         .collect();
 
     TopologySnapshot {
@@ -392,23 +366,13 @@ fn sdf_grid_to_volume_field_3d(grid: &SdfGrid3D) -> VolumeField3D {
     let density: Vec<f32> = grid
         .phi
         .iter()
-        .map(|&phi| {
-            if phi.is_finite() {
-                (1.0 / (1.0 + (phi / eps).clamp(-40.0, 40.0).exp())) as f32
-            } else {
-                0.0
-            }
-        })
+        .map(|&phi| if phi.is_finite() { (1.0 / (1.0 + (phi / eps).clamp(-40.0, 40.0).exp())) as f32 } else { 0.0 })
         .collect();
     VolumeField3D {
         nx: grid.nx,
         ny: grid.ny,
         nz: grid.nz,
-        origin: [
-            grid.bbox[0][0] as f32,
-            grid.bbox[0][1] as f32,
-            grid.bbox[0][2] as f32,
-        ],
+        origin: [grid.bbox[0][0] as f32, grid.bbox[0][1] as f32, grid.bbox[0][2] as f32],
         spacing: [grid.dx as f32, grid.dy as f32, grid.dz as f32],
         density,
         extra_fields: BTreeMap::new(),
@@ -417,10 +381,7 @@ fn sdf_grid_to_volume_field_3d(grid: &SdfGrid3D) -> VolumeField3D {
 
 /// Spatial-hash inverse-distance-weighted (IDW) interpolation from nodal scalar samples
 /// `(node_idx, position, value)` onto 3D surface vertices `surf_verts`.
-fn idw_map_nodes_to_surface(
-    valid_nodes: &[(usize, [f64; 3], f64)],
-    surf_verts: &[[f64; 3]],
-) -> Vec<f32> {
+fn idw_map_nodes_to_surface(valid_nodes: &[(usize, [f64; 3], f64)], surf_verts: &[[f64; 3]]) -> Vec<f32> {
     let n_verts = surf_verts.len();
     if n_verts == 0 || valid_nodes.is_empty() {
         return Vec::new();
@@ -433,10 +394,7 @@ fn idw_map_nodes_to_surface(
             hi[k] = hi[k].max(p[k]);
         }
     }
-    let span = (hi[0] - lo[0])
-        .max(hi[1] - lo[1])
-        .max(hi[2] - lo[2])
-        .max(1e-4);
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-4);
     let cell_h = (span / 20.0).max(1e-4);
     let inv_h = 1.0 / cell_h;
     let cell_key = |p: [f64; 3]| -> (i32, i32, i32) {
@@ -511,11 +469,7 @@ fn idw_map_nodes_to_surface(
 }
 
 /// Maps nodal 3D displacement magnitude `|u_i| * 1e3` [mm] onto 3D surface vertices `surf_verts`.
-fn map_tet_disp_to_surface_verts(
-    mesh: &Mesh,
-    displacements: &[f64],
-    surf_verts: &[[f64; 3]],
-) -> Vec<f32> {
+fn map_tet_disp_to_surface_verts(mesh: &Mesh, displacements: &[f64], surf_verts: &[[f64; 3]]) -> Vec<f32> {
     let n_nodes = mesh.nodes.len();
     if surf_verts.is_empty() || n_nodes == 0 || displacements.len() < 3 * n_nodes {
         return Vec::new();
@@ -558,13 +512,7 @@ fn surface_preview_multi_from_fea(
     if disp_v.len() == surf.verts.len() {
         fields.insert("Displacement".to_string(), (disp_v, "mm".to_string()));
     }
-    let preview = build_surface_mesh_preview_multi(
-        surf,
-        color,
-        label,
-        fields,
-        Some("Von Mises Stress"),
-    );
+    let preview = build_surface_mesh_preview_multi(surf, color, label, fields, Some("Von Mises Stress"));
     (Some(preview), area, watertight)
 }
 
@@ -609,7 +557,6 @@ pub struct ShapeGrads3D {
 /// Pre-builds `base = builder(theta)` and central-difference perturbed SDFs `builder(theta ± h e_m)`
 /// once (mathematically identical to [`crate::geom::implicit::parameterized_shape_velocity_3d`] at
 /// every face centroid, while avoiding redundant DAG rebuilds across thousands of boundary faces).
-#[allow(clippy::too_many_arguments)]
 pub fn compute_shape_grads_3d<F>(
     mesh: &Mesh,
     ws: &SolidFemWorkspace,
@@ -634,8 +581,7 @@ where
 
     // 1. Identify exterior boundary triangular faces (faces belonging to exactly one tetrahedron).
     const TET_FACES: [[usize; 3]; 4] = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]];
-    let mut face_owner: HashMap<[u32; 3], (usize, [u32; 3], usize)> =
-        HashMap::with_capacity(mesh.elems.len() * 2);
+    let mut face_owner: HashMap<[u32; 3], (usize, [u32; 3], usize)> = HashMap::with_capacity(mesh.elems.len() * 2);
     for (ei, el) in mesh.elems.iter().enumerate() {
         if el.len() < 4 {
             continue;
@@ -644,10 +590,7 @@ where
             let tri = [el[f[0]], el[f[1]], el[f[2]]];
             let mut key = tri;
             key.sort_unstable();
-            face_owner
-                .entry(key)
-                .and_modify(|entry| entry.2 += 1)
-                .or_insert((ei, tri, 1));
+            face_owner.entry(key).and_modify(|entry| entry.2 += 1).or_insert((ei, tri, 1));
         }
     }
 
@@ -664,20 +607,12 @@ where
         let c = mesh.nodes[tri[2] as usize];
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let cr = [
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        ];
+        let cr = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
         let area: f64 = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
         if !area.is_finite() || area <= 1e-18 {
             continue;
         }
-        let cen = [
-            (a[0] + b[0] + c[0]) / 3.0,
-            (a[1] + b[1] + c[1]) / 3.0,
-            (a[2] + b[2] + c[2]) / 3.0,
-        ];
+        let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
         bdy_faces.push((ei, cen, area));
         elem_sed.entry(ei).or_insert_with(|| {
             if ei >= ws.n_elems || ws.ke_unit[ei].is_empty() {
@@ -808,20 +743,12 @@ where
         let c = surf.verts[t[2] as usize];
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let cr = [
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        ];
+        let cr = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
         let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
         if !area.is_finite() || area <= 1e-18 {
             continue;
         }
-        let cen = [
-            (a[0] + b[0] + c[0]) / 3.0,
-            (a[1] + b[1] + c[1]) / 3.0,
-            (a[2] + b[2] + c[2]) / 3.0,
-        ];
+        let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
         let g = base_sdf.grad(cen, grad_eps);
         for m in 0..n_param {
             if let Some((ref sp, ref sm, step)) = pert_pairs[m] {
@@ -870,11 +797,7 @@ pub struct AssemblyHighFidelityReport {
 /// inverse-distance weighting (IDW) over the nearest `Tet4` mesh nodes.
 ///
 /// Produces a smooth, non-negative `Vec<f32>` in `[MPa]` matching `surf_verts.len()`.
-fn map_tet_stress_to_surface_verts(
-    mesh: &Mesh,
-    vm_elem_mpa: &[f64],
-    surf_verts: &[[f64; 3]],
-) -> Vec<f32> {
+fn map_tet_stress_to_surface_verts(mesh: &Mesh, vm_elem_mpa: &[f64], surf_verts: &[[f64; 3]]) -> Vec<f32> {
     let n_verts = surf_verts.len();
     let n_nodes = mesh.nodes.len();
     if n_verts == 0 || n_nodes == 0 || mesh.elems.is_empty() || vm_elem_mpa.is_empty() {
@@ -1070,10 +993,7 @@ impl GearboxHousingTopOpt {
     /// Decodes the 8-variable design vector `theta` into a [`GearboxHousingParams`] struct.
     pub fn params_from_theta(&self, theta: &[f64]) -> Result<GearboxHousingParams, String> {
         if theta.len() != 8 {
-            return Err(format!(
-                "GearboxHousingTopOpt expects 8 design variables, got {}",
-                theta.len()
-            ));
+            return Err(format!("GearboxHousingTopOpt expects 8 design variables, got {}", theta.len()));
         }
         if theta.iter().any(|v| !v.is_finite()) {
             return Err("GearboxHousingTopOpt received non-finite design parameter".into());
@@ -1103,15 +1023,16 @@ impl GearboxHousingTopOpt {
     }
 
     /// Builds the 3D multi-region SDF and effective solid SDF for `theta`.
-    pub fn build_implicit(&self, theta: &[f64]) -> Result<(GearboxHousingParams, MultiRegionImplicit3D, Implicit3D, [[f64; 3]; 2]), String> {
+    pub fn build_implicit(
+        &self,
+        theta: &[f64],
+    ) -> Result<(GearboxHousingParams, MultiRegionImplicit3D, Implicit3D, [[f64; 3]; 2]), String> {
         let params = self.params_from_theta(theta)?;
         let multi = ribbed_gearbox_housing_3d(&params);
         let eff = multi
             .to_effective_implicit(0.0)
             .ok_or_else(|| "ribbed_gearbox_housing_3d produced an empty implicit stack".to_string())?;
-        let raw_bbox = multi
-            .bbox()
-            .ok_or_else(|| "ribbed_gearbox_housing_3d produced no bounding box".to_string())?;
+        let raw_bbox = multi.bbox().ok_or_else(|| "ribbed_gearbox_housing_3d produced no bounding box".to_string())?;
         // Pad outward so all 6 faces of `bbox` are strictly outside the solid (phi > 0)
         let pad = 0.014;
         let bbox = pad_bbox_3d(raw_bbox, pad);
@@ -1148,18 +1069,11 @@ impl GearboxHousingTopOpt {
             .collect();
         if pinned_nodes.len() < 6 {
             // Fallback 1: all nodes in the bottom flange Z-slice if perimeter is too sparse.
-            pinned_nodes = (0..n_nodes)
-                .filter(|&i| mesh.nodes[i][2] <= z_cut)
-                .collect();
+            pinned_nodes = (0..n_nodes).filter(|&i| mesh.nodes[i][2] <= z_cut).collect();
         }
         if pinned_nodes.len() < 6 {
             // Fallback 2: pin the lowest 5% (at least 12) nodes so rigid-body modes are strictly removed.
-            let mut by_z: Vec<(f64, usize)> = mesh
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p[2], i))
-                .collect();
+            let mut by_z: Vec<(f64, usize)> = mesh.nodes.iter().enumerate().map(|(i, p)| (p[2], i)).collect();
             by_z.sort_by(|a, b| a.0.total_cmp(&b.0));
             let take_n = (n_nodes / 20).clamp(12, n_nodes);
             pinned_nodes = by_z.into_iter().take(take_n).map(|(_, i)| i).collect();
@@ -1185,10 +1099,7 @@ impl GearboxHousingTopOpt {
         let f_rad_y = 0.65 * self.bearing_radial_load_n;
         let f_tan_z = 0.76 * self.bearing_radial_load_n;
         let f_ax_x = self.bearing_axial_load_n;
-        let shaft_loads = [
-            [f_ax_x, -f_rad_y, f_tan_z],
-            [-f_ax_x, f_rad_y, -0.5 * f_tan_z],
-        ];
+        let shaft_loads = [[f_ax_x, -f_rad_y, f_tan_z], [-f_ax_x, f_rad_y, -0.5 * f_tan_z]];
 
         for (shaft_idx, &yc) in params.bearing_offsets_y.iter().enumerate() {
             let load = shaft_loads[shaft_idx % 2];
@@ -1289,19 +1200,11 @@ impl GearboxHousingTopOpt {
         let mut dfm_query_spec = self.dfm_spec.clone();
         dfm_query_spec.check_islands = false;
         let dfm = evaluate_dfm_3d_on_grid(&grid, &eff_sdf, None, &dfm_query_spec);
-        let islands = if self.dfm_spec.check_islands {
-            grid.count_islands_subvoxel(0.45)
-        } else {
-            0
-        };
+        let islands = if self.dfm_spec.check_islands { grid.count_islands_subvoxel(0.45) } else { 0 };
 
         // Enforce measured opposing-normal DFM wall thickness directly (sharp-corner chord
         // grazing is filtered inside `dfm.rs` via opposing normal + interior midpoint checks).
-        let dfm_min_wall_m = if dfm.min_wall_m.is_finite() {
-            dfm.min_wall_m
-        } else {
-            0.0
-        };
+        let dfm_min_wall_m = if dfm.min_wall_m.is_finite() { dfm.min_wall_m } else { 0.0 };
 
         let vol_m3 = grid.solid_volume();
         if !(vol_m3 > 0.0) || !vol_m3.is_finite() {
@@ -1311,20 +1214,10 @@ impl GearboxHousingTopOpt {
 
         let mut constraints = Vec::new();
         if let Some(t_min) = self.dfm_spec.min_wall_m {
-            constraints.push(ConstraintMargin::ge(
-                "dfm_min_wall_mm",
-                dfm_min_wall_m * 1e3,
-                t_min * 1e3,
-                "mm",
-            ));
+            constraints.push(ConstraintMargin::ge("dfm_min_wall_mm", dfm_min_wall_m * 1e3, t_min * 1e3, "mm"));
         }
         if let Some(t_max) = self.dfm_spec.max_wall_m {
-            constraints.push(ConstraintMargin::le(
-                "dfm_max_wall_mm",
-                dfm.max_wall_m * 1e3,
-                t_max * 1e3,
-                "mm",
-            ));
+            constraints.push(ConstraintMargin::le("dfm_max_wall_mm", dfm.max_wall_m * 1e3, t_max * 1e3, "mm"));
         }
         constraints.push(ConstraintMargin::ge(
             "dfm_fillet_radius_mm",
@@ -1333,28 +1226,13 @@ impl GearboxHousingTopOpt {
             "mm",
         ));
         if let Some(min_dr) = self.dfm_spec.min_draft_deg {
-            constraints.push(ConstraintMargin::ge(
-                "dfm_draft_deg",
-                dfm.min_draft_deg,
-                min_dr,
-                "deg",
-            ));
+            constraints.push(ConstraintMargin::ge("dfm_draft_deg", dfm.min_draft_deg, min_dr, "deg"));
         }
         if self.dfm_spec.check_islands {
-            constraints.push(ConstraintMargin::le(
-                "dfm_floating_islands",
-                islands as f64,
-                0.0,
-                "count",
-            ));
+            constraints.push(ConstraintMargin::le("dfm_floating_islands", islands as f64, 0.0, "count"));
         }
         if self.dfm_spec.check_trapped_voids {
-            constraints.push(ConstraintMargin::le(
-                "dfm_trapped_cavities",
-                dfm.trapped_voids as f64,
-                0.0,
-                "count",
-            ));
+            constraints.push(ConstraintMargin::le("dfm_trapped_cavities", dfm.trapped_voids as f64, 0.0, "count"));
         }
 
         let mut metrics = BTreeMap::new();
@@ -1371,12 +1249,8 @@ impl GearboxHousingTopOpt {
         // Extract watertight 3D surface preview (aluminum silver) from the shared grid +
         // YZ mid-plane (x = 0) 2D slice so the inspector can toggle [3D Geometry | 2D Slice].
         let surf = extract_surface_3d_from_grid(&grid, Some(&eff_sdf), 0.0, 1);
-        let (mesh_3d, surf_area_m2, watertight) = surface_preview_from_mesh(
-            &surf,
-            [182, 192, 204, 255],
-            "Gearbox Housing 3D",
-            None,
-        );
+        let (mesh_3d, surf_area_m2, watertight) =
+            surface_preview_from_mesh(&surf, [182, 192, 204, 255], "Gearbox Housing 3D", None);
         let mut snap_summary = BTreeMap::new();
         snap_summary.insert("volume_m3".to_string(), vol_m3);
         snap_summary.insert("surface_area_m2".to_string(), surf_area_m2);
@@ -1407,11 +1281,7 @@ impl GearboxHousingTopOpt {
                 center: [yc, 0.0],
                 radius: params.bearing_bore_radius,
                 keep_in_radius: Some(params.bearing_boss_radius),
-                label: if idx == 0 {
-                    "Input Pinion Bore".to_string()
-                } else {
-                    "Output Bull-Gear Bore".to_string()
-                },
+                label: if idx == 0 { "Input Pinion Bore".to_string() } else { "Output Bull-Gear Bore".to_string() },
             });
         }
         // Attach 3D engineering annotations (base mounting flange, bearing shaft axes, bearing loads).
@@ -1431,17 +1301,9 @@ impl GearboxHousingTopOpt {
                 axis: [1.0, 0.0, 0.0],
                 radius: params.bearing_bore_radius as f32,
                 length: bore_len,
-                label: if idx == 0 {
-                    "Input Shaft Bore".to_string()
-                } else {
-                    "Output Shaft Bore".to_string()
-                },
+                label: if idx == 0 { "Input Shaft Bore".to_string() } else { "Output Shaft Bore".to_string() },
             });
-            let dir = if idx == 0 {
-                [0.25_f32, -0.60, 0.76]
-            } else {
-                [-0.25_f32, 0.60, -0.38]
-            };
+            let dir = if idx == 0 { [0.25_f32, -0.60, 0.76] } else { [-0.25_f32, 0.60, -0.38] };
             snapshot.annotations_3d.push(TopOptAnnotation3D::ForceArrow {
                 origin: [hx as f32, yc as f32, 0.0],
                 dir,
@@ -1504,38 +1366,16 @@ impl GearboxHousingTopOpt {
         let (params, _multi, eff_sdf, bbox) = self.build_implicit(theta)?;
         let wall_ref = params.wall_thickness.min(params.flange_thickness).max(0.004);
         let eff_size = (0.88 * self.mesh_size_m).clamp(0.0085, 0.0155);
-        let eff_min_size = (0.88 * self.mesh_min_size_m)
-            .min(1.05 * wall_ref)
-            .clamp(0.0055, 0.72 * eff_size);
+        let eff_min_size = (0.88 * self.mesh_min_size_m).min(1.05 * wall_ref).clamp(0.0055, 0.72 * eff_size);
         let eff_refine = self.mesh_refine_passes.max(1);
 
-        let (mesh, _raw_inv, _pruned) = mesh_solid_connected_tet(
-            &eff_sdf,
-            bbox,
-            ElemShape::Tet10,
-            eff_size,
-            eff_min_size,
-            eff_refine,
-            cancel,
-        )?;
+        let (mesh, _raw_inv, _pruned) =
+            mesh_solid_connected_tet(&eff_sdf, bbox, ElemShape::Tet10, eff_size, eff_min_size, eff_refine, cancel)?;
         let inv_tets = count_inverted_tets(&mesh);
-        let (fixed_dofs, f_vec, bore_nodes) =
-            self.build_bcs_and_loads(&mesh, &params, eff_size)?;
+        let (fixed_dofs, f_vec, bore_nodes) = self.build_bcs_and_loads(&mesh, &params, eff_size)?;
 
-        let needs = WorkspaceNeeds {
-            mass: self.enable_modal_stage,
-            thermal: false,
-            thermo_elastic: false,
-        };
-        let ws = SolidFemWorkspace::new_with_needs(
-            &mesh,
-            self.nu,
-            PlaneKind::Strain,
-            1.0,
-            0.0,
-            needs,
-            None,
-        )?;
+        let needs = WorkspaceNeeds { mass: self.enable_modal_stage, thermal: false, thermo_elastic: false };
+        let ws = SolidFemWorkspace::new_with_needs(&mesh, self.nu, PlaneKind::Strain, 1.0, 0.0, needs, None)?;
         let vol_m3: f64 = ws.elem_volumes.iter().sum();
         let mass_kg = vol_m3 * self.rho_kg_m3;
         let rho_ones = vec![1.0; ws.n_elems];
@@ -1543,16 +1383,9 @@ impl GearboxHousingTopOpt {
         let res = eval_compliance_and_ks_stress_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: self.e_pa * 1e-9,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
             0.0,
-            StressAggregation::Ks {
-                rho_ks: 12.0,
-                sigma_ref: self.sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
             &fixed_dofs,
             None,
             &f_vec,
@@ -1564,10 +1397,7 @@ impl GearboxHousingTopOpt {
         let u = &res.displacements;
         let mut max_disp_m = 0.0_f64;
         for ni in 0..mesh.nodes.len() {
-            let d = (u[3 * ni] * u[3 * ni]
-                + u[3 * ni + 1] * u[3 * ni + 1]
-                + u[3 * ni + 2] * u[3 * ni + 2])
-                .sqrt();
+            let d = (u[3 * ni] * u[3 * ni] + u[3 * ni + 1] * u[3 * ni + 1] + u[3 * ni + 2] * u[3 * ni + 2]).sqrt();
             if d > max_disp_m {
                 max_disp_m = d;
             }
@@ -1585,15 +1415,8 @@ impl GearboxHousingTopOpt {
             eval_modal_unstructured(
                 &ws,
                 &rho_ones,
-                StiffnessInterpolation::Simp {
-                    p: 1.0,
-                    e0: self.e_pa,
-                    e_min: 1.0,
-                },
-                MassInterpolation::Linear {
-                    rho0: self.rho_kg_m3,
-                    rho_min: 1e-6,
-                },
+                StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: 1.0 },
+                MassInterpolation::Linear { rho0: self.rho_kg_m3, rho_min: 1e-6 },
                 true,
                 &[],
                 &fixed_dofs,
@@ -1669,18 +1492,14 @@ impl GearboxHousingTopOpt {
             let s = map_tet_stress_to_surface_verts(mesh, vm, &surf.verts);
             (!s.is_empty()).then_some((s, "Von Mises Stress", "MPa"))
         });
-        let (preview, _, _) =
-            surface_preview_from_mesh(&surf, [182, 192, 204, 255], "Gearbox Housing 3D", scalars);
+        let (preview, _, _) = surface_preview_from_mesh(&surf, [182, 192, 204, 255], "Gearbox Housing 3D", scalars);
         preview
     }
 
     /// Evaluates the winning gearbox housing candidate `theta` at high surface resolution
     /// (`68 x 52 x 44`, `project_iters = 3`, crease-preserving Taubin fairing) and maps Stage-1
     /// 3D `Tet4` von Mises stress [MPa] onto the surface vertices for final visualization.
-    pub fn eval_winner_high_res_preview(
-        &self,
-        theta: &[f64],
-    ) -> Option<(SurfaceMeshPreview, BTreeMap<String, f64>)> {
+    pub fn eval_winner_high_res_preview(&self, theta: &[f64]) -> Option<(SurfaceMeshPreview, BTreeMap<String, f64>)> {
         let (params, _multi, eff_sdf, bbox) = self.build_implicit(theta).ok()?;
         let mut surf = extract_surface_3d(&eff_sdf, bbox, 68, 52, 44, 0.0, 3);
         if surf.tris.is_empty() {
@@ -1702,26 +1521,13 @@ impl GearboxHousingTopOpt {
         let cancel = AtomicBool::new(false);
         let wall_ref = params.wall_thickness.min(params.flange_thickness).max(0.004);
         let eff_size = self.mesh_size_m.clamp(0.009, 0.016);
-        let eff_min_size = self
-            .mesh_min_size_m
-            .min(1.10 * wall_ref)
-            .clamp(0.0060, 0.72 * eff_size);
-        let eff_refine = if eff_size > 1.25 * wall_ref {
-            self.mesh_refine_passes.max(1)
-        } else {
-            self.mesh_refine_passes
-        };
+        let eff_min_size = self.mesh_min_size_m.min(1.10 * wall_ref).clamp(0.0060, 0.72 * eff_size);
+        let eff_refine =
+            if eff_size > 1.25 * wall_ref { self.mesh_refine_passes.max(1) } else { self.mesh_refine_passes };
 
         let mut stress_scalars: Option<(Vec<f32>, &str, &str)> = None;
-        if let Ok((mesh, _, _)) = mesh_solid_connected_tet4(
-            &eff_sdf,
-            bbox,
-            eff_size,
-            eff_min_size,
-            eff_refine,
-            &cancel,
-        ) && let Ok((fixed_dofs, f_vec, bore_nodes)) =
-            self.build_bcs_and_loads(&mesh, &params, eff_size)
+        if let Ok((mesh, _, _)) = mesh_solid_connected_tet4(&eff_sdf, bbox, eff_size, eff_min_size, eff_refine, &cancel)
+            && let Ok((fixed_dofs, f_vec, bore_nodes)) = self.build_bcs_and_loads(&mesh, &params, eff_size)
             && let Ok(ws) = SolidFemWorkspace::new_elastic_only(&mesh, self.nu, PlaneKind::Strain, 1.0)
         {
             let rho_ones = vec![1.0; ws.n_elems];
@@ -1729,16 +1535,9 @@ impl GearboxHousingTopOpt {
             if let Ok(res) = eval_compliance_and_ks_stress_unstructured(
                 &ws,
                 &rho_ones,
-                StiffnessInterpolation::Simp {
-                    p: 1.0,
-                    e0: self.e_pa,
-                    e_min: self.e_pa * 1e-9,
-                },
+                StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
                 0.0,
-                StressAggregation::Ks {
-                    rho_ks: 12.0,
-                    sigma_ref: self.sigma_allow_pa,
-                },
+                StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
                 &fixed_dofs,
                 None,
                 &f_vec,
@@ -1748,8 +1547,7 @@ impl GearboxHousingTopOpt {
             ) && res.compliance.is_finite()
                 && res.compliance > 0.0
             {
-                let elem_vm_mpa: Vec<f64> =
-                    res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
+                let elem_vm_mpa: Vec<f64> = res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
                 let verts_vm = map_tet_stress_to_surface_verts(&mesh, &elem_vm_mpa, &surf.verts);
                 if !verts_vm.is_empty() {
                     stress_scalars = Some((verts_vm, "Von Mises Stress", "MPa"));
@@ -1767,12 +1565,8 @@ impl GearboxHousingTopOpt {
             }
         }
 
-        let (preview_opt, _, _) = surface_preview_from_mesh(
-            &surf,
-            [182, 192, 204, 255],
-            "Gearbox Housing 3D",
-            stress_scalars,
-        );
+        let (preview_opt, _, _) =
+            surface_preview_from_mesh(&surf, [182, 192, 204, 255], "Gearbox Housing 3D", stress_scalars);
         preview_opt.map(|p| (p, summary))
     }
 
@@ -1797,34 +1591,17 @@ impl GearboxHousingTopOpt {
 
         // Wall-thickness-aware adaptive sizing so coarse external mesh settings still resolve
         // thin housing walls and bearing bosses into a single face-connected SPD Tet4 mesh.
-        let wall_ref = st
-            .params
-            .wall_thickness
-            .min(st.params.flange_thickness)
-            .max(0.004);
+        let wall_ref = st.params.wall_thickness.min(st.params.flange_thickness).max(0.004);
         let eff_size = self.mesh_size_m.clamp(0.009, 0.016);
-        let eff_min_size = self
-            .mesh_min_size_m
-            .min(1.10 * wall_ref)
-            .clamp(0.0060, 0.72 * eff_size);
-        let eff_refine = if eff_size > 1.25 * wall_ref {
-            self.mesh_refine_passes.max(1)
-        } else {
-            self.mesh_refine_passes
-        };
+        let eff_min_size = self.mesh_min_size_m.min(1.10 * wall_ref).clamp(0.0060, 0.72 * eff_size);
+        let eff_refine =
+            if eff_size > 1.25 * wall_ref { self.mesh_refine_passes.max(1) } else { self.mesh_refine_passes };
 
-        let (mesh, raw_inv_tets, pruned_elems) = mesh_solid_connected_tet4(
-            &st.eff_sdf,
-            st.bbox,
-            eff_size,
-            eff_min_size,
-            eff_refine,
-            cancel,
-        )?;
+        let (mesh, raw_inv_tets, pruned_elems) =
+            mesh_solid_connected_tet4(&st.eff_sdf, st.bbox, eff_size, eff_min_size, eff_refine, cancel)?;
         let inv_tets = count_inverted_tets(&mesh);
 
-        let (fixed_dofs, f_vec, bore_nodes) =
-            self.build_bcs_and_loads(&mesh, &st.params, eff_size)?;
+        let (fixed_dofs, f_vec, bore_nodes) = self.build_bcs_and_loads(&mesh, &st.params, eff_size)?;
         let ws = SolidFemWorkspace::new_elastic_only(&mesh, self.nu, PlaneKind::Strain, 1.0)?;
         let mesh_vol: f64 = ws.elem_volumes.iter().sum();
         let mesh_mass_kg = mesh_vol * self.rho_kg_m3;
@@ -1837,16 +1614,9 @@ impl GearboxHousingTopOpt {
         let res = eval_compliance_and_ks_stress_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: self.e_pa * 1e-9,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
             0.0,
-            StressAggregation::Ks {
-                rho_ks: 12.0,
-                sigma_ref: self.sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
             &fixed_dofs,
             None,
             &f_vec,
@@ -1881,12 +1651,7 @@ impl GearboxHousingTopOpt {
 
         let constraints = vec![
             ConstraintMargin::le("max_von_mises_mpa", max_vm_mpa, allow_mpa, "MPa"),
-            ConstraintMargin::le(
-                "bore_deflection_mm",
-                max_bore_defl_mm,
-                self.max_bore_deflection_mm,
-                "mm",
-            ),
+            ConstraintMargin::le("bore_deflection_mm", max_bore_defl_mm, self.max_bore_deflection_mm, "mm"),
         ];
 
         let mut objectives = BTreeMap::new();
@@ -1920,14 +1685,10 @@ impl GearboxHousingTopOpt {
                     snap.mesh_3d = preview;
                 }
             }
-            snap.summary_metrics
-                .insert("mass_kg".to_string(), st.mass_kg);
-            snap.summary_metrics
-                .insert("compliance_j".to_string(), res.compliance);
-            snap.summary_metrics
-                .insert("max_von_mises_mpa".to_string(), max_vm_mpa);
-            snap.summary_metrics
-                .insert("bore_deflection_mm".to_string(), max_bore_defl_mm);
+            snap.summary_metrics.insert("mass_kg".to_string(), st.mass_kg);
+            snap.summary_metrics.insert("compliance_j".to_string(), res.compliance);
+            snap.summary_metrics.insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+            snap.summary_metrics.insert("bore_deflection_mm".to_string(), max_bore_defl_mm);
             snap
         });
 
@@ -1973,9 +1734,8 @@ impl GearboxHousingTopOpt {
             return Err("GearboxHousingTopOpt Stage 2 cancelled".into());
         }
 
-        let has_ws = state
-            .downcast_ref::<GearboxStageState>()
-            .is_some_and(|s| s.ws.is_some() && s.fixed_dofs.is_some());
+        let has_ws =
+            state.downcast_ref::<GearboxStageState>().is_some_and(|s| s.ws.is_some() && s.fixed_dofs.is_some());
         if !has_ws {
             let _ = self.run_stage1(theta, false, state, cancel)?;
         }
@@ -1997,28 +1757,17 @@ impl GearboxHousingTopOpt {
                 }
             }
         }
-        let ws = st
-            .ws
-            .as_ref()
-            .ok_or_else(|| "missing SolidFemWorkspace for GearboxHousingTopOpt Stage 2".to_string())?;
-        let fixed_dofs = st
-            .fixed_dofs
-            .as_ref()
-            .ok_or_else(|| "missing fixed_dofs for GearboxHousingTopOpt Stage 2".to_string())?;
+        let ws =
+            st.ws.as_ref().ok_or_else(|| "missing SolidFemWorkspace for GearboxHousingTopOpt Stage 2".to_string())?;
+        let fixed_dofs =
+            st.fixed_dofs.as_ref().ok_or_else(|| "missing fixed_dofs for GearboxHousingTopOpt Stage 2".to_string())?;
 
         let rho_ones = vec![1.0; ws.n_elems];
         let modal = eval_modal_unstructured(
             ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: 1.0,
-            },
-            MassInterpolation::Linear {
-                rho0: self.rho_kg_m3,
-                rho_min: 1e-6,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: 1.0 },
+            MassInterpolation::Linear { rho0: self.rho_kg_m3, rho_min: 1e-6 },
             true,
             &[],
             fixed_dofs,
@@ -2030,12 +1779,7 @@ impl GearboxHousingTopOpt {
         )?;
 
         let f1_hz = modal.freqs_hz.first().copied().unwrap_or(0.0);
-        let constraints = vec![ConstraintMargin::ge(
-            "min_freq_hz",
-            f1_hz,
-            self.min_freq_hz,
-            "Hz",
-        )];
+        let constraints = vec![ConstraintMargin::ge("min_freq_hz", f1_hz, self.min_freq_hz, "Hz")];
 
         let mut metrics = BTreeMap::new();
         for (idx, &f_hz) in modal.freqs_hz.iter().enumerate() {
@@ -2061,11 +1805,7 @@ impl TopOptPhysics for GearboxHousingTopOpt {
 
     fn stages(&self) -> Vec<EvalStageSpec> {
         let mut stages = vec![
-            EvalStageSpec {
-                name: "SDF Rebuild & Castability/DFM Gate".to_string(),
-                nominal_ms: 4.0,
-                gate: true,
-            },
+            EvalStageSpec { name: "SDF Rebuild & Castability/DFM Gate".to_string(), nominal_ms: 4.0, gate: true },
             EvalStageSpec {
                 name: "3D Tet4 Bearing-Load Static Stress & Stiffness".to_string(),
                 nominal_ms: 120.0,
@@ -2083,10 +1823,7 @@ impl TopOptPhysics for GearboxHousingTopOpt {
     }
 
     fn objective_specs(&self) -> Vec<(String, bool, String)> {
-        vec![
-            ("mass_kg".to_string(), true, "kg".to_string()),
-            ("compliance_j".to_string(), true, "J".to_string()),
-        ]
+        vec![("mass_kg".to_string(), true, "kg".to_string()), ("compliance_j".to_string(), true, "J".to_string())]
     }
 
     fn var_bounds(&self) -> Vec<(String, f64, f64)> {
@@ -2128,9 +1865,7 @@ impl TopOptPhysics for GearboxHousingTopOpt {
             0 => self.run_stage0(theta, need_grads, state, cancel),
             1 => self.run_stage1(theta, need_grads, state, cancel),
             2 if self.enable_modal_stage => self.run_stage2(theta, state, cancel),
-            _ => Err(format!(
-                "GearboxHousingTopOpt: invalid stage index {stage_idx}"
-            )),
+            _ => Err(format!("GearboxHousingTopOpt: invalid stage index {stage_idx}")),
         }
     }
 }
@@ -2163,10 +1898,7 @@ pub fn run_lights_out_rebuild_benchmark(n_samples: usize) -> RebuildBenchmarkRep
     run_lights_out_rebuild_benchmark_impl(n_samples, None)
 }
 
-fn run_lights_out_rebuild_benchmark_impl(
-    n_samples: usize,
-    cancel: Option<&AtomicBool>,
-) -> RebuildBenchmarkReport {
+fn run_lights_out_rebuild_benchmark_impl(n_samples: usize, cancel: Option<&AtomicBool>) -> RebuildBenchmarkReport {
     struct SampleOutcome {
         exact_build: bool,
         watertight_surface: bool,
@@ -2186,12 +1918,7 @@ fn run_lights_out_rebuild_benchmark_impl(
     let mut sobol = SobolSeq::new(d, true, 0x6E4B_0F2A_3109_5511);
     let unit_pts = sobol.draw(n);
 
-    let mesh_params = MeshParams {
-        shape: ElemShape::Tet4,
-        size: 0.024,
-        min_size: 0.018,
-        growth: 1.4,
-    };
+    let mesh_params = MeshParams { shape: ElemShape::Tet4, size: 0.024, min_size: 0.018, growth: 1.4 };
 
     let eval_sample = |u: &Vec<f64>| -> SampleOutcome {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -2206,11 +1933,7 @@ fn run_lights_out_rebuild_benchmark_impl(
             };
         }
 
-        let theta: Vec<f64> = bounds
-            .iter()
-            .enumerate()
-            .map(|(j, &(_, lo, hi))| lo + u[j] * (hi - lo))
-            .collect();
+        let theta: Vec<f64> = bounds.iter().enumerate().map(|(j, &(_, lo, hi))| lo + u[j] * (hi - lo)).collect();
 
         let tr = Instant::now();
         let built = problem.build_implicit(&theta);
@@ -2238,19 +1961,17 @@ fn run_lights_out_rebuild_benchmark_impl(
         let surf = extract_surface_3d(&eff_sdf, bbox, 22, 18, 16, 0.0, 1);
         let surface_ms = ts.elapsed().as_secs_f64() * 1e3;
         let vol_m3 = surf.volume();
-        let (watertight_surface, vol_cm3) =
-            if surf.is_watertight_manifold() && vol_m3.is_finite() && vol_m3 > 0.0 {
-                (true, Some(vol_m3 * 1e6))
-            } else {
-                (false, None)
-            };
+        let (watertight_surface, vol_cm3) = if surf.is_watertight_manifold() && vol_m3.is_finite() && vol_m3 > 0.0 {
+            (true, Some(vol_m3 * 1e6))
+        } else {
+            (false, None)
+        };
 
         // Conforming 3D Tet4 lattice-cleaved mesh check
         let tm = Instant::now();
         let sdf_fn = |p: [f64; 3]| eff_sdf.eval(p);
         let regs: [(u32, &(dyn Fn([f64; 3]) -> f64 + Sync)); 1] = [(1u32, &sdf_fn)];
-        let mesh_res =
-            mesh_implicit_multiregion_3d(&regs, (bbox[0], bbox[1]), &mesh_params, 0, cancel);
+        let mesh_res = mesh_implicit_multiregion_3d(&regs, (bbox[0], bbox[1]), &mesh_params, 0, cancel);
         let tet_ms = tm.elapsed().as_secs_f64() * 1e3;
         let zero_inverted_tet_mesh = matches!(
             mesh_res,
@@ -2270,13 +1991,12 @@ fn run_lights_out_rebuild_benchmark_impl(
 
     // Parallelize across independent Sobol samples when not already on a rayon worker thread;
     // `collect()` preserves deterministic index order for reduction.
-    let outcomes: Vec<SampleOutcome> =
-        if rayon::current_thread_index().is_none() && unit_pts.len() > 1 {
-            use rayon::prelude::*;
-            unit_pts.par_iter().map(eval_sample).collect()
-        } else {
-            unit_pts.iter().map(eval_sample).collect()
-        };
+    let outcomes: Vec<SampleOutcome> = if rayon::current_thread_index().is_none() && unit_pts.len() > 1 {
+        use rayon::prelude::*;
+        unit_pts.par_iter().map(eval_sample).collect()
+    } else {
+        unit_pts.iter().map(eval_sample).collect()
+    };
 
     let mut exact_builds = 0usize;
     let mut watertight_surfaces = 0usize;
@@ -2482,10 +2202,7 @@ impl GradedTpmsPanelTopOpt {
     ///   smoothly blended via $C^2$ cubic `smin_cubic` with crisp vertical through-bolt holes.
     pub fn build_implicit(&self, theta: &[f64]) -> Result<(Implicit3D, [[f64; 3]; 2]), String> {
         if theta.len() != 6 {
-            return Err(format!(
-                "GradedTpmsPanelTopOpt expects 6 design variables, got {}",
-                theta.len()
-            ));
+            return Err(format!("GradedTpmsPanelTopOpt expects 6 design variables, got {}", theta.len()));
         }
         if theta.iter().any(|v| !v.is_finite()) {
             return Err("GradedTpmsPanelTopOpt received non-finite design parameter".into());
@@ -2504,21 +2221,12 @@ impl GradedTpmsPanelTopOpt {
             thickness: theta[0].max(1e-5),
             grade_coeffs: Some(grade),
         };
-        let env_box = Implicit3D::Box {
-            center: [0.0, 0.0, 0.0],
-            half_extents: [hx, hy, hz],
-        };
+        let env_box = Implicit3D::Box { center: [0.0, 0.0, 0.0], half_extents: [hx, hy, hz] };
         let core = tpms.intersect(env_box.clone());
 
         // Top & bottom structural face sheets.
-        let top_skin = Implicit3D::Box {
-            center: [0.0, 0.0, hz - 0.5 * skin_t],
-            half_extents: [hx, hy, 0.5 * skin_t],
-        };
-        let bot_skin = Implicit3D::Box {
-            center: [0.0, 0.0, -hz + 0.5 * skin_t],
-            half_extents: [hx, hy, 0.5 * skin_t],
-        };
+        let top_skin = Implicit3D::Box { center: [0.0, 0.0, hz - 0.5 * skin_t], half_extents: [hx, hy, 0.5 * skin_t] };
+        let bot_skin = Implicit3D::Box { center: [0.0, 0.0, -hz + 0.5 * skin_t], half_extents: [hx, hy, 0.5 * skin_t] };
 
         // Open-windowed perimeter edge frame: upper/lower +/-X and +/-Y perimeter lip rails plus
         // 4 corner vertical mounting columns so BOTH +/-X and +/-Y mid-height bands remain open
@@ -2557,11 +2265,7 @@ impl GradedTpmsPanelTopOpt {
             for &sy in &[-1.0_f64, 1.0_f64] {
                 let cx = sx * bx;
                 let cy = sy * by;
-                boss_items.push(Implicit3D::Cylinder {
-                    a: [cx, cy, -hz],
-                    b: [cx, cy, hz],
-                    radius: r_boss,
-                });
+                boss_items.push(Implicit3D::Cylinder { a: [cx, cy, -hz], b: [cx, cy, hz], radius: r_boss });
                 hole_items.push(Implicit3D::Cylinder {
                     a: [cx, cy, -hz - 0.004],
                     b: [cx, cy, hz + 0.004],
@@ -2571,19 +2275,13 @@ impl GradedTpmsPanelTopOpt {
         }
         frame_items.extend(boss_items);
 
-        let skins_and_frame = Implicit3D::SmoothUnionAll {
-            items: frame_items,
-            k: 0.0,
-        };
+        let skins_and_frame = Implicit3D::SmoothUnionAll { items: frame_items, k: 0.0 };
         let panel = if self.skin_blend_k > 0.0 {
             core.smooth_union(skins_and_frame, self.skin_blend_k)
         } else {
             core.union(skins_and_frame)
         };
-        let holes = Implicit3D::SmoothUnionAll {
-            items: hole_items,
-            k: 0.0,
-        };
+        let holes = Implicit3D::SmoothUnionAll { items: hole_items, k: 0.0 };
         // Keep final geometry strictly clipped within outer envelope box, then pierce sharp
         // vertical through-bolt holes cleanly through both face skins and corner bosses.
         let clipped = panel.intersect(env_box).subtract(holes);
@@ -2613,11 +2311,7 @@ impl GradedTpmsPanelTopOpt {
             let z_cen = (a[2] + b[2] + c[2]) / 3.0;
             let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let cr = [
-                ab[1] * ac[2] - ab[2] * ac[1],
-                ab[2] * ac[0] - ab[0] * ac[2],
-                ab[0] * ac[1] - ab[1] * ac[0],
-            ];
+            let cr = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
             let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
             if area <= 0.0 {
                 continue;
@@ -2631,18 +2325,10 @@ impl GradedTpmsPanelTopOpt {
                 overhang_area += area;
             }
         }
-        if total_area > 0.0 {
-            100.0 * overhang_area / total_area
-        } else {
-            0.0
-        }
+        if total_area > 0.0 { 100.0 * overhang_area / total_area } else { 0.0 }
     }
 
-    fn build_bcs_and_loads(
-        &self,
-        mesh: &Mesh,
-        eff_mesh_size: f64,
-    ) -> Result<(Vec<(usize, f64)>, Vec<f64>), String> {
+    fn build_bcs_and_loads(&self, mesh: &Mesh, eff_mesh_size: f64) -> Result<(Vec<(usize, f64)>, Vec<f64>), String> {
         let n_nodes = mesh.nodes.len();
         if n_nodes == 0 {
             return Err("TPMS panel 3D mesh has zero nodes".into());
@@ -2657,22 +2343,11 @@ impl GradedTpmsPanelTopOpt {
 
         match self.load_mode {
             TpmsPanelLoadMode::CantileverBend => {
-                let mut clamp: Vec<usize> = (0..n_nodes)
-                    .filter(|&i| mesh.nodes[i][0] <= -hx + tol)
-                    .collect();
+                let mut clamp: Vec<usize> = (0..n_nodes).filter(|&i| mesh.nodes[i][0] <= -hx + tol).collect();
                 if clamp.len() < 12 {
-                    let mut by_x: Vec<(f64, usize)> = mesh
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| (p[0], i))
-                        .collect();
+                    let mut by_x: Vec<(f64, usize)> = mesh.nodes.iter().enumerate().map(|(i, p)| (p[0], i)).collect();
                     by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    clamp = by_x
-                        .into_iter()
-                        .take(12.min(n_nodes / 4).max(6).min(n_nodes))
-                        .map(|(_, i)| i)
-                        .collect();
+                    clamp = by_x.into_iter().take(12.min(n_nodes / 4).max(6).min(n_nodes)).map(|(_, i)| i).collect();
                 }
                 for &ni in &clamp {
                     is_fixed[ni] = true;
@@ -2681,24 +2356,14 @@ impl GradedTpmsPanelTopOpt {
                     fixed_dofs.push((3 * ni + 2, 0.0));
                 }
 
-                let mut tip: Vec<usize> = (0..n_nodes)
-                    .filter(|&i| !is_fixed[i] && mesh.nodes[i][0] >= hx - tol)
-                    .collect();
+                let mut tip: Vec<usize> =
+                    (0..n_nodes).filter(|&i| !is_fixed[i] && mesh.nodes[i][0] >= hx - tol).collect();
                 if tip.len() < 12 {
-                    let mut by_x: Vec<(f64, usize)> = mesh
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, _)| !is_fixed[i])
-                        .map(|(i, p)| (p[0], i))
-                        .collect();
+                    let mut by_x: Vec<(f64, usize)> =
+                        mesh.nodes.iter().enumerate().filter(|&(i, _)| !is_fixed[i]).map(|(i, p)| (p[0], i)).collect();
                     by_x.sort_by(|a, b| b.0.total_cmp(&a.0));
                     let take_n = 12.min(by_x.len());
-                    tip = by_x
-                        .into_iter()
-                        .take(take_n)
-                        .map(|(_, i)| i)
-                        .collect();
+                    tip = by_x.into_iter().take(take_n).map(|(_, i)| i).collect();
                 }
                 if tip.is_empty() {
                     return Err("TPMS panel cantilever mesh has no free tip nodes".into());
@@ -2709,22 +2374,11 @@ impl GradedTpmsPanelTopOpt {
                 }
             }
             TpmsPanelLoadMode::Compression => {
-                let mut bot: Vec<usize> = (0..n_nodes)
-                    .filter(|&i| mesh.nodes[i][2] <= -hz + tol)
-                    .collect();
+                let mut bot: Vec<usize> = (0..n_nodes).filter(|&i| mesh.nodes[i][2] <= -hz + tol).collect();
                 if bot.len() < 12 {
-                    let mut by_z: Vec<(f64, usize)> = mesh
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| (p[2], i))
-                        .collect();
+                    let mut by_z: Vec<(f64, usize)> = mesh.nodes.iter().enumerate().map(|(i, p)| (p[2], i)).collect();
                     by_z.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    bot = by_z
-                        .into_iter()
-                        .take(12.min(n_nodes / 4).max(6).min(n_nodes))
-                        .map(|(_, i)| i)
-                        .collect();
+                    bot = by_z.into_iter().take(12.min(n_nodes / 4).max(6).min(n_nodes)).map(|(_, i)| i).collect();
                 }
                 for &ni in &bot {
                     is_fixed[ni] = true;
@@ -2732,24 +2386,14 @@ impl GradedTpmsPanelTopOpt {
                     fixed_dofs.push((3 * ni + 1, 0.0));
                     fixed_dofs.push((3 * ni + 2, 0.0));
                 }
-                let mut top: Vec<usize> = (0..n_nodes)
-                    .filter(|&i| !is_fixed[i] && mesh.nodes[i][2] >= hz - tol)
-                    .collect();
+                let mut top: Vec<usize> =
+                    (0..n_nodes).filter(|&i| !is_fixed[i] && mesh.nodes[i][2] >= hz - tol).collect();
                 if top.len() < 12 {
-                    let mut by_z: Vec<(f64, usize)> = mesh
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, _)| !is_fixed[i])
-                        .map(|(i, p)| (p[2], i))
-                        .collect();
+                    let mut by_z: Vec<(f64, usize)> =
+                        mesh.nodes.iter().enumerate().filter(|&(i, _)| !is_fixed[i]).map(|(i, p)| (p[2], i)).collect();
                     by_z.sort_by(|a, b| b.0.total_cmp(&a.0));
                     let take_n = 12.min(by_z.len());
-                    top = by_z
-                        .into_iter()
-                        .take(take_n)
-                        .map(|(_, i)| i)
-                        .collect();
+                    top = by_z.into_iter().take(take_n).map(|(_, i)| i).collect();
                 }
                 if top.is_empty() {
                     return Err("TPMS panel compression mesh has no free top nodes".into());
@@ -2828,11 +2472,7 @@ impl GradedTpmsPanelTopOpt {
                         .collect();
                     dists.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let take_n = 12.min(dists.len());
-                    mid_top = dists
-                        .into_iter()
-                        .take(take_n)
-                        .map(|(_, i)| i)
-                        .collect();
+                    mid_top = dists.into_iter().take(take_n).map(|(_, i)| i).collect();
                 }
                 if mid_top.is_empty() {
                     return Err("TPMS panel three-point bend mesh has no free load nodes".into());
@@ -2900,30 +2540,10 @@ impl GradedTpmsPanelTopOpt {
         let rel_density = (vol_m3 / full_vol.max(1e-12)).clamp(0.0, 1.0);
 
         let constraints = vec![
-            ConstraintMargin::ge(
-                "dfam_min_strut_mm",
-                min_local_t_m * 1e3,
-                self.min_strut_m * 1e3,
-                "mm",
-            ),
-            ConstraintMargin::le(
-                "dfam_overhang_area_pct",
-                ov_area_pct,
-                self.max_overhang_area_pct,
-                "%",
-            ),
-            ConstraintMargin::le(
-                "dfam_floating_islands",
-                islands as f64,
-                0.0,
-                "count",
-            ),
-            ConstraintMargin::le(
-                "dfam_trapped_powder_voids",
-                dfm.trapped_voids as f64,
-                0.0,
-                "count",
-            ),
+            ConstraintMargin::ge("dfam_min_strut_mm", min_local_t_m * 1e3, self.min_strut_m * 1e3, "mm"),
+            ConstraintMargin::le("dfam_overhang_area_pct", ov_area_pct, self.max_overhang_area_pct, "%"),
+            ConstraintMargin::le("dfam_floating_islands", islands as f64, 0.0, "count"),
+            ConstraintMargin::le("dfam_trapped_powder_voids", dfm.trapped_voids as f64, 0.0, "count"),
         ];
 
         let mut metrics = BTreeMap::new();
@@ -2939,12 +2559,8 @@ impl GradedTpmsPanelTopOpt {
         // Reuse the already-extracted watertight 3D TPMS surface preview (titanium) + XZ
         // mid-plane (y = 0) 2D slice so the inspector can toggle [3D Geometry | 2D Slice].
         let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
-        let (mesh_3d, surf_area_m2, watertight) = surface_preview_from_mesh(
-            &surf,
-            [168, 178, 196, 255],
-            &tpms_label,
-            None,
-        );
+        let (mesh_3d, surf_area_m2, watertight) =
+            surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, None);
         let mut snap_summary = BTreeMap::new();
         snap_summary.insert("volume_m3".to_string(), vol_m3);
         snap_summary.insert("surface_area_m2".to_string(), surf_area_m2);
@@ -3090,20 +2706,11 @@ impl GradedTpmsPanelTopOpt {
             .min(theta.first().copied().unwrap_or(0.0032).abs())
             .max(0.0018);
         let eff_size = (0.90 * self.mesh_size_m).clamp(0.0026, 0.0042);
-        let eff_min_size = (0.90 * self.mesh_min_size_m)
-            .min(0.95 * min_feat)
-            .clamp(0.0019, 0.72 * eff_size);
+        let eff_min_size = (0.90 * self.mesh_min_size_m).min(0.95 * min_feat).clamp(0.0019, 0.72 * eff_size);
         let eff_refine = self.mesh_refine_passes.max(1);
 
-        let (mesh, _raw_inv, _pruned) = mesh_solid_connected_tet(
-            &eff_sdf,
-            bbox,
-            ElemShape::Tet10,
-            eff_size,
-            eff_min_size,
-            eff_refine,
-            cancel,
-        )?;
+        let (mesh, _raw_inv, _pruned) =
+            mesh_solid_connected_tet(&eff_sdf, bbox, ElemShape::Tet10, eff_size, eff_min_size, eff_refine, cancel)?;
         let inv_tets = count_inverted_tets(&mesh);
         let (fixed_dofs, f_vec) = self.build_bcs_and_loads(&mesh, eff_size)?;
         let ws = SolidFemWorkspace::new_with_needs(
@@ -3112,11 +2719,7 @@ impl GradedTpmsPanelTopOpt {
             PlaneKind::Strain,
             1.0,
             0.0,
-            WorkspaceNeeds {
-                mass: true,
-                thermal: false,
-                thermo_elastic: false,
-            },
+            WorkspaceNeeds { mass: true, thermal: false, thermo_elastic: false },
             None,
         )?;
         let vol_m3: f64 = ws.elem_volumes.iter().sum();
@@ -3126,16 +2729,9 @@ impl GradedTpmsPanelTopOpt {
         let res = eval_compliance_and_ks_stress_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: self.e_pa * 1e-9,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
             0.0,
-            StressAggregation::Ks {
-                rho_ks: 12.0,
-                sigma_ref: self.sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
             &fixed_dofs,
             None,
             &f_vec,
@@ -3147,10 +2743,7 @@ impl GradedTpmsPanelTopOpt {
         let u = &res.displacements;
         let mut max_disp_m = 0.0_f64;
         for ni in 0..mesh.nodes.len() {
-            let d = (u[3 * ni] * u[3 * ni]
-                + u[3 * ni + 1] * u[3 * ni + 1]
-                + u[3 * ni + 2] * u[3 * ni + 2])
-                .sqrt();
+            let d = (u[3 * ni] * u[3 * ni] + u[3 * ni + 1] * u[3 * ni + 1] + u[3 * ni + 2] * u[3 * ni + 2]).sqrt();
             if d > max_disp_m {
                 max_disp_m = d;
             }
@@ -3159,15 +2752,8 @@ impl GradedTpmsPanelTopOpt {
         let modal_freqs_hz = eval_modal_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: 1.0,
-            },
-            MassInterpolation::Linear {
-                rho0: self.rho_kg_m3,
-                rho_min: 1e-6,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: 1.0 },
+            MassInterpolation::Linear { rho0: self.rho_kg_m3, rho_min: 1e-6 },
             true,
             &[],
             &fixed_dofs,
@@ -3186,14 +2772,8 @@ impl GradedTpmsPanelTopOpt {
         }
         let elem_vm_mpa: Vec<f64> = res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
         let tpms_label = format!("Graded TPMS Panel 3D ({:?}, Tet10 Verified)", self.tpms_kind);
-        let (surface_preview, surface_area_m2, watertight_surface) = surface_preview_multi_from_fea(
-            &surf,
-            [168, 178, 196, 255],
-            &tpms_label,
-            &mesh,
-            &elem_vm_mpa,
-            u,
-        );
+        let (surface_preview, surface_area_m2, watertight_surface) =
+            surface_preview_multi_from_fea(&surf, [168, 178, 196, 255], &tpms_label, &mesh, &elem_vm_mpa, u);
 
         let max_vm_mpa = res.max_stress_pa * 1e-6;
         let allow_mpa = self.sigma_allow_pa * 1e-6;
@@ -3241,18 +2821,14 @@ impl GradedTpmsPanelTopOpt {
             (!s.is_empty()).then_some((s, "Von Mises Stress", "MPa"))
         });
         let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
-        let (preview, _, _) =
-            surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, scalars);
+        let (preview, _, _) = surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, scalars);
         preview
     }
 
     /// Evaluates the winning graded TPMS panel candidate `theta` at high surface resolution
     /// (`76 x 42 x 26`, `project_iters = 3`, crease-preserving Taubin fairing) and maps Stage-1
     /// 3D `Tet4` von Mises stress [MPa] onto the surface vertices for final visualization.
-    pub fn eval_winner_high_res_preview(
-        &self,
-        theta: &[f64],
-    ) -> Option<(SurfaceMeshPreview, BTreeMap<String, f64>)> {
+    pub fn eval_winner_high_res_preview(&self, theta: &[f64]) -> Option<(SurfaceMeshPreview, BTreeMap<String, f64>)> {
         let (eff_sdf, bbox) = self.build_implicit(theta).ok()?;
         let mut surf = extract_surface_3d(&eff_sdf, bbox, 76, 42, 26, 0.0, 3);
         if surf.tris.is_empty() {
@@ -3281,25 +2857,13 @@ impl GradedTpmsPanelTopOpt {
             .min(theta.first().copied().unwrap_or(0.0032).abs())
             .max(0.0018);
         let eff_size = self.mesh_size_m.clamp(0.0028, 0.0042);
-        let eff_min_size = self
-            .mesh_min_size_m
-            .min(0.95 * min_feat)
-            .clamp(0.0020, 0.72 * eff_size);
-        let eff_refine = if eff_size > 1.15 * min_feat {
-            self.mesh_refine_passes.max(1)
-        } else {
-            self.mesh_refine_passes
-        };
+        let eff_min_size = self.mesh_min_size_m.min(0.95 * min_feat).clamp(0.0020, 0.72 * eff_size);
+        let eff_refine =
+            if eff_size > 1.15 * min_feat { self.mesh_refine_passes.max(1) } else { self.mesh_refine_passes };
 
         let mut stress_scalars: Option<(Vec<f32>, &str, &str)> = None;
-        if let Ok((mesh, _, _)) = mesh_solid_connected_tet4(
-            &eff_sdf,
-            bbox,
-            eff_size,
-            eff_min_size,
-            eff_refine,
-            &cancel,
-        ) && let Ok((fixed_dofs, f_vec)) = self.build_bcs_and_loads(&mesh, eff_size)
+        if let Ok((mesh, _, _)) = mesh_solid_connected_tet4(&eff_sdf, bbox, eff_size, eff_min_size, eff_refine, &cancel)
+            && let Ok((fixed_dofs, f_vec)) = self.build_bcs_and_loads(&mesh, eff_size)
             && let Ok(ws) = SolidFemWorkspace::new_elastic_only(&mesh, self.nu, PlaneKind::Strain, 1.0)
         {
             let rho_ones = vec![1.0; ws.n_elems];
@@ -3307,16 +2871,9 @@ impl GradedTpmsPanelTopOpt {
             if let Ok(res) = eval_compliance_and_ks_stress_unstructured(
                 &ws,
                 &rho_ones,
-                StiffnessInterpolation::Simp {
-                    p: 1.0,
-                    e0: self.e_pa,
-                    e_min: self.e_pa * 1e-9,
-                },
+                StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
                 0.0,
-                StressAggregation::Ks {
-                    rho_ks: 12.0,
-                    sigma_ref: self.sigma_allow_pa,
-                },
+                StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
                 &fixed_dofs,
                 None,
                 &f_vec,
@@ -3326,8 +2883,7 @@ impl GradedTpmsPanelTopOpt {
             ) && res.compliance.is_finite()
                 && res.compliance > 0.0
             {
-                let elem_vm_mpa: Vec<f64> =
-                    res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
+                let elem_vm_mpa: Vec<f64> = res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
                 let verts_vm = map_tet_stress_to_surface_verts(&mesh, &elem_vm_mpa, &surf.verts);
                 if !verts_vm.is_empty() {
                     stress_scalars = Some((verts_vm, "Von Mises Stress", "MPa"));
@@ -3338,8 +2894,7 @@ impl GradedTpmsPanelTopOpt {
         }
 
         let tpms_label = format!("Graded TPMS Panel 3D ({:?})", self.tpms_kind);
-        let (preview_opt, _, _) =
-            surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, stress_scalars);
+        let (preview_opt, _, _) = surface_preview_from_mesh(&surf, [168, 178, 196, 255], &tpms_label, stress_scalars);
         preview_opt.map(|p| (p, summary))
     }
 
@@ -3372,24 +2927,12 @@ impl GradedTpmsPanelTopOpt {
             .min(theta.first().copied().unwrap_or(0.0032).abs())
             .max(0.0018);
         let eff_size = self.mesh_size_m.clamp(0.0028, 0.0042);
-        let eff_min_size = self
-            .mesh_min_size_m
-            .min(0.95 * min_feat)
-            .clamp(0.0020, 0.72 * eff_size);
-        let eff_refine = if eff_size > 1.15 * min_feat {
-            self.mesh_refine_passes.max(1)
-        } else {
-            self.mesh_refine_passes
-        };
+        let eff_min_size = self.mesh_min_size_m.min(0.95 * min_feat).clamp(0.0020, 0.72 * eff_size);
+        let eff_refine =
+            if eff_size > 1.15 * min_feat { self.mesh_refine_passes.max(1) } else { self.mesh_refine_passes };
 
-        let (mesh, raw_inv_tets, pruned_elems) = mesh_solid_connected_tet4(
-            &st.eff_sdf,
-            st.bbox,
-            eff_size,
-            eff_min_size,
-            eff_refine,
-            cancel,
-        )?;
+        let (mesh, raw_inv_tets, pruned_elems) =
+            mesh_solid_connected_tet4(&st.eff_sdf, st.bbox, eff_size, eff_min_size, eff_refine, cancel)?;
         let inv_tets = count_inverted_tets(&mesh);
 
         let (fixed_dofs, f_vec) = self.build_bcs_and_loads(&mesh, eff_size)?;
@@ -3405,16 +2948,9 @@ impl GradedTpmsPanelTopOpt {
         let res = eval_compliance_and_ks_stress_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: self.e_pa * 1e-9,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
             0.0,
-            StressAggregation::Ks {
-                rho_ks: 12.0,
-                sigma_ref: self.sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
             &fixed_dofs,
             None,
             &f_vec,
@@ -3425,22 +2961,14 @@ impl GradedTpmsPanelTopOpt {
 
         let max_vm_mpa = res.max_stress_pa * 1e-6;
         let allow_mpa = self.sigma_allow_pa * 1e-6;
-        if !res.compliance.is_finite()
-            || !(res.compliance > 0.0)
-            || !max_vm_mpa.is_finite()
-        {
+        if !res.compliance.is_finite() || !(res.compliance > 0.0) || !max_vm_mpa.is_finite() {
             return Err(format!(
                 "3D TPMS panel Tet4 elasticity produced non-physical response (compliance={}, max_vm_mpa={})",
                 res.compliance, max_vm_mpa
             ));
         }
 
-        let constraints = vec![ConstraintMargin::le(
-            "max_von_mises_mpa",
-            max_vm_mpa,
-            allow_mpa,
-            "MPa",
-        )];
+        let constraints = vec![ConstraintMargin::le("max_von_mises_mpa", max_vm_mpa, allow_mpa, "MPa")];
 
         let mut objectives = BTreeMap::new();
         objectives.insert("mass_kg".to_string(), st.mass_kg);
@@ -3473,12 +3001,9 @@ impl GradedTpmsPanelTopOpt {
                     snap.mesh_3d = preview;
                 }
             }
-            snap.summary_metrics
-                .insert("mass_kg".to_string(), st.mass_kg);
-            snap.summary_metrics
-                .insert("compliance_j".to_string(), res.compliance);
-            snap.summary_metrics
-                .insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+            snap.summary_metrics.insert("mass_kg".to_string(), st.mass_kg);
+            snap.summary_metrics.insert("compliance_j".to_string(), res.compliance);
+            snap.summary_metrics.insert("max_von_mises_mpa".to_string(), max_vm_mpa);
             snap
         });
 
@@ -3518,11 +3043,7 @@ impl TopOptPhysics for GradedTpmsPanelTopOpt {
 
     fn stages(&self) -> Vec<EvalStageSpec> {
         vec![
-            EvalStageSpec {
-                name: "LPBF DfAM Gate & Mass Quadrature".to_string(),
-                nominal_ms: 4.0,
-                gate: true,
-            },
+            EvalStageSpec { name: "LPBF DfAM Gate & Mass Quadrature".to_string(), nominal_ms: 4.0, gate: true },
             EvalStageSpec {
                 name: "3D Tet4 Graded TPMS Static Compliance & Stress".to_string(),
                 nominal_ms: 140.0,
@@ -3532,10 +3053,7 @@ impl TopOptPhysics for GradedTpmsPanelTopOpt {
     }
 
     fn objective_specs(&self) -> Vec<(String, bool, String)> {
-        vec![
-            ("mass_kg".to_string(), true, "kg".to_string()),
-            ("compliance_j".to_string(), true, "J".to_string()),
-        ]
+        vec![("mass_kg".to_string(), true, "kg".to_string()), ("compliance_j".to_string(), true, "J".to_string())]
     }
 
     fn var_bounds(&self) -> Vec<(String, f64, f64)> {
@@ -3564,9 +3082,7 @@ impl TopOptPhysics for GradedTpmsPanelTopOpt {
         match stage_idx {
             0 => self.run_stage0(theta, need_grads, state, cancel),
             1 => self.run_stage1(theta, need_grads, state, cancel),
-            _ => Err(format!(
-                "GradedTpmsPanelTopOpt: invalid stage index {stage_idx}"
-            )),
+            _ => Err(format!("GradedTpmsPanelTopOpt: invalid stage index {stage_idx}")),
         }
     }
 }
@@ -3583,11 +3099,7 @@ pub enum CustomSolid3DZone {
     /// Sphere centered at `center` with `radius` [m].
     Sphere { center: [f64; 3], radius: f64 },
     /// Half-space slice along coordinate `axis` (`0=X, 1=Y, 2=Z`) within `tol` [m] of `coord`.
-    PlaneSlice {
-        axis: usize,
-        coord: f64,
-        tol: f64,
-    },
+    PlaneSlice { axis: usize, coord: f64, tol: f64 },
 }
 
 impl CustomSolid3DZone {
@@ -3619,11 +3131,7 @@ impl CustomSolid3DZone {
     fn center_and_extents(&self, bbox: [[f64; 3]; 2]) -> ([f32; 3], [f32; 3]) {
         match *self {
             CustomSolid3DZone::Box { min, max } => (
-                [
-                    (0.5 * (min[0] + max[0])) as f32,
-                    (0.5 * (min[1] + max[1])) as f32,
-                    (0.5 * (min[2] + max[2])) as f32,
-                ],
+                [(0.5 * (min[0] + max[0])) as f32, (0.5 * (min[1] + max[1])) as f32, (0.5 * (min[2] + max[2])) as f32],
                 [
                     (0.5 * (max[0] - min[0]).abs().max(1e-3)) as f32,
                     (0.5 * (max[1] - min[1]).abs().max(1e-3)) as f32,
@@ -3677,27 +3185,13 @@ pub struct CustomSolid3DBcSpec {
 pub enum CustomSolid3DParamMode {
     /// Mode A: `n_capsules` Moving Morphable Void (`Capsule3D`) cutouts (`7 * n_capsules` vars:
     /// `[ax, ay, az, bx, by, bz, r]` per capsule) smoothly subtracted from the CAD `DesignZone`.
-    ParametricCapsules {
-        n_capsules: usize,
-        radius_bounds: (f64, f64),
-        blend_k: f64,
-    },
+    ParametricCapsules { n_capsules: usize, radius_bounds: (f64, f64), blend_k: f64 },
     /// Mode B: 3D tensor-product uniform cubic [`Implicit3D::BSplineField3D`] level-set carved
     /// inside the CAD `DesignZone` (`grid[0] * grid[1] * grid[2]` control-weight variables).
-    BSplineVoid {
-        grid: [usize; 3],
-        coeff_bounds: (f64, f64),
-        blend_k: f64,
-    },
+    BSplineVoid { grid: [usize; 3], coeff_bounds: (f64, f64), blend_k: f64 },
     /// Mode B: 3D [`Implicit3D::RbfField3D`] level-set carved inside the CAD `DesignZone`
     /// (`centers.len()` weight variables).
-    RbfVoid {
-        centers: Vec<[f64; 3]>,
-        radius: f64,
-        kernel: RbfKernel,
-        weight_bounds: (f64, f64),
-        blend_k: f64,
-    },
+    RbfVoid { centers: Vec<[f64; 3]>, radius: f64, kernel: RbfKernel, weight_bounds: (f64, f64), blend_k: f64 },
     /// Mode D: Spatially graded [`Implicit3D::Tpms`] lattice infill inside a thin outer shell
     /// conforming to the CAD `DesignZone` (`6` variables: `[t0, c_x, c_y, c_z, c_r, shell_t]`).
     GradedTpmsInfill {
@@ -3839,11 +3333,7 @@ impl CustomSolid3DTopOpt {
                 }
             }
         }
-        if lo[0].is_finite() {
-            [lo, hi]
-        } else {
-            self.bbox
-        }
+        if lo[0].is_finite() { [lo, hi] } else { self.bbox }
     }
 
     /// Compiles the parameterized 3D [`Implicit3D`] solid for `theta`, preserving all
@@ -3851,10 +3341,7 @@ impl CustomSolid3DTopOpt {
     pub fn build_implicit(&self, theta: &[f64]) -> Result<(Implicit3D, [[f64; 3]; 2]), String> {
         let expected = self.var_bounds().len();
         if theta.len() != expected {
-            return Err(format!(
-                "CustomSolid3DTopOpt expects {expected} design variables, got {}",
-                theta.len()
-            ));
+            return Err(format!("CustomSolid3DTopOpt expects {expected} design variables, got {}", theta.len()));
         }
         if theta.iter().any(|v| !v.is_finite()) {
             return Err("CustomSolid3DTopOpt received non-finite design variable".into());
@@ -3877,19 +3364,12 @@ impl CustomSolid3DTopOpt {
         } else if design_items.len() == 1 {
             design_items.remove(0)
         } else {
-            Implicit3D::SmoothUnionAll {
-                items: design_items,
-                k: 0.0,
-            }
+            Implicit3D::SmoothUnionAll { items: design_items, k: 0.0 }
         };
 
         let dbb = self.design_bbox();
         let mut solid = match &self.param_mode {
-            CustomSolid3DParamMode::ParametricCapsules {
-                n_capsules,
-                blend_k,
-                ..
-            } => {
+            CustomSolid3DParamMode::ParametricCapsules { n_capsules, blend_k, .. } => {
                 let nc = (*n_capsules).max(1);
                 let mut caps = Vec::with_capacity(nc);
                 for c in 0..nc {
@@ -3900,15 +3380,8 @@ impl CustomSolid3DTopOpt {
                         radius: theta[off + 6].abs().max(1e-4),
                     });
                 }
-                let voids = Implicit3D::SmoothUnionAll {
-                    items: caps,
-                    k: blend_k.abs(),
-                };
-                if *blend_k > 0.0 {
-                    design_env.smooth_subtract(voids, *blend_k)
-                } else {
-                    design_env.subtract(voids)
-                }
+                let voids = Implicit3D::SmoothUnionAll { items: caps, k: blend_k.abs() };
+                if *blend_k > 0.0 { design_env.smooth_subtract(voids, *blend_k) } else { design_env.subtract(voids) }
             }
             CustomSolid3DParamMode::BSplineVoid { grid, blend_k, .. } => {
                 let bsp = Implicit3D::BSplineField3D {
@@ -3919,19 +3392,9 @@ impl CustomSolid3DTopOpt {
                     nw: grid[2].max(2),
                     coeffs: theta.to_vec(),
                 };
-                if *blend_k > 0.0 {
-                    design_env.smooth_subtract(bsp, *blend_k)
-                } else {
-                    design_env.subtract(bsp)
-                }
+                if *blend_k > 0.0 { design_env.smooth_subtract(bsp, *blend_k) } else { design_env.subtract(bsp) }
             }
-            CustomSolid3DParamMode::RbfVoid {
-                centers,
-                radius,
-                kernel,
-                blend_k,
-                ..
-            } => {
+            CustomSolid3DParamMode::RbfVoid { centers, radius, kernel, blend_k, .. } => {
                 let rbf = Implicit3D::RbfField3D {
                     centers: centers.clone(),
                     weights: theta.to_vec(),
@@ -3939,39 +3402,19 @@ impl CustomSolid3DTopOpt {
                     kernel: *kernel,
                     poly: [0.0; 4],
                 };
-                if *blend_k > 0.0 {
-                    design_env.smooth_subtract(rbf, *blend_k)
-                } else {
-                    design_env.subtract(rbf)
-                }
+                if *blend_k > 0.0 { design_env.smooth_subtract(rbf, *blend_k) } else { design_env.subtract(rbf) }
             }
-            CustomSolid3DParamMode::GradedTpmsInfill {
-                kind,
-                cell_size,
-                blend_k,
-                ..
-            } => {
+            CustomSolid3DParamMode::GradedTpmsInfill { kind, cell_size, blend_k, .. } => {
                 let t0 = theta[0].abs().max(1e-4);
                 let grade = vec![theta[1], theta[2], theta[3], 0.0, 0.0, 0.0, theta[4]];
                 let shell_t = theta[5].abs().max(1e-4);
-                let tpms = Implicit3D::Tpms {
-                    kind: *kind,
-                    cell_size: *cell_size,
-                    thickness: t0,
-                    grade_coeffs: Some(grade),
-                };
+                let tpms =
+                    Implicit3D::Tpms { kind: *kind, cell_size: *cell_size, thickness: t0, grade_coeffs: Some(grade) };
                 let core = tpms.intersect(design_env.clone());
-                let inner_core = Implicit3D::Offset {
-                    inner: Box::new(design_env.clone()),
-                    d: -shell_t,
-                };
+                let inner_core = Implicit3D::Offset { inner: Box::new(design_env.clone()), d: -shell_t };
                 let outer_skin = design_env.clone().subtract(inner_core);
                 let k = blend_k.abs();
-                let combined = if k > 0.0 {
-                    core.smooth_union(outer_skin, k)
-                } else {
-                    core.union(outer_skin)
-                };
+                let combined = if k > 0.0 { core.smooth_union(outer_skin, k) } else { core.union(outer_skin) };
                 combined.intersect(design_env)
             }
         };
@@ -3980,10 +3423,7 @@ impl CustomSolid3DTopOpt {
             let keep_in = if keep_in_items.len() == 1 {
                 keep_in_items.remove(0)
             } else {
-                Implicit3D::SmoothUnionAll {
-                    items: keep_in_items,
-                    k: 0.0,
-                }
+                Implicit3D::SmoothUnionAll { items: keep_in_items, k: 0.0 }
             };
             solid = solid.union(keep_in);
         }
@@ -3991,10 +3431,7 @@ impl CustomSolid3DTopOpt {
             let keep_out = if keep_out_items.len() == 1 {
                 keep_out_items.remove(0)
             } else {
-                Implicit3D::SmoothUnionAll {
-                    items: keep_out_items,
-                    k: 0.0,
-                }
+                Implicit3D::SmoothUnionAll { items: keep_out_items, k: 0.0 }
             };
             solid = solid.subtract(keep_out);
         }
@@ -4008,11 +3445,7 @@ impl CustomSolid3DTopOpt {
         Ok((solid, padded))
     }
 
-    fn build_bcs_and_loads(
-        &self,
-        mesh: &Mesh,
-        eff_mesh_size: f64,
-    ) -> Result<(Vec<(usize, f64)>, Vec<f64>), String> {
+    fn build_bcs_and_loads(&self, mesh: &Mesh, eff_mesh_size: f64) -> Result<(Vec<(usize, f64)>, Vec<f64>), String> {
         let n_nodes = mesh.nodes.len();
         if n_nodes == 0 {
             return Err("CustomSolid3DTopOpt mesh has zero nodes".into());
@@ -4034,12 +3467,7 @@ impl CustomSolid3DTopOpt {
         }
         if fixed_dofs.len() < 9 {
             // Fallback: pin the lowest-X 5% (at least 6) nodes to eliminate rigid-body modes.
-            let mut by_x: Vec<(f64, usize)> = mesh
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p[0], i))
-                .collect();
+            let mut by_x: Vec<(f64, usize)> = mesh.nodes.iter().enumerate().map(|(i, p)| (p[0], i)).collect();
             by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
             let take_n = (n_nodes / 20).clamp(6, n_nodes);
             for (_, ni) in by_x.into_iter().take(take_n) {
@@ -4054,9 +3482,8 @@ impl CustomSolid3DTopOpt {
 
         let mut any_load = false;
         for lz in &self.bc_spec.load_zones {
-            let mut matched: Vec<usize> = (0..n_nodes)
-                .filter(|&i| !is_fixed[i] && lz.zone.contains(mesh.nodes[i], tol))
-                .collect();
+            let mut matched: Vec<usize> =
+                (0..n_nodes).filter(|&i| !is_fixed[i] && lz.zone.contains(mesh.nodes[i], tol)).collect();
             if matched.is_empty() {
                 let (cen, _) = lz.zone.center_and_extents(self.bbox);
                 let mut dists: Vec<(f64, usize)> = (0..n_nodes)
@@ -4084,10 +3511,8 @@ impl CustomSolid3DTopOpt {
         }
         if !any_load {
             // Fallback: apply -1000 N along -Z on max-X free nodes.
-            let mut by_x: Vec<(f64, usize)> = (0..n_nodes)
-                .filter(|&i| !is_fixed[i])
-                .map(|i| (mesh.nodes[i][0], i))
-                .collect();
+            let mut by_x: Vec<(f64, usize)> =
+                (0..n_nodes).filter(|&i| !is_fixed[i]).map(|i| (mesh.nodes[i][0], i)).collect();
             by_x.sort_by(|a, b| b.0.total_cmp(&a.0));
             let take_n = 8.min(by_x.len());
             if take_n == 0 {
@@ -4105,29 +3530,15 @@ impl CustomSolid3DTopOpt {
         let mut anns = Vec::new();
         for (zone, lbl) in &self.bc_spec.fixed_zones {
             let (center, half_extents) = zone.center_and_extents(self.bbox);
-            anns.push(TopOptAnnotation3D::FixedSupport {
-                center,
-                half_extents,
-                label: lbl.clone(),
-            });
+            anns.push(TopOptAnnotation3D::FixedSupport { center, half_extents, label: lbl.clone() });
         }
         for lz in &self.bc_spec.load_zones {
             let (origin, _) = lz.zone.center_and_extents(self.bbox);
-            let fmag = (lz.force_n[0].powi(2) + lz.force_n[1].powi(2) + lz.force_n[2].powi(2))
-                .sqrt()
-                .max(1e-12);
+            let fmag = (lz.force_n[0].powi(2) + lz.force_n[1].powi(2) + lz.force_n[2].powi(2)).sqrt().max(1e-12);
             anns.push(TopOptAnnotation3D::ForceArrow {
                 origin,
-                dir: [
-                    (lz.force_n[0] / fmag) as f32,
-                    (lz.force_n[1] / fmag) as f32,
-                    (lz.force_n[2] / fmag) as f32,
-                ],
-                label: if lz.label.is_empty() {
-                    format!("F = {:.0} N", fmag)
-                } else {
-                    lz.label.clone()
-                },
+                dir: [(lz.force_n[0] / fmag) as f32, (lz.force_n[1] / fmag) as f32, (lz.force_n[2] / fmag) as f32],
+                label: if lz.label.is_empty() { format!("F = {:.0} N", fmag) } else { lz.label.clone() },
             });
         }
         for r in &self.domain.regions {
@@ -4146,12 +3557,7 @@ impl CustomSolid3DTopOpt {
                 (0.5 * (r.bbox[1][1] - r.bbox[0][1]).abs()) as f32,
                 (0.5 * (r.bbox[1][2] - r.bbox[0][2]).abs()) as f32,
             ];
-            anns.push(TopOptAnnotation3D::KeepZone {
-                center,
-                half_extents,
-                is_void,
-                label: r.name.clone(),
-            });
+            anns.push(TopOptAnnotation3D::KeepZone { center, half_extents, is_void, label: r.name.clone() });
         }
         anns
     }
@@ -4174,11 +3580,7 @@ impl CustomSolid3DTopOpt {
             }
             let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let cr = [
-                ab[1] * ac[2] - ab[2] * ac[1],
-                ab[2] * ac[0] - ab[0] * ac[2],
-                ab[0] * ac[1] - ab[1] * ac[0],
-            ];
+            let cr = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
             let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
             if area <= 0.0 {
                 continue;
@@ -4190,11 +3592,7 @@ impl CustomSolid3DTopOpt {
                 over += area;
             }
         }
-        if total > 0.0 {
-            100.0 * over / total
-        } else {
-            0.0
-        }
+        if total > 0.0 { 100.0 * over / total } else { 0.0 }
     }
 
     fn run_stage0(
@@ -4217,18 +3615,12 @@ impl CustomSolid3DTopOpt {
         let mut dfm_query_spec = self.dfm_spec.clone();
         dfm_query_spec.check_islands = false;
         let dfm = evaluate_dfm_3d_on_grid(&grid, &eff_sdf, None, &dfm_query_spec);
-        let islands = if self.dfm_spec.check_islands {
-            grid.count_islands_subvoxel(0.45)
-        } else {
-            0
-        };
+        let islands = if self.dfm_spec.check_islands { grid.count_islands_subvoxel(0.45) } else { 0 };
         let surf = match self.extract_method {
             IsoExtractMethod::DualContouring => {
                 extract_surface_3d_dual_contouring_from_grid(&grid, Some(&eff_sdf), 0.0)
             }
-            IsoExtractMethod::MarchingTetrahedra => {
-                extract_surface_3d_from_grid(&grid, Some(&eff_sdf), 0.0, 1)
-            }
+            IsoExtractMethod::MarchingTetrahedra => extract_surface_3d_from_grid(&grid, Some(&eff_sdf), 0.0, 1),
         };
         let vol_m3 = grid.solid_volume();
         if !(vol_m3 > 0.0) || !vol_m3.is_finite() {
@@ -4239,41 +3631,17 @@ impl CustomSolid3DTopOpt {
 
         let mut constraints = Vec::new();
         if let Some(t_min) = self.dfm_spec.min_wall_m {
-            let meas = if dfm.min_wall_m.is_finite() {
-                dfm.min_wall_m
-            } else {
-                0.0
-            };
-            constraints.push(ConstraintMargin::ge(
-                "dfm_min_wall_mm",
-                meas * 1e3,
-                t_min * 1e3,
-                "mm",
-            ));
+            let meas = if dfm.min_wall_m.is_finite() { dfm.min_wall_m } else { 0.0 };
+            constraints.push(ConstraintMargin::ge("dfm_min_wall_mm", meas * 1e3, t_min * 1e3, "mm"));
         }
         if let Some(max_ov) = self.max_overhang_area_pct {
-            constraints.push(ConstraintMargin::le(
-                "dfam_overhang_area_pct",
-                ov_pct,
-                max_ov,
-                "%",
-            ));
+            constraints.push(ConstraintMargin::le("dfam_overhang_area_pct", ov_pct, max_ov, "%"));
         }
         if self.dfm_spec.check_islands {
-            constraints.push(ConstraintMargin::le(
-                "dfm_floating_islands",
-                islands as f64,
-                0.0,
-                "count",
-            ));
+            constraints.push(ConstraintMargin::le("dfm_floating_islands", islands as f64, 0.0, "count"));
         }
         if self.dfm_spec.check_trapped_voids {
-            constraints.push(ConstraintMargin::le(
-                "dfm_trapped_voids",
-                dfm.trapped_voids as f64,
-                0.0,
-                "count",
-            ));
+            constraints.push(ConstraintMargin::le("dfm_trapped_voids", dfm.trapped_voids as f64, 0.0, "count"));
         }
 
         let (mesh_3d, surf_area_m2, watertight) =
@@ -4361,11 +3729,7 @@ impl CustomSolid3DTopOpt {
             .downcast_mut::<CustomSolidStageState>()
             .ok_or_else(|| "internal state downcast error in CustomSolid3DTopOpt".to_string())?;
 
-        let shape = if matches!(self.elem_shape, ElemShape::Tet10) {
-            ElemShape::Tet10
-        } else {
-            ElemShape::Tet4
-        };
+        let shape = if matches!(self.elem_shape, ElemShape::Tet10) { ElemShape::Tet10 } else { ElemShape::Tet4 };
         let (mesh, raw_inv_tets, pruned_elems) = mesh_solid_connected_tet(
             &st.eff_sdf,
             st.bbox,
@@ -4384,11 +3748,7 @@ impl CustomSolid3DTopOpt {
             PlaneKind::Strain,
             1.0,
             0.0,
-            WorkspaceNeeds {
-                mass: self.min_freq_hz.is_some(),
-                thermal: false,
-                thermo_elastic: false,
-            },
+            WorkspaceNeeds { mass: self.min_freq_hz.is_some(), thermal: false, thermo_elastic: false },
             None,
         )?;
         let mesh_vol: f64 = ws.elem_volumes.iter().sum();
@@ -4402,16 +3762,9 @@ impl CustomSolid3DTopOpt {
         let res = eval_compliance_and_ks_stress_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: self.e_pa * 1e-9,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
             0.0,
-            StressAggregation::Ks {
-                rho_ks: 12.0,
-                sigma_ref: self.sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
             &fixed_dofs,
             None,
             &f_vec,
@@ -4423,10 +3776,7 @@ impl CustomSolid3DTopOpt {
         let u = &res.displacements;
         let mut max_disp_m = 0.0_f64;
         for ni in 0..mesh.nodes.len() {
-            let d = (u[3 * ni] * u[3 * ni]
-                + u[3 * ni + 1] * u[3 * ni + 1]
-                + u[3 * ni + 2] * u[3 * ni + 2])
-                .sqrt();
+            let d = (u[3 * ni] * u[3 * ni] + u[3 * ni + 1] * u[3 * ni + 1] + u[3 * ni + 2] * u[3 * ni + 2]).sqrt();
             if d > max_disp_m {
                 max_disp_m = d;
             }
@@ -4441,19 +3791,9 @@ impl CustomSolid3DTopOpt {
             ));
         }
 
-        let mut constraints = vec![ConstraintMargin::le(
-            "max_von_mises_mpa",
-            max_vm_mpa,
-            allow_mpa,
-            "MPa",
-        )];
+        let mut constraints = vec![ConstraintMargin::le("max_von_mises_mpa", max_vm_mpa, allow_mpa, "MPa")];
         if let Some(lim_mm) = self.max_disp_mm {
-            constraints.push(ConstraintMargin::le(
-                "max_disp_mm",
-                max_disp_mm,
-                lim_mm,
-                "mm",
-            ));
+            constraints.push(ConstraintMargin::le("max_disp_mm", max_disp_mm, lim_mm, "mm"));
         }
 
         let mut objectives = BTreeMap::new();
@@ -4475,26 +3815,16 @@ impl CustomSolid3DTopOpt {
         let elem_vm_mpa: Vec<f64> = res.elem_von_mises_pa.iter().map(|&s| s * 1e-6).collect();
         let stage1_snapshot = st.stage0_snapshot.clone().map(|mut snap| {
             if let Some(surf) = st.stage0_surf.as_ref() {
-                let (preview, _, _) = surface_preview_multi_from_fea(
-                    surf,
-                    [170, 186, 206, 255],
-                    &self.name,
-                    &mesh,
-                    &elem_vm_mpa,
-                    u,
-                );
+                let (preview, _, _) =
+                    surface_preview_multi_from_fea(surf, [170, 186, 206, 255], &self.name, &mesh, &elem_vm_mpa, u);
                 if preview.is_some() {
                     snap.mesh_3d = preview;
                 }
             }
-            snap.summary_metrics
-                .insert("mass_kg".to_string(), st.mass_kg);
-            snap.summary_metrics
-                .insert("compliance_j".to_string(), res.compliance);
-            snap.summary_metrics
-                .insert("max_von_mises_mpa".to_string(), max_vm_mpa);
-            snap.summary_metrics
-                .insert("max_disp_mm".to_string(), max_disp_mm);
+            snap.summary_metrics.insert("mass_kg".to_string(), st.mass_kg);
+            snap.summary_metrics.insert("compliance_j".to_string(), res.compliance);
+            snap.summary_metrics.insert("max_von_mises_mpa".to_string(), max_vm_mpa);
+            snap.summary_metrics.insert("max_disp_mm".to_string(), max_disp_mm);
             snap
         });
 
@@ -4539,36 +3869,24 @@ impl CustomSolid3DTopOpt {
         if cancel.load(Ordering::Relaxed) {
             return Err("CustomSolid3DTopOpt Stage 2 cancelled".into());
         }
-        let has_ws = state
-            .downcast_ref::<CustomSolidStageState>()
-            .is_some_and(|s| s.ws.is_some() && s.fixed_dofs.is_some());
+        let has_ws =
+            state.downcast_ref::<CustomSolidStageState>().is_some_and(|s| s.ws.is_some() && s.fixed_dofs.is_some());
         if !has_ws {
             let _ = self.run_stage1(theta, false, state, cancel)?;
         }
         let st = state
             .downcast_ref::<CustomSolidStageState>()
             .ok_or_else(|| "internal state downcast error in CustomSolid3DTopOpt Stage 2".to_string())?;
-        let ws = st
-            .ws
-            .as_ref()
-            .ok_or_else(|| "missing SolidFemWorkspace for CustomSolid3DTopOpt Stage 2".to_string())?;
-        let fixed_dofs = st
-            .fixed_dofs
-            .as_ref()
-            .ok_or_else(|| "missing fixed_dofs for CustomSolid3DTopOpt Stage 2".to_string())?;
+        let ws =
+            st.ws.as_ref().ok_or_else(|| "missing SolidFemWorkspace for CustomSolid3DTopOpt Stage 2".to_string())?;
+        let fixed_dofs =
+            st.fixed_dofs.as_ref().ok_or_else(|| "missing fixed_dofs for CustomSolid3DTopOpt Stage 2".to_string())?;
         let rho_ones = vec![1.0; ws.n_elems];
         let modal = eval_modal_unstructured(
             ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: 1.0,
-            },
-            MassInterpolation::Linear {
-                rho0: self.rho_kg_m3,
-                rho_min: 1e-6,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: 1.0 },
+            MassInterpolation::Linear { rho0: self.rho_kg_m3, rho_min: 1e-6 },
             true,
             &[],
             fixed_dofs,
@@ -4629,11 +3947,7 @@ impl CustomSolid3DTopOpt {
             PlaneKind::Strain,
             1.0,
             0.0,
-            WorkspaceNeeds {
-                mass: true,
-                thermal: false,
-                thermo_elastic: false,
-            },
+            WorkspaceNeeds { mass: true, thermal: false, thermo_elastic: false },
             None,
         )?;
         let vol_m3: f64 = ws.elem_volumes.iter().sum();
@@ -4643,16 +3957,9 @@ impl CustomSolid3DTopOpt {
         let res = eval_compliance_and_ks_stress_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: self.e_pa * 1e-9,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: self.e_pa * 1e-9 },
             0.0,
-            StressAggregation::Ks {
-                rho_ks: 12.0,
-                sigma_ref: self.sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 12.0, sigma_ref: self.sigma_allow_pa },
             &fixed_dofs,
             None,
             &f_vec,
@@ -4664,10 +3971,7 @@ impl CustomSolid3DTopOpt {
         let u = &res.displacements;
         let mut max_disp_m = 0.0_f64;
         for ni in 0..mesh.nodes.len() {
-            let d = (u[3 * ni] * u[3 * ni]
-                + u[3 * ni + 1] * u[3 * ni + 1]
-                + u[3 * ni + 2] * u[3 * ni + 2])
-                .sqrt();
+            let d = (u[3 * ni] * u[3 * ni] + u[3 * ni + 1] * u[3 * ni + 1] + u[3 * ni + 2] * u[3 * ni + 2]).sqrt();
             if d > max_disp_m {
                 max_disp_m = d;
             }
@@ -4676,15 +3980,8 @@ impl CustomSolid3DTopOpt {
         let modal_freqs_hz = eval_modal_unstructured(
             &ws,
             &rho_ones,
-            StiffnessInterpolation::Simp {
-                p: 1.0,
-                e0: self.e_pa,
-                e_min: 1.0,
-            },
-            MassInterpolation::Linear {
-                rho0: self.rho_kg_m3,
-                rho_min: 1e-6,
-            },
+            StiffnessInterpolation::Simp { p: 1.0, e0: self.e_pa, e_min: 1.0 },
+            MassInterpolation::Linear { rho0: self.rho_kg_m3, rho_min: 1e-6 },
             true,
             &[],
             &fixed_dofs,
@@ -4709,9 +4006,7 @@ impl CustomSolid3DTopOpt {
         );
         let max_vm_mpa = res.max_stress_pa * 1e-6;
         let allow_mpa = self.sigma_allow_pa * 1e-6;
-        let meets_freq_limit = self
-            .min_freq_hz
-            .and_then(|fmin| modal_freqs_hz.first().map(|&f1| f1 >= fmin));
+        let meets_freq_limit = self.min_freq_hz.and_then(|fmin| modal_freqs_hz.first().map(|&f1| f1 >= fmin));
 
         Ok(AssemblyHighFidelityReport {
             label: format!("{} (Tet10)", self.name),
@@ -4745,11 +4040,7 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
 
     fn stages(&self) -> Vec<EvalStageSpec> {
         let mut stages = vec![
-            EvalStageSpec {
-                name: "3D CAD SDF Rebuild & DFM Gate".to_string(),
-                nominal_ms: 5.0,
-                gate: true,
-            },
+            EvalStageSpec { name: "3D CAD SDF Rebuild & DFM Gate".to_string(), nominal_ms: 5.0, gate: true },
             EvalStageSpec {
                 name: format!("3D {:?} Static Compliance & Stress", self.elem_shape),
                 nominal_ms: 140.0,
@@ -4767,20 +4058,13 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
     }
 
     fn objective_specs(&self) -> Vec<(String, bool, String)> {
-        vec![
-            ("mass_kg".to_string(), true, "kg".to_string()),
-            ("compliance_j".to_string(), true, "J".to_string()),
-        ]
+        vec![("mass_kg".to_string(), true, "kg".to_string()), ("compliance_j".to_string(), true, "J".to_string())]
     }
 
     fn var_bounds(&self) -> Vec<(String, f64, f64)> {
         let dbb = self.design_bbox();
         match &self.param_mode {
-            CustomSolid3DParamMode::ParametricCapsules {
-                n_capsules,
-                radius_bounds,
-                ..
-            } => {
+            CustomSolid3DParamMode::ParametricCapsules { n_capsules, radius_bounds, .. } => {
                 let nc = (*n_capsules).max(1);
                 let mut out = Vec::with_capacity(7 * nc);
                 for c in 0..nc {
@@ -4791,9 +4075,7 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
                 }
                 out
             }
-            CustomSolid3DParamMode::BSplineVoid {
-                grid, coeff_bounds, ..
-            } => {
+            CustomSolid3DParamMode::BSplineVoid { grid, coeff_bounds, .. } => {
                 let (nu, nv, nw) = (grid[0].max(2), grid[1].max(2), grid[2].max(2));
                 let mut out = Vec::with_capacity(nu * nv * nw);
                 for i in 0..nu {
@@ -4805,18 +4087,10 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
                 }
                 out
             }
-            CustomSolid3DParamMode::RbfVoid {
-                centers,
-                weight_bounds,
-                ..
-            } => (0..centers.len())
-                .map(|k| (format!("rbf_w{k}"), weight_bounds.0, weight_bounds.1))
-                .collect(),
-            CustomSolid3DParamMode::GradedTpmsInfill {
-                shell_thickness_bounds,
-                strut_thickness_bounds,
-                ..
-            } => vec![
+            CustomSolid3DParamMode::RbfVoid { centers, weight_bounds, .. } => {
+                (0..centers.len()).map(|k| (format!("rbf_w{k}"), weight_bounds.0, weight_bounds.1)).collect()
+            }
+            CustomSolid3DParamMode::GradedTpmsInfill { shell_thickness_bounds, strut_thickness_bounds, .. } => vec![
                 ("tpms_t0".to_string(), strut_thickness_bounds.0, strut_thickness_bounds.1),
                 ("tpms_grade_x".to_string(), -0.025, 0.025),
                 ("tpms_grade_y".to_string(), -0.025, 0.025),
@@ -4829,17 +4103,9 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
 
     fn baseline(&self) -> Option<Vec<f64>> {
         let dbb = self.design_bbox();
-        let ctr = [
-            0.5 * (dbb[0][0] + dbb[1][0]),
-            0.5 * (dbb[0][1] + dbb[1][1]),
-            0.5 * (dbb[0][2] + dbb[1][2]),
-        ];
+        let ctr = [0.5 * (dbb[0][0] + dbb[1][0]), 0.5 * (dbb[0][1] + dbb[1][1]), 0.5 * (dbb[0][2] + dbb[1][2])];
         match &self.param_mode {
-            CustomSolid3DParamMode::ParametricCapsules {
-                n_capsules,
-                radius_bounds,
-                ..
-            } => {
+            CustomSolid3DParamMode::ParametricCapsules { n_capsules, radius_bounds, .. } => {
                 let nc = (*n_capsules).max(1);
                 let span_x = (dbb[1][0] - dbb[0][0]).abs();
                 let r0 = 0.5 * (radius_bounds.0 + radius_bounds.1);
@@ -4847,46 +4113,30 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
                 for c in 0..nc {
                     let frac = (c as f64 + 0.5) / nc as f64;
                     let xc = dbb[0][0] + frac * span_x;
-                    v.extend_from_slice(&[
-                        xc - 0.1 * span_x,
-                        ctr[1],
-                        ctr[2],
-                        xc + 0.1 * span_x,
-                        ctr[1],
-                        ctr[2],
-                        r0,
-                    ]);
+                    v.extend_from_slice(&[xc - 0.1 * span_x, ctr[1], ctr[2], xc + 0.1 * span_x, ctr[1], ctr[2], r0]);
                 }
                 Some(v)
             }
-            CustomSolid3DParamMode::BSplineVoid {
-                grid, coeff_bounds, ..
-            } => {
+            CustomSolid3DParamMode::BSplineVoid { grid, coeff_bounds, .. } => {
                 let n = grid[0].max(2) * grid[1].max(2) * grid[2].max(2);
                 // Positive baseline keeps the initial CAD solid intact before carving voids.
                 let init = (0.35 * coeff_bounds.1).clamp(coeff_bounds.0, coeff_bounds.1);
                 Some(vec![init; n])
             }
-            CustomSolid3DParamMode::RbfVoid {
-                centers,
-                weight_bounds,
-                ..
-            } => {
+            CustomSolid3DParamMode::RbfVoid { centers, weight_bounds, .. } => {
                 let init = (0.35 * weight_bounds.1).clamp(weight_bounds.0, weight_bounds.1);
                 Some(vec![init; centers.len()])
             }
-            CustomSolid3DParamMode::GradedTpmsInfill {
-                shell_thickness_bounds,
-                strut_thickness_bounds,
-                ..
-            } => Some(vec![
-                0.55 * (strut_thickness_bounds.0 + strut_thickness_bounds.1),
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.55 * (shell_thickness_bounds.0 + shell_thickness_bounds.1),
-            ]),
+            CustomSolid3DParamMode::GradedTpmsInfill { shell_thickness_bounds, strut_thickness_bounds, .. } => {
+                Some(vec![
+                    0.55 * (strut_thickness_bounds.0 + strut_thickness_bounds.1),
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.55 * (shell_thickness_bounds.0 + shell_thickness_bounds.1),
+                ])
+            }
         }
     }
 
@@ -4902,9 +4152,7 @@ impl TopOptPhysics for CustomSolid3DTopOpt {
             0 => self.run_stage0(theta, need_grads, state, cancel),
             1 => self.run_stage1(theta, need_grads, state, cancel),
             2 if self.min_freq_hz.is_some() => self.run_stage2(theta, state, cancel),
-            _ => Err(format!(
-                "CustomSolid3DTopOpt: invalid stage index {stage_idx}"
-            )),
+            _ => Err(format!("CustomSolid3DTopOpt: invalid stage index {stage_idx}")),
         }
     }
 }
@@ -4922,11 +4170,7 @@ mod tests {
         // 1. 20-sample lights-out rebuild benchmark asserting 20/20 valid watertight builds
         let report = run_lights_out_rebuild_benchmark(20);
         assert_eq!(report.n_samples, 20);
-        assert_eq!(
-            report.exact_builds, 20,
-            "expected 20/20 exact SDF builds, got {}",
-            report.exact_builds
-        );
+        assert_eq!(report.exact_builds, 20, "expected 20/20 exact SDF builds, got {}", report.exact_builds);
         assert_eq!(
             report.watertight_surfaces, 20,
             "expected 20/20 watertight manifold surfaces, got {}",
@@ -4950,27 +4194,17 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut state: Box<dyn Any + Send> = Box::new(());
 
-        let s0 = prob
-            .eval_stage(0, &theta, false, &mut state, &cancel)
-            .expect("Stage 0 should succeed");
-        assert!(
-            s0.is_feasible(),
-            "baseline gearbox Stage 0 DFM constraints should be feasible: {:?}",
-            s0.constraints
-        );
+        let s0 = prob.eval_stage(0, &theta, false, &mut state, &cancel).expect("Stage 0 should succeed");
+        assert!(s0.is_feasible(), "baseline gearbox Stage 0 DFM constraints should be feasible: {:?}", s0.constraints);
         assert_eq!(s0.metrics.get("exact_build").copied(), Some(1.0));
         assert!(s0.objectives["mass_kg"] > 0.5 && s0.objectives["mass_kg"] < 15.0);
         let snap = s0.snapshot.as_ref().expect("Stage 0 snapshot expected");
         assert!(!snap.contours.is_empty(), "YZ cross-section contours expected");
 
-        let s1 = prob
-            .eval_stage(1, &theta, false, &mut state, &cancel)
-            .expect("Stage 1 3D Tet4 FEA should succeed");
+        let s1 = prob.eval_stage(1, &theta, false, &mut state, &cancel).expect("Stage 1 3D Tet4 FEA should succeed");
         let comp = s1.objectives["compliance_j"];
         assert!(comp.is_finite() && comp > 0.0, "positive compliance expected, got {comp}");
-        assert!(
-            s1.metrics["max_von_mises_mpa"].is_finite() && s1.metrics["max_von_mises_mpa"] > 0.0
-        );
+        assert!(s1.metrics["max_von_mises_mpa"].is_finite() && s1.metrics["max_von_mises_mpa"] > 0.0);
         assert_eq!(s1.metrics["inverted_tets"], 0.0);
     }
 
@@ -4985,20 +4219,13 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut state: Box<dyn Any + Send> = Box::new(());
 
-        let s0 = panel
-            .eval_stage(0, &theta, false, &mut state, &cancel)
-            .expect("TPMS Stage 0 should succeed");
-        assert!(
-            s0.is_feasible(),
-            "baseline TPMS panel Stage 0 DfAM should pass: {:?}",
-            s0.constraints
-        );
+        let s0 = panel.eval_stage(0, &theta, false, &mut state, &cancel).expect("TPMS Stage 0 should succeed");
+        assert!(s0.is_feasible(), "baseline TPMS panel Stage 0 DfAM should pass: {:?}", s0.constraints);
         assert!(s0.objectives["mass_kg"] > 0.0);
         assert!(s0.snapshot.is_some());
 
-        let s1 = panel
-            .eval_stage(1, &theta, true, &mut state, &cancel)
-            .expect("TPMS Stage 1 3D Tet4 FEA should succeed");
+        let s1 =
+            panel.eval_stage(1, &theta, true, &mut state, &cancel).expect("TPMS Stage 1 3D Tet4 FEA should succeed");
         assert!(s1.objectives["compliance_j"].is_finite() && s1.objectives["compliance_j"] > 0.0);
         assert!(s1.metrics["max_von_mises_mpa"] > 0.0);
         assert_eq!(s1.objective_grads["mass_kg"].len(), 6);
@@ -5016,31 +4243,21 @@ mod tests {
                 id: 1,
                 name: "bracket_body".to_string(),
                 role: DomainRole::DesignZone,
-                sdf: Implicit3D::Box {
-                    center: [0.04, 0.015, 0.015],
-                    half_extents: [0.04, 0.015, 0.015],
-                },
+                sdf: Implicit3D::Box { center: [0.04, 0.015, 0.015], half_extents: [0.04, 0.015, 0.015] },
                 bbox: [[0.0, 0.0, 0.0], [0.08, 0.03, 0.03]],
             },
             ImplicitRegion3D {
                 id: 2,
                 name: "fixed_mount".to_string(),
                 role: DomainRole::PassiveSolid,
-                sdf: Implicit3D::Box {
-                    center: [0.006, 0.015, 0.015],
-                    half_extents: [0.006, 0.015, 0.015],
-                },
+                sdf: Implicit3D::Box { center: [0.006, 0.015, 0.015], half_extents: [0.006, 0.015, 0.015] },
                 bbox: [[0.0, 0.0, 0.0], [0.012, 0.03, 0.03]],
             },
             ImplicitRegion3D {
                 id: 3,
                 name: "bolt_hole".to_string(),
                 role: DomainRole::PassiveVoid,
-                sdf: Implicit3D::Cylinder {
-                    a: [0.006, 0.015, -0.005],
-                    b: [0.006, 0.015, 0.035],
-                    radius: 0.003,
-                },
+                sdf: Implicit3D::Cylinder { a: [0.006, 0.015, -0.005], b: [0.006, 0.015, 0.035], radius: 0.003 },
                 bbox: [[0.0, 0.0, 0.0], [0.012, 0.03, 0.03]],
             },
         ]);
@@ -5048,27 +4265,15 @@ mod tests {
             sdf: dom,
             bbox: [[0.0, 0.0, 0.0], [0.08, 0.03, 0.03]],
             volume_m3: 0.08 * 0.03 * 0.03,
-            part_names: vec![
-                "bracket_body".to_string(),
-                "fixed_mount".to_string(),
-                "bolt_hole".to_string(),
-            ],
+            part_names: vec!["bracket_body".to_string(), "fixed_mount".to_string(), "bolt_hole".to_string()],
         };
         let bc = CustomSolid3DBcSpec {
             fixed_zones: vec![(
-                CustomSolid3DZone::PlaneSlice {
-                    axis: 0,
-                    coord: 0.0,
-                    tol: 0.004,
-                },
+                CustomSolid3DZone::PlaneSlice { axis: 0, coord: 0.0, tol: 0.004 },
                 "Fixed Root".to_string(),
             )],
             load_zones: vec![CustomSolid3DLoadZone {
-                zone: CustomSolid3DZone::PlaneSlice {
-                    axis: 0,
-                    coord: 0.08,
-                    tol: 0.005,
-                },
+                zone: CustomSolid3DZone::PlaneSlice { axis: 0, coord: 0.08, tol: 0.005 },
                 force_n: [0.0, 0.0, -500.0],
                 label: "Tip Load".to_string(),
             }],
@@ -5076,11 +4281,7 @@ mod tests {
         let mut prob = CustomSolid3DTopOpt::from_cad_domain(
             "Custom 3D Bracket",
             cad,
-            CustomSolid3DParamMode::BSplineVoid {
-                grid: [3, 2, 2],
-                coeff_bounds: (-0.01, 0.01),
-                blend_k: 0.002,
-            },
+            CustomSolid3DParamMode::BSplineVoid { grid: [3, 2, 2], coeff_bounds: (-0.01, 0.01), blend_k: 0.002 },
             bc,
         );
         prob.mesh_size_m = 0.012;
@@ -5091,16 +4292,14 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut state: Box<dyn Any + Send> = Box::new(());
 
-        let s0 = prob
-            .eval_stage(0, &theta, true, &mut state, &cancel)
-            .expect("CustomSolid3DTopOpt Stage 0 should succeed");
+        let s0 =
+            prob.eval_stage(0, &theta, true, &mut state, &cancel).expect("CustomSolid3DTopOpt Stage 0 should succeed");
         let snap = s0.snapshot.as_ref().expect("Stage 0 snapshot expected");
         assert!(snap.volume_field_3d.is_some());
         assert!(!snap.annotations_3d.is_empty());
 
-        let s1 = prob
-            .eval_stage(1, &theta, true, &mut state, &cancel)
-            .expect("CustomSolid3DTopOpt Stage 1 should succeed");
+        let s1 =
+            prob.eval_stage(1, &theta, true, &mut state, &cancel).expect("CustomSolid3DTopOpt Stage 1 should succeed");
         assert!(s1.objectives["compliance_j"] > 0.0);
         assert_eq!(s1.objective_grads["compliance_j"].len(), theta.len());
 

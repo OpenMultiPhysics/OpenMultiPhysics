@@ -15,12 +15,15 @@ mod reactor;
 mod study;
 
 pub use study::{
-    check, cli_sensitivity, run, run_burner_flame_study, run_counterflow_study,
-    run_psr_network_study, run_psr_study, run_rop_study, run_sensitivity_study,
-    run_shock_tube_study, ChemSensitivityCliReport, ChemSensitivityCliRow,
+    ChemSensitivityCliReport, ChemSensitivityCliRow, check, cli_sensitivity, run, run_burner_flame_study,
+    run_counterflow_study, run_psr_network_study, run_psr_study, run_rop_study, run_sensitivity_study,
+    run_shock_tube_study,
 };
 
-use crate::library::{boolean, choice, file, int, interface, num, text, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
+use crate::comp_def::{
+    Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side, boolean, choice, file, int, interface, num, text,
+};
+use crate::issue::Issue;
 use crate::materials::{TableAsset, TableAxis, TableExtrap, TableInterp};
 use crate::model::Project;
 use std::cell::Cell;
@@ -74,7 +77,7 @@ pub struct PathEdge {
 
 /// Whether `kind` is a chemistry study component.
 pub fn is_chem(kind: &str) -> bool {
-    kind.starts_with("chem_")
+    crate::library::is_kind_family(kind, "chem")
 }
 
 /// Whether the project has chemistry components.
@@ -89,9 +92,16 @@ pub const MECHS: &[&str] = &[
     "nDodecane_Reitz.yaml (diesel surrogate: 100 species)",
     "Custom mechanism file",
 ];
-pub const COMP_MODES: &[&str] = &["Fuel–air mixture", "Air (oxidizer)", "Burned fuel–air mixture (complete combustion)", "Mole fractions", "Mass fractions"];
+pub const COMP_MODES: &[&str] = &[
+    "Fuel–air mixture",
+    "Air (oxidizer)",
+    "Burned fuel–air mixture (complete combustion)",
+    "Mole fractions",
+    "Mass fractions",
+];
 pub const FUEL_MODES: &[&str] = &["Fuel–air mixture", "Burned fuel–air mixture (complete combustion)"];
-pub const OXID_MODES: &[&str] = &["Fuel–air mixture", "Air (oxidizer)", "Burned fuel–air mixture (complete combustion)"];
+pub const OXID_MODES: &[&str] =
+    &["Fuel–air mixture", "Air (oxidizer)", "Burned fuel–air mixture (complete combustion)"];
 pub const FRAC_MODES: &[&str] = &["Mole fractions", "Mass fractions"];
 
 pub const SW_PHI: &str = "Equivalence ratio φ";
@@ -149,7 +159,9 @@ enum State {
 /// Mixture and state attributes common to all studies.
 fn mix_params(comp: &str, fuel: &str, phi: f64, t0: f64, p0: f64, state: State) -> Vec<ParamDef> {
     let g = "Mixture";
-    let mut phi_p = num("phi", "Equivalence ratio φ", g, "-", phi).when("comp", FUEL_MODES).help("Fuel-to-oxidizer equivalence ratio φ = (F/O) / (F/O)_stoich (< 1 lean, 1 stoichiometric, > 1 rich).");
+    let mut phi_p = num("phi", "Equivalence ratio φ", g, "-", phi)
+        .when("comp", FUEL_MODES)
+        .help("Fuel-to-oxidizer equivalence ratio φ = (F/O) / (F/O)_stoich (< 1 lean, 1 stoichiometric, > 1 rich).");
     let mut t_p = num("T0", "Temperature", "Initial state", "K", t0);
     let mut p_p = num("p0", "Pressure", "Initial state", "Pa", p0).help("Mixture static pressure (constant across temperature or equivalence-ratio sweeps, or initial pressure of a constant-volume reactor).");
     if state == State::SweepAny {
@@ -181,17 +193,35 @@ fn sweep_params(any: bool, t_a: f64, t_b: f64, n: i64) -> Vec<ParamDef> {
     let mut v = vec![];
     if any {
         v.push(choice("sweep", "Swept variable", g, SWEEPS, SW_PHI).help("Independent variable swept across the study points: equivalence ratio φ, initial temperature, or pressure."));
-        v.push(num("phi_a", "φ from", g, "-", 0.5).when("sweep", ONLY_PHI).help("Starting equivalence ratio φ of the sweep."));
-        v.push(num("phi_b", "φ to", g, "-", 1.5).when("sweep", ONLY_PHI).help("Ending equivalence ratio φ of the sweep."));
-        v.push(num("t_a", "Temperature from", g, "K", t_a).when("sweep", ONLY_T).help("Starting temperature of the sweep."));
-        v.push(num("t_b", "Temperature to", g, "K", t_b).when("sweep", ONLY_T).help("Ending temperature of the sweep."));
-        v.push(num("p_a", "Pressure from", g, "Pa", 101325.0).when("sweep", ONLY_P).help("Starting pressure of the sweep."));
+        v.push(
+            num("phi_a", "φ from", g, "-", 0.5)
+                .when("sweep", ONLY_PHI)
+                .help("Starting equivalence ratio φ of the sweep."),
+        );
+        v.push(
+            num("phi_b", "φ to", g, "-", 1.5).when("sweep", ONLY_PHI).help("Ending equivalence ratio φ of the sweep."),
+        );
+        v.push(
+            num("t_a", "Temperature from", g, "K", t_a)
+                .when("sweep", ONLY_T)
+                .help("Starting temperature of the sweep."),
+        );
+        v.push(
+            num("t_b", "Temperature to", g, "K", t_b).when("sweep", ONLY_T).help("Ending temperature of the sweep."),
+        );
+        v.push(
+            num("p_a", "Pressure from", g, "Pa", 101325.0)
+                .when("sweep", ONLY_P)
+                .help("Starting pressure of the sweep."),
+        );
         v.push(num("p_b", "Pressure to", g, "Pa", 2.0e6).when("sweep", ONLY_P).help("Ending pressure of the sweep."));
     } else {
         v.push(num("t_a", "Temperature from", g, "K", t_a).help("Starting temperature of the sweep."));
         v.push(num("t_b", "Temperature to", g, "K", t_b).help("Ending temperature of the sweep."));
     }
-    v.push(int("n", "Points", g, n).help("Number of evaluation points spanning the sweep range (inclusive of endpoints)."));
+    v.push(
+        int("n", "Points", g, n).help("Number of evaluation points spanning the sweep range (inclusive of endpoints)."),
+    );
     v.push(boolean("log", "Logarithmic spacing", g, false).help("Space sweep points geometrically (logarithmically) rather than uniformly; requires positive start and end values."));
     v
 }
@@ -204,18 +234,44 @@ fn cantera_object(kind: &str) -> &'static str {
         "chem_transport" => "Cantera: Solution transport model (viscosity, conductivity, diffusivity)",
         "chem_ignition" => "Cantera: IdealGasConstPressureReactor + ReactorNet (ignition delay)",
         "chem_flame" => "Cantera: FreeFlame (burner-stabilised laminar flame speed)",
-        "chem_reactor" => "Cantera: IdealGasReactor / IdealGasConstPressureReactor + ReactorNet (reactor time history; a Wall to a Reservoir carries the wall heat) and ReactionPathDiagram (reaction paths)",
+        "chem_reactor" => {
+            "Cantera: IdealGasReactor / IdealGasConstPressureReactor + ReactorNet (reactor time history; a Wall to a Reservoir carries the wall heat) and ReactionPathDiagram (reaction paths)"
+        }
         _ => "Cantera: Solution (thermodynamics, transport, kinetics)",
     }
 }
 
-fn cd(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, params: Vec<ParamDef>) -> CompDef {
+fn cd(
+    kind: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    description: &'static str,
+    params: Vec<ParamDef>,
+) -> CompDef {
     cdp(kind, name, icon, description, vec![interface("gas", Domain::Gas, false, Side::Left)], params)
 }
 
 /// A chemistry component with interfaces.
-fn cdp(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, interfaces: Vec<InterfaceDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Chemistry, also: &[], icon, chrono: cantera_object(kind), description, interfaces, params }
+fn cdp(
+    kind: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    description: &'static str,
+    interfaces: Vec<InterfaceDef>,
+    params: Vec<ParamDef>,
+) -> CompDef {
+    CompDef {
+        kind,
+        name,
+        dim: Dim::D0,
+        cat: Cat::Chemistry,
+        also: &[],
+        icon,
+        chrono: cantera_object(kind),
+        description,
+        interfaces,
+        params,
+    }
 }
 
 pub const WALLS: &[&str] = &["Adiabatic", "Heat transfer (h·A)"];
@@ -226,7 +282,10 @@ pub fn defs() -> Vec<CompDef> {
     let mut p = mix_params(COMP_MODES[0], "CH4", 1.0, 300.0, 101325.0, State::SweepAny);
     p.extend(sweep_params(true, 300.0, 3000.0, 21));
     p.push(choice("mode", "Equilibrium at fixed", "Study", EQ_MODES, EQ_HP).help("HP: the adiabatic flame temperature of the burned mixture at constant pressure. TP: the composition at the given temperature and pressure (dissociation of air, water gas shift). UV: the adiabatic constant-volume explosion temperature and pressure."));
-    p.push(text("species", "Species (mole fractions)", "Study", "CO2, H2O, CO, H2, O2, NO, OH").help("Species whose equilibrium mole fractions become curves."));
+    p.push(
+        text("species", "Species (mole fractions)", "Study", "CO2, H2O, CO, H2, O2, NO, OH")
+            .help("Species whose equilibrium mole fractions become curves."),
+    );
     v.push(cd(
         "chem_equilibrium",
         "Equilibrium Sweep",
@@ -248,7 +307,11 @@ pub fn defs() -> Vec<CompDef> {
     // transport
     let mut p = mix_params(COMP_MODES[1], "CH4", 1.0, 300.0, 101325.0, State::SweepT);
     p.extend(sweep_params(false, 250.0, 2500.0, 46));
-    p.push(text("species", "Species (diffusion coefficients)", "Study", "O2").help("Species whose mixture-averaged diffusion coefficient D and Lewis number become curves (empty: none)."));
+    p.push(
+        text("species", "Species (diffusion coefficients)", "Study", "O2").help(
+            "Species whose mixture-averaged diffusion coefficient D and Lewis number become curves (empty: none).",
+        ),
+    );
     v.push(cd(
         "chem_transport",
         "Transport Properties",
@@ -260,7 +323,10 @@ pub fn defs() -> Vec<CompDef> {
     let mut p = mix_params(COMP_MODES[0], "H2", 1.0, 1000.0, 101325.0, State::SweepT);
     p.extend(sweep_params(false, 900.0, 1500.0, 13));
     p.push(choice("reactor", "Reactor", "Study", REACTORS, R_CV).help("The mixture ignites in a closed adiabatic reactor at constant volume or constant pressure; the ignition delay is the time of the steepest temperature rise."));
-    p.push(num("t_max", "Longest time", "Study", "s", 1.0).help("Mixtures not igniting within this time (temperature rise < 400 K) leave a gap in the curve."));
+    p.push(
+        num("t_max", "Longest time", "Study", "s", 1.0)
+            .help("Mixtures not igniting within this time (temperature rise < 400 K) leave a gap in the curve."),
+    );
     p.push(choice("xaxis", "Horizontal axis", "Study", XAXES, X_ARR).help("Horizontal axis of the ignition-delay curve: temperature T [K] or inverse temperature 1000 / T [1/K] (standard Arrhenius plot)."));
     v.push(cd(
         "chem_ignition",
@@ -339,16 +405,35 @@ pub fn defs() -> Vec<CompDef> {
     p.push(choice("reactor", "Reactor", "Reactor", REACTOR_MODES, R_CP).help("Ideal closed reactor (constant volume or constant pressure, adiabatic unless the wall exchanges heat), steady perfectly stirred reactor (PSR), or reflected-shock tube."));
     p.push(num("t_end", "End time", "Reactor", "s", 5e-3).when("reactor", NOT_PSR).help("Alone or with a fixed wall temperature the reactor integrates to this time. With the 'heat' interface wired to a thermal network the run follows the study (Run Setup: end time and step) and this attribute is not used."));
     p.push(int("n_out", "Output points", "Reactor", 500).when("reactor", NOT_PSR).help("Output points of the stand-alone run (not used when the 'heat' interface is wired: the study's output interval applies)."));
-    p.push(num("tau_res", "Residence time τ", "Reactor", "s", 1e-3).when("reactor", ONLY_PSR).help("Mean gas residence time τ = ρ·V/ṁ of the steady perfectly stirred reactor."));
-    p.push(num("q_loss", "Heat loss Q_loss", "Reactor", "W", 0.0).when("reactor", ONLY_PSR).help("Steady wall heat loss leaving the PSR (positive = heat loss out of the gas)."));
-    p.push(text("species", "Species (mole fractions)", "Reactor", "H2, O2, H2O, OH, H").help("Species recorded as channels (mole fractions X_<species> and mass fractions Y_<species>)."));
+    p.push(
+        num("tau_res", "Residence time τ", "Reactor", "s", 1e-3)
+            .when("reactor", ONLY_PSR)
+            .help("Mean gas residence time τ = ρ·V/ṁ of the steady perfectly stirred reactor."),
+    );
+    p.push(
+        num("q_loss", "Heat loss Q_loss", "Reactor", "W", 0.0)
+            .when("reactor", ONLY_PSR)
+            .help("Steady wall heat loss leaving the PSR (positive = heat loss out of the gas)."),
+    );
+    p.push(
+        text("species", "Species (mole fractions)", "Reactor", "H2, O2, H2O, OH, H")
+            .help("Species recorded as channels (mole fractions X_<species> and mass fractions Y_<species>)."),
+    );
     p.push(num("v", "Volume", "Reactor", "m³", 1e-3).help("Volume of the reactor at the start: its mass is the heat capacity the gas brings to the wall heat exchange (or the PSR volume V). The adiabatic histories (per unit volume) do not depend on it."));
     p.push(boolean("compute_rop", "Rates of progress (ROP)", "Diagnostics", false).help("Evaluate forward, reverse, and net reaction rates of progress at peak heat release (or steady state) and report the top reactions."));
     p.push(boolean("compute_sensitivity", "Kinetic sensitivity", "Diagnostics", false).when("reactor", NOT_PSR).help("Compute normalized CVODES temperature and species sensitivities S = (1/y)·(∂y/∂ln A_i) at ignition (or end time)."));
     p.push(text("sens_species", "Sensitivity target species", "Diagnostics", "").when("reactor", NOT_PSR).help("Optional species name (e.g. OH, H2O, CH4) for species sensitivity ranking when Kinetic sensitivity is enabled."));
     p.push(choice("wall", "Wall heat transfer", "Wall", WALLS, WALLS[0]).when("reactor", CLOSED_REACTORS).help("Heat transfer h·A·(T_wall − T) through the reactor wall. With the 'heat' interface wired to a thermal node, the wall temperature is the node's and h·A applies even when 'Adiabatic' is chosen (the heat the gas loses flows into the node). Without a wire, 'Heat transfer' holds the wall at the temperature below. Channel 'wall heat flow' [W]: heat into the gas."));
-    p.push(num("h_wall", "Heat transfer coefficient h", "Wall", "W/(m²·K)", 50.0).when("reactor", CLOSED_REACTORS).help("Convective heat transfer coefficient h between the reactor gas and the wall (Q = h·A·(T_wall − T))."));
-    p.push(num("a_wall", "Wall area A", "Wall", "m²", 0.05).when("reactor", CLOSED_REACTORS).help("Wetted internal wall surface area A participating in reactor wall heat transfer."));
+    p.push(
+        num("h_wall", "Heat transfer coefficient h", "Wall", "W/(m²·K)", 50.0).when("reactor", CLOSED_REACTORS).help(
+            "Convective heat transfer coefficient h between the reactor gas and the wall (Q = h·A·(T_wall − T)).",
+        ),
+    );
+    p.push(
+        num("a_wall", "Wall area A", "Wall", "m²", 0.05)
+            .when("reactor", CLOSED_REACTORS)
+            .help("Wetted internal wall surface area A participating in reactor wall heat transfer."),
+    );
     p.push(num("T_wall", "Wall temperature (heat interface open)", "Wall", "K", 400.0).when("reactor", CLOSED_REACTORS).when("wall", &["Heat transfer (h·A)"]).help("Fixed wall temperature used when 'Heat transfer (h·A)' is active and the 'heat' interface is left unwired."));
     v.push(cdp(
         "chem_reactor",
@@ -370,6 +455,22 @@ pub fn notes(kind: &str) -> &'static str {
         return "";
     }
     "Chemistry components carry their own mixture (mechanism, composition, state) and run on their own. A model made of chem_* components needs no mechanical system and ignores the study type of the Run Setup.\n\nInterfaces: the Reactor Time History is the one component that represents a physical volume, and has a 'heat' interface to a node of the lumped thermal network (th_* components, Transient study): the wall heat the gas loses enters the node, and the node temperature is the wall temperature of the gas. The equilibrium, property, transport, ignition-delay and flame-speed components are calculators and parameter sweeps with no volume that exchanges heat or mass with other components, so they have no interfaces.\n\nThe components give these results:\n• equilibrium sweeps, mixture properties, transport tables, ignition delay and flame speed sweeps produce x–y curves (Curves tab, with log axes and an Arrhenius option)\n• the reactor gives time histories (Plots and Chemistry tabs: species histories, ignition delay marker, composition bars, reaction-path diagrams)\nYou can place several components in one model; their curves are overlaid by name. You can combine them only with heat transfer components (through the reactor's 'heat' interface), not with other physics.\n\nThermodynamics, equilibrium, transport, kinetics and flames use Cantera (scripts/build_cantera.sh). Without it, only equilibrium (complete combustion) and frozen mixture properties are available."
+}
+
+/// Validates all `chem_*` components in `p` (domain-registry entry point forwarding to [`check`]).
+pub fn validate(p: &Project, out: &mut Vec<Issue>) {
+    check(p, out);
+}
+
+/// Per-attribute help overrides for chemistry components (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for chemistry components.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    let n = notes(kind);
+    (!n.is_empty()).then_some(n)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -844,13 +945,7 @@ impl KineticsGas {
             if h >= 0 { 0 } else { -1 }
         })?;
         let n_sp = unsafe { omp_ct_nsp(h) }.max(0) as usize;
-        Ok(Self {
-            h,
-            n_sp,
-            file: file.to_string(),
-            phase: phase.to_string(),
-            _not_sync: PhantomData,
-        })
+        Ok(Self { h, n_sp, file: file.to_string(), phase: phase.to_string(), _not_sync: PhantomData })
     }
 
     pub fn file(&self) -> &str {
@@ -879,10 +974,7 @@ impl KineticsGas {
     /// Looks up a species index by name (case-insensitive fallback).
     pub fn species_index(&self, name: &str) -> Option<usize> {
         let names = self.species_names();
-        names
-            .iter()
-            .position(|s| s == name)
-            .or_else(|| names.iter().position(|s| s.eq_ignore_ascii_case(name)))
+        names.iter().position(|s| s == name).or_else(|| names.iter().position(|s| s.eq_ignore_ascii_case(name)))
     }
 
     /// Number of elementary/global reactions in the mechanism (`omp_ct_nrxn`).
@@ -896,16 +988,15 @@ impl KineticsGas {
             return None;
         }
         let mut buf = vec![0u8; 256];
-        let rc = unsafe { omp_ct_rxn_equation(self.h, i as c_int, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
+        let rc =
+            unsafe { omp_ct_rxn_equation(self.h, i as c_int, buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
         if rc == 0 { Some(ct_buf_to_string(&buf)) } else { None }
     }
 
     /// Equation strings for all reactions in mechanism order.
     pub fn reaction_equations(&self) -> Vec<String> {
         let nr = self.nrxn();
-        (0..nr)
-            .map(|i| self.reaction_equation(i).unwrap_or_else(|| format!("R{i}")))
-            .collect()
+        (0..nr).map(|i| self.reaction_equation(i).unwrap_or_else(|| format!("R{i}"))).collect()
     }
 
     fn check_y(&self, y: &[f64]) -> Result<(), String> {
@@ -1018,15 +1109,21 @@ impl KineticsGas {
         let sp_c: c_int = target_species.map(|k| k as c_int).unwrap_or(-1);
         let sy_ptr = if target_species.is_some() { sens_y.as_mut_ptr() } else { std::ptr::null_mut() };
         ct_call(|e, l| unsafe {
-            omp_ct_sensitivity(self.h, mode as c_int, t, p_or_rho, y.as_ptr(), t_end, sp_c, sens_t.as_mut_ptr(), sy_ptr, e, l)
+            omp_ct_sensitivity(
+                self.h,
+                mode as c_int,
+                t,
+                p_or_rho,
+                y.as_ptr(),
+                t_end,
+                sp_c,
+                sens_t.as_mut_ptr(),
+                sy_ptr,
+                e,
+                l,
+            )
         })?;
-        Ok(SensitivityResult {
-            sens_t,
-            sens_y,
-            equations,
-            target_species,
-            target_species_name,
-        })
+        Ok(SensitivityResult { sens_t, sens_y, equations, target_species, target_species_name })
     }
 
     /// Solves a single steady-state Perfectly Stirred Reactor (PSR) at constant pressure `p` [Pa],
@@ -1065,15 +1162,7 @@ impl KineticsGas {
         })?;
         let rho_out = self.props(t_out, p, &y_out)?.rho;
         let mdot = rho_out * vol / tau_res;
-        Ok(PsrSteadyResult {
-            t_out,
-            y_out,
-            hrr,
-            rho_out,
-            tau_res,
-            volume: vol,
-            mdot,
-        })
+        Ok(PsrSteadyResult { t_out, y_out, hrr, rho_out, tau_res, volume: vol, mdot })
     }
 
     /// Solves a multi-reactor steady PSR network with arbitrary recycle splits via damped
@@ -1089,7 +1178,6 @@ impl KineticsGas {
     /// * Damped update on tear states ($m \ge 1$):
     ///   $T_i^{(m+1)} = (1 - \omega) T_i^{(m)} + \omega T_i^{\text{new}}$,
     ///   $Y_i^{(m+1)} = (1 - \omega) Y_i^{(m)} + \omega Y_i^{\text{new}}$ (renormalized).
-    #[allow(clippy::too_many_arguments)]
     pub fn psr_network_tear_stream(
         &self,
         p: f64,
@@ -1174,11 +1262,16 @@ impl KineticsGas {
                 a[i][j] = (if i == j { 1.0 } else { 0.0 }) - f_mat[j][i];
             }
         }
-        let node_mdot = solve_dense_linear(a, b)
-            .ok_or_else(|| "PSR network mass-flow matrix (I - F^T) is singular (check for a closed recycle loop with zero exhaust)".to_string())?;
+        let node_mdot = solve_dense_linear(a, b).ok_or_else(|| {
+            "PSR network mass-flow matrix (I - F^T) is singular (check for a closed recycle loop with zero exhaust)"
+                .to_string()
+        })?;
         for (i, &m) in node_mdot.iter().enumerate() {
             if !(m > 1e-18) {
-                return Err(format!("PSR node '{}': steady mass flow rate is non-positive ({m:.3e} kg/s)", nodes[i].name));
+                return Err(format!(
+                    "PSR node '{}': steady mass flow rate is non-positive ({m:.3e} kg/s)",
+                    nodes[i].name
+                ));
             }
         }
 
@@ -1373,7 +1466,6 @@ impl KineticsGas {
     /// (`t_fuel` [K], `mdot_fuel` [kg/(m²·s)], `y_fuel`) and an oxidizer nozzle at $z = \text{width}$
     /// (`t_ox` [K], `mdot_ox` [kg/(m²·s)], `y_ox`), returning up to `max_pts` grid points along
     /// with the Bilger mixture fraction profile $Z(z)$ and maximum axial strain rate $a_{\max}$.
-    #[allow(clippy::too_many_arguments)]
     pub fn counterflow_flame(
         &self,
         p: f64,
@@ -1446,7 +1538,6 @@ impl KineticsGas {
 
     /// Sweeps a counterflow diffusion flame across proportional inlet flux multipliers `flux_scales`
     /// to trace the strain-rate S-curve (`strain_max` vs `t_max`) and bracket the extinction strain rate.
-    #[allow(clippy::too_many_arguments)]
     pub fn counterflow_extinction_sweep(
         &self,
         p: f64,
@@ -1512,12 +1603,7 @@ impl KineticsGas {
             (Some(lo), Some(hi)) => Some(0.5 * (lo + hi)),
             _ => None,
         };
-        Ok(CounterflowSweepResult {
-            points,
-            strain_ext_lower,
-            strain_ext_upper,
-            strain_extinction,
-        })
+        Ok(CounterflowSweepResult { points, strain_ext_lower, strain_ext_upper, strain_extinction })
     }
 
     /// Simulates constant-volume adiabatic reflected-shock ignition from `(t5 [K], p5 [Pa], y [-])`
@@ -1602,10 +1688,7 @@ fn compute_bilger_z(
         let bo = beta(y_ox);
         let denom = bf - bo;
         if denom.abs() > 1e-12 {
-            let z_mix: Vec<f64> = y
-                .iter()
-                .map(|row| ((beta(row) - bo) / denom).clamp(0.0, 1.0))
-                .collect();
+            let z_mix: Vec<f64> = y.iter().map(|row| ((beta(row) - bo) / denom).clamp(0.0, 1.0)).collect();
             let z_st_raw = -bo / denom;
             let z_st = if (0.0..1.0).contains(&z_st_raw) { Some(z_st_raw) } else { None };
             return (z_mix, z_st);
@@ -1620,9 +1703,7 @@ fn compute_bilger_z(
 pub(super) fn sorted_flamelet_samples(cf: &CounterflowResult) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
     let n = cf.z_mix.len().min(cf.t.len());
     let n_sp = cf.y.first().map(|r| r.len()).unwrap_or(0);
-    let mut idxs: Vec<usize> = (0..n)
-        .filter(|&i| cf.z_mix[i].is_finite() && cf.t[i].is_finite())
-        .collect();
+    let mut idxs: Vec<usize> = (0..n).filter(|&i| cf.z_mix[i].is_finite() && cf.t[i].is_finite()).collect();
     idxs.sort_by(|&a, &b| cf.z_mix[a].partial_cmp(&cf.z_mix[b]).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut zs: Vec<f64> = Vec::with_capacity(idxs.len());
@@ -1665,29 +1746,20 @@ pub(super) fn sorted_flamelet_samples(cf: &CounterflowResult) -> (Vec<f64>, Vec<
 /// E1 [`TableAsset`] indexed by strictly ascending Bilger mixture fraction $Z \in [0, 1]$.
 pub fn export_flamelet_lut(cf: &CounterflowResult, name: &str) -> TableAsset {
     let (zs, ts, _) = sorted_flamelet_samples(cf);
-    let mut table = TableAsset::new_1d(
-        name,
-        "Z",
-        "-",
-        zs,
-        ts,
-        "K",
-        TableInterp::MonotonicCubic,
-        TableExtrap::Clamp,
-    )
-    .unwrap_or_else(|_| {
-        TableAsset::new_1d(
-            name,
-            "Z",
-            "-",
-            vec![0.0, 1.0],
-            vec![cf.t_max.max(300.0), cf.t_max.max(300.0)],
-            "K",
-            TableInterp::Linear,
-            TableExtrap::Clamp,
-        )
-        .expect("fallback 2-point TableAsset is valid")
-    });
+    let mut table = TableAsset::new_1d(name, "Z", "-", zs, ts, "K", TableInterp::MonotonicCubic, TableExtrap::Clamp)
+        .unwrap_or_else(|_| {
+            TableAsset::new_1d(
+                name,
+                "Z",
+                "-",
+                vec![0.0, 1.0],
+                vec![cf.t_max.max(300.0), cf.t_max.max(300.0)],
+                "K",
+                TableInterp::Linear,
+                TableExtrap::Clamp,
+            )
+            .expect("fallback 2-point TableAsset is valid")
+        });
     table.description = format!(
         "Counterflow diffusion flamelet T(Z): p = {:.0} Pa, a_max = {:.2} 1/s, T_max = {:.1} K",
         cf.p, cf.strain_max, cf.t_max
@@ -1709,16 +1781,7 @@ pub fn export_flamelet_species_lut(cf: &CounterflowResult, species: &str, name: 
         return Err("counterflow flamelet contains no finite grid points".into());
     }
     let yk: Vec<f64> = ys.iter().map(|row| row.get(sp_idx).copied().unwrap_or(0.0)).collect();
-    let mut table = TableAsset::new_1d(
-        name,
-        "Z",
-        "-",
-        zs,
-        yk,
-        "-",
-        TableInterp::MonotonicCubic,
-        TableExtrap::Clamp,
-    )?;
+    let mut table = TableAsset::new_1d(name, "Z", "-", zs, yk, "-", TableInterp::MonotonicCubic, TableExtrap::Clamp)?;
     table.description = format!(
         "Counterflow diffusion flamelet Y_{}(Z): p = {:.0} Pa, a_max = {:.2} 1/s",
         cf.species_names[sp_idx], cf.p, cf.strain_max
@@ -1750,11 +1813,8 @@ pub fn export_flamelet_2d_lut(
     if z_grid.is_empty() {
         return Err("z_grid must not be empty".into());
     }
-    let mut pts: Vec<&CounterflowSweepPoint> = sweep
-        .points
-        .iter()
-        .filter(|pt| pt.burning && pt.strain_max.is_finite())
-        .collect();
+    let mut pts: Vec<&CounterflowSweepPoint> =
+        sweep.points.iter().filter(|pt| pt.burning && pt.strain_max.is_finite()).collect();
     if pts.is_empty() {
         pts = sweep.points.iter().filter(|pt| pt.strain_max.is_finite()).collect();
     }

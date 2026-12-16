@@ -42,9 +42,7 @@ pub trait Plant {
         }
         let full = self.sample();
         for (slot, &i) in dst.iter_mut().zip(indices.iter()) {
-            *slot = *full
-                .get(i)
-                .ok_or_else(|| format!("output index {i} out of range (model has {})", full.len()))?;
+            *slot = *full.get(i).ok_or_else(|| format!("output index {i} out of range (model has {})", full.len()))?;
         }
         Ok(())
     }
@@ -62,7 +60,10 @@ impl Plant for crate::cosim::CoSim {
         crate::cosim::CoSim::time(self)
     }
     fn inputs(&self) -> Vec<ChannelInfo> {
-        crate::cosim::CoSim::inputs(self).iter().map(|i| ChannelInfo { name: i.name.clone(), unit: i.unit.clone(), min: Some(i.min), max: Some(i.max) }).collect()
+        crate::cosim::CoSim::inputs(self)
+            .iter()
+            .map(|i| ChannelInfo { name: i.name.clone(), unit: i.unit.clone(), min: Some(i.min), max: Some(i.max) })
+            .collect()
     }
     fn outputs(&self) -> Vec<ChannelInfo> {
         crate::cosim::CoSim::outputs(self).iter().map(|o| ChannelInfo::new(o.name.clone(), o.unit.clone())).collect()
@@ -258,7 +259,13 @@ impl Loop<'_> {
         if self.cfg.per_channel {
             for (i, v) in y.iter().enumerate().take(self.slugs.len()) {
                 let (payload, text) = self.cfg.format.encode_scalar(*v);
-                let p = Packet { topic: self.topics.channel(&self.slugs[i]), payload, text, retain: false, kind: PacketKind::Scalar };
+                let p = Packet {
+                    topic: self.topics.channel(&self.slugs[i]),
+                    payload,
+                    text,
+                    retain: false,
+                    kind: PacketKind::Scalar,
+                };
                 self.send(tx, &p);
             }
         }
@@ -336,7 +343,13 @@ pub fn run(
         inputs: in_info.clone(),
         outputs: all_out.clone(),
     };
-    let hello_packet = Packet { topic: lp.topics.hello(), payload: hello.to_json().into_bytes(), text: true, retain: true, kind: PacketKind::Hello };
+    let hello_packet = Packet {
+        topic: lp.topics.hello(),
+        payload: hello.to_json().into_bytes(),
+        text: true,
+        retain: true,
+        kind: PacketKind::Hello,
+    };
     lp.send(tx, &hello_packet);
 
     let t_start = Instant::now();
@@ -399,7 +412,14 @@ pub fn run(
                 match msg {
                     Message::Frame(f) => {
                         let pairs = f.pairs();
-                        apply(&mut lp, plant, &mut assim, f.kind, pairs.into_iter().map(|(i, v)| (Ok(i), v)).collect(), out_info.len());
+                        apply(
+                            &mut lp,
+                            plant,
+                            &mut assim,
+                            f.kind,
+                            pairs.into_iter().map(|(i, v)| (Ok(i), v)).collect(),
+                            out_info.len(),
+                        );
                     }
                     Message::Named { kind, values, .. } => {
                         let list = if kind == Kind::Input { &in_info } else { &out_info };
@@ -526,7 +546,10 @@ fn apply(
                 }
             },
             Kind::Meas | Kind::MeasVar => {
-                let ok = i < n_out && assim.as_mut().is_some_and(|a| if kind == Kind::Meas { a.measure(i, v, None) } else { a.set_variance(i, v) });
+                let ok = i < n_out
+                    && assim
+                        .as_mut()
+                        .is_some_and(|a| if kind == Kind::Meas { a.measure(i, v, None) } else { a.set_variance(i, v) });
                 if ok {
                     lp.stats.measurements_applied += 1;
                 } else {

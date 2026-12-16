@@ -245,11 +245,7 @@ pub fn power(panels: &[Panel], vn: &[C], w: f64, rho: f64, c: f64, quad: Quad) -
         let diag = (vir * vir + vii * vii) * pi.a * k * (1.0 - k * k * pi.msd / 6.0);
         (diag + 2.0 * s_off) * pi.a
     };
-    let total: f64 = if n >= 64 {
-        (0..n).into_par_iter().map(row).sum()
-    } else {
-        (0..n).map(row).sum()
-    };
+    let total: f64 = if n >= 64 { (0..n).into_par_iter().map(row).sum() } else { (0..n).map(row).sum() };
     w * rho / (4.0 * PI) * total
 }
 
@@ -341,13 +337,21 @@ pub fn plate_mesh(lx: f64, ly: f64, nx: usize, ny: usize) -> (Vec<V3>, Vec<[u32;
 pub fn plate_mode_velocity(panels: &[Panel], lx: f64, ly: f64, m: usize, n: usize, v0: f64) -> Vec<C> {
     panels
         .iter()
-        .map(|p| C::new(v0 * (m as f64 * PI * p.centroid[0] / lx).sin() * (n as f64 * PI * p.centroid[1] / ly).sin(), 0.0))
+        .map(|p| {
+            C::new(v0 * (m as f64 * PI * p.centroid[0] / lx).sin() * (n as f64 * PI * p.centroid[1] / ly).sin(), 0.0)
+        })
         .collect()
 }
 
 /// Interior points of the degree-2 Strang–Fix rule of a triangle (weights A/3 each).
 fn interior_points(a: V3, b: V3, c: V3) -> [V3; 3] {
-    let p = |s: f64, t: f64| [a[0] + s * (b[0] - a[0]) + t * (c[0] - a[0]), a[1] + s * (b[1] - a[1]) + t * (c[1] - a[1]), a[2] + s * (b[2] - a[2]) + t * (c[2] - a[2])];
+    let p = |s: f64, t: f64| {
+        [
+            a[0] + s * (b[0] - a[0]) + t * (c[0] - a[0]),
+            a[1] + s * (b[1] - a[1]) + t * (c[1] - a[1]),
+            a[2] + s * (b[2] - a[2]) + t * (c[2] - a[2]),
+        ]
+    };
     [p(1.0 / 6.0, 1.0 / 6.0), p(2.0 / 3.0, 1.0 / 6.0), p(1.0 / 6.0, 2.0 / 3.0)]
 }
 
@@ -366,7 +370,8 @@ pub fn self_inverse_distance(l: [f64; 3], area: f64) -> f64 {
 pub fn impedance_matrix(verts: &[V3], panels: &[Panel], w: f64, rho: f64, c: f64) -> Vec<Vec<C>> {
     let n = panels.len();
     let k = w / c;
-    let pts: Vec<[V3; 3]> = panels.iter().map(|p| interior_points(verts[p.v[0]], verts[p.v[1]], verts[p.v[2]])).collect();
+    let pts: Vec<[V3; 3]> =
+        panels.iter().map(|p| interior_points(verts[p.v[0]], verts[p.v[1]], verts[p.v[2]])).collect();
     let pre = C::new(0.0, w * rho / (2.0 * PI));
     // Exploit Z_ij = Z_ji symmetry: compute upper triangle (j >= i) in parallel and mirror.
     let upper: Vec<Vec<C>> = (0..n)
@@ -390,7 +395,10 @@ pub fn impedance_matrix(verts: &[V3], panels: &[Panel], w: f64, rho: f64, c: f64
                             }
                         }
                     }
-                    s = C::new(self_inverse_distance(l, pi.area) + reg * wgt, -k * pi.area * pi.area * (1.0 - k * k * pi.msd / 6.0));
+                    s = C::new(
+                        self_inverse_distance(l, pi.area) + reg * wgt,
+                        -k * pi.area * pi.area * (1.0 - k * k * pi.msd / 6.0),
+                    );
                 } else {
                     for x in &pts[i] {
                         for y in &pts[j] {
@@ -420,13 +428,23 @@ pub fn impedance_matrix(verts: &[V3], panels: &[Panel], w: f64, rho: f64, c: f64
 
 /// Modal radiation impedance `Φᵀ Z Φ` for the panel values `phi[n][i]` of the modes (normal displacement per panel).
 pub fn modal_impedance(z: &[Vec<C>], phi: &[Vec<f64>]) -> Vec<Vec<C>> {
-    let zphi: Vec<Vec<C>> = phi.iter().map(|pn| z.iter().map(|row| row.iter().zip(pn).map(|(a, b)| *a * *b).sum::<C>()).collect()).collect();
+    let zphi: Vec<Vec<C>> = phi
+        .iter()
+        .map(|pn| z.iter().map(|row| row.iter().zip(pn).map(|(a, b)| *a * *b).sum::<C>()).collect())
+        .collect();
     phi.iter().map(|pm| zphi.iter().map(|zn| pm.iter().zip(zn).map(|(a, b)| *b * *a).sum::<C>()).collect()).collect()
 }
 
 /// Fluid-loaded (two-way coupled) modal response: solves `[m_n(ω_n²(1 + jη) − ω²)δ + jω Z^φ] q = F` for the
 /// modal coordinates `q` at angular frequency `w`; `zmodal` from [`modal_impedance`] at the same frequency.
-pub fn fluid_loaded_response(omega_n: &[f64], mass: &[f64], eta: f64, zmodal: &[Vec<C>], f: &[C], w: f64) -> Result<Vec<C>, String> {
+pub fn fluid_loaded_response(
+    omega_n: &[f64],
+    mass: &[f64],
+    eta: f64,
+    zmodal: &[Vec<C>],
+    f: &[C],
+    w: f64,
+) -> Result<Vec<C>, String> {
     let n = omega_n.len();
     if mass.len() != n || zmodal.len() != n || f.len() != n || zmodal.iter().any(|r| r.len() != n) {
         return Err("fluid-loaded response: inconsistent numbers of modes".into());
@@ -436,7 +454,11 @@ pub fn fluid_loaded_response(omega_n: &[f64], mass: &[f64], eta: f64, zmodal: &[
         .map(|m| {
             (0..n)
                 .map(|k| {
-                    let s = if m == k { C::new(omega_n[m] * omega_n[m] - w * w, eta * omega_n[m] * omega_n[m]) * mass[m] } else { C::new(0.0, 0.0) };
+                    let s = if m == k {
+                        C::new(omega_n[m] * omega_n[m] - w * w, eta * omega_n[m] * omega_n[m]) * mass[m]
+                    } else {
+                        C::new(0.0, 0.0)
+                    };
                     s + jw * zmodal[m][k]
                 })
                 .collect()

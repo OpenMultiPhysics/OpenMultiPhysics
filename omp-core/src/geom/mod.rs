@@ -171,10 +171,7 @@ impl ParamNum {
     }
 
     fn has_explicit_unit_token(text: &str) -> bool {
-        text.contains('[')
-            && expr::parse(text.trim())
-                .ok()
-                .is_some_and(|n| expr::has_units(&n))
+        text.contains('[') && expr::parse(text.trim()).ok().is_some_and(|n| expr::has_units(&n))
     }
 
     fn node_has_trig_call(node: &expr::Node) -> bool {
@@ -190,9 +187,7 @@ impl ParamNum {
     }
 
     fn has_trig_call(text: &str) -> bool {
-        expr::parse(text.trim())
-            .ok()
-            .is_some_and(|n| Self::node_has_trig_call(&n))
+        expr::parse(text.trim()).ok().is_some_and(|n| Self::node_has_trig_call(&n))
     }
 
     fn lookup_converted<'a>(
@@ -209,9 +204,7 @@ impl ParamNum {
                 if ut.is_empty() {
                     return (*v, String::new());
                 }
-                if allow_deg_preconvert
-                    && let Some(deg_v) = crate::units::convert(*v, ut, "deg")
-                {
+                if allow_deg_preconvert && let Some(deg_v) = crate::units::convert(*v, ut, "deg") {
                     return (deg_v, "deg".to_string());
                 }
                 if let Ok(uv) = crate::units::parse_unit(ut) {
@@ -238,8 +231,7 @@ impl ParamNum {
             }
             ParamNum::Expr(text) => {
                 let preconvert = !Self::has_explicit_unit_token(text);
-                let allow_deg_preconvert =
-                    preconvert && unit.trim() == "deg" && !Self::has_trig_call(text);
+                let allow_deg_preconvert = preconvert && unit.trim() == "deg" && !Self::has_trig_call(text);
                 let lk = Self::lookup_converted(env, preconvert, allow_deg_preconvert);
                 expr::eval(text, &lk, unit)
             }
@@ -255,8 +247,7 @@ impl ParamNum {
             }
             ParamNum::Expr(text) => {
                 let preconvert = !Self::has_explicit_unit_token(text);
-                let allow_deg_preconvert =
-                    preconvert && unit.trim() == "deg" && !Self::has_trig_call(text);
+                let allow_deg_preconvert = preconvert && unit.trim() == "deg" && !Self::has_trig_call(text);
                 let lk = Self::lookup_converted(env, preconvert, allow_deg_preconvert);
                 expr::check(text, &lk, unit)
             }
@@ -402,8 +393,7 @@ impl ImportSource {
 
     /// Decodes embedded base64 bytes if present, checking `sha256` if set.
     pub fn embedded_bytes(&self) -> Result<Option<Vec<u8>>, String> {
-        self.embedded_bytes_with_hash()
-            .map(|opt| opt.map(|(bytes, _)| bytes))
+        self.embedded_bytes_with_hash().map(|opt| opt.map(|(bytes, _)| bytes))
     }
 
     /// Decodes embedded base64 bytes and returns `(bytes, sha256_hex)` computed in a single pass.
@@ -488,10 +478,28 @@ pub enum ExtrudeTarget {
 #[serde(tag = "type")]
 pub enum GeomOp {
     // ---- 1D curves ----
-    Line { a: ParamV3, b: ParamV3 },
-    Arc { center: ParamV3, start: ParamV3, axis: ParamV3, angle_deg: ParamNum },
-    Polyline { pts: Vec<ParamV3>, #[serde(default)] closed: bool },
-    Helix { center: ParamV3, axis: ParamV3, radius: ParamNum, pitch: ParamNum, turns: ParamNum },
+    Line {
+        a: ParamV3,
+        b: ParamV3,
+    },
+    Arc {
+        center: ParamV3,
+        start: ParamV3,
+        axis: ParamV3,
+        angle_deg: ParamNum,
+    },
+    Polyline {
+        pts: Vec<ParamV3>,
+        #[serde(default)]
+        closed: bool,
+    },
+    Helix {
+        center: ParamV3,
+        axis: ParamV3,
+        radius: ParamNum,
+        pitch: ParamNum,
+        turns: ParamNum,
+    },
     Spline {
         ctrl: Vec<ParamV3>,
         #[serde(default)]
@@ -499,13 +507,30 @@ pub enum GeomOp {
         #[serde(default = "default_spline_samples")]
         samples: usize,
     },
-    PointsCsv { src: ImportSource },
+    PointsCsv {
+        src: ImportSource,
+    },
 
     // ---- 2D planar shapes & profiles ----
-    Rect { center: ParamV2, size: ParamV2, #[serde(default = "default_zero_param")] angle_deg: ParamNum },
-    Circle { center: ParamV2, radius: ParamNum },
-    Ellipse { center: ParamV2, semi: ParamV2, #[serde(default = "default_zero_param")] angle_deg: ParamNum },
-    Polygon { pts: Vec<ParamV2> },
+    Rect {
+        center: ParamV2,
+        size: ParamV2,
+        #[serde(default = "default_zero_param")]
+        angle_deg: ParamNum,
+    },
+    Circle {
+        center: ParamV2,
+        radius: ParamNum,
+    },
+    Ellipse {
+        center: ParamV2,
+        semi: ParamV2,
+        #[serde(default = "default_zero_param")]
+        angle_deg: ParamNum,
+    },
+    Polygon {
+        pts: Vec<ParamV2>,
+    },
     RegularPolygon {
         center: ParamV2,
         radius: ParamNum,
@@ -528,15 +553,42 @@ pub enum GeomOp {
         #[serde(default = "default_true")]
         closed: bool,
     },
-    ShellMeshImport { src: ImportSource },
+    ShellMeshImport {
+        src: ImportSource,
+    },
 
     // ---- 3D solids ----
-    Box { center: ParamV3, size: ParamV3, #[serde(default)] rot_deg: ParamV3 },
-    Sphere { center: ParamV3, radius: ParamNum },
-    Cylinder { a: ParamV3, b: ParamV3, radius: ParamNum },
-    Cone { a: ParamV3, b: ParamV3, ra: ParamNum, rb: ParamNum },
-    Torus { center: ParamV3, axis: ParamV3, major: ParamNum, minor: ParamNum },
-    Ellipsoid { center: ParamV3, semi: ParamV3 },
+    Box {
+        center: ParamV3,
+        size: ParamV3,
+        #[serde(default)]
+        rot_deg: ParamV3,
+    },
+    Sphere {
+        center: ParamV3,
+        radius: ParamNum,
+    },
+    Cylinder {
+        a: ParamV3,
+        b: ParamV3,
+        radius: ParamNum,
+    },
+    Cone {
+        a: ParamV3,
+        b: ParamV3,
+        ra: ParamNum,
+        rb: ParamNum,
+    },
+    Torus {
+        center: ParamV3,
+        axis: ParamV3,
+        major: ParamNum,
+        minor: ParamNum,
+    },
+    Ellipsoid {
+        center: ParamV3,
+        semi: ParamV3,
+    },
     Extrude2D {
         profile: Box<ExtrudeTarget>,
         #[serde(default)]
@@ -555,8 +607,12 @@ pub enum GeomOp {
         axis_dir: ParamV3,
         angle_deg: ParamNum,
     },
-    SurfaceImport { src: ImportSource },
-    VolumeImport { src: ImportSource },
+    SurfaceImport {
+        src: ImportSource,
+    },
+    VolumeImport {
+        src: ImportSource,
+    },
 
     // ---- Modifiers ----
     Transform {
@@ -567,9 +623,17 @@ pub enum GeomOp {
         #[serde(default = "default_one_param")]
         scale: ParamNum,
     },
-    Fillet { edge_ids: Vec<u32>, radius: ParamNum },
-    Chamfer { edge_ids: Vec<u32>, dist: ParamNum },
-    CompoundPartition { targets: Vec<u32> },
+    Fillet {
+        edge_ids: Vec<u32>,
+        radius: ParamNum,
+    },
+    Chamfer {
+        edge_ids: Vec<u32>,
+        dist: ParamNum,
+    },
+    CompoundPartition {
+        targets: Vec<u32>,
+    },
     /// Forward-compatibility fallback for operation kinds saved by newer versions.
     #[serde(other)]
     Unknown,
@@ -579,10 +643,9 @@ impl GeomOp {
     /// Whether this operation is valid inside a [`GeometryAsset`] of dimension `dim`.
     pub fn allowed_in(&self, dim: GeomDim) -> bool {
         match self {
-            GeomOp::Line { .. }
-            | GeomOp::Arc { .. }
-            | GeomOp::Helix { .. }
-            | GeomOp::Spline { .. } => dim == GeomDim::D1,
+            GeomOp::Line { .. } | GeomOp::Arc { .. } | GeomOp::Helix { .. } | GeomOp::Spline { .. } => {
+                dim == GeomDim::D1
+            }
             GeomOp::PointsCsv { .. } => matches!(dim, GeomDim::D1 | GeomDim::D3),
             GeomOp::Polyline { .. } => matches!(dim, GeomDim::D1 | GeomDim::D2),
             GeomOp::Rect { .. }
@@ -652,22 +715,51 @@ pub enum GeomEntityKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum GeomSelector {
-    CadFace { feature: u32, face: u32 },
-    CadEdge { feature: u32, edge: u32 },
-    CadVertex { feature: u32, vertex: u32 },
-    Tangent { seed: [f64; 3], angle_deg: f64 },
+    CadFace {
+        feature: u32,
+        face: u32,
+    },
+    CadEdge {
+        feature: u32,
+        edge: u32,
+    },
+    CadVertex {
+        feature: u32,
+        vertex: u32,
+    },
+    Tangent {
+        seed: [f64; 3],
+        angle_deg: f64,
+    },
     TangentEdge {
         seed: [f64; 3],
         angle_deg: f64,
         #[serde(default = "default_crease")]
         crease: f64,
     },
-    Plane { point: [f64; 3], normal: [f64; 3], tol: f64 },
-    Box { min: [f64; 3], max: [f64; 3] },
-    Sphere { center: [f64; 3], radius: f64 },
-    Paint { pts: Vec<[f64; 3]>, radius: f64 },
-    Nearest { point: [f64; 3] },
-    Region { name: String },
+    Plane {
+        point: [f64; 3],
+        normal: [f64; 3],
+        tol: f64,
+    },
+    Box {
+        min: [f64; 3],
+        max: [f64; 3],
+    },
+    Sphere {
+        center: [f64; 3],
+        radius: f64,
+    },
+    Paint {
+        pts: Vec<[f64; 3]>,
+        radius: f64,
+    },
+    Nearest {
+        point: [f64; 3],
+    },
+    Region {
+        name: String,
+    },
     All,
 }
 
@@ -699,13 +791,8 @@ pub enum MeshPreset {
 }
 
 impl MeshPreset {
-    pub const ALL: [MeshPreset; 5] = [
-        MeshPreset::VeryCoarse,
-        MeshPreset::Coarse,
-        MeshPreset::Medium,
-        MeshPreset::Fine,
-        MeshPreset::VeryFine,
-    ];
+    pub const ALL: [MeshPreset; 5] =
+        [MeshPreset::VeryCoarse, MeshPreset::Coarse, MeshPreset::Medium, MeshPreset::Fine, MeshPreset::VeryFine];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -718,11 +805,7 @@ impl MeshPreset {
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        let k: String = s
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
+        let k: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
         match k.as_str() {
             "verycoarse" | "vc" | "1" => Some(MeshPreset::VeryCoarse),
             "coarse" | "c" | "2" => Some(MeshPreset::Coarse),
@@ -904,10 +987,7 @@ impl GeometryAsset {
             GeomDim::D2 => 2,
             GeomDim::D3 => 3,
         };
-        let mut spec = self
-            .mesh_spec
-            .clone()
-            .unwrap_or_else(|| MeshSpec::default_for(self.dim));
+        let mut spec = self.mesh_spec.clone().unwrap_or_else(|| MeshSpec::default_for(self.dim));
         if spec.shape.dim() != expected_dim {
             spec.shape = MeshSpec::default_for(self.dim).shape;
         }
@@ -939,10 +1019,7 @@ impl GeometryAsset {
         let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
             return Some(0);
         };
-        self.normalized_region_names()
-            .iter()
-            .position(|n| n == name)
-            .map(|pos| pos as u32)
+        self.normalized_region_names().iter().position(|n| n == name).map(|pos| pos as u32)
     }
 
     /// Ordered `(region_id, name)` list defined by `regions` and any `feature.region` tags.
@@ -951,11 +1028,7 @@ impl GeometryAsset {
         if names.is_empty() {
             names.push("default".to_string());
         }
-        names
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (i as u32, n))
-            .collect()
+        names.into_iter().enumerate().map(|(i, n)| (i as u32, n)).collect()
     }
 }
 
@@ -1118,21 +1191,19 @@ impl Default for Sha256 {
 
 impl Sha256 {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
 
     pub fn new() -> Self {
         Self {
-            h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-            ],
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
             buf: [0u8; 64],
             buf_len: 0,
             total_len: 0,
@@ -1249,13 +1320,9 @@ mod tests {
         assert!((ParamNum::expr("R").eval_unit(&env, "m").unwrap() - 0.005).abs() < 1e-12);
         assert!((ParamNum::expr("[R]").eval_unit(&env, "m").unwrap() - 0.005).abs() < 1e-12);
         assert!((ParamNum::expr("R + 10[mm]").eval_unit(&env, "m").unwrap() - 0.015).abs() < 1e-12);
-        assert!(
-            (ParamNum::expr("theta").eval_unit(&env, "deg").unwrap() - 0.5_f64.to_degrees()).abs() < 1e-10
-        );
+        assert!((ParamNum::expr("theta").eval_unit(&env, "deg").unwrap() - 0.5_f64.to_degrees()).abs() < 1e-10);
         env.insert("phi_deg".to_string(), (30.0, "deg".to_string()));
-        assert!(
-            (ParamNum::expr("45 * sin(phi_deg)").eval_unit(&env, "deg").unwrap() - 22.5).abs() < 1e-12
-        );
+        assert!((ParamNum::expr("45 * sin(phi_deg)").eval_unit(&env, "deg").unwrap() - 22.5).abs() < 1e-12);
         let json = serde_json::to_string(&p).unwrap();
         assert_eq!(json, "\"2 * L + 10[mm]\"");
         let num = ParamNum::Num(0.25);

@@ -26,9 +26,8 @@
 //!   in vibroimpact*. ASME J. Appl. Mech. 42(2), 440–445.
 
 use super::sdf::{
-    HydroSdf, MeshBlock, SurfaceQuadMesh, add3, box_dist2, clip_tri_halfspace, cross3, dot3,
-    eval_threaded_screw_grad, norm3, qconj, qmul, qnorm, qrot, scale3, screw_profile_params,
-    sub3, wrap_period,
+    HydroSdf, MeshBlock, SurfaceQuadMesh, add3, box_dist2, clip_tri_halfspace, cross3, dot3, eval_threaded_screw_grad,
+    norm3, qconj, qmul, qnorm, qrot, scale3, screw_profile_params, sub3, wrap_period,
 };
 use rayon::prelude::*;
 use std::f64::consts::TAU;
@@ -48,12 +47,7 @@ pub struct BodyKin {
 
 impl Default for BodyKin {
     fn default() -> Self {
-        Self {
-            pos: [0.0; 3],
-            quat: [1.0, 0.0, 0.0, 0.0],
-            vel: [0.0; 3],
-            angvel: [0.0; 3],
-        }
+        Self { pos: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0], vel: [0.0; 3], angvel: [0.0; 3] }
     }
 }
 
@@ -102,14 +96,7 @@ pub struct HydroContactParams {
 
 impl Default for HydroContactParams {
     fn default() -> Self {
-        Self {
-            hydro_modulus: 1.0e6,
-            d_ref: 0.0,
-            dissipation: 0.2,
-            friction: 0.3,
-            v_eps: 1.0e-3,
-            max_adapt: 2,
-        }
+        Self { hydro_modulus: 1.0e6, d_ref: 0.0, dissipation: 0.2, friction: 0.3, v_eps: 1.0e-3, max_adapt: 2 }
     }
 }
 
@@ -198,18 +185,9 @@ impl RelXform {
         ];
         let w_mesh_in_sdf = qrot(qs_inv, kin_mesh.angvel);
         let w_sdf_in_sdf = qrot(qs_inv, kin_sdf.angvel);
-        let v_rel0 = sub3(
-            qrot(qs_inv, sub3(kin_mesh.vel, kin_sdf.vel)),
-            cross3(w_mesh_in_sdf, p_rel),
-        );
+        let v_rel0 = sub3(qrot(qs_inv, sub3(kin_mesh.vel, kin_sdf.vel)), cross3(w_mesh_in_sdf, p_rel));
         let w_rel_in_sdf = sub3(w_mesh_in_sdf, w_sdf_in_sdf);
-        Self {
-            q_rel,
-            p_rel,
-            rot_abs,
-            v_rel0,
-            w_rel_in_sdf,
-        }
+        Self { q_rel, p_rel, rot_abs, v_rel0, w_rel_in_sdf }
     }
 
     #[inline]
@@ -256,13 +234,7 @@ struct PassCtx<'a> {
 }
 
 #[inline]
-fn process_leaf_sdf(
-    a_s: [f64; 3],
-    b_s: [f64; 3],
-    c_s: [f64; 3],
-    ctx: &PassCtx<'_>,
-    acc: &mut Accum,
-) {
+fn process_leaf_sdf(a_s: [f64; 3], b_s: [f64; 3], c_s: [f64; 3], ctx: &PassCtx<'_>, acc: &mut Accum) {
     let cr = cross3(sub3(b_s, a_s), sub3(c_s, a_s));
     let cr_n = norm3(cr);
     let area = 0.5 * cr_n;
@@ -304,11 +276,7 @@ fn process_leaf_sdf(
         let f_t = if ctx.mu > 0.0 {
             let v_t = sub3(v_rel, scale3(n_sdf_s, dot3(v_rel, n_sdf_s)));
             let vt_mag = norm3(v_t);
-            let fac = if vt_mag > 1e-15 {
-                (vt_mag / ctx.v_eps).tanh() / vt_mag
-            } else {
-                1.0 / ctx.v_eps
-            };
+            let fac = if vt_mag > 1e-15 { (vt_mag / ctx.v_eps).tanh() / vt_mag } else { 1.0 / ctx.v_eps };
             scale3(v_t, -ctx.mu * p_eff * a_eff * fac)
         } else {
             [0.0; 3]
@@ -333,14 +301,7 @@ fn process_leaf_sdf(
 }
 
 #[inline]
-fn eval_leaf_with_phis(
-    v_s: [[f64; 3]; 3],
-    phis: [f64; 3],
-    phi_c: f64,
-    r_tri: f64,
-    ctx: &PassCtx<'_>,
-    acc: &mut Accum,
-) {
+fn eval_leaf_with_phis(v_s: [[f64; 3]; 3], phis: [f64; 3], phi_c: f64, r_tri: f64, ctx: &PassCtx<'_>, acc: &mut Accum) {
     if phis[0] < 0.0 && phis[1] < 0.0 && phis[2] < 0.0 {
         process_leaf_sdf(v_s[0], v_s[1], v_s[2], ctx, acc);
     } else if phis[0] < 0.0 || phis[1] < 0.0 || phis[2] < 0.0 {
@@ -387,11 +348,7 @@ fn projected_midpoints(
     let (ab_s, bc_s, ca_s) = if sagitta > 0.0 {
         (ctx.xform.point(abl), ctx.xform.point(bcl), ctx.xform.point(cal))
     } else {
-        (
-            scale3(add3(a_s, b_s), 0.5),
-            scale3(add3(b_s, c_s), 0.5),
-            scale3(add3(c_s, a_s), 0.5),
-        )
+        (scale3(add3(a_s, b_s), 0.5), scale3(add3(b_s, c_s), 0.5), scale3(add3(c_s, a_s), 0.5))
     };
     (abl, bcl, cal, ab_s, bc_s, ca_s, sagitta)
 }
@@ -405,7 +362,6 @@ fn is_threaded_screw(sdf: Option<&HydroSdf>) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn recurse_tri_known(
     al: [f64; 3],
     bl: [f64; 3],
@@ -432,8 +388,7 @@ fn recurse_tri_known(
             }
         } else if phi_c < 0.0 {
             // Small body poking into interior of triangle while all 3 vertices >= 0: subdivide once
-            let (_abl, _bcl, _cal, ab_s, bc_s, ca_s, _sag) =
-                projected_midpoints(al, bl, cl, a_s, b_s, c_s, ctx);
+            let (_abl, _bcl, _cal, ab_s, bc_s, ca_s, _sag) = projected_midpoints(al, bl, cl, a_s, b_s, c_s, ctx);
             let p_ab = ctx.sdf.eval(ab_s);
             let p_bc = ctx.sdf.eval(bc_s);
             let p_ca = ctx.sdf.eval(ca_s);
@@ -445,9 +400,7 @@ fn recurse_tri_known(
             ];
             for (vs, ps) in children {
                 let cen_ch = scale3(add3(add3(vs[0], vs[1]), vs[2]), 1.0 / 3.0);
-                let r_ch = norm3(sub3(vs[0], cen_ch))
-                    .max(norm3(sub3(vs[1], cen_ch)))
-                    .max(norm3(sub3(vs[2], cen_ch)));
+                let r_ch = norm3(sub3(vs[0], cen_ch)).max(norm3(sub3(vs[1], cen_ch))).max(norm3(sub3(vs[2], cen_ch)));
                 let phi_ch = ctx.sdf.eval(cen_ch);
                 if phi_ch <= 1.05 * r_ch + 1e-12 {
                     eval_leaf_with_phis(vs, ps, phi_ch, r_ch, ctx, acc);
@@ -464,8 +417,7 @@ fn recurse_tri_known(
         return;
     }
 
-    let (abl, bcl, cal, ab_s, bc_s, ca_s, sagitta) =
-        projected_midpoints(al, bl, cl, a_s, b_s, c_s, ctx);
+    let (abl, bcl, cal, ab_s, bc_s, ca_s, sagitta) = projected_midpoints(al, bl, cl, a_s, b_s, c_s, ctx);
 
     if pa < 0.0 && pb < 0.0 && pc < 0.0 {
         let pen_avg = -(pa + pb + pc) / 3.0;
@@ -489,9 +441,7 @@ fn recurse_tri_known(
     ];
     for (vl, vs, ps) in children {
         let cen_ch = scale3(add3(add3(vs[0], vs[1]), vs[2]), 1.0 / 3.0);
-        let r_ch = norm3(sub3(vs[0], cen_ch))
-            .max(norm3(sub3(vs[1], cen_ch)))
-            .max(norm3(sub3(vs[2], cen_ch)));
+        let r_ch = norm3(sub3(vs[0], cen_ch)).max(norm3(sub3(vs[1], cen_ch))).max(norm3(sub3(vs[2], cen_ch)));
         if let Some((lo, hi)) = ctx.sdf_bounds {
             let lim = 1.05 * r_ch + 1e-12;
             if box_dist2(lo, hi, cen_ch) > lim * lim {
@@ -522,42 +472,23 @@ fn recurse_tri_known(
 }
 
 #[inline]
-fn eval_root_tri(
-    al: [f64; 3],
-    bl: [f64; 3],
-    cl: [f64; 3],
-    ctx: &PassCtx<'_>,
-    max_adapt: usize,
-    acc: &mut Accum,
-) {
+fn eval_root_tri(al: [f64; 3], bl: [f64; 3], cl: [f64; 3], ctx: &PassCtx<'_>, max_adapt: usize, acc: &mut Accum) {
     let a_s = ctx.xform.point(al);
     let b_s = ctx.xform.point(bl);
     let c_s = ctx.xform.point(cl);
     let cen_s = scale3(add3(add3(a_s, b_s), c_s), 1.0 / 3.0);
-    let r_tri = norm3(sub3(a_s, cen_s))
-        .max(norm3(sub3(b_s, cen_s)))
-        .max(norm3(sub3(c_s, cen_s)));
+    let r_tri = norm3(sub3(a_s, cen_s)).max(norm3(sub3(b_s, cen_s))).max(norm3(sub3(c_s, cen_s)));
     // Exact AABB overlap culling (Z first for threaded screws / axial parts) before SDF eval.
     // Pad when `mesh_sdf` is present so curved-surface midpoint bulge is never falsely culled.
     if let Some((lo, hi)) = ctx.sdf_bounds {
-        let pad = if ctx.mesh_sdf.is_some() {
-            0.35 * r_tri + 1e-12
-        } else {
-            1e-12
-        };
-        if a_s[2].max(b_s[2]).max(c_s[2]) + pad < lo[2]
-            || a_s[2].min(b_s[2]).min(c_s[2]) - pad > hi[2]
-        {
+        let pad = if ctx.mesh_sdf.is_some() { 0.35 * r_tri + 1e-12 } else { 1e-12 };
+        if a_s[2].max(b_s[2]).max(c_s[2]) + pad < lo[2] || a_s[2].min(b_s[2]).min(c_s[2]) - pad > hi[2] {
             return;
         }
-        if a_s[0].max(b_s[0]).max(c_s[0]) + pad < lo[0]
-            || a_s[0].min(b_s[0]).min(c_s[0]) - pad > hi[0]
-        {
+        if a_s[0].max(b_s[0]).max(c_s[0]) + pad < lo[0] || a_s[0].min(b_s[0]).min(c_s[0]) - pad > hi[0] {
             return;
         }
-        if a_s[1].max(b_s[1]).max(c_s[1]) + pad < lo[1]
-            || a_s[1].min(b_s[1]).min(c_s[1]) - pad > hi[1]
-        {
+        if a_s[1].max(b_s[1]).max(c_s[1]) + pad < lo[1] || a_s[1].min(b_s[1]).min(c_s[1]) - pad > hi[1] {
             return;
         }
     }
@@ -569,40 +500,15 @@ fn eval_root_tri(
     let pa = ctx.sdf.eval(a_s);
     let pb = ctx.sdf.eval(b_s);
     let pc = ctx.sdf.eval(c_s);
-    recurse_tri_known(
-        al,
-        bl,
-        cl,
-        a_s,
-        b_s,
-        c_s,
-        pa,
-        pb,
-        pc,
-        phi_c,
-        r_tri,
-        ctx,
-        max_adapt,
-        acc,
-    );
+    recurse_tri_known(al, bl, cl, a_s, b_s, c_s, pa, pb, pc, phi_c, r_tri, ctx, max_adapt, acc);
 }
 
 #[inline]
-fn eval_block(
-    blk: &MeshBlock,
-    mesh: &SurfaceQuadMesh,
-    ctx: &PassCtx<'_>,
-    max_adapt: usize,
-    acc: &mut Accum,
-) {
+fn eval_block(blk: &MeshBlock, mesh: &SurfaceQuadMesh, ctx: &PassCtx<'_>, max_adapt: usize, acc: &mut Accum) {
     let bcen_s = ctx.xform.point(blk.cen);
     let lim = 1.06 * blk.rad + 1e-12;
     if let Some((lo, hi)) = ctx.sdf_bounds {
-        let pad = if ctx.mesh_sdf.is_some() {
-            0.06 * blk.rad + 1e-12
-        } else {
-            1e-12
-        };
+        let pad = if ctx.mesh_sdf.is_some() { 0.06 * blk.rad + 1e-12 } else { 1e-12 };
         let half_padded = [blk.half[0] + pad, blk.half[1] + pad, blk.half[2] + pad];
         if ctx.xform.obb_disjoint_from_aabb(bcen_s, half_padded, lo, hi) {
             return;
@@ -616,14 +522,7 @@ fn eval_block(
     }
     let end = blk.start as usize + blk.len as usize;
     for &[i0, i1, i2] in &mesh.tris[blk.start as usize..end] {
-        eval_root_tri(
-            mesh.verts[i0 as usize],
-            mesh.verts[i1 as usize],
-            mesh.verts[i2 as usize],
-            ctx,
-            max_adapt,
-            acc,
-        );
+        eval_root_tri(mesh.verts[i0 as usize], mesh.verts[i1 as usize], mesh.verts[i2 as usize], ctx, max_adapt, acc);
     }
 }
 
@@ -651,11 +550,8 @@ fn finish_pass_eval(acc: &Accum, kin_mesh: &BodyKin, kin_sdf: &BodyKin) -> Surfa
     // action-reaction angular momentum closure holds to machine precision without sum cancellation.
     let m_origin = add3(cross3(kin_mesh.pos, f_mesh), t_mesh);
     let torque_sdf = sub3(scale3(m_origin, -1.0), cross3(kin_sdf.pos, force_sdf));
-    let pressure_centroid = if acc.cp_den > 1e-20 {
-        kin_sdf.world_point(scale3(acc.cp_num_s, 1.0 / acc.cp_den))
-    } else {
-        [0.0; 3]
-    };
+    let pressure_centroid =
+        if acc.cp_den > 1e-20 { kin_sdf.world_point(scale3(acc.cp_num_s, 1.0 / acc.cp_den)) } else { [0.0; 3] };
 
     SurfacePassEval {
         force_mesh: f_mesh,
@@ -680,10 +576,7 @@ const GL4_01: [(f64, f64); 4] = [
 ];
 
 /// 2-point Gauss-Legendre nodes and weights on `[0, 1]`.
-const GL2_01: [(f64, f64); 2] = [
-    (0.21132486540518713, 0.5),
-    (0.7886751345948129, 0.5),
-];
+const GL2_01: [(f64, f64); 2] = [(0.21132486540518713, 0.5), (0.7886751345948129, 0.5)];
 
 /// Exact 1D helical-symmetry surface quadrature for a coaxial `ThreadedScrew` surface `M`
 /// evaluated against a coaxial `ThreadedScrew` SDF `S` of identical pitch.
@@ -694,7 +587,6 @@ const GL2_01: [(f64, f64); 2] = [
 /// evaluated analytically in closed form (including fractional-turn transverse terms via exact
 /// trigonometric antiderivatives), and end-cap transition strips of width `|φ_rad|` use exact
 /// 2-point Gauss-Legendre quadrature.
-#[allow(clippy::too_many_arguments)]
 fn eval_coaxial_screw_pass(
     major_m: f64,
     minor_m: f64,
@@ -736,14 +628,8 @@ fn eval_coaxial_screw_pass(
     let sgn = if !int_m { 1.0 } else { -1.0 };
 
     let (w_c, w_r, half_p) = screw_profile_params(major_m, minor_m, pitch);
-    let prof = [
-        (-half_p, minor_m),
-        (-w_r, minor_m),
-        (-w_c, major_m),
-        (w_c, major_m),
-        (w_r, minor_m),
-        (half_p, minor_m),
-    ];
+    let prof =
+        [(-half_p, minor_m), (-w_r, minor_m), (-w_c, major_m), (w_c, major_m), (w_r, minor_m), (half_p, minor_m)];
 
     let eval_s_rad = |u_m: f64, r_m: f64| -> (f64, [f64; 3]) {
         let u_s = wrap_period(u_m + dz - k_hel * dtheta, pitch);
@@ -758,11 +644,7 @@ fn eval_coaxial_screw_pass(
         let (f_t, ft_mag) = if mu > 0.0 {
             let v_t = sub3(v_rel, scale3(n_sdf, dot3(v_rel, n_sdf)));
             let vt_mag = norm3(v_t);
-            let fac = if vt_mag > 1e-15 {
-                (vt_mag / v_eps).tanh() / vt_mag
-            } else {
-                1.0 / v_eps
-            };
+            let fac = if vt_mag > 1e-15 { (vt_mag / v_eps).tanh() / vt_mag } else { 1.0 / v_eps };
             let ft = scale3(v_t, -mu * p_eff * fac);
             (ft, norm3(ft))
         } else {
@@ -883,10 +765,7 @@ fn eval_coaxial_screw_pass(
                 }
 
                 // 2. End-cap transition strips where phi_z = |z_s| - L_s/2 > phi_rad (exact 2-pt GL)
-                let strips = [
-                    (z_lo, z_int_lo.min(z_hi)),
-                    (z_int_hi.max(z_lo), z_hi),
-                ];
+                let strips = [(z_lo, z_int_lo.min(z_hi)), (z_int_hi.max(z_lo), z_hi)];
                 for (za, zb) in strips {
                     let dz_st = zb - za;
                     if dz_st <= 1e-15 {
@@ -941,7 +820,6 @@ fn eval_coaxial_screw_pass(
     finish_pass_eval(&acc, kin_mesh, kin_sdf)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_coaxial_screw_pair(
     sdf_a: &HydroSdf,
     kin_a: &BodyKin,
@@ -951,20 +829,8 @@ fn try_coaxial_screw_pair(
     params: &HydroContactParams,
 ) -> Option<HydroContactEval> {
     let (
-        HydroSdf::ThreadedScrew {
-            major_r: ma,
-            minor_r: mia,
-            pitch: pa,
-            length: la,
-            is_internal: ia,
-        },
-        HydroSdf::ThreadedScrew {
-            major_r: mb,
-            minor_r: mib,
-            pitch: pb,
-            length: lb,
-            is_internal: ib,
-        },
+        HydroSdf::ThreadedScrew { major_r: ma, minor_r: mia, pitch: pa, length: la, is_internal: ia },
+        HydroSdf::ThreadedScrew { major_r: mb, minor_r: mib, pitch: pb, length: lb, is_internal: ib },
     ) = (sdf_a, sdf_b)
     else {
         return None;
@@ -995,13 +861,9 @@ fn try_coaxial_screw_pair(
     }
 
     // Pass 1: B surface against A SDF
-    let p1 = eval_coaxial_screw_pass(
-        *mb, *mib, *lb, *ib, kin_b, *ma, *mia, *la, *ia, kin_a, *pa, d_ref, params,
-    );
+    let p1 = eval_coaxial_screw_pass(*mb, *mib, *lb, *ib, kin_b, *ma, *mia, *la, *ia, kin_a, *pa, d_ref, params);
     // Pass 2: A surface against B SDF
-    let p2 = eval_coaxial_screw_pass(
-        *ma, *mia, *la, *ia, kin_a, *mb, *mib, *lb, *ib, kin_b, *pa, d_ref, params,
-    );
+    let p2 = eval_coaxial_screw_pass(*ma, *mia, *la, *ia, kin_a, *mb, *mib, *lb, *ib, kin_b, *pa, d_ref, params);
 
     let fa = scale3(add3(p1.force_sdf, p2.force_mesh), 0.5);
     let ta = scale3(add3(p1.torque_sdf, p2.torque_mesh), 0.5);
@@ -1012,10 +874,7 @@ fn try_coaxial_screw_pair(
     let area = 0.5 * (p1.patch_area + p2.patch_area);
     let cp = if p1.fn_sum + p2.fn_sum > 1e-20 {
         scale3(
-            add3(
-                scale3(p1.pressure_centroid, p1.fn_sum),
-                scale3(p2.pressure_centroid, p2.fn_sum),
-            ),
+            add3(scale3(p1.pressure_centroid, p1.fn_sum), scale3(p2.pressure_centroid, p2.fn_sum)),
             1.0 / (p1.fn_sum + p2.fn_sum),
         )
     } else {
@@ -1040,7 +899,6 @@ fn try_coaxial_screw_pair(
 ///
 /// Returned forces and torques satisfy exact action–reaction closure:
 /// `force_sdf = -force_mesh` and `pos_sdf × force_sdf + torque_sdf = -(pos_mesh × force_mesh + torque_mesh)`.
-#[allow(clippy::too_many_arguments)]
 pub fn eval_surface_against_sdf(
     mesh: &SurfaceQuadMesh,
     mesh_sdf: Option<&HydroSdf>,
@@ -1053,7 +911,6 @@ pub fn eval_surface_against_sdf(
     eval_surface_against_sdf_ex(mesh, mesh_sdf, kin_mesh, sdf, kin_sdf, d_ref, params, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_surface_against_sdf_ex(
     mesh: &SurfaceQuadMesh,
     mesh_sdf: Option<&HydroSdf>,
@@ -1135,7 +992,6 @@ pub(crate) fn eval_surface_against_sdf_ex(
 /// * If both shapes are finite and both meshes are provided (or generated from `samples > 0`),
 ///   evaluates symmetric two-way pressure-patch quadrature and averages $\frac{1}{2}(B\to A + A\to B)$,
 ///   preserving exact action–reaction closure and $A \leftrightarrow B$ symmetry.
-#[allow(clippy::too_many_arguments)]
 pub fn eval_hydroelastic_pair(
     sdf_a: &HydroSdf,
     mesh_a: Option<&SurfaceQuadMesh>,
@@ -1149,7 +1005,6 @@ pub fn eval_hydroelastic_pair(
     eval_hydroelastic_pair_ex(sdf_a, mesh_a, kin_a, sdf_b, mesh_b, kin_b, params, samples, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_hydroelastic_pair_ex(
     sdf_a: &HydroSdf,
     mesh_a: Option<&SurfaceQuadMesh>,
@@ -1190,16 +1045,7 @@ pub(crate) fn eval_hydroelastic_pair_ex(
                 }
             }
         };
-        let p = eval_surface_against_sdf_ex(
-            mb,
-            Some(sdf_b),
-            kin_b,
-            sdf_a,
-            kin_a,
-            d_ref,
-            params,
-            parallel_tris,
-        );
+        let p = eval_surface_against_sdf_ex(mb, Some(sdf_b), kin_b, sdf_a, kin_a, d_ref, params, parallel_tris);
         return HydroContactEval {
             force_a: p.force_sdf,
             torque_a: p.torque_sdf,
@@ -1226,16 +1072,7 @@ pub(crate) fn eval_hydroelastic_pair_ex(
                 }
             }
         };
-        let p = eval_surface_against_sdf_ex(
-            ma,
-            Some(sdf_a),
-            kin_a,
-            sdf_b,
-            kin_b,
-            d_ref,
-            params,
-            parallel_tris,
-        );
+        let p = eval_surface_against_sdf_ex(ma, Some(sdf_a), kin_a, sdf_b, kin_b, d_ref, params, parallel_tris);
         return HydroContactEval {
             force_a: p.force_mesh,
             torque_a: p.torque_mesh,
@@ -1308,8 +1145,28 @@ pub(crate) fn eval_hydroelastic_pair_ex(
                 let diss = params.dissipation.max(0.0);
                 let mu = params.friction.max(0.0);
                 let v_eps = params.v_eps.max(1e-12);
-                let ctx1 = PassCtx { xform: &xf1, sdf: sdf_a, sdf_bounds: sb1, mesh_sdf: Some(sdf_b), d_ref: d_ref_c, eh, diss, mu, v_eps };
-                let ctx2 = PassCtx { xform: &xf2, sdf: sdf_b, sdf_bounds: sb2, mesh_sdf: Some(sdf_a), d_ref: d_ref_c, eh, diss, mu, v_eps };
+                let ctx1 = PassCtx {
+                    xform: &xf1,
+                    sdf: sdf_a,
+                    sdf_bounds: sb1,
+                    mesh_sdf: Some(sdf_b),
+                    d_ref: d_ref_c,
+                    eh,
+                    diss,
+                    mu,
+                    v_eps,
+                };
+                let ctx2 = PassCtx {
+                    xform: &xf2,
+                    sdf: sdf_b,
+                    sdf_bounds: sb2,
+                    mesh_sdf: Some(sdf_a),
+                    d_ref: d_ref_c,
+                    eh,
+                    diss,
+                    mu,
+                    v_eps,
+                };
                 let n1 = if active1 { mb.blocks.len() } else { 0 };
                 let n2 = if active2 { ma.blocks.len() } else { 0 };
                 let (acc1, acc2) = if n1 + n2 == 0 {
@@ -1338,26 +1195,8 @@ pub(crate) fn eval_hydroelastic_pair_ex(
                     if active2 { finish_pass_eval(&acc2, kin_a, kin_b) } else { SurfacePassEval::default() },
                 )
             } else {
-                let p1 = eval_surface_against_sdf_ex(
-                    mb,
-                    Some(sdf_b),
-                    kin_b,
-                    sdf_a,
-                    kin_a,
-                    d_ref,
-                    params,
-                    false,
-                );
-                let p2 = eval_surface_against_sdf_ex(
-                    ma,
-                    Some(sdf_a),
-                    kin_a,
-                    sdf_b,
-                    kin_b,
-                    d_ref,
-                    params,
-                    false,
-                );
+                let p1 = eval_surface_against_sdf_ex(mb, Some(sdf_b), kin_b, sdf_a, kin_a, d_ref, params, false);
+                let p2 = eval_surface_against_sdf_ex(ma, Some(sdf_a), kin_a, sdf_b, kin_b, d_ref, params, false);
                 (p1, p2)
             };
 
@@ -1370,10 +1209,7 @@ pub(crate) fn eval_hydroelastic_pair_ex(
             let area = 0.5 * (p1.patch_area + p2.patch_area);
             let cp = if p1.fn_sum + p2.fn_sum > 1e-20 {
                 scale3(
-                    add3(
-                        scale3(p1.pressure_centroid, p1.fn_sum),
-                        scale3(p2.pressure_centroid, p2.fn_sum),
-                    ),
+                    add3(scale3(p1.pressure_centroid, p1.fn_sum), scale3(p2.pressure_centroid, p2.fn_sum)),
                     1.0 / (p1.fn_sum + p2.fn_sum),
                 )
             } else {
@@ -1393,16 +1229,7 @@ pub(crate) fn eval_hydroelastic_pair_ex(
             }
         }
         (None, Some(mb)) => {
-            let p = eval_surface_against_sdf_ex(
-                mb,
-                Some(sdf_b),
-                kin_b,
-                sdf_a,
-                kin_a,
-                d_ref,
-                params,
-                parallel_tris,
-            );
+            let p = eval_surface_against_sdf_ex(mb, Some(sdf_b), kin_b, sdf_a, kin_a, d_ref, params, parallel_tris);
             HydroContactEval {
                 force_a: p.force_sdf,
                 torque_a: p.torque_sdf,
@@ -1417,16 +1244,7 @@ pub(crate) fn eval_hydroelastic_pair_ex(
             }
         }
         (Some(ma), None) => {
-            let p = eval_surface_against_sdf_ex(
-                ma,
-                Some(sdf_a),
-                kin_a,
-                sdf_b,
-                kin_b,
-                d_ref,
-                params,
-                parallel_tris,
-            );
+            let p = eval_surface_against_sdf_ex(ma, Some(sdf_a), kin_a, sdf_b, kin_b, d_ref, params, parallel_tris);
             HydroContactEval {
                 force_a: p.force_mesh,
                 torque_a: p.torque_mesh,

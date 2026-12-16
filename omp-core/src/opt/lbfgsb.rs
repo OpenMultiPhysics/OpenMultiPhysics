@@ -1,8 +1,8 @@
 //! Box-constrained L-BFGS-B optimizer (Byrd, Lu, Nocedal & Zhu 1995) and Augmented
 //! Lagrangian constrained wrapper (`slsqp_penalty`).
 
-use faer::linalg::solvers::SolveLstsq;
 use faer::Mat;
+use faer::linalg::solvers::SolveLstsq;
 use std::cell::RefCell;
 
 /// Configuration for [`minimize_box`].
@@ -17,13 +17,7 @@ pub struct LbfgsbConfig {
 
 impl Default for LbfgsbConfig {
     fn default() -> Self {
-        Self {
-            max_iter: 200,
-            m: 10,
-            gtol: 1e-8,
-            ftol: 1e-12,
-            max_evals: 500,
-        }
+        Self { max_iter: 200, m: 10, gtol: 1e-8, ftol: 1e-12, max_evals: 500 }
     }
 }
 
@@ -42,10 +36,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn clamp_box(x: &[f64], lo: &[f64], hi: &[f64]) -> Vec<f64> {
-    x.iter()
-        .enumerate()
-        .map(|(i, &v)| v.clamp(lo[i], hi[i]))
-        .collect()
+    x.iter().enumerate().map(|(i, &v)| v.clamp(lo[i], hi[i])).collect()
 }
 
 fn proj_grad_inf_scaled(x: &[f64], f: f64, g: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
@@ -65,13 +56,7 @@ enum LineSearchOutcome {
     Failed,
 }
 
-fn next_backtrack_step(
-    alpha: f64,
-    f: f64,
-    gd: f64,
-    f_try: f64,
-    prev: Option<(f64, f64)>,
-) -> f64 {
+fn next_backtrack_step(alpha: f64, f: f64, gd: f64, f_try: f64, prev: Option<(f64, f64)>) -> f64 {
     let lo_step = 0.1 * alpha;
     let hi_step = 0.5 * alpha;
     if !f_try.is_finite() {
@@ -80,11 +65,7 @@ fn next_backtrack_step(
     let raw = match prev {
         None => {
             let denom = 2.0 * (f_try - f - gd * alpha);
-            if denom > 1e-30 {
-                -(gd * alpha * alpha) / denom
-            } else {
-                0.5 * alpha
-            }
+            if denom > 1e-30 { -(gd * alpha * alpha) / denom } else { 0.5 * alpha }
         }
         Some((a1, f1)) => {
             let a2 = alpha;
@@ -100,11 +81,7 @@ fn next_backtrack_step(
                     let sq = disc.sqrt();
                     if b >= 0.0 {
                         let d_q = b + sq;
-                        if d_q > 1e-30 {
-                            -gd / d_q
-                        } else {
-                            0.5 * alpha
-                        }
+                        if d_q > 1e-30 { -gd / d_q } else { 0.5 * alpha }
                     } else if a.abs() > 1e-30 {
                         (-b + sq) / (3.0 * a)
                     } else {
@@ -118,14 +95,9 @@ fn next_backtrack_step(
             }
         }
     };
-    if raw.is_finite() {
-        raw.clamp(lo_step, hi_step)
-    } else {
-        0.5 * alpha
-    }
+    if raw.is_finite() { raw.clamp(lo_step, hi_step) } else { 0.5 * alpha }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn backtracking_line_search(
     x: &[f64],
     f: f64,
@@ -146,9 +118,7 @@ fn backtracking_line_search(
         if *evals >= max_evals {
             break;
         }
-        let x_try: Vec<f64> = (0..d)
-            .map(|i| (x[i] + alpha * d_search[i]).clamp(lo[i], hi[i]))
-            .collect();
+        let x_try: Vec<f64> = (0..d).map(|i| (x[i] + alpha * d_search[i]).clamp(lo[i], hi[i])).collect();
         if x_try.iter().any(|v| !v.is_finite()) {
             alpha *= 0.25;
             continue;
@@ -164,11 +134,7 @@ fn backtracking_line_search(
                 let (f_full, g_try) = eval_fg(&x_try);
                 *evals += 1;
                 if f_full.is_finite() && g_try.iter().all(|v| v.is_finite()) {
-                    return LineSearchOutcome::Accepted {
-                        x: x_try,
-                        f: f_full,
-                        g: g_try,
-                    };
+                    return LineSearchOutcome::Accepted { x: x_try, f: f_full, g: g_try };
                 }
                 return LineSearchOutcome::AcceptedBudgetExhausted { x: x_try, f: f_try };
             }
@@ -180,15 +146,8 @@ fn backtracking_line_search(
         } else {
             let (f_try, g_try) = eval_fg(&x_try);
             *evals += 1;
-            if f_try.is_finite()
-                && g_try.iter().all(|v| v.is_finite())
-                && f_try <= f + 1e-4 * alpha * gd
-            {
-                return LineSearchOutcome::Accepted {
-                    x: x_try,
-                    f: f_try,
-                    g: g_try,
-                };
+            if f_try.is_finite() && g_try.iter().all(|v| v.is_finite()) && f_try <= f + 1e-4 * alpha * gd {
+                return LineSearchOutcome::Accepted { x: x_try, f: f_try, g: g_try };
             }
             let alpha_next = next_backtrack_step(alpha, f, gd, f_try, prev);
             if f_try.is_finite() {
@@ -235,32 +194,17 @@ fn minimize_box_core(
     let d = x0.len();
     if d == 0 {
         let (f, _) = eval_fg(x0);
-        return LbfgsbResult {
-            x: Vec::new(),
-            f,
-            evals: 1,
-            converged: true,
-        };
+        return LbfgsbResult { x: Vec::new(), f, evals: 1, converged: true };
     }
 
     let mut x = clamp_box(x0, lo, hi);
     if x.iter().any(|v| !v.is_finite()) {
-        return LbfgsbResult {
-            x,
-            f: f64::NAN,
-            evals: 0,
-            converged: false,
-        };
+        return LbfgsbResult { x, f: f64::NAN, evals: 0, converged: false };
     }
     let (mut f, mut g) = eval_fg(&x);
     let mut evals = 1usize;
     if !f.is_finite() || g.iter().any(|v| !v.is_finite()) {
-        return LbfgsbResult {
-            x,
-            f,
-            evals,
-            converged: false,
-        };
+        return LbfgsbResult { x, f, evals, converged: false };
     }
 
     let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(cfg.m);
@@ -387,11 +331,7 @@ fn minimize_box_core(
             let tb = t_break[order[idx]];
             if !tb.is_finite() {
                 if fp < 0.0 {
-                    let dt_min = if fpp > 1e-16 * fp.abs() {
-                        (-fp / fpp).max(0.0)
-                    } else {
-                        1.0
-                    };
+                    let dt_min = if fpp > 1e-16 * fp.abs() { (-fp / fpp).max(0.0) } else { 1.0 };
                     t_final = t_old + dt_min;
                     for q in 0..k2 {
                         c_vec[q] += dt_min * p[q];
@@ -402,11 +342,7 @@ fn minimize_box_core(
                 break;
             }
             let dt_step = (tb - t_old).max(0.0);
-            let dt_min = if fpp > 1e-16 * fp.abs() {
-                (-fp / fpp).max(0.0)
-            } else {
-                f64::INFINITY
-            };
+            let dt_min = if fpp > 1e-16 * fp.abs() { (-fp / fpp).max(0.0) } else { f64::INFINITY };
             if dt_min < dt_step {
                 t_final = t_old + dt_min;
                 for q in 0..k2 {
@@ -476,26 +412,19 @@ fn minimize_box_core(
         }
 
         // --- Subspace minimization on free variables ---
-        let free: Vec<usize> = (0..d)
-            .filter(|&i| xc[i] > lo[i] + 1e-14 && xc[i] < hi[i] - 1e-14)
-            .collect();
+        let free: Vec<usize> = (0..d).filter(|&i| xc[i] > lo[i] + 1e-14 && xc[i] < hi[i] - 1e-14).collect();
         let mut x_bar = xc.clone();
         if !free.is_empty() && xc.iter().all(|v| v.is_finite()) {
             let mc: Vec<f64> = if k > 0 {
-                (0..k2)
-                    .map(|r| (0..k2).map(|c_idx| m_mat[(r, c_idx)] * c_vec[c_idx]).sum())
-                    .collect()
+                (0..k2).map(|r| (0..k2).map(|c_idx| m_mat[(r, c_idx)] * c_vec[c_idx]).sum()).collect()
             } else {
                 Vec::new()
             };
             let r_c: Vec<f64> = free
                 .iter()
                 .map(|&i| {
-                    let w_mc = if k > 0 {
-                        (0..k2).map(|c_idx| w_mat[(i, c_idx)] * mc[c_idx]).sum::<f64>()
-                    } else {
-                        0.0
-                    };
+                    let w_mc =
+                        if k > 0 { (0..k2).map(|c_idx| w_mat[(i, c_idx)] * mc[c_idx]).sum::<f64>() } else { 0.0 };
                     g[i] + theta * (xc[i] - x[i]) - w_mc
                 })
                 .collect();
@@ -504,16 +433,12 @@ fn minimize_box_core(
                 let nf = free.len();
                 let wf = Mat::<f64>::from_fn(nf, k2, |r, c| w_mat[(free[r], c)]);
                 let wft_wf = wf.transpose() * wf.as_ref();
-                let ksub = Mat::<f64>::from_fn(k2, k2, |r, c| {
-                    minv_mat[(r, c)] - (1.0 / theta) * wft_wf[(r, c)]
-                });
+                let ksub = Mat::<f64>::from_fn(k2, k2, |r, c| minv_mat[(r, c)] - (1.0 / theta) * wft_wf[(r, c)]);
                 let rc_col = Mat::<f64>::from_fn(nf, 1, |r, _| r_c[r]);
                 let rhs = wf.transpose() * rc_col.as_ref();
                 let sol = ksub.col_piv_qr().solve_lstsq(&rhs);
                 let corr = &wf * &sol;
-                (0..nf)
-                    .map(|r| -(1.0 / theta) * r_c[r] - (1.0 / (theta * theta)) * corr[(r, 0)])
-                    .collect::<Vec<f64>>()
+                (0..nf).map(|r| -(1.0 / theta) * r_c[r] - (1.0 / (theta * theta)) * corr[(r, 0)]).collect::<Vec<f64>>()
             } else {
                 r_c.iter().map(|&v| -v / theta).collect()
             };
@@ -539,11 +464,7 @@ fn minimize_box_core(
 
         // --- Feasible safeguarded cubic-backtracking Armijo line search ---
         let mut d_search: Vec<f64> = (0..d).map(|i| x_bar[i] - x[i]).collect();
-        let mut gd = if d_search.iter().all(|v| v.is_finite()) {
-            dot(&g, &d_search)
-        } else {
-            0.0
-        };
+        let mut gd = if d_search.iter().all(|v| v.is_finite()) { dot(&g, &d_search) } else { 0.0 };
         if gd >= 0.0 || !gd.is_finite() {
             let g_inf = g.iter().fold(0.0f64, |m, &v| m.max(v.abs())).max(1.0);
             for i in 0..d {
@@ -569,10 +490,7 @@ fn minimize_box_core(
             eval_fg,
         );
 
-        if matches!(outcome, LineSearchOutcome::Failed)
-            && evals < cfg.max_evals
-            && !s_hist.is_empty()
-        {
+        if matches!(outcome, LineSearchOutcome::Failed) && evals < cfg.max_evals && !s_hist.is_empty() {
             s_hist.clear();
             y_hist.clear();
             theta = 1.0;
@@ -632,12 +550,7 @@ fn minimize_box_core(
         }
     }
 
-    LbfgsbResult {
-        x,
-        f,
-        evals,
-        converged,
-    }
+    LbfgsbResult { x, f, evals, converged }
 }
 
 struct PenaltyCache {
@@ -737,11 +650,7 @@ fn slsqp_penalty_core(
 ) -> (Vec<f64>, f64, Vec<f64>, usize) {
     let d = x0.len();
     let mut x = clamp_box(x0, lo, hi);
-    let cache = RefCell::new(PenaltyCache {
-        evals: 0,
-        last_fg: None,
-        last_f: None,
-    });
+    let cache = RefCell::new(PenaltyCache { evals: 0, last_fg: None, last_f: None });
 
     let (mut f_cur, _, mut g_cur, _) = eval_fg_cached(&x, &cache, &mut *eval_fg);
     let m_con = g_cur.len();
@@ -775,18 +684,10 @@ fn slsqp_penalty_core(
             break;
         }
         let x_bits = to_bits(&x);
-        let is_cached = cache
-            .borrow()
-            .last_fg
-            .as_ref()
-            .is_some_and(|c| c.0 == x_bits);
+        let is_cached = cache.borrow().last_fg.as_ref().is_some_and(|c| c.0 == x_bits);
         let rem = budget.saturating_sub(cur_evals);
         let mut sub_cfg = inner_cfg.clone();
-        sub_cfg.max_evals = sub_cfg
-            .max_evals
-            .min(rem)
-            .saturating_add(usize::from(is_cached))
-            .max(1);
+        sub_cfg.max_evals = sub_cfg.max_evals.min(rem).saturating_add(usize::from(is_cached)).max(1);
 
         let res = if let Some(ef) = eval_f_only.as_mut() {
             let mut f_wrap = |pt: &[f64]| -> f64 {

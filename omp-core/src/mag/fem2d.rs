@@ -13,9 +13,9 @@
 //! * Stranded windings and solid massive conductors (current- or voltage-driven)
 //! * Dirichlet, Neumann, periodic / anti-periodic, and Kelvin far-field Robin BCs.
 
+use super::NU0;
 use super::linalg::{SparseComplexCache, SparseRealCache};
 use super::materials::MagMaterial;
-use super::NU0;
 use crate::circuit::engine::Coef;
 use crate::fe::{ElemShape, Mesh};
 use faer::Mat;
@@ -31,11 +31,7 @@ use std::f64::consts::PI;
 /// 3-point degree-2 Dunavant quadrature on reference triangle $\{(\xi,\eta): \xi,\eta\ge 0, \xi+\eta\le 1\}$
 /// (weights sum to $1/2$).
 pub(crate) fn tri3_quad() -> [(f64, f64, f64); 3] {
-    [
-        (1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0),
-        (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0),
-        (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0),
-    ]
+    [(1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0), (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0), (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0)]
 }
 
 /// 7-point degree-5 Dunavant symmetric interior quadrature on reference triangle (all weights $> 0$,
@@ -72,13 +68,7 @@ pub(crate) fn edge1d_quad5() -> [(f64, f64); 5] {
     let w1 = (322.0 + 13.0 * 70.0f64.sqrt()) / 1800.0;
     let w2 = (322.0 - 13.0 * 70.0f64.sqrt()) / 1800.0;
     let w0 = 128.0 / 450.0;
-    [
-        (0.5 - x2, w2),
-        (0.5 - x1, w1),
-        (0.5, w0),
-        (0.5 + x1, w1),
-        (0.5 + x2, w2),
-    ]
+    [(0.5 - x2, w2), (0.5 - x1, w1), (0.5, w0), (0.5 + x1, w1), (0.5 + x2, w2)]
 }
 
 #[inline]
@@ -158,10 +148,7 @@ pub(crate) fn eval_tri_gp(
         let mut dn = [[0.0; 2]; 6];
         for a in 0..3 {
             nv[a] = n3[a];
-            dn[a] = [
-                dn_ref[a][0] * inv00 + dn_ref[a][1] * inv10,
-                dn_ref[a][0] * inv01 + dn_ref[a][1] * inv11,
-            ];
+            dn[a] = [dn_ref[a][0] * inv00 + dn_ref[a][1] * inv10, dn_ref[a][0] * inv01 + dn_ref[a][1] * inv11];
         }
         Ok((nv, dn, xq, det.abs()))
     } else {
@@ -186,10 +173,7 @@ pub(crate) fn eval_tri_gp(
         let inv11 = j[0][0] / det;
         let mut dn = [[0.0; 2]; 6];
         for a in 0..6 {
-            dn[a] = [
-                dn_ref[a][0] * inv00 + dn_ref[a][1] * inv10,
-                dn_ref[a][0] * inv01 + dn_ref[a][1] * inv11,
-            ];
+            dn[a] = [dn_ref[a][0] * inv00 + dn_ref[a][1] * inv10, dn_ref[a][0] * inv01 + dn_ref[a][1] * inv11];
         }
         Ok((nv, dn, xq, det.abs()))
     }
@@ -258,9 +242,7 @@ pub(crate) fn validate_tri_mesh(mesh: &Mesh) -> Result<(Vec<[f64; 2]>, Vec<Vec<u
         ElemShape::Tri3 => false,
         ElemShape::Tri6 => true,
         other => {
-            return Err(format!(
-                "2D magnetic FEM supports Tri3 and Tri6 meshes, got {other:?}"
-            ));
+            return Err(format!("2D magnetic FEM supports Tri3 and Tri6 meshes, got {other:?}"));
         }
     };
     let n_expect = if is_tri6 { 6 } else { 3 };
@@ -268,10 +250,7 @@ pub(crate) fn validate_tri_mesh(mesh: &Mesh) -> Result<(Vec<[f64; 2]>, Vec<Vec<u
     let mut elems = Vec::with_capacity(mesh.elems.len());
     for (ei, e) in mesh.elems.iter().enumerate() {
         if e.len() != n_expect {
-            return Err(format!(
-                "element {ei} has {} nodes (expected {n_expect})",
-                e.len()
-            ));
+            return Err(format!("element {ei} has {} nodes (expected {n_expect})", e.len()));
         }
         let mut idx = Vec::with_capacity(n_expect);
         for &k in e {
@@ -362,13 +341,7 @@ impl DofMap {
             fixed_val.push(if root_fixed[r] { s * root_val[r] } else { 0.0 });
         }
 
-        Ok(Self {
-            n_nodes,
-            n_free,
-            dof,
-            sgn,
-            fixed_val,
-        })
+        Ok(Self { n_nodes, n_free, dof, sgn, fixed_val })
     }
 
     #[inline]
@@ -415,13 +388,7 @@ pub struct RegionProp2D {
 
 impl Default for RegionProp2D {
     fn default() -> Self {
-        Self {
-            mat: MagMaterial::air(),
-            sigma_override: None,
-            temp_c: 25.0,
-            pm_dir: None,
-            j_src: 0.0,
-        }
+        Self { mat: MagMaterial::air(), sigma_override: None, temp_c: 25.0, pm_dir: None, j_src: 0.0 }
     }
 }
 
@@ -440,19 +407,11 @@ pub enum Bc2D {
     /// Fixed vector potential $A_z$ [Wb/m] on `nodes`.
     Dirichlet { nodes: Vec<u32>, values: Vec<f64> },
     /// Periodic ($+$) or anti-periodic ($-$) pairing of matched boundary nodes.
-    Periodic {
-        master: Vec<u32>,
-        slave: Vec<u32>,
-        anti: bool,
-    },
+    Periodic { master: Vec<u32>, slave: Vec<u32>, anti: bool },
     /// Far-field asymptotic Kelvin/Robin condition $\nu_0 \frac{\partial A_z}{\partial n} + \nu_0 \frac{(\mathbf{x}-\mathbf{c})\cdot\mathbf{n}}{|\mathbf{x}-\mathbf{c}|^2} A_z = 0$
     /// (reduces to $\nu_0/R$ on a circular boundary of radius $R$ centered at `center`).
     /// Edges are `[n0, n1, mid_or_u32max]`.
-    KelvinRobin {
-        edges: Vec<[u32; 3]>,
-        center: [f64; 2],
-        radius: Option<f64>,
-    },
+    KelvinRobin { edges: Vec<[u32; 3]>, center: [f64; 2], radius: Option<f64> },
     /// Prescribed surface tangential magnetic field $H_t$ (`\nu \partial A_z / \partial n = h_t`) [A/m]
     /// along boundary edges `[n0, n1, mid_or_u32max]`.
     Neumann { edges: Vec<[u32; 3]>, h_t: f64 },
@@ -502,11 +461,7 @@ impl Default for Winding2D {
 impl Winding2D {
     pub fn resistance_at_temp(&self) -> f64 {
         let factor = (1.0 + self.alpha_r * (self.temp_c - self.t_ref)).max(0.05);
-        if self.solid {
-            self.r_end * factor
-        } else {
-            (self.r_dc + self.r_end) * factor
-        }
+        if self.solid { self.r_end * factor } else { (self.r_dc + self.r_end) * factor }
     }
 
     pub fn sigma_at_temp(&self) -> f64 {
@@ -698,9 +653,7 @@ impl Fem2dModel {
 
     /// Returns `true` when every region uses a linear reluctivity (constant linear `B(H)` or PM recoil).
     pub fn is_linear(&self) -> bool {
-        self.regions
-            .values()
-            .all(|r| r.mat.nu_pm().is_some() || r.mat.bh.is_linear())
+        self.regions.values().all(|r| r.mat.nu_pm().is_some() || r.mat.bh.is_linear())
     }
 
     pub fn set_region(&mut self, reg: u32, prop: RegionProp2D) {
@@ -735,9 +688,7 @@ impl Fem2dModel {
     pub(crate) fn region_of(&self, ei: usize) -> &RegionProp2D {
         static AIR: std::sync::OnceLock<RegionProp2D> = std::sync::OnceLock::new();
         let rid = self.mesh.elem_region_of(ei);
-        self.regions
-            .get(&rid)
-            .unwrap_or_else(|| AIR.get_or_init(RegionProp2D::default))
+        self.regions.get(&rid).unwrap_or_else(|| AIR.get_or_init(RegionProp2D::default))
     }
 
     /// Precomputes `DofMap`, boundary terms (Robin / Neumann), $\mathbf{M}_\sigma$, and winding projection vectors.
@@ -753,11 +704,7 @@ impl Fem2dModel {
                         dirichlet.push((nid as usize, v));
                     }
                 }
-                Bc2D::Periodic {
-                    master,
-                    slave,
-                    anti,
-                } => {
+                Bc2D::Periodic { master, slave, anti } => {
                     if master.len() != slave.len() {
                         return Err("periodic BC master and slave node lists differ in length".into());
                     }
@@ -777,11 +724,7 @@ impl Fem2dModel {
         let edge_gp = edge1d_quad3();
         for bc in &self.bcs {
             match bc {
-                Bc2D::KelvinRobin {
-                    edges,
-                    center,
-                    radius,
-                } => {
+                Bc2D::KelvinRobin { edges, center, radius } => {
                     for &ed in edges {
                         let is_q = ed[2] != u32::MAX && self.is_tri6;
                         let idx: Vec<usize> = if is_q {
@@ -816,10 +759,7 @@ impl Fem2dModel {
                                 (n.to_vec(), p)
                             } else {
                                 let (n, _) = shape_edge2(s);
-                                let p = [
-                                    n[0] * pa[0] + n[1] * pb[0],
-                                    n[0] * pa[1] + n[1] * pb[1],
-                                ];
+                                let p = [n[0] * pa[0] + n[1] * pb[0], n[0] * pa[1] + n[1] * pb[1]];
                                 (n.to_vec(), p)
                             };
                             let rx = xq[0] - center[0];
@@ -859,11 +799,7 @@ impl Fem2dModel {
                         let pb = self.nodes[idx[1]];
                         let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
                         for (s, w) in edge_gp {
-                            let n1: Vec<f64> = if is_q {
-                                shape_edge3(s).0.to_vec()
-                            } else {
-                                shape_edge2(s).0.to_vec()
-                            };
+                            let n1: Vec<f64> = if is_q { shape_edge3(s).0.to_vec() } else { shape_edge2(s).0.to_vec() };
                             let wt = w * len * h_t;
                             for (a, &na) in idx.iter().enumerate() {
                                 if let Some(da) = self.dof_map.dof[na] {
@@ -982,11 +918,7 @@ impl Fem2dModel {
         (0..self.elems.len())
             .map(|ei| {
                 let p = self.region_of(ei);
-                if let Some(np) = p.mat.nu_pm() {
-                    np
-                } else {
-                    p.mat.bh.eval_nu_dnu(0.0).0
-                }
+                if let Some(np) = p.mat.nu_pm() { np } else { p.mat.bh.eval_nu_dnu(0.0).0 }
             })
             .collect()
     }
@@ -1238,11 +1170,7 @@ impl Fem2dModel {
                         res[da] += sa * re[a];
                         for b in 0..nloc {
                             if let Some(db) = self.dof_map.dof[elem[b]] {
-                                trips.push((
-                                    da,
-                                    db,
-                                    sa * self.dof_map.sgn[elem[b]] * ke[a * nloc + b],
-                                ));
+                                trips.push((da, db, sa * self.dof_map.sgn[elem[b]] * ke[a * nloc + b]));
                             }
                         }
                     }
@@ -1365,19 +1293,15 @@ impl Fem2dModel {
     /// Commits current transient state vectors after an accepted time step.
     pub fn commit_step(&mut self, cf: Coef) {
         for i in 0..self.a_curr.len() {
-            let da = cf.a0 * self.a_curr[i]
-                + cf.a1 * self.a_prev[i]
-                + cf.a2 * self.a_prev2[i]
-                + cf.b1 * self.da_dt_prev[i];
+            let da =
+                cf.a0 * self.a_curr[i] + cf.a1 * self.a_prev[i] + cf.a2 * self.a_prev2[i] + cf.b1 * self.da_dt_prev[i];
             self.a_prev2[i] = self.a_prev[i];
             self.a_prev[i] = self.a_curr[i];
             self.da_dt_prev[i] = da;
         }
         for k in 0..self.i_curr.len() {
-            let di = cf.a0 * self.i_curr[k]
-                + cf.a1 * self.i_prev[k]
-                + cf.a2 * self.i_prev2[k]
-                + cf.b1 * self.di_dt_prev[k];
+            let di =
+                cf.a0 * self.i_curr[k] + cf.a1 * self.i_prev[k] + cf.a2 * self.i_prev2[k] + cf.b1 * self.di_dt_prev[k];
             self.i_prev2[k] = self.i_prev[k];
             self.i_prev[k] = self.i_curr[k];
             self.di_dt_prev[k] = di;
@@ -1395,11 +1319,7 @@ impl Fem2dModel {
 
     /// Evaluates one implicit transient MQS step (Backward Euler / TR-BDF2 / BDF2 via `Coef`).
     /// Call [`Fem2dModel::commit_step`] once the step is accepted.
-    pub fn step_transient(
-        &mut self,
-        cf: Coef,
-        excitations: &[TransientExcitation],
-    ) -> Result<Fem2dSolution, String> {
+    pub fn step_transient(&mut self, cf: Coef, excitations: &[TransientExcitation]) -> Result<Fem2dSolution, String> {
         if !self.prepared {
             self.prepare()?;
         }
@@ -1483,10 +1403,7 @@ impl Fem2dModel {
                 let mut solid_cursor = 0usize;
                 for (wk, w) in self.windings.iter().enumerate() {
                     let cw = &self.compiled_windings[wk];
-                    let exc = excitations
-                        .get(wk)
-                        .copied()
-                        .unwrap_or(TransientExcitation::Current(0.0));
+                    let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
                     if !w.solid {
                         match exc {
                             TransientExcitation::Current(iv) => {
@@ -1502,9 +1419,8 @@ impl Fem2dModel {
                             }
                             TransientExcitation::Voltage(v_term) => {
                                 let vi = volt_idx[wk].unwrap();
-                                let h_i = cf.a1 * self.i_prev[wk]
-                                    + cf.a2 * self.i_prev2[wk]
-                                    + cf.b1 * self.di_dt_prev[wk];
+                                let h_i =
+                                    cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                                 let mut h_flux = 0.0;
                                 for arm in &cw.arms {
                                     for d in 0..nf {
@@ -1534,9 +1450,7 @@ impl Fem2dModel {
                         }
                         if let TransientExcitation::Voltage(v_term) = exc {
                             let vi = volt_idx[wk].unwrap();
-                            let h_i = cf.a1 * self.i_prev[wk]
-                                + cf.a2 * self.i_prev2[wk]
-                                + cf.b1 * self.di_dt_prev[wk];
+                            let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                             rhs[vi] = v_term - w.l_end * h_i;
                         }
                     }
@@ -1562,10 +1476,7 @@ impl Fem2dModel {
                 let mut solid_cursor = 0usize;
                 for (wk, w) in self.windings.iter().enumerate() {
                     let cw = &self.compiled_windings[wk];
-                    let exc = excitations
-                        .get(wk)
-                        .copied()
-                        .unwrap_or(TransientExcitation::Current(0.0));
+                    let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
                     if !w.solid {
                         if let Some(vi) = volt_idx[wk] {
                             for arm in &cw.arms {
@@ -1607,9 +1518,7 @@ impl Fem2dModel {
                     }
                 }
                 let rhs = build_lin_rhs(&f_mag0);
-                x = self
-                    .cache_real
-                    .solve_and_cache(n_tot, epoch, &trips, &rhs, try_spd, lin_key)?;
+                x = self.cache_real.solve_and_cache(n_tot, epoch, &trips, &rhs, try_spd, lin_key)?;
                 self.lin_f_mag0 = Some((lin_key, f_mag0));
             }
             iters = 1;
@@ -1619,16 +1528,8 @@ impl Fem2dModel {
             let mut scale_ref = 1.0f64;
             for it in 0..40 {
                 iters = it + 1;
-                let (res, trips) = self.eval_transient_sys(
-                    &x,
-                    cf,
-                    excitations,
-                    &volt_idx,
-                    &h_a_free,
-                    &mh_free,
-                    n_tot,
-                    true,
-                )?;
+                let (res, trips) =
+                    self.eval_transient_sys(&x, cf, excitations, &volt_idx, &h_a_free, &mh_free, n_tot, true)?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
                 if it == 0 {
@@ -1647,16 +1548,8 @@ impl Fem2dModel {
                 let mut accepted = false;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
-                    let (r_try, _) = self.eval_transient_sys(
-                        &x_try,
-                        cf,
-                        excitations,
-                        &volt_idx,
-                        &h_a_free,
-                        &mh_free,
-                        n_tot,
-                        false,
-                    )?;
+                    let (r_try, _) =
+                        self.eval_transient_sys(&x_try, cf, excitations, &volt_idx, &h_a_free, &mh_free, n_tot, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                     if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                         x = x_try;
@@ -1685,10 +1578,7 @@ impl Fem2dModel {
         let mut w_cur = vec![0.0; self.windings.len()];
         let mut w_volt = vec![0.0; self.windings.len()];
         for (wk, w) in self.windings.iter().enumerate() {
-            let exc = excitations
-                .get(wk)
-                .copied()
-                .unwrap_or(TransientExcitation::Current(0.0));
+            let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
             let cur = match exc {
                 TransientExcitation::Current(iv) => iv,
                 TransientExcitation::Voltage(_) => x[volt_idx[wk].unwrap()],
@@ -1727,16 +1617,13 @@ impl Fem2dModel {
                 }
                 w_volt[wk] = match exc {
                     TransientExcitation::Voltage(v) => v,
-                    TransientExcitation::Current(_) => {
-                        r_t * cur + w.l_end * (cf.a0 * cur + h_i) + dpsi_dt
-                    }
+                    TransientExcitation::Current(_) => r_t * cur + w.l_end * (cf.a0 * cur + h_i) + dpsi_dt,
                 };
             }
         }
         self.postprocess(&a_full, &w_cur, &w_volt, Some(cf), iters)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_transient_sys(
         &self,
         x_cur: &[f64],
@@ -1767,10 +1654,7 @@ impl Fem2dModel {
         let mut solid_cursor = 0usize;
         for (wk, w) in self.windings.iter().enumerate() {
             let cw = &self.compiled_windings[wk];
-            let exc = excitations
-                .get(wk)
-                .copied()
-                .unwrap_or(TransientExcitation::Current(0.0));
+            let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
             let cur = match exc {
                 TransientExcitation::Current(iv) => iv,
                 TransientExcitation::Voltage(_) => x_cur[volt_idx[wk].unwrap()],
@@ -1789,9 +1673,7 @@ impl Fem2dModel {
                 if let TransientExcitation::Voltage(v_term) = exc {
                     let vi = volt_idx[wk].unwrap();
                     let r_t = w.resistance_at_temp();
-                    let h_i = cf.a1 * self.i_prev[wk]
-                        + cf.a2 * self.i_prev2[wk]
-                        + cf.b1 * self.di_dt_prev[wk];
+                    let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                     let di_dt = cf.a0 * cur + h_i;
                     let mut dpsi_dt = 0.0;
                     for arm in &cw.arms {
@@ -1846,9 +1728,7 @@ impl Fem2dModel {
                 if let TransientExcitation::Voltage(v_term) = exc {
                     let vi = volt_idx[wk].unwrap();
                     let r_end = w.resistance_at_temp();
-                    let h_i = cf.a1 * self.i_prev[wk]
-                        + cf.a2 * self.i_prev2[wk]
-                        + cf.b1 * self.di_dt_prev[wk];
+                    let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                     let di_dt = cf.a0 * cur + h_i;
                     res_mag[vi] = r_end * cur + w.l_end * di_dt + self.depth * sum_psi - v_term;
                     if with_tangent {
@@ -1920,10 +1800,7 @@ impl Fem2dModel {
             let mut s_cur = 0usize;
             for (wk, w) in self.windings.iter().enumerate() {
                 let cw = &self.compiled_windings[wk];
-                let exc = excitations
-                    .get(wk)
-                    .copied()
-                    .unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+                let exc = excitations.get(wk).copied().unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
                 if !w.solid {
                     for arm in &cw.arms {
                         match exc {
@@ -1939,11 +1816,7 @@ impl Fem2dModel {
                                 for d in 0..nf {
                                     if arm.vec_free[d] != 0.0 {
                                         trips.push((d, vi, C64::new(-arm.vec_free[d], 0.0)));
-                                        trips.push((
-                                            vi,
-                                            d,
-                                            C64::new(0.0, omega * self.depth * arm.vec_free[d]),
-                                        ));
+                                        trips.push((vi, d, C64::new(0.0, omega * self.depth * arm.vec_free[d])));
                                     }
                                 }
                             }
@@ -2041,10 +1914,7 @@ impl Fem2dModel {
         let mut s_idx = 0usize;
         for (wk, w) in self.windings.iter().enumerate() {
             let cw = &self.compiled_windings[wk];
-            let exc = excitations
-                .get(wk)
-                .copied()
-                .unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+            let exc = excitations.get(wk).copied().unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
             let cur = match exc {
                 HarmonicExcitation::Current(i_ac) => i_ac,
                 HarmonicExcitation::Voltage(_) => x_sol[volt_idx[wk].unwrap()],
@@ -2074,9 +1944,7 @@ impl Fem2dModel {
                 let r_end = w.resistance_at_temp();
                 let v = match exc {
                     HarmonicExcitation::Voltage(va) => va,
-                    HarmonicExcitation::Current(_) => {
-                        cur * C64::new(r_end, omega * w.l_end) + sum_psi * self.depth
-                    }
+                    HarmonicExcitation::Current(_) => cur * C64::new(r_end, omega * w.l_end) + sum_psi * self.depth,
                 };
                 winding_voltages.push(v);
             }
@@ -2113,30 +1981,25 @@ impl Fem2dModel {
         let n_workers = budget.min(n);
         let chunk = n.div_ceil(n_workers);
         let base_model = &*self;
-        let per_chunk: Vec<Result<Vec<(usize, Fem2dHarmonicSolution)>, String>> =
-            crate::run::run_with_budget(|| {
-                (0..n_workers)
-                    .into_par_iter()
-                    .map(|w| {
-                        let start = w * chunk;
-                        let end = ((w + 1) * chunk).min(n);
-                        if start >= end {
-                            return Ok(Vec::new());
-                        }
-                        let mut local = base_model.clone();
-                        let mut res = Vec::with_capacity(end - start);
-                        for k in start..end {
-                            let sol = local.solve_harmonic(
-                                omegas[k],
-                                &excitations_per_freq[k],
-                                nonlinear_iters,
-                            )?;
-                            res.push((k, sol));
-                        }
-                        Ok(res)
-                    })
-                    .collect()
-            });
+        let per_chunk: Vec<Result<Vec<(usize, Fem2dHarmonicSolution)>, String>> = crate::run::run_with_budget(|| {
+            (0..n_workers)
+                .into_par_iter()
+                .map(|w| {
+                    let start = w * chunk;
+                    let end = ((w + 1) * chunk).min(n);
+                    if start >= end {
+                        return Ok(Vec::new());
+                    }
+                    let mut local = base_model.clone();
+                    let mut res = Vec::with_capacity(end - start);
+                    for k in start..end {
+                        let sol = local.solve_harmonic(omegas[k], &excitations_per_freq[k], nonlinear_iters)?;
+                        res.push((k, sol));
+                    }
+                    Ok(res)
+                })
+                .collect()
+        });
         let mut ordered: Vec<Option<Fem2dHarmonicSolution>> = vec![None; n];
         for chunk_res in per_chunk {
             for (k, sol) in chunk_res? {
@@ -2183,13 +2046,9 @@ impl Fem2dModel {
             let prop = self.region_of(ei);
             let rid = self.mesh.elem_region_of(ei);
             let sigma = prop.effective_sigma();
-            let nu_e = elem_nu.and_then(|v| v.get(ei).copied()).unwrap_or_else(|| {
-                if let Some(np) = prop.mat.nu_pm() {
-                    np
-                } else {
-                    prop.mat.bh.eval_nu_dnu(0.0).0
-                }
-            });
+            let nu_e = elem_nu
+                .and_then(|v| v.get(ei).copied())
+                .unwrap_or_else(|| if let Some(np) = prop.mat.nu_pm() { np } else { prop.mat.bh.eval_nu_dnu(0.0).0 });
             let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
             let (nv_c, dn, _, _) = eval_tri_gp(&coords, self.is_tri6, 1.0 / 3.0, 1.0 / 3.0)?;
             let mut gx = C64::new(0.0, 0.0);
@@ -2342,10 +2201,7 @@ impl Fem2dModel {
                 gx += dn[a][0] * az[na];
                 gy += dn[a][1] * az[na];
                 if let Some(coef) = cf {
-                    let da = coef.a0 * az[na]
-                        + coef.a1 * a_prev[na]
-                        + coef.a2 * a_prev2[na]
-                        + coef.b1 * da_dt_prev[na];
+                    let da = coef.a0 * az[na] + coef.a1 * a_prev[na] + coef.a2 * a_prev2[na] + coef.b1 * da_dt_prev[na];
                     da_c += nv_c[a] * da;
                 }
             }
@@ -2400,7 +2256,9 @@ impl Fem2dModel {
                     e_sum = area_e * depth * w_d;
                     co_sum = area_e * depth * wp_d;
                 }
-                if sigma > 0.0 && let Some(coef) = cf {
+                if sigma > 0.0
+                    && let Some(coef) = cf
+                {
                     for q in 0..3 {
                         let gp = &g.gps[q];
                         let mut da_q = 0.0;
@@ -2561,7 +2419,8 @@ impl Fem2dModel {
             let l0 = 1.0 - xi - eta;
             if xi >= -1e-7 && eta >= -1e-7 && l0 >= -1e-7 {
                 let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
-                let (nv, dn, _, _) = eval_tri_gp(&coords, self.is_tri6, xi.clamp(0.0, 1.0), eta.clamp(0.0, 1.0)).ok()?;
+                let (nv, dn, _, _) =
+                    eval_tri_gp(&coords, self.is_tri6, xi.clamp(0.0, 1.0), eta.clamp(0.0, 1.0)).ok()?;
                 let mut az_v = 0.0;
                 let mut gx = 0.0;
                 let mut gy = 0.0;
@@ -2626,21 +2485,11 @@ impl Fem2dModel {
     /// Computes symmetric inductance matrix $L_{ij}$ [H] for stranded windings at operating point `sol`.
     ///
     /// If `incremental == true`, uses differential tangent $\mathbf{K}_T(\mathbf{a})$; otherwise uses secant $\nu(|\mathbf{B}|)$.
-    pub fn inductance_matrix(
-        &mut self,
-        sol: &Fem2dSolution,
-        incremental: bool,
-    ) -> Result<Vec<Vec<f64>>, String> {
+    pub fn inductance_matrix(&mut self, sol: &Fem2dSolution, incremental: bool) -> Result<Vec<Vec<f64>>, String> {
         if !self.prepared {
             self.prepare()?;
         }
-        let stranded: Vec<usize> = self
-            .windings
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| !w.solid)
-            .map(|(k, _)| k)
-            .collect();
+        let stranded: Vec<usize> = self.windings.iter().enumerate().filter(|(_, w)| !w.solid).map(|(k, _)| k).collect();
         let nw = stranded.len();
         if nw == 0 {
             return Ok(vec![]);
@@ -2675,10 +2524,7 @@ impl Fem2dModel {
                 for a in 0..nloc {
                     for b in 0..nloc {
                         let d_ab = nu * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1])
-                            + 2.0
-                                * dnu
-                                * (dn[a][0] * gx + dn[a][1] * gy)
-                                * (dn[b][0] * gx + dn[b][1] * gy);
+                            + 2.0 * dnu * (dn[a][0] * gx + dn[a][1] * gy) * (dn[b][0] * gx + dn[b][1] * gy);
                         ke[a * nloc + b] += wt * d_ab;
                     }
                 }
@@ -2688,11 +2534,7 @@ impl Fem2dModel {
                     let sa = self.dof_map.sgn[elem[a]];
                     for b in 0..nloc {
                         if let Some(db) = self.dof_map.dof[elem[b]] {
-                            trips.push((
-                                da,
-                                db,
-                                sa * self.dof_map.sgn[elem[b]] * ke[a * nloc + b],
-                            ));
+                            trips.push((da, db, sa * self.dof_map.sgn[elem[b]] * ke[a * nloc + b]));
                         }
                     }
                 }
@@ -2701,15 +2543,9 @@ impl Fem2dModel {
 
         let rhs = Mat::<f64>::from_fn(nf, nw, |r, c| {
             let wk = stranded[c];
-            self.compiled_windings[wk]
-                .arms
-                .iter()
-                .map(|arm| arm.vec_free[r])
-                .sum()
+            self.compiled_windings[wk].arms.iter().map(|arm| arm.vec_free[r]).sum()
         });
-        let a_cols = self
-            .cache_real
-            .solve_multi(nf, self.epoch + 30_000, &trips, &rhs)?;
+        let a_cols = self.cache_real.solve_multi(nf, self.epoch + 30_000, &trips, &rhs)?;
         let mut lmat = vec![vec![0.0; nw]; nw];
         for i in 0..nw {
             let wi = stranded[i];
@@ -2760,13 +2596,7 @@ mod tests {
             }
         }
         let ne = elems.len();
-        let mesh = Mesh {
-            nodes,
-            elems,
-            shape: ElemShape::Tri3,
-            elem_region: vec![1; ne],
-            ..Default::default()
-        };
+        let mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region: vec![1; ne], ..Default::default() };
         (mesh, boundary_nodes)
     }
 
@@ -2775,18 +2605,8 @@ mod tests {
         let (mesh, bnd) = build_unit_square_tri3(4, 4);
         let mut m_fast = Fem2dModel::new(mesh, 0.05).unwrap();
         let steel = MagMaterial::preset("M19");
-        m_fast.set_region(
-            1,
-            RegionProp2D {
-                mat: steel,
-                j_src: 1.5e6,
-                ..Default::default()
-            },
-        );
-        m_fast.add_bc(Bc2D::Dirichlet {
-            nodes: bnd.clone(),
-            values: vec![0.0; bnd.len()],
-        });
+        m_fast.set_region(1, RegionProp2D { mat: steel, j_src: 1.5e6, ..Default::default() });
+        m_fast.add_bc(Bc2D::Dirichlet { nodes: bnd.clone(), values: vec![0.0; bnd.len()] });
         m_fast.prepare().unwrap();
 
         let mut a_full = vec![0.0; m_fast.nodes.len()];
@@ -2801,16 +2621,8 @@ mod tests {
         m_ref.elem_geom.clear();
         let (r_ref, t_ref, pi_ref) = m_ref.assemble_magnetic_opts(&a_full, true, true).unwrap();
 
-        let r_err: f64 = r_fast
-            .iter()
-            .zip(&r_ref)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f64::max);
-        let t_err: f64 = t_fast
-            .iter()
-            .zip(&t_ref)
-            .map(|(a, b)| (a.2 - b.2).abs())
-            .fold(0.0, f64::max);
+        let r_err: f64 = r_fast.iter().zip(&r_ref).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let t_err: f64 = t_fast.iter().zip(&t_ref).map(|(a, b)| (a.2 - b.2).abs()).fold(0.0, f64::max);
         assert!(r_err < 1e-13, "residual diff {r_err}");
         assert!(t_err < 1e-10, "tangent diff {t_err}");
         assert!((pi_fast - pi_ref).abs() <= 1e-13 * pi_ref.abs().max(1.0));
@@ -2829,21 +2641,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        model.add_bc(Bc2D::Dirichlet {
-            nodes: bnd.clone(),
-            values: vec![0.0; bnd.len()],
-        });
+        model.add_bc(Bc2D::Dirichlet { nodes: bnd.clone(), values: vec![0.0; bnd.len()] });
         let omegas = [50.0, 200.0, 800.0];
         let excs: Vec<Vec<HarmonicExcitation>> = vec![vec![]; omegas.len()];
         let sweep = model.solve_harmonic_sweep(&omegas, &excs, 3).unwrap();
         for (k, &om) in omegas.iter().enumerate() {
             let single = model.solve_harmonic(om, &excs[k], 3).unwrap();
-            let diff: f64 = sweep[k]
-                .az
-                .iter()
-                .zip(&single.az)
-                .map(|(a, b)| (*a - *b).norm())
-                .fold(0.0, f64::max);
+            let diff: f64 = sweep[k].az.iter().zip(&single.az).map(|(a, b)| (*a - *b).norm()).fold(0.0, f64::max);
             assert!(diff < 1e-12, "harmonic sweep mismatch at {om}: {diff}");
         }
 

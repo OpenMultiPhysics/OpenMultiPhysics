@@ -14,21 +14,17 @@
 pub mod cpu_fallback;
 pub mod link;
 
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, choice, int, num, text, vec3};
+use crate::comp_def::{Cat, CompDef, Dim};
+use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
-use crate::validate::Issue;
+use crate::params::P;
 
 /// Component kind identifier for the MLS-MPM continuum domain.
 pub const KIND: &str = "mpm_domain";
 
 /// Supported constitutive material presets.
-pub const MATERIALS: &[&str] = &[
-    "Sand (Drucker-Prager)",
-    "Snow (Compaction)",
-    "Soft Solid (Neo-Hookean)",
-    "Viscous Continuum",
-];
+pub const MATERIALS: &[&str] =
+    &["Sand (Drucker-Prager)", "Snow (Compaction)", "Soft Solid (Neo-Hookean)", "Viscous Continuum"];
 
 /// Supported execution backend selections.
 pub const BACKENDS: &[&str] = &["Auto (GPU)", "GPU", "CPU"];
@@ -66,6 +62,52 @@ pub fn channel_names(kind: &str) -> &'static [(&'static str, &'static str)] {
     if kind == KIND { CHANNELS } else { &[] }
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `mpm_domain`.
+    pub struct MpmDomainParams {
+        material: choice("Material", "Material", MATERIALS, MATERIALS[0])
+            .help("Constitutive model: Sand (Klar 2016 Drucker–Prager), Snow (Stomakhin 2013 compaction hardening), Soft Solid (compressible Neo-Hookean), or Viscous Continuum (Tait EOS + Newtonian shear)."),
+        box_min: vec3("Domain box min", "Domain", "m", [0.0, 0.0, 0.0])
+            .help("Lower corner (x, y, z) [m] of the Eulerian background MPM domain bounding box in world coordinates."),
+        box_max: vec3("Domain box max", "Domain", "m", [1.0, 1.0, 0.8])
+            .help("Upper corner (x, y, z) [m] of the Eulerian background MPM domain bounding box in world coordinates (must exceed box_min along each axis)."),
+        dx: num("Grid cell spacing Δx", "Domain", "m", 0.04)
+            .help("Uniform Eulerian background grid cell spacing Δx [m] (> 0); finer spacing improves resolution but grows node count as 1/Δx³ and tightens the explicit CFL step."),
+        rho: num("Rest density ρ₀", "Material", "kg/m³", 1800.0),
+        young: num("Young's modulus E", "Material", "Pa", 5.0e5)
+            .help("Young's modulus E [Pa] (> 0) controlling elastic stiffness (Lamé parameters λ, μ) and elastic wave speed."),
+        nu: num("Poisson's ratio ν", "Material", "-", 0.25)
+            .help("Poisson's ratio ν [-] in [0, 0.499) controlling the ratio of volumetric to shear stiffness."),
+        friction_angle: num("Friction angle φ", "Material", "deg", 30.0)
+            .help("Drucker–Prager internal friction angle φ [deg] (used by Sand)."),
+        hardening: num("Compaction hardening ξ", "Material", "-", 10.0)
+            .help("Exponential compaction hardening exponent ξ [-] (used by Snow)."),
+        viscosity: num("Dynamic viscosity μ", "Material", "Pa·s", 1.0)
+            .when("material", &MATERIALS[3..4])
+            .help("Dynamic shear viscosity μ [Pa·s] (≥ 0) for the Newtonian deviatoric stress in Viscous Continuum mode."),
+        wall_friction: num("Domain floor friction μ_w (−1: auto)", "Boundary", "-", -1.0)
+            .help("Coulomb friction coefficient on the gravity floor boundary (−1 selects interface friction tan(0.6 φ) for Sand, 0.2 for Snow, 0 for Soft Solid / Viscous)."),
+        side_wall_friction: num("Side/top wall friction μ_s (−1: auto)", "Boundary", "-", -1.0)
+            .help("Coulomb friction coefficient on lateral and top domain box walls (−1 uses smooth free-slip 0 when wall_friction < 0 auto mode, or matches explicit wall_friction ≥ 0)."),
+        seed_min: vec3("Seed box min", "Initial State", "m", [0.35, 0.35, 0.0])
+            .help("Lower corner (x, y, z) [m] of the initial particle-seeding box in world coordinates (must overlap the domain box)."),
+        seed_max: vec3("Seed box max", "Initial State", "m", [0.65, 0.65, 0.30])
+            .help("Upper corner (x, y, z) [m] of the initial particle-seeding box in world coordinates."),
+        init_vel: vec3("Initial velocity", "Initial State", "m/s", [0.0, 0.0, 0.0])
+            .help("Initial velocity vector (vx, vy, vz) [m/s] assigned to all seeded particles at t = 0."),
+        ppc: int("Particles per cell", "Numerics", 8)
+            .help("Number of material points seeded per background grid cell (≥ 1; default 8 = 2×2×2 per cell in 3D)."),
+        cfl: num("CFL factor", "Numerics", "-", 0.4)
+            .help("Courant–Friedrichs–Lewy safety factor in (0, 1] scaling the internal explicit sub-step Δt ≤ CFL·Δx / c_eff."),
+        coupled_bodies: text("Coupled rigid bodies", "Coupling", "")
+            .help("Semicolon-separated rigid body component names for two-way SDF momentum-exchange coupling."),
+        solver_mode: choice("Grid momentum solver", "Solver", SOLVER_MODES, SOLVER_MODES[0])
+            .help("Explicit (CFL-limited) or Implicit backward-Euler linearized grid momentum solve (unconditionally stable for stiff elastomers at larger time steps)."),
+        backend: choice("Compute backend", "Solver", BACKENDS, BACKENDS[0])
+            .help("Compute execution target: Auto (GPU) uses the CubeCL omp-mpm GPU helper with automatic Rayon CPU fallback; GPU requires the GPU helper; CPU forces the in-process Rayon solver."),
+    }
+}
+
 /// Library component definitions exported by `omp::mpm`.
 pub fn defs() -> Vec<CompDef> {
     vec![CompDef {
@@ -78,59 +120,30 @@ pub fn defs() -> Vec<CompDef> {
         chrono: "CubeCL GPU / Rayon CPU MLS-MPM continuum solver",
         description: "3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum solver supporting Drucker–Prager granular sand, compaction-hardening snow, compressible Neo-Hookean soft solids, weakly-compressible viscous continua, and two-way rigid-body coupling.",
         interfaces: vec![],
-        params: vec![
-            choice("material", "Material", "Material", MATERIALS, MATERIALS[0])
-                .help("Constitutive model: Sand (Klar 2016 Drucker–Prager), Snow (Stomakhin 2013 compaction hardening), Soft Solid (compressible Neo-Hookean), or Viscous Continuum (Tait EOS + Newtonian shear)."),
-            vec3("box_min", "Domain box min", "Domain", "m", [0.0, 0.0, 0.0])
-                .help("Lower corner (x, y, z) [m] of the Eulerian background MPM domain bounding box in world coordinates."),
-            vec3("box_max", "Domain box max", "Domain", "m", [1.0, 1.0, 0.8])
-                .help("Upper corner (x, y, z) [m] of the Eulerian background MPM domain bounding box in world coordinates (must exceed box_min along each axis)."),
-            num("dx", "Grid cell spacing Δx", "Domain", "m", 0.04)
-                .help("Uniform Eulerian background grid cell spacing Δx [m] (> 0); finer spacing improves resolution but grows node count as 1/Δx³ and tightens the explicit CFL step."),
-            num("rho", "Rest density ρ₀", "Material", "kg/m³", 1800.0),
-            num("young", "Young's modulus E", "Material", "Pa", 5.0e5)
-                .help("Young's modulus E [Pa] (> 0) controlling elastic stiffness (Lamé parameters λ, μ) and elastic wave speed."),
-            num("nu", "Poisson's ratio ν", "Material", "-", 0.25)
-                .help("Poisson's ratio ν [-] in [0, 0.499) controlling the ratio of volumetric to shear stiffness."),
-            num("friction_angle", "Friction angle φ", "Material", "deg", 30.0)
-                .help("Drucker–Prager internal friction angle φ [deg] (used by Sand)."),
-            num("hardening", "Compaction hardening ξ", "Material", "-", 10.0)
-                .help("Exponential compaction hardening exponent ξ [-] (used by Snow)."),
-            num("viscosity", "Dynamic viscosity μ", "Material", "Pa·s", 1.0)
-                .when("material", &MATERIALS[3..4])
-                .help("Dynamic shear viscosity μ [Pa·s] (≥ 0) for the Newtonian deviatoric stress in Viscous Continuum mode."),
-            num("wall_friction", "Domain floor friction μ_w (−1: auto)", "Boundary", "-", -1.0)
-                .help("Coulomb friction coefficient on the gravity floor boundary (−1 selects interface friction tan(0.6 φ) for Sand, 0.2 for Snow, 0 for Soft Solid / Viscous)."),
-            num("side_wall_friction", "Side/top wall friction μ_s (−1: auto)", "Boundary", "-", -1.0)
-                .help("Coulomb friction coefficient on lateral and top domain box walls (−1 uses smooth free-slip 0 when wall_friction < 0 auto mode, or matches explicit wall_friction ≥ 0)."),
-            vec3("seed_min", "Seed box min", "Initial State", "m", [0.35, 0.35, 0.0])
-                .help("Lower corner (x, y, z) [m] of the initial particle-seeding box in world coordinates (must overlap the domain box)."),
-            vec3("seed_max", "Seed box max", "Initial State", "m", [0.65, 0.65, 0.30])
-                .help("Upper corner (x, y, z) [m] of the initial particle-seeding box in world coordinates."),
-            vec3("init_vel", "Initial velocity", "Initial State", "m/s", [0.0, 0.0, 0.0])
-                .help("Initial velocity vector (vx, vy, vz) [m/s] assigned to all seeded particles at t = 0."),
-            int("ppc", "Particles per cell", "Numerics", 8)
-                .help("Number of material points seeded per background grid cell (≥ 1; default 8 = 2×2×2 per cell in 3D)."),
-            num("cfl", "CFL factor", "Numerics", "-", 0.4)
-                .help("Courant–Friedrichs–Lewy safety factor in (0, 1] scaling the internal explicit sub-step Δt ≤ CFL·Δx / c_eff."),
-            text("coupled_bodies", "Coupled rigid bodies", "Coupling", "")
-                .help("Semicolon-separated rigid body component names for two-way SDF momentum-exchange coupling."),
-            choice("solver_mode", "Grid momentum solver", "Solver", SOLVER_MODES, SOLVER_MODES[0])
-                .help("Explicit (CFL-limited) or Implicit backward-Euler linearized grid momentum solve (unconditionally stable for stiff elastomers at larger time steps)."),
-            choice("backend", "Compute backend", "Solver", BACKENDS, BACKENDS[0])
-                .help("Compute execution target: Auto (GPU) uses the CubeCL omp-mpm GPU helper with automatic Rayon CPU fallback; GPU requires the GPU helper; CPU forces the in-process Rayon solver."),
-        ],
+        params: MpmDomainParams::param_defs(),
     }]
+}
+
+/// Per-attribute help overrides for the MPM domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `mpm_domain`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    if kind == KIND { Some(notes(kind)) } else { None }
 }
 
 /// Help notes for `omp::docs`.
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        KIND => "3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum and granular solver.\n\n\
+        KIND => {
+            "3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum and granular solver.\n\n\
                  - Materials: Sand (Klar 2016 Hencky-strain Drucker–Prager), Snow (Stomakhin 2013 fixed-corotated compaction hardening), Soft Solid (compressible Neo-Hookean), and Viscous Continuum (Tait EOS + Newtonian deviatoric shear).\n\
                  - Two-way Chrono coupling: list semicolon-separated rigid body names in 'Coupled rigid bodies'. On each step, analytic or voxelized triangle-mesh signed-distance boundaries (sampled from SparseVoxelSdf) on the Eulerian grid transfer contact impulses back onto Chrono bodies via equal-and-opposite reaction forces and torques.\n\
                  - Grid momentum solver: 'Explicit' (default, CFL-limited) or 'Implicit' (linearized backward-Euler matrix-free PCG/Jacobi momentum solve for unconditional stability of stiff elastomers at larger time steps).\n\
-                 - GPU acceleration: 'Auto (GPU)' and 'GPU' run on the standalone CubeCL `0.11.4` `omp-mpm` helper (Metal / Vulkan / DX12 / CUDA), with automatic Rayon CPU fallback in 'Auto (GPU)' mode when no GPU or helper binary is present.",
+                 - GPU acceleration: 'Auto (GPU)' and 'GPU' run on the standalone CubeCL `0.11.4` `omp-mpm` helper (Metal / Vulkan / DX12 / CUDA), with automatic Rayon CPU fallback in 'Auto (GPU)' mode when no GPU or helper binary is present."
+        }
         _ => "",
     }
 }
@@ -138,29 +151,15 @@ pub fn notes(kind: &str) -> &'static str {
 /// Validates all `mpm_domain` components in `p`.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     let err = |out: &mut Vec<Issue>, c: &Component, msg: String| {
-        out.push(Issue {
-            error: true,
-            comp: Some(c.id),
-            conn: None,
-            msg,
-        });
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
     };
     let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| {
-        out.push(Issue {
-            error: false,
-            comp: Some(c.id),
-            conn: None,
-            msg,
-        });
+        out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
     };
 
     for c in p.components.iter().filter(|c| c.kind == KIND) {
         if p.study.kind != StudyKind::Transient {
-            err(
-                out,
-                c,
-                format!("MPM simulation requires a Transient study (got '{}')", p.study.kind.name()),
-            );
+            err(out, c, format!("MPM simulation requires a Transient study (got '{}')", p.study.kind.name()));
         }
         let pv = P { comp: c, project: p, case: 0 };
         let dx = pv.num("dx").unwrap_or(-1.0);
@@ -218,12 +217,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             err(out, c, "particles per cell (ppc) must be >= 1".into());
         }
 
-        if let (Ok(bmin), Ok(bmax), Ok(smin), Ok(smax)) = (
-            pv.vec3("box_min"),
-            pv.vec3("box_max"),
-            pv.vec3("seed_min"),
-            pv.vec3("seed_max"),
-        ) {
+        if let (Ok(bmin), Ok(bmax), Ok(smin), Ok(smax)) =
+            (pv.vec3("box_min"), pv.vec3("box_max"), pv.vec3("seed_min"), pv.vec3("seed_max"))
+        {
             for (k, ax) in ["x", "y", "z"].iter().enumerate() {
                 if bmax[k] <= bmin[k] {
                     err(out, c, format!("box_max[{ax}] must be > box_min[{ax}]"));
@@ -234,11 +230,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 let lo = smin[k].max(bmin[k]);
                 let hi = smax[k].min(bmax[k]);
                 if hi <= lo {
-                    err(
-                        out,
-                        c,
-                        format!("seed box has zero overlap with domain box along {ax}"),
-                    );
+                    err(out, c, format!("seed box has zero overlap with domain box along {ax}"));
                 }
             }
             if dx > 0.0 {
@@ -248,17 +240,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     n_nodes = n_nodes.saturating_mul(nc);
                 }
                 if n_nodes > 50_000_000 {
-                    err(
-                        out,
-                        c,
-                        format!("background grid exceeds 50M node cap ({n_nodes} nodes); increase dx"),
-                    );
+                    err(out, c, format!("background grid exceeds 50M node cap ({n_nodes} nodes); increase dx"));
                 } else if n_nodes > 4_000_000 {
-                    warn(
-                        out,
-                        c,
-                        format!("fine background grid ({n_nodes} nodes) may use high memory / runtime"),
-                    );
+                    warn(out, c, format!("fine background grid ({n_nodes} nodes) may use high memory / runtime"));
                 }
             }
         }
@@ -270,11 +254,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 continue;
             }
             if !p.components.iter().any(|o| o.name == name) {
-                err(
-                    out,
-                    c,
-                    format!("coupled_bodies references unknown component '{name}'"),
-                );
+                err(out, c, format!("coupled_bodies references unknown component '{name}'"));
             }
         }
     }

@@ -33,7 +33,12 @@ pub fn remote_pool() -> Option<Arc<client::RemotePool>> {
 
 /// Runs the active cases (or `cases`) of the model file `model` on the workers at `urls` (token from
 /// `OMP_REMOTE_TOKEN`) and returns a text summary. `timeout_s` bounds the whole call (0 = no bound).
-pub fn run_on_workers(model: &Path, urls: &[String], cases: Option<&[usize]>, timeout_s: f64) -> Result<String, String> {
+pub fn run_on_workers(
+    model: &Path,
+    urls: &[String],
+    cases: Option<&[usize]>,
+    timeout_s: f64,
+) -> Result<String, String> {
     let (p, _) = job::load_arg(&model.to_string_lossy())?;
     let token = std::env::var("OMP_REMOTE_TOKEN").ok().filter(|s| !s.is_empty());
     let pool = client::RemotePool::new(urls, token);
@@ -59,7 +64,9 @@ pub fn run_on_workers(model: &Path, urls: &[String], cases: Option<&[usize]>, ti
             .iter()
             .map(|&c| {
                 let (pool, p, cancel) = (&pool, &p, &cancel);
-                s.spawn(move || pool.run_cases(p, &[c], cancel).and_then(|mut v| v.pop().ok_or_else(|| "no result".to_string())))
+                s.spawn(move || {
+                    pool.run_cases(p, &[c], cancel).and_then(|mut v| v.pop().ok_or_else(|| "no result".to_string()))
+                })
             })
             .collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("thread failed".into()))).collect()
@@ -69,13 +76,24 @@ pub fn run_on_workers(model: &Path, urls: &[String], cases: Option<&[usize]>, ti
     for r in results {
         match r {
             Ok(r) => {
-                out.push_str(&format!("case {} '{}': {} samples, {:.2} s{}\n", r.case, r.case_name, r.time.len(), r.wall_time, r.error.as_ref().map(|e| format!(", ERROR: {e}")).unwrap_or_default()));
+                out.push_str(&format!(
+                    "case {} '{}': {} samples, {:.2} s{}\n",
+                    r.case,
+                    r.case_name,
+                    r.time.len(),
+                    r.wall_time,
+                    r.error.as_ref().map(|e| format!(", ERROR: {e}")).unwrap_or_default()
+                ));
                 if r.error.is_some() {
                     failed += 1;
                 }
                 for (i, ch) in r.channels.iter().enumerate().take(12) {
-                    let (f, mn, mx) = r.data.get(i).map(|d| summary::stats(d)).unwrap_or((f64::NAN, f64::NAN, f64::NAN));
-                    out.push_str(&format!("   {} | {} final {f:.5e} [{mn:.4e}, {mx:.4e}] {}\n", ch.comp, ch.name, ch.unit));
+                    let (f, mn, mx) =
+                        r.data.get(i).map(|d| summary::stats(d)).unwrap_or((f64::NAN, f64::NAN, f64::NAN));
+                    out.push_str(&format!(
+                        "   {} | {} final {f:.5e} [{mn:.4e}, {mx:.4e}] {}\n",
+                        ch.comp, ch.name, ch.unit
+                    ));
                 }
             }
             Err(e) => {
@@ -92,7 +110,9 @@ pub fn run_on_workers(model: &Path, urls: &[String], cases: Option<&[usize]>, ti
 
 /// `omp-cli worker-run <model> --workers url,url [--cases 0,1] [--timeout s]`: [`run_on_workers`] from the command line.
 pub fn run_cli(args: &[String]) -> Result<String, String> {
-    let model = args.first().ok_or("usage: omp-cli worker-run <model|example> --workers url[,url] [--cases 0,1] [--timeout seconds]")?;
+    let model = args
+        .first()
+        .ok_or("usage: omp-cli worker-run <model|example> --workers url[,url] [--cases 0,1] [--timeout seconds]")?;
     let mut urls: Vec<String> = vec![];
     let mut cases: Option<Vec<usize>> = None;
     let mut timeout = 0.0;

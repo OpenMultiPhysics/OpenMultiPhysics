@@ -59,7 +59,11 @@ pub fn mat_vec(m: [[f64; 3]; 3], v: V3) -> V3 {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
 pub fn mat_t_vec(m: [[f64; 3]; 3], v: V3) -> V3 {
-    [m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2], m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2], m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]]
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
 }
 
 /// Axis-aligned box.
@@ -84,7 +88,10 @@ impl Aabb {
         self.add(o.hi);
     }
     pub fn pad(&self, d: f64) -> Aabb {
-        Aabb { lo: [self.lo[0] - d, self.lo[1] - d, self.lo[2] - d], hi: [self.hi[0] + d, self.hi[1] + d, self.hi[2] + d] }
+        Aabb {
+            lo: [self.lo[0] - d, self.lo[1] - d, self.lo[2] - d],
+            hi: [self.hi[0] + d, self.hi[1] + d, self.hi[2] + d],
+        }
     }
     pub fn is_valid(&self) -> bool {
         (0..3).all(|k| self.lo[k] <= self.hi[k])
@@ -193,9 +200,16 @@ impl Bvh {
         if order.len() <= BVH_LEAF {
             return id;
         }
-        let axis = (0..3).max_by(|a, b| (chi[*a] - clo[*a]).partial_cmp(&(chi[*b] - clo[*b])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        let axis = (0..3)
+            .max_by(|a, b| (chi[*a] - clo[*a]).partial_cmp(&(chi[*b] - clo[*b])).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0);
         let mid = order.len() / 2;
-        order.select_nth_unstable_by(mid, |x, y| boxes[*x as usize].2[axis].partial_cmp(&boxes[*y as usize].2[axis]).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(y)));
+        order.select_nth_unstable_by(mid, |x, y| {
+            boxes[*x as usize].2[axis]
+                .partial_cmp(&boxes[*y as usize].2[axis])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(x.cmp(y))
+        });
         let (l, r) = order.split_at_mut(mid);
         Bvh::split(nodes, boxes, l, offset);
         let right = Bvh::split(nodes, boxes, r, offset + mid);
@@ -235,7 +249,10 @@ impl Bvh {
             } else {
                 // the nearer child is visited first
                 let (l, r) = (id + 1, nd.a as usize);
-                let (dl, dr) = (box_dist2(self.nodes[l].lo, self.nodes[l].hi, p), box_dist2(self.nodes[r].lo, self.nodes[r].hi, p));
+                let (dl, dr) = (
+                    box_dist2(self.nodes[l].lo, self.nodes[l].hi, p),
+                    box_dist2(self.nodes[r].lo, self.nodes[r].hi, p),
+                );
                 let (first, second) = if dl <= dr { (l, r) } else { (r, l) };
                 stack[sp] = second as u32;
                 stack[sp + 1] = first as u32;
@@ -263,7 +280,9 @@ impl Bvh {
                 for k in 0..nd.n {
                     let ti = self.order[(nd.a + k) as usize];
                     let t = tris[ti as usize];
-                    if dist(closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]), p) <= tol {
+                    if dist(closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]), p)
+                        <= tol
+                    {
                         f(ti as usize);
                     }
                 }
@@ -327,13 +346,25 @@ impl TriSurface {
         let tri_n = tris
             .iter()
             .map(|t| {
-                let c = cross(sub(verts[t[1] as usize], verts[t[0] as usize]), sub(verts[t[2] as usize], verts[t[0] as usize]));
+                let c = cross(
+                    sub(verts[t[1] as usize], verts[t[0] as usize]),
+                    sub(verts[t[2] as usize], verts[t[0] as usize]),
+                );
                 let l = norm(c);
                 if l > 1e-300 { scale(c, 1.0 / l) } else { [0.0; 3] }
             })
             .collect();
         let bvh = Bvh::build(&verts, &tris, (0..tris.len() as u32).collect(), bbox.diag());
-        Ok(TriSurface { verts, tris, bbox, face_of: vec![], patches: vec![], fit: std::sync::OnceLock::new(), tri_n, bvh })
+        Ok(TriSurface {
+            verts,
+            tris,
+            bbox,
+            face_of: vec![],
+            patches: vec![],
+            fit: std::sync::OnceLock::new(),
+            tri_n,
+            bvh,
+        })
     }
 
     /// Closest point on the surface and its distance.
@@ -459,9 +490,24 @@ impl TriSurface {
         let mut rep: Vec<u32> = (0..np as u32).collect();
         loop {
             // the smallest patch below the limit that still has a neighbour
-            let Some(a) = (0..np).filter(|k| rep[*k] == *k as u32 && area[*k] < min_area && !adj[*k].is_empty()).min_by(|x, y| area[*x].partial_cmp(&area[*y]).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(y))) else { break };
+            let Some(a) = (0..np)
+                .filter(|k| rep[*k] == *k as u32 && area[*k] < min_area && !adj[*k].is_empty())
+                .min_by(|x, y| area[*x].partial_cmp(&area[*y]).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(y)))
+            else {
+                break;
+            };
             let nb = std::mem::take(&mut adj[a]);
-            let best = nb.iter().max_by(|x, y| x.1.cmp(y.1).then(area[*x.0 as usize].partial_cmp(&area[*y.0 as usize]).unwrap_or(std::cmp::Ordering::Equal)).then(y.0.cmp(x.0))).map(|(b, _)| *b as usize).unwrap_or(a);
+            let best = nb
+                .iter()
+                .max_by(|x, y| {
+                    x.1.cmp(y.1)
+                        .then(
+                            area[*x.0 as usize].partial_cmp(&area[*y.0 as usize]).unwrap_or(std::cmp::Ordering::Equal),
+                        )
+                        .then(y.0.cmp(x.0))
+                })
+                .map(|(b, _)| *b as usize)
+                .unwrap_or(a);
             area[best] += area[a];
             rep[a] = best as u32;
             adj[best].remove(&(a as u32));
@@ -522,7 +568,10 @@ impl TriSurface {
         let diag = self.bbox.diag().max(1e-300);
         let area = |i: u32| {
             let t = self.tris[i as usize];
-            0.5 * norm(cross(sub(self.verts[t[1] as usize], self.verts[t[0] as usize]), sub(self.verts[t[2] as usize], self.verts[t[0] as usize])))
+            0.5 * norm(cross(
+                sub(self.verts[t[1] as usize], self.verts[t[0] as usize]),
+                sub(self.verts[t[2] as usize], self.verts[t[0] as usize]),
+            ))
         };
         let mut fit = Vec::with_capacity(np);
         for idx in &members {
@@ -537,7 +586,10 @@ impl TriSurface {
             let mut vote = 0i32;
             for i in big.iter().take(5) {
                 let t = self.tris[*i as usize];
-                let c = scale(add(add(self.verts[t[0] as usize], self.verts[t[1] as usize]), self.verts[t[2] as usize]), 1.0 / 3.0);
+                let c = scale(
+                    add(add(self.verts[t[0] as usize], self.verts[t[1] as usize]), self.verts[t[2] as usize]),
+                    1.0 / 3.0,
+                );
                 vote += if self.contains(add(c, scale(self.tri_n[*i as usize], 1e-4 * diag))) { -1 } else { 1 };
             }
             let sign = if vote >= 0 { 1.0 } else { -1.0 };
@@ -547,7 +599,16 @@ impl TriSurface {
                 let a = area(*i);
                 let t = self.tris[*i as usize];
                 nsum = add(nsum, scale(self.tri_n[*i as usize], a));
-                csum = add(csum, scale(scale(add(add(self.verts[t[0] as usize], self.verts[t[1] as usize]), self.verts[t[2] as usize]), 1.0 / 3.0), a));
+                csum = add(
+                    csum,
+                    scale(
+                        scale(
+                            add(add(self.verts[t[0] as usize], self.verts[t[1] as usize]), self.verts[t[2] as usize]),
+                            1.0 / 3.0,
+                        ),
+                        a,
+                    ),
+                );
                 atot += a;
             }
             let mut plane = None;
@@ -557,7 +618,8 @@ impl TriSurface {
                 let tol = 1e-10 * diag;
                 if live.iter().all(|i| {
                     let t = self.tris[*i as usize];
-                    dot(self.tri_n[*i as usize], n) >= 1.0 - 1e-12 && t.iter().all(|k| dot(n, sub(self.verts[*k as usize], c)).abs() <= tol)
+                    dot(self.tri_n[*i as usize], n) >= 1.0 - 1e-12
+                        && t.iter().all(|k| dot(n, sub(self.verts[*k as usize], c)).abs() <= tol)
                 }) {
                     let n = scale(n, sign);
                     plane = Some((n, dot(n, c)));
@@ -667,12 +729,36 @@ pub struct Solid {
 
 #[derive(Clone)]
 enum Prim3 {
-    Box { c: V3, h: V3, r: [[f64; 3]; 3] },
-    Sphere { c: V3, r: f64 },
-    Cyl { a: V3, b: V3, r: f64 },
-    Cone { a: V3, b: V3, ra: f64, rb: f64 },
-    Torus { c: V3, r: [[f64; 3]; 3], big: f64, small: f64 },
-    Ellipsoid { c: V3, s: V3 },
+    Box {
+        c: V3,
+        h: V3,
+        r: [[f64; 3]; 3],
+    },
+    Sphere {
+        c: V3,
+        r: f64,
+    },
+    Cyl {
+        a: V3,
+        b: V3,
+        r: f64,
+    },
+    Cone {
+        a: V3,
+        b: V3,
+        ra: f64,
+        rb: f64,
+    },
+    Torus {
+        c: V3,
+        r: [[f64; 3]; 3],
+        big: f64,
+        small: f64,
+    },
+    Ellipsoid {
+        c: V3,
+        s: V3,
+    },
     /// triangle surface; with patch groups its surface patches are the patches of the solid
     /// (hexahedral mesher), otherwise it is one patch
     Mesh(Arc<TriSurface>, Option<Arc<PatchGroups>>),
@@ -721,7 +807,11 @@ impl Prim3 {
                 let y = (paba - baba * 0.5).abs() - baba * 0.5;
                 let x2 = x * x;
                 let y2 = y * y * baba;
-                let d = if x.max(y) < 0.0 { -x2.min(y2) } else { (if x > 0.0 { x2 } else { 0.0 }) + (if y > 0.0 { y2 } else { 0.0 }) };
+                let d = if x.max(y) < 0.0 {
+                    -x2.min(y2)
+                } else {
+                    (if x > 0.0 { x2 } else { 0.0 }) + (if y > 0.0 { y2 } else { 0.0 })
+                };
                 d.signum() * d.abs().sqrt() / baba
             }
             Prim3::Cone { a, b, ra, rb } => {
@@ -868,11 +958,15 @@ impl Solid {
         let mut items = vec![];
         for f in features {
             let p = match &f.shape {
-                Shape::Box { center, size, rot } => Prim3::Box { c: *center, h: scale(*size, 0.5), r: transpose(rot_matrix(*rot)) },
+                Shape::Box { center, size, rot } => {
+                    Prim3::Box { c: *center, h: scale(*size, 0.5), r: transpose(rot_matrix(*rot)) }
+                }
                 Shape::Sphere { center, r } => Prim3::Sphere { c: *center, r: *r },
                 Shape::Cylinder { a, b, r } => Prim3::Cyl { a: *a, b: *b, r: *r },
                 Shape::Cone { a, b, ra, rb } => Prim3::Cone { a: *a, b: *b, ra: *ra, rb: *rb },
-                Shape::Torus { center, axis, major, minor } => Prim3::Torus { c: *center, r: frame_z(*axis), big: *major, small: *minor },
+                Shape::Torus { center, axis, major, minor } => {
+                    Prim3::Torus { c: *center, r: frame_z(*axis), big: *major, small: *minor }
+                }
                 Shape::Ellipsoid { center, semi } => Prim3::Ellipsoid { c: *center, s: *semi },
                 Shape::SurfaceMesh { path, scale: sc, offset, crease } => {
                     let m = load_surface(path, *sc, *offset, *crease)?;
@@ -1091,7 +1185,9 @@ impl Solid {
             return None;
         }
         match &self.items[0].1 {
-            Prim3::Box { c, h, r } if (0..3).all(|i| (r[i][i] - 1.0).abs() < 1e-12) => Some(Aabb { lo: sub(*c, *h), hi: add(*c, *h) }),
+            Prim3::Box { c, h, r } if (0..3).all(|i| (r[i][i] - 1.0).abs() < 1e-12) => {
+                Some(Aabb { lo: sub(*c, *h), hi: add(*c, *h) })
+            }
             _ => None,
         }
     }
@@ -1236,9 +1332,13 @@ impl Region {
         let mut items = vec![];
         for f in features {
             let p = match &f.shape {
-                Shape::Rect { center, size, angle } => Prim2::Rect { c: *center, h: [size[0] * 0.5, size[1] * 0.5], cs: angle.to_radians().sin_cos() },
+                Shape::Rect { center, size, angle } => {
+                    Prim2::Rect { c: *center, h: [size[0] * 0.5, size[1] * 0.5], cs: angle.to_radians().sin_cos() }
+                }
                 Shape::Circle { center, r } => Prim2::Circle { c: *center, r: *r },
-                Shape::Ellipse { center, semi, angle } => Prim2::Ellipse { c: *center, s: *semi, cs: angle.to_radians().sin_cos() },
+                Shape::Ellipse { center, semi, angle } => {
+                    Prim2::Ellipse { c: *center, s: *semi, cs: angle.to_radians().sin_cos() }
+                }
                 Shape::Polygon { pts } => {
                     if pts.len() < 3 {
                         return Err("a polygon needs at least 3 points".into());
@@ -1277,7 +1377,10 @@ impl Region {
             if d.abs() < 1e-10 * (1.0 + h) {
                 break;
             }
-            let g = [(self.sdf([x[0] + e, x[1]]) - self.sdf([x[0] - e, x[1]])) / (2.0 * e), (self.sdf([x[0], x[1] + e]) - self.sdf([x[0], x[1] - e])) / (2.0 * e)];
+            let g = [
+                (self.sdf([x[0] + e, x[1]]) - self.sdf([x[0] - e, x[1]])) / (2.0 * e),
+                (self.sdf([x[0], x[1] + e]) - self.sdf([x[0], x[1] - e])) / (2.0 * e),
+            ];
             let gg = g[0] * g[0] + g[1] * g[1];
             if gg < 1e-20 {
                 break;
@@ -1399,7 +1502,9 @@ impl Region {
             return None;
         }
         match &self.items[0].1 {
-            Prim2::Rect { c, h, cs } if cs.0.abs() < 1e-12 => Some(([c[0] - h[0], c[1] - h[1]], [c[0] + h[0], c[1] + h[1]])),
+            Prim2::Rect { c, h, cs } if cs.0.abs() < 1e-12 => {
+                Some(([c[0] - h[0], c[1] - h[1]], [c[0] + h[0], c[1] + h[1]]))
+            }
             _ => None,
         }
     }
@@ -1533,11 +1638,7 @@ impl<'a, S: SdfEval<P>, P: Copy> MultiDomain<'a, S, P> {
             }
             suf = suf.max(-r);
         }
-        if best_v <= 0.0 {
-            (best_i, best_v.abs())
-        } else {
-            (self.m, best_v.abs())
-        }
+        if best_v <= 0.0 { (best_i, best_v.abs()) } else { (self.m, best_v.abs()) }
     }
 
     /// Implicit interface function between distinct labels `a` and `b` ($f_{ab}(p) = 0$ on seam).
@@ -1569,7 +1670,11 @@ mod tests {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (s >> 11) as f64 / (1u64 << 53) as f64
         };
-        (0..n).map(|_| [lo[0] + (hi[0] - lo[0]) * next(), lo[1] + (hi[1] - lo[1]) * next(), lo[2] + (hi[2] - lo[2]) * next()]).collect()
+        (0..n)
+            .map(|_| {
+                [lo[0] + (hi[0] - lo[0]) * next(), lo[1] + (hi[1] - lo[1]) * next(), lo[2] + (hi[2] - lo[2]) * next()]
+            })
+            .collect()
     }
 
     /// Surface with its smooth regions as patches.
@@ -1587,7 +1692,16 @@ mod tests {
         for s in [surface(cube()), surface(prism(&circle(24, 0.5), 1.0))] {
             for p in points(400, [-1.0; 3], [2.0; 3]) {
                 let (q, d, _) = s.closest_tri(p);
-                let dmin = s.tris.iter().map(|t| dist(p, closest_on_tri(p, s.verts[t[0] as usize], s.verts[t[1] as usize], s.verts[t[2] as usize]))).fold(f64::INFINITY, f64::min);
+                let dmin = s
+                    .tris
+                    .iter()
+                    .map(|t| {
+                        dist(
+                            p,
+                            closest_on_tri(p, s.verts[t[0] as usize], s.verts[t[1] as usize], s.verts[t[2] as usize]),
+                        )
+                    })
+                    .fold(f64::INFINITY, f64::min);
                 assert!((d - dmin).abs() < 1e-12 && (dist(p, q) - d).abs() < 1e-12, "{p:?}: {d} against {dmin}");
                 if (0..3).all(|k| p[k] >= s.bbox.lo[k] && p[k] <= s.bbox.hi[k]) {
                     let mut votes = 0;
@@ -1596,7 +1710,13 @@ mod tests {
                         dir[axis] = 1.0;
                         dir[(axis + 1) % 3] = 1.37e-4;
                         dir[(axis + 2) % 3] = 0.91e-4;
-                        let n = s.tris.iter().filter(|t| ray_tri(p, dir, s.verts[t[0] as usize], s.verts[t[1] as usize], s.verts[t[2] as usize])).count();
+                        let n = s
+                            .tris
+                            .iter()
+                            .filter(|t| {
+                                ray_tri(p, dir, s.verts[t[0] as usize], s.verts[t[1] as usize], s.verts[t[2] as usize])
+                            })
+                            .count();
                         votes += n % 2;
                     }
                     assert_eq!(s.contains(p), votes >= 2, "{p:?}");
@@ -1647,12 +1767,14 @@ mod tests {
             }
             let s = surface((v.clone(), t));
             // the largest patch is the side wall
-            let side = (0..s.n_patches()).max_by(|a, b| s.patches[*a].area.partial_cmp(&s.patches[*b].area).unwrap()).unwrap();
+            let side =
+                (0..s.n_patches()).max_by(|a, b| s.patches[*a].area.partial_cmp(&s.patches[*b].area).unwrap()).unwrap();
             assert!(s.fit()[side].plane.is_none());
             // centre of a wall triangle and the outward normal there
             let (_, _, ti) = s.closest_tri([0.5, 0.0, 0.5]);
             let tr = s.tris[ti];
-            let c = scale(add(add(s.verts[tr[0] as usize], s.verts[tr[1] as usize]), s.verts[tr[2] as usize]), 1.0 / 3.0);
+            let c =
+                scale(add(add(s.verts[tr[0] as usize], s.verts[tr[1] as usize]), s.verts[tr[2] as usize]), 1.0 / 3.0);
             let n = scale(s.tri_n[ti], if flip { -1.0 } else { 1.0 });
             assert!(dot(n, [c[0], c[1], 0.0]) > 0.0);
             assert!(s.patch_value(side, c).abs() < 1e-12);
@@ -1675,16 +1797,28 @@ mod tests {
         assert!(all.of.iter().all(|g| *g == 0));
         let (v, t) = cube();
         let path = tmp_file("geom_cube", "stl", stl_solid("cube", &v, &t).as_bytes());
-        let f = vec![Feature { op: BoolOp::Union, shape: Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease: 30.0 } }];
+        let f = vec![Feature {
+            op: BoolOp::Union,
+            shape: Shape::SurfaceMesh { path, scale: 1.0, offset: [0.0; 3], crease: 30.0 },
+        }];
         assert_eq!(Solid::with_import_patches(&f, 0.1).unwrap().n_patches(), 6);
         assert_eq!(Solid::new(&f).unwrap().n_patches(), 1);
     }
 
     #[test]
     fn multidomain_reverse_scan_matches_definition() {
-        let r0 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Rect { center: [0.0, 0.0], size: [0.6, 0.6], angle: 0.0 } }]).unwrap();
-        let r1 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r: 0.15 } }]).unwrap();
-        let r2 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Rect { center: [0.25, 0.0], size: [0.2, 0.2], angle: 0.0 } }]).unwrap();
+        let r0 = Region::new(&[Feature {
+            op: BoolOp::Union,
+            shape: Shape::Rect { center: [0.0, 0.0], size: [0.6, 0.6], angle: 0.0 },
+        }])
+        .unwrap();
+        let r1 = Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r: 0.15 } }])
+            .unwrap();
+        let r2 = Region::new(&[Feature {
+            op: BoolOp::Union,
+            shape: Shape::Rect { center: [0.25, 0.0], size: [0.2, 0.2], angle: 0.0 },
+        }])
+        .unwrap();
         let regs = [(0, r0), (1, r1), (2, r2)];
         let dom = MultiDomain::new(&regs);
 

@@ -135,7 +135,8 @@ pub fn sym_eigs(
         return dense_path(n, &kc, &mc, nev, sigma, deflate);
     }
     let p = (nev + nev.max(8)).min(n);
-    let shifted: Vec<(u32, u32, f64)> = k.iter().copied().chain(m.iter().map(|&(i, j, v)| (i, j, -sigma * v))).collect();
+    let shifted: Vec<(u32, u32, f64)> =
+        k.iter().copied().chain(m.iter().map(|&(i, j, v)| (i, j, -sigma * v))).collect();
     let solver = DirectSolver::factor(n, &shifted, true)?;
     let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
     let mut q: Vec<Vec<f64>> = (0..p).map(|_| (0..n).map(|_| rng.next()).collect()).collect();
@@ -186,10 +187,13 @@ pub fn sym_eigs(
         }
         // Rayleigh–Ritz on span(Z) (Zᵀ M Z = I)
         let kz: Vec<Vec<f64>> = z.iter().map(|v| kc.mul(v)).collect();
-        let kr: Vec<Vec<f64>> = (0..p).map(|i| (0..p).map(|j| z[i].iter().zip(&kz[j]).map(|(a, b)| a * b).sum()).collect()).collect();
+        let kr: Vec<Vec<f64>> =
+            (0..p).map(|i| (0..p).map(|j| z[i].iter().zip(&kz[j]).map(|(a, b)| a * b).sum()).collect()).collect();
         let (theta, y) = dense_sym_eig(&kr)?;
         let mut order: Vec<usize> = (0..p).collect();
-        order.sort_by(|&a, &b| (theta[a] - sigma).abs().partial_cmp(&(theta[b] - sigma).abs()).unwrap_or(std::cmp::Ordering::Equal));
+        order.sort_by(|&a, &b| {
+            (theta[a] - sigma).abs().partial_cmp(&(theta[b] - sigma).abs()).unwrap_or(std::cmp::Ordering::Equal)
+        });
         let xs: Vec<Vec<f64>> = order
             .iter()
             .map(|&c| {
@@ -226,10 +230,22 @@ pub fn sym_eigs(
 fn sorted_result(lam: &[f64], xs: &[Vec<f64>], it: usize, res: f64) -> EigenResult {
     let mut idx: Vec<usize> = (0..lam.len()).collect();
     idx.sort_by(|&a, &b| lam[a].partial_cmp(&lam[b]).unwrap_or(std::cmp::Ordering::Equal));
-    EigenResult { values: idx.iter().map(|&i| lam[i]).collect(), vectors: idx.iter().map(|&i| xs[i].clone()).collect(), iterations: it, residual: res }
+    EigenResult {
+        values: idx.iter().map(|&i| lam[i]).collect(),
+        vectors: idx.iter().map(|&i| xs[i].clone()).collect(),
+        iterations: it,
+        residual: res,
+    }
 }
 
-fn dense_path(n: usize, kc: &Csr, mc: &Csr, nev: usize, sigma: f64, deflate: Option<&dyn Fn(&mut [f64])>) -> Result<EigenResult, String> {
+fn dense_path(
+    n: usize,
+    kc: &Csr,
+    mc: &Csr,
+    nev: usize,
+    sigma: f64,
+    deflate: Option<&dyn Fn(&mut [f64])>,
+) -> Result<EigenResult, String> {
     let dense = |a: &Csr| -> Vec<Vec<f64>> {
         let mut d = vec![vec![0.0; n]; n];
         for i in 0..n {
@@ -253,7 +269,9 @@ fn dense_path(n: usize, kc: &Csr, mc: &Csr, nev: usize, sigma: f64, deflate: Opt
             }
         })
         .collect();
-    keep.sort_by(|&a, &b| (vals[a] - sigma).abs().partial_cmp(&(vals[b] - sigma).abs()).unwrap_or(std::cmp::Ordering::Equal));
+    keep.sort_by(|&a, &b| {
+        (vals[a] - sigma).abs().partial_cmp(&(vals[b] - sigma).abs()).unwrap_or(std::cmp::Ordering::Equal)
+    });
     keep.truncate(nev);
     let lam: Vec<f64> = keep.iter().map(|&i| vals[i]).collect();
     let xs: Vec<Vec<f64>> = keep.iter().map(|&i| vecs[i].clone()).collect();

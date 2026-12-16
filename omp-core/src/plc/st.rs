@@ -41,24 +41,24 @@ enum TokKind {
     Int(i64),
     Real(f64),
     Bool(bool),
-    Assign,    // :=
-    Colon,     // :
-    Semi,      // ;
-    Comma,     // ,
-    Dot,       // .
-    LParen,    // (
-    RParen,    // )
-    Plus,      // +
-    Minus,     // -
-    Star,      // *
-    Slash,     // /
-    Eq,        // =
-    Ne,        // <>
-    Lt,        // <
-    Le,        // <=
-    Gt,        // >
-    Ge,        // >=
-    Amp,       // &
+    Assign, // :=
+    Colon,  // :
+    Semi,   // ;
+    Comma,  // ,
+    Dot,    // .
+    LParen, // (
+    RParen, // )
+    Plus,   // +
+    Minus,  // -
+    Star,   // *
+    Slash,  // /
+    Eq,     // =
+    Ne,     // <>
+    Lt,     // <
+    Le,     // <=
+    Gt,     // >
+    Ge,     // >=
+    Amp,    // &
     Eof,
 }
 
@@ -123,11 +123,7 @@ fn lex(src: &str) -> Result<Vec<Token>, StError> {
                 }
             }
             if depth > 0 {
-                return Err(StError {
-                    line: start_line,
-                    col: start_col,
-                    msg: "unterminated (* ... *) comment".into(),
-                });
+                return Err(StError { line: start_line, col: start_col, msg: "unterminated (* ... *) comment".into() });
             }
             continue;
         }
@@ -245,9 +241,7 @@ fn lex(src: &str) -> Result<Vec<Token>, StError> {
             if i < n && bytes[i] == b'#' && (ident.eq_ignore_ascii_case("T") || ident.eq_ignore_ascii_case("TIME")) {
                 adv(&mut i, &mut line, &mut col); // consume '#'
                 let t0 = i;
-                while i < n
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
-                {
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
                     adv(&mut i, &mut line, &mut col);
                 }
                 let t_str = &src[t0..i];
@@ -270,11 +264,7 @@ fn lex(src: &str) -> Result<Vec<Token>, StError> {
             continue;
         }
 
-        return Err(StError {
-            line: start_line,
-            col: start_col,
-            msg: format!("unexpected character '{}'", c as char),
-        });
+        return Err(StError { line: start_line, col: start_col, msg: format!("unexpected character '{}'", c as char) });
     }
 
     out.push(Token { kind: TokKind::Eof, line, col });
@@ -328,13 +318,7 @@ struct Parser {
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self {
-            tokens,
-            pos: 0,
-            fb_decls: BTreeMap::new(),
-            var_decls: Vec::new(),
-            declared_vars: BTreeSet::new(),
-        }
+        Self { tokens, pos: 0, fb_decls: BTreeMap::new(), var_decls: Vec::new(), declared_vars: BTreeSet::new() }
     }
 
     fn peek(&self) -> &Token {
@@ -371,11 +355,7 @@ impl Parser {
             Ok(())
         } else {
             let t = self.peek();
-            Err(StError {
-                line: t.line,
-                col: t.col,
-                msg: format!("expected keyword '{kw}', found {:?}", t.kind),
-            })
+            Err(StError { line: t.line, col: t.col, msg: format!("expected keyword '{kw}', found {:?}", t.kind) })
         }
     }
 
@@ -385,11 +365,7 @@ impl Parser {
             Ok(())
         } else {
             let t = self.peek();
-            Err(StError {
-                line: t.line,
-                col: t.col,
-                msg: format!("expected {expected:?}, found {:?}", t.kind),
-            })
+            Err(StError { line: t.line, col: t.col, msg: format!("expected {expected:?}, found {:?}", t.kind) })
         }
     }
 
@@ -397,11 +373,7 @@ impl Parser {
         let t = self.next();
         match t.kind {
             TokKind::Ident(s) => Ok(s),
-            other => Err(StError {
-                line: t.line,
-                col: t.col,
-                msg: format!("expected identifier, found {other:?}"),
-            }),
+            other => Err(StError { line: t.line, col: t.col, msg: format!("expected identifier, found {other:?}") }),
         }
     }
 
@@ -434,10 +406,7 @@ impl Parser {
         let fb_decls = self
             .fb_decls
             .iter()
-            .map(|(instance, kind)| FbDecl {
-                instance: instance.clone(),
-                kind: kind.clone(),
-            })
+            .map(|(instance, kind)| FbDecl { instance: instance.clone(), kind: kind.clone() })
             .collect();
 
         Ok(ProgramIr {
@@ -592,11 +561,7 @@ impl Parser {
                 if self.peek().kind == TokKind::Semi {
                     self.next();
                 }
-                let kind = self
-                    .fb_decls
-                    .get(&ident)
-                    .cloned()
-                    .or_else(|| infer_fb_kind(&ident));
+                let kind = self.fb_decls.get(&ident).cloned().or_else(|| infer_fb_kind(&ident));
                 if let Some(ref k) = kind {
                     self.fb_decls.entry(ident.clone()).or_insert_with(|| k.clone());
                 } else {
@@ -630,11 +595,7 @@ impl Parser {
             let b = self.parse_stmt_list(&["ELSIF", "ELSE", "END_IF"])?;
             branches.push((c, b));
         }
-        let else_body = if self.eat_kw("ELSE") {
-            self.parse_stmt_list(&["END_IF"])?
-        } else {
-            Vec::new()
-        };
+        let else_body = if self.eat_kw("ELSE") { self.parse_stmt_list(&["END_IF"])? } else { Vec::new() };
         self.expect_kw("END_IF")?;
         if self.peek().kind == TokKind::Semi {
             self.next();
@@ -690,11 +651,9 @@ impl Parser {
         let t = self.next();
         match t.kind {
             TokKind::Int(i) => Ok(if neg { -i } else { i }),
-            other => Err(StError {
-                line: t.line,
-                col: t.col,
-                msg: format!("expected integer CASE label, found {other:?}"),
-            }),
+            other => {
+                Err(StError { line: t.line, col: t.col, msg: format!("expected integer CASE label, found {other:?}") })
+            }
         }
     }
 
@@ -869,11 +828,9 @@ impl Parser {
                     Ok(Expr::Var(name))
                 }
             }
-            other => Err(StError {
-                line: t.line,
-                col: t.col,
-                msg: format!("unexpected token {other:?} in expression"),
-            }),
+            other => {
+                Err(StError { line: t.line, col: t.col, msg: format!("unexpected token {other:?} in expression") })
+            }
         }
     }
 }

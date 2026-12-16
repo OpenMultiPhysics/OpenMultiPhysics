@@ -35,17 +35,19 @@
 //!   and thermal-swing specific thermal energy $\text{STE} = Q_{\text{in}} / m_{\text{CO}_2,\text{des}}$ [$\text{GJ}/\text{tCO}_2$].
 
 use super::aftertreatment::{
-    CatalystBrick, CatalystKind, DocKinetics, DpfConfig, ExhaustGas, MonolithGeometry, ScrKinetics,
-    WallFlowDpf,
+    CatalystBrick, CatalystKind, DocKinetics, DpfConfig, ExhaustGas, MonolithGeometry, ScrKinetics, WallFlowDpf,
 };
 use super::dac::{DacBedConfig, DacColumnSolver, IsothermModel, SorbentMaterial};
 use super::fuel_cell::{FuelCellChannel1d, FuelCellConfig, FuelCellSolver, FuelCellTech};
 use super::p2d::{LiIonCellParams, P2dBatterySolver, SpmeBatterySolver};
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Domain, Physics, Side, boolean, choice, int, interface, num};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Physics, Side, interface};
+use crate::exec::STOPPED;
+use crate::issue::Issue;
 use crate::model::{Component, Project, Value};
-use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::{Issue, analysis_map};
+use crate::params::P;
+use crate::result::{ChannelMeta, Curve, CurveDomain};
+use crate::run::CaseResult;
+use crate::validate::analysis_map;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const P2D_CELL: &str = "echem_p2d_cell";
@@ -56,17 +58,10 @@ pub const DAC_SORBENT: &str = "echem_dac_sorbent";
 /// All electrochemistry / aftertreatment / DAC model-map component kinds.
 pub const KINDS: &[&str] = &[P2D_CELL, FUEL_CELL, CATALYST_BRICK, DAC_SORBENT];
 
-pub const P2D_MODELS: &[&str] = &[
-    "P2D (Doyle–Fuller–Newman)",
-    "SPMe (Single-Particle + Electrolyte)",
-];
+pub const P2D_MODELS: &[&str] = &["P2D (Doyle–Fuller–Newman)", "SPMe (Single-Particle + Electrolyte)"];
 pub const P2D_CHEMISTRIES: &[&str] = &["Graphite / NMC", "Graphite / LFP"];
 pub const FC_TECHS: &[&str] = &["PEMFC", "SOFC", "PEMWE"];
-pub const CAT_MODES: &[&str] = &[
-    "DOC (Oxidation)",
-    "NH3-SCR (deNOx)",
-    "DOC + SCR + DPF Train",
-];
+pub const CAT_MODES: &[&str] = &["DOC (Oxidation)", "NH3-SCR (deNOx)", "DOC + SCR + DPF Train"];
 pub const DAC_ISOTHERMS: &[&str] = &["Toth", "Langmuir"];
 
 pub fn is_echem(kind: &str) -> bool {
@@ -95,29 +90,185 @@ pub fn physics(kind: &str) -> Vec<Physics> {
 /// Model-reference notes for `omp::docs`.
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        P2D_CELL => "Electrochemical-thermal lithium-ion cell study solving either the full 1D Doyle–Fuller–Newman Pseudo-2D (P2D) model or the Single-Particle Model with Electrolyte (SPMe).\n\n\
+        P2D_CELL => {
+            "Electrochemical-thermal lithium-ion cell study solving either the full 1D Doyle–Fuller–Newman Pseudo-2D (P2D) model or the Single-Particle Model with Electrolyte (SPMe).\n\n\
 - Solid phase: implicit radial spherical diffusion inside representative active particles of both electrodes.\n\
 - Electrolyte phase: 1D Bruggeman-scaled salt transport and ionic potential drop across anode, separator, and cathode.\n\
 - Thermal balance: irreversible ohmic + reaction overpotential heating plus reversible entropic heat with lumped convective cooling.\n\
 - Outputs: time histories and curves for cell voltage (V), SOC (-), heat generation (W/m²), overpotential (V), cell temperature (K), and solid lithium conservation error.\n\
-- Runs on its own (standalone study component).",
-        FUEL_CELL => "Zero-dimensional polarization and optional 1D along-channel electrochemical stack study for PEMFC, SOFC, and PEM water electrolyzers (PEMWE).\n\n\
+- Runs on its own (standalone study component)."
+        }
+        FUEL_CELL => {
+            "Zero-dimensional polarization and optional 1D along-channel electrochemical stack study for PEMFC, SOFC, and PEM water electrolyzers (PEMWE).\n\n\
 - Polarization: reversible Nernst potential $E_{\\text{rev}}(T, p)$, Butler–Volmer activation overpotential, Springer (1991) Nafion or Bossel (1992) YSZ ohmic resistance, and limiting-current concentration polarization.\n\
 - Stoichiometry & BoP: Faraday H2/O2/H2O mass flows, thermoneutral heat generation, LHV/HHV stack and net BoP efficiency, and PEMWE specific energy (kWh/kg H2).\n\
 - Outputs: polarization curve V(j), power density P(j), H2 flow (kg/s), stack efficiency, and heat generation across j_min..j_max.\n\
-- Runs on its own (standalone study component).",
-        CATALYST_BRICK => "Exhaust aftertreatment monolith and wall-flow particulate filter study covering Diesel Oxidation Catalysts (DOC), NH3-SCR deNOx bricks, and integrated DOC + SCR + DPF trains.\n\n\
+- Runs on its own (standalone study component)."
+        }
+        CATALYST_BRICK => {
+            "Exhaust aftertreatment monolith and wall-flow particulate filter study covering Diesel Oxidation Catalysts (DOC), NH3-SCR deNOx bricks, and integrated DOC + SCR + DPF trains.\n\n\
 - DOC: Voltz (1973) Langmuir–Hinshelwood CO and hydrocarbon oxidation with washcoat Thiele effectiveness and external film mass transfer.\n\
 - NH3-SCR: standard, fast, and NO2-SCR reactions with Temkin NH3 surface adsorption/desorption storage.\n\
 - Wall-flow DPF: Konstandopoulos & Johnson (1989) Darcy porous-wall, soot-cake, and channel pressure drop.\n\
 - Outputs: inlet-temperature light-off sweep curves for CO conversion, NOx conversion, DPF pressure drop (Pa), and T50 light-off metrics.\n\
-- Runs on its own (standalone study component).",
-        DAC_SORBENT => "Thermal-Swing Adsorption (TSA) Direct Air Capture packed-bed sorbent column study.\n\n\
+- Runs on its own (standalone study component)."
+        }
+        DAC_SORBENT => {
+            "Thermal-Swing Adsorption (TSA) Direct Air Capture packed-bed sorbent column study.\n\n\
 - Equilibria: van 't Hoff temperature-dependent Langmuir or Toth (1971) CO2 adsorption isotherms.\n\
 - Kinetics & transport: Linear Driving Force (LDF) solid uptake coupled implicitly with 1D axial plug-flow mass and exothermic thermal energy balances.\n\
 - Outputs: full adsorption + thermal desorption cycle histories for CO2 loading (mol/kg), bed temperature (K), outlet CO2 (ppm), specific thermal energy (GJ/tCO2), capture fraction, and discrete mass balance error.\n\
-- Runs on its own (standalone study component).",
+- Runs on its own (standalone study component)."
+        }
         _ => "",
+    }
+}
+
+/// Per-attribute help overrides for electrochemistry kinds (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for electrochemistry kinds.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    let n = notes(kind);
+    (!n.is_empty()).then_some(n)
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `echem_p2d_cell`.
+    pub struct P2dCellParams {
+        model: choice("Electrochemical model", "Cell", P2D_MODELS, P2D_MODELS[0])
+            .help("Full coupled 1D P2D porous-electrode model or reduced-order SPMe with 1D electrolyte transport."),
+        chemistry: choice("Electrode chemistry", "Cell", P2D_CHEMISTRIES, P2D_CHEMISTRIES[0])
+            .help("Graphite/NMC (~3.7 V nominal) or Graphite/LFP (~3.25 V flat plateau)."),
+        c_rate: num("Discharge C-rate", "Operating", "C", 1.0)
+            .help("Applied constant-current discharge C-rate relative to usable anode capacity (0.80 * Q_th / 3600 s)."),
+        temp: num("Ambient & initial temperature", "Operating", "K", 298.15)
+            .help("Initial uniform cell temperature and ambient cooling sink temperature [K] (overridden by a wired thermal boundary when not parameter-driven)."),
+        duration: num("Discharge duration", "Operating", "s", 1800.0)
+            .help("Maximum simulated constant-current discharge duration [s]; integration stops earlier if cell voltage reaches v_cutoff."),
+        dt: num("Time step", "Operating", "s", 30.0)
+            .help("Implicit time-integration step size [s] for coupled solid diffusion, electrolyte transport, and thermal balance (must not exceed duration)."),
+        v_cutoff: num("Lower cutoff voltage", "Operating", "V", 2.5)
+            .help("Lower terminal voltage threshold [V] at which the constant-current discharge terminates."),
+        area: num("Active cell area", "Geometry & Thermal", "m²", 0.10)
+            .help("Electrode geometric active area [m²] scaling total cell current and capacity."),
+        h_cool: num("Cooling coefficient h", "Geometry & Thermal", "W/(m²·K)", 15.0)
+            .help("Lumped surface convective heat transfer coefficient h [W/(m²·K)] rejecting cell heat to the ambient temperature (0 = adiabatic)."),
+        r_film: num("Anode SEI film resistance", "Geometry & Thermal", "Ω·m²", 0.0)
+            .help("Area-specific anode solid-electrolyte interphase (SEI) ohmic film resistance [Ω·m²] added to the negative electrode overpotential."),
+        n_cells_x: int("Axial cells per electrode", "Discretization", 8)
+            .help("Number of 1D finite-volume cells across each porous electrode thickness (clamped to 2..64; separator uses max(n_cells_x/2, 2))."),
+        n_radial: int("Radial particle shells", "Discretization", 8)
+            .help("Number of concentric spherical finite-volume shells resolving solid-phase lithium diffusion inside representative active particles (clamped to 2..32)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `echem_fuel_cell`.
+    pub struct FuelCellParams {
+        tech: choice("Technology", "Stack", FC_TECHS, FC_TECHS[0])
+            .help("PEMFC (low-T Nafion fuel cell), SOFC (high-T YSZ ceramic fuel cell), or PEMWE (water electrolyzer)."),
+        n_cells: int("Cells in series", "Stack", 100)
+            .help("Number of electrically series-connected cells in the stack (>= 1), multiplying stack voltage, power, heat rejection, and H2 mass flow."),
+        active_area: num("Active cell area", "Stack", "m²", 0.03)
+            .help("Electrochemically active membrane-electrode area per cell [m²]; total stack current is j * active_area."),
+        temp: num("Operating temperature", "Operating", "K", 353.15)
+            .help("Typical values: ~353 K (PEMFC), ~1023 K (SOFC), ~343 K (PEMWE)."),
+        p_anode: num("Anode pressure", "Operating", "Pa", 200_000.0)
+            .help("Absolute gas supply pressure at the anode [Pa], entering the Nernst reversible voltage calculation."),
+        p_cathode: num("Cathode pressure", "Operating", "Pa", 200_000.0)
+            .help("Absolute gas supply pressure at the cathode [Pa], entering the Nernst reversible voltage and oxygen partial pressure."),
+        water_activity: num("Water activity / steam fraction", "Operating", "-", 1.0)
+            .help("Membrane water activity a_w in (0, 1] for PEMFC/PEMWE or anode steam mole fraction for SOFC."),
+        j_min: num("Sweep start current density", "Polarization Sweep", "A/m²", 100.0)
+            .help("Minimum current density [A/m²] of the polarization sweep (non-negative; sets the near-OCV evaluation point)."),
+        j_max: num("Sweep end current density", "Polarization Sweep", "A/m²", 15_000.0)
+            .help("Maximum current density [A/m²] of the polarization sweep (must exceed j_min and stay strictly below j_lim)."),
+        j_lim: num("Limiting current density", "Polarization Sweep", "A/m²", 22_000.0)
+            .help("Mass-transport limiting current density j_lim [A/m²] governing the logarithmic concentration overpotential -(RT/2F) * ln(1 - j/j_lim)."),
+        n_points: int("Sweep points", "Polarization Sweep", 31)
+            .help("Number of evenly spaced current-density evaluation points from j_min to j_max (clamped to 2..500)."),
+        bop_parasitic: num("BoP parasitic load fraction", "Operating", "-", 0.08)
+            .help("Fraction of gross stack electrical power in [0, 0.95) consumed by balance-of-plant auxiliaries (compressors, pumps, fans) when reporting net BoP efficiency."),
+        run_1d_channel: boolean("Evaluate 1D along-channel profile", "Discretization", false)
+            .help("Also solves a 12-segment equipotential 1D flow channel at mid-sweep current density."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `echem_catalyst_brick`.
+    pub struct CatalystBrickParams {
+        mode: choice("Aftertreatment configuration", "Configuration", CAT_MODES, CAT_MODES[2])
+            .help("Exhaust aftertreatment architecture: single DOC oxidation monolith, single NH3-SCR deNOx monolith, or full series DOC + SCR + DPF train."),
+        include_dpf: boolean("Include downstream wall-flow DPF", "Configuration", true)
+            .when("mode", &["DOC (Oxidation)", "NH3-SCR (deNOx)"])
+            .help("Append a downstream wall-flow Diesel Particulate Filter to compute porous-wall and soot-cake Darcy pressure drop."),
+        length: num("Monolith length", "Geometry", "m", 0.15)
+            .help("Axial length of each honeycomb catalyst monolith brick [m], determining gas residence time and Hagen-Poiseuille pressure drop."),
+        frontal_area: num("Monolith frontal area", "Geometry", "m²", 0.015)
+            .help("Total cross-sectional frontal area of the monolith brick [m²], setting channel gas velocity and space velocity."),
+        mass_flow: num("Exhaust mass flow rate", "Inlet Stream", "kg/s", 0.08)
+            .help("Exhaust gas mass flow rate through the aftertreatment train [kg/s]."),
+        t_min: num("Light-off sweep T_min", "Light-Off Sweep", "K", 380.0)
+            .help("Lowest inlet exhaust gas temperature [K] in the light-off conversion sweep."),
+        t_max: num("Light-off sweep T_max", "Light-Off Sweep", "K", 760.0)
+            .help("Highest inlet exhaust gas temperature [K] in the light-off conversion sweep (must exceed t_min)."),
+        n_temps: int("Sweep temperature points", "Light-Off Sweep", 20)
+            .help("Number of evenly spaced inlet temperatures evaluated between t_min and t_max (clamped to 2..200)."),
+        y_co_ppm: num("Inlet CO concentration", "Inlet Stream", "ppm", 1500.0)
+            .help("Inlet exhaust carbon monoxide dry mole fraction [ppm] oxidized over the DOC."),
+        y_no_ppm: num("Inlet NO concentration", "Inlet Stream", "ppm", 400.0)
+            .when("mode", &["NH3-SCR (deNOx)", "DOC + SCR + DPF Train"])
+            .help("Inlet exhaust nitric oxide (NO) mole fraction [ppm] entering the SCR catalyst."),
+        y_no2_ppm: num("Inlet NO2 concentration", "Inlet Stream", "ppm", 50.0)
+            .when("mode", &["NH3-SCR (deNOx)", "DOC + SCR + DPF Train"])
+            .help("Inlet exhaust nitrogen dioxide (NO2) mole fraction [ppm]; an equimolar NO/NO2 mix promotes the fast-SCR pathway."),
+        y_nh3_ppm: num("Inlet NH3 dosing (SCR)", "Inlet Stream", "ppm", 450.0)
+            .when("mode", &["NH3-SCR (deNOx)", "DOC + SCR + DPF Train"])
+            .help("Ammonia reductant (NH3) mole fraction [ppm] dosed upstream of the SCR brick (typically matched to total NOx)."),
+        initial_soot: num("DPF soot loading", "DPF", "kg", 0.010)
+            .when("include_dpf", &["true"])
+            .help("Accumulated particulate soot mass [kg] inside the wall-flow DPF channels, setting soot-cake thickness and filtration backpressure."),
+        n_cells: int("Axial monolith cells", "Discretization", 12)
+            .help("Number of 1D axial plug-flow cells per catalyst monolith brick (clamped to 4..64)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `echem_dac_sorbent`.
+    pub struct DacSorbentParams {
+        isotherm: choice("Adsorption isotherm", "Sorbent", DAC_ISOTHERMS, DAC_ISOTHERMS[0])
+            .help("Toth (1971) heterogeneous solid-amine isotherm or classical Langmuir isotherm."),
+        q_max: num("Saturation capacity q_max", "Sorbent", "mol/kg", 3.2)
+            .help("Maximum equilibrium CO2 adsorption capacity q_max per unit sorbent mass [mol/kg] (typically 1.5-4.0 mol/kg for solid-amine sorbents)."),
+        dh_ads: num("Adsorption enthalpy ΔH_ads", "Sorbent", "J/mol", -62_000.0)
+            .help("Negative for exothermic CO2 adsorption."),
+        length: num("Bed length", "Bed Geometry", "m", 0.25)
+            .help("Axial packed-bed column length along the air flow direction [m]."),
+        area: num("Bed cross-section area", "Bed Geometry", "m²", 1.0)
+            .help("Frontal cross-sectional area of the sorbent bed [m²], scaling total sorbent mass and CO2 throughput."),
+        voidage: num("Bed voidage ε", "Bed Geometry", "-", 0.42)
+            .help("Inter-particle gas void fraction epsilon in (0.05, 0.95) [-]; solid volume fraction is (1 - epsilon)."),
+        n_cells: int("Axial cells", "Discretization", 20)
+            .help("Number of 1D axial finite-volume cells resolving the CO2 concentration and thermal fronts along the bed (clamped to 4..128)."),
+        y_co2_ppm: num("Feed air CO2 concentration", "TSA Cycle", "ppm", 420.0)
+            .help("Ambient feed-air CO2 mole fraction [ppm] during the adsorption step (~420 ppm for outdoor air)."),
+        t_ads: num("Adsorption temperature", "TSA Cycle", "K", 298.15)
+            .help("Feed-air and initial bed temperature [K] during the CO2 adsorption phase."),
+        t_des: num("Desorption temperature", "TSA Cycle", "K", 373.15)
+            .help("Heated regeneration temperature [K] during thermal-swing desorption (must exceed t_ads; typically 353-393 K for amine sorbents)."),
+        t_ads_dur: num("Adsorption phase duration", "TSA Cycle", "s", 600.0)
+            .help("Duration [s] of the ambient-air CO2 capture adsorption phase."),
+        t_des_dur: num("Desorption phase duration", "TSA Cycle", "s", 600.0)
+            .help("Duration [s] of the heated sorbent regeneration and CO2 desorption phase."),
+        dt: num("Time step", "TSA Cycle", "s", 10.0)
+            .help("Implicit finite-volume time step [s] used throughout the adsorption and desorption cycle."),
+        u_ads: num("Adsorption superficial velocity", "TSA Cycle", "m/s", 0.25)
+            .help("Superficial feed-air velocity [m/s] (volumetric flow divided by bed frontal area) during adsorption."),
+        u_purge: num("Desorption purge velocity", "TSA Cycle", "m/s", 0.05)
+            .help("Superficial sweep/purge gas velocity [m/s] carrying desorbed CO2 out of the heated bed during regeneration."),
     }
 }
 
@@ -137,32 +288,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("elec", Domain::Electric, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("model", "Electrochemical model", "Cell", P2D_MODELS, P2D_MODELS[0])
-                    .help("Full coupled 1D P2D porous-electrode model or reduced-order SPMe with 1D electrolyte transport."),
-                choice("chemistry", "Electrode chemistry", "Cell", P2D_CHEMISTRIES, P2D_CHEMISTRIES[0])
-                    .help("Graphite/NMC (~3.7 V nominal) or Graphite/LFP (~3.25 V flat plateau)."),
-                num("c_rate", "Discharge C-rate", "Operating", "C", 1.0)
-                    .help("Applied constant-current discharge C-rate relative to usable anode capacity (0.80 * Q_th / 3600 s)."),
-                num("temp", "Ambient & initial temperature", "Operating", "K", 298.15)
-                    .help("Initial uniform cell temperature and ambient cooling sink temperature [K] (overridden by a wired thermal boundary when not parameter-driven)."),
-                num("duration", "Discharge duration", "Operating", "s", 1800.0)
-                    .help("Maximum simulated constant-current discharge duration [s]; integration stops earlier if cell voltage reaches v_cutoff."),
-                num("dt", "Time step", "Operating", "s", 30.0)
-                    .help("Implicit time-integration step size [s] for coupled solid diffusion, electrolyte transport, and thermal balance (must not exceed duration)."),
-                num("v_cutoff", "Lower cutoff voltage", "Operating", "V", 2.5)
-                    .help("Lower terminal voltage threshold [V] at which the constant-current discharge terminates."),
-                num("area", "Active cell area", "Geometry & Thermal", "m²", 0.10)
-                    .help("Electrode geometric active area [m²] scaling total cell current and capacity."),
-                num("h_cool", "Cooling coefficient h", "Geometry & Thermal", "W/(m²·K)", 15.0)
-                    .help("Lumped surface convective heat transfer coefficient h [W/(m²·K)] rejecting cell heat to the ambient temperature (0 = adiabatic)."),
-                num("r_film", "Anode SEI film resistance", "Geometry & Thermal", "Ω·m²", 0.0)
-                    .help("Area-specific anode solid-electrolyte interphase (SEI) ohmic film resistance [Ω·m²] added to the negative electrode overpotential."),
-                int("n_cells_x", "Axial cells per electrode", "Discretization", 8)
-                    .help("Number of 1D finite-volume cells across each porous electrode thickness (clamped to 2..64; separator uses max(n_cells_x/2, 2))."),
-                int("n_radial", "Radial particle shells", "Discretization", 8)
-                    .help("Number of concentric spherical finite-volume shells resolving solid-phase lithium diffusion inside representative active particles (clamped to 2..32)."),
-            ],
+            params: P2dCellParams::param_defs(),
         },
         CompDef {
             kind: FUEL_CELL,
@@ -178,34 +304,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("gas", Domain::Gas, false, Side::Top),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("tech", "Technology", "Stack", FC_TECHS, FC_TECHS[0])
-                    .help("PEMFC (low-T Nafion fuel cell), SOFC (high-T YSZ ceramic fuel cell), or PEMWE (water electrolyzer)."),
-                int("n_cells", "Cells in series", "Stack", 100)
-                    .help("Number of electrically series-connected cells in the stack (>= 1), multiplying stack voltage, power, heat rejection, and H2 mass flow."),
-                num("active_area", "Active cell area", "Stack", "m²", 0.03)
-                    .help("Electrochemically active membrane-electrode area per cell [m²]; total stack current is j * active_area."),
-                num("temp", "Operating temperature", "Operating", "K", 353.15)
-                    .help("Typical values: ~353 K (PEMFC), ~1023 K (SOFC), ~343 K (PEMWE)."),
-                num("p_anode", "Anode pressure", "Operating", "Pa", 200_000.0)
-                    .help("Absolute gas supply pressure at the anode [Pa], entering the Nernst reversible voltage calculation."),
-                num("p_cathode", "Cathode pressure", "Operating", "Pa", 200_000.0)
-                    .help("Absolute gas supply pressure at the cathode [Pa], entering the Nernst reversible voltage and oxygen partial pressure."),
-                num("water_activity", "Water activity / steam fraction", "Operating", "-", 1.0)
-                    .help("Membrane water activity a_w in (0, 1] for PEMFC/PEMWE or anode steam mole fraction for SOFC."),
-                num("j_min", "Sweep start current density", "Polarization Sweep", "A/m²", 100.0)
-                    .help("Minimum current density [A/m²] of the polarization sweep (non-negative; sets the near-OCV evaluation point)."),
-                num("j_max", "Sweep end current density", "Polarization Sweep", "A/m²", 15_000.0)
-                    .help("Maximum current density [A/m²] of the polarization sweep (must exceed j_min and stay strictly below j_lim)."),
-                num("j_lim", "Limiting current density", "Polarization Sweep", "A/m²", 22_000.0)
-                    .help("Mass-transport limiting current density j_lim [A/m²] governing the logarithmic concentration overpotential -(RT/2F) * ln(1 - j/j_lim)."),
-                int("n_points", "Sweep points", "Polarization Sweep", 31)
-                    .help("Number of evenly spaced current-density evaluation points from j_min to j_max (clamped to 2..500)."),
-                num("bop_parasitic", "BoP parasitic load fraction", "Operating", "-", 0.08)
-                    .help("Fraction of gross stack electrical power in [0, 0.95) consumed by balance-of-plant auxiliaries (compressors, pumps, fans) when reporting net BoP efficiency."),
-                boolean("run_1d_channel", "Evaluate 1D along-channel profile", "Discretization", false)
-                    .help("Also solves a 12-segment equipotential 1D flow channel at mid-sweep current density."),
-            ],
+            params: FuelCellParams::param_defs(),
         },
         CompDef {
             kind: CATALYST_BRICK,
@@ -220,41 +319,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("gas", Domain::Gas, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("mode", "Aftertreatment configuration", "Configuration", CAT_MODES, CAT_MODES[2])
-                    .help("Exhaust aftertreatment architecture: single DOC oxidation monolith, single NH3-SCR deNOx monolith, or full series DOC + SCR + DPF train."),
-                boolean("include_dpf", "Include downstream wall-flow DPF", "Configuration", true)
-                    .when("mode", &["DOC (Oxidation)", "NH3-SCR (deNOx)"])
-                    .help("Append a downstream wall-flow Diesel Particulate Filter to compute porous-wall and soot-cake Darcy pressure drop."),
-                num("length", "Monolith length", "Geometry", "m", 0.15)
-                    .help("Axial length of each honeycomb catalyst monolith brick [m], determining gas residence time and Hagen-Poiseuille pressure drop."),
-                num("frontal_area", "Monolith frontal area", "Geometry", "m²", 0.015)
-                    .help("Total cross-sectional frontal area of the monolith brick [m²], setting channel gas velocity and space velocity."),
-                num("mass_flow", "Exhaust mass flow rate", "Inlet Stream", "kg/s", 0.08)
-                    .help("Exhaust gas mass flow rate through the aftertreatment train [kg/s]."),
-                num("t_min", "Light-off sweep T_min", "Light-Off Sweep", "K", 380.0)
-                    .help("Lowest inlet exhaust gas temperature [K] in the light-off conversion sweep."),
-                num("t_max", "Light-off sweep T_max", "Light-Off Sweep", "K", 760.0)
-                    .help("Highest inlet exhaust gas temperature [K] in the light-off conversion sweep (must exceed t_min)."),
-                int("n_temps", "Sweep temperature points", "Light-Off Sweep", 20)
-                    .help("Number of evenly spaced inlet temperatures evaluated between t_min and t_max (clamped to 2..200)."),
-                num("y_co_ppm", "Inlet CO concentration", "Inlet Stream", "ppm", 1500.0)
-                    .help("Inlet exhaust carbon monoxide dry mole fraction [ppm] oxidized over the DOC."),
-                num("y_no_ppm", "Inlet NO concentration", "Inlet Stream", "ppm", 400.0)
-                    .when("mode", &["NH3-SCR (deNOx)", "DOC + SCR + DPF Train"])
-                    .help("Inlet exhaust nitric oxide (NO) mole fraction [ppm] entering the SCR catalyst."),
-                num("y_no2_ppm", "Inlet NO2 concentration", "Inlet Stream", "ppm", 50.0)
-                    .when("mode", &["NH3-SCR (deNOx)", "DOC + SCR + DPF Train"])
-                    .help("Inlet exhaust nitrogen dioxide (NO2) mole fraction [ppm]; an equimolar NO/NO2 mix promotes the fast-SCR pathway."),
-                num("y_nh3_ppm", "Inlet NH3 dosing (SCR)", "Inlet Stream", "ppm", 450.0)
-                    .when("mode", &["NH3-SCR (deNOx)", "DOC + SCR + DPF Train"])
-                    .help("Ammonia reductant (NH3) mole fraction [ppm] dosed upstream of the SCR brick (typically matched to total NOx)."),
-                num("initial_soot", "DPF soot loading", "DPF", "kg", 0.010)
-                    .when("include_dpf", &["true"])
-                    .help("Accumulated particulate soot mass [kg] inside the wall-flow DPF channels, setting soot-cake thickness and filtration backpressure."),
-                int("n_cells", "Axial monolith cells", "Discretization", 12)
-                    .help("Number of 1D axial plug-flow cells per catalyst monolith brick (clamped to 4..64)."),
-            ],
+            params: CatalystBrickParams::param_defs(),
         },
         CompDef {
             kind: DAC_SORBENT,
@@ -269,38 +334,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("gas", Domain::Gas, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("isotherm", "Adsorption isotherm", "Sorbent", DAC_ISOTHERMS, DAC_ISOTHERMS[0])
-                    .help("Toth (1971) heterogeneous solid-amine isotherm or classical Langmuir isotherm."),
-                num("q_max", "Saturation capacity q_max", "Sorbent", "mol/kg", 3.2)
-                    .help("Maximum equilibrium CO2 adsorption capacity q_max per unit sorbent mass [mol/kg] (typically 1.5-4.0 mol/kg for solid-amine sorbents)."),
-                num("dh_ads", "Adsorption enthalpy ΔH_ads", "Sorbent", "J/mol", -62_000.0)
-                    .help("Negative for exothermic CO2 adsorption."),
-                num("length", "Bed length", "Bed Geometry", "m", 0.25)
-                    .help("Axial packed-bed column length along the air flow direction [m]."),
-                num("area", "Bed cross-section area", "Bed Geometry", "m²", 1.0)
-                    .help("Frontal cross-sectional area of the sorbent bed [m²], scaling total sorbent mass and CO2 throughput."),
-                num("voidage", "Bed voidage ε", "Bed Geometry", "-", 0.42)
-                    .help("Inter-particle gas void fraction epsilon in (0.05, 0.95) [-]; solid volume fraction is (1 - epsilon)."),
-                int("n_cells", "Axial cells", "Discretization", 20)
-                    .help("Number of 1D axial finite-volume cells resolving the CO2 concentration and thermal fronts along the bed (clamped to 4..128)."),
-                num("y_co2_ppm", "Feed air CO2 concentration", "TSA Cycle", "ppm", 420.0)
-                    .help("Ambient feed-air CO2 mole fraction [ppm] during the adsorption step (~420 ppm for outdoor air)."),
-                num("t_ads", "Adsorption temperature", "TSA Cycle", "K", 298.15)
-                    .help("Feed-air and initial bed temperature [K] during the CO2 adsorption phase."),
-                num("t_des", "Desorption temperature", "TSA Cycle", "K", 373.15)
-                    .help("Heated regeneration temperature [K] during thermal-swing desorption (must exceed t_ads; typically 353-393 K for amine sorbents)."),
-                num("t_ads_dur", "Adsorption phase duration", "TSA Cycle", "s", 600.0)
-                    .help("Duration [s] of the ambient-air CO2 capture adsorption phase."),
-                num("t_des_dur", "Desorption phase duration", "TSA Cycle", "s", 600.0)
-                    .help("Duration [s] of the heated sorbent regeneration and CO2 desorption phase."),
-                num("dt", "Time step", "TSA Cycle", "s", 10.0)
-                    .help("Implicit finite-volume time step [s] used throughout the adsorption and desorption cycle."),
-                num("u_ads", "Adsorption superficial velocity", "TSA Cycle", "m/s", 0.25)
-                    .help("Superficial feed-air velocity [m/s] (volumetric flow divided by bed frontal area) during adsorption."),
-                num("u_purge", "Desorption purge velocity", "TSA Cycle", "m/s", 0.05)
-                    .help("Superficial sweep/purge gas velocity [m/s] carrying desorbed CO2 out of the heated bed during regeneration."),
-            ],
+            params: DacSorbentParams::param_defs(),
         },
     ]
 }
@@ -308,10 +342,7 @@ pub fn defs() -> Vec<CompDef> {
 // ------------------------------------------------------------------------------------ param helpers
 
 fn local_default(kind: &str, key: &str) -> Option<Value> {
-    defs()
-        .into_iter()
-        .find(|d| d.kind == kind)
-        .and_then(|d| d.param(key).map(|p| p.default.clone()))
+    defs().into_iter().find(|d| d.kind == kind).and_then(|d| d.param(key).map(|p| p.default.clone()))
 }
 
 fn p_num(p: &P<'_>, key: &str) -> Result<f64, String> {
@@ -329,31 +360,9 @@ fn p_int(p: &P<'_>, key: &str) -> Result<i32, String> {
     Ok(p_num(p, key)?.round() as i32)
 }
 
-fn p_bool(p: &P<'_>, key: &str) -> bool {
-    if p.comp.params.contains_key(key) {
-        return p.boolean(key);
-    }
-    matches!(local_default(&p.comp.kind, key), Some(Value::Bool(true)))
-}
-
-fn p_choice(p: &P<'_>, key: &str) -> String {
-    if p.comp.params.contains_key(key) {
-        return p.choice(key);
-    }
-    local_default(&p.comp.kind, key)
-        .map(|v| v.display())
-        .unwrap_or_default()
-}
-
 // ------------------------------------------------------------------------------------ validation
 
-fn warn_unaccepted_imports(
-    project: &Project,
-    comp_id: u32,
-    iface: &str,
-    accepted: &[&str],
-    out: &mut Vec<Issue>,
-) {
+fn warn_unaccepted_imports(project: &Project, comp_id: u32, iface: &str, accepted: &[&str], out: &mut Vec<Issue>) {
     let mut seen = std::collections::HashSet::new();
     for other in analysis_map::connected_subgraph(project, comp_id, iface) {
         if !accepted.contains(&other.kind.as_str()) && seen.insert(other.id) {
@@ -438,13 +447,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                     &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
                     out,
                 );
-                warn_unaccepted_imports(
-                    project,
-                    c.id,
-                    "gas",
-                    &["gas_ambient", "gas_volume", "gas_source"],
-                    out,
-                );
+                warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_source"], out);
                 for k in ["active_area", "temp", "p_anode", "p_cathode", "j_lim"] {
                     check_pos(out, k);
                 }
@@ -475,20 +478,8 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 }
             }
             CATALYST_BRICK => {
-                warn_unaccepted_imports(
-                    project,
-                    c.id,
-                    "thermal",
-                    &["th_temperature", "temperature_bc"],
-                    out,
-                );
-                warn_unaccepted_imports(
-                    project,
-                    c.id,
-                    "gas",
-                    &["gas_ambient", "gas_volume", "gas_combustor"],
-                    out,
-                );
+                warn_unaccepted_imports(project, c.id, "thermal", &["th_temperature", "temperature_bc"], out);
+                warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_combustor"], out);
                 for k in ["length", "frontal_area", "mass_flow", "t_min", "t_max"] {
                     check_pos(out, k);
                 }
@@ -515,16 +506,19 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                     &["th_temperature", "temperature_bc", "th_convection", "convection_bc"],
                     out,
                 );
-                warn_unaccepted_imports(
-                    project,
-                    c.id,
-                    "gas",
-                    &["gas_ambient", "gas_volume"],
-                    out,
-                );
+                warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume"], out);
                 for k in [
-                    "q_max", "length", "area", "y_co2_ppm", "t_ads", "t_des", "t_ads_dur",
-                    "t_des_dur", "dt", "u_ads", "u_purge",
+                    "q_max",
+                    "length",
+                    "area",
+                    "y_co2_ppm",
+                    "t_ads",
+                    "t_des",
+                    "t_ads_dur",
+                    "t_des_dur",
+                    "dt",
+                    "u_ads",
+                    "u_purge",
                 ] {
                     check_pos(out, k);
                 }
@@ -571,11 +565,8 @@ fn push_series(res: &mut CaseResult, comp: &str, name: &str, unit: &str, t: &[f6
     if res.time.is_empty() {
         res.time = t.to_vec();
     }
-    let data = if res.time.len() == t.len() {
-        y.to_vec()
-    } else {
-        res.time.iter().map(|&tt| interp(t, y, tt)).collect()
-    };
+    let data =
+        if res.time.len() == t.len() { y.to_vec() } else { res.time.iter().map(|&tt| interp(t, y, tt)).collect() };
     res.channels.push(ChannelMeta { comp: comp.into(), name: name.into(), unit: unit.into() });
     res.data.push(data);
 }
@@ -633,16 +624,17 @@ fn run_p2d_cell(
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let is_spme = p_choice(p, "model").starts_with("SPMe");
-    let is_lfp = p_choice(p, "chemistry").contains("LFP");
-    let c_rate = p_num(p, "c_rate")?;
-    let mut temp = p_num(p, "temp")?;
-    let duration = p_num(p, "duration")?;
-    let dt = p_num(p, "dt")?;
-    let v_cutoff = p_num(p, "v_cutoff")?;
-    let area = p_num(p, "area")?;
-    let mut h_cool = p_num(p, "h_cool")?;
-    let r_film = p_num(p, "r_film")?;
+    let cp = P2dCellParams::try_read(p)?;
+    let is_spme = cp.model.starts_with("SPMe");
+    let is_lfp = cp.chemistry.contains("LFP");
+    let c_rate = cp.c_rate;
+    let mut temp = cp.temp;
+    let duration = cp.duration;
+    let dt = cp.dt;
+    let v_cutoff = cp.v_cutoff;
+    let area = cp.area;
+    let mut h_cool = cp.h_cool;
+    let r_film = cp.r_film;
 
     // Extract ambient temperature & convective cooling from wired thermal boundary (respecting Value::Param)
     let th_bcs = analysis_map::connected_by_kinds(
@@ -665,14 +657,10 @@ fn run_p2d_cell(
             h_cool = hv;
         }
     }
-    let nx = p_int(p, "n_cells_x")?.clamp(2, 64) as usize;
-    let nr = p_int(p, "n_radial")?.clamp(2, 32) as usize;
+    let nx = cp.n_cells_x.clamp(2, 64) as usize;
+    let nr = cp.n_radial.clamp(2, 32) as usize;
 
-    let mut params = if is_lfp {
-        LiIonCellParams::lfp_graphite()
-    } else {
-        LiIonCellParams::nmc_graphite()
-    };
+    let mut params = if is_lfp { LiIonCellParams::lfp_graphite() } else { LiIonCellParams::nmc_graphite() };
     params.n_n = nx;
     params.n_s = (nx / 2).max(2);
     params.n_p = nx;
@@ -705,7 +693,7 @@ fn run_p2d_cell(
         let mut solver = SpmeBatterySolver::new(params.clone());
         for k in 0..n_steps {
             if cancel.load(Ordering::Relaxed) {
-                return Err(crate::run::STOPPED.into());
+                return Err(STOPPED.into());
             }
             let out = solver.step(i_app, dt);
             if k == 0 {
@@ -731,7 +719,7 @@ fn run_p2d_cell(
         let mut solver = P2dBatterySolver::new(params.clone());
         for k in 0..n_steps {
             if cancel.load(Ordering::Relaxed) {
-                return Err(crate::run::STOPPED.into());
+                return Err(STOPPED.into());
             }
             let out = solver.step(i_app, dt)?;
             if k == 0 {
@@ -793,26 +781,23 @@ fn run_p2d_cell(
     Ok(())
 }
 
-fn run_fuel_cell(
-    p: &P<'_>,
-    res: &mut CaseResult,
-    log: &mut dyn FnMut(String),
-) -> Result<(), String> {
+fn run_fuel_cell(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let tech_str = p_choice(p, "tech");
+    let fp = FuelCellParams::try_read(p)?;
+    let tech_str = fp.tech;
     let mut cfg = match tech_str.as_str() {
         "SOFC" => FuelCellConfig::sofc_default(),
         "PEMWE" => FuelCellConfig::pemwe_default(),
         _ => FuelCellConfig::pemfc_default(),
     };
-    cfg.n_cells = p_int(p, "n_cells")?.max(1) as usize;
-    cfg.active_area_m2 = p_num(p, "active_area")?;
-    cfg.temp_k = p_num(p, "temp")?;
-    cfg.p_anode_pa = p_num(p, "p_anode")?;
-    cfg.p_cathode_pa = p_num(p, "p_cathode")?;
-    cfg.water_activity = p_num(p, "water_activity")?;
-    cfg.j_lim_a_m2 = p_num(p, "j_lim")?;
-    cfg.bop_parasitic_frac = p_num(p, "bop_parasitic")?;
+    cfg.n_cells = fp.n_cells.max(1) as usize;
+    cfg.active_area_m2 = fp.active_area;
+    cfg.temp_k = fp.temp;
+    cfg.p_anode_pa = fp.p_anode;
+    cfg.p_cathode_pa = fp.p_cathode;
+    cfg.water_activity = fp.water_activity;
+    cfg.j_lim_a_m2 = fp.j_lim;
+    cfg.bop_parasitic_frac = fp.bop_parasitic;
 
     // Extract operating temperature from wired thermal boundary (respecting Value::Param)
     if !analysis_map::is_param_driven(p.comp, "temp") {
@@ -822,22 +807,15 @@ fn run_fuel_cell(
             &["thermal"],
             &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
         );
-        if let Some(tv) = th_bcs
-            .iter()
-            .find_map(|bc| analysis_map::eval_comp_temp(p.project, p.case, bc))
-        {
+        if let Some(tv) = th_bcs.iter().find_map(|bc| analysis_map::eval_comp_temp(p.project, p.case, bc)) {
             cfg.temp_k = tv;
         }
     }
 
     // Extract anode / cathode supply pressure from wired gas components (respecting Value::Param).
     // Name-matched gas sources take priority; generic wired sources fill any remaining non-param-driven side.
-    let gas_bcs = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["gas"],
-        &["gas_ambient", "gas_volume", "gas_source"],
-    );
+    let gas_bcs =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["gas"], &["gas_ambient", "gas_volume", "gas_source"]);
     let mut anode_named = false;
     let mut cathode_named = false;
     let mut generic_p: Option<f64> = None;
@@ -875,14 +853,12 @@ fn run_fuel_cell(
         }
     }
 
-    let j_min = p_num(p, "j_min")?;
-    let j_max = p_num(p, "j_max")?;
-    let n_pts = p_int(p, "n_points")?.clamp(2, 500) as usize;
-    let run_1d = p_bool(p, "run_1d_channel");
+    let j_min = fp.j_min;
+    let j_max = fp.j_max;
+    let n_pts = fp.n_points.clamp(2, 500) as usize;
+    let run_1d = fp.run_1d_channel;
 
-    let js: Vec<f64> = (0..n_pts)
-        .map(|i| j_min + (j_max - j_min) * (i as f64) / ((n_pts - 1) as f64))
-        .collect();
+    let js: Vec<f64> = (0..n_pts).map(|i| j_min + (j_max - j_min) * (i as f64) / ((n_pts - 1) as f64)).collect();
     let solver = FuelCellSolver::new(cfg.clone());
     let pts = solver.polarization_curve(&js);
 
@@ -902,18 +878,23 @@ fn run_fuel_cell(
         let ch = FuelCellChannel1d::new(cfg.clone(), 12);
         let j_mid = 0.5 * (j_min + j_max);
         let ch_res = ch.solve_at_mean_current(j_mid);
-        push_curve(res, comp, "1D local current density", "axial position x/L", "-", "A/m^2", ch_res.x_norm, ch_res.local_j_a_m2);
+        push_curve(
+            res,
+            comp,
+            "1D local current density",
+            "axial position x/L",
+            "-",
+            "A/m^2",
+            ch_res.x_norm,
+            ch_res.local_j_a_m2,
+        );
         push_metric(res, comp, "1D equipotential cell voltage", ch_res.cell_voltage_v, "V");
     }
 
     let e_nernst = solver.nernst_voltage();
     let (sigma_m, _) = solver.electrolyte_conductivity();
-    let (peak_idx, peak_p_dens) = p_dens
-        .iter()
-        .copied()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap_or((0, 0.0));
+    let (peak_idx, peak_p_dens) =
+        p_dens.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0, 0.0));
     let rated = &pts[pts.len() / 2];
 
     push_metric(res, comp, "Nernst reversible voltage", e_nernst, "V");
@@ -959,19 +940,17 @@ fn run_catalyst_brick(
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let mode = p_choice(p, "mode");
+    let cp = CatalystBrickParams::try_read(p)?;
+    let mode = cp.mode;
     let use_doc = mode.starts_with("DOC");
     let use_scr = mode.contains("SCR");
-    let use_dpf = mode.contains("DPF") || p_bool(p, "include_dpf");
+    let use_dpf = mode.contains("DPF") || cp.include_dpf;
 
-    let geom = MonolithGeometry {
-        length_m: p_num(p, "length")?,
-        frontal_area_m2: p_num(p, "frontal_area")?,
-        ..MonolithGeometry::default()
-    };
-    let mass_flow = p_num(p, "mass_flow")?;
-    let mut t_min = p_num(p, "t_min")?;
-    let mut t_max = p_num(p, "t_max")?;
+    let geom =
+        MonolithGeometry { length_m: cp.length, frontal_area_m2: cp.frontal_area, ..MonolithGeometry::default() };
+    let mass_flow = cp.mass_flow;
+    let mut t_min = cp.t_min;
+    let mut t_max = cp.t_max;
 
     // Extract sweep bounds from wired gas/thermal boundaries (respecting Value::Param)
     let wired_t_min = (!analysis_map::is_param_driven(p.comp, "t_min"))
@@ -988,14 +967,9 @@ fn run_catalyst_brick(
         .flatten();
     let wired_t_max = (!analysis_map::is_param_driven(p.comp, "t_max"))
         .then(|| {
-            analysis_map::connected_by_kinds(
-                p.project,
-                p.comp.id,
-                &["thermal"],
-                &["th_temperature", "temperature_bc"],
-            )
-            .iter()
-            .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+            analysis_map::connected_by_kinds(p.project, p.comp.id, &["thermal"], &["th_temperature", "temperature_bc"])
+                .iter()
+                .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
         })
         .flatten();
     match (wired_t_min, wired_t_max) {
@@ -1011,13 +985,13 @@ fn run_catalyst_brick(
         }
         _ => {}
     }
-    let n_temps = p_int(p, "n_temps")?.clamp(2, 200) as usize;
-    let y_co = p_num(p, "y_co_ppm")? * 1.0e-6;
-    let y_no = p_num(p, "y_no_ppm")? * 1.0e-6;
-    let y_no2 = p_num(p, "y_no2_ppm")? * 1.0e-6;
-    let y_nh3 = p_num(p, "y_nh3_ppm")? * 1.0e-6;
-    let initial_soot = p_num(p, "initial_soot")?;
-    let n_cells = p_int(p, "n_cells")?.clamp(4, 64) as usize;
+    let n_temps = cp.n_temps.clamp(2, 200) as usize;
+    let y_co = cp.y_co_ppm * 1.0e-6;
+    let y_no = cp.y_no_ppm * 1.0e-6;
+    let y_no2 = cp.y_no2_ppm * 1.0e-6;
+    let y_nh3 = cp.y_nh3_ppm * 1.0e-6;
+    let initial_soot = cp.initial_soot;
+    let n_cells = cp.n_cells.clamp(4, 64) as usize;
 
     let mut temps = Vec::with_capacity(n_temps);
     let mut co_conv = Vec::with_capacity(n_temps);
@@ -1032,7 +1006,7 @@ fn run_catalyst_brick(
 
     for k in 0..n_temps {
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.into());
+            return Err(STOPPED.into());
         }
         let tk = t_min + (t_max - t_min) * (k as f64) / ((n_temps - 1) as f64);
         let inlet = ExhaustGas {
@@ -1041,7 +1015,13 @@ fn run_catalyst_brick(
             y_co,
             y_no,
             y_no2,
-            y_nh3: if use_doc && use_scr { 0.0 } else if use_scr { y_nh3 } else { 0.0 },
+            y_nh3: if use_doc && use_scr {
+                0.0
+            } else if use_scr {
+                y_nh3
+            } else {
+                0.0
+            },
             ..ExhaustGas::default()
         };
 
@@ -1063,7 +1043,8 @@ fn run_catalyst_brick(
         if use_scr {
             let mut scr_in = stream;
             scr_in.y_nh3 = y_nh3;
-            let mut scr = CatalystBrick::new(geom.clone(), CatalystKind::Scr(ScrKinetics::default()), n_cells, scr_in.temp_k);
+            let mut scr =
+                CatalystBrick::new(geom.clone(), CatalystKind::Scr(ScrKinetics::default()), n_cells, scr_in.temp_k);
             let mut last = scr.step(scr_in, 2.0);
             for _ in 0..24 {
                 last = scr.step(scr_in, 2.0);
@@ -1127,44 +1108,33 @@ fn run_catalyst_brick(
     Ok(())
 }
 
-fn run_dac_sorbent(
-    p: &P<'_>,
-    res: &mut CaseResult,
-    log: &mut dyn FnMut(String),
-) -> Result<(), String> {
+fn run_dac_sorbent(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let iso_str = p_choice(p, "isotherm");
+    let dp = DacSorbentParams::try_read(p)?;
+    let iso_str = dp.isotherm;
     let mut sorbent = SorbentMaterial::amine_silica();
-    sorbent.isotherm = if iso_str == "Langmuir" {
-        IsothermModel::Langmuir
-    } else {
-        IsothermModel::Toth
-    };
-    sorbent.q_max_mol_kg = p_num(p, "q_max")?;
-    sorbent.dh_ads_j_mol = p_num(p, "dh_ads")?;
+    sorbent.isotherm = if iso_str == "Langmuir" { IsothermModel::Langmuir } else { IsothermModel::Toth };
+    sorbent.q_max_mol_kg = dp.q_max;
+    sorbent.dh_ads_j_mol = dp.dh_ads;
 
     let cfg = DacBedConfig {
-        length_m: p_num(p, "length")?,
-        area_m2: p_num(p, "area")?,
-        bed_voidage: p_num(p, "voidage")?,
-        n_cells: p_int(p, "n_cells")?.clamp(4, 128) as usize,
+        length_m: dp.length,
+        area_m2: dp.area,
+        bed_voidage: dp.voidage,
+        n_cells: dp.n_cells.clamp(4, 128) as usize,
         ..DacBedConfig::default()
     };
 
-    let y_co2 = p_num(p, "y_co2_ppm")? * 1.0e-6;
-    let mut t_ads = p_num(p, "t_ads")?;
-    let mut t_des = p_num(p, "t_des")?;
+    let y_co2 = dp.y_co2_ppm * 1.0e-6;
+    let mut t_ads = dp.t_ads;
+    let mut t_des = dp.t_des;
 
     // Extract adsorption ambient temperature from wired gas supply and desorption T from wired thermal source
     if !analysis_map::is_param_driven(p.comp, "t_ads")
-        && let Some(t_g) = analysis_map::connected_by_kinds(
-            p.project,
-            p.comp.id,
-            &["gas"],
-            &["gas_ambient", "gas_volume"],
-        )
-        .iter()
-        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        && let Some(t_g) =
+            analysis_map::connected_by_kinds(p.project, p.comp.id, &["gas"], &["gas_ambient", "gas_volume"])
+                .iter()
+                .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
         && t_g < t_des
     {
         t_ads = t_g;
@@ -1182,11 +1152,11 @@ fn run_dac_sorbent(
     {
         t_des = t_h;
     }
-    let t_ads_dur = p_num(p, "t_ads_dur")?;
-    let t_des_dur = p_num(p, "t_des_dur")?;
-    let dt = p_num(p, "dt")?;
-    let u_ads = p_num(p, "u_ads")?;
-    let u_purge = p_num(p, "u_purge")?;
+    let t_ads_dur = dp.t_ads_dur;
+    let t_des_dur = dp.t_des_dur;
+    let dt = dp.dt;
+    let u_ads = dp.u_ads;
+    let u_purge = dp.u_purge;
 
     let q_eq_feed = sorbent.equilibrium_loading(y_co2 * cfg.pressure_pa, t_ads);
 
@@ -1239,7 +1209,7 @@ pub fn run(
     let n = comps.len().max(1);
     for (i, comp) in comps.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.into());
+            return Err(STOPPED.into());
         }
         let p = P { comp, project, case };
         let mut sub = |f: f32| progress((i as f32 + f.clamp(0.0, 1.0)) / n as f32);

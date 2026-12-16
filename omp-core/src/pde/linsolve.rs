@@ -9,11 +9,11 @@ use std::time::Instant;
 use super::accel::CpuMatrixBackend;
 use super::amg::{Amg, AmgOptions, Coarsening};
 use super::gpu::{self, Device, GpuKrylov};
-use super::rsamg::RsOptions;
 use super::krylov::{
     IdentityPrecond, Preconditioner, SolveStats, SolverOptions, StopReason, bicgstab, cg, cocg, gmres, minres,
 };
 use super::precond::{Ilu, Jacobi, Ssor};
+use super::rsamg::RsOptions;
 use super::sparse::{CsrMatrix, Scalar, norm2};
 
 /// Outer method.
@@ -41,9 +41,13 @@ pub enum PrecondKind {
     None,
     Jacobi,
     /// SSOR with relaxation `ω ∈ (0, 2)`.
-    Ssor { omega: f64 },
+    Ssor {
+        omega: f64,
+    },
     /// ILU(k).
-    Ilu { level: usize },
+    Ilu {
+        level: usize,
+    },
     /// One smoothed-aggregation AMG cycle (`LinearSolverConfig::amg`).
     Amg,
     /// One classical Ruge–Stüben AMG cycle (`LinearSolverConfig::amg` with Ruge–Stüben coarsening; its
@@ -227,7 +231,12 @@ pub fn build_preconditioner<T: Scalar>(
 /// Solves `A x = b` (initial guess in `x`) with the configured method. The returned statistics include the
 /// preconditioner setup in `solve_time`. Non-convergence is reported in the statistics, not as an error; errors are
 /// setup failures (singular direct factorization, zero diagonal, ...).
-pub fn solve<T: Scalar>(a: &CsrMatrix<T>, b: &[T], x: &mut [T], cfg: &LinearSolverConfig) -> Result<SolveStats, String> {
+pub fn solve<T: Scalar>(
+    a: &CsrMatrix<T>,
+    b: &[T],
+    x: &mut [T],
+    cfg: &LinearSolverConfig,
+) -> Result<SolveStats, String> {
     let t0 = Instant::now();
     if a.nrows() != a.ncols() || b.len() != a.nrows() || x.len() != a.ncols() {
         return Err(format!("linear solve: sizes A {}x{}, b {}, x {}", a.nrows(), a.ncols(), b.len(), x.len()));

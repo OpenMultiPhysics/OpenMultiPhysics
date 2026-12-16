@@ -30,11 +30,14 @@
 
 use super::nitinol::{NitinolParams, NitinolStent, simulate_uniaxial_cycle};
 use super::pneumatic_cavity::{HyperelasticModel, PneumaticBendingActuator, PneumaticEquilibrium};
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Domain, Physics, Side, choice, int, interface, num};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Physics, Side, interface};
+use crate::exec::STOPPED;
+use crate::issue::Issue;
 use crate::model::{Component, Project, Value};
-use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::{Issue, analysis_map};
+use crate::params::P;
+use crate::result::{ChannelMeta, Curve, CurveDomain};
+use crate::run::CaseResult;
+use crate::validate::analysis_map;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SOFT_PNEUMATIC: &str = "soft_pneumatic_actuator";
@@ -43,15 +46,8 @@ pub const SOFT_NITINOL_STENT: &str = "soft_nitinol_stent";
 /// All soft-mechanics / biomedical model-map component kinds.
 pub const KINDS: &[&str] = &[SOFT_PNEUMATIC, SOFT_NITINOL_STENT];
 
-pub const PNEU_MODES: &[&str] = &[
-    "Transient pneumatic charging",
-    "Pressure sweep (quasi-static)",
-];
-pub const ELASTOMER_PRESETS: &[&str] = &[
-    "Dragon Skin 10 (150 kPa)",
-    "Ecoflex 00-30 (45 kPa)",
-    "Custom Neo-Hookean",
-];
+pub const PNEU_MODES: &[&str] = &["Transient pneumatic charging", "Pressure sweep (quasi-static)"];
+pub const ELASTOMER_PRESETS: &[&str] = &["Dragon Skin 10 (150 kPa)", "Ecoflex 00-30 (45 kPa)", "Custom Neo-Hookean"];
 
 pub fn is_soft(kind: &str) -> bool {
     KINDS.contains(&kind)
@@ -76,19 +72,33 @@ pub fn physics(kind: &str) -> Vec<Physics> {
     }
 }
 
+/// Per-attribute help overrides for the soft-mechanics domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `soft_pneumatic_actuator` and `soft_nitinol_stent`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    if is_soft(kind) { Some(notes(kind)) } else { None }
+}
+
 /// Model-reference notes for `omp::docs`.
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        SOFT_PNEUMATIC => "Coupled compressible pneumatic cavity and hyperelastic elastomeric bending actuator study (PneuNet / fiber-reinforced soft finger).\n\n\
+        SOFT_PNEUMATIC => {
+            "Coupled compressible pneumatic cavity and hyperelastic elastomeric bending actuator study (PneuNet / fiber-reinforced soft finger).\n\n\
 - Coupled gas-structure equilibrium: simultaneously satisfies ideal-gas chamber state $P_{\\text{abs}} V(\\kappa) = m R T$ and hyperelastic Neo-Hookean / Ogden shell follower-pressure bending balance $M_{\\text{el}}(\\kappa) = P_{\\text{gauge}} A_{\\text{cav}} e_{\\text{arm}}$.\n\
 - Transient charging: RK2 midpoint integration of choked / subsonic isentropic orifice inflow ($\\gamma = 1.4$) with continuous cavity volume expansion $V(\\kappa)$.\n\
 - Outputs: gauge pressure (Pa), curvature (1/m), tip angle (rad), cavity volume (m³), enclosed gas mass (kg), blocked tip force (N), and ideal-gas closure residual.\n\
-- Runs on its own (standalone study component; programmatic step coupling via PneumaticCavityDriver).",
-        SOFT_NITINOL_STENT => "Superelastic Nitinol (NiTi) shape-memory alloy self-expanding vascular stent radial deployment study.\n\n\
+- Runs on its own (standalone study component; programmatic step coupling via PneumaticCavityDriver)."
+        }
+        SOFT_NITINOL_STENT => {
+            "Superelastic Nitinol (NiTi) shape-memory alloy self-expanding vascular stent radial deployment study.\n\n\
 - Constitutive law: 1D Brinson / Auricchio incremental return-mapping superelasticity with Reuss compliance $S(\\xi) = (1 - \\xi)/E_A + \\xi/E_M$ and Clausius–Clapeyron temperature-dependent transformation plateaus.\n\
 - Ring-strut mechanics: through-thickness fiber integration over rectangular V-crown hinges during catheter crimping (Radial Resistive Force, RRF) and arterial deployment (Chronic Outward Force, COF).\n\
 - Outputs: RRF and COF radial force and radial contact pressure vs diameter, outer-fiber martensite fraction, uniaxial stress-strain hysteresis loop, and superelastic energy dissipation.\n\
-- Runs on its own (standalone study component).",
+- Runs on its own (standalone study component)."
+        }
         _ => "",
     }
 }
@@ -138,8 +148,7 @@ pub struct PneumaticCavityDriver {
 impl PneumaticCavityDriver {
     /// Initializes the cavity at atmospheric pressure (`P_gauge = 0`, `kappa = 0`, `V = V_0`).
     pub fn new(actuator: PneumaticBendingActuator) -> Self {
-        let mass0 = actuator.p_atm_pa * actuator.rest_volume_m3
-            / (actuator.r_gas * actuator.temperature_k).max(1e-12);
+        let mass0 = actuator.p_atm_pa * actuator.rest_volume_m3 / (actuator.r_gas * actuator.temperature_k).max(1e-12);
         let state = PneumaticCavityState {
             time_s: 0.0,
             gas_mass_kg: mass0,
@@ -254,18 +263,13 @@ impl PneumaticCavityDriver {
         let crit = (2.0 / (gamma + 1.0)).powf(gamma / (gamma - 1.0));
 
         let mdot_valve = |p_cav_abs: f64| -> f64 {
-            let (p_hi, p_lo, sign) = if p_sup_abs >= p_cav_abs {
-                (p_sup_abs, p_cav_abs, 1.0)
-            } else {
-                (p_cav_abs, p_sup_abs, -1.0)
-            };
+            let (p_hi, p_lo, sign) =
+                if p_sup_abs >= p_cav_abs { (p_sup_abs, p_cav_abs, 1.0) } else { (p_cav_abs, p_sup_abs, -1.0) };
             let pr = (p_lo / p_hi).clamp(1e-6, 1.0);
             let flux = if pr <= crit {
-                p_hi * (gamma / (r * t)).sqrt()
-                    * (2.0 / (gamma + 1.0)).powf((gamma + 1.0) / (2.0 * (gamma - 1.0)))
+                p_hi * (gamma / (r * t)).sqrt() * (2.0 / (gamma + 1.0)).powf((gamma + 1.0) / (2.0 * (gamma - 1.0)))
             } else {
-                p_hi * (2.0 * gamma / ((gamma - 1.0) * r * t)
-                    * (pr.powf(2.0 / gamma) - pr.powf((gamma + 1.0) / gamma)))
+                p_hi * (2.0 * gamma / ((gamma - 1.0) * r * t) * (pr.powf(2.0 / gamma) - pr.powf((gamma + 1.0) / gamma)))
                     .max(0.0)
                     .sqrt()
             };
@@ -281,6 +285,83 @@ impl PneumaticCavityDriver {
 }
 
 // ------------------------------------------------------------------------------------ library defs
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `soft_pneumatic_actuator`.
+    pub struct SoftPneumaticParams {
+        mode: choice("Analysis mode", "Study", PNEU_MODES, PNEU_MODES[0])
+            .help("Transient pneumatic charging integrates compressible orifice inflow over time; Pressure sweep solves quasi-static bending equilibrium from 0 to p_supply."),
+        material: choice("Elastomer preset", "Material", ELASTOMER_PRESETS, ELASTOMER_PRESETS[0])
+            .help("Hyperelastic elastomer stiffness model for the extensible top wall: Dragon Skin 10 (150 kPa), softer Ecoflex 00-30 (45 kPa), or a custom Neo-Hookean shear modulus."),
+        mu: num("Neo-Hookean shear modulus μ", "Material", "Pa", 150_000.0)
+            .when("material", &ELASTOMER_PRESETS[2..3])
+            .help("Initial shear modulus μ of the incompressible Neo-Hookean elastomer wall (small-strain Young's modulus E ≈ 3μ) [Pa]."),
+        length: num("Active bending length L", "Geometry", "m", 0.10)
+            .help("Active pressurized bending length L of the soft finger; tip angle scales as θ = κ L [m]."),
+        width: num("Cross-section width", "Geometry", "m", 0.020)
+            .help("Out-of-plane cross-section width b of the extensible elastomeric wall [m]."),
+        wall_offset: num("Top wall neutral-axis offset", "Geometry", "m", 0.008)
+            .help("Distance from the strain-limiting bottom neutral axis to the extensible top wall mid-surface [m]."),
+        wall_thickness: num("Extensible wall thickness", "Geometry", "m", 0.0025)
+            .help("Thickness of the extensible elastomeric top wall that stretches during bending [m]."),
+        cavity_area: num("Pressurized cavity area A_cav", "Geometry", "m²", 1.8e-4)
+            .help("Internal cross-sectional area of the pressurized air chamber over which gauge pressure generates axial thrust [m²]."),
+        moment_arm: num("Pressure moment arm e_arm", "Geometry", "m", 0.0055)
+            .help("Centroidal lever arm from the neutral axis to the pressurized cavity, giving bending moment M_p = P_gauge · A_cav · e_arm [m]."),
+        base_ei: num("Strain-limiting base rigidity EI", "Geometry", "N·m²", 1.5e-4)
+            .help("Flexural rigidity EI of the strain-limiting bottom layer resisting curvature [N·m²]."),
+        rest_volume: num("Rest cavity volume V0", "Geometry", "m³", 1.8e-5)
+            .help("Internal pneumatic chamber volume at zero gauge pressure and zero curvature [m³]."),
+        p_supply: num("Supply / peak gauge pressure", "Pneumatics", "Pa", 40_000.0)
+            .help("Supply manifold gauge pressure (Transient charging) or maximum gauge pressure (Pressure sweep) above atmospheric [Pa]."),
+        orifice_cd_a: num("Valve conductance Cd·A", "Pneumatics", "m²", 5.0e-8)
+            .when("mode", &PNEU_MODES[..1])
+            .help("Effective isentropic valve flow area C_d·A controlling choked/subsonic mass inflow rate into the cavity [m²]."),
+        temp: num("Gas temperature", "Pneumatics", "K", 293.15)
+            .help("Isothermal working gas temperature T used in the ideal-gas state P_abs·V(κ) = m R T and orifice mass flux [K]."),
+        duration: num("Charging duration", "Pneumatics", "s", 1.0)
+            .when("mode", &PNEU_MODES[..1])
+            .help("Total simulated time window for transient pneumatic inflation [s]."),
+        dt: num("Time step", "Pneumatics", "s", 0.01)
+            .when("mode", &PNEU_MODES[..1])
+            .help("Fixed RK2 midpoint time step for transient orifice charging (must not exceed duration) [s]."),
+        n_points: int("Pressure sweep points", "Study", 25)
+            .when("mode", &PNEU_MODES[1..2])
+            .help("Number of uniformly spaced gauge pressure samples from 0 to p_supply in quasi-static sweep mode (at least 2)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `soft_nitinol_stent`.
+    pub struct SoftNitinolStentParams {
+        nominal_diam: num("Nominal expanded diameter D_nom", "Stent Geometry", "m", 0.008)
+            .help("Stress-free fully expanded outer diameter of the self-expanding Nitinol stent [m]."),
+        crimp_diam: num("Crimped catheter diameter D_crimp", "Stent Geometry", "m", 0.0025)
+            .help("Target minimum diameter to which the stent is radially crimped before unloading/deployment [m]. Must be smaller than D_nom."),
+        length: num("Axial stent length L", "Stent Geometry", "m", 0.025)
+            .help("Total axial length L of the stent used to convert radial force into radial contact pressure p_r = F_r / (π D L) [m]."),
+        strut_thickness: num("Strut thickness", "Stent Geometry", "m", 0.00018)
+            .help("Radial wall thickness of the laser-cut rectangular V-crown struts [m]."),
+        strut_width: num("Strut width", "Stent Geometry", "m", 0.00014)
+            .help("In-plane bending width of the rectangular V-crown struts; directly governs hinge bending strain and radial force [m]."),
+        num_crowns: int("V-crowns per ring", "Stent Geometry", 10)
+            .help("Number of circumferential V-crown hinge cells around each stent ring (at least 3)."),
+        num_rings: int("Axial rings", "Stent Geometry", 6)
+            .help("Number of repeated axial crown rings along the stent length (at least 1)."),
+        crown_arm: num("Crown hinge arm length", "Stent Geometry", "m", 0.0018)
+            .help("Effective lever-arm length of each V-crown strut from the hinge apex to the inflection point [m]."),
+        temp: num("Deployment temperature", "Nitinol SMA", "K", 310.15)
+            .help("310.15 K (37 °C) body temperature; must exceed A_f (292 K) for full superelastic recovery."),
+        e_austenite: num("Austenite modulus E_A", "Nitinol SMA", "Pa", 60.0e9)
+            .help("Elastic Young's modulus of the parent austenite phase (typical medical NiTi: 50–80 GPa) [Pa]."),
+        e_martensite: num("Martensite modulus E_M", "Nitinol SMA", "Pa", 28.0e9)
+            .help("Elastic Young's modulus of stress-induced detwinned martensite (typical NiTi: 25–40 GPa) [Pa]."),
+        eps_l: num("Max transformation strain ε_L", "Nitinol SMA", "-", 0.05)
+            .help("Maximum recoverable phase-transformation strain along the superelastic plateau (typical NiTi: 0.04–0.07) [-]."),
+        n_steps: int("Diameter steps per phase", "Discretization", 30)
+            .help("Number of radial diameter increments for crimping (RRF) and for deployment (COF), clamped to [12, 200]."),
+    }
+}
 
 /// Library definitions for `soft_pneumatic_actuator` and `soft_nitinol_stent`.
 pub fn defs() -> Vec<CompDef> {
@@ -298,47 +379,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("part", Domain::Mech, false, Side::Left),
                 interface("gas", Domain::Gas, false, Side::Bottom),
             ],
-            params: vec![
-                choice("mode", "Analysis mode", "Study", PNEU_MODES, PNEU_MODES[0])
-                    .help("Transient pneumatic charging integrates compressible orifice inflow over time; Pressure sweep solves quasi-static bending equilibrium from 0 to p_supply."),
-                choice("material", "Elastomer preset", "Material", ELASTOMER_PRESETS, ELASTOMER_PRESETS[0])
-                    .help("Hyperelastic elastomer stiffness model for the extensible top wall: Dragon Skin 10 (150 kPa), softer Ecoflex 00-30 (45 kPa), or a custom Neo-Hookean shear modulus."),
-                num("mu", "Neo-Hookean shear modulus μ", "Material", "Pa", 150_000.0)
-                    .when("material", &ELASTOMER_PRESETS[2..3])
-                    .help("Initial shear modulus μ of the incompressible Neo-Hookean elastomer wall (small-strain Young's modulus E ≈ 3μ) [Pa]."),
-                num("length", "Active bending length L", "Geometry", "m", 0.10)
-                    .help("Active pressurized bending length L of the soft finger; tip angle scales as θ = κ L [m]."),
-                num("width", "Cross-section width", "Geometry", "m", 0.020)
-                    .help("Out-of-plane cross-section width b of the extensible elastomeric wall [m]."),
-                num("wall_offset", "Top wall neutral-axis offset", "Geometry", "m", 0.008)
-                    .help("Distance from the strain-limiting bottom neutral axis to the extensible top wall mid-surface [m]."),
-                num("wall_thickness", "Extensible wall thickness", "Geometry", "m", 0.0025)
-                    .help("Thickness of the extensible elastomeric top wall that stretches during bending [m]."),
-                num("cavity_area", "Pressurized cavity area A_cav", "Geometry", "m²", 1.8e-4)
-                    .help("Internal cross-sectional area of the pressurized air chamber over which gauge pressure generates axial thrust [m²]."),
-                num("moment_arm", "Pressure moment arm e_arm", "Geometry", "m", 0.0055)
-                    .help("Centroidal lever arm from the neutral axis to the pressurized cavity, giving bending moment M_p = P_gauge · A_cav · e_arm [m]."),
-                num("base_ei", "Strain-limiting base rigidity EI", "Geometry", "N·m²", 1.5e-4)
-                    .help("Flexural rigidity EI of the strain-limiting bottom layer resisting curvature [N·m²]."),
-                num("rest_volume", "Rest cavity volume V0", "Geometry", "m³", 1.8e-5)
-                    .help("Internal pneumatic chamber volume at zero gauge pressure and zero curvature [m³]."),
-                num("p_supply", "Supply / peak gauge pressure", "Pneumatics", "Pa", 40_000.0)
-                    .help("Supply manifold gauge pressure (Transient charging) or maximum gauge pressure (Pressure sweep) above atmospheric [Pa]."),
-                num("orifice_cd_a", "Valve conductance Cd·A", "Pneumatics", "m²", 5.0e-8)
-                    .when("mode", &PNEU_MODES[..1])
-                    .help("Effective isentropic valve flow area C_d·A controlling choked/subsonic mass inflow rate into the cavity [m²]."),
-                num("temp", "Gas temperature", "Pneumatics", "K", 293.15)
-                    .help("Isothermal working gas temperature T used in the ideal-gas state P_abs·V(κ) = m R T and orifice mass flux [K]."),
-                num("duration", "Charging duration", "Pneumatics", "s", 1.0)
-                    .when("mode", &PNEU_MODES[..1])
-                    .help("Total simulated time window for transient pneumatic inflation [s]."),
-                num("dt", "Time step", "Pneumatics", "s", 0.01)
-                    .when("mode", &PNEU_MODES[..1])
-                    .help("Fixed RK2 midpoint time step for transient orifice charging (must not exceed duration) [s]."),
-                int("n_points", "Pressure sweep points", "Study", 25)
-                    .when("mode", &PNEU_MODES[1..2])
-                    .help("Number of uniformly spaced gauge pressure samples from 0 to p_supply in quasi-static sweep mode (at least 2)."),
-            ],
+            params: SoftPneumaticParams::param_defs(),
         },
         CompDef {
             kind: SOFT_NITINOL_STENT,
@@ -354,34 +395,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("thermal", Domain::Heat, false, Side::Bottom),
                 interface("fluid", Domain::Fluid, false, Side::Right),
             ],
-            params: vec![
-                num("nominal_diam", "Nominal expanded diameter D_nom", "Stent Geometry", "m", 0.008)
-                    .help("Stress-free fully expanded outer diameter of the self-expanding Nitinol stent [m]."),
-                num("crimp_diam", "Crimped catheter diameter D_crimp", "Stent Geometry", "m", 0.0025)
-                    .help("Target minimum diameter to which the stent is radially crimped before unloading/deployment [m]. Must be smaller than D_nom."),
-                num("length", "Axial stent length L", "Stent Geometry", "m", 0.025)
-                    .help("Total axial length L of the stent used to convert radial force into radial contact pressure p_r = F_r / (π D L) [m]."),
-                num("strut_thickness", "Strut thickness", "Stent Geometry", "m", 0.00018)
-                    .help("Radial wall thickness of the laser-cut rectangular V-crown struts [m]."),
-                num("strut_width", "Strut width", "Stent Geometry", "m", 0.00014)
-                    .help("In-plane bending width of the rectangular V-crown struts; directly governs hinge bending strain and radial force [m]."),
-                int("num_crowns", "V-crowns per ring", "Stent Geometry", 10)
-                    .help("Number of circumferential V-crown hinge cells around each stent ring (at least 3)."),
-                int("num_rings", "Axial rings", "Stent Geometry", 6)
-                    .help("Number of repeated axial crown rings along the stent length (at least 1)."),
-                num("crown_arm", "Crown hinge arm length", "Stent Geometry", "m", 0.0018)
-                    .help("Effective lever-arm length of each V-crown strut from the hinge apex to the inflection point [m]."),
-                num("temp", "Deployment temperature", "Nitinol SMA", "K", 310.15)
-                    .help("310.15 K (37 °C) body temperature; must exceed A_f (292 K) for full superelastic recovery."),
-                num("e_austenite", "Austenite modulus E_A", "Nitinol SMA", "Pa", 60.0e9)
-                    .help("Elastic Young's modulus of the parent austenite phase (typical medical NiTi: 50–80 GPa) [Pa]."),
-                num("e_martensite", "Martensite modulus E_M", "Nitinol SMA", "Pa", 28.0e9)
-                    .help("Elastic Young's modulus of stress-induced detwinned martensite (typical NiTi: 25–40 GPa) [Pa]."),
-                num("eps_l", "Max transformation strain ε_L", "Nitinol SMA", "-", 0.05)
-                    .help("Maximum recoverable phase-transformation strain along the superelastic plateau (typical NiTi: 0.04–0.07) [-]."),
-                int("n_steps", "Diameter steps per phase", "Discretization", 30)
-                    .help("Number of radial diameter increments for crimping (RRF) and for deployment (COF), clamped to [12, 200]."),
-            ],
+            params: SoftNitinolStentParams::param_defs(),
         },
     ]
 }
@@ -389,10 +403,7 @@ pub fn defs() -> Vec<CompDef> {
 // ------------------------------------------------------------------------------------ param helpers
 
 fn local_default(kind: &str, key: &str) -> Option<Value> {
-    defs()
-        .into_iter()
-        .find(|d| d.kind == kind)
-        .and_then(|d| d.param(key).map(|p| p.default.clone()))
+    defs().into_iter().find(|d| d.kind == kind).and_then(|d| d.param(key).map(|p| p.default.clone()))
 }
 
 fn p_num(p: &P<'_>, key: &str) -> Result<f64, String> {
@@ -414,9 +425,7 @@ fn p_choice(p: &P<'_>, key: &str) -> String {
     if p.comp.params.contains_key(key) {
         return p.choice(key);
     }
-    local_default(&p.comp.kind, key)
-        .map(|v| v.display())
-        .unwrap_or_default()
+    local_default(&p.comp.kind, key).map(|v| v.display()).unwrap_or_default()
 }
 
 // ------------------------------------------------------------------------------------ validation
@@ -583,30 +592,23 @@ fn run_pneumatic_actuator(
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let mode = p_choice(p, "mode");
-    let mat_choice = p_choice(p, "material");
+    let sp = SoftPneumaticParams::try_read(p)?;
+    let mode = sp.mode.as_str();
+    let mat_choice = sp.material.as_str();
 
     // Extract connected elastomeric part (fe_solid / fe_shell / body) and pneumatic supply (gas_*)
-    let part_comps = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell", "body"],
-    );
-    let gas_comps = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["gas"],
-        &["gas_ambient", "gas_volume", "gas_source"],
-    );
+    let part_comps =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell", "body"]);
+    let gas_comps =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["gas"], &["gas_ambient", "gas_volume", "gas_source"]);
     let press_bcs = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["pressure"]);
 
-    let mut length_m = p_num(p, "length")?;
-    let mut width_m = p_num(p, "width")?;
-    let mut wall_thickness_m = p_num(p, "wall_thickness")?;
-    let mut rest_volume_m3 = p_num(p, "rest_volume")?;
-    let mut temp_k = p_num(p, "temp")?;
-    let mut p_supply = p_num(p, "p_supply")?;
+    let mut length_m = sp.length;
+    let mut width_m = sp.width;
+    let mut wall_thickness_m = sp.wall_thickness;
+    let mut rest_volume_m3 = sp.rest_volume;
+    let mut temp_k = sp.temp;
+    let mut p_supply = sp.p_supply;
 
     // Elastomer geometry & material from connected part (respecting Value::Param)
     let mut mu_from_part: Option<f64> = None;
@@ -636,8 +638,7 @@ fn run_pneumatic_actuator(
         }
         if !analysis_map::is_param_driven(p.comp, "mu")
             && !analysis_map::is_param_driven(p.comp, "material")
-            && (mat_choice.starts_with("Custom")
-                || !analysis_map::has_non_default_param(p.comp, "material"))
+            && (mat_choice.starts_with("Custom") || !analysis_map::has_non_default_param(p.comp, "material"))
             && let Some(e_mod) = analysis_map::eval_part_material(p.project, p.case, part, "E")
             && e_mod > 1e3
             && e_mod < 5e7
@@ -691,7 +692,7 @@ fn run_pneumatic_actuator(
     } else if mat_choice.starts_with("Ecoflex") {
         HyperelasticModel::ecoflex_0030()
     } else if mat_choice.starts_with("Custom") {
-        HyperelasticModel::NeoHookean { mu: p_num(p, "mu")? }
+        HyperelasticModel::NeoHookean { mu: sp.mu }
     } else {
         HyperelasticModel::dragon_skin_10()
     };
@@ -699,11 +700,11 @@ fn run_pneumatic_actuator(
     let actuator = PneumaticBendingActuator {
         length_m,
         width_m,
-        wall_offset_m: p_num(p, "wall_offset")?,
+        wall_offset_m: sp.wall_offset,
         wall_thickness_m,
-        cavity_area_m2: p_num(p, "cavity_area")?,
-        pressure_moment_arm_m: p_num(p, "moment_arm")?,
-        base_ei_nm2: p_num(p, "base_ei")?,
+        cavity_area_m2: sp.cavity_area,
+        pressure_moment_arm_m: sp.moment_arm,
+        base_ei_nm2: sp.base_ei,
         rest_volume_m3,
         material,
         temperature_k: temp_k,
@@ -711,9 +712,9 @@ fn run_pneumatic_actuator(
     };
 
     if mode == PNEU_MODES[0] {
-        let cd_a = p_num(p, "orifice_cd_a")?;
-        let duration = p_num(p, "duration")?;
-        let dt = p_num(p, "dt")?;
+        let cd_a = sp.orifice_cd_a;
+        let duration = sp.duration;
+        let dt = sp.dt;
         let n_steps = (duration / dt).round().max(1.0) as usize;
 
         let mut drv = PneumaticCavityDriver::new(actuator);
@@ -743,10 +744,9 @@ fn run_pneumatic_actuator(
             vols.push(s.cavity_volume_m3);
             masses.push(s.gas_mass_kg);
             forces.push(s.blocked_force_n);
-            let gas_err = ((s.abs_pressure_pa * s.cavity_volume_m3)
-                / (s.gas_mass_kg * r_gas * s.temperature_k).max(1e-30)
-                - 1.0)
-                .abs();
+            let gas_err =
+                ((s.abs_pressure_pa * s.cavity_volume_m3) / (s.gas_mass_kg * r_gas * s.temperature_k).max(1e-30) - 1.0)
+                    .abs();
             if gas_err > *max_gas_res {
                 *max_gas_res = gas_err;
             }
@@ -766,7 +766,7 @@ fn run_pneumatic_actuator(
         );
         for k in 0..n_steps {
             if cancel.load(Ordering::Relaxed) {
-                return Err(crate::run::STOPPED.into());
+                return Err(STOPPED.into());
             }
             let s = drv.step_orifice_supply(p_supply, cd_a, dt)?;
             record(
@@ -812,7 +812,7 @@ fn run_pneumatic_actuator(
             end.cavity_volume_m3
         ));
     } else {
-        let n_pts = p_int(p, "n_points")?.clamp(2, 200) as usize;
+        let n_pts = sp.n_points.clamp(2, 200) as usize;
         let mut ps = Vec::with_capacity(n_pts);
         let mut kappas = Vec::with_capacity(n_pts);
         let mut angles = Vec::with_capacity(n_pts);
@@ -857,47 +857,30 @@ fn run_pneumatic_actuator(
     Ok(())
 }
 
-fn run_nitinol_stent(
-    p: &P<'_>,
-    res: &mut CaseResult,
-    log: &mut dyn FnMut(String),
-) -> Result<(), String> {
+fn run_nitinol_stent(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let mut e_austenite = p_num(p, "e_austenite")?;
-    let mut nominal_diam = p_num(p, "nominal_diam")?;
-    let mut length_m = p_num(p, "length")?;
-    let mut temp_k = p_num(p, "temp")?;
-    let crimp_d = p_num(p, "crimp_diam")?;
+    let sp = SoftNitinolStentParams::try_read(p)?;
+    let mut e_austenite = sp.e_austenite;
+    let mut nominal_diam = sp.nominal_diam;
+    let mut length_m = sp.length;
+    let mut temp_k = sp.temp;
+    let crimp_d = sp.crimp_diam;
 
     // Extract stent/vessel geometry & material from connected fe_solid / fe_shell / body on 'part'
-    let parts = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell", "body"],
-    );
+    let parts = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell", "body"]);
     if let Some(part) = parts.first() {
         // Multi-feature lattices (e.g. crown-strut stents built from many small cylinders) use the
         // overall bounding envelope rather than the first individual strut cylinder.
-        let is_multi_feature = part
-            .geom
-            .as_ref()
-            .and_then(|gr| p.project.geometry(gr.asset_id))
-            .is_some_and(|asset| {
-                asset
-                    .features
-                    .iter()
-                    .filter(|f| {
-                        f.enabled
-                            && !matches!(
-                                f.op,
-                                crate::geom::BoolOpOrMod::Subtract
-                                    | crate::geom::BoolOpOrMod::Modify
-                            )
-                    })
-                    .count()
-                    > 1
-            });
+        let is_multi_feature = part.geom.as_ref().and_then(|gr| p.project.geometry(gr.asset_id)).is_some_and(|asset| {
+            asset
+                .features
+                .iter()
+                .filter(|f| {
+                    f.enabled && !matches!(f.op, crate::geom::BoolOpOrMod::Subtract | crate::geom::BoolOpOrMod::Modify)
+                })
+                .count()
+                > 1
+        });
         let cyl_dims = if is_multi_feature {
             analysis_map::part_bbox_dims(p.project, p.case, part).and_then(|[lx, ly, lz]| {
                 let mut s = [lx, ly, lz];
@@ -931,32 +914,25 @@ fn run_nitinol_stent(
             &["part", "thermal"],
             &["temperature_bc", "th_temperature", "convection_bc", "th_convection"],
         );
-        if let Some(t_val) = thermal_bcs
-            .iter()
-            .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
-        {
+        if let Some(t_val) = thermal_bcs.iter().find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c)) {
             temp_k = t_val;
         }
     }
 
-    let mat = NitinolParams {
-        e_a_pa: e_austenite,
-        e_m_pa: p_num(p, "e_martensite")?,
-        eps_l: p_num(p, "eps_l")?,
-        ..NitinolParams::default()
-    };
+    let mat =
+        NitinolParams { e_a_pa: e_austenite, e_m_pa: sp.e_martensite, eps_l: sp.eps_l, ..NitinolParams::default() };
     let stent = NitinolStent {
         material: mat,
         nominal_diameter_m: nominal_diam,
         length_m,
-        strut_thickness_m: p_num(p, "strut_thickness")?,
-        strut_width_m: p_num(p, "strut_width")?,
-        num_crowns: p_int(p, "num_crowns")?.max(3) as usize,
-        num_rings: p_int(p, "num_rings")?.max(1) as usize,
-        crown_arm_m: p_num(p, "crown_arm")?,
+        strut_thickness_m: sp.strut_thickness,
+        strut_width_m: sp.strut_width,
+        num_crowns: sp.num_crowns.max(3) as usize,
+        num_rings: sp.num_rings.max(1) as usize,
+        crown_arm_m: sp.crown_arm,
         temp_k,
     };
-    let n_steps = p_int(p, "n_steps")?.clamp(12, 200) as usize;
+    let n_steps = sp.n_steps.clamp(12, 200) as usize;
 
     let (rrf, cof) = stent.evaluate_crimp_and_deploy(crimp_d, n_steps)?;
 
@@ -979,8 +955,7 @@ fn run_nitinol_stent(
 
     let (sig_s_am, _) = mat.forward_thresholds(stent.temp_k);
     let (_, sig_s_ma) = mat.reverse_thresholds(stent.temp_k);
-    let (eps_loop, sig_loop, _, w_diss) =
-        simulate_uniaxial_cycle(&mat, peak_strain.max(0.04), stent.temp_k, 40);
+    let (eps_loop, sig_loop, _, w_diss) = simulate_uniaxial_cycle(&mat, peak_strain.max(0.04), stent.temp_k, 40);
 
     push_curve(res, comp, "RRF radial force (crimp)", "diameter", "m", "N", d_rrf.clone(), f_rrf);
     push_curve(res, comp, "COF radial force (deploy)", "diameter", "m", "N", d_cof.clone(), f_cof);
@@ -1024,7 +999,7 @@ pub fn run(
     let n = comps.len().max(1);
     for (i, comp) in comps.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.into());
+            return Err(STOPPED.into());
         }
         let p = P { comp, project, case };
         let mut sub = |f: f32| progress((i as f32 + f.clamp(0.0, 1.0)) / n as f32);

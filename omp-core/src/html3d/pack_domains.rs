@@ -4,8 +4,8 @@
 //! fields, and WBM / harmonic complex 3D fields.
 
 use super::pack::{
-    BoundsAcc, add3, cfd_extra_key, cross3, dot3, norm3, nozzle_field_key, sanitize_f32,
-    sanitize_f64, scale3, select_frame_indices, sub3,
+    BoundsAcc, add3, cfd_extra_key, cross3, dot3, norm3, nozzle_field_key, sanitize_f32, sanitize_f64, scale3,
+    select_frame_indices, sub3,
 };
 use super::{BinPacker, Html3dOptions};
 use crate::cfd::viz::{QField, VolFrame};
@@ -19,11 +19,7 @@ use std::f64::consts::TAU;
 
 fn norm_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let l = dot3(a, a).sqrt();
-    if l > 1e-12 && l.is_finite() {
-        scale3(a, 1.0 / l)
-    } else {
-        fallback
-    }
+    if l > 1e-12 && l.is_finite() { scale3(a, 1.0 / l) } else { fallback }
 }
 
 /// Right-handed orthonormal basis `(u, v, w)` with `w` aligned to `axis`
@@ -108,11 +104,7 @@ fn downsample_u8(data: &[u8], src: [usize; 3], dst: [usize; 3]) -> Vec<u8> {
                         }
                     }
                 }
-                out[(dk * dny + dj) * dnx + di] = if cnt > 0 {
-                    ((sum + cnt / 2) / cnt).min(255) as u8
-                } else {
-                    0
-                };
+                out[(dk * dny + dj) * dnx + di] = if cnt > 0 { ((sum + cnt / 2) / cnt).min(255) as u8 } else { 0 };
             }
         }
     }
@@ -134,12 +126,7 @@ impl CfdPackMask {
     }
 }
 
-fn pack_vol_frame(
-    v: &VolFrame,
-    max_dim: usize,
-    mask: &CfdPackMask,
-    bin: &mut BinPacker,
-) -> JsonValue {
+fn pack_vol_frame(v: &VolFrame, max_dim: usize, mask: &CfdPackMask, bin: &mut BinPacker) -> JsonValue {
     let cap = max_dim.max(8);
     let max_n = v.n[0].max(v.n[1]).max(v.n[2]);
     if max_n <= cap {
@@ -170,12 +157,7 @@ fn pack_vol_frame(
             let ex: Vec<JsonValue> = mask
                 .extra_indices
                 .iter()
-                .map(|&ei| {
-                    v.extra
-                        .get(ei)
-                        .map(|q| bin.push_qfield(q))
-                        .unwrap_or(JsonValue::Null)
-                })
+                .map(|&ei| v.extra.get(ei).map(|q| bin.push_qfield(q)).unwrap_or(JsonValue::Null))
                 .collect();
             m.insert("extras".into(), JsonValue::Array(ex));
         }
@@ -301,10 +283,7 @@ pub(crate) fn pack_cfd(
         let mut has_temp = false;
         for &fi in &fids {
             let fr = &d.frames[fi];
-            let vol = fr
-                .vol
-                .as_deref()
-                .filter(|v| v.n[0] > 0 && v.n[1] > 0 && v.n[2] > 0);
+            let vol = fr.vol.as_deref().filter(|v| v.n[0] > 0 && v.n[1] > 0 && v.n[2] > 0);
             let vx = !fr.ua.is_empty() || vol.is_some_and(|v| !v.ux.is_empty());
             let vy = !fr.ub.is_empty() || vol.is_some_and(|v| !v.uy.is_empty());
             let vz = !fr.un.is_empty() || vol.is_some_and(|v| !v.uz.is_empty());
@@ -432,12 +411,7 @@ pub(crate) fn pack_cfd(
                     let ex: Vec<JsonValue> = mask
                         .extra_indices
                         .iter()
-                        .map(|&ei| {
-                            fr.extra
-                                .get(ei)
-                                .map(|ep| bin.push_u16q(&ep.v))
-                                .unwrap_or(JsonValue::Null)
-                        })
+                        .map(|&ei| fr.extra.get(ei).map(|ep| bin.push_u16q(&ep.v)).unwrap_or(JsonValue::Null))
                         .collect();
                     pm.insert("extras".into(), JsonValue::Array(ex));
                 }
@@ -532,11 +506,7 @@ fn build_coil_lines(coil: &MagCoil3dViz, bounds: &mut BoundsAcc) -> Vec<f32> {
             sanitize_f32(b[2] as f32),
         ]);
     };
-    let push_chevron = |pos: [f64; 3],
-                        tan: [f64; 3],
-                        side: [f64; 3],
-                        size: f64,
-                        segs: &mut Vec<f32>| {
+    let push_chevron = |pos: [f64; 3], tan: [f64; 3], side: [f64; 3], size: f64, segs: &mut Vec<f32>| {
         let tip = add3(pos, scale3(tan, 0.5 * size));
         let back = sub3(pos, scale3(tan, 0.5 * size));
         let w1 = add3(back, scale3(side, 0.42 * size));
@@ -610,11 +580,8 @@ fn build_coil_lines(coil: &MagCoil3dViz, bounds: &mut BoundsAcc) -> Vec<f32> {
     } else if shape.contains("rect") {
         let hw = r;
         let hh = if coil.r_outer > 1e-5 { coil.r_outer } else { r };
-        let z_vals: &[f64] = if coil.length.abs() > 1e-5 {
-            &[-0.5 * coil.length.abs(), 0.5 * coil.length.abs()]
-        } else {
-            &[0.0]
-        };
+        let z_vals: &[f64] =
+            if coil.length.abs() > 1e-5 { &[-0.5 * coil.length.abs(), 0.5 * coil.length.abs()] } else { &[0.0] };
         let corners_2d = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
         let map_rect = |x: f64, y: f64, z: f64| -> [f64; 3] {
             [
@@ -728,11 +695,7 @@ pub(crate) fn pack_mag3d(
             }
         }
 
-        let flat_verts: Vec<f32> = dom
-            .verts
-            .iter()
-            .flat_map(|p| p.map(sanitize_f32))
-            .collect();
+        let flat_verts: Vec<f32> = dom.verts.iter().flat_map(|p| p.map(sanitize_f32)).collect();
         let flat_tets: Vec<u32> = dom.tets.iter().flat_map(|t| *t).collect();
         let flat_surf: Vec<u32> = dom.surf_tris.iter().flat_map(|t| *t).collect();
 
@@ -782,9 +745,7 @@ pub(crate) fn pack_mag3d(
         let inc_phi = opts.includes_quantity("mag3d:phi");
 
         let mut enabled_fields: Vec<&'static str> = Vec::new();
-        let any_in_fids = |pred: fn(&crate::mag::viz::Mag3dFrame) -> bool| {
-            fids.iter().any(|&fi| pred(&dom.frames[fi]))
-        };
+        let any_in_fids = |pred: fn(&crate::mag::viz::Mag3dFrame) -> bool| fids.iter().any(|&fi| pred(&dom.frames[fi]));
         if inc_b_mag && any_in_fids(|fr| !fr.b_mag.is_empty()) {
             enabled_fields.push("bMag");
         }
@@ -945,37 +906,19 @@ pub(crate) fn pack_mag2d(
             }
         }
 
-        let flat_nodes: Vec<f32> = d
-            .nodes
-            .iter()
-            .flat_map(|p| [sanitize_f32(p[0]), sanitize_f32(p[1])])
-            .collect();
+        let flat_nodes: Vec<f32> = d.nodes.iter().flat_map(|p| [sanitize_f32(p[0]), sanitize_f32(p[1])]).collect();
         let flat_tris: Vec<u32> = d.tris.iter().flat_map(|t| *t).collect();
         let flat_edges: Vec<f32> = d
             .boundary_edges
             .iter()
-            .flat_map(|e| {
-                [
-                    sanitize_f32(e[0][0]),
-                    sanitize_f32(e[0][1]),
-                    sanitize_f32(e[1][0]),
-                    sanitize_f32(e[1][1]),
-                ]
-            })
+            .flat_map(|e| [sanitize_f32(e[0][0]), sanitize_f32(e[0][1]), sanitize_f32(e[1][0]), sanitize_f32(e[1][1])])
             .collect();
 
-        let region_is_air: Vec<bool> = d
-            .region_kinds
-            .iter()
-            .map(|k| *k == MagRegionKind::Air)
-            .collect();
+        let region_is_air: Vec<bool> = d.region_kinds.iter().map(|k| *k == MagRegionKind::Air).collect();
         let region_kinds: Vec<&str> = d.region_kinds.iter().map(|k| region_kind_str(*k)).collect();
 
-        let probes: Vec<JsonValue> = d
-            .probes
-            .iter()
-            .map(|p| json!({ "name": p.name, "pos": p.pos.map(sanitize_f64) }))
-            .collect();
+        let probes: Vec<JsonValue> =
+            d.probes.iter().map(|p| json!({ "name": p.name, "pos": p.pos.map(sanitize_f64) })).collect();
 
         let fids = select_frame_indices(d.frames.len(), opts.animate, opts.max_frames);
         let inc_b_mag = opts.includes_quantity("mag2d:b_mag");
@@ -989,9 +932,7 @@ pub(crate) fn pack_mag2d(
         let inc_loss = opts.includes_quantity("mag2d:loss");
         let inc_energy = opts.includes_quantity("mag2d:energy");
 
-        let any_in_fids = |pred: fn(&crate::mag::viz::MagFrame) -> bool| {
-            fids.iter().any(|&fi| pred(&d.frames[fi]))
-        };
+        let any_in_fids = |pred: fn(&crate::mag::viz::MagFrame) -> bool| fids.iter().any(|&fi| pred(&d.frames[fi]));
         let mut enabled_fields: Vec<&'static str> = Vec::new();
         if inc_b_mag && any_in_fids(|fr| !fr.b_mag.is_empty() || (!fr.bx.is_empty() && !fr.by.is_empty())) {
             enabled_fields.push("bMag");
@@ -1041,11 +982,7 @@ pub(crate) fn pack_mag2d(
                     let b_mag: Vec<f32> = if !fr.b_mag.is_empty() {
                         fr.b_mag.clone()
                     } else {
-                        fr.bx
-                            .iter()
-                            .zip(&fr.by)
-                            .map(|(&x, &y)| x.hypot(y))
-                            .collect()
+                        fr.bx.iter().zip(&fr.by).map(|(&x, &y)| x.hypot(y)).collect()
                     };
                     if !b_mag.is_empty() {
                         m.insert("bMag".into(), bin.push_u16q(&b_mag));
@@ -1127,11 +1064,7 @@ pub(crate) fn pack_mag2d(
 
 // --------------------------------------------------------------------------- 4. 3D-Anchored Magnetic Actuators
 
-pub(crate) fn pack_mag_devices(
-    res: &CaseResult,
-    opts: &Html3dOptions,
-    bounds: &mut BoundsAcc,
-) -> Vec<JsonValue> {
+pub(crate) fn pack_mag_devices(res: &CaseResult, opts: &Html3dOptions, bounds: &mut BoundsAcc) -> Vec<JsonValue> {
     if !opts.includes_quantity("mag2d:actuators") {
         return Vec::new();
     }
@@ -1219,12 +1152,8 @@ pub(crate) fn pack_nozzles(
         let tp = nf.throat_pos.map(|c| sanitize_f32(c) as f64);
         let x_lo = nf.x.first().copied().unwrap_or(0.0) as f64 - nf.x_throat as f64;
         let x_hi = nf.x.last().copied().unwrap_or(0.0) as f64 - nf.x_throat as f64;
-        let r_max = nf
-            .r_wall
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max) as f64
-            * nf.eta.last().copied().unwrap_or(1.0) as f64;
+        let r_max =
+            nf.r_wall.iter().copied().fold(0.0f32, f32::max) as f64 * nf.eta.last().copied().unwrap_or(1.0) as f64;
         bounds.expand_radius(add3(tp, scale3(ax, x_lo)), r_max);
         bounds.expand_radius(add3(tp, scale3(ax, x_hi)), r_max);
 
@@ -1258,11 +1187,7 @@ pub(crate) fn pack_nozzles(
                     let fr = &nf.frames[fi];
                     let fields: Vec<JsonValue> = kept_indices
                         .iter()
-                        .map(|&fi_idx| {
-                            fr.v.get(fi_idx)
-                                .map(|qf| bin.push_qfield(qf))
-                                .unwrap_or(JsonValue::Null)
-                        })
+                        .map(|&fi_idx| fr.v.get(fi_idx).map(|qf| bin.push_qfield(qf)).unwrap_or(JsonValue::Null))
                         .collect();
                     json!({
                         "t": sanitize_f64(fr.t),
@@ -1329,11 +1254,7 @@ pub(crate) fn pack_wbm_fields(
             bounds.expand([p[0] as f64, p[1] as f64, p[2] as f64]);
         }
 
-        let flat_verts: Vec<f32> = wf
-            .verts
-            .iter()
-            .flat_map(|p| p.map(sanitize_f32))
-            .collect();
+        let flat_verts: Vec<f32> = wf.verts.iter().flat_map(|p| p.map(sanitize_f32)).collect();
         let flat_tris: Vec<u32> = wf.tris.iter().flat_map(|t| *t).collect();
         let flat_lines: Vec<f32> = wf
             .lines
@@ -1349,14 +1270,9 @@ pub(crate) fn pack_wbm_fields(
                 ]
             })
             .collect();
-        let flat_points: Vec<f32> = wf
-            .points
-            .iter()
-            .flat_map(|p| p.map(sanitize_f32))
-            .collect();
+        let flat_points: Vec<f32> = wf.points.iter().flat_map(|p| p.map(sanitize_f32)).collect();
 
-        let is_pressure = wf.unit.eq_ignore_ascii_case("pa")
-            || wf.name.to_ascii_lowercase().contains("pressure");
+        let is_pressure = wf.unit.eq_ignore_ascii_case("pa") || wf.name.to_ascii_lowercase().contains("pressure");
         let mut enabled_quantities: Vec<&'static str> = Vec::new();
         if inc_real {
             enabled_quantities.push("real");
@@ -1396,13 +1312,7 @@ pub(crate) fn pack_wbm_fields(
                 .map(|vf| {
                     let mag: Vec<f32> = vf
                         .iter()
-                        .map(|c| {
-                            if c[0].is_finite() && c[1].is_finite() {
-                                c[0].hypot(c[1])
-                            } else {
-                                f32::NAN
-                            }
-                        })
+                        .map(|c| if c[0].is_finite() && c[1].is_finite() { c[0].hypot(c[1]) } else { f32::NAN })
                         .collect();
                     json!({
                         "re": bin.push_f32(&mag),

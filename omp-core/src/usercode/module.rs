@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 ///   PID with constant gains and no derivative term;
 /// * `physics`: Arrhenius property law, Dittus-Boelter `h`, Blasius / laminar friction factor, Gaussian source and an RMS
 ///   KPI (see the header of `examples/physics.wat`).
-pub const BUILTIN_MODULES: &[(&str, &str)] = &[("pi", include_str!("examples/pi.wat")), ("physics", include_str!("examples/physics.wat"))];
+pub const BUILTIN_MODULES: &[(&str, &str)] =
+    &[("pi", include_str!("examples/pi.wat")), ("physics", include_str!("examples/physics.wat"))];
 
 /// WAT source of the built-in module `name` (without the `builtin:` prefix).
 pub fn builtin_source(name: &str) -> Option<&'static str> {
@@ -67,7 +68,10 @@ impl UserModule {
         if let Some(name) = s.strip_prefix("builtin:") {
             let src = builtin_source(name.trim()).ok_or_else(|| UserCodeError::Load {
                 module: s.to_string(),
-                msg: format!("unknown built-in module; available: {}", BUILTIN_MODULES.iter().map(|(n, _)| format!("builtin:{n}")).collect::<Vec<_>>().join(", ")),
+                msg: format!(
+                    "unknown built-in module; available: {}",
+                    BUILTIN_MODULES.iter().map(|(n, _)| format!("builtin:{n}")).collect::<Vec<_>>().join(", ")
+                ),
             })?;
             return UserModule::from_wasm(s, src.as_bytes(), limits);
         }
@@ -81,11 +85,17 @@ impl UserModule {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "wasm" | "wat" => {
-                let bytes = std::fs::read(&path).map_err(|e| UserCodeError::Load { module: s.to_string(), msg: format!("cannot read '{}': {e}", path.display()) })?;
+                let bytes = std::fs::read(&path).map_err(|e| UserCodeError::Load {
+                    module: s.to_string(),
+                    msg: format!("cannot read '{}': {e}", path.display()),
+                })?;
                 UserModule::from_wasm(s, &bytes, limits)
             }
             "so" | "dylib" | "dll" => UserModule::from_native(s, &path, limits),
-            _ => Err(UserCodeError::Load { module: s.to_string(), msg: "unknown module type: expected .wasm, .wat, .so, .dylib or .dll".into() }),
+            _ => Err(UserCodeError::Load {
+                module: s.to_string(),
+                msg: "unknown module type: expected .wasm, .wat, .so, .dylib or .dll".into(),
+            }),
         }
     }
 
@@ -149,7 +159,10 @@ impl UserModule {
         } else if params.is_empty() {
             Ok(())
         } else {
-            Err(UserCodeError::Load { module: self.name.clone(), msg: "parameters given but the module has no 'omp_init'".into() })
+            Err(UserCodeError::Load {
+                module: self.name.clone(),
+                msg: "parameters given but the module has no 'omp_init'".into(),
+            })
         }
     }
 }

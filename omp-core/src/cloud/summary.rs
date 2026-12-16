@@ -47,11 +47,7 @@ pub fn stats(d: &[f64]) -> (f64, f64, f64) {
             mx = mx.max(v);
         }
     }
-    if mn > mx {
-        (last, f64::NAN, f64::NAN)
-    } else {
-        (last, mn, mx)
-    }
+    if mn > mx { (last, f64::NAN, f64::NAN) } else { (last, mn, mx) }
 }
 
 /// Channel entries of one case: index, component, name, unit, final / min / max.
@@ -60,7 +56,9 @@ pub fn channels_json(r: &CaseResult, query: Option<&str>) -> Vec<Json> {
     r.channels
         .iter()
         .enumerate()
-        .filter(|(_, c)| q.as_ref().is_none_or(|q| c.comp.to_lowercase().contains(q) || c.name.to_lowercase().contains(q)))
+        .filter(|(_, c)| {
+            q.as_ref().is_none_or(|q| c.comp.to_lowercase().contains(q) || c.name.to_lowercase().contains(q))
+        })
         .map(|(i, c)| {
             let (f, mn, mx) = r.data.get(i).map(|d| stats(d)).unwrap_or((f64::NAN, f64::NAN, f64::NAN));
             json!({"index": i, "component": c.comp, "name": c.name, "unit": c.unit, "final": f, "min": mn, "max": mx})
@@ -98,7 +96,8 @@ pub fn find_channel(r: &CaseResult, spec: &str) -> Option<usize> {
         let (c, n) = (c.trim(), n.trim());
         return r.channels.iter().position(|ch| ch.comp.to_lowercase() == c && ch.name.to_lowercase() == n);
     }
-    let by_name: Vec<usize> = r.channels.iter().enumerate().filter(|(_, c)| c.name.to_lowercase() == s).map(|(i, _)| i).collect();
+    let by_name: Vec<usize> =
+        r.channels.iter().enumerate().filter(|(_, c)| c.name.to_lowercase() == s).map(|(i, _)| i).collect();
     if by_name.len() == 1 {
         return Some(by_name[0]);
     }
@@ -167,7 +166,9 @@ pub fn series_json(r: &CaseResult, channels: &[String], max_points: usize) -> Re
             let i = find_channel(r, spec).ok_or("channel")?;
             let (t, y) = decimate(&r.time, &r.data[i], max_points);
             let ch = &r.channels[i];
-            with_t.push(json!({"index": i, "component": ch.comp, "name": ch.name, "unit": ch.unit, "time": t, "data": y}));
+            with_t.push(
+                json!({"index": i, "component": ch.comp, "name": ch.name, "unit": ch.unit, "time": t, "data": y}),
+            );
         }
         Ok(json!({"time": null, "series": with_t}))
     }

@@ -194,8 +194,7 @@ fn eval_mckyes_at_beta(soil: &SoilProps, tool: &BladeTool, beta_rad: f64) -> Opt
 /// total blade force over failure plane angle $\beta$.
 pub fn mckyes_ali_3d_force(soil: &SoilProps, tool: &BladeTool) -> McKyesAliResult {
     if tool.depth_m <= 0.0 {
-        return eval_mckyes_at_beta(soil, tool, (45.0 - 0.5 * soil.phi_deg).to_radians())
-            .unwrap();
+        return eval_mckyes_at_beta(soil, tool, (45.0 - 0.5 * soil.phi_deg).to_radians()).unwrap();
     }
     let b_min = 3.0_f64.to_radians();
     let b_max = (89.0 - soil.phi_deg.clamp(0.0, 60.0)).max(8.0).to_radians();
@@ -220,10 +219,7 @@ pub fn mckyes_ali_3d_force(soil: &SoilProps, tool: &BladeTool) -> McKyesAliResul
     let gr = 0.5 * (5.0_f64.sqrt() - 1.0);
     let mut x1 = hi - gr * (hi - lo);
     let mut x2 = lo + gr * (hi - lo);
-    let f_val = |b: f64| {
-        eval_mckyes_at_beta(soil, tool, b)
-            .map_or(f64::INFINITY, |r| r.total_force_n)
-    };
+    let f_val = |b: f64| eval_mckyes_at_beta(soil, tool, b).map_or(f64::INFINITY, |r| r.total_force_n);
     let mut f1 = f_val(x1);
     let mut f2 = f_val(x2);
     for _ in 0..35 {
@@ -291,12 +287,7 @@ pub fn simulate_dig_cycle(
 
     for i in 0..profile.len() {
         let (t, d, v, z) = profile[i];
-        let tool = BladeTool {
-            width_m: bucket_width_m,
-            depth_m: d.max(0.0),
-            rake_deg,
-            speed_mps: v.max(0.0),
-        };
+        let tool = BladeTool { width_m: bucket_width_m, depth_m: d.max(0.0), rake_deg, speed_mps: v.max(0.0) };
         let res = mckyes_ali_3d_force(soil, &tool);
         if i > 0 {
             let (tp, dp, vp, zp) = profile[i - 1];

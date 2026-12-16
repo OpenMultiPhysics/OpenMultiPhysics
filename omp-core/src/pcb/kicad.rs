@@ -10,8 +10,8 @@
 //! producing a reviewable unified diff.
 
 use super::board::{
-    ArcTrack, BoardModel, Footprint, LayerKind, Net, NetClass, Pad, PadShape, Point2, Stackup,
-    StackupLayer, Track, Via, ViaKind, Zone,
+    ArcTrack, BoardModel, Footprint, LayerKind, Net, NetClass, Pad, PadShape, Point2, Stackup, StackupLayer, Track,
+    Via, ViaKind, Zone,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -53,18 +53,11 @@ impl SExpr {
     }
 
     pub fn child(&self, name: &str) -> Option<&SExpr> {
-        self.as_list()?
-            .iter()
-            .skip(1)
-            .find(|node| node.tag() == Some(name))
+        self.as_list()?.iter().skip(1).find(|node| node.tag() == Some(name))
     }
 
     pub fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a SExpr> {
-        self.as_list()
-            .into_iter()
-            .flatten()
-            .skip(1)
-            .filter(move |node| node.tag() == Some(name))
+        self.as_list().into_iter().flatten().skip(1).filter(move |node| node.tag() == Some(name))
     }
 }
 
@@ -93,9 +86,7 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, String> {
             }
             b')' => {
                 pos += 1;
-                let list = stack
-                    .pop()
-                    .ok_or_else(|| format!("unexpected ')' at byte {pos}"))?;
+                let list = stack.pop().ok_or_else(|| format!("unexpected ')' at byte {pos}"))?;
                 let node = SExpr::List(list);
                 if let Some(parent) = stack.last_mut() {
                     parent.push(node);
@@ -140,10 +131,7 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, String> {
             }
             _ => {
                 let start = pos;
-                while pos < bytes.len()
-                    && !bytes[pos].is_ascii_whitespace()
-                    && bytes[pos] != b'('
-                    && bytes[pos] != b')'
+                while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'(' && bytes[pos] != b')'
                 {
                     pos += 1;
                 }
@@ -167,8 +155,7 @@ pub fn parse_sexpr(input: &str) -> Result<SExpr, String> {
 
 /// Reads and parses a `.kicad_pcb` file from disk.
 pub fn read_kicad_pcb_file(path: &Path) -> Result<BoardModel, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let mut board = parse_kicad_pcb(&text)?;
     if board.name.is_empty()
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -182,17 +169,10 @@ pub fn read_kicad_pcb_file(path: &Path) -> Result<BoardModel, String> {
 pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
     let root = parse_sexpr(text)?;
     if root.tag() != Some("kicad_pcb") {
-        return Err(format!(
-            "expected top-level (kicad_pcb ...), got {:?}",
-            root.tag()
-        ));
+        return Err(format!("expected top-level (kicad_pcb ...), got {:?}", root.tag()));
     }
 
-    let version = root
-        .child("version")
-        .and_then(|c| c.as_list()?.get(1)?.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let version = root.child("version").and_then(|c| c.as_list()?.get(1)?.as_str()).unwrap_or("unknown").to_string();
 
     let mut board = BoardModel {
         name: String::new(),
@@ -203,9 +183,7 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
     };
 
     if let Some(tb) = root.child("title_block")
-        && let Some(title) = tb
-            .child("title")
-            .and_then(|t| t.as_list()?.get(1)?.as_str())
+        && let Some(title) = tb.child("title").and_then(|t| t.as_list()?.get(1)?.as_str())
     {
         board.name = title.to_string();
     }
@@ -239,35 +217,17 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
                 _ => continue,
             };
             let lname = parts[1].as_str().unwrap_or("").to_string();
-            let ltype = ln
-                .child("type")
-                .and_then(|c| c.as_list()?.get(1)?.as_str())
-                .unwrap_or("");
-            let thickness = ln
-                .child("thickness")
-                .and_then(|c| c.as_list()?.get(1)?.as_f64())
-                .unwrap_or(0.035);
-            let er = ln
-                .child("epsilon_r")
-                .and_then(|c| c.as_list()?.get(1)?.as_f64())
-                .unwrap_or(4.2);
-            let loss_tan = ln
-                .child("loss_tangent")
-                .and_then(|c| c.as_list()?.get(1)?.as_f64())
-                .unwrap_or(0.02);
+            let ltype = ln.child("type").and_then(|c| c.as_list()?.get(1)?.as_str()).unwrap_or("");
+            let thickness = ln.child("thickness").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.035);
+            let er = ln.child("epsilon_r").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(4.2);
+            let loss_tan = ln.child("loss_tangent").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.02);
 
             let kind = match ltype.to_ascii_lowercase().as_str() {
-                "copper" => declared_cu_layers
-                    .iter()
-                    .find(|(n, _)| n == &lname)
-                    .map(|(_, k)| *k)
-                    .unwrap_or_else(|| {
-                        if lname == "F.Cu" || lname == "B.Cu" {
-                            LayerKind::Signal
-                        } else {
-                            LayerKind::Plane
-                        }
-                    }),
+                "copper" => {
+                    declared_cu_layers.iter().find(|(n, _)| n == &lname).map(|(_, k)| *k).unwrap_or_else(|| {
+                        if lname == "F.Cu" || lname == "B.Cu" { LayerKind::Signal } else { LayerKind::Plane }
+                    })
+                }
                 "core" | "prepreg" | "dielectric" => LayerKind::Dielectric,
                 "top solder mask" | "bottom solder mask" | "solder mask" => LayerKind::SolderMask,
                 "top silk screen" | "bottom silk screen" => LayerKind::Silkscreen,
@@ -287,10 +247,7 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
                 layer.thickness_mm = thickness;
                 board.stackup.layers.push(layer);
             } else {
-                board
-                    .stackup
-                    .layers
-                    .push(StackupLayer::dielectric(lname, thickness, er, loss_tan));
+                board.stackup.layers.push(StackupLayer::dielectric(lname, thickness, er, loss_tan));
             }
         }
     }
@@ -315,7 +272,8 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
                 continue;
             }
             let u = name.to_ascii_uppercase();
-            let is_ground = u == "GND" || u.contains("GND") || u.contains("VSS") || u.contains("AGND") || u.contains("DGND");
+            let is_ground =
+                u == "GND" || u.contains("GND") || u.contains("VSS") || u.contains("AGND") || u.contains("DGND");
             let is_power = !is_ground
                 && (u.starts_with("VCC")
                     || u.starts_with("VDD")
@@ -326,8 +284,23 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
                     || u.contains("PWR")
                     || u.contains("3V3")
                     || u.contains("1V8"));
-            let is_analog = u.contains("ADC") || u.contains("DAC") || u.contains("AIN") || u.contains("VREF") || u.contains("AGND") || u.contains("ANA");
-            let is_high_speed = u.contains("USB") || u.contains("CLK") || u.contains("DDR") || u.contains("PCIE") || u.contains("SERDES") || u.ends_with("_P") || u.ends_with("_N") || u.ends_with("_DP") || u.ends_with("_DN") || u.ends_with("+") || u.ends_with("-");
+            let is_analog = u.contains("ADC")
+                || u.contains("DAC")
+                || u.contains("AIN")
+                || u.contains("VREF")
+                || u.contains("AGND")
+                || u.contains("ANA");
+            let is_high_speed = u.contains("USB")
+                || u.contains("CLK")
+                || u.contains("DDR")
+                || u.contains("PCIE")
+                || u.contains("SERDES")
+                || u.ends_with("_P")
+                || u.ends_with("_N")
+                || u.ends_with("_DP")
+                || u.ends_with("_DN")
+                || u.ends_with("+")
+                || u.ends_with("-");
             board.nets.push(Net {
                 id,
                 name: name.to_string(),
@@ -374,28 +347,12 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
             _ => continue,
         };
         let cname = parts[1].as_str().unwrap_or("Default").to_string();
-        let trace_width_mm = nc
-            .child("trace_width")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.25);
-        let clearance_mm = nc
-            .child("clearance")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.20);
-        let via_dia_mm = nc
-            .child("via_dia")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.6);
-        let via_drill_mm = nc
-            .child("via_drill")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.3);
-        let diff_pair_width_mm = nc
-            .child("diff_pair_width")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64());
-        let diff_pair_gap_mm = nc
-            .child("diff_pair_gap")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64());
+        let trace_width_mm = nc.child("trace_width").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.25);
+        let clearance_mm = nc.child("clearance").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.20);
+        let via_dia_mm = nc.child("via_dia").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.6);
+        let via_drill_mm = nc.child("via_drill").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.3);
+        let diff_pair_width_mm = nc.child("diff_pair_width").and_then(|c| c.as_list()?.get(1)?.as_f64());
+        let diff_pair_gap_mm = nc.child("diff_pair_gap").and_then(|c| c.as_list()?.get(1)?.as_f64());
         let mut class_nets = Vec::new();
         for add_net in nc.children("add_net") {
             if let Some(nname) = add_net.as_list().and_then(|p| p.get(1)?.as_str()) {
@@ -420,24 +377,14 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
     // 5. Parse Edge.Cuts outline (gr_rect, gr_poly, or chained gr_line segments).
     let mut edge_segments: Vec<(Point2, Point2)> = Vec::new();
     for gr in root.children("gr_rect") {
-        let on_edge = gr
-            .child("layer")
-            .and_then(|c| c.as_list()?.get(1)?.as_str())
-            == Some("Edge.Cuts");
-        if on_edge
-            && let (Some(s), Some(e)) = (parse_xy(gr.child("start")), parse_xy(gr.child("end")))
-        {
+        let on_edge = gr.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()) == Some("Edge.Cuts");
+        if on_edge && let (Some(s), Some(e)) = (parse_xy(gr.child("start")), parse_xy(gr.child("end"))) {
             board.outline_mm = vec![[s[0], s[1]], [e[0], s[1]], [e[0], e[1]], [s[0], e[1]]];
         }
     }
     for gp in root.children("gr_poly") {
-        let on_edge = gp
-            .child("layer")
-            .and_then(|c| c.as_list()?.get(1)?.as_str())
-            == Some("Edge.Cuts");
-        if on_edge
-            && let Some(pts) = gp.child("pts")
-        {
+        let on_edge = gp.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()) == Some("Edge.Cuts");
+        if on_edge && let Some(pts) = gp.child("pts") {
             let poly = parse_pts(pts);
             if poly.len() >= 3 && board.outline_mm.is_empty() {
                 board.outline_mm = poly;
@@ -445,13 +392,8 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
         }
     }
     for gl in root.children("gr_line") {
-        let on_edge = gl
-            .child("layer")
-            .and_then(|c| c.as_list()?.get(1)?.as_str())
-            == Some("Edge.Cuts");
-        if on_edge
-            && let (Some(s), Some(e)) = (parse_xy(gl.child("start")), parse_xy(gl.child("end")))
-        {
+        let on_edge = gl.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()) == Some("Edge.Cuts");
+        if on_edge && let (Some(s), Some(e)) = (parse_xy(gl.child("start")), parse_xy(gl.child("end"))) {
             edge_segments.push((s, e));
         }
     }
@@ -461,16 +403,8 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
 
     // 6. Parse footprints (KiCad 7–9 `footprint`, legacy `module`).
     for fp_node in root.children("footprint").chain(root.children("module")) {
-        let package = fp_node
-            .as_list()
-            .and_then(|p| p.get(1)?.as_str())
-            .unwrap_or("")
-            .to_string();
-        let layer = fp_node
-            .child("layer")
-            .and_then(|c| c.as_list()?.get(1)?.as_str())
-            .unwrap_or("F.Cu")
-            .to_string();
+        let package = fp_node.as_list().and_then(|p| p.get(1)?.as_str()).unwrap_or("").to_string();
+        let layer = fp_node.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()).unwrap_or("F.Cu").to_string();
         let (pos_mm, rot_deg) = parse_at(fp_node.child("at")).unwrap_or(([0.0, 0.0], 0.0));
 
         let mut refdes = String::new();
@@ -531,23 +465,12 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
             let size_mm = parse_xy(pad_node.child("size")).unwrap_or([0.6, 0.6]);
             let drill_mm = pad_node
                 .child("drill")
-                .and_then(|d| {
-                    d.as_list()?
-                        .iter()
-                        .skip(1)
-                        .find_map(SExpr::as_f64)
-                })
+                .and_then(|d| d.as_list()?.iter().skip(1).find_map(SExpr::as_f64))
                 .unwrap_or(0.0);
             let layers: Vec<String> = pad_node
                 .child("layers")
                 .and_then(SExpr::as_list)
-                .map(|l| {
-                    l.iter()
-                        .skip(1)
-                        .filter_map(SExpr::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
+                .map(|l| l.iter().skip(1).filter_map(SExpr::as_str).map(str::to_string).collect())
                 .unwrap_or_else(|| vec![layer.clone()]);
             let net = pad_node
                 .child("net")
@@ -556,35 +479,15 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
                     if let Some(s) = lp.get(2).and_then(SExpr::as_str) {
                         Some(s.to_string())
                     } else {
-                        lp.get(1)
-                            .and_then(SExpr::as_u32)
-                            .and_then(|id| net_by_id.get(&id).cloned())
+                        lp.get(1).and_then(SExpr::as_u32).and_then(|id| net_by_id.get(&id).cloned())
                     }
                 })
                 .unwrap_or_default();
-            pads.push(Pad {
-                number,
-                pos_mm: [gx, gy],
-                size_mm,
-                shape,
-                drill_mm,
-                layers,
-                net,
-            });
+            pads.push(Pad { number, pos_mm: [gx, gy], size_mm, shape, drill_mm, layers, net });
         }
 
         let size_mm = estimate_footprint_size(&pads, &package);
-        board.footprints.push(Footprint {
-            refdes,
-            value,
-            package,
-            pos_mm,
-            rot_deg,
-            layer,
-            size_mm,
-            power_w,
-            pads,
-        });
+        board.footprints.push(Footprint { refdes, value, package, pos_mm, rot_deg, layer, size_mm, power_w, pads });
     }
 
     // 7. Parse straight tracks (`segment`).
@@ -597,58 +500,29 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
             Some(p) => p,
             None => continue,
         };
-        let width_mm = seg
-            .child("width")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.25);
-        let layer = seg
-            .child("layer")
-            .and_then(|c| c.as_list()?.get(1)?.as_str())
-            .unwrap_or("F.Cu")
-            .to_string();
+        let width_mm = seg.child("width").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.25);
+        let layer = seg.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()).unwrap_or("F.Cu").to_string();
         let net = seg
             .child("net")
             .and_then(|c| c.as_list()?.get(1)?.as_u32())
             .and_then(|id| net_by_id.get(&id).cloned())
             .unwrap_or_default();
-        board.tracks.push(Track {
-            start_mm,
-            end_mm,
-            width_mm,
-            layer,
-            net,
-        });
+        board.tracks.push(Track { start_mm, end_mm, width_mm, layer, net });
     }
 
     // 8. Parse arc tracks (`arc`).
     for arc in root.children("arc") {
-        if let (Some(start_mm), Some(mid_mm), Some(end_mm)) = (
-            parse_xy(arc.child("start")),
-            parse_xy(arc.child("mid")),
-            parse_xy(arc.child("end")),
-        ) {
-            let width_mm = arc
-                .child("width")
-                .and_then(|c| c.as_list()?.get(1)?.as_f64())
-                .unwrap_or(0.25);
-            let layer = arc
-                .child("layer")
-                .and_then(|c| c.as_list()?.get(1)?.as_str())
-                .unwrap_or("F.Cu")
-                .to_string();
+        if let (Some(start_mm), Some(mid_mm), Some(end_mm)) =
+            (parse_xy(arc.child("start")), parse_xy(arc.child("mid")), parse_xy(arc.child("end")))
+        {
+            let width_mm = arc.child("width").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.25);
+            let layer = arc.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()).unwrap_or("F.Cu").to_string();
             let net = arc
                 .child("net")
                 .and_then(|c| c.as_list()?.get(1)?.as_u32())
                 .and_then(|id| net_by_id.get(&id).cloned())
                 .unwrap_or_default();
-            board.arcs.push(ArcTrack {
-                start_mm,
-                mid_mm,
-                end_mm,
-                width_mm,
-                layer,
-                net,
-            });
+            board.arcs.push(ArcTrack { start_mm, mid_mm, end_mm, width_mm, layer, net });
         }
     }
 
@@ -658,41 +532,19 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
             Some(p) => p,
             None => continue,
         };
-        let size_mm = vn
-            .child("size")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.6);
-        let drill_mm = vn
-            .child("drill")
-            .and_then(|c| c.as_list()?.get(1)?.as_f64())
-            .unwrap_or(0.3);
+        let size_mm = vn.child("size").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.6);
+        let drill_mm = vn.child("drill").and_then(|c| c.as_list()?.get(1)?.as_f64()).unwrap_or(0.3);
         let layers: Vec<String> = vn
             .child("layers")
             .and_then(SExpr::as_list)
-            .map(|l| {
-                l.iter()
-                    .skip(1)
-                    .filter_map(SExpr::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|l| l.iter().skip(1).filter_map(SExpr::as_str).map(str::to_string).collect())
             .unwrap_or_else(|| vec!["F.Cu".into(), "B.Cu".into()]);
         let start_layer = layers.first().cloned().unwrap_or_else(|| "F.Cu".into());
         let end_layer = layers.last().cloned().unwrap_or_else(|| "B.Cu".into());
-        let kind = if vn
-            .as_list()
-            .is_some_and(|p| p.iter().any(|x| x.as_str() == Some("micro")))
-        {
+        let kind = if vn.as_list().is_some_and(|p| p.iter().any(|x| x.as_str() == Some("micro"))) {
             ViaKind::Micro
-        } else if vn
-            .as_list()
-            .is_some_and(|p| p.iter().any(|x| x.as_str() == Some("blind")))
-        {
-            if start_layer == "F.Cu" || end_layer == "B.Cu" {
-                ViaKind::Blind
-            } else {
-                ViaKind::Buried
-            }
+        } else if vn.as_list().is_some_and(|p| p.iter().any(|x| x.as_str() == Some("blind"))) {
+            if start_layer == "F.Cu" || end_layer == "B.Cu" { ViaKind::Blind } else { ViaKind::Buried }
         } else {
             ViaKind::Through
         };
@@ -721,26 +573,16 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
             .and_then(|c| c.as_list()?.get(1)?.as_str())
             .map(str::to_string)
             .or_else(|| {
-                zn.child("net")
-                    .and_then(|c| c.as_list()?.get(1)?.as_u32())
-                    .and_then(|id| net_by_id.get(&id).cloned())
+                zn.child("net").and_then(|c| c.as_list()?.get(1)?.as_u32()).and_then(|id| net_by_id.get(&id).cloned())
             })
             .unwrap_or_default();
-        let layer = zn
-            .child("layer")
-            .and_then(|c| c.as_list()?.get(1)?.as_str())
-            .unwrap_or("In1.Cu")
-            .to_string();
+        let layer = zn.child("layer").and_then(|c| c.as_list()?.get(1)?.as_str()).unwrap_or("In1.Cu").to_string();
         let name = zn
             .child("name")
             .and_then(|c| c.as_list()?.get(1)?.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{net}_{layer}"));
-        let outline_mm = zn
-            .child("polygon")
-            .and_then(|p| p.child("pts"))
-            .map(parse_pts)
-            .unwrap_or_default();
+        let outline_mm = zn.child("polygon").and_then(|p| p.child("pts")).map(parse_pts).unwrap_or_default();
         let mut filled_polygons_mm = Vec::new();
         for fp in zn.children("filled_polygon") {
             if let Some(pts) = fp.child("pts") {
@@ -757,14 +599,7 @@ pub fn parse_kicad_pcb(text: &str) -> Result<BoardModel, String> {
         {
             sl.plane_net = Some(net.clone());
         }
-        board.zones.push(Zone {
-            name,
-            net,
-            layer,
-            outline_mm,
-            filled_polygons_mm,
-            cutouts_mm: vec![],
-        });
+        board.zones.push(Zone { name, net, layer, outline_mm, filled_polygons_mm, cutouts_mm: vec![] });
     }
 
     Ok(board)
@@ -840,19 +675,11 @@ pub fn export_kicad_changes(original: &str, changes: &[PartChange]) -> ChangeExp
         updated_text.replace_range(start..end, &repl);
     }
 
-    let missing_refdes: Vec<String> = changes
-        .iter()
-        .filter(|c| !applied_refdes.iter().any(|a| a == &c.refdes))
-        .map(|c| c.refdes.clone())
-        .collect();
+    let missing_refdes: Vec<String> =
+        changes.iter().filter(|c| !applied_refdes.iter().any(|a| a == &c.refdes)).map(|c| c.refdes.clone()).collect();
 
     let unified_diff = build_unified_diff(original, &updated_text);
-    ChangeExportResult {
-        updated_text,
-        unified_diff,
-        applied_refdes,
-        missing_refdes,
-    }
+    ChangeExportResult { updated_text, unified_diff, applied_refdes, missing_refdes }
 }
 
 fn find_top_level_footprint_blocks(src: &str) -> Vec<(usize, usize)> {
@@ -1041,11 +868,7 @@ fn build_unified_diff(old: &str, new: &str) -> String {
 
 fn parse_xy(node: Option<&SExpr>) -> Option<Point2> {
     let parts = node?.as_list()?;
-    if parts.len() >= 3 {
-        Some([parts[1].as_f64()?, parts[2].as_f64()?])
-    } else {
-        None
-    }
+    if parts.len() >= 3 { Some([parts[1].as_f64()?, parts[2].as_f64()?]) } else { None }
 }
 
 fn parse_at(node: Option<&SExpr>) -> Option<(Point2, f64)> {
@@ -1081,8 +904,7 @@ fn chain_segments(segs: &[(Point2, Point2)]) -> Vec<Point2> {
     while !unused.is_empty() {
         let last = *poly.last().unwrap();
         if let Some(idx) = unused.iter().position(|(a, b)| {
-            (a[0] - last[0]).hypot(a[1] - last[1]) < tol
-                || (b[0] - last[0]).hypot(b[1] - last[1]) < tol
+            (a[0] - last[0]).hypot(a[1] - last[1]) < tol || (b[0] - last[0]).hypot(b[1] - last[1]) < tol
         }) {
             let (a, b) = unused.remove(idx);
             if (a[0] - last[0]).hypot(a[1] - last[1]) < tol {

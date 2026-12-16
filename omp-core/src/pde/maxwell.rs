@@ -18,10 +18,10 @@
 
 use super::assembly::Trip;
 use super::direct::{Csr, DirectSolver, Reduction};
-use super::eigen::{dense_gen_eig, sym_eigs, EigenResult};
+use super::eigen::{EigenResult, dense_gen_eig, sym_eigs};
 use super::mesh::SimplexMesh;
 use super::quad;
-use super::space::{nedelec_basis, Space, SpaceKind};
+use super::space::{Space, SpaceKind, nedelec_basis};
 use super::weakform::{At, Coef};
 
 /// Curl–curl (K) and mass (M) matrices over the edges.
@@ -33,7 +33,12 @@ pub struct CurlCurlSystem {
 }
 
 /// K_ij = ∫ ν curl φ_i · curl φ_j, M_ij = ∫ ε φ_i · φ_j with Nédélec functions (affine cells).
-pub fn assemble_curl_curl(mesh: &SimplexMesh, space: &Space, nu: &Coef<f64>, eps: &Coef<f64>) -> Result<CurlCurlSystem, String> {
+pub fn assemble_curl_curl(
+    mesh: &SimplexMesh,
+    space: &Space,
+    nu: &Coef<f64>,
+    eps: &Coef<f64>,
+) -> Result<CurlCurlSystem, String> {
     if space.kind != SpaceKind::Nedelec1 {
         return Err("curl–curl assembly needs the Nédélec space".into());
     }
@@ -47,7 +52,11 @@ pub fn assemble_curl_curl(mesh: &SimplexMesh, space: &Space, nu: &Coef<f64>, eps
         let mut ke = [[0.0; 6]; 6];
         let mut me = [[0.0; 6]; 6];
         for (xi, &w) in rule.pts.iter().zip(&rule.w) {
-            let lam = if mesh.dim == 2 { [1.0 - xi[0] - xi[1], xi[0], xi[1], 0.0] } else { [1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]] };
+            let lam = if mesh.dim == 2 {
+                [1.0 - xi[0] - xi[1], xi[0], xi[1], 0.0]
+            } else {
+                [1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]]
+            };
             let mut x = [0.0; 3];
             for v in 0..mesh.nv() {
                 for i in 0..3 {
@@ -118,7 +127,13 @@ pub fn cavity(mesh: &SimplexMesh, sys: &CurlCurlSystem, pec_tags: Option<&[u32]>
 
 /// The `nev` smallest nonzero cavity eigenvalues ω²με-scaled (k² for ν = ε = 1) with the gradient
 /// null space deflated. Vectors are returned over all edges (zero on PEC edges).
-pub fn maxwell_eigen(mesh: &SimplexMesh, sys: &CurlCurlSystem, pec_tags: Option<&[u32]>, nev: usize, tol: f64) -> Result<EigenResult, String> {
+pub fn maxwell_eigen(
+    mesh: &SimplexMesh,
+    sys: &CurlCurlSystem,
+    pec_tags: Option<&[u32]>,
+    nev: usize,
+    tol: f64,
+) -> Result<EigenResult, String> {
     let cav = cavity(mesh, sys, pec_tags);
     let n = cav.red.n_free();
     let nvf = cav.n_free_vertices;
@@ -187,7 +202,11 @@ pub fn maxwell_eigen(mesh: &SimplexMesh, sys: &CurlCurlSystem, pec_tags: Option<
 
 /// Full spectrum of the reduced cavity problem by a dense solve (small meshes, for verification):
 /// ascending eigenvalues including the gradient null space.
-pub fn cavity_spectrum_dense(mesh: &SimplexMesh, sys: &CurlCurlSystem, pec_tags: Option<&[u32]>) -> Result<(Vec<f64>, usize), String> {
+pub fn cavity_spectrum_dense(
+    mesh: &SimplexMesh,
+    sys: &CurlCurlSystem,
+    pec_tags: Option<&[u32]>,
+) -> Result<(Vec<f64>, usize), String> {
     let cav = cavity(mesh, sys, pec_tags);
     let n = cav.red.n_free();
     if n > 4000 {

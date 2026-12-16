@@ -10,30 +10,51 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::solver::{BodyKind, Collider, ColliderKind, CpuVbdSolver, VbdConfig, VbdStepStats};
-use super::{CHANNELS, VBD_BODY, VbdBackendChoice, parse_backend, parse_coupled_bodies, parse_kind, parse_pin_mode};
-use crate::assemble::{Ctx, NodeSrc, P, Probe, Target, Visual};
+use super::{
+    CHANNELS, VBD_BODY, VbdBackendChoice, VbdBodyParams, parse_backend, parse_coupled_bodies, parse_kind,
+    parse_pin_mode,
+};
+use crate::assemble::{Ctx, Probe, Target, Visual};
 use crate::chrono::Sim;
 use crate::model::{Component, Project};
+use crate::params::P;
+use crate::scene::NodeSrc;
 
-/// Candidate directories searched for the standalone `omp-vbd` executable.
+/// Candidate directories searched for the standalone `omp-vbd` executable (`OMP_VBD_DIR`,
+/// `lib/vbd`, package roots, and workspace `target/{dist,release,debug}`).
 pub fn vbd_search_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(d) = std::env::var_os("OMP_VBD_DIR") {
+    if let Some(d) = std::env::var_os("OMP_VBD_DIR")
+        && !d.is_empty()
+    {
         v.push(PathBuf::from(d));
     }
     for r in crate::platform::roots() {
         v.push(r.join("lib").join("vbd"));
         v.push(r.clone());
     }
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
     v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
     v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
     v
 }
 
-/// Locates the `omp-vbd` standalone GPU/CPU helper executable, if installed.
-pub fn locate_vbd() -> Option<PathBuf> {
+/// Locates the standalone `omp-vbd` GPU/CPU helper executable, if installed.
+pub fn locate_vbd_standalone() -> Option<PathBuf> {
     let file = if cfg!(windows) { "omp-vbd.exe" } else { "omp-vbd" };
     vbd_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+}
+
+/// Locates the `omp-vbd` helper executable (or the unified `omp-gpu` fallback), if installed.
+pub fn locate_vbd() -> Option<PathBuf> {
+    locate_vbd_standalone().or_else(crate::cfd::helper::locate_gpu)
+}
+
+fn resolve_vbd_cmd() -> Option<(PathBuf, Option<&'static str>)> {
+    if let Some(path) = locate_vbd_standalone() {
+        return Some((path, None));
+    }
+    crate::cfd::helper::locate_gpu().map(|path| (path, Some("vbd")))
 }
 
 #[inline]
@@ -43,11 +64,7 @@ fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 #[inline]
 fn vcross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -57,11 +74,7 @@ fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let cx = vcross(u, v);
     let t = [2.0 * cx[0], 2.0 * cx[1], 2.0 * cx[2]];
     let ct = vcross(u, t);
-    [
-        v[0] + s * t[0] + ct[0],
-        v[1] + s * t[1] + ct[1],
-        v[2] + s * t[2] + ct[2],
-    ]
+    [v[0] + s * t[0] + ct[0], v[1] + s * t[1] + ct[1], v[2] + s * t[2] + ct[2]]
 }
 
 #[inline]
@@ -78,9 +91,7 @@ struct VbdHelper {
 
 impl std::fmt::Debug for VbdHelper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VbdHelper")
-            .field("pid", &self.child.id())
-            .finish()
+        f.debug_struct("VbdHelper").field("pid", &self.child.id()).finish()
     }
 }
 
@@ -155,29 +166,24 @@ struct PositionsProtoReply {
 
 impl VbdHelper {
     fn spawn() -> Result<Self, String> {
-        let exe = locate_vbd().ok_or_else(|| {
-            "omp-vbd executable not found (set OMP_VBD_DIR or build the `vbd` crate)".to_string()
+        let (exe, subcmd) = resolve_vbd_cmd().ok_or_else(|| {
+            "omp-vbd / omp-gpu executable not found (set OMP_GPU_DIR / OMP_VBD_DIR or build the `omp-gpu` crate)"
+                .to_string()
         })?;
         let mut cmd = Command::new(&exe);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        cmd.env_remove("OMP_GPU_MODE");
+        if let Some(arg) = subcmd {
+            cmd.arg(arg);
+        }
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to launch '{}': {e}", exe.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "omp-vbd stdin handle unavailable".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "omp-vbd stdout handle unavailable".to_string())?;
+        let mut child = cmd.spawn().map_err(|e| format!("failed to launch '{}': {e}", exe.display()))?;
+        let stdin = child.stdin.take().ok_or_else(|| "omp-vbd stdin handle unavailable".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "omp-vbd stdout handle unavailable".to_string())?;
 
         let mut helper = Self {
             child,
@@ -186,8 +192,7 @@ impl VbdHelper {
             line_buf: String::with_capacity(1024),
         };
         let line = helper.request_line(&HelloReq { cmd: "hello" })?;
-        let hdr: ProtoHeader = serde_json::from_str(line)
-            .map_err(|e| format!("invalid omp-vbd hello reply: {e}"))?;
+        let hdr: ProtoHeader = serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd hello reply: {e}"))?;
         if !hdr.ok {
             return Err(hdr.error.unwrap_or_else(|| "omp-vbd hello rejected".into()));
         }
@@ -195,18 +200,14 @@ impl VbdHelper {
     }
 
     fn request_line<T: Serialize>(&mut self, msg: &T) -> Result<&str, String> {
-        serde_json::to_writer(&mut self.stdin, msg)
-            .map_err(|e| format!("omp-vbd serialize error: {e}"))?;
+        serde_json::to_writer(&mut self.stdin, msg).map_err(|e| format!("omp-vbd serialize error: {e}"))?;
         self.stdin
             .write_all(b"\n")
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("omp-vbd write error: {e}"))?;
 
         self.line_buf.clear();
-        let n = self
-            .stdout
-            .read_line(&mut self.line_buf)
-            .map_err(|e| format!("omp-vbd read error: {e}"))?;
+        let n = self.stdout.read_line(&mut self.line_buf).map_err(|e| format!("omp-vbd read error: {e}"))?;
         if n == 0 {
             return Err("omp-vbd exited unexpectedly".into());
         }
@@ -214,22 +215,14 @@ impl VbdHelper {
     }
 
     fn init_gpu(&mut self, id: usize, spec: &VbdConfig) -> Result<(String, VbdStepStats), String> {
-        let line = self.request_line(&InitReq {
-            cmd: "init",
-            id,
-            backend: "gpu",
-            device: -1,
-            spec,
-        })?;
-        let reply: InitProtoReply = serde_json::from_str(line)
-            .map_err(|e| format!("invalid omp-vbd init reply: {e}"))?;
+        let line = self.request_line(&InitReq { cmd: "init", id, backend: "gpu", device: -1, spec })?;
+        let reply: InitProtoReply =
+            serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd init reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd GPU init failed".into()));
         }
         let dev_name = reply.device_name.unwrap_or_else(|| "GPU".to_string());
-        let stats = reply
-            .stats
-            .ok_or_else(|| "omp-vbd init reply missing stats".to_string())?;
+        let stats = reply.stats.ok_or_else(|| "omp-vbd init reply missing stats".to_string())?;
         Ok((dev_name, stats))
     }
 
@@ -240,46 +233,28 @@ impl VbdHelper {
         gravity: [f64; 3],
         colliders: &[Collider],
     ) -> Result<(VbdStepStats, Vec<[f64; 6]>), String> {
-        let line = self.request_line(&StepReq {
-            cmd: "step",
-            id,
-            dt,
-            gravity,
-            colliders,
-            want_positions: false,
-        })?;
-        let reply: StepProtoReply = serde_json::from_str(line)
-            .map_err(|e| format!("invalid omp-vbd step reply: {e}"))?;
+        let line = self.request_line(&StepReq { cmd: "step", id, dt, gravity, colliders, want_positions: false })?;
+        let reply: StepProtoReply =
+            serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd step reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd step failed".into()));
         }
-        let stats = reply
-            .stats
-            .ok_or_else(|| "omp-vbd step reply missing stats".to_string())?;
+        let stats = reply.stats.ok_or_else(|| "omp-vbd step reply missing stats".to_string())?;
         Ok((stats, reply.wrenches))
     }
 
     fn get_positions(&mut self, id: usize) -> Result<Vec<[f32; 4]>, String> {
-        let line = self.request_line(&GetPositionsReq {
-            cmd: "get_positions",
-            id,
-            compact: true,
-        })?;
-        let reply: PositionsProtoReply = serde_json::from_str(line)
-            .map_err(|e| format!("invalid omp-vbd get_positions reply: {e}"))?;
+        let line = self.request_line(&GetPositionsReq { cmd: "get_positions", id, compact: true })?;
+        let reply: PositionsProtoReply =
+            serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd get_positions reply: {e}"))?;
         if !reply.ok {
-            return Err(reply
-                .error
-                .unwrap_or_else(|| "omp-vbd get_positions failed".into()));
+            return Err(reply.error.unwrap_or_else(|| "omp-vbd get_positions failed".into()));
         }
         if let Some(b64) = reply.positions_b64 {
             let bytes = crate::model::base64_decode(&b64)
                 .ok_or_else(|| "invalid base64 in omp-vbd positions_b64".to_string())?;
             if bytes.len() % 16 != 0 {
-                return Err(format!(
-                    "omp-vbd positions_b64 byte length {} is not a multiple of 16",
-                    bytes.len()
-                ));
+                return Err(format!("omp-vbd positions_b64 byte length {} is not a multiple of 16", bytes.len()));
             }
             let mut pts = Vec::with_capacity(bytes.len() / 16);
             for chunk in bytes.chunks_exact(16) {
@@ -430,9 +405,7 @@ fn build_rest_positions(spec: &VbdConfig) -> Vec<[f32; 4]> {
 
 /// Builds `Visual::Mesh` topology `(nv, tris, lines, line_radius, color)` and rest AABB bounds
 /// matching the discrete vertex numbering of `VbdProblem`.
-fn build_mesh_viz(
-    spec: &VbdConfig,
-) -> (usize, Vec<[u32; 3]>, Vec<[u32; 2]>, f32, [u8; 3], [[f64; 3]; 2]) {
+fn build_mesh_viz(spec: &VbdConfig) -> (usize, Vec<[u32; 3]>, Vec<[u32; 2]>, f32, [u8; 3], [[f64; 3]; 2]) {
     match spec.kind {
         BodyKind::Cloth => {
             let nx = spec.nx.max(1);
@@ -471,9 +444,7 @@ fn build_mesh_viz(
             let ly = spec.dims[1].abs().max(1e-4);
             let lz = spec.dims[2].abs().max(1e-4);
             let nv = (nx + 1) * (ny + 1) * (nz + 1);
-            let idx = |i: usize, j: usize, k: usize| -> u32 {
-                ((k * (ny + 1) + j) * (nx + 1) + i) as u32
-            };
+            let idx = |i: usize, j: usize, k: usize| -> u32 { ((k * (ny + 1) + j) * (nx + 1) + i) as u32 };
             let mut tris = Vec::with_capacity(4 * (nx * ny + ny * nz + nz * nx));
             // Bottom (k = 0, -Z) and Top (k = nz, +Z)
             for j in 0..ny {
@@ -503,16 +474,8 @@ fn build_mesh_viz(
                 }
             }
             let aabb = [
-                [
-                    spec.pos[0] - 0.5 * lx,
-                    spec.pos[1] - 0.5 * ly,
-                    spec.pos[2] - 0.5 * lz,
-                ],
-                [
-                    spec.pos[0] + 0.5 * lx,
-                    spec.pos[1] + 0.5 * ly,
-                    spec.pos[2] + 0.5 * lz,
-                ],
+                [spec.pos[0] - 0.5 * lx, spec.pos[1] - 0.5 * ly, spec.pos[2] - 0.5 * lz],
+                [spec.pos[0] + 0.5 * lx, spec.pos[1] + 0.5 * ly, spec.pos[2] + 0.5 * lz],
             ];
             (nv, tris, Vec::new(), 0.0, [220, 128, 72], aabb)
         }
@@ -577,9 +540,7 @@ fn resolve_body_id<'a>(
                 return Ok((*id, Some(comp)));
             }
         }
-        return Err(format!(
-            "coupled body '{trimmed}' has no Chrono rigid body handle"
-        ));
+        return Err(format!("coupled body '{trimmed}' has no Chrono rigid body handle"));
     }
     for v in &cx.visuals {
         if let Visual::Body { id, name: vname, .. } = v
@@ -648,23 +609,12 @@ fn resolve_collider_shape(
     }
 
     for v in &cx.visuals {
-        if let Visual::Body {
-            id,
-            shape,
-            dims,
-            offset,
-            ..
-        } = v
+        if let Visual::Body { id, shape, dims, offset, .. } = v
             && *id == bid
         {
             return match *shape {
                 0 => (ColliderKind::Box, *dims, *offset, friction),
-                1 => (
-                    ColliderKind::Sphere,
-                    [dims[0].abs().max(1e-4), 0.0, 0.0],
-                    *offset,
-                    friction,
-                ),
+                1 => (ColliderKind::Sphere, [dims[0].abs().max(1e-4), 0.0, 0.0], *offset, friction),
                 2 => (ColliderKind::Cylinder, *dims, *offset, friction),
                 3 => (
                     ColliderKind::Box,
@@ -672,12 +622,7 @@ fn resolve_collider_shape(
                     *offset,
                     friction,
                 ),
-                _ => (
-                    ColliderKind::Sphere,
-                    [dims[0].abs().max(0.05), 0.0, 0.0],
-                    *offset,
-                    friction,
-                ),
+                _ => (ColliderKind::Sphere, [dims[0].abs().max(0.05), 0.0, 0.0], *offset, friction),
             };
         }
     }
@@ -685,11 +630,7 @@ fn resolve_collider_shape(
     (ColliderKind::Sphere, [0.1, 0.0, 0.0], [0.0; 3], friction)
 }
 
-fn ensure_body_loads(
-    cx: &mut Ctx,
-    body_loads: &mut HashMap<i32, [i32; 6]>,
-    bid: i32,
-) -> Result<(), String> {
+fn ensure_body_loads(cx: &mut Ctx, body_loads: &mut HashMap<i32, [i32; 6]>, bid: i32) -> Result<(), String> {
     if bid < 0 || body_loads.contains_key(&bid) {
         return Ok(());
     }
@@ -712,11 +653,7 @@ pub(crate) fn build(
     case: usize,
     targets: &HashMap<(u32, String), Target>,
 ) -> Result<Option<VbdRt>, String> {
-    let comps: Vec<&Component> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == VBD_BODY)
-        .collect();
+    let comps: Vec<&Component> = project.components.iter().filter(|c| c.kind == VBD_BODY).collect();
     if comps.is_empty() {
         return Ok(None);
     }
@@ -728,10 +665,11 @@ pub(crate) fn build(
         .iter()
         .map(|comp| {
             let pp = P { comp, project, case };
-            let kind = parse_kind(&pp.choice("kind")).unwrap_or(BodyKind::Cloth);
-            let nx = pp.int("nx").unwrap_or(1).max(1) as usize;
-            let ny = pp.int("ny").unwrap_or(1).max(1) as usize;
-            let nz = pp.int("nz").unwrap_or(1).max(1) as usize;
+            let vp = VbdBodyParams::read(&pp);
+            let kind = parse_kind(&vp.kind).unwrap_or(BodyKind::Cloth);
+            let nx = vp.nx.max(1) as usize;
+            let ny = vp.ny.max(1) as usize;
+            let nz = vp.nz.max(1) as usize;
             match kind {
                 BodyKind::Cloth => (nx + 1) * (ny + 1),
                 BodyKind::SoftTet => (nx + 1) * (ny + 1) * (nz + 1),
@@ -751,17 +689,18 @@ pub(crate) fn build(
 
     for comp in comps {
         let pp = P { comp, project, case };
-        let kind = parse_kind(&pp.choice("kind"))?;
-        let pin_mode = parse_pin_mode(&pp.choice("pin_mode"))?;
-        let backend_choice = parse_backend(&pp.choice("backend"))?;
+        let vp = VbdBodyParams::try_read(&pp)?;
+        let kind = parse_kind(&vp.kind)?;
+        let pin_mode = parse_pin_mode(&vp.pin_mode)?;
+        let backend_choice = parse_backend(&vp.backend)?;
 
-        let dims = pp.vec3("dims")?;
-        let pos = pp.vec3("pos")?;
-        let nx = pp.int("nx")?.max(1) as usize;
-        let ny = pp.int("ny")?.max(1) as usize;
-        let nz = pp.int("nz")?.max(1) as usize;
-        let substeps = pp.int("substeps")?.max(1) as usize;
-        let iterations = pp.int("iterations")?.max(1) as usize;
+        let dims = vp.dims;
+        let pos = vp.pos;
+        let nx = vp.nx.max(1) as usize;
+        let ny = vp.ny.max(1) as usize;
+        let nz = vp.nz.max(1) as usize;
+        let substeps = vp.substeps.max(1) as usize;
+        let iterations = vp.iterations.max(1) as usize;
 
         let spec = VbdConfig {
             kind,
@@ -770,23 +709,23 @@ pub(crate) fn build(
             nx,
             ny,
             nz,
-            rho: pp.num("rho")?,
-            young: pp.num("young")?,
-            nu: pp.num("nu")?,
-            bending: pp.num("bending")?,
-            damping: pp.num("damping")?,
+            rho: vp.rho,
+            young: vp.young,
+            nu: vp.nu,
+            bending: vp.bending,
+            damping: vp.damping,
             substeps,
             iterations,
             pin_mode,
-            friction: pp.num("friction")?.max(0.0),
-            floor_z: pp.num("floor_z")?,
-            self_collision: pp.boolean("self_collision"),
-            contact_thickness: pp.num("contact_thickness")?.max(1e-4),
+            friction: vp.friction.max(0.0),
+            floor_z: vp.floor_z,
+            self_collision: vp.self_collision,
+            contact_thickness: vp.contact_thickness.max(1e-4),
         };
 
         let mut coupled = Vec::new();
         let mut seen_bids: BTreeSet<i32> = BTreeSet::new();
-        for bname in parse_coupled_bodies(&pp.text("coupled_bodies")) {
+        for bname in parse_coupled_bodies(&vp.coupled_bodies) {
             let (bid, c_opt) = resolve_body_id(cx, project, targets, &bname)?;
             if !seen_bids.insert(bid) {
                 continue;
@@ -794,14 +733,7 @@ pub(crate) fn build(
             let (ckind, cdims, coff, cfric) = resolve_collider_shape(cx, project, case, bid, c_opt);
             ensure_body_loads(cx, &mut body_loads, bid)?;
             body_set.insert(bid);
-            coupled.push(CoupledBody {
-                bid,
-                body_idx: 0,
-                kind: ckind,
-                dims: cdims,
-                offset: coff,
-                friction: cfric,
-            });
+            coupled.push(CoupledBody { bid, body_idx: 0, kind: ckind, dims: cdims, offset: coff, friction: cfric });
         }
 
         let try_gpu = match backend_choice {
@@ -835,15 +767,10 @@ pub(crate) fn build(
                     }
                 }
             } else if backend_choice == VbdBackendChoice::Gpu {
-                let msg = helper_failed_msg
-                    .clone()
-                    .unwrap_or_else(|| "omp-vbd GPU helper unavailable".to_string());
+                let msg = helper_failed_msg.clone().unwrap_or_else(|| "omp-vbd GPU helper unavailable".to_string());
                 return Err(format!("{}: {msg}", comp.name));
             } else if let Some(msg) = &helper_failed_msg {
-                cx.log.push(format!(
-                    "{}: {msg}; using in-process CPU Rayon backend.",
-                    comp.name
-                ));
+                cx.log.push(format!("{}: {msg}; using in-process CPU Rayon backend.", comp.name));
             }
         }
 
@@ -854,8 +781,7 @@ pub(crate) fn build(
             ));
             (InstanceBackend::GpuHelper { proto_id: pid }, stats)
         } else {
-            let cpu = CpuVbdSolver::from_config(&spec)
-                .map_err(|e| format!("{}: {e}", comp.name))?;
+            let cpu = CpuVbdSolver::from_config(&spec).map_err(|e| format!("{}: {e}", comp.name))?;
             let stats = cpu.stats();
             if backend_choice == VbdBackendChoice::Cpu
                 || (backend_choice == VbdBackendChoice::Auto && total_nv < GPU_MIN_VERTICES)
@@ -899,11 +825,7 @@ pub(crate) fn build(
     }
 
     let body_ids: Vec<i32> = body_set.into_iter().collect();
-    let body_index: HashMap<i32, usize> = body_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &bid)| (bid, idx))
-        .collect();
+    let body_index: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(idx, &bid)| (bid, idx)).collect();
     let mut max_coupled = 0usize;
     for inst in &mut instances {
         max_coupled = max_coupled.max(inst.coupled.len());
@@ -911,10 +833,7 @@ pub(crate) fn build(
             cb.body_idx = body_index[&cb.bid];
         }
     }
-    let body_loads_dense: Vec<Option<[i32; 6]>> = body_ids
-        .iter()
-        .map(|bid| body_loads.get(bid).copied())
-        .collect();
+    let body_loads_dense: Vec<Option<[i32; 6]>> = body_ids.iter().map(|bid| body_loads.get(bid).copied()).collect();
     let nb = body_ids.len();
 
     Ok(Some(VbdRt {
@@ -1032,22 +951,14 @@ impl VbdRt {
 
                 let (stats, wrenches) = match &mut inst.backend {
                     InstanceBackend::GpuHelper { proto_id } => {
-                        let helper = self
-                            .helper
-                            .as_mut()
-                            .ok_or_else(|| format!("{}: omp-vbd helper missing", inst.name))?;
+                        let helper =
+                            self.helper.as_mut().ok_or_else(|| format!("{}: omp-vbd helper missing", inst.name))?;
                         helper
                             .step(*proto_id, dt, self.gravity, &self.colliders_buf)
                             .map_err(|e| format!("{}: {e}", inst.name))?
                     }
                     InstanceBackend::CpuLocal(cpu) => cpu
-                        .step(
-                            dt,
-                            self.gravity,
-                            &self.colliders_buf,
-                            Some(inst.substeps),
-                            Some(inst.iterations),
-                        )
+                        .step(dt, self.gravity, &self.colliders_buf, Some(inst.substeps), Some(inst.iterations))
                         .map_err(|e| format!("{}: {e}", inst.name))?,
                 };
 
@@ -1096,10 +1007,7 @@ impl VbdRt {
             let t_loc = qrot_inv(quat, t_w);
             for k in 0..3 {
                 sim.function_set_const(fns[k], if f_loc[k].is_finite() { f_loc[k] } else { 0.0 });
-                sim.function_set_const(
-                    fns[3 + k],
-                    if t_loc[k].is_finite() { t_loc[k] } else { 0.0 },
-                );
+                sim.function_set_const(fns[3 + k], if t_loc[k].is_finite() { t_loc[k] } else { 0.0 });
             }
         }
 

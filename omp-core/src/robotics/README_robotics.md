@@ -2,7 +2,7 @@
 
 [Root README](../../../README.md) · [User Manual](../../README.md) · [Bibliography](../../../BIBLIOGRAPHY.md)
 
-This manual covers OpenMultiPhysics's pure-Rust robotics stack (`omp/src/robotics/`), live robotics control blocks (`ctl_ik`, `ctl_diff_ik`, `ctl_osc`, `ctl_onnx` in `omp/src/control_blocks.rs`), turnkey robot description import (URDF, MJCF, and OpenUSD `UsdPhysics`), and Python vectorized reinforcement learning with zero-copy DLPack perception (`pyomp.VecEnv`). All formulations are clean-room implementations of open peer-reviewed literature in SI units (`m`, `kg`, `s`, `rad`, `N`, `N·m`, `kg·m²`).
+This manual covers OpenMultiPhysics's pure-Rust robotics stack (`omp-core/src/robotics/`), live robotics control blocks (`ctl_ik`, `ctl_diff_ik`, `ctl_osc`, `ctl_onnx` in `omp-core/src/control/blocks.rs`), turnkey robot description import (URDF, MJCF, and OpenUSD `UsdPhysics`), and Python vectorized reinforcement learning with zero-copy DLPack perception (`pyomp.VecEnv`). All formulations are clean-room implementations of open peer-reviewed literature in SI units (`m`, `kg`, `s`, `rad`, `N`, `N·m`, `kg·m²`).
 
 ---
 
@@ -100,7 +100,7 @@ Unified robot importer (`import_robot_from_path`, `import_robot_from_str`, `omp-
 
 | Example ID | Highlights |
 |---|---|
-| `humanoid_leg_actuator_codesign` | Flagship 3-DOF humanoid leg (hip, knee, ankle): 48 V Li-ion pack, three FOC PMSM QDD/planetary actuators (`omp/src/drivetrain/actuator.rs`) with housing reaction torques, torso IMU, output rolling bearings with $L_{10m}$ life monitors, and winding-to-housing thermal CHT |
+| `humanoid_leg_actuator_codesign` | Flagship 3-DOF humanoid leg (hip, knee, ankle): 48 V Li-ion pack, three FOC PMSM QDD/planetary actuators (`omp-core/src/drivetrain/actuator.rs`) with housing reaction torques, torso IMU, output rolling bearings with $L_{10m}$ life monitors, and winding-to-housing thermal CHT |
 | `robot_quadruped_onnx_policy` | 12-DOF quadruped driven by a 100 Hz inline pure-Rust `ctl_onnx` MLP policy with 1-tick (`10 ms`) actuation latency ring buffer, torso push rejection, and 1.5 Hz diagonal trot |
 | `robot_quadruped_soft_soil` | 12-DOF quadruped standing and stepping on two-way coupled MPM Drucker–Prager granular sand |
 | `robot_quadruped_trot` | 12-DOF quadruped diagonal trot gait |

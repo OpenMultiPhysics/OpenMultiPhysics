@@ -2,8 +2,8 @@
 //! `P⁺ = (I − K H) P (I − K H)ᵀ + K R Kᵀ` (Bucy & Joseph 1968), which stays symmetric positive
 //! semidefinite in floating point.
 
-use super::{meas_cov, Filter, LinearModel, StateModel};
-use crate::rom::linalg::{cholesky, chol_solve_mat, DMat};
+use super::{Filter, LinearModel, StateModel, meas_cov};
+use crate::rom::linalg::{DMat, chol_solve_mat, cholesky};
 
 /// Linear Kalman filter.
 #[derive(Clone, Debug)]

@@ -22,7 +22,10 @@ enum Kind {
     Elementary,
     ThreeBody,
     /// low-pressure Arrhenius (ln A, b, T_a) and Troe (A, T3, T1, T2)
-    Falloff { low: (f64, f64, f64), troe: Option<[f64; 4]> },
+    Falloff {
+        low: (f64, f64, f64),
+        troe: Option<[f64; 4]>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -135,12 +138,18 @@ impl Kinetics {
         };
         let conc: f64 = quantity / (length * length * length);
         let phases = doc.get("phases").and_then(|p| p.as_sequence()).cloned().unwrap_or_default();
-        let ph = phases.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(mech.phase.as_str())).or(phases.first()).cloned();
+        let ph = phases
+            .iter()
+            .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(mech.phase.as_str()))
+            .or(phases.first())
+            .cloned();
         let sections: Vec<String> = match ph.as_ref().and_then(|p| p.get("reactions")) {
             None => vec!["reactions".into()],
             Some(serde_yaml::Value::String(s)) if s == "all" || s == "declared-species" => vec!["reactions".into()],
             Some(serde_yaml::Value::String(s)) if s == "none" => vec![],
-            Some(serde_yaml::Value::Sequence(v)) => v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+            Some(serde_yaml::Value::Sequence(v)) => {
+                v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+            }
             _ => vec!["reactions".into()],
         };
         let ns = mech.n();
@@ -181,9 +190,13 @@ impl Kinetics {
                 let order: f64 = reac.iter().map(|x| x.1).sum();
                 let arr = |v: Option<&serde_yaml::Value>, n: f64| -> Result<(f64, f64, f64), String> {
                     let v = v.ok_or_else(|| format!("reaction '{eq}': missing rate constant"))?;
-                    let a = v.get("A").and_then(num).ok_or_else(|| format!("reaction '{eq}': A is not a plain number"))?;
+                    let a =
+                        v.get("A").and_then(num).ok_or_else(|| format!("reaction '{eq}': A is not a plain number"))?;
                     let b = v.get("b").and_then(num).unwrap_or(0.0);
-                    let e = v.get("Ea").and_then(num).ok_or_else(|| format!("reaction '{eq}': Ea is not a plain number"))?;
+                    let e = v
+                        .get("Ea")
+                        .and_then(num)
+                        .ok_or_else(|| format!("reaction '{eq}': Ea is not a plain number"))?;
                     if a <= 0.0 {
                         return Err(format!("reaction '{eq}': A ≤ 0 is not supported"));
                     }
@@ -212,12 +225,19 @@ impl Kinetics {
                 };
                 let (kind, arr_hi, effv) = match ty {
                     "elementary" | "Arrhenius" if !m1 => (Kind::Elementary, arr(r.get("rate-constant"), order)?, None),
-                    "three-body" | "elementary" | "Arrhenius" => (Kind::ThreeBody, arr(r.get("rate-constant"), order + 1.0)?, Some(eff(1.0))),
+                    "three-body" | "elementary" | "Arrhenius" => {
+                        (Kind::ThreeBody, arr(r.get("rate-constant"), order + 1.0)?, Some(eff(1.0)))
+                    }
                     "falloff" => {
                         let low = arr(r.get("low-P-rate-constant"), order + 1.0)?;
                         let high = arr(r.get("high-P-rate-constant"), order)?;
                         let troe = match r.get("Troe") {
-                            Some(t) => Some([t.get("A").and_then(num).unwrap_or(0.0), t.get("T3").and_then(num).unwrap_or(1e30), t.get("T1").and_then(num).unwrap_or(1e30), t.get("T2").and_then(num).unwrap_or(f64::NAN)]),
+                            Some(t) => Some([
+                                t.get("A").and_then(num).unwrap_or(0.0),
+                                t.get("T3").and_then(num).unwrap_or(1e30),
+                                t.get("T1").and_then(num).unwrap_or(1e30),
+                                t.get("T2").and_then(num).unwrap_or(f64::NAN),
+                            ]),
                             None => None,
                         };
                         if r.get("SRI").is_some() || r.get("Tsang").is_some() {
@@ -263,9 +283,25 @@ impl Kinetics {
         }
         let lt = t.ln();
         let lc0 = (P_REF / (RU * t)).ln();
-        let pw = |c: f64, n: f64| if n == 1.0 { c } else if n == 2.0 { c * c } else { c.max(0.0).powf(n) };
+        let pw = |c: f64, n: f64| {
+            if n == 1.0 {
+                c
+            } else if n == 2.0 {
+                c * c
+            } else {
+                c.max(0.0).powf(n)
+            }
+        };
         // derivative of c^n
-        let dpw = |c: f64, n: f64| if n == 1.0 { 1.0 } else if n == 2.0 { 2.0 * c } else { n * c.max(1e-300).powf(n - 1.0) };
+        let dpw = |c: f64, n: f64| {
+            if n == 1.0 {
+                1.0
+            } else if n == 2.0 {
+                2.0 * c
+            } else {
+                n * c.max(1e-300).powf(n - 1.0)
+            }
+        };
         for r in &self.rx {
             let mut kf = (r.arr.0 + r.arr.1 * lt - r.arr.2 / t).exp();
             let m = r.eff.as_ref().map(|e| (0..ns).map(|k| e[k] * c[k]).sum::<f64>()).unwrap_or(1.0);
@@ -298,7 +334,8 @@ impl Kinetics {
             let mut q = fwd;
             let mut kr = 0.0;
             if r.rev {
-                let dg: f64 = r.prod.iter().map(|(k, n)| n * g[*k]).sum::<f64>() - r.reac.iter().map(|(k, n)| n * g[*k]).sum::<f64>();
+                let dg: f64 = r.prod.iter().map(|(k, n)| n * g[*k]).sum::<f64>()
+                    - r.reac.iter().map(|(k, n)| n * g[*k]).sum::<f64>();
                 let lkc = -dg + r.dnu * lc0;
                 kr = kf * (-lkc).exp();
                 let mut rev = kr;
@@ -445,7 +482,16 @@ impl Kinetics {
     /// Integrates the cell reactor over dt (mass fractions in place, normalized and non-negative): one ROS2 step
     /// when its error estimate allows, else steps under error control starting from `h` (the cell's last step).
     /// Returns the number of steps.
-    pub fn react(&self, mech: &Mech, rho: f64, t: f64, y: &mut [f64], dt: f64, h: &mut f64, s: &mut Scratch) -> Result<usize, String> {
+    pub fn react(
+        &self,
+        mech: &Mech,
+        rho: f64,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+        h: &mut f64,
+        s: &mut Scratch,
+    ) -> Result<usize, String> {
         let ns = self.ns;
         let n = ns + 1;
         let mut z = vec![0.0; n];
@@ -508,7 +554,19 @@ pub struct Scratch {
 impl Scratch {
     pub fn new(ns: usize) -> Scratch {
         let n = ns + 1;
-        Scratch { c: vec![0.0; ns], g: vec![0.0; ns], hr: vec![0.0; ns], ek: vec![0.0; ns], jc: vec![0.0; ns * ns], dq: vec![0.0; ns], wd2: vec![0.0; ns], wd: vec![0.0; ns], f0: vec![0.0; n], f1: vec![0.0; n], jac: vec![0.0; n * n] }
+        Scratch {
+            c: vec![0.0; ns],
+            g: vec![0.0; ns],
+            hr: vec![0.0; ns],
+            ek: vec![0.0; ns],
+            jc: vec![0.0; ns * ns],
+            dq: vec![0.0; ns],
+            wd2: vec![0.0; ns],
+            wd: vec![0.0; ns],
+            f0: vec![0.0; n],
+            f1: vec![0.0; n],
+            jac: vec![0.0; n * n],
+        }
     }
 }
 

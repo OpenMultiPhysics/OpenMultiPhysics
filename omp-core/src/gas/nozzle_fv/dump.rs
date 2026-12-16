@@ -6,10 +6,10 @@
 //! `header.json` (sizes, scheme constants, mechanism thermodynamics), `steps.jsonl` (one line per study step: the
 //! boundary conditions of the network), `final.json` (totals of the run).
 
-use super::grid::{Bc, Grid, BND, IDX, NBR};
+use super::grid::{BND, Bc, Grid, IDX, NBR};
 use super::solver::{Acc, Ambient, Inflow, Solver};
 use crate::gas::thermo::{Mech, RU};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -52,7 +52,15 @@ impl Dump {
     /// The dump when `OMP_NOZZLE_DUMP` names a directory.
     pub fn from_env() -> Option<Dump> {
         let root = std::env::var_os("OMP_NOZZLE_DUMP").filter(|v| !v.is_empty())?;
-        Some(Dump { root: root.into(), dir: None, steps: None, failed: false, tot: Acc::default(), retries: 0, flow_steps: 0 })
+        Some(Dump {
+            root: root.into(),
+            dir: None,
+            steps: None,
+            failed: false,
+            tot: Acc::default(),
+            retries: 0,
+            flow_steps: 0,
+        })
     }
 
     pub fn started(&self) -> bool {
@@ -84,7 +92,8 @@ impl Dump {
         if self.started() {
             return;
         }
-        let safe: String = comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let safe: String =
+            comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         if let Err(e) = std::fs::create_dir_all(&self.root) {
             return self.fail("create the dump directory", e);
         }

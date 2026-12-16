@@ -6,12 +6,12 @@
 //! [`to_fe_part_env_checked`] / [`to_geom2d_env_checked`] to inspect explicit loss warnings.
 
 use super::eval::{
-    EvaluatedOp, apply_transform_2d_fe_features, apply_transform_3d_fe_features, eval_2d_features,
-    format_obj_string, lower_geom_op, materialize_import_file,
+    EvaluatedOp, apply_transform_2d_fe_features, apply_transform_3d_fe_features, eval_2d_features, format_obj_string,
+    lower_geom_op, materialize_import_file,
 };
 use super::{
-    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector,
-    GeometryAsset, ImportSource, MeshSpec, NodeOverride, ParamEnv, ParamNum, v2_num, v3_num,
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset,
+    ImportSource, MeshSpec, NodeOverride, ParamEnv, ParamNum, v2_num, v3_num,
 };
 use crate::fe::geom::{add, mat_vec, rot_matrix, scale, unit};
 use crate::fe::select::DEFAULT_CREASE_ANGLE;
@@ -68,11 +68,7 @@ pub fn from_fe_part(part: &FePart, mp: &MeshParams, name: impl Into<String>) -> 
                     selectors.push(GeomSelector::Tangent { seed: *seed, angle_deg: *angle });
                 }
                 FeSelector::TangentEdge { seed, angle, crease } => {
-                    selectors.push(GeomSelector::TangentEdge {
-                        seed: *seed,
-                        angle_deg: *angle,
-                        crease: *crease,
-                    });
+                    selectors.push(GeomSelector::TangentEdge { seed: *seed, angle_deg: *angle, crease: *crease });
                 }
                 FeSelector::CadFace { feature, face } => {
                     selectors.push(GeomSelector::CadFace { feature: *feature, face: *face });
@@ -132,36 +128,21 @@ pub fn from_fe_part(part: &FePart, mp: &MeshParams, name: impl Into<String>) -> 
 
 fn fe_shape_to_geom_op(s: &FeShape) -> GeomOp {
     match s {
-        FeShape::Box { center, size, rot } => GeomOp::Box {
-            center: v3_num(*center),
-            size: v3_num(*size),
-            rot_deg: v3_num(*rot),
-        },
-        FeShape::Sphere { center, r } => GeomOp::Sphere {
-            center: v3_num(*center),
-            radius: ParamNum::Num(*r),
-        },
-        FeShape::Cylinder { a, b, r } => GeomOp::Cylinder {
-            a: v3_num(*a),
-            b: v3_num(*b),
-            radius: ParamNum::Num(*r),
-        },
-        FeShape::Cone { a, b, ra, rb } => GeomOp::Cone {
-            a: v3_num(*a),
-            b: v3_num(*b),
-            ra: ParamNum::Num(*ra),
-            rb: ParamNum::Num(*rb),
-        },
+        FeShape::Box { center, size, rot } => {
+            GeomOp::Box { center: v3_num(*center), size: v3_num(*size), rot_deg: v3_num(*rot) }
+        }
+        FeShape::Sphere { center, r } => GeomOp::Sphere { center: v3_num(*center), radius: ParamNum::Num(*r) },
+        FeShape::Cylinder { a, b, r } => GeomOp::Cylinder { a: v3_num(*a), b: v3_num(*b), radius: ParamNum::Num(*r) },
+        FeShape::Cone { a, b, ra, rb } => {
+            GeomOp::Cone { a: v3_num(*a), b: v3_num(*b), ra: ParamNum::Num(*ra), rb: ParamNum::Num(*rb) }
+        }
         FeShape::Torus { center, axis, major, minor } => GeomOp::Torus {
             center: v3_num(*center),
             axis: v3_num(*axis),
             major: ParamNum::Num(*major),
             minor: ParamNum::Num(*minor),
         },
-        FeShape::Ellipsoid { center, semi } => GeomOp::Ellipsoid {
-            center: v3_num(*center),
-            semi: v3_num(*semi),
-        },
+        FeShape::Ellipsoid { center, semi } => GeomOp::Ellipsoid { center: v3_num(*center), semi: v3_num(*semi) },
         FeShape::SurfaceMesh { path, scale, offset, crease } => GeomOp::SurfaceImport {
             src: ImportSource {
                 path: path.clone(),
@@ -172,52 +153,27 @@ fn fe_shape_to_geom_op(s: &FeShape) -> GeomOp {
             },
         },
         FeShape::VolumeMesh { path, scale, offset } => GeomOp::VolumeImport {
-            src: ImportSource {
-                path: path.clone(),
-                scale: *scale,
-                offset: *offset,
-                ..Default::default()
-            },
+            src: ImportSource { path: path.clone(), scale: *scale, offset: *offset, ..Default::default() },
         },
-        FeShape::Rect { center, size, angle } => GeomOp::Rect {
-            center: v2_num(*center),
-            size: v2_num(*size),
-            angle_deg: ParamNum::Num(*angle),
-        },
-        FeShape::Circle { center, r } => GeomOp::Circle {
-            center: v2_num(*center),
-            radius: ParamNum::Num(*r),
-        },
-        FeShape::Ellipse { center, semi, angle } => GeomOp::Ellipse {
-            center: v2_num(*center),
-            semi: v2_num(*semi),
-            angle_deg: ParamNum::Num(*angle),
-        },
-        FeShape::Polygon { pts } => GeomOp::Polygon {
-            pts: pts.iter().copied().map(v2_num).collect(),
-        },
+        FeShape::Rect { center, size, angle } => {
+            GeomOp::Rect { center: v2_num(*center), size: v2_num(*size), angle_deg: ParamNum::Num(*angle) }
+        }
+        FeShape::Circle { center, r } => GeomOp::Circle { center: v2_num(*center), radius: ParamNum::Num(*r) },
+        FeShape::Ellipse { center, semi, angle } => {
+            GeomOp::Ellipse { center: v2_num(*center), semi: v2_num(*semi), angle_deg: ParamNum::Num(*angle) }
+        }
+        FeShape::Polygon { pts } => GeomOp::Polygon { pts: pts.iter().copied().map(v2_num).collect() },
         FeShape::ShellMesh { path, scale, offset } => GeomOp::ShellMeshImport {
-            src: ImportSource {
-                path: path.clone(),
-                scale: *scale,
-                offset: *offset,
-                ..Default::default()
-            },
+            src: ImportSource { path: path.clone(), scale: *scale, offset: *offset, ..Default::default() },
         },
-        FeShape::Line { a, b } => GeomOp::Line {
-            a: v3_num(*a),
-            b: v3_num(*b),
-        },
+        FeShape::Line { a, b } => GeomOp::Line { a: v3_num(*a), b: v3_num(*b) },
         FeShape::Arc { center, start, axis, angle } => GeomOp::Arc {
             center: v3_num(*center),
             start: v3_num(*start),
             axis: v3_num(*axis),
             angle_deg: ParamNum::Num(*angle),
         },
-        FeShape::Polyline { pts } => GeomOp::Polyline {
-            pts: pts.iter().copied().map(v3_num).collect(),
-            closed: false,
-        },
+        FeShape::Polyline { pts } => GeomOp::Polyline { pts: pts.iter().copied().map(v3_num).collect(), closed: false },
         FeShape::Helix { center, axis, radius, pitch, turns } => GeomOp::Helix {
             center: v3_num(*center),
             axis: v3_num(*axis),
@@ -226,12 +182,7 @@ fn fe_shape_to_geom_op(s: &FeShape) -> GeomOp {
             turns: ParamNum::Num(*turns),
         },
         FeShape::PointsFile { path, scale, offset } => GeomOp::PointsCsv {
-            src: ImportSource {
-                path: path.clone(),
-                scale: *scale,
-                offset: *offset,
-                ..Default::default()
-            },
+            src: ImportSource { path: path.clone(), scale: *scale, offset: *offset, ..Default::default() },
         },
     }
 }
@@ -250,24 +201,15 @@ pub fn to_fe_part_env(asset: &GeometryAsset, env: &ParamEnv) -> Option<FePart> {
 
 /// Checked conversion from a single-region [`GeometryAsset`] to [`FePart`], returning explicit
 /// error messages when conversion is impossible and warnings for any dropped/approximated items.
-pub fn to_fe_part_env_checked(
-    asset: &GeometryAsset,
-    env: &ParamEnv,
-) -> Result<(FePart, Vec<String>), String> {
+pub fn to_fe_part_env_checked(asset: &GeometryAsset, env: &ParamEnv) -> Result<(FePart, Vec<String>), String> {
     if asset.effective_regions().len() > 1 {
-        return Err(format!(
-            "cannot convert multi-region GeometryAsset '{}' to single-region FePart",
-            asset.name
-        ));
+        return Err(format!("cannot convert multi-region GeometryAsset '{}' to single-region FePart", asset.name));
     }
     let mut warnings = Vec::new();
     let mut features = Vec::new();
     for feat in &asset.features {
         if !feat.enabled {
-            warnings.push(format!(
-                "feature #{} ('{}') is disabled and was omitted from FePart",
-                feat.id, feat.name
-            ));
+            warnings.push(format!("feature #{} ('{}') is disabled and was omitted from FePart", feat.id, feat.name));
             continue;
         }
         if feat.op == BoolOpOrMod::Partition {
@@ -323,10 +265,7 @@ pub fn to_fe_part_env_checked(
         features.push(FeFeature { op, shape });
     }
     if features.is_empty() {
-        return Err(format!(
-            "GeometryAsset '{}' has no enabled features to convert to FePart",
-            asset.name
-        ));
+        return Err(format!("GeometryAsset '{}' has no enabled features to convert to FePart", asset.name));
     }
     if features[0].op != FeBoolOp::Union {
         warnings.push("first feature started with Subtract/Intersect; coerced to Union in FePart".into());
@@ -348,31 +287,16 @@ pub fn to_fe_part_env_checked(
             if !ov.add_nodes.is_empty() {
                 sel.push(FeSelector::Nodes { ids: ov.add_nodes.clone() });
             }
-            if !ov.remove_nodes.is_empty()
-                || !ov.add_positions.is_empty()
-                || !ov.remove_positions.is_empty()
-            {
+            if !ov.remove_nodes.is_empty() || !ov.add_positions.is_empty() || !ov.remove_positions.is_empty() {
                 warnings.push(format!(
                     "interface '{}': node removals / positional overrides cannot be represented in FePart and were dropped",
                     iface.name
                 ));
             }
         }
-        areas.push(Area {
-            name: iface.name.clone(),
-            sel,
-            surface_only: iface.surface_only,
-        });
+        areas.push(Area { name: iface.name.clone(), sel, surface_only: iface.surface_only });
     }
-    Ok((
-        FePart {
-            dim: asset.dim.to_part_dim(),
-            features,
-            plane: asset.plane,
-            areas,
-        },
-        warnings,
-    ))
+    Ok((FePart { dim: asset.dim.to_part_dim(), features, plane: asset.plane, areas }, warnings))
 }
 
 fn apply_transform_1d_fe_features(
@@ -418,62 +342,25 @@ fn apply_transform_1d_fe_features(
     Ok(())
 }
 
-fn evaluated_op_to_fe_shape(
-    dim: GeomDim,
-    ctx: &str,
-    lowered: EvaluatedOp,
-) -> Result<FeShape, String> {
+fn evaluated_op_to_fe_shape(dim: GeomDim, ctx: &str, lowered: EvaluatedOp) -> Result<FeShape, String> {
     match lowered {
-        EvaluatedOp::Box { center, size, rot_deg } => Ok(FeShape::Box {
-            center,
-            size,
-            rot: rot_deg,
-        }),
-        EvaluatedOp::Sphere { center, radius } => Ok(FeShape::Sphere {
-            center,
-            r: radius,
-        }),
-        EvaluatedOp::Cylinder { a, b, radius } => Ok(FeShape::Cylinder {
-            a,
-            b,
-            r: radius,
-        }),
+        EvaluatedOp::Box { center, size, rot_deg } => Ok(FeShape::Box { center, size, rot: rot_deg }),
+        EvaluatedOp::Sphere { center, radius } => Ok(FeShape::Sphere { center, r: radius }),
+        EvaluatedOp::Cylinder { a, b, radius } => Ok(FeShape::Cylinder { a, b, r: radius }),
         EvaluatedOp::Cone { a, b, ra, rb } => Ok(FeShape::Cone { a, b, ra, rb }),
-        EvaluatedOp::Torus { center, axis, major, minor } => Ok(FeShape::Torus {
-            center,
-            axis,
-            major,
-            minor,
-        }),
+        EvaluatedOp::Torus { center, axis, major, minor } => Ok(FeShape::Torus { center, axis, major, minor }),
         EvaluatedOp::Ellipsoid { center, semi } => Ok(FeShape::Ellipsoid { center, semi }),
         EvaluatedOp::SurfaceImport { src } => {
             let path = materialize_import_file(&src)?;
-            Ok(FeShape::SurfaceMesh {
-                path,
-                scale: src.scale,
-                offset: src.offset,
-                crease: src.crease,
-            })
+            Ok(FeShape::SurfaceMesh { path, scale: src.scale, offset: src.offset, crease: src.crease })
         }
         EvaluatedOp::VolumeImport { src } => {
             let path = materialize_import_file(&src)?;
-            Ok(FeShape::VolumeMesh {
-                path,
-                scale: src.scale,
-                offset: src.offset,
-            })
+            Ok(FeShape::VolumeMesh { path, scale: src.scale, offset: src.offset })
         }
-        EvaluatedOp::Rect { center, size, angle_deg } => Ok(FeShape::Rect {
-            center,
-            size,
-            angle: angle_deg,
-        }),
+        EvaluatedOp::Rect { center, size, angle_deg } => Ok(FeShape::Rect { center, size, angle: angle_deg }),
         EvaluatedOp::Circle { center, radius } => Ok(FeShape::Circle { center, r: radius }),
-        EvaluatedOp::Ellipse { center, semi, angle_deg } => Ok(FeShape::Ellipse {
-            center,
-            semi,
-            angle: angle_deg,
-        }),
+        EvaluatedOp::Ellipse { center, semi, angle_deg } => Ok(FeShape::Ellipse { center, semi, angle: angle_deg }),
         EvaluatedOp::Polygon { pts } => Ok(FeShape::Polygon { pts }),
         EvaluatedOp::RegularPolygon { center, radius, sides, angle_deg } => {
             let g2s = G2Shape::RegularPolygon { center, radius, sides, angle_deg };
@@ -487,39 +374,24 @@ fn evaluated_op_to_fe_shape(
         }
         EvaluatedOp::ShellMeshImport { src } => {
             let path = materialize_import_file(&src)?;
-            Ok(FeShape::ShellMesh {
-                path,
-                scale: src.scale,
-                offset: src.offset,
-            })
+            Ok(FeShape::ShellMesh { path, scale: src.scale, offset: src.offset })
         }
         EvaluatedOp::Line { a, b } => Ok(FeShape::Line { a, b }),
-        EvaluatedOp::Arc { center, start, axis, angle_deg } => Ok(FeShape::Arc {
-            center,
-            start,
-            axis,
-            angle: angle_deg,
-        }),
+        EvaluatedOp::Arc { center, start, axis, angle_deg } => {
+            Ok(FeShape::Arc { center, start, axis, angle: angle_deg })
+        }
         EvaluatedOp::Polyline { mut pts, closed } if dim == GeomDim::D1 => {
             if closed && pts.len() >= 2 {
                 pts.push(pts[0]);
             }
             Ok(FeShape::Polyline { pts })
         }
-        EvaluatedOp::Helix { center, axis, radius, pitch, turns } => Ok(FeShape::Helix {
-            center,
-            axis,
-            radius,
-            pitch,
-            turns,
-        }),
+        EvaluatedOp::Helix { center, axis, radius, pitch, turns } => {
+            Ok(FeShape::Helix { center, axis, radius, pitch, turns })
+        }
         EvaluatedOp::PointsCsv { src } if dim == GeomDim::D1 => {
             let path = materialize_import_file(&src)?;
-            Ok(FeShape::PointsFile {
-                path,
-                scale: src.scale,
-                offset: src.offset,
-            })
+            Ok(FeShape::PointsFile { path, scale: src.scale, offset: src.offset })
         }
         _ => Err(format!("{ctx}: operation cannot be represented directly in FePart")),
     }
@@ -529,22 +401,15 @@ fn geom_sel_to_fe_sel(s: &GeomSelector) -> Option<FeSelector> {
     match s {
         GeomSelector::CadFace { feature, face } => Some(FeSelector::CadFace { feature: *feature, face: *face }),
         GeomSelector::Tangent { seed, angle_deg } => Some(FeSelector::Tangent { seed: *seed, angle: *angle_deg }),
-        GeomSelector::TangentEdge { seed, angle_deg, crease } => Some(FeSelector::TangentEdge {
-            seed: *seed,
-            angle: *angle_deg,
-            crease: *crease,
-        }),
-        GeomSelector::Plane { point, normal, tol } => Some(FeSelector::Plane {
-            point: *point,
-            normal: *normal,
-            tol: *tol,
-        }),
+        GeomSelector::TangentEdge { seed, angle_deg, crease } => {
+            Some(FeSelector::TangentEdge { seed: *seed, angle: *angle_deg, crease: *crease })
+        }
+        GeomSelector::Plane { point, normal, tol } => {
+            Some(FeSelector::Plane { point: *point, normal: *normal, tol: *tol })
+        }
         GeomSelector::Box { min, max } => Some(FeSelector::Box { min: *min, max: *max }),
         GeomSelector::Sphere { center, radius } => Some(FeSelector::Sphere { center: *center, r: *radius }),
-        GeomSelector::Paint { pts, radius } => Some(FeSelector::Paint {
-            pts: pts.clone(),
-            radius: *radius,
-        }),
+        GeomSelector::Paint { pts, radius } => Some(FeSelector::Paint { pts: pts.clone(), radius: *radius }),
         GeomSelector::Nearest { point } => Some(FeSelector::Nearest { point: *point }),
         GeomSelector::All => Some(FeSelector::All),
         GeomSelector::CadEdge { .. } | GeomSelector::CadVertex { .. } | GeomSelector::Region { .. } => None,
@@ -561,43 +426,30 @@ pub fn from_geom2d(g: &Geom2D, name: impl Into<String>) -> GeometryAsset {
             G2BoolOp::Intersect => BoolOpOrMod::Intersect,
         };
         let shape = match &f.shape {
-            G2Shape::Rect { center, size, angle_deg } => GeomOp::Rect {
-                center: v2_num(*center),
-                size: v2_num(*size),
-                angle_deg: ParamNum::Num(*angle_deg),
-            },
-            G2Shape::Circle { center, radius } => GeomOp::Circle {
-                center: v2_num(*center),
-                radius: ParamNum::Num(*radius),
-            },
-            G2Shape::Polygon { pts } => GeomOp::Polygon {
-                pts: pts.iter().copied().map(v2_num).collect(),
-            },
+            G2Shape::Rect { center, size, angle_deg } => {
+                GeomOp::Rect { center: v2_num(*center), size: v2_num(*size), angle_deg: ParamNum::Num(*angle_deg) }
+            }
+            G2Shape::Circle { center, radius } => {
+                GeomOp::Circle { center: v2_num(*center), radius: ParamNum::Num(*radius) }
+            }
+            G2Shape::Polygon { pts } => GeomOp::Polygon { pts: pts.iter().copied().map(v2_num).collect() },
             G2Shape::RegularPolygon { center, radius, sides, angle_deg } => GeomOp::RegularPolygon {
                 center: v2_num(*center),
                 radius: ParamNum::Num(*radius),
                 sides: *sides,
                 angle_deg: ParamNum::Num(*angle_deg),
             },
-            G2Shape::Sketch { start, segs, closed } => GeomOp::Sketch {
-                start: v2_num(*start),
-                segs: segs.clone(),
-                closed: *closed,
-            },
-            G2Shape::Polyline { pts, closed } => GeomOp::Polyline {
-                pts: pts.iter().map(|&p| v3_num([p[0], p[1], 0.0])).collect(),
-                closed: *closed,
-            },
+            G2Shape::Sketch { start, segs, closed } => {
+                GeomOp::Sketch { start: v2_num(*start), segs: segs.clone(), closed: *closed }
+            }
+            G2Shape::Polyline { pts, closed } => {
+                GeomOp::Polyline { pts: pts.iter().map(|&p| v3_num([p[0], p[1], 0.0])).collect(), closed: *closed }
+            }
             G2Shape::TriMesh { pts, tris } => {
                 let verts3: Vec<[f64; 3]> = pts.iter().map(|&p| [p[0], p[1], 0.0]).collect();
-                let tris32: Vec<[u32; 3]> = tris
-                    .iter()
-                    .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
-                    .collect();
+                let tris32: Vec<[u32; 3]> = tris.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
                 let obj = format_obj_string(&verts3, &tris32, &[]);
-                GeomOp::ShellMeshImport {
-                    src: ImportSource::from_embedded("trimesh.obj", obj.as_bytes()),
-                }
+                GeomOp::ShellMeshImport { src: ImportSource::from_embedded("trimesh.obj", obj.as_bytes()) }
             }
         };
         features.push(GeomFeature {
@@ -638,28 +490,16 @@ pub fn to_geom2d_env(asset: &GeometryAsset, env: &ParamEnv) -> Option<Geom2D> {
 
 /// Checked conversion from a 2D [`GeometryAsset`] to [`Geom2D`], propagating evaluation errors
 /// and returning explicit warnings for any dropped or approximated features.
-pub fn to_geom2d_env_checked(
-    asset: &GeometryAsset,
-    env: &ParamEnv,
-) -> Result<(Geom2D, Vec<String>), String> {
+pub fn to_geom2d_env_checked(asset: &GeometryAsset, env: &ParamEnv) -> Result<(Geom2D, Vec<String>), String> {
     if asset.dim != GeomDim::D2 {
-        return Err(format!(
-            "cannot convert {:?} GeometryAsset '{}' to Geom2D (expected D2)",
-            asset.dim, asset.name
-        ));
+        return Err(format!("cannot convert {:?} GeometryAsset '{}' to Geom2D (expected D2)", asset.dim, asset.name));
     }
     let (g2, _, shell_import, mut warnings) = eval_2d_features(asset, env)?;
     for f in &asset.features {
         if !f.enabled {
-            warnings.push(format!(
-                "feature #{} ('{}') is disabled and was omitted from Geom2D",
-                f.id, f.name
-            ));
+            warnings.push(format!("feature #{} ('{}') is disabled and was omitted from Geom2D", f.id, f.name));
         } else if matches!(f.shape, GeomOp::Ellipse { .. }) {
-            warnings.push(format!(
-                "feature #{} ('{}'): Ellipse was approximated as a 64-gon in Geom2D",
-                f.id, f.name
-            ));
+            warnings.push(format!("feature #{} ('{}'): Ellipse was approximated as a 64-gon in Geom2D", f.id, f.name));
         }
     }
     if shell_import.is_some() {
@@ -683,14 +523,7 @@ fn single_feature_asset(
         name: n.clone(),
         dim,
         plane: Plane::default(),
-        features: vec![GeomFeature {
-            id: 1,
-            name: n,
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape: op,
-        }],
+        features: vec![GeomFeature { id: 1, name: n, enabled: true, op: BoolOpOrMod::Union, region: None, shape: op }],
         regions: Vec::new(),
         interfaces: Vec::new(),
         mesh_spec: Some(MeshSpec {
@@ -718,11 +551,7 @@ pub fn box3d(name: impl Into<String>, center: [f64; 3], size: [f64; 3], rot_deg:
     single_feature_asset(
         GeomDim::D3,
         name,
-        GeomOp::Box {
-            center: v3_num(center),
-            size: v3_num(size),
-            rot_deg: v3_num(rot_deg),
-        },
+        GeomOp::Box { center: v3_num(center), size: v3_num(size), rot_deg: v3_num(rot_deg) },
         crate::fe::ElemShape::Tet4,
         h,
     )
@@ -733,10 +562,7 @@ pub fn sphere(name: impl Into<String>, center: [f64; 3], radius: f64) -> Geometr
     single_feature_asset(
         GeomDim::D3,
         name,
-        GeomOp::Sphere {
-            center: v3_num(center),
-            radius: ParamNum::Num(radius),
-        },
+        GeomOp::Sphere { center: v3_num(center), radius: ParamNum::Num(radius) },
         crate::fe::ElemShape::Tet4,
         h,
     )
@@ -748,11 +574,7 @@ pub fn cylinder(name: impl Into<String>, a: [f64; 3], b: [f64; 3], radius: f64) 
     single_feature_asset(
         GeomDim::D3,
         name,
-        GeomOp::Cylinder {
-            a: v3_num(a),
-            b: v3_num(b),
-            radius: ParamNum::Num(radius),
-        },
+        GeomOp::Cylinder { a: v3_num(a), b: v3_num(b), radius: ParamNum::Num(radius) },
         crate::fe::ElemShape::Tet4,
         h,
     )
@@ -764,12 +586,7 @@ pub fn cone(name: impl Into<String>, a: [f64; 3], b: [f64; 3], ra: f64, rb: f64)
     single_feature_asset(
         GeomDim::D3,
         name,
-        GeomOp::Cone {
-            a: v3_num(a),
-            b: v3_num(b),
-            ra: ParamNum::Num(ra),
-            rb: ParamNum::Num(rb),
-        },
+        GeomOp::Cone { a: v3_num(a), b: v3_num(b), ra: ParamNum::Num(ra), rb: ParamNum::Num(rb) },
         crate::fe::ElemShape::Tet4,
         h,
     )
@@ -798,11 +615,7 @@ pub fn rect2d(name: impl Into<String>, center: [f64; 2], size: [f64; 2], angle_d
     single_feature_asset(
         GeomDim::D2,
         name,
-        GeomOp::Rect {
-            center: v2_num(center),
-            size: v2_num(size),
-            angle_deg: ParamNum::Num(angle_deg),
-        },
+        GeomOp::Rect { center: v2_num(center), size: v2_num(size), angle_deg: ParamNum::Num(angle_deg) },
         crate::fe::ElemShape::Tri3,
         h,
     )
@@ -813,10 +626,7 @@ pub fn circle2d(name: impl Into<String>, center: [f64; 2], radius: f64) -> Geome
     single_feature_asset(
         GeomDim::D2,
         name,
-        GeomOp::Circle {
-            center: v2_num(center),
-            radius: ParamNum::Num(radius),
-        },
+        GeomOp::Circle { center: v2_num(center), radius: ParamNum::Num(radius) },
         crate::fe::ElemShape::Tri3,
         h,
     )
@@ -835,9 +645,7 @@ pub fn polygon2d(name: impl Into<String>, pts: &[[f64; 2]]) -> GeometryAsset {
     single_feature_asset(
         GeomDim::D2,
         name,
-        GeomOp::Polygon {
-            pts: pts.iter().copied().map(v2_num).collect(),
-        },
+        GeomOp::Polygon { pts: pts.iter().copied().map(v2_num).collect() },
         crate::fe::ElemShape::Tri3,
         h,
     )
@@ -846,16 +654,7 @@ pub fn polygon2d(name: impl Into<String>, pts: &[[f64; 2]]) -> GeometryAsset {
 pub fn line1d(name: impl Into<String>, a: [f64; 3], b: [f64; 3]) -> GeometryAsset {
     let len = crate::fe::geom::dist(a, b);
     let h = (len * 0.1).max(1e-9);
-    single_feature_asset(
-        GeomDim::D1,
-        name,
-        GeomOp::Line {
-            a: v3_num(a),
-            b: v3_num(b),
-        },
-        crate::fe::ElemShape::Seg2,
-        h,
-    )
+    single_feature_asset(GeomDim::D1, name, GeomOp::Line { a: v3_num(a), b: v3_num(b) }, crate::fe::ElemShape::Seg2, h)
 }
 
 pub fn polyline1d(name: impl Into<String>, pts: &[[f64; 3]], closed: bool) -> GeometryAsset {
@@ -864,10 +663,7 @@ pub fn polyline1d(name: impl Into<String>, pts: &[[f64; 3]], closed: bool) -> Ge
     single_feature_asset(
         GeomDim::D1,
         name,
-        GeomOp::Polyline {
-            pts: pts.iter().copied().map(v3_num).collect(),
-            closed,
-        },
+        GeomOp::Polyline { pts: pts.iter().copied().map(v3_num).collect(), closed },
         crate::fe::ElemShape::Seg2,
         h,
     )
@@ -891,11 +687,7 @@ pub fn box_face_interfaces(
         out.push(GeomInterfaceDef {
             name: name.to_string(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: pt,
-                normal: nrm,
-                tol: 1e-6 * (1.0 + size[ax].abs()),
-            }],
+            selectors: vec![GeomSelector::Plane { point: pt, normal: nrm, tol: 1e-6 * (1.0 + size[ax].abs()) }],
             surface_only: true,
             frame_axis: None,
             default_domain: domain,
@@ -924,11 +716,7 @@ pub fn rect_edge_interfaces(
         .map(|(&name, (point, normal, span))| GeomInterfaceDef {
             name: name.to_string(),
             entity_kind: GeomEntityKind::Line,
-            selectors: vec![GeomSelector::Plane {
-                point,
-                normal,
-                tol: 1e-6 * (1.0 + span.abs()),
-            }],
+            selectors: vec![GeomSelector::Plane { point, normal, tol: 1e-6 * (1.0 + span.abs()) }],
             surface_only: true,
             frame_axis: None,
             default_domain: domain,
@@ -947,14 +735,15 @@ pub fn default_asset_for(kind: &str) -> Option<(GeometryAsset, Option<String>)> 
         frame_axis: None,
         default_domain: domain,
     };
-    let all_iface = |name: &str, entity_kind: GeomEntityKind, surface_only: bool, domain: Option<Domain>| GeomInterfaceDef {
-        name: name.to_string(),
-        entity_kind,
-        selectors: vec![GeomSelector::All],
-        surface_only,
-        frame_axis: None,
-        default_domain: domain,
-    };
+    let all_iface =
+        |name: &str, entity_kind: GeomEntityKind, surface_only: bool, domain: Option<Domain>| GeomInterfaceDef {
+            name: name.to_string(),
+            entity_kind,
+            selectors: vec![GeomSelector::All],
+            surface_only,
+            frame_axis: None,
+            default_domain: domain,
+        };
     let mut frame_iface = pt_iface("frame", [0.0; 3], Some(Domain::Mech));
     frame_iface.frame_axis = Some([0.0, 0.0, 1.0]);
 
@@ -1049,10 +838,7 @@ pub fn default_asset_for(kind: &str) -> Option<(GeometryAsset, Option<String>)> 
             a.interfaces = vec![GeomInterfaceDef {
                 name: "region".into(),
                 entity_kind: GeomEntityKind::Volume,
-                selectors: vec![GeomSelector::Box {
-                    min: [-0.15, -0.1, -0.1],
-                    max: [-0.05, 0.1, 0.1],
-                }],
+                selectors: vec![GeomSelector::Box { min: [-0.15, -0.1, -0.1], max: [-0.05, 0.1, 0.1] }],
                 surface_only: false,
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),
@@ -1106,12 +892,7 @@ pub fn default_asset_for(kind: &str) -> Option<(GeometryAsset, Option<String>)> 
             let mut a = if let Ok(g2) = crate::gas::nozzle::bell_geom(&crate::gas::nozzle::BellSpec::default()) {
                 from_geom2d(&g2, "NozzleWall")
             } else {
-                GeometryAsset {
-                    id: 1,
-                    name: "NozzleWall".into(),
-                    dim: GeomDim::D2,
-                    ..Default::default()
-                }
+                GeometryAsset { id: 1, name: "NozzleWall".into(), dim: GeomDim::D2, ..Default::default() }
             };
             a.mesh_spec = None;
             Some((a, Some("wall".into())))

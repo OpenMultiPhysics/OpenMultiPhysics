@@ -23,15 +23,13 @@ use std::cell::RefCell;
 
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
-use faer::sparse::{
-    SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet,
-};
+use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet};
 use faer::{MatMut, Side};
 
-use super::linalg::{residual_parts, LduMatrix, LinearSolver, SolveStats, SolverControl, TopologyKey};
+use super::linalg::{LduMatrix, LinearSolver, SolveStats, SolverControl, TopologyKey, residual_parts};
 use crate::pde::amg::{Amg, AmgOptions};
-use crate::pde::krylov::{bicgstab, cg, SolverOptions};
-use crate::pde::sparse::{norm2, CsrMatrix};
+use crate::pde::krylov::{SolverOptions, bicgstab, cg};
+use crate::pde::sparse::{CsrMatrix, norm2};
 
 /// Maximum consecutive solves reusing an [`Amg`] prolongation hierarchy before refreshing it.
 const AMG_REUSE_INTERVAL: usize = 8;
@@ -86,12 +84,10 @@ impl LduCsrMap {
         let mut lower_pos = Vec::with_capacity(nf);
         for f in 0..nf {
             upper_pos.push(
-                csr_slot(&csr, l[f], u[f])
-                    .ok_or_else(|| format!("missing CSR upper slot ({}, {})", l[f], u[f]))?,
+                csr_slot(&csr, l[f], u[f]).ok_or_else(|| format!("missing CSR upper slot ({}, {})", l[f], u[f]))?,
             );
             lower_pos.push(
-                csr_slot(&csr, u[f], l[f])
-                    .ok_or_else(|| format!("missing CSR lower slot ({}, {})", u[f], l[f]))?,
+                csr_slot(&csr, u[f], l[f]).ok_or_else(|| format!("missing CSR lower slot ({}, {})", u[f], l[f]))?,
             );
         }
         Ok(Self { key: TopologyKey::new(n, l, u), l: l.to_vec(), u: u.to_vec(), diag_pos, upper_pos, lower_pos, csr })
@@ -170,10 +166,8 @@ impl LduCscCache {
         let nnz = sym_csc.row_idx().len();
         let mut diag_pos = Vec::with_capacity(n);
         for i in 0..n {
-            diag_pos.push(
-                csc_slot(sym_csc.as_ref(), i, i)
-                    .ok_or_else(|| format!("missing CSC diagonal slot ({i}, {i})"))?,
-            );
+            diag_pos
+                .push(csc_slot(sym_csc.as_ref(), i, i).ok_or_else(|| format!("missing CSC diagonal slot ({i}, {i})"))?);
         }
         let mut upper_pos = Vec::with_capacity(nf);
         let mut lower_pos = Vec::with_capacity(nf);
@@ -265,8 +259,7 @@ impl LduCscCache {
             if factored.is_none() {
                 if self.sym_lu.is_none() {
                     self.sym_lu = Some(
-                        SymbolicLu::try_new(self.sym_csc.as_ref())
-                            .map_err(|e| format!("symbolic LU failed: {e:?}"))?,
+                        SymbolicLu::try_new(self.sym_csc.as_ref()).map_err(|e| format!("symbolic LU failed: {e:?}"))?,
                     );
                 }
                 let sym = self.sym_lu.as_ref().expect("symbolic LU").clone();
@@ -359,7 +352,15 @@ impl DirectLu {
 }
 
 impl LinearSolver for DirectLu {
-    fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats {
+    fn solve(
+        &mut self,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats {
         DIRECT_LU_CACHE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 Self::solve_with_cache(&mut guard, a, l, u, b, x, ctrl)
@@ -403,7 +404,15 @@ impl AmgCg {
 }
 
 impl LinearSolver for AmgCg {
-    fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats {
+    fn solve(
+        &mut self,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats {
         let n = x.len();
         let (r0, _) = normalised(a, l, u, b, x);
         let mut st = SolveStats { initial_residual: r0, final_residual: r0, iterations: 0, converged: false };
@@ -462,7 +471,8 @@ impl LinearSolver for AmgCg {
         let kopts = SolverOptions { rtol: 0.0, atol, max_iter: ctrl.max_iter.max(1), restart: 50, history: false };
 
         let c = self.cache.as_mut().expect("cached AMG");
-        let mut ks = if sym { cg(&c.map.csr, b, x, &c.pre, &kopts) } else { bicgstab(&c.map.csr, b, x, &c.pre, &kopts) };
+        let mut ks =
+            if sym { cg(&c.map.csr, b, x, &c.pre, &kopts) } else { bicgstab(&c.map.csr, b, x, &c.pre, &kopts) };
         let mut final_res = normalised(a, l, u, b, x).0;
         let mut converged = ks.converged || final_res <= target;
 
@@ -481,7 +491,11 @@ impl LinearSolver for AmgCg {
                     c.symmetric = sym;
                     c.uses = 1;
                     c.rebuilds += 1;
-                    ks = if sym { cg(&c.map.csr, b, x, &c.pre, &kopts) } else { bicgstab(&c.map.csr, b, x, &c.pre, &kopts) };
+                    ks = if sym {
+                        cg(&c.map.csr, b, x, &c.pre, &kopts)
+                    } else {
+                        bicgstab(&c.map.csr, b, x, &c.pre, &kopts)
+                    };
                     c.base_iters = ks.iterations;
                     final_res = normalised(a, l, u, b, x).0;
                     converged = ks.converged || final_res <= target;
@@ -552,7 +566,8 @@ mod tests {
 
     fn fresh_direct_solve(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64]) -> Vec<f64> {
         let n = b.len();
-        let trips: Vec<(u32, u32, f64)> = a.triplets(l, u).into_iter().map(|(i, j, v)| (i as u32, j as u32, v)).collect();
+        let trips: Vec<(u32, u32, f64)> =
+            a.triplets(l, u).into_iter().map(|(i, j, v)| (i as u32, j as u32, v)).collect();
         let f = crate::pde::direct::DirectSolver::factor(n, &trips, a.is_symmetric()).expect("fresh direct factor");
         f.solve(b)
     }
@@ -570,11 +585,7 @@ mod tests {
             let mut x_cached = vec![0.0; b.len()];
             let st = solver.solve(&a, &l, &u, &b, &mut x_cached, &ctrl);
             assert!(st.converged, "DirectLu did not converge at step {step}: {st:?}");
-            let max_err = x_cached
-                .iter()
-                .zip(&x_ref)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f64, f64::max);
+            let max_err = x_cached.iter().zip(&x_ref).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
             assert!(max_err < 1e-10, "DirectLu cached mismatch at step {step}: max_err={max_err:.3e}");
         }
 
@@ -582,7 +593,8 @@ mod tests {
         DirectLu::clear_cache();
         let (a, l, u, b0) = make_2d_ldu(16, 16, 1.3, 0.0);
         for k in 0..4 {
-            let bk: Vec<f64> = b0.iter().enumerate().map(|(i, &v)| v + 0.25 * (k as f64) * ((i % 5) as f64 - 2.0)).collect();
+            let bk: Vec<f64> =
+                b0.iter().enumerate().map(|(i, &v)| v + 0.25 * (k as f64) * ((i % 5) as f64 - 2.0)).collect();
             let x_ref = fresh_direct_solve(&a, &l, &u, &bk);
             let mut x_cached = vec![0.0; bk.len()];
             let st = solver.solve(&a, &l, &u, &bk, &mut x_cached, &ctrl);

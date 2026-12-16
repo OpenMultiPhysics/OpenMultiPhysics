@@ -74,17 +74,11 @@ pub struct TaylorImpactResult {
 /// alongside the Wilkins-Guinan (1973) closed-form length relation and incompressible mushroom radius.
 pub fn simulate_taylor_anvil_impact(cfg: &TaylorImpactConfig, n_steps: usize) -> TaylorImpactResult {
     let char_rate = (cfg.impact_velocity_m_s / cfg.length_0_m.max(1e-4)).max(1.0);
-    let y_dyn = cfg.material.flow_stress(
-        cfg.cal_plastic_strain,
-        char_rate,
-        cfg.material.t_ref_k + 25.0,
-    );
+    let y_dyn = cfg.material.flow_stress(cfg.cal_plastic_strain, char_rate, cfg.material.t_ref_k + 25.0);
 
-    let u_star = cfg.material.rho_kg_m3 * cfg.impact_velocity_m_s * cfg.impact_velocity_m_s
-        / (2.0 * y_dyn.max(1.0));
+    let u_star = cfg.material.rho_kg_m3 * cfg.impact_velocity_m_s * cfg.impact_velocity_m_s / (2.0 * y_dyn.max(1.0));
     let h_wg = cfg.wilkins_h_frac.clamp(0.0, 0.3) * cfg.length_0_m;
-    let wilkins_length_ratio_lf_l0 =
-        (h_wg + (cfg.length_0_m - h_wg) * (-u_star).exp()) / cfg.length_0_m;
+    let wilkins_length_ratio_lf_l0 = (h_wg + (cfg.length_0_m - h_wg) * (-u_star).exp()) / cfg.length_0_m;
 
     // 1D Taylor (1948) plastic wave speed v(u) = 0.5 * (sqrt(u^2 + 4 * Y_d / rho) - u)
     // and incompressible area growth across plastic front A/A_0 = 1 + u / v(u).
@@ -96,11 +90,7 @@ pub fn simulate_taylor_anvil_impact(cfg: &TaylorImpactConfig, n_steps: usize) ->
     let ke0 = 0.5 * mass_total * cfg.impact_velocity_m_s * cfg.impact_velocity_m_s;
 
     let v0 = cfg.impact_velocity_m_s.max(0.0);
-    let d_ratio_impact = if v0 > 0.0 {
-        (1.0 + v0 / wave_speed(v0)).sqrt()
-    } else {
-        1.0
-    };
+    let d_ratio_impact = if v0 > 0.0 { (1.0 + v0 / wave_speed(v0)).sqrt() } else { 1.0 };
 
     let ns = n_steps.max(1000);
     let t_est = 1.5 * cfg.length_0_m * v0 / cp2;
@@ -170,36 +160,23 @@ pub fn simulate_taylor_anvil_impact(cfg: &TaylorImpactConfig, n_steps: usize) ->
 #[derive(Debug, Clone, Copy)]
 pub enum CrashTubeGeometry {
     /// Square box section of outer/mean side width `side_c_m` and wall thickness `thickness_m`.
-    SquareBox {
-        side_c_m: f64,
-        thickness_m: f64,
-        length_m: f64,
-    },
+    SquareBox { side_c_m: f64, thickness_m: f64, length_m: f64 },
     /// Circular crash can of mean diameter `diameter_m` and wall thickness `thickness_m`.
-    Circular {
-        diameter_m: f64,
-        thickness_m: f64,
-        length_m: f64,
-    },
+    Circular { diameter_m: f64, thickness_m: f64, length_m: f64 },
 }
 
 impl CrashTubeGeometry {
     /// Tube metal cross-sectional area (m^2).
     pub fn cross_section_area(&self) -> f64 {
         match *self {
-            CrashTubeGeometry::SquareBox { side_c_m, thickness_m, .. } => {
-                4.0 * side_c_m * thickness_m
-            }
-            CrashTubeGeometry::Circular { diameter_m, thickness_m, .. } => {
-                PI * diameter_m * thickness_m
-            }
+            CrashTubeGeometry::SquareBox { side_c_m, thickness_m, .. } => 4.0 * side_c_m * thickness_m,
+            CrashTubeGeometry::Circular { diameter_m, thickness_m, .. } => PI * diameter_m * thickness_m,
         }
     }
 
     pub fn length_m(&self) -> f64 {
         match *self {
-            CrashTubeGeometry::SquareBox { length_m, .. }
-            | CrashTubeGeometry::Circular { length_m, .. } => length_m,
+            CrashTubeGeometry::SquareBox { length_m, .. } | CrashTubeGeometry::Circular { length_m, .. } => length_m,
         }
     }
 }
@@ -237,11 +214,7 @@ impl Default for CrashSledConfig {
     /// Typical EV front-rail aluminum Al 6061-T6 crash box impact (~350 kg corner mass at 15.5 m/s).
     fn default() -> Self {
         Self {
-            geometry: CrashTubeGeometry::SquareBox {
-                side_c_m: 0.080,
-                thickness_m: 0.0025,
-                length_m: 0.400,
-            },
+            geometry: CrashTubeGeometry::SquareBox { side_c_m: 0.080, thickness_m: 0.0025, length_m: 0.400 },
             material: JohnsonCookParams::al_6061_t6(),
             sled_mass_kg: 350.0,
             impact_velocity_m_s: 15.5,
@@ -281,10 +254,7 @@ pub struct CrushSimulationResult {
 }
 
 /// Integrates progressive axial crash-tube crushing against rigid barrier using Velocity-Verlet.
-pub fn simulate_crash_tube_impact(
-    cfg: &CrashSledConfig,
-    dt_s: f64,
-) -> Result<CrushSimulationResult, String> {
+pub fn simulate_crash_tube_impact(cfg: &CrashSledConfig, dt_s: f64) -> Result<CrushSimulationResult, String> {
     if cfg.sled_mass_kg <= 0.0 || cfg.impact_velocity_m_s <= 0.0 || dt_s <= 0.0 {
         return Err("sled_mass_kg, impact_velocity_m_s, and dt_s must be positive".into());
     }
@@ -298,9 +268,8 @@ pub fn simulate_crash_tube_impact(
         CrashTubeGeometry::Circular { diameter_m, .. } => diameter_m,
     };
     let eps_dot_fold = (0.33 * v_ref / char_dim.max(1e-4)).max(1.0);
-    let sigma_0_static = 0.5
-        * (cfg.material.a_pa
-            + cfg.material.flow_stress(0.25, cfg.material.eps_dot_0, cfg.material.t_ref_k));
+    let sigma_0_static =
+        0.5 * (cfg.material.a_pa + cfg.material.flow_stress(0.25, cfg.material.eps_dot_0, cfg.material.t_ref_k));
 
     let static_mean_force_n = match cfg.geometry {
         CrashTubeGeometry::SquareBox { side_c_m, thickness_m, .. } => {
@@ -319,11 +288,7 @@ pub fn simulate_crash_tube_impact(
         let w = cfg.fold_wavelength_m.max(1e-3);
         let peak_bump = (cfg.trigger_peak_ratio - 1.0).max(0.0) * (-x / (0.35 * w)).exp();
         let fold_ripple = 0.14 * (2.0 * PI * x / w).cos() * (1.0 - (-x / (0.4 * w)).exp());
-        let lockup = if x > max_fold_stroke {
-            8.0 * ((x - max_fold_stroke) / (0.10 * tube_len)).powi(2)
-        } else {
-            0.0
-        };
+        let lockup = if x > max_fold_stroke { 8.0 * ((x - max_fold_stroke) / (0.10 * tube_len)).powi(2) } else { 0.0 };
         static_mean_force_n * rate_mult * (1.0 + peak_bump + fold_ripple + lockup).max(0.1)
     };
 

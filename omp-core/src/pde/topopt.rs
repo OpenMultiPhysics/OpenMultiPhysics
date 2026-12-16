@@ -41,14 +41,13 @@ use super::precond::Jacobi;
 use super::sparse::CsrMatrix;
 use crate::geom::implicit::{DomainRole, Implicit3D, MultiRegionImplicit3D};
 use crate::topopt::mma::{
-    DrawDirectionFilter, LangelaarAmFilter, LocalVolumeCapFilter, MmaConfig, MmaSolver,
-    VirtualPoissonVoidConstraint,
+    DrawDirectionFilter, LangelaarAmFilter, LocalVolumeCapFilter, MmaConfig, MmaSolver, VirtualPoissonVoidConstraint,
 };
 use faer::Mat;
+use faer::Side;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::Side;
 
 /// Plane elasticity assumption for 2D SIMP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +184,6 @@ impl CadDomainMask3D {
     /// Rasterizes a painter's-order [`MultiRegionImplicit3D`] SDF onto an `(nx, ny, nz)` voxel grid
     /// over `bbox`, applying optional explicit `passive_solid`, `passive_void`, and `design_mask`
     /// overrides (each of length `nx * ny * nz` in `(ix * ny + iy) * nz + iz` order).
-    #[allow(clippy::too_many_arguments)]
     pub fn from_multiregion_sdf(
         sdf: &MultiRegionImplicit3D,
         bbox: [[f64; 3]; 2],
@@ -206,11 +204,9 @@ impl CadDomainMask3D {
             return Err("CadDomainMask3D requires strictly positive bounding box extents".into());
         }
         let ne = nx * ny * nz;
-        for (name, opt) in [
-            ("passive_solid", passive_solid),
-            ("passive_void", passive_void),
-            ("design_mask", design_mask),
-        ] {
+        for (name, opt) in
+            [("passive_solid", passive_solid), ("passive_void", passive_void), ("design_mask", design_mask)]
+        {
             if let Some(s) = opt {
                 if s.len() != ne {
                     return Err(format!("CadDomainMask3D {name} length {} != {ne}", s.len()));
@@ -240,11 +236,7 @@ impl CadDomainMask3D {
                                 DomainRole::PassiveVoid => Some(false),
                                 DomainRole::PassiveSolid | DomainRole::FrozenSubdomain => Some(true),
                                 DomainRole::DesignZone | DomainRole::ActiveMaterial(_) => {
-                                    if design_mask.is_some_and(|m| !m[idx]) {
-                                        Some(true)
-                                    } else {
-                                        None
-                                    }
+                                    if design_mask.is_some_and(|m| !m[idx]) { Some(true) } else { None }
                                 }
                             },
                         }
@@ -259,9 +251,8 @@ impl CadDomainMask3D {
             }
         }
         let solid_frac = (ne - n_void) as f64 / ne.max(1) as f64;
-        let summary = format!(
-            "3D voxel mask {nx}x{ny}x{nz}: active={n_active}, passive_solid={n_solid}, passive_void={n_void}"
-        );
+        let summary =
+            format!("3D voxel mask {nx}x{ny}x{nz}: active={n_active}, passive_solid={n_solid}, passive_void={n_void}");
         Ok(Self {
             bbox: (bbox[0], bbox[1]),
             nx,
@@ -277,7 +268,6 @@ impl CadDomainMask3D {
     }
 
     /// Rasterizes a single [`Implicit3D`] envelope (`phi <= 0` inside domain) onto `(nx, ny, nz)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_implicit(
         sdf: &Implicit3D,
         bbox: [[f64; 3]; 2],
@@ -320,11 +310,7 @@ impl TopOptProblem {
     }
 
     pub fn n_nodes(&self) -> usize {
-        if self.dim == 2 {
-            (self.nx + 1) * (self.ny + 1)
-        } else {
-            (self.nx + 1) * (self.ny + 1) * (self.nz + 1)
-        }
+        if self.dim == 2 { (self.nx + 1) * (self.ny + 1) } else { (self.nx + 1) * (self.ny + 1) * (self.nz + 1) }
     }
 
     pub fn ndof(&self) -> usize {
@@ -616,11 +602,7 @@ impl TopOptProblem {
     /// Builds a 2D continuum SIMP problem directly from a rasterized CAD domain mask
     /// ([`crate::topopt::CadDomainMask2D`]), preserving keep-in/keep-out passive regions,
     /// fixed mount cells, and distributed downward loads.
-    pub fn from_cad_mask_2d(
-        mask: &crate::topopt::CadDomainMask2D,
-        vol_frac: f64,
-        r_min: f64,
-    ) -> Self {
+    pub fn from_cad_mask_2d(mask: &crate::topopt::CadDomainMask2D, vol_frac: f64, r_min: f64) -> Self {
         let nx = mask.nx.max(4);
         let ny = mask.ny.max(2);
         let ne = nx * ny;
@@ -951,8 +933,7 @@ impl TopOptProblem {
             }
         }
 
-        let dir_norm =
-            (mask.load_dir[0].powi(2) + mask.load_dir[1].powi(2) + mask.load_dir[2].powi(2)).sqrt();
+        let dir_norm = (mask.load_dir[0].powi(2) + mask.load_dir[1].powi(2) + mask.load_dir[2].powi(2)).sqrt();
         let dir = if dir_norm > 1e-12 {
             [mask.load_dir[0] / dir_norm, mask.load_dir[1] / dir_norm, mask.load_dir[2] / dir_norm]
         } else {
@@ -995,7 +976,6 @@ impl TopOptProblem {
 
     /// Builds a 3D H8 continuum SIMP problem from a single [`Implicit3D`] SDF envelope and optional
     /// per-voxel `passive_solid` / `passive_void` / `design_mask` overrides.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_implicit_3d(
         sdf: &Implicit3D,
         bbox: [[f64; 3]; 2],
@@ -1028,7 +1008,6 @@ impl TopOptProblem {
     }
 
     /// Builds a 3D H8 continuum SIMP problem from a [`MultiRegionImplicit3D`] painter's-order SDF.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_multiregion_sdf_3d(
         sdf: &MultiRegionImplicit3D,
         bbox: [[f64; 3]; 2],
@@ -1061,7 +1040,6 @@ impl TopOptProblem {
     }
 
     /// Builds a 3D H8 continuum SIMP problem directly from a [`crate::topopt::CadDomainSdf3D`].
-    #[allow(clippy::too_many_arguments)]
     pub fn from_cad_sdf_3d(
         cad: &crate::topopt::CadDomainSdf3D,
         nx: usize,
@@ -1208,16 +1186,7 @@ fn elem_dofs_table(p: &TopOptProblem) -> Vec<Vec<usize>> {
                 let n10 = p.node_idx_2d(ix + 1, iy);
                 let n11 = p.node_idx_2d(ix + 1, iy + 1);
                 let n01 = p.node_idx_2d(ix, iy + 1);
-                out.push(vec![
-                    2 * n00,
-                    2 * n00 + 1,
-                    2 * n10,
-                    2 * n10 + 1,
-                    2 * n11,
-                    2 * n11 + 1,
-                    2 * n01,
-                    2 * n01 + 1,
-                ]);
+                out.push(vec![2 * n00, 2 * n00 + 1, 2 * n10, 2 * n10 + 1, 2 * n11, 2 * n11 + 1, 2 * n01, 2 * n01 + 1]);
             }
         }
     } else {
@@ -1251,32 +1220,14 @@ fn elem_dofs_table(p: &TopOptProblem) -> Vec<Vec<usize>> {
 /// Filter abstraction supporting cone filtering and Helmholtz PDE filtering.
 enum FilterOp {
     None,
-    Cone {
-        row_ptr: Vec<usize>,
-        cols: Vec<usize>,
-        weights: Vec<f64>,
-        row_sums: Vec<f64>,
-    },
-    Helmholtz {
-        n_nodes: usize,
-        elem_nodes: Vec<Vec<usize>>,
-        elem_vol: f64,
-        backend: HelmholtzBackend,
-    },
+    Cone { row_ptr: Vec<usize>, cols: Vec<usize>, weights: Vec<f64>, row_sums: Vec<f64> },
+    Helmholtz { n_nodes: usize, elem_nodes: Vec<Vec<usize>>, elem_vol: f64, backend: HelmholtzBackend },
 }
 
 enum HelmholtzBackend {
     Cholesky(Llt<usize, f64>),
-    AmgCg {
-        csr: CsrMatrix<f64>,
-        amg: Amg<f64>,
-        opts: SolverOptions,
-    },
-    JacobiCg {
-        csr: CsrMatrix<f64>,
-        pre: Jacobi<f64>,
-        opts: SolverOptions,
-    },
+    AmgCg { csr: CsrMatrix<f64>, amg: Amg<f64>, opts: SolverOptions },
+    JacobiCg { csr: CsrMatrix<f64>, pre: Jacobi<f64>, opts: SolverOptions },
 }
 
 impl HelmholtzBackend {
@@ -1286,20 +1237,14 @@ impl HelmholtzBackend {
                 trips.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
             let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &f_trips)
                 .map_err(|e| format!("Helmholtz matrix: {e:?}"))?;
-            let sym = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
-                .map_err(|e| format!("Helmholtz symbolic: {e:?}"))?;
+            let sym =
+                SymbolicLlt::try_new(mat.symbolic(), Side::Lower).map_err(|e| format!("Helmholtz symbolic: {e:?}"))?;
             let llt = Llt::try_new_with_symbolic(sym, mat.as_ref(), Side::Lower)
                 .map_err(|e| format!("Helmholtz Llt: {e:?}"))?;
             Ok(Self::Cholesky(llt))
         } else {
             let csr = CsrMatrix::<f64>::from_triplets(n, n, trips)?;
-            let opts = SolverOptions {
-                rtol: 1e-11,
-                atol: 1e-14,
-                max_iter: 5000,
-                restart: 50,
-                history: false,
-            };
+            let opts = SolverOptions { rtol: 1e-11, atol: 1e-14, max_iter: 5000, restart: 50, history: false };
             match Amg::new(&csr, &AmgOptions::default()) {
                 Ok(amg) => Ok(Self::AmgCg { csr, amg, opts }),
                 Err(_) => {
@@ -1349,11 +1294,7 @@ impl FilterOp {
         }
         if p.filter == TopOptFilter::HelmholtzDensity {
             // Physical length r_phys = r_min * mean(h) / (2 * sqrt(3))
-            let h_mean = if p.dim == 2 {
-                0.5 * (p.h[0] + p.h[1])
-            } else {
-                (p.h[0] + p.h[1] + p.h[2]) / 3.0
-            };
+            let h_mean = if p.dim == 2 { 0.5 * (p.h[0] + p.h[1]) } else { (p.h[0] + p.h[1] + p.h[2]) / 3.0 };
             let r = (p.r_min * h_mean) / (2.0 * 3.0_f64.sqrt());
             let r2_phys = r * r;
             let nn = p.n_nodes();
@@ -1434,7 +1375,9 @@ impl FilterOp {
                             }
                             for a in 0..8 {
                                 for b in 0..8 {
-                                    kf_e[a * 8 + b] += (r2_phys * (gx[a] * gx[b] + gy[a] * gy[b] + gz[a] * gz[b]) + n[a] * n[b]) * det_j;
+                                    kf_e[a * 8 + b] += (r2_phys * (gx[a] * gx[b] + gy[a] * gy[b] + gz[a] * gz[b])
+                                        + n[a] * n[b])
+                                        * det_j;
                                 }
                             }
                         }
@@ -1515,7 +1458,10 @@ impl FilterOp {
                         for ix2 in x0..=x1 {
                             for iy2 in y0..=y1 {
                                 for iz2 in z0..=z1 {
-                                    let d = ((ix1 as f64 - ix2 as f64).powi(2) + (iy1 as f64 - iy2 as f64).powi(2) + (iz1 as f64 - iz2 as f64).powi(2)).sqrt();
+                                    let d = ((ix1 as f64 - ix2 as f64).powi(2)
+                                        + (iy1 as f64 - iy2 as f64).powi(2)
+                                        + (iz1 as f64 - iz2 as f64).powi(2))
+                                    .sqrt();
                                     let w = p.r_min - d;
                                     if w > 0.0 {
                                         cols.push(p.elem_idx_3d(ix2, iy2, iz2));
@@ -1644,11 +1590,7 @@ fn resolve_solver(p: &TopOptProblem, n_free: usize) -> ResolvedSolver {
         TopOptSolver::AmgCg => ResolvedSolver::AmgCg,
         TopOptSolver::Auto => {
             let limit = if p.dim == 3 { 12_000 } else { 25_000 };
-            if n_free <= limit {
-                ResolvedSolver::Cholesky
-            } else {
-                ResolvedSolver::AmgCg
-            }
+            if n_free <= limit { ResolvedSolver::Cholesky } else { ResolvedSolver::AmgCg }
         }
     }
 }
@@ -1695,10 +1637,7 @@ fn problem_rigid_body_nullspace(p: &TopOptProblem, red: &Reduction) -> Vec<Vec<f
     cen[2] *= inv_nn;
     let mut r_scale = 0.0_f64;
     for pt in &coords {
-        r_scale = r_scale
-            .max((pt[0] - cen[0]).abs())
-            .max((pt[1] - cen[1]).abs())
-            .max((pt[2] - cen[2]).abs());
+        r_scale = r_scale.max((pt[0] - cen[0]).abs()).max((pt[1] - cen[1]).abs()).max((pt[2] - cen[2]).abs());
     }
     let inv_r = 1.0 / r_scale.max(1e-12);
 
@@ -1766,8 +1705,7 @@ pub fn evaluate_compliance_multi(
     load_cases: &[(&[f64], f64)],
     sym_cache: &mut Option<SymbolicLlt<usize>>,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), String> {
-    let (c, mut us, dc) =
-        evaluate_compliance_multi_inner(p, x_phys, red, edofs, ke0, load_cases, sym_cache, false)?;
+    let (c, mut us, dc) = evaluate_compliance_multi_inner(p, x_phys, red, edofs, ke0, load_cases, sym_cache, false)?;
     let u0 = us.drain(..).next().unwrap_or_else(|| vec![0.0; p.ndof()]);
     Ok((c, u0, dc))
 }
@@ -1836,19 +1774,13 @@ fn evaluate_compliance_multi_inner(
                         .map_err(|e| format!("SIMP symbolic LLT: {e:?}"))?,
                 );
             }
-            let llt = Llt::try_new_with_symbolic(
-                sym_cache.as_ref().unwrap().clone(),
-                mat.as_ref(),
-                Side::Lower,
-            )
-            .map_err(|e| format!("SIMP numeric LLT: {e:?}"))?;
+            let llt = Llt::try_new_with_symbolic(sym_cache.as_ref().unwrap().clone(), mat.as_ref(), Side::Lower)
+                .map_err(|e| format!("SIMP numeric LLT: {e:?}"))?;
             let n_lc = load_cases.len();
             let f_cols: Vec<Vec<f64>> = load_cases.iter().map(|(fv, _)| red.gather(fv)).collect();
             let bm = Mat::<f64>::from_fn(n_free, n_lc, |i, k| f_cols[k][i]);
             let sol = llt.solve(&bm);
-            (0..n_lc)
-                .map(|k| (0..n_free).map(|i| sol[(i, k)]).collect())
-                .collect()
+            (0..n_lc).map(|k| (0..n_free).map(|i| sol[(i, k)]).collect()).collect()
         }
         ResolvedSolver::CgJacobi | ResolvedSolver::AmgCg => {
             let u_trips: Vec<(usize, usize, f64)> =
@@ -1926,11 +1858,8 @@ fn evaluate_compliance_multi_inner(
                 }
                 compliance += w * ee[e] * ce;
                 let xp = x_phys[e].clamp(0.0, 1.0);
-                let d_e = if p.penal == 1.0 {
-                    p.e0 - p.e_min
-                } else {
-                    p.penal * xp.powf(p.penal - 1.0) * (p.e0 - p.e_min)
-                };
+                let d_e =
+                    if p.penal == 1.0 { p.e0 - p.e_min } else { p.penal * xp.powf(p.penal - 1.0) * (p.e0 - p.e_min) };
                 dc[e] -= w * d_e * ce;
             }
         }
@@ -2009,10 +1938,7 @@ pub fn measure_non_discreteness(x_phys: &[f64], passive: Option<&[Option<bool>]>
     if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
-fn thin_snapshots(
-    raw: Vec<(usize, f64, Vec<f64>)>,
-    max_frames: usize,
-) -> Vec<(usize, f64, Vec<f64>)> {
+fn thin_snapshots(raw: Vec<(usize, f64, Vec<f64>)>, max_frames: usize) -> Vec<(usize, f64, Vec<f64>)> {
     if raw.len() <= max_frames || max_frames < 2 {
         return raw;
     }
@@ -2088,11 +2014,7 @@ pub fn elem_von_mises(p: &TopOptProblem, x_phys: &[f64], u: &[f64]) -> Vec<f64> 
             }
             PlaneMode::PlaneStrain => {
                 let c = 1.0 / ((1.0 + nu) * (1.0 - 2.0 * nu));
-                [
-                    [c * (1.0 - nu), c * nu, 0.0],
-                    [c * nu, c * (1.0 - nu), 0.0],
-                    [0.0, 0.0, c * 0.5 * (1.0 - 2.0 * nu)],
-                ]
+                [[c * (1.0 - nu), c * nu, 0.0], [c * nu, c * (1.0 - nu), 0.0], [0.0, 0.0, c * 0.5 * (1.0 - 2.0 * nu)]]
             }
         };
         for e in 0..ne {
@@ -2118,9 +2040,7 @@ pub fn elem_von_mises(p: &TopOptProblem, x_phys: &[f64], u: &[f64]) -> Vec<f64> 
                 PlaneMode::PlaneStress => (sx * sx - sx * sy + sy * sy + 3.0 * txy * txy).max(0.0),
                 PlaneMode::PlaneStrain => {
                     let sz = nu * (sx + sy);
-                    (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
-                        + 3.0 * txy * txy)
-                        .max(0.0)
+                    (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2)) + 3.0 * txy * txy).max(0.0)
                 }
             };
             out[e] = s2.sqrt();
@@ -2247,26 +2167,17 @@ fn validate_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result<(), String> 
     }
     for (i, h) in cfg.filter_hooks.iter().enumerate() {
         if h.n_elems() != ne {
-            return Err(format!(
-                "filter_hooks[{i}] n_elems {} != problem n_elems {ne}",
-                h.n_elems()
-            ));
+            return Err(format!("filter_hooks[{i}] n_elems {} != problem n_elems {ne}", h.n_elems()));
         }
     }
     if let Some(cap) = &cfg.local_volume_cap {
         if cap.n_elems() != ne {
-            return Err(format!(
-                "local_volume_cap n_elems {} != problem n_elems {ne}",
-                cap.n_elems()
-            ));
+            return Err(format!("local_volume_cap n_elems {} != problem n_elems {ne}", cap.n_elems()));
         }
     }
     if let Some((vp, t_limit)) = &cfg.virtual_void_cap {
         if vp.n_elems() != ne {
-            return Err(format!(
-                "virtual_void_cap n_elems {} != problem n_elems {ne}",
-                vp.n_elems()
-            ));
+            return Err(format!("virtual_void_cap n_elems {} != problem n_elems {ne}", vp.n_elems()));
         }
         if !t_limit.is_finite() || *t_limit <= 0.0 {
             return Err(format!("virtual_void_cap t_limit must be > 0 (got {t_limit})"));
@@ -2294,11 +2205,8 @@ fn forward_density_chain(
 ) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
     let ne = p.n_elems();
     let x_tilde = filter.forward_density(p.filter, x);
-    let (mut cur, d_bar) = if beta > 0.0 {
-        apply_heaviside_slice(&x_tilde, beta, p.heaviside_eta)
-    } else {
-        (x_tilde, vec![1.0; ne])
-    };
+    let (mut cur, d_bar) =
+        if beta > 0.0 { apply_heaviside_slice(&x_tilde, beta, p.heaviside_eta) } else { (x_tilde, vec![1.0; ne]) };
     apply_passive(p, &mut cur);
     let mut hook_inputs = Vec::with_capacity(cfg.filter_hooks.len());
     for hook in &cfg.filter_hooks {
@@ -2370,10 +2278,7 @@ pub fn eval_compliance_and_sensitivity_with_config(
     }
     let red = Reduction::new(&fixed_mask);
     let filter = FilterOp::build(p)?;
-    let beta = p
-        .heaviside_beta_max
-        .filter(|&b| b > 0.0 && b.is_finite())
-        .unwrap_or(0.0);
+    let beta = p.heaviside_beta_max.filter(|&b| b > 0.0 && b.is_finite()).unwrap_or(0.0);
     let (x_phys, d_bar, hook_inputs) = forward_density_chain(p, cfg, &filter, x, beta);
 
     let w0 = cfg.primary_load_weight.unwrap_or(1.0);
@@ -2384,8 +2289,7 @@ pub fn eval_compliance_and_sensitivity_with_config(
     }
 
     let mut sym_cache = None;
-    let (c, _u, dc_phys) =
-        evaluate_compliance_multi(p, &x_phys, &red, &edofs, &ke0, &load_cases, &mut sym_cache)?;
+    let (c, _u, dc_phys) = evaluate_compliance_multi(p, &x_phys, &red, &edofs, &ke0, &load_cases, &mut sym_cache)?;
     let dc_x = backward_sensitivity_chain(p, cfg, &filter, x, &d_bar, &hook_inputs, &dc_phys);
     Ok((c, dc_x))
 }
@@ -2464,9 +2368,7 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
     }
     let n_domain = (ne - n_void).max(1);
     let n_active = ne - n_void - n_solid;
-    let target_vol = (p.vol_frac * n_domain as f64)
-        .max(n_solid as f64 + 1e-3 * n_active as f64)
-        .min(n_domain as f64);
+    let target_vol = (p.vol_frac * n_domain as f64).max(n_solid as f64 + 1e-3 * n_active as f64).min(n_domain as f64);
     let target_vf = target_vol / n_domain as f64;
     let x0_active = ((target_vol - n_solid as f64) / (n_active.max(1) as f64)).clamp(1e-3, 1.0);
 
@@ -2494,9 +2396,7 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
                 x_max[i] = 0.0;
             }
         }
-        let m_cons = 1
-            + usize::from(cfg.local_volume_cap.is_some())
-            + usize::from(cfg.virtual_void_cap.is_some());
+        let m_cons = 1 + usize::from(cfg.local_volume_cap.is_some()) + usize::from(cfg.virtual_void_cap.is_some());
         let mut mma_cfg = MmaConfig::with_bounds(x_min, x_max, m_cons)?;
         mma_cfg.move_limit = p.move_limit.clamp(0.01, 0.99);
         mma_cfg.c = vec![1000.0; m_cons];
@@ -2526,24 +2426,14 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
     let mut x_phys = vec![0.0_f64; ne];
 
     for iter in 0..p.max_iter {
-        let beta = beta_max_opt
-            .map(|bmax| heaviside_beta_at(iter, p.max_iter, bmax))
-            .unwrap_or(0.0);
+        let beta = beta_max_opt.map(|bmax| heaviside_beta_at(iter, p.max_iter, bmax)).unwrap_or(0.0);
         let beta_changed = iter > 0 && (beta - prev_beta).abs() > 1e-9;
         prev_beta = beta;
 
         let (cur_phys, d_bar, hook_inputs) = forward_density_chain(p, cfg, &filter, &x, beta);
         x_phys = cur_phys;
 
-        let (c, u, dc_phys) = evaluate_compliance_multi(
-            p,
-            &x_phys,
-            &red,
-            &edofs,
-            &ke0,
-            &load_cases,
-            &mut sym_cache,
-        )?;
+        let (c, u, dc_phys) = evaluate_compliance_multi(p, &x_phys, &red, &edofs, &ke0, &load_cases, &mut sym_cache)?;
         if iter == 0 {
             initial_compliance = c;
             raw_snaps.push((0, c, x_phys.clone()));
@@ -2562,10 +2452,7 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
         };
 
         let (move_eff, oc_exp) = if beta > 1.0 {
-            (
-                (p.move_limit / (1.0 + 0.12 * (beta - 1.0))).max(0.04),
-                (0.5 / (1.0 + 0.08 * (beta - 1.0))).max(0.25),
-            )
+            ((p.move_limit / (1.0 + 0.12 * (beta - 1.0))).max(0.04), (0.5 / (1.0 + 0.08 * (beta - 1.0))).max(0.25))
         } else {
             (p.move_limit, 0.5)
         };
@@ -2577,18 +2464,12 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
             let c_scale = initial_compliance.abs().max(1e-30);
             let f0 = c / c_scale;
             let df0: Vec<f64> = dc_x.iter().map(|&v| v / c_scale).collect();
-            let dom_sum: f64 = x_phys
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| !is_void[j])
-                .map(|(_, &v)| v)
-                .sum();
+            let dom_sum: f64 = x_phys.iter().enumerate().filter(|&(j, _)| !is_void[j]).map(|(_, &v)| v).sum();
             let mut g_vec = vec![(dom_sum - target_vol) / n_domain as f64];
             let mut dg_vec = vec![dv_x.iter().map(|&v| v / n_domain as f64).collect::<Vec<f64>>()];
             if let Some(cap) = &cfg.local_volume_cap {
                 let (g_cap, dg_cap_phys) = cap.eval(&x_phys)?;
-                let dg_cap_x =
-                    backward_sensitivity_chain(p, cfg, &filter, &x, &d_bar, &hook_inputs, &dg_cap_phys);
+                let dg_cap_x = backward_sensitivity_chain(p, cfg, &filter, &x, &d_bar, &hook_inputs, &dg_cap_phys);
                 g_vec.push(g_cap);
                 dg_vec.push(dg_cap_x);
             }
@@ -2596,15 +2477,7 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
                 let (g_void_raw, dg_void_raw) = vp.eval_constraint(&x_phys, *t_limit)?;
                 let t_scale = t_limit.max(1e-12);
                 let dg_void_scaled: Vec<f64> = dg_void_raw.iter().map(|&v| v / t_scale).collect();
-                let dg_void_x = backward_sensitivity_chain(
-                    p,
-                    cfg,
-                    &filter,
-                    &x,
-                    &d_bar,
-                    &hook_inputs,
-                    &dg_void_scaled,
-                );
+                let dg_void_x = backward_sensitivity_chain(p, cfg, &filter, &x, &d_bar, &hook_inputs, &dg_void_scaled);
                 g_vec.push(g_void_raw / t_scale);
                 dg_vec.push(dg_void_x);
             }
@@ -2631,26 +2504,14 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
                                 cand[i] = x[i];
                             } else {
                                 let ratio = (-dc_x[i] / (lmid * dv_x[i])).max(1e-30);
-                                let b_val = if (oc_exp - 0.5).abs() < 1e-12 {
-                                    ratio.sqrt()
-                                } else {
-                                    ratio.powf(oc_exp)
-                                };
-                                cand[i] = (x[i] * b_val)
-                                    .min(x[i] + move_eff)
-                                    .min(1.0)
-                                    .max(x[i] - move_eff)
-                                    .max(0.0);
+                                let b_val =
+                                    if (oc_exp - 0.5).abs() < 1e-12 { ratio.sqrt() } else { ratio.powf(oc_exp) };
+                                cand[i] = (x[i] * b_val).min(x[i] + move_eff).min(1.0).max(x[i] - move_eff).max(0.0);
                             }
                         }
-                        let (cand_phys, _, _) =
-                            forward_density_chain(p, cfg, &filter, &cand, beta);
-                        let dom_sum: f64 = cand_phys
-                            .iter()
-                            .enumerate()
-                            .filter(|&(i, _)| !is_void[i])
-                            .map(|(_, &v)| v)
-                            .sum();
+                        let (cand_phys, _, _) = forward_density_chain(p, cfg, &filter, &cand, beta);
+                        let dom_sum: f64 =
+                            cand_phys.iter().enumerate().filter(|&(i, _)| !is_void[i]).map(|(_, &v)| v).sum();
                         (cand, dom_sum / n_domain as f64)
                     };
 
@@ -2725,13 +2586,9 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
                         p1[j] = if is_active[j] { (u_d * u_d) * dv_x[j].max(0.0) } else { 0.0 };
                         q1[j] = 0.0;
                     }
-                    let dom_sum: f64 = x_phys
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, _)| !is_void[j])
-                        .map(|(_, &v)| v)
-                        .sum();
-                    let g_const: f64 = dom_sum - target_vol
+                    let dom_sum: f64 = x_phys.iter().enumerate().filter(|&(j, _)| !is_void[j]).map(|(_, &v)| v).sum();
+                    let g_const: f64 = dom_sum
+                        - target_vol
                         - (0..ne)
                             .filter(|&j| is_active[j])
                             .map(|j| p1[j] / (upp_asym[j] - x[j]).max(1e-12))
@@ -2798,23 +2655,15 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
         }
     }
 
-    let beta_final = beta_max_opt
-        .map(|bmax| heaviside_beta_at(history.len().saturating_sub(1), p.max_iter, bmax))
-        .unwrap_or(0.0);
+    let beta_final =
+        beta_max_opt.map(|bmax| heaviside_beta_at(history.len().saturating_sub(1), p.max_iter, bmax)).unwrap_or(0.0);
     let (final_phys, _, _) = forward_density_chain(p, cfg, &filter, &x, beta_final);
     x_phys = final_phys;
 
     let mut vm_stress = vec![0.0; ne];
-    if let Ok((c_fin, u_list, _)) = evaluate_compliance_multi_inner(
-        p,
-        &x_phys,
-        &red,
-        &edofs,
-        &ke0,
-        &load_cases,
-        &mut sym_cache,
-        true,
-    ) {
+    if let Ok((c_fin, u_list, _)) =
+        evaluate_compliance_multi_inner(p, &x_phys, &red, &edofs, &ke0, &load_cases, &mut sym_cache, true)
+    {
         last_compliance = c_fin;
         if let Some(u0) = u_list.first() {
             last_u = u0.clone();
@@ -2840,12 +2689,7 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
     raw_snaps.push((final_iter, last_compliance, x_phys.clone()));
     let snapshots = thin_snapshots(raw_snaps, 11);
 
-    let dom_sum: f64 = x_phys
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| !is_void[i])
-        .map(|(_, &v)| v)
-        .sum();
+    let dom_sum: f64 = x_phys.iter().enumerate().filter(|&(i, _)| !is_void[i]).map(|(_, &v)| v).sum();
     let volume_fraction = dom_sum / n_domain as f64;
 
     Ok(TopOptResult {
@@ -2875,10 +2719,7 @@ mod tests {
         prob_mbb.heaviside_beta_max = Some(16.0);
         let res_mbb = solve_topopt(&prob_mbb).expect("MBB Heaviside OC solve");
         let mnd_mbb = measure_non_discreteness(&res_mbb.x_phys, prob_mbb.passive.as_deref());
-        assert!(
-            mnd_mbb < 0.15,
-            "expected M_nd < 0.15 with Heaviside on MBB, got {mnd_mbb:.4}"
-        );
+        assert!(mnd_mbb < 0.15, "expected M_nd < 0.15 with Heaviside on MBB, got {mnd_mbb:.4}");
         assert!(
             (res_mbb.volume_fraction - 0.50).abs() < 0.01,
             "MBB volume fraction drifted: {:.4}",
@@ -2890,11 +2731,7 @@ mod tests {
             res_mbb.initial_compliance,
             res_mbb.compliance
         );
-        assert!(
-            res_mbb.snapshots.len() >= 5,
-            "expected >= 5 morph snapshots, got {}",
-            res_mbb.snapshots.len()
-        );
+        assert!(res_mbb.snapshots.len() >= 5, "expected >= 5 morph snapshots, got {}", res_mbb.snapshots.len());
         assert_eq!(res_mbb.snapshots.first().unwrap().0, 0);
         assert_eq!(res_mbb.snapshots.last().unwrap().0, res_mbb.iterations);
 
@@ -2904,12 +2741,8 @@ mod tests {
         prob_clevis.updater = TopOptUpdater::Mma;
         prob_clevis.heaviside_beta_max = Some(16.0);
         let res_clevis = solve_topopt(&prob_clevis).expect("Clevis Heaviside MMA solve");
-        let mnd_clevis =
-            measure_non_discreteness(&res_clevis.x_phys, prob_clevis.passive.as_deref());
-        assert!(
-            mnd_clevis < 0.15,
-            "expected M_nd < 0.15 with Heaviside on clevis, got {mnd_clevis:.4}"
-        );
+        let mnd_clevis = measure_non_discreteness(&res_clevis.x_phys, prob_clevis.passive.as_deref());
+        assert!(mnd_clevis < 0.15, "expected M_nd < 0.15 with Heaviside on clevis, got {mnd_clevis:.4}");
         assert!(
             (res_clevis.volume_fraction - 0.45).abs() < 0.01,
             "Clevis volume fraction drifted: {:.4}",
@@ -2961,14 +2794,8 @@ mod tests {
         // Optimal centered-FD step O((eps_mach * cond)^(1/3)) ~ 1e-4 avoids Cholesky cancellation
         // on low-strain-energy tip elements while keeping O(eps^2) truncation < 1e-8.
         let eps = 1e-4;
-        let active_idx: Vec<usize> = prob
-            .passive
-            .as_ref()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| m.is_none().then_some(i))
-            .collect();
+        let active_idx: Vec<usize> =
+            prob.passive.as_ref().unwrap().iter().enumerate().filter_map(|(i, m)| m.is_none().then_some(i)).collect();
         for &idx in &[active_idx[0], active_idx[active_idx.len() / 2], *active_idx.last().unwrap()] {
             let mut xp = x.clone();
             let mut xm = x.clone();
@@ -3047,10 +2874,7 @@ mod tests {
         let mut p_solve = TopOptProblem::cantilever_3d(6, 4, 4, 0.35, 1.4);
         p_solve.max_iter = 18;
         let cap = LocalVolumeCapFilter::from_grid_3d(6, 4, 4, 1.0, 1.0, 1.0, 1.8, 0.55, 10.0).unwrap();
-        let cfg_solve = TopOptConfig {
-            local_volume_cap: Some(cap),
-            ..Default::default()
-        };
+        let cfg_solve = TopOptConfig { local_volume_cap: Some(cap), ..Default::default() };
         let res = solve_topopt_with_config(&p_solve, &cfg_solve).unwrap();
         assert!(res.compliance < res.initial_compliance);
         assert_eq!(res.vm_stress.len(), p_solve.n_elems());

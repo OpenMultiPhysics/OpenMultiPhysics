@@ -70,10 +70,7 @@ impl ZernikeFit {
 
     /// Looks up fitted coefficient by mode index (`0..=15` for OSA/ANSI or `1..=15` for Noll).
     pub fn coeff(&self, index: usize) -> Option<f64> {
-        self.modes
-            .iter()
-            .position(|m| m.index == index)
-            .map(|k| self.coefficients[k])
+        self.modes.iter().position(|m| m.index == index).map(|k| self.coefficients[k])
     }
 }
 
@@ -123,11 +120,7 @@ pub fn eval_zernike_nm(n: i32, m: i32, rho: f64, theta: f64) -> f64 {
         return 0.0;
     }
     let radial = radial_polynomial(n, m_abs, rho);
-    let norm = if m == 0 {
-        ((n + 1) as f64).sqrt()
-    } else {
-        (2.0 * (n + 1) as f64).sqrt()
-    };
+    let norm = if m == 0 { ((n + 1) as f64).sqrt() } else { (2.0 * (n + 1) as f64).sqrt() };
     let ang = if m > 0 {
         (m_abs as f64 * theta).cos()
     } else if m < 0 {
@@ -144,9 +137,8 @@ fn radial_polynomial(n: i32, m_abs: i32, rho: f64) -> f64 {
     for s in 0..=k_max {
         let sign = if s % 2 == 0 { 1.0 } else { -1.0 };
         let num = factorial((n - s) as u32);
-        let den = factorial(s as u32)
-            * factorial(((n + m_abs) / 2 - s) as u32)
-            * factorial(((n - m_abs) / 2 - s) as u32);
+        let den =
+            factorial(s as u32) * factorial(((n + m_abs) / 2 - s) as u32) * factorial(((n - m_abs) / 2 - s) as u32);
         let exp = (n - 2 * s) as i32;
         sum += sign * (num / den) * rho.powi(exp);
     }
@@ -184,12 +176,7 @@ pub fn fit_zernike(
     };
     let p = n_terms.clamp(1, max_terms);
     if samples.len() < p {
-        return Err(format!(
-            "Need at least {} pupil samples to fit {} Zernike terms, got {}",
-            p,
-            p,
-            samples.len()
-        ));
+        return Err(format!("Need at least {} pupil samples to fit {} Zernike terms, got {}", p, p, samples.len()));
     }
 
     let modes: Vec<ZernikeMode> = match convention {
@@ -197,10 +184,7 @@ pub fn fit_zernike(
         ZernikeConvention::Noll => NOLL_MODES_1_15[..p].to_vec(),
     };
 
-    let y: Vec<f64> = samples
-        .iter()
-        .map(|s| if use_waves { s.opd_waves } else { s.opd_m })
-        .collect();
+    let y: Vec<f64> = samples.iter().map(|s| if use_waves { s.opd_waves } else { s.opd_m }).collect();
 
     // Build A^T A and A^T y (size p x p <= 16 x 16).
     let mut ata = vec![0.0; p * p];
@@ -244,21 +228,11 @@ pub fn fit_zernike(
     }
     let residual_rms = (res_sq / m_f).sqrt();
 
-    let rms_wfe_fit = modes
-        .iter()
-        .zip(coefficients.iter())
-        .filter(|(m, _)| m.radial_n > 0)
-        .map(|(_, &c)| c * c)
-        .sum::<f64>()
-        .sqrt();
+    let rms_wfe_fit =
+        modes.iter().zip(coefficients.iter()).filter(|(m, _)| m.radial_n > 0).map(|(_, &c)| c * c).sum::<f64>().sqrt();
 
-    let rms_wfe_no_piston_tilt = modes
-        .iter()
-        .zip(coefficients.iter())
-        .filter(|(m, _)| m.radial_n > 1)
-        .map(|(_, &c)| c * c)
-        .sum::<f64>()
-        .sqrt();
+    let rms_wfe_no_piston_tilt =
+        modes.iter().zip(coefficients.iter()).filter(|(m, _)| m.radial_n > 1).map(|(_, &c)| c * c).sum::<f64>().sqrt();
 
     Ok(ZernikeFit {
         convention,

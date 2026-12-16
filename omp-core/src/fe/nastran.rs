@@ -11,9 +11,9 @@
 //! 20-node CHEXA lists the vertical edges (G13–G16) before the top edges (G17–G20) and is reordered.
 //! Real fields accept the Nastran short exponent forms (`1.-3`, `2.5+4`, `1.0D3`).
 
+use super::ElemShape;
 use super::deck::{Constraint, DeckModel, NodalLoad, PartMaterial, build_mesh};
 use super::geom::{V3, add, cross, scale, sub, unit};
-use super::ElemShape;
 use std::collections::{BTreeSet, HashMap};
 
 /// A coordinate system card.
@@ -101,7 +101,10 @@ pub struct BulkDeck {
 }
 
 /// Cards that carry no information for a part and are skipped silently.
-const IGNORED: &[&str] = &["PARAM", "EIGRL", "EIGR", "ENDDATA", "SPCADD", "LOAD", "MAT4", "TEMPD", "NSM", "DTI", "ASET", "ASET1", "SUPORT", "LSEQ", "GRAV"];
+const IGNORED: &[&str] = &[
+    "PARAM", "EIGRL", "EIGR", "ENDDATA", "SPCADD", "LOAD", "MAT4", "TEMPD", "NSM", "DTI", "ASET", "ASET1", "SUPORT",
+    "LSEQ", "GRAV",
+];
 
 /// Reads a bulk data file.
 pub fn read(path: &str) -> Result<BulkDeck, String> {
@@ -117,7 +120,10 @@ pub fn read_mesh(path: &str) -> Result<super::Mesh, String> {
 /// Splits the bulk data into cards: the card name and its data fields (field 2 onward, eight per
 /// small-field line, four per large-field line, the continuation fields dropped).
 pub fn cards(text: &str) -> Vec<(String, Vec<String>)> {
-    let upper_has_bulk = text.lines().any(|l| l.trim_start().to_uppercase().starts_with("BEGIN BULK") || l.trim_start().to_uppercase().starts_with("BEGIN SUPER"));
+    let upper_has_bulk = text.lines().any(|l| {
+        l.trim_start().to_uppercase().starts_with("BEGIN BULK")
+            || l.trim_start().to_uppercase().starts_with("BEGIN SUPER")
+    });
     let mut in_bulk = !upper_has_bulk;
     let mut out: Vec<(String, Vec<String>)> = vec![];
     for raw in text.lines() {
@@ -156,7 +162,11 @@ pub fn cards(text: &str) -> Vec<(String, Vec<String>)> {
             for k in 0..n {
                 let s = 8 + k * width;
                 let e = (s + width).min(chars.len());
-                f.push(if s < chars.len() { chars[s..e].iter().collect::<String>().trim().to_string() } else { String::new() });
+                f.push(if s < chars.len() {
+                    chars[s..e].iter().collect::<String>().trim().to_string()
+                } else {
+                    String::new()
+                });
             }
             (name, f)
         };
@@ -227,12 +237,26 @@ pub fn parse(text: &str) -> Result<BulkDeck, String> {
             }
             "CORD2R" | "CORD2C" | "CORD2S" => {
                 let kind = name.chars().nth(5).unwrap_or('R');
-                d.coords.push(Coord { id: gi(0), kind, rid: gi(1), a: [gr(2), gr(3), gr(4)], b: [gr(5), gr(6), gr(7)], c: [gr(8), gr(9), gr(10)] });
+                d.coords.push(Coord {
+                    id: gi(0),
+                    kind,
+                    rid: gi(1),
+                    a: [gr(2), gr(3), gr(4)],
+                    b: [gr(5), gr(6), gr(7)],
+                    c: [gr(8), gr(9), gr(10)],
+                });
             }
-            "CTETRA" | "CHEXA" | "CQUAD4" | "CQUADR" | "CQUAD8" | "CTRIA3" | "CTRIAR" | "CTRIA6" | "CBAR" | "CBEAM" | "CROD" => {
+            "CTETRA" | "CHEXA" | "CQUAD4" | "CQUADR" | "CQUAD8" | "CTRIA3" | "CTRIAR" | "CTRIA6" | "CBAR" | "CBEAM"
+            | "CROD" => {
                 let (eid, pid) = (gi(0), gi(1));
                 let ids: Vec<Option<i64>> = (2..f.len()).map(|k| int(g(k))).collect();
-                let given = |n: usize| -> Option<Vec<i64>> { if ids.len() >= n && ids[..n].iter().all(|v| v.is_some()) { Some(ids[..n].iter().map(|v| v.unwrap()).collect()) } else { None } };
+                let given = |n: usize| -> Option<Vec<i64>> {
+                    if ids.len() >= n && ids[..n].iter().all(|v| v.is_some()) {
+                        Some(ids[..n].iter().map(|v| v.unwrap()).collect())
+                    } else {
+                        None
+                    }
+                };
                 let (shape, nodes) = match name.as_str() {
                     "CTETRA" => match (given(10), given(4)) {
                         (Some(v), _) => (ElemShape::Tet10, v),
@@ -259,17 +283,30 @@ pub fn parse(text: &str) -> Result<BulkDeck, String> {
                         (None, Some(v)) => (ElemShape::Tri3, v),
                         _ => return Err(format!("CTRIA6 {eid}: needs 6 grids")),
                     },
-                    "CQUAD4" | "CQUADR" => (ElemShape::Quad4, given(4).ok_or_else(|| format!("{name} {eid}: needs 4 grids"))?),
-                    "CTRIA3" | "CTRIAR" => (ElemShape::Tri3, given(3).ok_or_else(|| format!("{name} {eid}: needs 3 grids"))?),
+                    "CQUAD4" | "CQUADR" => {
+                        (ElemShape::Quad4, given(4).ok_or_else(|| format!("{name} {eid}: needs 4 grids"))?)
+                    }
+                    "CTRIA3" | "CTRIAR" => {
+                        (ElemShape::Tri3, given(3).ok_or_else(|| format!("{name} {eid}: needs 3 grids"))?)
+                    }
                     _ => (ElemShape::Seg2, given(2).ok_or_else(|| format!("{name} {eid}: needs 2 grids"))?),
                 };
-                if (name == "CTETRA" && shape == ElemShape::Tet4 && ids.iter().skip(4).any(|v| v.is_some())) || (name == "CHEXA" && shape == ElemShape::Hex8 && ids.iter().skip(8).any(|v| v.is_some())) {
+                if (name == "CTETRA" && shape == ElemShape::Tet4 && ids.iter().skip(4).any(|v| v.is_some()))
+                    || (name == "CHEXA" && shape == ElemShape::Hex8 && ids.iter().skip(8).any(|v| v.is_some()))
+                {
                     d.warnings.push(format!("{name} {eid}: incomplete mid-side grids ignored (linear element)"));
                 }
                 d.elements.push(Element { id: eid, pid, shape, nodes, mid: 0, area: 0.0 });
             }
             "CONROD" => {
-                d.elements.push(Element { id: gi(0), pid: 0, shape: ElemShape::Seg2, nodes: vec![gi(1), gi(2)], mid: gi(3), area: gr(4) });
+                d.elements.push(Element {
+                    id: gi(0),
+                    pid: 0,
+                    shape: ElemShape::Seg2,
+                    nodes: vec![gi(1), gi(2)],
+                    mid: gi(3),
+                    area: gr(4),
+                });
             }
             "MAT1" => {
                 let (e, gm, nu) = (real(g(1)), real(g(2)), real(g(3)));
@@ -285,8 +322,12 @@ pub fn parse(text: &str) -> Result<BulkDeck, String> {
                 d.materials.push(Mat1 { id: gi(0), e, g: gm, nu, rho: gr(4), alpha: gr(5) });
             }
             "PSOLID" => d.properties.push(Property { id: gi(0), kind: name.clone(), mid: gi(1), t: None, area: None }),
-            "PSHELL" => d.properties.push(Property { id: gi(0), kind: name.clone(), mid: gi(1), t: real(g(2)), area: None }),
-            "PROD" | "PBAR" | "PBEAM" => d.properties.push(Property { id: gi(0), kind: name.clone(), mid: gi(1), t: None, area: real(g(2)) }),
+            "PSHELL" => {
+                d.properties.push(Property { id: gi(0), kind: name.clone(), mid: gi(1), t: real(g(2)), area: None })
+            }
+            "PROD" | "PBAR" | "PBEAM" => {
+                d.properties.push(Property { id: gi(0), kind: name.clone(), mid: gi(1), t: None, area: real(g(2)) })
+            }
             "SPC1" => {
                 let (sid, dofs) = (gi(0), g(1).to_string());
                 let rest: Vec<&str> = f.iter().skip(2).map(|s| s.as_str()).collect();
@@ -310,7 +351,13 @@ pub fn parse(text: &str) -> Result<BulkDeck, String> {
             }
             "FORCE" | "MOMENT" => {
                 let s = gr(3);
-                d.loads.push(Load { sid: gi(0), grid: gi(1), cid: gi(2), moment: name == "MOMENT", v: [s * gr(4), s * gr(5), s * gr(6)] });
+                d.loads.push(Load {
+                    sid: gi(0),
+                    grid: gi(1),
+                    cid: gi(2),
+                    moment: name == "MOMENT",
+                    v: [s * gr(4), s * gr(5), s * gr(6)],
+                });
             }
             n if IGNORED.contains(&n) => {}
             n => {
@@ -344,11 +391,18 @@ fn axes(coords: &[Coord], cid: i64, depth: usize) -> Result<(V3, [V3; 3]), Strin
     if depth > 32 {
         return Err(format!("coordinate system {cid}: circular reference"));
     }
-    let c = coords.iter().find(|c| c.id == cid).ok_or_else(|| format!("coordinate system {cid} is not defined (CORD1* cards are not read)"))?;
+    let c = coords
+        .iter()
+        .find(|c| c.id == cid)
+        .ok_or_else(|| format!("coordinate system {cid} is not defined (CORD1* cards are not read)"))?;
     let (a, b, cc) = if c.rid == 0 {
         (c.a, c.b, c.c)
     } else {
-        (to_basic(coords, c.rid, c.a, depth + 1)?, to_basic(coords, c.rid, c.b, depth + 1)?, to_basic(coords, c.rid, c.c, depth + 1)?)
+        (
+            to_basic(coords, c.rid, c.a, depth + 1)?,
+            to_basic(coords, c.rid, c.b, depth + 1)?,
+            to_basic(coords, c.rid, c.c, depth + 1)?,
+        )
     };
     let e3 = unit(sub(b, a));
     let e2 = unit(cross(e3, sub(cc, a)));
@@ -386,7 +440,9 @@ impl BulkDeck {
 
     /// Material and section of the property `pid` (CONROD: its own material).
     pub fn material_of(&self, el: &Element) -> Option<PartMaterial> {
-        let (mid, prop) = if el.pid == 0 { (el.mid, None) } else {
+        let (mid, prop) = if el.pid == 0 {
+            (el.mid, None)
+        } else {
             let p = self.properties.iter().find(|p| p.id == el.pid)?;
             (p.mid, Some(p))
         };
@@ -415,7 +471,11 @@ impl BulkDeck {
         }
         let pids: BTreeSet<i64> = used.iter().map(|e| e.pid).collect();
         if pids.len() > 1 {
-            warnings.push(format!("{} properties on the part: the material and section of property {} are used", pids.len(), used[0].pid));
+            warnings.push(format!(
+                "{} properties on the part: the material and section of property {} are used",
+                pids.len(),
+                used[0].pid
+            ));
         }
         let index: HashMap<i64, u32> = model.ids.iter().enumerate().map(|(k, id)| (*id, k as u32)).collect();
         let mut groups: Vec<((i64, String, u64), Vec<u32>)> = vec![];
@@ -433,7 +493,12 @@ impl BulkDeck {
         for ((sid, dofs, v), mut nodes) in groups {
             nodes.sort_unstable();
             nodes.dedup();
-            model.constraints.push(Constraint { name: format!("SPC {sid} ({dofs})"), nodes, dofs, value: f64::from_bits(v) });
+            model.constraints.push(Constraint {
+                name: format!("SPC {sid} ({dofs})"),
+                nodes,
+                dofs,
+                value: f64::from_bits(v),
+            });
         }
         for l in &self.loads {
             match index.get(&l.grid) {

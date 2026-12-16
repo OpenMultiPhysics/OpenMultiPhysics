@@ -31,11 +31,11 @@
 //!   $$L_{q,\text{demo}} = \overline{\text{AF}}\,t_{\text{test}}
 //!   \left(\frac{-n\,\ln(1 - q)}{-\ln(1 - C)}\right)^{1/\beta}$$
 
-use crate::assemble::P;
-use crate::life::monitor::{find_channel, series, to_kelvin, Report};
-use crate::life::project::{weibull_quantile_ratio, ProjectionSpec};
+use crate::life::monitor::{Report, find_channel, series, to_kelvin};
+use crate::life::project::{ProjectionSpec, weibull_quantile_ratio};
 use crate::life::rainflow;
 use crate::life::thermal::KB_EV;
+use crate::params::P;
 use crate::run::CaseResult;
 
 /// Available ALT acceleration-factor model choices for `ctl_life_alt`.
@@ -115,17 +115,9 @@ pub fn af_combined(
     n_rh: f64,
 ) -> f64 {
     let a_t = af_arrhenius(t_stress_k, t_use_k, ea_ev)
-        * if alpha_t != 0.0 && t_stress_k > 0.0 && t_use_k > 0.0 {
-            (t_stress_k / t_use_k).powf(alpha_t)
-        } else {
-            1.0
-        };
+        * if alpha_t != 0.0 && t_stress_k > 0.0 && t_use_k > 0.0 { (t_stress_k / t_use_k).powf(alpha_t) } else { 1.0 };
     let a_s = if n_stress != 0.0 { af_inverse_power(s_stress, s_use, n_stress) } else { 1.0 };
-    let a_rh = if n_rh != 0.0 && rh_stress > 0.0 && rh_use > 0.0 {
-        (rh_stress / rh_use).powf(n_rh)
-    } else {
-        1.0
-    };
+    let a_rh = if n_rh != 0.0 && rh_stress > 0.0 && rh_use > 0.0 { (rh_stress / rh_use).powf(n_rh) } else { 1.0 };
     a_t * a_s * a_rh
 }
 
@@ -141,8 +133,7 @@ pub fn chi2_half_quantile(confidence: f64, failures: usize) -> f64 {
     let p = 1.0 - c;
     let t = (-2.0 * p.min(1.0 - p).ln()).sqrt();
     let z_mag = t
-        - (2.515517 + 0.802853 * t + 0.010328 * t * t)
-            / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t);
+        - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t);
     let z = if c >= 0.5 { z_mag } else { -z_mag };
     let w = 1.0 - 2.0 / (9.0 * df) + z * (2.0 / (9.0 * df)).sqrt();
     0.5 * df * w.max(0.0).powi(3)
@@ -245,11 +236,7 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
         vec![p.num("rh_const")?; n]
     };
 
-    let tk: Vec<f64> = if model == ALT_MODELS[3] {
-        vec![t_use_k; n]
-    } else {
-        to_kelvin(&y_main, &meta.unit, &t_unit)
-    };
+    let tk: Vec<f64> = if model == ALT_MODELS[3] { vec![t_use_k; n] } else { to_kelvin(&y_main, &meta.unit, &t_unit) };
 
     let mut af_series = vec![1.0; n];
     let mut note_extra = String::new();
@@ -287,13 +274,15 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
                 .iter()
                 .map(|c| {
                     let tmax = c.mean + 0.5 * c.range;
-                    c.count * af_norris_landzberg(c.range, dt_use, f_stress, f_use, tmax, tmax_use_k, nl_n, nl_m, nl_ea_k)
+                    c.count
+                        * af_norris_landzberg(c.range, dt_use, f_stress, f_use, tmax, tmax_use_k, nl_n, nl_m, nl_ea_k)
                 })
                 .sum();
             let af_per_cycle = weighted / c_tot;
             // Time-based acceleration factor = (cycles/day in test / cycles/day in field) * AF_per_cycle
             let time_af = af_per_cycle * (f_stress / f_use.max(1e-9));
-            note_extra = format!("AF_cycle = {:.3e}, f_test = {:.1}/day vs f_use = {:.1}/day", af_per_cycle, f_stress, f_use);
+            note_extra =
+                format!("AF_cycle = {:.3e}, f_test = {:.1}/day vs f_use = {:.1}/day", af_per_cycle, f_stress, f_use);
             time_af
         } else {
             0.0
@@ -309,18 +298,7 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
         for i in 0..n {
             let rh_eff = if rh_use > 0.0 && rh_vec[i] > 0.0 { rh_vec[i] } else { 1.0 };
             let rh_u = if rh_use > 0.0 { rh_use } else { 1.0 };
-            af_series[i] = af_combined(
-                tk[i],
-                t_use_k,
-                ea_ev,
-                alpha_t,
-                s_vec[i],
-                s_use,
-                n_stress,
-                rh_eff,
-                rh_u,
-                n_rh,
-            );
+            af_series[i] = af_combined(tk[i], t_use_k, ea_ev, alpha_t, s_vec[i], s_use, n_stress, rh_eff, rh_u, n_rh);
         }
     }
 
@@ -372,7 +350,12 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     if spec.design_life_years > 0.0 && demo_b10_yr.is_finite() {
         r.m("life margin", demo_b10_yr / spec.design_life_years, "-");
     }
-    let mut notes = vec![format!("{model}: mean AF = {:.3e}, n = {sample_size}, C = {:.0}%, β = {:.2}", af_mean, 100.0 * confidence, beta)];
+    let mut notes = vec![format!(
+        "{model}: mean AF = {:.3e}, n = {sample_size}, C = {:.0}%, β = {:.2}",
+        af_mean,
+        100.0 * confidence,
+        beta
+    )];
     if !note_extra.is_empty() {
         notes.push(note_extra);
     }

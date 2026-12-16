@@ -36,8 +36,8 @@
 use super::involute::MeshCycleResult;
 use crate::acoustics1d::special::piston_impedance;
 use crate::psychoacoustics::{
-    FieldType, LoudnessResult, OrderTrackingResult, TonalityResult, Weighting, analyze_tonality,
-    order_tracking, pa_to_db_spl, roughness, sharpness, weighting_db, zwicker_loudness,
+    FieldType, LoudnessResult, OrderTrackingResult, TonalityResult, Weighting, analyze_tonality, order_tracking,
+    pa_to_db_spl, roughness, sharpness, weighting_db, zwicker_loudness,
 };
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
@@ -151,11 +151,7 @@ impl EdriveHousingAcousticModel {
 
 /// Converts a solved [`MeshCycleResult`] into dynamic gear-mesh harmonic force orders
 /// $F_h = \bar{k}_m \cdot \text{STE}_h$ at orders $z_1, 2 z_1, \dots, n_{\text{harm}} z_1$.
-pub fn gear_mesh_order_excitations(
-    mesh: &MeshCycleResult,
-    z1: u32,
-    n_harmonics: usize,
-) -> Vec<OrderExcitation> {
+pub fn gear_mesh_order_excitations(mesh: &MeshCycleResult, z1: u32, n_harmonics: usize) -> Vec<OrderExcitation> {
     let n = n_harmonics.min(mesh.ste_harmonics_m.len());
     (0..n)
         .map(|idx| {
@@ -220,9 +216,7 @@ pub fn compute_edrive_nvh_campbell(
     }
 
     let nr = n_rpm.max(5);
-    let rpm_axis: Vec<f64> = (0..nr)
-        .map(|i| rpm_start + (rpm_end - rpm_start) * i as f64 / (nr - 1) as f64)
-        .collect();
+    let rpm_axis: Vec<f64> = (0..nr).map(|i| rpm_start + (rpm_end - rpm_start) * i as f64 / (nr - 1) as f64).collect();
     let order_list: Vec<f64> = orders.iter().map(|o| o.order).collect();
 
     let mut order_spl_dba = vec![vec![-120.0; orders.len()]; nr];

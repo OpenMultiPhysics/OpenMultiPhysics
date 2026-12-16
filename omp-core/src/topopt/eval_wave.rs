@@ -52,9 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
-use faer::sparse::{
-    SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet,
-};
+use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet};
 use faer::{Mat, Side};
 use rayon::prelude::*;
 
@@ -65,15 +63,11 @@ use crate::opt::ad::Dual64;
 use crate::pde::rf::{C0, EPS0, Polarization, WR90_WIDTH_M};
 use crate::pde::sparse::C64;
 use crate::topopt::driver::{
-    DensityMmaConfig, DensityMmaEval, LuCache, factor_lu_with_symbolic, lu_solve_col,
-    lu_solve_multi_cols, run_density_mma,
+    DensityMmaConfig, DensityMmaEval, LuCache, factor_lu_with_symbolic, lu_solve_col, lu_solve_multi_cols,
+    run_density_mma,
 };
-use crate::topopt::mma::{
-    BetaSchedule, ConeFilter, DensityFilter, MaterialLaw, UnstructuredHelmholtzFilter,
-};
-use crate::topopt::{
-    ContourPoly, ConstraintMargin, EvalStageSpec, StageOutcome, TopOptPhysics, TopologySnapshot,
-};
+use crate::topopt::mma::{BetaSchedule, ConeFilter, DensityFilter, MaterialLaw, UnstructuredHelmholtzFilter};
+use crate::topopt::{ConstraintMargin, ContourPoly, EvalStageSpec, StageOutcome, TopOptPhysics, TopologySnapshot};
 
 // ============================================================================
 // 1. Complex Wirtinger Discrete Adjoint Solver & Symbolic Sparse Cache
@@ -88,9 +82,7 @@ pub struct SparseComplexCache {
 
 impl fmt::Debug for SparseComplexCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SparseComplexCache")
-            .field("cached", &self.inner.dims())
-            .finish()
+        f.debug_struct("SparseComplexCache").field("cached", &self.inner.dims()).finish()
     }
 }
 
@@ -105,14 +97,8 @@ impl SparseComplexCache {
 
     /// Assembles `SparseColMat<usize, C64>` and computes numeric LU using the cached symbolic
     /// pattern when `(n, epoch, nnz)` matches.
-    pub fn factor(
-        &mut self,
-        n: usize,
-        epoch: u64,
-        triplets: &[(usize, usize, C64)],
-    ) -> Result<Lu<usize, C64>, String> {
-        let t: Vec<Triplet<usize, usize, C64>> =
-            triplets.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
+    pub fn factor(&mut self, n: usize, epoch: u64, triplets: &[(usize, usize, C64)]) -> Result<Lu<usize, C64>, String> {
+        let t: Vec<Triplet<usize, usize, C64>> = triplets.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
         self.inner.factor_triplets(n, epoch, &t)
     }
 
@@ -139,19 +125,13 @@ impl SparseComplexCache {
         }
 
         let lu = self.factor(n, epoch, triplets)?;
-        let u = lu_solve_col(
-            &lu,
-            rhs_fwd,
-            false,
-            "non-finite complex forward solution (singular wave matrix?)",
-        )?;
+        let u = lu_solve_col(&lu, rhs_fwd, false, "non-finite complex forward solution (singular wave matrix?)")?;
 
         if adj_rhs.is_empty() {
             return Ok((u, Vec::new()));
         }
 
-        let lambdas =
-            lu_solve_multi_cols(&lu, adj_rhs, true, "non-finite complex adjoint solution")?;
+        let lambdas = lu_solve_multi_cols(&lu, adj_rhs, true, "non-finite complex adjoint solution")?;
         Ok((u, lambdas))
     }
 
@@ -191,8 +171,7 @@ fn build_q4_csc_pattern(
     dirichlet_mask: &[bool],
     design_elems: &[(usize, usize)],
 ) -> Result<(SymbolicSparseColMat<usize>, Vec<[usize; 16]>), String> {
-    let mut pattern_trips: Vec<Triplet<usize, usize, C64>> =
-        Vec::with_capacity(nx_total * ny_total * 16 + ndof);
+    let mut pattern_trips: Vec<Triplet<usize, usize, C64>> = Vec::with_capacity(nx_total * ny_total * 16 + ndof);
     let zero_c = C64::new(0.0, 0.0);
     for ix in 0..nx_total {
         for iy in 0..ny_total {
@@ -232,8 +211,8 @@ fn build_q4_csc_pattern(
             for c in 0..4 {
                 let col = nodes[c];
                 if !dirichlet_mask[col] {
-                    slots[r * 4 + c] = csc_slot(sym_csc.as_ref(), row, col)
-                        .ok_or_else(|| "missing design CSC slot".to_string())?;
+                    slots[r * 4 + c] =
+                        csc_slot(sym_csc.as_ref(), row, col).ok_or_else(|| "missing design CSC slot".to_string())?;
                 }
             }
         }
@@ -256,10 +235,7 @@ pub fn eval_complex_wirtinger_adjoint(
     cache: &mut SparseComplexCache,
 ) -> Result<(Vec<C64>, Vec<C64>), String> {
     if dj_du_transpose.len() != n {
-        return Err(format!(
-            "dj_du_transpose length {} != system size {n}",
-            dj_du_transpose.len()
-        ));
+        return Err(format!("dj_du_transpose length {} != system size {n}", dj_du_transpose.len()));
     }
     let mut adj_rhs = dj_du_transpose.to_vec();
     for &d in dirichlet_dofs {
@@ -275,11 +251,7 @@ pub fn eval_complex_wirtinger_adjoint(
 /// $$\frac{dJ}{d\bar{\rho}_e} = \frac{\partial J}{\partial \bar{\rho}_e}
 ///   - 2\,\operatorname{Re}\!\left(\boldsymbol{\lambda}_e^T \left(\frac{\partial \mathbf{A}_e}{\partial \bar{\rho}_e}\mathbf{u}_e\right)\right).$$
 #[inline]
-pub fn wirtinger_elem_sensitivity(
-    lam_e: &[C64; 4],
-    da_u_e: &[C64; 4],
-    dj_drho_explicit: f64,
-) -> f64 {
+pub fn wirtinger_elem_sensitivity(lam_e: &[C64; 4], da_u_e: &[C64; 4], dj_drho_explicit: f64) -> f64 {
     let mut dot = C64::new(0.0, 0.0);
     for r in 0..4 {
         dot += lam_e[r] * da_u_e[r];
@@ -338,13 +310,7 @@ impl WaveOptimizerConfig {
     pub fn with_cell_size(dx: f64) -> Self {
         Self {
             filter: WaveFilterKind::Cone { r_min: 1.5 * dx },
-            beta_schedule: BetaSchedule {
-                beta_init: 1.0,
-                beta_max: 32.0,
-                factor: 2.0,
-                step_iters: 15,
-                start_iter: 6,
-            },
+            beta_schedule: BetaSchedule { beta_init: 1.0, beta_max: 32.0, factor: 2.0, step_iters: 15, start_iter: 6 },
             eta: 0.5,
             max_iter: 40,
             tol_change: 1e-4,
@@ -392,18 +358,10 @@ impl Q4RefMatrices {
                     0.25 * (1.0 + xi) * (1.0 + eta),
                     0.25 * (1.0 - xi) * (1.0 + eta),
                 ];
-                let dnx = [
-                    -0.5 * (1.0 - eta) / dx,
-                    0.5 * (1.0 - eta) / dx,
-                    0.5 * (1.0 + eta) / dx,
-                    -0.5 * (1.0 + eta) / dx,
-                ];
-                let dny = [
-                    -0.5 * (1.0 - xi) / dy,
-                    -0.5 * (1.0 + xi) / dy,
-                    0.5 * (1.0 + xi) / dy,
-                    0.5 * (1.0 - xi) / dy,
-                ];
+                let dnx =
+                    [-0.5 * (1.0 - eta) / dx, 0.5 * (1.0 - eta) / dx, 0.5 * (1.0 + eta) / dx, -0.5 * (1.0 + eta) / dx];
+                let dny =
+                    [-0.5 * (1.0 - xi) / dy, -0.5 * (1.0 + xi) / dy, 0.5 * (1.0 + xi) / dy, 0.5 * (1.0 - xi) / dy];
                 for r in 0..4 {
                     for c in 0..4 {
                         kx[r][c] += dnx[r] * dnx[c] * det_j;
@@ -419,12 +377,7 @@ impl Q4RefMatrices {
 
 #[inline]
 fn quad_nodes(ix: usize, iy: usize, nny: usize) -> [usize; 4] {
-    [
-        ix * nny + iy,
-        (ix + 1) * nny + iy,
-        (ix + 1) * nny + (iy + 1),
-        ix * nny + (iy + 1),
-    ]
+    [ix * nny + iy, (ix + 1) * nny + iy, (ix + 1) * nny + (iy + 1), ix * nny + (iy + 1)]
 }
 
 /// Evaluates 1D UPML stretching factor $s(\xi) = \kappa - j \frac{\sigma_{\max}}{k_0} \xi^p$
@@ -502,9 +455,7 @@ fn transverse_wave_mode_1d(
     }
     let n_int = end - start;
     if mode_idx >= n_int {
-        return Err(format!(
-            "transverse mode index {mode_idx} exceeds available interior DOFs ({n_int})"
-        ));
+        return Err(format!("transverse mode index {mode_idx} exceeds available interior DOFs ({n_int})"));
     }
 
     // Cholesky reduction of SPD B1: L C L^T = A1
@@ -547,9 +498,7 @@ fn transverse_wave_mode_1d(
     }
 
     let mat = Mat::<f64>::from_fn(n_int, n_int, |i, j| 0.5 * (c_mat[i][j] + c_mat[j][i]));
-    let evd = mat
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|e| format!("transverse eigen failed: {e:?}"))?;
+    let evd = mat.self_adjoint_eigen(Side::Lower).map_err(|e| format!("transverse eigen failed: {e:?}"))?;
     let s_vals = evd.S().column_vector();
     let u_vecs = evd.U();
     let mut order: Vec<usize> = (0..n_int).collect();
@@ -570,10 +519,7 @@ fn transverse_wave_mode_1d(
     for i in 0..n_int {
         phi[start + i] = phi_int[i];
     }
-    let peak = phi
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, v| if v.abs() > acc.abs() { v } else { acc });
+    let peak = phi.iter().copied().fold(0.0_f64, |acc, v| if v.abs() > acc.abs() { v } else { acc });
     if peak < 0.0 {
         for v in &mut phi {
             *v = -*v;
@@ -679,11 +625,7 @@ fn build_port_projection_vector(
             (-C64::new(0.0, 1.0) * beta_out * d_ref).exp()
         };
         let alpha = C64::new(power_scale, 0.0) / (denom * phase_ref);
-        if backward_wave {
-            (-alpha * em, alpha)
-        } else {
-            (alpha * ep, -alpha)
-        }
+        if backward_wave { (-alpha * em, alpha) } else { (alpha * ep, -alpha) }
     } else {
         let phase_ref = if backward_wave {
             (C64::new(0.0, 1.0) * beta_out * (d_ref + step_h)).exp()
@@ -767,13 +709,7 @@ fn build_q4_design_filter(
         WaveFilterKind::Cone { r_min } => {
             let centroids: Vec<[f64; 3]> = design_elems
                 .iter()
-                .map(|&(ix, iy)| {
-                    [
-                        (ix as f64 - pml_x as f64 + 0.5) * dx,
-                        (iy as f64 - pml_y as f64 + 0.5) * dy,
-                        0.0,
-                    ]
-                })
+                .map(|&(ix, iy)| [(ix as f64 - pml_x as f64 + 0.5) * dx, (iy as f64 - pml_y as f64 + 0.5) * dy, 0.0])
                 .collect();
             let vols = vec![dx * dy; n];
             Ok(DensityFilter::Cone(ConeFilter::new(&centroids, &vols, r_min)?))
@@ -794,13 +730,7 @@ fn build_q4_design_filter(
                     vec![q[0] as u32, q[1] as u32, q[2] as u32, q[3] as u32]
                 })
                 .collect();
-            let mesh = Mesh {
-                nodes,
-                elems,
-                shape: ElemShape::Quad4,
-                elem_region: vec![0; n],
-                ..Default::default()
-            };
+            let mesh = Mesh { nodes, elems, shape: ElemShape::Quad4, elem_region: vec![0; n], ..Default::default() };
             Ok(DensityFilter::Helmholtz(UnstructuredHelmholtzFilter::new(&mesh, r_min)?))
         }
     }
@@ -812,9 +742,7 @@ fn aggregate_losses(losses: &[f64], agg: MultiFreqAggregation) -> Result<(f64, V
         return Err("at least one frequency is required".into());
     }
     match agg {
-        MultiFreqAggregation::WeightedSum => {
-            Ok((losses.iter().sum(), vec![1.0; losses.len()]))
-        }
+        MultiFreqAggregation::WeightedSum => Ok((losses.iter().sum(), vec![1.0; losses.len()])),
         MultiFreqAggregation::LogSumExp { alpha } => {
             if !(alpha > 0.0 && alpha.is_finite()) {
                 return Err(format!("LogSumExp alpha must be > 0 and finite, got {alpha}"));
@@ -832,7 +760,6 @@ fn aggregate_losses(losses: &[f64], agg: MultiFreqAggregation) -> Result<(f64, V
 /// Evaluates `mma_step` or `step_gcmma` cleanly for 0, 1, or 2 volume constraints via
 /// [`run_density_mma`], tracking the best feasible iterate within each continuation stage and
 /// recording post-step objectives so `history.last()` corresponds directly to the returned design.
-#[allow(clippy::too_many_arguments)]
 fn run_mma_wave_loop<F, R, C>(
     opt: &WaveOptimizerConfig,
     filter: &DensityFilter,
@@ -852,10 +779,7 @@ where
     }
     let x0 = if let Some(init) = &opt.initial_density {
         if init.len() != n_design {
-            return Err(format!(
-                "initial_density length {} != design element count {n_design}",
-                init.len()
-            ));
+            return Err(format!("initial_density length {} != design element count {n_design}", init.len()));
         }
         init.clone()
     } else if default_init.len() == n_design {
@@ -903,49 +827,33 @@ where
     let upper_grad = vec![inv_n; n_design];
     let lower_grad = vec![-inv_n; n_design];
 
-    let out = run_density_mma(
-        &cfg,
-        filter,
-        &x0,
-        None,
-        None,
-        stage_reset,
-        can_converge,
-        |iter, rb, need_grad| {
-            let (obj, grad_rb) = eval_fn(iter, rb, need_grad)?;
-            let vf = rb.iter().sum::<f64>() * inv_n;
-            let mut constraints = Vec::with_capacity(m_con);
-            let mut constraint_grads_rho_bar = Vec::with_capacity(m_con);
-            if let Some(vmax) = opt.max_vol_frac {
-                constraints.push(vf - vmax);
-                if need_grad {
-                    constraint_grads_rho_bar.push(upper_grad.clone());
-                }
+    let out = run_density_mma(&cfg, filter, &x0, None, None, stage_reset, can_converge, |iter, rb, need_grad| {
+        let (obj, grad_rb) = eval_fn(iter, rb, need_grad)?;
+        let vf = rb.iter().sum::<f64>() * inv_n;
+        let mut constraints = Vec::with_capacity(m_con);
+        let mut constraint_grads_rho_bar = Vec::with_capacity(m_con);
+        if let Some(vmax) = opt.max_vol_frac {
+            constraints.push(vf - vmax);
+            if need_grad {
+                constraint_grads_rho_bar.push(upper_grad.clone());
             }
-            if let Some(vmin) = opt.min_vol_frac {
-                constraints.push(vmin - vf);
-                if need_grad {
-                    constraint_grads_rho_bar.push(lower_grad.clone());
-                }
+        }
+        if let Some(vmin) = opt.min_vol_frac {
+            constraints.push(vmin - vf);
+            if need_grad {
+                constraint_grads_rho_bar.push(lower_grad.clone());
             }
-            Ok(DensityMmaEval {
-                mma_obj: obj,
-                record_obj: obj,
-                grad_rho_bar: grad_rb,
-                constraints,
-                constraint_grads_rho_bar,
-            })
-        },
-    )?;
+        }
+        Ok(DensityMmaEval {
+            mma_obj: obj,
+            record_obj: obj,
+            grad_rho_bar: grad_rb,
+            constraints,
+            constraint_grads_rho_bar,
+        })
+    })?;
 
-    Ok((
-        out.x,
-        out.x_tilde,
-        out.rho_bar,
-        out.history,
-        out.converged,
-        out.iterations,
-    ))
+    Ok((out.x, out.x_tilde, out.rho_bar, out.history, out.converged, out.iterations))
 }
 
 // ============================================================================
@@ -975,12 +883,7 @@ pub enum RfFreqTarget {
     /// Minimize $w (|S_{21}|^2 - T_{\text{tar}})^2$ (e.g. 50/50 splitter or attenuator).
     MatchTransmissionPower { target_t2: f64, weight: f64 },
     /// Minimize $w_{11}|S_{11} - S_{11}^{\text{tar}}|^2 + w_{21}|S_{21} - S_{21}^{\text{tar}}|^2$.
-    MatchSParams {
-        target_s11: C64,
-        target_s21: C64,
-        w11: f64,
-        w21: f64,
-    },
+    MatchSParams { target_s11: C64, target_s21: C64, w11: f64, w21: f64 },
 }
 
 /// Single frequency specification in [`RfTopOptProblem`].
@@ -1061,27 +964,13 @@ impl RfTopOptProblem {
         let ny_phys = 14;
         let dx = length / nx_phys as f64;
         let mut frequencies = Vec::with_capacity(pass_freqs_hz.len() + stop_freqs_hz.len());
-        let w_pass = if pass_freqs_hz.is_empty() {
-            1.0
-        } else {
-            1.0 / pass_freqs_hz.len() as f64
-        };
-        let w_stop = if stop_freqs_hz.is_empty() {
-            1.0
-        } else {
-            0.8 / stop_freqs_hz.len() as f64
-        };
+        let w_pass = if pass_freqs_hz.is_empty() { 1.0 } else { 1.0 / pass_freqs_hz.len() as f64 };
+        let w_stop = if stop_freqs_hz.is_empty() { 1.0 } else { 0.8 / stop_freqs_hz.len() as f64 };
         for &f in pass_freqs_hz {
-            frequencies.push(RfFreqSpec {
-                freq_hz: f,
-                target: RfFreqTarget::MaximizeTransmission { weight: w_pass },
-            });
+            frequencies.push(RfFreqSpec { freq_hz: f, target: RfFreqTarget::MaximizeTransmission { weight: w_pass } });
         }
         for &f in stop_freqs_hz {
-            frequencies.push(RfFreqSpec {
-                freq_hz: f,
-                target: RfFreqTarget::MaximizeReflection { weight: w_stop },
-            });
+            frequencies.push(RfFreqSpec { freq_hz: f, target: RfFreqTarget::MaximizeReflection { weight: w_stop } });
         }
         Self {
             width: WR90_WIDTH_M,
@@ -1119,10 +1008,7 @@ impl RfTopOptProblem {
         let w = 1.0 / freqs_hz.len().max(1) as f64;
         let frequencies = freqs_hz
             .iter()
-            .map(|&f| RfFreqSpec {
-                freq_hz: f,
-                target: RfFreqTarget::MaximizeTransmission { weight: w },
-            })
+            .map(|&f| RfFreqSpec { freq_hz: f, target: RfFreqTarget::MaximizeTransmission { weight: w } })
             .collect();
         // Asymmetric initial density when converting between modes of different parity.
         let opt = WaveOptimizerConfig::rf_with_cell_size(dx);
@@ -1164,10 +1050,7 @@ impl RfTopOptProblem {
         let w = 1.0 / freqs_hz.len().max(1) as f64;
         let frequencies = freqs_hz
             .iter()
-            .map(|&f| RfFreqSpec {
-                freq_hz: f,
-                target: RfFreqTarget::MaximizeTransmission { weight: w },
-            })
+            .map(|&f| RfFreqSpec { freq_hz: f, target: RfFreqTarget::MaximizeTransmission { weight: w } })
             .collect();
         let fixed_regions = vec![
             RfFixedRegion {
@@ -1232,7 +1115,8 @@ impl RfTopOptProblem {
         if self.frequencies.is_empty() || self.frequencies.iter().any(|f| !(f.freq_hz > 0.0 && f.freq_hz.is_finite())) {
             return Err("RfTopOptProblem requires positive finite frequencies".into());
         }
-        if self.pml_y_cells == 0 && self.polarization == Polarization::TeEz && (self.mode_in == 0 || self.mode_out == 0) {
+        if self.pml_y_cells == 0 && self.polarization == Polarization::TeEz && (self.mode_in == 0 || self.mode_out == 0)
+        {
             return Err("PEC-wall TeEz waveguide mode requires mode >= 1".into());
         }
         if self.port1_offset_cells < 3 {
@@ -1240,9 +1124,7 @@ impl RfTopOptProblem {
         }
         match self.port2_placement {
             RfPort2Placement::RightWall => {
-                if self.port2_offset_cells < 3
-                    || self.port1_offset_cells + self.port2_offset_cells + 3 > self.nx_phys
-                {
+                if self.port2_offset_cells < 3 || self.port1_offset_cells + self.port2_offset_cells + 3 > self.nx_phys {
                     return Err("physical waveguide length too short for port1 and right port2".into());
                 }
             }
@@ -1320,9 +1202,7 @@ impl RfGridPlan {
         let ix_p1 = prob.pml_x_cells + prob.port1_offset_cells;
         let ix_m1 = ix_p1 - 2;
         let (p2_slice, p2_is_y) = match prob.port2_placement {
-            RfPort2Placement::RightWall => {
-                (prob.pml_x_cells + prob.nx_phys - prob.port2_offset_cells, false)
-            }
+            RfPort2Placement::RightWall => (prob.pml_x_cells + prob.nx_phys - prob.port2_offset_cells, false),
             RfPort2Placement::TopWall { port2_offset_cells } => {
                 (prob.pml_y_cells + prob.ny_phys - port2_offset_cells, true)
             }
@@ -1341,8 +1221,7 @@ impl RfGridPlan {
                 {
                     if ix <= ix_p1 {
                         return Err(
-                            "RfTopOptProblem design_box must lie strictly downstream of Port 1 (ix > ix_p1)"
-                                .into(),
+                            "RfTopOptProblem design_box must lie strictly downstream of Port 1 (ix > ix_p1)".into()
                         );
                     }
                     if !p2_is_y && ix >= p2_slice - 1 {
@@ -1353,8 +1232,7 @@ impl RfGridPlan {
                     }
                     if p2_is_y && iy >= p2_slice - 1 {
                         return Err(
-                            "RfTopOptProblem design_box must lie strictly below top Port 2 (iy < p2_slice - 1)"
-                                .into(),
+                            "RfTopOptProblem design_box must lie strictly below top Port 2 (iy < p2_slice - 1)".into(),
                         );
                     }
                     let id = design_elems.len();
@@ -1379,14 +1257,8 @@ impl RfGridPlan {
             }
         }
 
-        let (sym_csc, design_csc_map) = build_q4_csc_pattern(
-            nx_total,
-            ny_total,
-            nny,
-            ndof,
-            &dirichlet_mask,
-            &design_elems,
-        )?;
+        let (sym_csc, design_csc_map) =
+            build_q4_csc_pattern(nx_total, ny_total, nny, ndof, &dirichlet_mask, &design_elems)?;
 
         Ok(Self {
             nx_total,
@@ -1427,8 +1299,8 @@ impl RfGridPlan {
         };
         plan.freq_plans = freq_plans;
         if build_sym_lu {
-            let sym = SymbolicLu::try_new(plan.sym_csc.as_ref())
-                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+            let sym =
+                SymbolicLu::try_new(plan.sym_csc.as_ref()).map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
             plan.sym_lu = Some(Arc::new(sym));
         }
         Ok(plan)
@@ -1455,34 +1327,14 @@ impl RfGridPlan {
         let sx_all: Vec<C64> = (0..self.nx_total)
             .map(|ix| {
                 let xc = (ix as f64 - prob.pml_x_cells as f64 + 0.5) * self.dx;
-                upml_stretch(
-                    xc,
-                    0.0,
-                    prob.length,
-                    pml_x_len,
-                    pml_x_len,
-                    self.dx,
-                    prob.pml_order,
-                    prob.pml_kappa,
-                    k0,
-                )
+                upml_stretch(xc, 0.0, prob.length, pml_x_len, pml_x_len, self.dx, prob.pml_order, prob.pml_kappa, k0)
             })
             .collect();
         let sy_all: Vec<C64> = (0..self.ny_total)
             .map(|iy| {
                 if prob.pml_y_cells > 0 {
                     let yc = (iy as f64 - prob.pml_y_cells as f64 + 0.5) * self.dy;
-                    upml_stretch(
-                        yc,
-                        0.0,
-                        prob.width,
-                        pml_y_len,
-                        pml_y_len,
-                        self.dy,
-                        prob.pml_order,
-                        prob.pml_kappa,
-                        k0,
-                    )
+                    upml_stretch(yc, 0.0, prob.width, pml_y_len, pml_y_len, self.dy, prob.pml_order, prob.pml_kappa, k0)
                 } else {
                     C64::new(1.0, 0.0)
                 }
@@ -1532,19 +1384,11 @@ impl RfGridPlan {
                 let (ax, ay, mc) = match prob.polarization {
                     Polarization::TeEz => {
                         let inv_mu = C64::new(1.0 / mu_bg, 0.0);
-                        (
-                            inv_mu * (sy / sx),
-                            inv_mu * (sx / sy),
-                            -eps_eff * (k0 * k0) * sx * sy,
-                        )
+                        (inv_mu * (sy / sx), inv_mu * (sx / sy), -eps_eff * (k0 * k0) * sx * sy)
                     }
                     Polarization::TmHz => {
                         let inv_eps = C64::new(1.0, 0.0) / eps_eff;
-                        (
-                            inv_eps * (sy / sx),
-                            inv_eps * (sx / sy),
-                            -C64::new(mu_bg * k0 * k0, 0.0) * sx * sy,
-                        )
+                        (inv_eps * (sy / sx), inv_eps * (sx / sy), -C64::new(mu_bg * k0 * k0, 0.0) * sx * sy)
                     }
                 };
                 let nodes = quad_nodes(ix, iy, self.nny);
@@ -1554,8 +1398,7 @@ impl RfGridPlan {
                     let row_dir = self.dirichlet_mask[row];
                     for c in 0..4 {
                         let col = nodes[c];
-                        let val =
-                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
+                        let val = ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
                         if record_tfsf {
                             p1_mat_entries.push((row, col, val));
                         }
@@ -1571,14 +1414,9 @@ impl RfGridPlan {
         }
 
         // Port 1 transverse mode along y at ix_p1
-        let eps_p1: Vec<f64> = (0..self.ny_total)
-            .map(|iy| eps_re_grid[self.ix_p1 * self.ny_total + iy])
-            .collect();
-        let (dir_y_lo, dir_y_hi) = if prob.pml_y_cells > 0 || prob.polarization == Polarization::TeEz {
-            (true, true)
-        } else {
-            (false, false)
-        };
+        let eps_p1: Vec<f64> = (0..self.ny_total).map(|iy| eps_re_grid[self.ix_p1 * self.ny_total + iy]).collect();
+        let (dir_y_lo, dir_y_hi) =
+            if prob.pml_y_cells > 0 || prob.polarization == Polarization::TeEz { (true, true) } else { (false, false) };
         let mode_in_idx = if prob.pml_y_cells == 0 && prob.polarization == Polarization::TeEz {
             prob.mode_in - 1
         } else {
@@ -1598,9 +1436,8 @@ impl RfGridPlan {
 
         // Port 2 transverse mode
         let (m_phi_out, beta_out, step_p2, coord_p2_a, coord_ref) = if !self.p2_is_y {
-            let eps_p2: Vec<f64> = (0..self.ny_total)
-                .map(|iy| eps_re_grid[self.p2_slice * self.ny_total + iy])
-                .collect();
+            let eps_p2: Vec<f64> =
+                (0..self.ny_total).map(|iy| eps_re_grid[self.p2_slice * self.ny_total + iy]).collect();
             let mode_out_idx = if prob.pml_y_cells == 0 && prob.polarization == Polarization::TeEz {
                 prob.mode_out - 1
             } else {
@@ -1621,9 +1458,8 @@ impl RfGridPlan {
             let x_p2_a = (self.p2_slice as f64 - prob.pml_x_cells as f64 - 1.0) * self.dx;
             (m_phi_out, beta_out, self.dx, x_p2_a, x_p1)
         } else {
-            let eps_p2: Vec<f64> = (0..self.nx_total)
-                .map(|ix| eps_re_grid[ix * self.ny_total + self.p2_slice])
-                .collect();
+            let eps_p2: Vec<f64> =
+                (0..self.nx_total).map(|ix| eps_re_grid[ix * self.ny_total + self.p2_slice]).collect();
             let (_, m_phi_out, alpha_out) = transverse_wave_mode_1d(
                 self.nx_total,
                 self.dx,
@@ -1664,18 +1500,7 @@ impl RfGridPlan {
         let x_p1 = (self.ix_p1 as f64 - prob.pml_x_cells as f64) * self.dx;
         let x_m1_a = (self.ix_m1 as f64 - prob.pml_x_cells as f64 - 1.0) * self.dx;
         let v11 = build_port_projection_vector(
-            self.ndof,
-            self.nnx,
-            self.nny,
-            self.dx,
-            beta_in,
-            &m_phi_in,
-            false,
-            self.ix_m1,
-            x_m1_a,
-            x_p1,
-            true,
-            1.0,
+            self.ndof, self.nnx, self.nny, self.dx, beta_in, &m_phi_in, false, self.ix_m1, x_m1_a, x_p1, true, 1.0,
         );
         let g_pow = if (beta_in - beta_out).norm() <= 1e-12 * beta_in.norm().max(1.0) {
             1.0
@@ -1699,17 +1524,7 @@ impl RfGridPlan {
             g_pow,
         );
 
-        Ok(RfFreqPlan {
-            k0,
-            bg_vals,
-            rhs,
-            v11,
-            v21,
-            sy_over_sx,
-            sx_over_sy,
-            sx_sy,
-            sig_loss_design,
-        })
+        Ok(RfFreqPlan { k0, bg_vals, rhs, v11, v21, sy_over_sx, sx_over_sy, sx_sy, sig_loss_design })
     }
 
     fn assemble_design_csc(
@@ -1719,11 +1534,7 @@ impl RfGridPlan {
         rho_bar: &[f64],
     ) -> Result<Vec<C64>, String> {
         if rho_bar.len() != self.design_elems.len() {
-            return Err(format!(
-                "rho_bar length {} != design_elems length {}",
-                rho_bar.len(),
-                self.design_elems.len()
-            ));
+            return Err(format!("rho_bar length {} != design_elems length {}", rho_bar.len(), self.design_elems.len()));
         }
         let law = MaterialLaw::ComplexDielectric {
             eps_void: prob.eps_void,
@@ -1738,11 +1549,7 @@ impl RfGridPlan {
             let (ax, ay, mc) = match prob.polarization {
                 Polarization::TeEz => {
                     let inv_mu = C64::new(1.0 / prob.mu_r_design, 0.0);
-                    (
-                        inv_mu * fp.sy_over_sx[k],
-                        inv_mu * fp.sx_over_sy[k],
-                        -eps_eff * k0_sq * fp.sx_sy[k],
-                    )
+                    (inv_mu * fp.sy_over_sx[k], inv_mu * fp.sx_over_sy[k], -eps_eff * k0_sq * fp.sx_sy[k])
                 }
                 Polarization::TmHz => {
                     let inv_eps = C64::new(1.0, 0.0) / eps_eff;
@@ -1758,8 +1565,7 @@ impl RfGridPlan {
                 for c in 0..4 {
                     let slot = slots[r * 4 + c];
                     if slot != usize::MAX {
-                        vals[slot] +=
-                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
+                        vals[slot] += ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
                     }
                 }
             }
@@ -1787,12 +1593,8 @@ impl RfGridPlan {
             let (er, d_eps) = law.eval_complex(rho_bar[k]);
             let nodes = quad_nodes(ix, iy, self.nny);
             let ue = [u[nodes[0]], u[nodes[1]], u[nodes[2]], u[nodes[3]]];
-            let le = [
-                c_scale * lam[nodes[0]],
-                c_scale * lam[nodes[1]],
-                c_scale * lam[nodes[2]],
-                c_scale * lam[nodes[3]],
-            ];
+            let le =
+                [c_scale * lam[nodes[0]], c_scale * lam[nodes[1]], c_scale * lam[nodes[2]], c_scale * lam[nodes[3]]];
             let mut dau = [C64::new(0.0, 0.0); 4];
             match prob.polarization {
                 Polarization::TeEz => {
@@ -1851,13 +1653,9 @@ fn extract_phys_wave_fields(
             if ix < nx_total && iy < ny_total {
                 let n = quad_nodes(ix, iy, nny);
                 let idx = py * nx_phys + px;
-                mag_grid[idx] = 0.25
-                    * (field[n[0]].norm()
-                        + field[n[1]].norm()
-                        + field[n[2]].norm()
-                        + field[n[3]].norm());
-                re_grid[idx] =
-                    0.25 * (field[n[0]].re + field[n[1]].re + field[n[2]].re + field[n[3]].re);
+                mag_grid[idx] =
+                    0.25 * (field[n[0]].norm() + field[n[1]].norm() + field[n[2]].norm() + field[n[3]].norm());
+                re_grid[idx] = 0.25 * (field[n[0]].re + field[n[1]].re + field[n[2]].re + field[n[3]].re);
             }
         }
     }
@@ -1938,12 +1736,7 @@ pub fn eval_rf_single_frequency(
     let vals = plan.assemble_design_csc(prob, &fp, rho_bar)?;
     let epoch = ((plan.nx_total as u64) << 32) ^ (plan.ny_total as u64);
     let lu = cache.factor_csc(plan.ndof, epoch, plan.sym_csc.as_ref(), &vals)?;
-    let u = lu_solve_col(
-        &lu,
-        &fp.rhs,
-        false,
-        "non-finite complex forward solution (singular wave matrix?)",
-    )?;
+    let u = lu_solve_col(&lu, &fp.rhs, false, "non-finite complex forward solution (singular wave matrix?)")?;
 
     let s11 = dot_u_c64(&fp.v11, &u);
     let s21 = dot_u_c64(&fp.v21, &u);
@@ -1961,12 +1754,7 @@ pub fn eval_rf_single_frequency(
                 r21[i] = fp.v21[i];
             }
         }
-        let lams = lu_solve_multi_cols(
-            &lu,
-            &[&r11, &r21],
-            true,
-            "non-finite complex adjoint solution",
-        )?;
+        let lams = lu_solve_multi_cols(&lu, &[&r11, &r21], true, "non-finite complex adjoint solution")?;
         plan.accumulate_grad(prob, &fp, rho_bar, &u, &lams[0], s11.conj(), &mut g11);
         plan.accumulate_grad(prob, &fp, rho_bar, &u, &lams[1], s21.conj(), &mut g21);
     }
@@ -2017,33 +1805,21 @@ fn rf_loss_and_adj_weights(s11: C64, s21: C64, target: RfFreqTarget) -> (f64, C6
     let s11_sq = s11.norm_sqr();
     let s21_sq = s21.norm_sqr();
     match target {
-        RfFreqTarget::MaximizeTransmission { weight } => (
-            weight * (1.0 - s21_sq),
-            C64::new(0.0, 0.0),
-            C64::new(-weight, 0.0) * s21.conj(),
-        ),
-        RfFreqTarget::MinimizeReflection { weight } => (
-            weight * s11_sq,
-            C64::new(weight, 0.0) * s11.conj(),
-            C64::new(0.0, 0.0),
-        ),
-        RfFreqTarget::MaximizeReflection { weight } => (
-            weight * (1.0 - s11_sq),
-            C64::new(-weight, 0.0) * s11.conj(),
-            C64::new(0.0, 0.0),
-        ),
-        RfFreqTarget::MinimizeTransmission { weight } => (
-            weight * s21_sq,
-            C64::new(0.0, 0.0),
-            C64::new(weight, 0.0) * s21.conj(),
-        ),
+        RfFreqTarget::MaximizeTransmission { weight } => {
+            (weight * (1.0 - s21_sq), C64::new(0.0, 0.0), C64::new(-weight, 0.0) * s21.conj())
+        }
+        RfFreqTarget::MinimizeReflection { weight } => {
+            (weight * s11_sq, C64::new(weight, 0.0) * s11.conj(), C64::new(0.0, 0.0))
+        }
+        RfFreqTarget::MaximizeReflection { weight } => {
+            (weight * (1.0 - s11_sq), C64::new(-weight, 0.0) * s11.conj(), C64::new(0.0, 0.0))
+        }
+        RfFreqTarget::MinimizeTransmission { weight } => {
+            (weight * s21_sq, C64::new(0.0, 0.0), C64::new(weight, 0.0) * s21.conj())
+        }
         RfFreqTarget::MatchTransmissionPower { target_t2, weight } => {
             let diff = s21_sq - target_t2;
-            (
-                weight * diff * diff,
-                C64::new(0.0, 0.0),
-                C64::new(2.0 * weight * diff, 0.0) * s21.conj(),
-            )
+            (weight * diff * diff, C64::new(0.0, 0.0), C64::new(2.0 * weight * diff, 0.0) * s21.conj())
         }
         RfFreqTarget::MatchSParams { target_s11, target_s21, w11, w21 } => {
             let d11 = s11 - target_s11;
@@ -2128,17 +1904,13 @@ fn eval_rf_with_plan(
             plan.freq_plans
                 .par_iter()
                 .zip(&pc.freqs)
-                .map(|(fp, cf)| {
-                    solve_rf_single_adjoint(prob, plan, fp, &cf.lu, &cf.u, rho_bar, cf.c11, cf.c21)
-                })
+                .map(|(fp, cf)| solve_rf_single_adjoint(prob, plan, fp, &cf.lu, &cf.u, rho_bar, cf.c11, cf.c21))
                 .collect::<Result<Vec<_>, String>>()?
         } else {
             plan.freq_plans
                 .iter()
                 .zip(&pc.freqs)
-                .map(|(fp, cf)| {
-                    solve_rf_single_adjoint(prob, plan, fp, &cf.lu, &cf.u, rho_bar, cf.c11, cf.c21)
-                })
+                .map(|(fp, cf)| solve_rf_single_adjoint(prob, plan, fp, &cf.lu, &cf.u, rho_bar, cf.c11, cf.c21))
                 .collect::<Result<Vec<_>, String>>()?
         };
         let grad_rho_bar = aggregate_freq_grads(plan.design_elems.len(), &per_freq_grads, &agg_w);
@@ -2151,15 +1923,13 @@ fn eval_rf_with_plan(
     }
 
     let keep_cache = primal_cache.is_some();
-    let eval_one = |k: usize, fp: &RfFreqPlan, spec: &RfFreqSpec| -> Result<(RfFreqSample, Vec<f64>, Option<Vec<C64>>, Option<RfCachedFreq>), String> {
+    let eval_one = |k: usize,
+                    fp: &RfFreqPlan,
+                    spec: &RfFreqSpec|
+     -> Result<(RfFreqSample, Vec<f64>, Option<Vec<C64>>, Option<RfCachedFreq>), String> {
         let vals = plan.assemble_design_csc(prob, fp, rho_bar)?;
         let lu = factor_lu_with_symbolic(plan.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
-        let u = lu_solve_col(
-            &lu,
-            &fp.rhs,
-            false,
-            "non-finite complex forward solution (singular wave matrix?)",
-        )?;
+        let u = lu_solve_col(&lu, &fp.rhs, false, "non-finite complex forward solution (singular wave matrix?)")?;
         let s11 = dot_u_c64(&fp.v11, &u);
         let s21 = dot_u_c64(&fp.v21, &u);
         let s11_sq = s11.norm_sqr();
@@ -2186,26 +1956,10 @@ fn eval_rf_with_plan(
             mag_field,
             re_field,
         };
-        let gf = if need_grads {
-            solve_rf_single_adjoint(prob, plan, fp, &lu, &u, rho_bar, c11, c21)?
-        } else {
-            Vec::new()
-        };
-        let field_opt = if !keep_cache && k == mid_idx {
-            Some(u.clone())
-        } else {
-            None
-        };
-        let cached = if keep_cache {
-            Some(RfCachedFreq {
-                lu,
-                u,
-                c11,
-                c21,
-            })
-        } else {
-            None
-        };
+        let gf =
+            if need_grads { solve_rf_single_adjoint(prob, plan, fp, &lu, &u, rho_bar, c11, c21)? } else { Vec::new() };
+        let field_opt = if !keep_cache && k == mid_idx { Some(u.clone()) } else { None };
+        let cached = if keep_cache { Some(RfCachedFreq { lu, u, c11, c21 }) } else { None };
         Ok((sample, gf, field_opt, cached))
     };
 
@@ -2227,17 +1981,9 @@ fn eval_rf_with_plan(
 
     let mut losses = Vec::with_capacity(nf);
     let mut samples = Vec::with_capacity(nf);
-    let mut per_freq_grads = if need_grads {
-        Vec::with_capacity(nf)
-    } else {
-        Vec::new()
-    };
+    let mut per_freq_grads = if need_grads { Vec::with_capacity(nf) } else { Vec::new() };
     let mut mid_field = Vec::new();
-    let mut cached_freqs = if keep_cache {
-        Vec::with_capacity(nf)
-    } else {
-        Vec::new()
-    };
+    let mut cached_freqs = if keep_cache { Vec::with_capacity(nf) } else { Vec::new() };
 
     for (k, (sample, gf, field_opt, cached_opt)) in items.into_iter().enumerate() {
         losses.push(sample.loss);
@@ -2273,12 +2019,7 @@ fn eval_rf_with_plan(
         });
     }
 
-    Ok(RfObjectiveEval {
-        objective,
-        grad_rho_bar,
-        samples,
-        mid_field,
-    })
+    Ok(RfObjectiveEval { objective, grad_rho_bar, samples, mid_field })
 }
 
 /// Evaluates the multi-frequency objective and exact Wirtinger gradient for [`RfTopOptProblem`].
@@ -2325,21 +2066,13 @@ fn rf_iter_loss_imag(base_loss_imag: f64, iter: usize, max_iter: usize) -> f64 {
     }
     let lossless_tail = (max_iter / 10).max(2).min(max_iter - 1);
     let cutoff = max_iter - lossless_tail;
-    if iter >= cutoff {
-        0.0
-    } else {
-        base_loss_imag * (1.0 - iter as f64 / cutoff as f64)
-    }
+    if iter >= cutoff { 0.0 } else { base_loss_imag * (1.0 - iter as f64 / cutoff as f64) }
 }
 
 /// Runs density-filtered, Heaviside-projected MMA/GCMMA optimization on [`RfTopOptProblem`].
 pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String> {
     let plan = RfGridPlan::build_with_freqs(prob, true)?;
-    let sym_lu = plan
-        .sym_lu
-        .as_ref()
-        .expect("RfGridPlan::build_with_freqs(true) populates sym_lu")
-        .clone();
+    let sym_lu = plan.sym_lu.as_ref().expect("RfGridPlan::build_with_freqs(true) populates sym_lu").clone();
     let filter = build_q4_design_filter(
         prob.opt.filter,
         plan.nnx,
@@ -2381,14 +2114,7 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
         |iter| rf_iter_loss_imag(base_loss, iter, max_iter) == 0.0,
         |iter, rb, need_grad| {
             iter_prob.loss_imag = rf_iter_loss_imag(base_loss, iter, max_iter);
-            let ev = eval_rf_with_plan(
-                &iter_prob,
-                &plan,
-                rb,
-                need_grad,
-                &sym_lu,
-                Some(&mut primal_cache),
-            )?;
+            let ev = eval_rf_with_plan(&iter_prob, &plan, rb, need_grad, &sym_lu, Some(&mut primal_cache))?;
             if iter == 0 && initial_samples.is_none() {
                 initial_samples = Some(ev.samples.clone());
             }
@@ -2400,14 +2126,7 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
     )?;
     let mut lossless_prob = prob.clone();
     lossless_prob.loss_imag = 0.0;
-    let final_eval = eval_rf_with_plan(
-        &lossless_prob,
-        &plan,
-        &rho_bar,
-        false,
-        &sym_lu,
-        Some(&mut primal_cache),
-    )?;
+    let final_eval = eval_rf_with_plan(&lossless_prob, &plan, &rho_bar, false, &sym_lu, Some(&mut primal_cache))?;
     if let Some(last) = history.last_mut() {
         *last = final_eval.objective;
     }
@@ -2422,11 +2141,8 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
         })
         .collect();
     let volume_fraction = rho_bar.iter().sum::<f64>() / n_design as f64;
-    let morph_snapshots = downsample_wave_morphs(
-        raw_morphs,
-        (iterations.max(1), final_eval.objective, rho_bar.clone()),
-        10,
-    );
+    let morph_snapshots =
+        downsample_wave_morphs(raw_morphs, (iterations.max(1), final_eval.objective, rho_bar.clone()), 10);
     Ok(RfTopOptResult {
         design_rho: x,
         filtered_rho: x_tilde,
@@ -2449,8 +2165,6 @@ pub fn solve_rf_topopt(prob: &RfTopOptProblem) -> Result<RfTopOptResult, String>
     })
 }
 
-
-
 // ============================================================================
 // 4. Acoustic 2D Duct / Muffler / Barrier Inverse Design (`AcousticTopOptProblem`)
 // ============================================================================
@@ -2469,25 +2183,16 @@ pub enum AcousticMaterialLaw {
 
 impl AcousticMaterialLaw {
     /// Returns `(inv_rho_eff, d_inv_rho_eff_d_rho, inv_k_eff, d_inv_k_eff_d_rho)`.
-    pub fn eval(
-        self,
-        rho_bar: f64,
-        rho_air: f64,
-        k_air: f64,
-        rho_solid: f64,
-        k_solid: f64,
-    ) -> (f64, f64, f64, f64) {
+    pub fn eval(self, rho_bar: f64, rho_air: f64, k_air: f64, rho_solid: f64, k_solid: f64) -> (f64, f64, f64, f64) {
         let (inv_r0, inv_rs) = (1.0 / rho_air, 1.0 / rho_solid);
         let (inv_k0, inv_ks) = (1.0 / k_air, 1.0 / k_solid);
         let (law_r, law_k) = match self {
-            AcousticMaterialLaw::Ramp { q } => (
-                MaterialLaw::Ramp { e0: inv_rs, e_min: inv_r0, q },
-                MaterialLaw::Ramp { e0: inv_ks, e_min: inv_k0, q },
-            ),
-            AcousticMaterialLaw::Simp { p } => (
-                MaterialLaw::Simp { e0: inv_rs, e_min: inv_r0, p },
-                MaterialLaw::Simp { e0: inv_ks, e_min: inv_k0, p },
-            ),
+            AcousticMaterialLaw::Ramp { q } => {
+                (MaterialLaw::Ramp { e0: inv_rs, e_min: inv_r0, q }, MaterialLaw::Ramp { e0: inv_ks, e_min: inv_k0, q })
+            }
+            AcousticMaterialLaw::Simp { p } => {
+                (MaterialLaw::Simp { e0: inv_rs, e_min: inv_r0, p }, MaterialLaw::Simp { e0: inv_ks, e_min: inv_k0, p })
+            }
             AcousticMaterialLaw::Linear => (
                 MaterialLaw::Simp { e0: inv_rs, e_min: inv_r0, p: 1.0 },
                 MaterialLaw::Simp { e0: inv_ks, e_min: inv_k0, p: 1.0 },
@@ -2504,12 +2209,7 @@ impl AcousticMaterialLaw {
 pub enum AcousticBoundaryConfig {
     /// 2D duct with rigid top/bottom walls ($\partial p/\partial n = 0$), UPML inlet/outlet,
     /// TF/SF mode excitation (`mode_in = 0` plane wave), and modal transmission extraction.
-    Duct {
-        mode_in: usize,
-        mode_out: usize,
-        port1_offset_cells: usize,
-        port2_offset_cells: usize,
-    },
+    Duct { mode_in: usize, mode_out: usize, port1_offset_cells: usize, port2_offset_cells: usize },
     /// 2D semi-infinite half-space over rigid ground ($y = 0$), left/right/top UPMLs,
     /// monopole source $j\omega Q \delta(\mathbf{x} - \mathbf{x}_s)$, and listener integration box.
     HalfSpaceBarrier {
@@ -2579,10 +2279,7 @@ impl AcousticTopOptProblem {
         let ny_phys = 10;
         let dx = length / nx_phys as f64;
         let w = 1.0 / freqs_hz.len().max(1) as f64;
-        let frequencies = freqs_hz
-            .iter()
-            .map(|&f| AcousticFreqSpec { freq_hz: f, weight: w })
-            .collect();
+        let frequencies = freqs_hz.iter().map(|&f| AcousticFreqSpec { freq_hz: f, weight: w }).collect();
         let mut opt = WaveOptimizerConfig::with_cell_size(dx);
         opt.max_vol_frac = Some(max_vol_frac);
         opt.init_rho = (0.85 * max_vol_frac).clamp(0.1, 0.8);
@@ -2624,10 +2321,7 @@ impl AcousticTopOptProblem {
         let ny_phys = 12;
         let dx = length / nx_phys as f64;
         let w = 1.0 / freqs_hz.len().max(1) as f64;
-        let frequencies = freqs_hz
-            .iter()
-            .map(|&f| AcousticFreqSpec { freq_hz: f, weight: w })
-            .collect();
+        let frequencies = freqs_hz.iter().map(|&f| AcousticFreqSpec { freq_hz: f, weight: w }).collect();
         let mut opt = WaveOptimizerConfig::with_cell_size(dx);
         opt.max_vol_frac = Some(max_vol_frac);
         opt.init_rho = (0.9 * max_vol_frac).clamp(0.1, 0.8);
@@ -2675,11 +2369,7 @@ impl AcousticTopOptProblem {
             return Err("AcousticTopOptProblem requires positive finite frequencies".into());
         }
         match &self.boundary {
-            AcousticBoundaryConfig::Duct {
-                port1_offset_cells,
-                port2_offset_cells,
-                ..
-            } => {
+            AcousticBoundaryConfig::Duct { port1_offset_cells, port2_offset_cells, .. } => {
                 if *port1_offset_cells < 3
                     || *port2_offset_cells < 3
                     || port1_offset_cells + port2_offset_cells + 3 > self.nx_phys
@@ -2690,14 +2380,8 @@ impl AcousticTopOptProblem {
                     return Err("MinimizeZonePressureSq requires HalfSpaceBarrier boundary config".into());
                 }
             }
-            AcousticBoundaryConfig::HalfSpaceBarrier {
-                source_xy,
-                listener_box,
-                ..
-            } => {
-                if !(0.0..=self.length).contains(&source_xy[0])
-                    || !(0.0..=self.height).contains(&source_xy[1])
-                {
+            AcousticBoundaryConfig::HalfSpaceBarrier { source_xy, listener_box, .. } => {
+                if !(0.0..=self.length).contains(&source_xy[0]) || !(0.0..=self.height).contains(&source_xy[1]) {
                     return Err("HalfSpaceBarrier source_xy must lie inside physical domain".into());
                 }
                 if listener_box[0] >= listener_box[1] || listener_box[2] >= listener_box[3] {
@@ -2716,9 +2400,7 @@ impl AcousticTopOptProblem {
 }
 
 fn point_in_boxes(xc: f64, yc: f64, boxes: &[[f64; 4]]) -> bool {
-    boxes
-        .iter()
-        .any(|b| xc >= b[0] && xc <= b[1] && yc >= b[2] && yc <= b[3])
+    boxes.iter().any(|b| xc >= b[0] && xc <= b[1] && yc >= b[2] && yc <= b[3])
 }
 
 struct AcousticFreqPlan {
@@ -2794,11 +2476,7 @@ impl AcousticGridPlan {
         let mut zone_area = 0.0;
 
         let (src_cell, duct_ports) = match &prob.boundary {
-            AcousticBoundaryConfig::Duct {
-                port1_offset_cells,
-                port2_offset_cells,
-                ..
-            } => {
+            AcousticBoundaryConfig::Duct { port1_offset_cells, port2_offset_cells, .. } => {
                 let ix_p1 = pml_x + port1_offset_cells;
                 let ix_m1 = ix_p1 - 2;
                 let ix_p2 = pml_x + prob.nx_phys - port2_offset_cells;
@@ -2815,32 +2493,23 @@ impl AcousticGridPlan {
             let xc = (ix as f64 - pml_x as f64 + 0.5) * dx;
             for iy in 0..prob.ny_phys {
                 let yc = (iy as f64 + 0.5) * dy;
-                if point_in_boxes(xc, yc, &prob.design_boxes)
-                    && !point_in_boxes(xc, yc, &prob.passive_air_boxes)
-                {
+                if point_in_boxes(xc, yc, &prob.design_boxes) && !point_in_boxes(xc, yc, &prob.passive_air_boxes) {
                     if let Some((_ix_m1, ix_p1, ix_p2)) = duct_ports
                         && (ix <= ix_p1 || ix >= ix_p2 - 1)
                     {
-                        return Err(
-                            "AcousticTopOptProblem design region must lie strictly between duct ports"
-                                .into(),
-                        );
+                        return Err("AcousticTopOptProblem design region must lie strictly between duct ports".into());
                     }
                     if let Some((sx, sy)) = src_cell
                         && ix == sx
                         && iy == sy
                     {
-                        return Err(
-                            "AcousticTopOptProblem design region cannot contain monopole source"
-                                .into(),
-                        );
+                        return Err("AcousticTopOptProblem design region cannot contain monopole source".into());
                     }
                     let id = design_elems.len();
                     design_elems.push((ix, iy));
                     design_id_grid[ix * ny_total + iy] = Some(id);
                 }
-                if let AcousticBoundaryConfig::HalfSpaceBarrier { listener_box, .. } =
-                    &prob.boundary
+                if let AcousticBoundaryConfig::HalfSpaceBarrier { listener_box, .. } = &prob.boundary
                     && xc >= listener_box[0]
                     && xc <= listener_box[1]
                     && yc >= listener_box[2]
@@ -2854,11 +2523,7 @@ impl AcousticGridPlan {
         if design_elems.is_empty() {
             return Err("AcousticTopOptProblem design region contains zero elements".into());
         }
-        if matches!(
-            prob.boundary,
-            AcousticBoundaryConfig::HalfSpaceBarrier { .. }
-        ) && zone_elems.is_empty()
-        {
+        if matches!(prob.boundary, AcousticBoundaryConfig::HalfSpaceBarrier { .. }) && zone_elems.is_empty() {
             return Err("HalfSpaceBarrier listener_box contains zero elements".into());
         }
 
@@ -2873,14 +2538,8 @@ impl AcousticGridPlan {
             }
         }
 
-        let (sym_csc, design_csc_map) = build_q4_csc_pattern(
-            nx_total,
-            ny_total,
-            nny,
-            ndof,
-            &dirichlet_mask,
-            &design_elems,
-        )?;
+        let (sym_csc, design_csc_map) =
+            build_q4_csc_pattern(nx_total, ny_total, nny, ndof, &dirichlet_mask, &design_elems)?;
 
         Ok(Self {
             nx_total,
@@ -2921,18 +2580,14 @@ impl AcousticGridPlan {
         };
         plan.freq_plans = freq_plans;
         if build_sym_lu {
-            let sym = SymbolicLu::try_new(plan.sym_csc.as_ref())
-                .map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
+            let sym =
+                SymbolicLu::try_new(plan.sym_csc.as_ref()).map_err(|e| format!("complex symbolic LU failed: {e:?}"))?;
             plan.sym_lu = Some(Arc::new(sym));
         }
         Ok(plan)
     }
 
-    fn build_freq_plan(
-        &self,
-        prob: &AcousticTopOptProblem,
-        freq_hz: f64,
-    ) -> Result<AcousticFreqPlan, String> {
+    fn build_freq_plan(&self, prob: &AcousticTopOptProblem, freq_hz: f64) -> Result<AcousticFreqPlan, String> {
         let omega = 2.0 * PI * freq_hz;
         let k0 = omega / prob.c_air;
         let k_air = prob.rho_air * prob.c_air * prob.c_air;
@@ -2944,34 +2599,14 @@ impl AcousticGridPlan {
         let sx_all: Vec<C64> = (0..self.nx_total)
             .map(|ix| {
                 let xc = (ix as f64 - self.pml_x as f64 + 0.5) * self.dx;
-                upml_stretch(
-                    xc,
-                    0.0,
-                    prob.length,
-                    pml_x_len,
-                    pml_x_len,
-                    self.dx,
-                    prob.pml_order,
-                    prob.pml_kappa,
-                    k0,
-                )
+                upml_stretch(xc, 0.0, prob.length, pml_x_len, pml_x_len, self.dx, prob.pml_order, prob.pml_kappa, k0)
             })
             .collect();
         let sy_all: Vec<C64> = (0..self.ny_total)
             .map(|iy| {
                 if self.pml_y_top > 0 {
                     let yc = (iy as f64 + 0.5) * self.dy;
-                    upml_stretch(
-                        yc,
-                        0.0,
-                        prob.height,
-                        0.0,
-                        pml_y_len,
-                        self.dy,
-                        prob.pml_order,
-                        prob.pml_kappa,
-                        k0,
-                    )
+                    upml_stretch(yc, 0.0, prob.height, 0.0, pml_y_len, self.dy, prob.pml_order, prob.pml_kappa, k0)
                 } else {
                     C64::new(1.0, 0.0)
                 }
@@ -2995,9 +2630,7 @@ impl AcousticGridPlan {
 
         let mut p1_mat_entries: Vec<(usize, usize, C64)> = Vec::new();
         let ix_p1_opt = match prob.boundary {
-            AcousticBoundaryConfig::Duct {
-                port1_offset_cells, ..
-            } => Some(self.pml_x + port1_offset_cells),
+            AcousticBoundaryConfig::Duct { port1_offset_cells, .. } => Some(self.pml_x + port1_offset_cells),
             AcousticBoundaryConfig::HalfSpaceBarrier { .. } => None,
         };
 
@@ -3016,16 +2649,13 @@ impl AcousticGridPlan {
                 let ay = C64::new(inv_rho_air, 0.0) * (sx / sy);
                 let mc = -C64::new(omega * omega * inv_k_air, 0.0) * sx * sy;
                 let nodes = quad_nodes(ix, iy, self.nny);
-                let record_tfsf = ix_p1_opt
-                    .map(|ip1| ix >= ip1 - 1 && ix <= ip1)
-                    .unwrap_or(false);
+                let record_tfsf = ix_p1_opt.map(|ip1| ix >= ip1 - 1 && ix <= ip1).unwrap_or(false);
                 for r in 0..4 {
                     let row = nodes[r];
                     let row_dir = self.dirichlet_mask[row];
                     for c in 0..4 {
                         let col = nodes[c];
-                        let val =
-                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
+                        let val = ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
                         if record_tfsf {
                             p1_mat_entries.push((row, col, val));
                         }
@@ -3044,12 +2674,7 @@ impl AcousticGridPlan {
         let mut duct_vecs: Option<(Vec<C64>, Vec<C64>)> = None;
 
         match &prob.boundary {
-            AcousticBoundaryConfig::Duct {
-                mode_in,
-                mode_out,
-                port1_offset_cells,
-                port2_offset_cells,
-            } => {
+            AcousticBoundaryConfig::Duct { mode_in, mode_out, port1_offset_cells, port2_offset_cells } => {
                 let eps_air = vec![1.0; self.ny_total];
                 let (phi_in, m_phi_in, alpha_in) = transverse_wave_mode_1d(
                     self.ny_total,
@@ -3093,18 +2718,7 @@ impl AcousticGridPlan {
                 let x_m1_a = (ix_m1 as f64 - self.pml_x as f64 - 1.0) * self.dx;
                 let x_p2_a = (ix_p2 as f64 - self.pml_x as f64 - 1.0) * self.dx;
                 let v_r = build_port_projection_vector(
-                    self.ndof,
-                    self.nnx,
-                    self.nny,
-                    self.dx,
-                    beta_in,
-                    &m_phi_in,
-                    false,
-                    ix_m1,
-                    x_m1_a,
-                    x_p1,
-                    true,
-                    1.0,
+                    self.ndof, self.nnx, self.nny, self.dx, beta_in, &m_phi_in, false, ix_m1, x_m1_a, x_p1, true, 1.0,
                 );
                 let g_pow = if (beta_in - beta_out).norm() <= 1e-12 * beta_in.norm().max(1.0) {
                     1.0
@@ -3114,32 +2728,16 @@ impl AcousticGridPlan {
                     0.0
                 };
                 let v_t = build_port_projection_vector(
-                    self.ndof,
-                    self.nnx,
-                    self.nny,
-                    self.dx,
-                    beta_out,
-                    &m_phi_out,
-                    false,
-                    ix_p2,
-                    x_p2_a,
-                    x_p1,
-                    false,
+                    self.ndof, self.nnx, self.nny, self.dx, beta_out, &m_phi_out, false, ix_p2, x_p2_a, x_p1, false,
                     g_pow,
                 );
                 duct_vecs = Some((v_r, v_t));
             }
-            AcousticBoundaryConfig::HalfSpaceBarrier {
-                source_xy,
-                source_q_m2_s,
-                ..
-            } => {
+            AcousticBoundaryConfig::HalfSpaceBarrier { source_xy, source_q_m2_s, .. } => {
                 let ex = ((source_xy[0] / self.dx).floor() as usize).min(prob.nx_phys - 1);
                 let ey = ((source_xy[1] / self.dy).floor() as usize).min(prob.ny_phys - 1);
-                let xi_s =
-                    (2.0 * (source_xy[0] - ex as f64 * self.dx) / self.dx - 1.0).clamp(-1.0, 1.0);
-                let eta_s =
-                    (2.0 * (source_xy[1] - ey as f64 * self.dy) / self.dy - 1.0).clamp(-1.0, 1.0);
+                let xi_s = (2.0 * (source_xy[0] - ex as f64 * self.dx) / self.dx - 1.0).clamp(-1.0, 1.0);
+                let eta_s = (2.0 * (source_xy[1] - ey as f64 * self.dy) / self.dy - 1.0).clamp(-1.0, 1.0);
                 let ns = [
                     0.25 * (1.0 - xi_s) * (1.0 - eta_s),
                     0.25 * (1.0 + xi_s) * (1.0 - eta_s),
@@ -3160,16 +2758,7 @@ impl AcousticGridPlan {
             }
         }
 
-        Ok(AcousticFreqPlan {
-            freq_hz,
-            omega,
-            bg_vals,
-            rhs,
-            duct_vecs,
-            sy_over_sx,
-            sx_over_sy,
-            sx_sy,
-        })
+        Ok(AcousticFreqPlan { freq_hz, omega, bg_vals, rhs, duct_vecs, sy_over_sx, sx_over_sy, sx_sy })
     }
 
     fn assemble_design_csc(
@@ -3179,23 +2768,13 @@ impl AcousticGridPlan {
         rho_bar: &[f64],
     ) -> Result<Vec<C64>, String> {
         if rho_bar.len() != self.design_elems.len() {
-            return Err(format!(
-                "rho_bar length {} != design_elems length {}",
-                rho_bar.len(),
-                self.design_elems.len()
-            ));
+            return Err(format!("rho_bar length {} != design_elems length {}", rho_bar.len(), self.design_elems.len()));
         }
         let k_air = prob.rho_air * prob.c_air * prob.c_air;
         let om2 = fp.omega * fp.omega;
         let mut vals = fp.bg_vals.clone();
         for (k, &rho) in rho_bar.iter().enumerate() {
-            let (ir, _, ik, _) = prob.material_law.eval(
-                rho,
-                prob.rho_air,
-                k_air,
-                prob.rho_solid,
-                prob.k_solid,
-            );
+            let (ir, _, ik, _) = prob.material_law.eval(rho, prob.rho_air, k_air, prob.rho_solid, prob.k_solid);
             let ax = C64::new(ir, 0.0) * fp.sy_over_sx[k];
             let ay = C64::new(ir, 0.0) * fp.sx_over_sy[k];
             let mc = -C64::new(om2 * ik, 0.0) * fp.sx_sy[k];
@@ -3204,8 +2783,7 @@ impl AcousticGridPlan {
                 for c in 0..4 {
                     let slot = slots[r * 4 + c];
                     if slot != usize::MAX {
-                        vals[slot] +=
-                            ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
+                        vals[slot] += ax * self.q4.kx[r][c] + ay * self.q4.ky[r][c] + mc * self.q4.m[r][c];
                     }
                 }
             }
@@ -3243,11 +2821,7 @@ impl AcousticGridPlan {
                     }
                     _ => unreachable!(),
                 };
-                let mut adj = if need_grads {
-                    vec![C64::new(0.0, 0.0); self.ndof]
-                } else {
-                    Vec::new()
-                };
+                let mut adj = if need_grads { vec![C64::new(0.0, 0.0); self.ndof] } else { Vec::new() };
                 if need_grads {
                     let c_adj = C64::new(scale, 0.0) * t_c.conj();
                     for i in 0..self.ndof {
@@ -3282,11 +2856,7 @@ impl AcousticGridPlan {
             }
             (AcousticObjective::MinimizeZonePressureSq { weight }, None) => {
                 let mut p_m_p = 0.0_f64;
-                let mut adj = if need_grads {
-                    vec![C64::new(0.0, 0.0); self.ndof]
-                } else {
-                    Vec::new()
-                };
+                let mut adj = if need_grads { vec![C64::new(0.0, 0.0); self.ndof] } else { Vec::new() };
                 let inv_area = 1.0 / self.zone_area.max(1e-30);
                 for &(ix, iy) in &self.zone_elems {
                     let nodes = quad_nodes(ix, iy, self.nny);
@@ -3351,23 +2921,13 @@ impl AcousticGridPlan {
         rho_bar: &[f64],
         adj_rhs: &[C64],
     ) -> Result<Vec<f64>, String> {
-        let lam = lu_solve_col(
-            lu,
-            adj_rhs,
-            true,
-            "non-finite complex acoustic adjoint solution",
-        )?;
+        let lam = lu_solve_col(lu, adj_rhs, true, "non-finite complex acoustic adjoint solution")?;
         let k_air = prob.rho_air * prob.c_air * prob.c_air;
         let om2 = fp.omega * fp.omega;
         let mut grad = vec![0.0; self.design_elems.len()];
         for (d_idx, &(ix, iy)) in self.design_elems.iter().enumerate() {
-            let (_, d_inv_r, _, d_inv_k) = prob.material_law.eval(
-                rho_bar[d_idx],
-                prob.rho_air,
-                k_air,
-                prob.rho_solid,
-                prob.k_solid,
-            );
+            let (_, d_inv_r, _, d_inv_k) =
+                prob.material_law.eval(rho_bar[d_idx], prob.rho_air, k_air, prob.rho_solid, prob.k_solid);
             let nodes = quad_nodes(ix, iy, self.nny);
             let pe = [p[nodes[0]], p[nodes[1]], p[nodes[2]], p[nodes[3]]];
             let le = [lam[nodes[0]], lam[nodes[1]], lam[nodes[2]], lam[nodes[3]]];
@@ -3416,13 +2976,11 @@ impl AcousticGridPlan {
             }
             let losses: Vec<f64> = pc.samples.iter().map(|s| s.loss).collect();
             let (objective, agg_w) = aggregate_losses(&losses, prob.aggregation)?;
-            let eval_adj = |fp: &AcousticFreqPlan,
-                            spec: &AcousticFreqSpec,
-                            cf: &AcousticCachedFreq|
-             -> Result<Vec<f64>, String> {
-                let (_, adj_rhs) = self.sample_and_adj_rhs(prob, fp, *spec, &cf.p, true)?;
-                self.solve_single_adjoint(prob, fp, &cf.lu, &cf.p, rho_bar, &adj_rhs)
-            };
+            let eval_adj =
+                |fp: &AcousticFreqPlan, spec: &AcousticFreqSpec, cf: &AcousticCachedFreq| -> Result<Vec<f64>, String> {
+                    let (_, adj_rhs) = self.sample_and_adj_rhs(prob, fp, *spec, &cf.p, true)?;
+                    self.solve_single_adjoint(prob, fp, &cf.lu, &cf.p, rho_bar, &adj_rhs)
+                };
             let per_freq_grads = if use_par {
                 self.freq_plans
                     .par_iter()
@@ -3438,8 +2996,7 @@ impl AcousticGridPlan {
                     .map(|((fp, spec), cf)| eval_adj(fp, spec, cf))
                     .collect::<Result<Vec<_>, String>>()?
             };
-            let grad_rho_bar =
-                aggregate_freq_grads(self.design_elems.len(), &per_freq_grads, &agg_w);
+            let grad_rho_bar = aggregate_freq_grads(self.design_elems.len(), &per_freq_grads, &agg_w);
             return Ok(AcousticObjectiveEval {
                 objective,
                 grad_rho_bar,
@@ -3453,38 +3010,17 @@ impl AcousticGridPlan {
                         fp: &AcousticFreqPlan,
                         spec: AcousticFreqSpec|
          -> Result<
-            (
-                AcousticFreqSample,
-                Vec<f64>,
-                Option<Vec<C64>>,
-                Option<AcousticCachedFreq>,
-            ),
+            (AcousticFreqSample, Vec<f64>, Option<Vec<C64>>, Option<AcousticCachedFreq>),
             String,
         > {
             let vals = self.assemble_design_csc(prob, fp, rho_bar)?;
             let lu = factor_lu_with_symbolic(self.sym_csc.as_ref(), &vals, sym_lu.as_ref())?;
-            let p = lu_solve_col(
-                &lu,
-                &fp.rhs,
-                false,
-                "non-finite acoustic pressure solution",
-            )?;
+            let p = lu_solve_col(&lu, &fp.rhs, false, "non-finite acoustic pressure solution")?;
             let (sample, adj_rhs) = self.sample_and_adj_rhs(prob, fp, spec, &p, need_grads)?;
-            let gf = if need_grads {
-                self.solve_single_adjoint(prob, fp, &lu, &p, rho_bar, &adj_rhs)?
-            } else {
-                Vec::new()
-            };
-            let field_opt = if !keep_cache && k == mid_idx {
-                Some(p.clone())
-            } else {
-                None
-            };
-            let cached = if keep_cache {
-                Some(AcousticCachedFreq { lu, p })
-            } else {
-                None
-            };
+            let gf =
+                if need_grads { self.solve_single_adjoint(prob, fp, &lu, &p, rho_bar, &adj_rhs)? } else { Vec::new() };
+            let field_opt = if !keep_cache && k == mid_idx { Some(p.clone()) } else { None };
+            let cached = if keep_cache { Some(AcousticCachedFreq { lu, p }) } else { None };
             Ok((sample, gf, field_opt, cached))
         };
 
@@ -3506,17 +3042,9 @@ impl AcousticGridPlan {
 
         let mut losses = Vec::with_capacity(nf);
         let mut samples = Vec::with_capacity(nf);
-        let mut per_freq_grads = if need_grads {
-            Vec::with_capacity(nf)
-        } else {
-            Vec::new()
-        };
+        let mut per_freq_grads = if need_grads { Vec::with_capacity(nf) } else { Vec::new() };
         let mut mid_field = Vec::new();
-        let mut cached_freqs = if keep_cache {
-            Vec::with_capacity(nf)
-        } else {
-            Vec::new()
-        };
+        let mut cached_freqs = if keep_cache { Vec::with_capacity(nf) } else { Vec::new() };
 
         for (k, (sample, gf, field_opt, cached_opt)) in items.into_iter().enumerate() {
             losses.push(sample.loss);
@@ -3551,12 +3079,7 @@ impl AcousticGridPlan {
             });
         }
 
-        Ok(AcousticObjectiveEval {
-            objective,
-            grad_rho_bar,
-            samples,
-            mid_field,
-        })
+        Ok(AcousticObjectiveEval { objective, grad_rho_bar, samples, mid_field })
     }
 }
 
@@ -3625,11 +3148,7 @@ pub struct AcousticTopOptResult {
 /// Runs density-filtered, Heaviside-projected MMA/GCMMA optimization on [`AcousticTopOptProblem`].
 pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTopOptResult, String> {
     let plan = AcousticGridPlan::build_with_freqs(prob, true)?;
-    let sym_lu = plan
-        .sym_lu
-        .as_ref()
-        .expect("AcousticGridPlan::build_with_freqs(true) populates sym_lu")
-        .clone();
+    let sym_lu = plan.sym_lu.as_ref().expect("AcousticGridPlan::build_with_freqs(true) populates sym_lu").clone();
     let filter = build_q4_design_filter(
         prob.opt.filter,
         plan.nnx,
@@ -3652,13 +3171,7 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
         |_| false,
         |_| true,
         |iter, rb, need_grad| {
-            let ev = plan.eval_objective(
-                prob,
-                rb,
-                need_grad,
-                &sym_lu,
-                Some(&mut primal_cache),
-            )?;
+            let ev = plan.eval_objective(prob, rb, need_grad, &sym_lu, Some(&mut primal_cache))?;
             if iter == 0 && initial_samples.is_none() {
                 initial_samples = Some(ev.samples.clone());
             }
@@ -3668,32 +3181,18 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
             Ok((ev.objective, ev.grad_rho_bar))
         },
     )?;
-    let final_eval = plan.eval_objective(
-        prob,
-        &rho_bar,
-        false,
-        &sym_lu,
-        Some(&mut primal_cache),
-    )?;
+    let final_eval = plan.eval_objective(prob, &rho_bar, false, &sym_lu, Some(&mut primal_cache))?;
     if let Some(last) = history.last_mut() {
         *last = final_eval.objective;
     }
     let coords = plan
         .design_elems
         .iter()
-        .map(|&(ix, iy)| {
-            [
-                (ix as f64 - plan.pml_x as f64 + 0.5) * plan.dx,
-                (iy as f64 + 0.5) * plan.dy,
-            ]
-        })
+        .map(|&(ix, iy)| [(ix as f64 - plan.pml_x as f64 + 0.5) * plan.dx, (iy as f64 + 0.5) * plan.dy])
         .collect();
     let volume_fraction = rho_bar.iter().sum::<f64>() / n_design as f64;
-    let morph_snapshots = downsample_wave_morphs(
-        raw_morphs,
-        (iterations.max(1), final_eval.objective, rho_bar.clone()),
-        10,
-    );
+    let morph_snapshots =
+        downsample_wave_morphs(raw_morphs, (iterations.max(1), final_eval.objective, rho_bar.clone()), 10);
     Ok(AcousticTopOptResult {
         design_rho: x,
         filtered_rho: x_tilde,
@@ -3724,26 +3223,11 @@ pub fn solve_acoustic_topopt(prob: &AcousticTopOptProblem) -> Result<AcousticTop
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImplicitWaveParametrization {
     /// Mode A: `n_circles` smooth-unioned circular posts/resonators (`[cx, cy, r]` per circle).
-    Circles {
-        n_circles: usize,
-        r_min: f64,
-        r_max: f64,
-        blend_k: f64,
-    },
+    Circles { n_circles: usize, r_min: f64, r_max: f64, blend_k: f64 },
     /// Mode A: `n_capsules` smooth-unioned 2D capsules (`[ax, ay, bx, by, r]` per capsule).
-    Capsules {
-        n_capsules: usize,
-        r_min: f64,
-        r_max: f64,
-        blend_k: f64,
-    },
+    Capsules { n_capsules: usize, r_min: f64, r_max: f64, blend_k: f64 },
     /// Mode B: Free-form `nu x nv` tensor-product cubic B-spline level-set field ($\phi < 0$ solid).
-    BSplineLevelSet {
-        nu: usize,
-        nv: usize,
-        coeff_min: f64,
-        coeff_max: f64,
-    },
+    BSplineLevelSet { nu: usize, nv: usize, coeff_min: f64, coeff_max: f64 },
 }
 
 impl ImplicitWaveParametrization {
@@ -3840,11 +3324,7 @@ impl ImplicitWaveParametrization {
         let h_band = interface_width.max(1e-9);
         let n_elems = centroids.len();
         let mut rho_bar = vec![0.0_f64; n_elems];
-        let mut jac = if need_grads {
-            vec![0.0_f64; n_elems * n_vars]
-        } else {
-            Vec::new()
-        };
+        let mut jac = if need_grads { vec![0.0_f64; n_elems * n_vars] } else { Vec::new() };
 
         let [x0, x1, y0, y1] = bbox;
         let span_x = (x1 - x0).max(1e-12);
@@ -3854,11 +3334,7 @@ impl ImplicitWaveParametrization {
             let phi = match *self {
                 ImplicitWaveParametrization::Circles { n_circles, blend_k, .. } => {
                     let mut vals = Vec::with_capacity(n_circles);
-                    let mut p_grads = if need_grads {
-                        Vec::with_capacity(n_circles)
-                    } else {
-                        Vec::new()
-                    };
+                    let mut p_grads = if need_grads { Vec::with_capacity(n_circles) } else { Vec::new() };
                     for k in 0..n_circles {
                         let (cx, cy, r) = (theta[3 * k], theta[3 * k + 1], theta[3 * k + 2]);
                         let dx = px - cx;
@@ -3885,22 +3361,12 @@ impl ImplicitWaveParametrization {
                 }
                 ImplicitWaveParametrization::Capsules { n_capsules, blend_k, .. } => {
                     let mut vals = Vec::with_capacity(n_capsules);
-                    let mut p_grads = if need_grads {
-                        Vec::with_capacity(n_capsules)
-                    } else {
-                        Vec::new()
-                    };
+                    let mut p_grads = if need_grads { Vec::with_capacity(n_capsules) } else { Vec::new() };
                     let p_dual = [Dual64::<5>::constant(px), Dual64::<5>::constant(py)];
                     for k in 0..n_capsules {
                         let b = 5 * k;
-                        let a_d = [
-                            Dual64::from_var(theta[b], 0),
-                            Dual64::from_var(theta[b + 1], 1),
-                        ];
-                        let b_d = [
-                            Dual64::from_var(theta[b + 2], 2),
-                            Dual64::from_var(theta[b + 3], 3),
-                        ];
+                        let a_d = [Dual64::from_var(theta[b], 0), Dual64::from_var(theta[b + 1], 1)];
+                        let b_d = [Dual64::from_var(theta[b + 2], 2), Dual64::from_var(theta[b + 3], 3)];
                         let r_d = Dual64::from_var(theta[b + 4], 4);
                         let sd = sd_capsule_dual(p_dual, a_d, b_d, r_d);
                         vals.push(sd.val);
@@ -3982,11 +3448,7 @@ fn smin_cubic_pair_derivs(a: f64, b: f64, k: f64) -> (f64, f64, f64) {
     }
     let h = (k - ad) / k;
     let half_h2 = 0.5 * h * h;
-    if a <= b {
-        (val, 1.0 - half_h2, half_h2)
-    } else {
-        (val, half_h2, 1.0 - half_h2)
-    }
+    if a <= b { (val, 1.0 - half_h2, half_h2) } else { (val, half_h2, 1.0 - half_h2) }
 }
 
 fn fold_smin_with_weights(vals: &[f64], k: f64) -> (f64, Vec<f64>) {
@@ -4055,22 +3517,10 @@ fn build_wave_snapshot(
             rho_col_major[px * ny_phys + py] = rho_bar[id];
         }
     }
-    let (mag_grid, re_grid) = extract_phys_wave_fields(
-        field,
-        nx_phys,
-        ny_phys,
-        pml_x,
-        pml_y_lo,
-        nx_total,
-        ny_total,
-    );
+    let (mag_grid, re_grid) = extract_phys_wave_fields(field, nx_phys, ny_phys, pml_x, pml_y_lo, nx_total, ny_total);
     let mut overlay_fields = BTreeMap::new();
     overlay_fields.insert(overlay_name.to_string(), mag_grid);
-    let re_key = if overlay_name.contains("pressure") {
-        "re_p"
-    } else {
-        "re_ez"
-    };
+    let re_key = if overlay_name.contains("pressure") { "re_p" } else { "re_ez" };
     overlay_fields.insert(re_key.to_string(), re_grid);
 
     let iso_sdf = Implicit2D::DensityGrid2D {
@@ -4082,21 +3532,11 @@ fn build_wave_snapshot(
         rho: rho_col_major,
         iso: 0.5,
     };
-    let raw_contours = extract_contours_2d(
-        &iso_sdf,
-        [[bbox[0], bbox[2]], [bbox[1], bbox[3]]],
-        nx_phys.max(4),
-        ny_phys.max(4),
-        0.0,
-        0,
-    );
+    let raw_contours =
+        extract_contours_2d(&iso_sdf, [[bbox[0], bbox[2]], [bbox[1], bbox[3]]], nx_phys.max(4), ny_phys.max(4), 0.0, 0);
     let contours = raw_contours
         .into_iter()
-        .map(|c| ContourPoly {
-            region: region_name.to_string(),
-            closed: c.closed,
-            pts: c.points,
-        })
+        .map(|c| ContourPoly { region: region_name.to_string(), closed: c.closed, pts: c.points })
         .collect();
 
     TopologySnapshot {
@@ -4146,15 +3586,7 @@ impl ImplicitWaveCore {
         if baseline.len() != param.var_bounds(sdf_bbox).len() {
             return Err(format!("{name} baseline length mismatch"));
         }
-        Ok(Self {
-            name,
-            sdf_bbox,
-            centroids,
-            param,
-            interface_width,
-            max_area_frac,
-            baseline_theta: baseline,
-        })
+        Ok(Self { name, sdf_bbox, centroids, param, interface_width, max_area_frac, baseline_theta: baseline })
     }
 
     fn compute_state(&self, theta: &[f64], need_grads: bool) -> Result<ImplicitStageState, String> {
@@ -4172,13 +3604,7 @@ impl ImplicitWaveCore {
         } else {
             Vec::new()
         };
-        Ok(ImplicitStageState {
-            theta: theta.to_vec(),
-            rho_bar,
-            jac,
-            area_fraction,
-            area_grad,
-        })
+        Ok(ImplicitStageState { theta: theta.to_vec(), rho_bar, jac, area_fraction, area_grad })
     }
 
     fn eval_stage0(
@@ -4192,17 +3618,8 @@ impl ImplicitWaveCore {
         let mut constraints = Vec::new();
         let mut constraint_grads = Vec::new();
         if let Some(vmax) = self.max_area_frac {
-            constraints.push(ConstraintMargin::le(
-                "max_area_fraction",
-                st.area_fraction,
-                vmax,
-                "-",
-            ));
-            constraint_grads.push(if need_grads {
-                Some(st.area_grad.clone())
-            } else {
-                None
-            });
+            constraints.push(ConstraintMargin::le("max_area_fraction", st.area_fraction, vmax, "-"));
+            constraint_grads.push(if need_grads { Some(st.area_grad.clone()) } else { None });
         }
         let mut metrics = BTreeMap::new();
         metrics.insert("exact_build".to_string(), 1.0);
@@ -4281,19 +3698,8 @@ impl RfWaveguideImplicitPhysics {
             }
         };
 
-        let sym_lu = self
-            .plan
-            .sym_lu
-            .as_ref()
-            .expect("RfWaveguideImplicitPhysics builds sym_lu");
-        let ev = eval_rf_with_plan(
-            &self.prob,
-            &self.plan,
-            &st.rho_bar,
-            need_grads,
-            sym_lu,
-            None,
-        )?;
+        let sym_lu = self.plan.sym_lu.as_ref().expect("RfWaveguideImplicitPhysics builds sym_lu");
+        let ev = eval_rf_with_plan(&self.prob, &self.plan, &st.rho_bar, need_grads, sym_lu, None)?;
 
         let mut objectives = BTreeMap::new();
         objectives.insert("wave_objective".to_string(), ev.objective);
@@ -4352,11 +3758,7 @@ impl TopOptPhysics for RfWaveguideImplicitPhysics {
 
     fn stages(&self) -> Vec<EvalStageSpec> {
         vec![
-            EvalStageSpec {
-                name: "Implicit SDF Evaluation & Area Gate".to_string(),
-                nominal_ms: 0.5,
-                gate: true,
-            },
+            EvalStageSpec { name: "Implicit SDF Evaluation & Area Gate".to_string(), nominal_ms: 0.5, gate: true },
             EvalStageSpec {
                 name: "2D RF Waveguide Complex Helmholtz + Wirtinger Adjoint".to_string(),
                 nominal_ms: 25.0,
@@ -4417,12 +3819,7 @@ impl AcousticMufflerImplicitPhysics {
         let centroids: Vec<[f64; 2]> = plan
             .design_elems
             .iter()
-            .map(|&(ix, iy)| {
-                [
-                    (ix as f64 - plan.pml_x as f64 + 0.5) * plan.dx,
-                    (iy as f64 + 0.5) * plan.dy,
-                ]
-            })
+            .map(|&(ix, iy)| [(ix as f64 - plan.pml_x as f64 + 0.5) * plan.dx, (iy as f64 + 0.5) * plan.dy])
             .collect();
         let mut sdf_bbox = prob.design_boxes[0];
         for b in &prob.design_boxes[1..] {
@@ -4463,18 +3860,8 @@ impl AcousticMufflerImplicitPhysics {
             }
         };
 
-        let sym_lu = self
-            .plan
-            .sym_lu
-            .as_ref()
-            .expect("AcousticMufflerImplicitPhysics builds sym_lu");
-        let ev = self.plan.eval_objective(
-            &self.prob,
-            &st.rho_bar,
-            need_grads,
-            sym_lu,
-            None,
-        )?;
+        let sym_lu = self.plan.sym_lu.as_ref().expect("AcousticMufflerImplicitPhysics builds sym_lu");
+        let ev = self.plan.eval_objective(&self.prob, &st.rho_bar, need_grads, sym_lu, None)?;
 
         let mut objectives = BTreeMap::new();
         objectives.insert("acoustic_objective".to_string(), ev.objective);
@@ -4538,11 +3925,7 @@ impl TopOptPhysics for AcousticMufflerImplicitPhysics {
 
     fn stages(&self) -> Vec<EvalStageSpec> {
         vec![
-            EvalStageSpec {
-                name: "Implicit SDF Evaluation & Area Gate".to_string(),
-                nominal_ms: 0.5,
-                gate: true,
-            },
+            EvalStageSpec { name: "Implicit SDF Evaluation & Area Gate".to_string(), nominal_ms: 0.5, gate: true },
             EvalStageSpec {
                 name: "2D Acoustic Helmholtz + Wirtinger Adjoint".to_string(),
                 nominal_ms: 25.0,
@@ -4604,10 +3987,7 @@ mod tests {
             let denom = grad[idx].abs().max(fd.abs()).max(1e-12);
             max_rel = max_rel.max((grad[idx] - fd).abs() / denom);
         }
-        assert!(
-            max_rel < tol,
-            "FD check failed for {name}: max rel err = {max_rel:.3e} >= {tol:.3e}"
-        );
+        assert!(max_rel < tol, "FD check failed for {name}: max rel err = {max_rel:.3e} >= {tol:.3e}");
     }
 
     fn pseudo_rand(seed: u64, n: usize, lo: f64, hi: f64) -> Vec<f64> {
@@ -4649,14 +4029,8 @@ mod tests {
         prob_tm.mode_in = 0;
         prob_tm.mode_out = 1;
         prob_tm.frequencies = vec![
-            RfFreqSpec {
-                freq_hz: 10.0e9,
-                target: RfFreqTarget::MaximizeTransmission { weight: 1.0 },
-            },
-            RfFreqSpec {
-                freq_hz: 14.0e9,
-                target: RfFreqTarget::MinimizeReflection { weight: 0.7 },
-            },
+            RfFreqSpec { freq_hz: 10.0e9, target: RfFreqTarget::MaximizeTransmission { weight: 1.0 } },
+            RfFreqSpec { freq_hz: 14.0e9, target: RfFreqTarget::MinimizeReflection { weight: 0.7 } },
         ];
         prob_tm.aggregation = MultiFreqAggregation::LogSumExp { alpha: 6.0 };
         assert_fd_match("RF TM |S21|^2", &rho_te, 1e-6, 1e-6, |r| {
@@ -4684,10 +4058,7 @@ mod tests {
     fn acoustic_wirtinger_adjoints_match_centered_fd() {
         let mut cache = SparseComplexCache::new();
         // 1) Acoustic duct muffler (RAMP and SIMP)
-        for law in [
-            AcousticMaterialLaw::Ramp { q: 3.0 },
-            AcousticMaterialLaw::Simp { p: 3.0 },
-        ] {
+        for law in [AcousticMaterialLaw::Ramp { q: 3.0 }, AcousticMaterialLaw::Simp { p: 3.0 }] {
             let mut prob = AcousticTopOptProblem::duct_muffler_2d(&[600.0, 800.0], 0.5);
             prob.nx_phys = 22;
             prob.ny_phys = 8;
@@ -4702,10 +4073,7 @@ mod tests {
                 (ev.objective, ev.grad_rho_bar)
             });
 
-            prob.objective = AcousticObjective::MaximizeTransmissionLoss {
-                reg_eps: 1e-4,
-                weight: 1.0,
-            };
+            prob.objective = AcousticObjective::MaximizeTransmissionLoss { reg_eps: 1e-4, weight: 1.0 };
             assert_fd_match("Acoustic duct TL", &rho, 1e-5, 1e-6, |r| {
                 let ev = eval_acoustic_objective(&prob, r, true, &mut cache).unwrap();
                 (ev.objective, ev.grad_rho_bar)
@@ -4762,17 +4130,8 @@ mod tests {
         let k0 = 2.0 * PI * 10.0e9 / C0;
         let kc = PI / prob.width;
         let beta0 = C64::new((k0 * k0 - kc * kc).sqrt(), 0.0);
-        let (s11_de, s21_de) =
-            deembed_to_dut(ev_slab.sample.s11, ev_slab.sample.s21, beta0, d_p1_to_dut, slab_len);
-        let (s11_ex, s21_ex) = slab_fabry_perot_exact(
-            10.0e9,
-            prob.width,
-            1,
-            slab_len,
-            4.0,
-            1.0,
-            Polarization::TeEz,
-        );
+        let (s11_de, s21_de) = deembed_to_dut(ev_slab.sample.s11, ev_slab.sample.s21, beta0, d_p1_to_dut, slab_len);
+        let (s11_ex, s21_ex) = slab_fabry_perot_exact(10.0e9, prob.width, 1, slab_len, 4.0, 1.0, Polarization::TeEz);
         let err_s11 = (s11_de.norm() - s11_ex.norm()).abs();
         let err_s21 = (s21_de.norm() - s21_ex.norm()).abs();
         // Q4 spatial dispersion inside an eps_r = 4 dielectric slab (~12 elements/width) yields ~0.8% magnitude error.
@@ -4834,13 +4193,8 @@ mod tests {
         prob_bp.opt.max_vol_frac = Some(0.50);
         prob_bp.opt.init_rho = 0.425;
         prob_bp.opt.filter = WaveFilterKind::Cone { r_min: 1.5 * dx };
-        prob_bp.opt.beta_schedule = BetaSchedule {
-            beta_init: 1.0,
-            beta_max: 16.0,
-            factor: 2.0,
-            step_iters: 6,
-            start_iter: 6,
-        };
+        prob_bp.opt.beta_schedule =
+            BetaSchedule { beta_init: 1.0, beta_max: 16.0, factor: 2.0, step_iters: 6, start_iter: 6 };
         let res_bp = solve_rf_topopt(&prob_bp).unwrap();
         assert!(
             (res_bp.objective - *res_bp.objective_history.last().unwrap()).abs() < 1e-12,
@@ -4901,12 +4255,7 @@ mod tests {
         let rf_phys = RfWaveguideImplicitPhysics::new(
             "rf_posts",
             rf_prob,
-            ImplicitWaveParametrization::Circles {
-                n_circles: 2,
-                r_min: 0.0015,
-                r_max: 0.006,
-                blend_k: 0.002,
-            },
+            ImplicitWaveParametrization::Circles { n_circles: 2, r_min: 0.0015, r_max: 0.006, blend_k: 0.002 },
             1.5 * dx,
             Some(0.65),
             None,
@@ -4959,12 +4308,7 @@ mod tests {
         let ac_phys = AcousticMufflerImplicitPhysics::new(
             "muffler_capsules",
             ac_prob,
-            ImplicitWaveParametrization::Capsules {
-                n_capsules: 2,
-                r_min: 0.015,
-                r_max: 0.06,
-                blend_k: 0.02,
-            },
+            ImplicitWaveParametrization::Capsules { n_capsules: 2, r_min: 0.015, r_max: 0.06, blend_k: 0.02 },
             1.5 * dx_ac,
             Some(0.65),
             None,
@@ -4975,10 +4319,7 @@ mod tests {
             let mut st: Box<dyn Any + Send> = Box::new(());
             let _ = ac_phys.eval_stage(0, t, true, &mut st, &cancel).unwrap();
             let o1 = ac_phys.eval_stage(1, t, true, &mut st, &cancel).unwrap();
-            (
-                o1.objectives["acoustic_objective"],
-                o1.objective_grads["acoustic_objective"].clone(),
-            )
+            (o1.objectives["acoustic_objective"], o1.objective_grads["acoustic_objective"].clone())
         });
 
         // 3) Mode B B-spline level-set adapter
@@ -4990,12 +4331,7 @@ mod tests {
         let bspline_phys = RfWaveguideImplicitPhysics::new(
             "rf_bspline",
             rf_b,
-            ImplicitWaveParametrization::BSplineLevelSet {
-                nu: 4,
-                nv: 4,
-                coeff_min: -0.005,
-                coeff_max: 0.005,
-            },
+            ImplicitWaveParametrization::BSplineLevelSet { nu: 4, nv: 4, coeff_min: -0.005, coeff_max: 0.005 },
             1.5 * dx_b,
             None,
             None,
@@ -5006,10 +4342,7 @@ mod tests {
             let mut st: Box<dyn Any + Send> = Box::new(());
             let _ = bspline_phys.eval_stage(0, t, true, &mut st, &cancel).unwrap();
             let o1 = bspline_phys.eval_stage(1, t, true, &mut st, &cancel).unwrap();
-            (
-                o1.objectives["wave_objective"],
-                o1.objective_grads["wave_objective"].clone(),
-            )
+            (o1.objectives["wave_objective"], o1.objective_grads["wave_objective"].clone())
         });
     }
 
@@ -5044,10 +4377,7 @@ mod tests {
                     w21: 1.0,
                 },
             },
-            RfFreqSpec {
-                freq_hz: 11.0e9,
-                target: RfFreqTarget::MaximizeTransmission { weight: 0.8 },
-            },
+            RfFreqSpec { freq_hz: 11.0e9, target: RfFreqTarget::MaximizeTransmission { weight: 0.8 } },
         ];
         let plan = RfGridPlan::build_with_freqs(&prob, false).unwrap();
         let rho = pseudo_rand(101, plan.design_elems.len(), 0.2, 0.8);

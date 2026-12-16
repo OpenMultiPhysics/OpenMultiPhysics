@@ -4,32 +4,35 @@ use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 
-use crate::assemble::{Ctx, P, Probe, euler_quat, qrot};
+use crate::assemble::{Ctx, Probe};
 use crate::cfd::geom as cgeom;
 use crate::cfd::viz::{
-    CfdViz, DomainViz, ExtraMeta, ExtraPlane, FieldFrame, LiquidAppearance, ObjKind, ObjViz,
-    PartFrame, PartSetViz, ProbeViz, QField, VolFrame, plane_axes, weld,
+    CfdViz, DomainViz, ExtraMeta, ExtraPlane, FieldFrame, LiquidAppearance, ObjKind, ObjViz, PartFrame, PartSetViz,
+    ProbeViz, QField, VolFrame, plane_axes, weld,
 };
 use crate::chrono::{FrameRef, Sim};
+use crate::exec::run_with_budget;
 use crate::geom::eval::{EvaluatedPrimitive, case_env, eval_asset_cached};
+use crate::issue::Issue;
+use crate::math::{euler_quat, qrot};
 use crate::model::{Component, FnSpec, Project};
+use crate::params::P;
 use crate::sph::defs::{
-    BODY_DETAIL_LEVELS, DETAIL_LEVELS, OUTPUT_DETAILS, REGION_DETAIL_LEVELS, fluid_props, is_sph,
-    packing_code, resolve_body_dx, resolve_dx, resolve_output_grid, resolve_region_dx,
+    BODY_DETAIL_LEVELS, DETAIL_LEVELS, OUTPUT_DETAILS, REGION_DETAIL_LEVELS, SphBodyParams, SphDomainParams,
+    SphInletParams, SphLiquidParams, SphProbeParams, fluid_props, is_sph, packing_code, resolve_body_dx, resolve_dx,
+    resolve_output_grid, resolve_region_dx,
 };
 use crate::sph::grid::SpatialGrid;
 use crate::sph::kernel::{Kernel, KernelKind};
 use crate::sph::solver::{
-    BodyHeatMode, EmitterShape, RheologyMode, SolverMode, SphBody, SphEmitter, SphParams,
-    SphSolver, WallMode, ortho_basis,
+    BodyHeatMode, EmitterShape, RheologyMode, SolverMode, SphBody, SphEmitter, SphParams, SphSolver, WallMode,
+    ortho_basis,
 };
 use crate::thermal_net::Runtime as ThermalRt;
-use crate::validate::Issue;
 
 #[inline]
 fn hash_unit(seed: u64, ia: isize, ib: isize, ic: isize, salt: u64) -> f64 {
-    let mut x = seed
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (ia as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
         ^ (ib as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
         ^ (ic as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)
@@ -46,11 +49,7 @@ fn packing_shift(packing: u8, seed: u64, ia: isize, ib: isize, ic: isize, dx: f6
         // Staggered half-cell alternating shifts preserving exact cell volume dx^d.
         1 => {
             let sa = if ((ib + ic) & 1) == 0 { -0.25 } else { 0.25 } * dx;
-            let sb = if dim3 {
-                (if (ic & 1) == 0 { -0.25 } else { 0.25 }) * dx
-            } else {
-                0.0
-            };
+            let sb = if dim3 { (if (ic & 1) == 0 { -0.25 } else { 0.25 }) * dx } else { 0.0 };
             [sa, sb, 0.0]
         }
         // Deterministic anti-aliasing jitter within ±0.15 * dx.
@@ -85,7 +84,7 @@ fn normalize_akinci_boundary(
     grid.build(&pts, kern.r_sup, dim3);
     let psi_lo = 0.1 * mass_b;
     let psi_hi = (6.0 * mass_b).max(2.5 * fluid_mass);
-    crate::run::run_with_budget(|| {
+    run_with_budget(|| {
         samples.par_iter_mut().enumerate().for_each(|(i, slot)| {
             let q = pts[i];
             let mut w_sum = 0.0;
@@ -130,11 +129,7 @@ fn world_from_solver(p: [f64; 3], dim3: bool, axes: [usize; 3], plane_world: f64
 }
 
 fn solver_from_world(w: [f64; 3], dim3: bool, axes: [usize; 3]) -> [f64; 3] {
-    if dim3 {
-        w
-    } else {
-        [w[axes[0]], w[axes[1]], 0.0]
-    }
+    if dim3 { w } else { [w[axes[0]], w[axes[1]], 0.0] }
 }
 
 fn force_world_from_solver(f: [f64; 3], dim3: bool, axes: [usize; 3], depth_n: f64) -> [f64; 3] {
@@ -270,19 +265,11 @@ impl TriAccel {
             .map(|&[a, b, c]| {
                 let n = cgeom::cross(cgeom::sub(b, a), cgeom::sub(c, a));
                 let len = vec_norm(n);
-                if len > 1e-18 {
-                    cgeom::scale(n, 1.0 / len)
-                } else {
-                    [0.0; 3]
-                }
+                if len > 1e-18 { cgeom::scale(n, 1.0 / len) } else { [0.0; 3] }
             })
             .collect();
 
-        let spans = [
-            (hi[0] - lo[0]).max(1e-9),
-            (hi[1] - lo[1]).max(1e-9),
-            (hi[2] - lo[2]).max(1e-9),
-        ];
+        let spans = [(hi[0] - lo[0]).max(1e-9), (hi[1] - lo[1]).max(1e-9), (hi[2] - lo[2]).max(1e-9)];
         let t_f = tris.len().max(1) as f64;
 
         // 1) 2D (y, z) uniform grid for +X ray parity queries
@@ -299,14 +286,14 @@ impl TriAccel {
         let inv_dz_ray = nz_ray as f64 / spans[2];
         let eps_ray = 1e-6;
         let ray_range = |tlo: [f64; 3], thi: [f64; 3]| -> (usize, usize, usize, usize) {
-            let iy0 = (((tlo[1] - eps_ray - lo[1]) * inv_dy_ray).floor() as isize)
-                .clamp(0, ny_ray as isize - 1) as usize;
-            let iy1 = (((thi[1] + eps_ray - lo[1]) * inv_dy_ray).floor() as isize)
-                .clamp(0, ny_ray as isize - 1) as usize;
-            let iz0 = (((tlo[2] - eps_ray - lo[2]) * inv_dz_ray).floor() as isize)
-                .clamp(0, nz_ray as isize - 1) as usize;
-            let iz1 = (((thi[2] + eps_ray - lo[2]) * inv_dz_ray).floor() as isize)
-                .clamp(0, nz_ray as isize - 1) as usize;
+            let iy0 =
+                (((tlo[1] - eps_ray - lo[1]) * inv_dy_ray).floor() as isize).clamp(0, ny_ray as isize - 1) as usize;
+            let iy1 =
+                (((thi[1] + eps_ray - lo[1]) * inv_dy_ray).floor() as isize).clamp(0, ny_ray as isize - 1) as usize;
+            let iz0 =
+                (((tlo[2] - eps_ray - lo[2]) * inv_dz_ray).floor() as isize).clamp(0, nz_ray as isize - 1) as usize;
+            let iz1 =
+                (((thi[2] + eps_ray - lo[2]) * inv_dz_ray).floor() as isize).clamp(0, nz_ray as isize - 1) as usize;
             (iy0, iy1, iz0, iz1)
         };
         let n_ray_cells = ny_ray * nz_ray;
@@ -345,9 +332,7 @@ impl TriAccel {
             (1usize, 1usize, 1usize)
         } else {
             let max_s = spans[0].max(spans[1]).max(spans[2]);
-            let vol = spans[0].max(1e-3 * max_s)
-                * spans[1].max(1e-3 * max_s)
-                * spans[2].max(1e-3 * max_s);
+            let vol = spans[0].max(1e-3 * max_s) * spans[1].max(1e-3 * max_s) * spans[2].max(1e-3 * max_s);
             let h0 = (vol / (0.5 * t_f)).cbrt().max(max_s / 48.0).max(1e-9);
             let mut nx = (spans[0] / h0).ceil().clamp(1.0, 48.0) as usize;
             let mut ny = (spans[1] / h0).ceil().clamp(1.0, 48.0) as usize;
@@ -363,25 +348,15 @@ impl TriAccel {
             }
             (nx, ny, nz)
         };
-        let mut inv_cell_3d = [
-            nx_3d as f64 / spans[0],
-            ny_3d as f64 / spans[1],
-            nz_3d as f64 / spans[2],
-        ];
+        let mut inv_cell_3d = [nx_3d as f64 / spans[0], ny_3d as f64 / spans[1], nz_3d as f64 / spans[2]];
         let mut total_refs: usize = 0;
         for &(tlo, thi) in &aabbs {
-            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
-                .clamp(0, nx_3d as isize - 1) as usize;
-            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
-                .clamp(0, nx_3d as isize - 1) as usize;
-            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
-                .clamp(0, ny_3d as isize - 1) as usize;
-            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
-                .clamp(0, ny_3d as isize - 1) as usize;
-            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
-                .clamp(0, nz_3d as isize - 1) as usize;
-            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
-                .clamp(0, nz_3d as isize - 1) as usize;
+            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize).clamp(0, nx_3d as isize - 1) as usize;
+            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize).clamp(0, nx_3d as isize - 1) as usize;
+            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize).clamp(0, ny_3d as isize - 1) as usize;
+            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize).clamp(0, ny_3d as isize - 1) as usize;
+            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize).clamp(0, nz_3d as isize - 1) as usize;
+            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize).clamp(0, nz_3d as isize - 1) as usize;
             total_refs = total_refs.saturating_add((ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1));
         }
         if total_refs > 16_000_000 {
@@ -393,18 +368,12 @@ impl TriAccel {
         let n_3d_cells = nx_3d * ny_3d * nz_3d;
         let mut grid_counts = vec![0u32; n_3d_cells];
         for &(tlo, thi) in &aabbs {
-            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
-                .clamp(0, nx_3d as isize - 1) as usize;
-            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
-                .clamp(0, nx_3d as isize - 1) as usize;
-            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
-                .clamp(0, ny_3d as isize - 1) as usize;
-            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
-                .clamp(0, ny_3d as isize - 1) as usize;
-            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
-                .clamp(0, nz_3d as isize - 1) as usize;
-            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
-                .clamp(0, nz_3d as isize - 1) as usize;
+            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize).clamp(0, nx_3d as isize - 1) as usize;
+            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize).clamp(0, nx_3d as isize - 1) as usize;
+            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize).clamp(0, ny_3d as isize - 1) as usize;
+            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize).clamp(0, ny_3d as isize - 1) as usize;
+            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize).clamp(0, nz_3d as isize - 1) as usize;
+            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize).clamp(0, nz_3d as isize - 1) as usize;
             for ix in ix0..=ix1 {
                 for iy in iy0..=iy1 {
                     let row = (ix * ny_3d + iy) * nz_3d;
@@ -424,18 +393,12 @@ impl TriAccel {
         grid_offsets[n_3d_cells] = gacc;
         let mut grid_tris = vec![0u32; gacc as usize];
         for (idx, &(tlo, thi)) in aabbs.iter().enumerate() {
-            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
-                .clamp(0, nx_3d as isize - 1) as usize;
-            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize)
-                .clamp(0, nx_3d as isize - 1) as usize;
-            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
-                .clamp(0, ny_3d as isize - 1) as usize;
-            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize)
-                .clamp(0, ny_3d as isize - 1) as usize;
-            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
-                .clamp(0, nz_3d as isize - 1) as usize;
-            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize)
-                .clamp(0, nz_3d as isize - 1) as usize;
+            let ix0 = (((tlo[0] - lo[0]) * inv_cell_3d[0]).floor() as isize).clamp(0, nx_3d as isize - 1) as usize;
+            let ix1 = (((thi[0] - lo[0]) * inv_cell_3d[0]).floor() as isize).clamp(0, nx_3d as isize - 1) as usize;
+            let iy0 = (((tlo[1] - lo[1]) * inv_cell_3d[1]).floor() as isize).clamp(0, ny_3d as isize - 1) as usize;
+            let iy1 = (((thi[1] - lo[1]) * inv_cell_3d[1]).floor() as isize).clamp(0, ny_3d as isize - 1) as usize;
+            let iz0 = (((tlo[2] - lo[2]) * inv_cell_3d[2]).floor() as isize).clamp(0, nz_3d as isize - 1) as usize;
+            let iz1 = (((thi[2] - lo[2]) * inv_cell_3d[2]).floor() as isize).clamp(0, nz_3d as isize - 1) as usize;
             for ix in ix0..=ix1 {
                 for iy in iy0..=iy1 {
                     let row = (ix * ny_3d + iy) * nz_3d;
@@ -486,10 +449,8 @@ impl TriAccel {
         // Slight deterministic perturbation avoids grazing edges/vertices cleanly.
         let py = p[1] + 1.13e-7;
         let pz = p[2] + 1.71e-7;
-        let iy = (((py - self.lo[1]) * self.inv_dy_ray).floor() as isize)
-            .clamp(0, self.ny_ray as isize - 1) as usize;
-        let iz = (((pz - self.lo[2]) * self.inv_dz_ray).floor() as isize)
-            .clamp(0, self.nz_ray as isize - 1) as usize;
+        let iy = (((py - self.lo[1]) * self.inv_dy_ray).floor() as isize).clamp(0, self.ny_ray as isize - 1) as usize;
+        let iz = (((pz - self.lo[2]) * self.inv_dz_ray).floor() as isize).clamp(0, self.nz_ray as isize - 1) as usize;
         let cell = iy * self.nz_ray + iz;
         let start = self.ray_offsets[cell] as usize;
         let end = self.ray_offsets[cell + 1] as usize;
@@ -541,18 +502,18 @@ impl TriAccel {
         {
             return false;
         }
-        let ix0 = (((p[0] - r - self.lo[0]) * self.inv_cell_3d[0]).floor() as isize)
-            .clamp(0, self.nx_3d as isize - 1) as usize;
-        let ix1 = (((p[0] + r - self.lo[0]) * self.inv_cell_3d[0]).floor() as isize)
-            .clamp(0, self.nx_3d as isize - 1) as usize;
-        let iy0 = (((p[1] - r - self.lo[1]) * self.inv_cell_3d[1]).floor() as isize)
-            .clamp(0, self.ny_3d as isize - 1) as usize;
-        let iy1 = (((p[1] + r - self.lo[1]) * self.inv_cell_3d[1]).floor() as isize)
-            .clamp(0, self.ny_3d as isize - 1) as usize;
-        let iz0 = (((p[2] - r - self.lo[2]) * self.inv_cell_3d[2]).floor() as isize)
-            .clamp(0, self.nz_3d as isize - 1) as usize;
-        let iz1 = (((p[2] + r - self.lo[2]) * self.inv_cell_3d[2]).floor() as isize)
-            .clamp(0, self.nz_3d as isize - 1) as usize;
+        let ix0 = (((p[0] - r - self.lo[0]) * self.inv_cell_3d[0]).floor() as isize).clamp(0, self.nx_3d as isize - 1)
+            as usize;
+        let ix1 = (((p[0] + r - self.lo[0]) * self.inv_cell_3d[0]).floor() as isize).clamp(0, self.nx_3d as isize - 1)
+            as usize;
+        let iy0 = (((p[1] - r - self.lo[1]) * self.inv_cell_3d[1]).floor() as isize).clamp(0, self.ny_3d as isize - 1)
+            as usize;
+        let iy1 = (((p[1] + r - self.lo[1]) * self.inv_cell_3d[1]).floor() as isize).clamp(0, self.ny_3d as isize - 1)
+            as usize;
+        let iz0 = (((p[2] - r - self.lo[2]) * self.inv_cell_3d[2]).floor() as isize).clamp(0, self.nz_3d as isize - 1)
+            as usize;
+        let iz1 = (((p[2] + r - self.lo[2]) * self.inv_cell_3d[2]).floor() as isize).clamp(0, self.nz_3d as isize - 1)
+            as usize;
         let r2 = r * r;
         for ix in ix0..=ix1 {
             for iy in iy0..=iy1 {
@@ -616,11 +577,7 @@ fn point_seg_dist2_2d(px: f64, py: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
     let apx = px - a[0];
     let apy = py - a[1];
     let len2 = abx * abx + aby * aby;
-    let t = if len2 > 1e-24 {
-        ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if len2 > 1e-24 { ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0) } else { 0.0 };
     let dx = apx - t * abx;
     let dy = apy - t * aby;
     dx * dx + dy * dy
@@ -661,11 +618,7 @@ fn extrude_in_plane(poly: &[[f64; 2]], thick: f64, axes: [usize; 3]) -> Vec<cgeo
 
 enum VolumeShape {
     Mesh(TriAccel),
-    Poly2d {
-        polys: Vec<Vec<[f64; 2]>>,
-        lo: [f64; 3],
-        hi: [f64; 3],
-    },
+    Poly2d { polys: Vec<Vec<[f64; 2]>>, lo: [f64; 3], hi: [f64; 3] },
 }
 
 fn tri_aabbs(tris: &[cgeom::Tri]) -> (Vec<([f64; 3], [f64; 3])>, [f64; 3], [f64; 3]) {
@@ -688,11 +641,7 @@ fn translate_rot_tris(tris: &[cgeom::Tri], offset: [f64; 3], rot_deg: [f64; 3]) 
     let q = euler_quat(rot_deg);
     tris.iter()
         .map(|&[a, b, c]| {
-            [
-                cgeom::add(offset, qrot(q, a)),
-                cgeom::add(offset, qrot(q, b)),
-                cgeom::add(offset, qrot(q, c)),
-            ]
+            [cgeom::add(offset, qrot(q, a)), cgeom::add(offset, qrot(q, b)), cgeom::add(offset, qrot(q, c))]
         })
         .collect()
 }
@@ -704,9 +653,7 @@ fn extract_asset_shape(
     dim3: bool,
     axes: [usize; 3],
 ) -> Result<(VolumeShape, Vec<cgeom::Tri>), String> {
-    let asset = project
-        .geometry(asset_id)
-        .ok_or_else(|| format!("Geometry asset {asset_id} not found"))?;
+    let asset = project.geometry(asset_id).ok_or_else(|| format!("Geometry asset {asset_id} not found"))?;
     let env = case_env(&project.cases, case);
     if let Ok(Some(prim)) = asset.single_primitive(&env) {
         match prim {
@@ -726,7 +673,9 @@ fn extract_asset_shape(
                 let q = cgeom::q_from_z(dir);
                 let tris: Vec<cgeom::Tri> = cgeom::cylinder_mesh(radius, len, 28)
                     .into_iter()
-                    .map(|[v0, v1, v2]| [cgeom::add(mid, qrot(q, v0)), cgeom::add(mid, qrot(q, v1)), cgeom::add(mid, qrot(q, v2))])
+                    .map(|[v0, v1, v2]| {
+                        [cgeom::add(mid, qrot(q, v0)), cgeom::add(mid, qrot(q, v1)), cgeom::add(mid, qrot(q, v2))]
+                    })
                     .collect();
                 return Ok((VolumeShape::Mesh(TriAccel::build(tris.clone())), tris));
             }
@@ -780,9 +729,7 @@ fn extract_asset_shape(
             .collect();
         return Ok((VolumeShape::Mesh(TriAccel::build(tris.clone())), tris));
     }
-    if !dim3
-        && let Some(g2) = out.geom2d.as_ref()
-    {
+    if !dim3 && let Some(g2) = out.geom2d.as_ref() {
         let rings = g2.region(g2.auto_tol());
         let mut polys = Vec::new();
         let mut lo = [f64::INFINITY; 3];
@@ -825,19 +772,9 @@ fn shape_contains(shape: &VolumeShape, p_world: [f64; 3], axes: [usize; 3]) -> b
 }
 
 enum LocalSolidShape {
-    Mesh3d {
-        accel: TriAccel,
-    },
-    Poly2d {
-        polys: Vec<Vec<[f64; 2]>>,
-        lo: [f64; 2],
-        hi: [f64; 2],
-    },
-    MeshSlice2d {
-        accel: TriAccel,
-        mid_n: f64,
-        axes: [usize; 3],
-    },
+    Mesh3d { accel: TriAccel },
+    Poly2d { polys: Vec<Vec<[f64; 2]>>, lo: [f64; 2], hi: [f64; 2] },
+    MeshSlice2d { accel: TriAccel, mid_n: f64, axes: [usize; 3] },
 }
 
 struct SolidCuller {
@@ -849,11 +786,8 @@ struct SolidCuller {
 
 impl SolidCuller {
     fn contains(&self, p_s: [f64; 3]) -> bool {
-        let rel = [
-            p_s[0] - self.pos_s[0],
-            p_s[1] - self.pos_s[1],
-            if self.dim3 { p_s[2] - self.pos_s[2] } else { 0.0 },
-        ];
+        let rel =
+            [p_s[0] - self.pos_s[0], p_s[1] - self.pos_s[1], if self.dim3 { p_s[2] - self.pos_s[2] } else { 0.0 }];
         let lp = qrot(self.q_inv, rel);
         match &self.shape {
             LocalSolidShape::Mesh3d { accel } => accel.contains(lp),
@@ -922,7 +856,7 @@ fn sample_body_local_particles(
                 let x0 = lo[0] + 0.5 * dx_x;
                 let y0 = lo[1] + 0.5 * dx_y;
                 let z0 = lo[2] + 0.5 * dx_z;
-                pts = crate::run::run_with_budget(|| {
+                pts = run_with_budget(|| {
                     (0..nx)
                         .into_par_iter()
                         .flat_map(|ix| {
@@ -984,7 +918,7 @@ fn sample_body_local_particles(
                     let mass_cell = rho0 * area_cell;
                     let a0 = alo + 0.5 * dx_a;
                     let b0 = blo + 0.5 * dx_b;
-                    pts = crate::run::run_with_budget(|| {
+                    pts = run_with_budget(|| {
                         (0..na)
                             .into_par_iter()
                             .flat_map(|ia| {
@@ -1014,11 +948,8 @@ fn sample_body_local_particles(
                                 }
                             }
                         }
-                        solid_shape = Some(LocalSolidShape::Poly2d {
-                            polys: polys.to_vec(),
-                            lo: [alo, blo],
-                            hi: [ahi, bhi],
-                        });
+                        solid_shape =
+                            Some(LocalSolidShape::Poly2d { polys: polys.to_vec(), lo: [alo, blo], hi: [ahi, bhi] });
                     }
                 }
             }
@@ -1040,7 +971,7 @@ fn sample_body_local_particles(
                 let mass_cell = rho0 * dx_a * dx_b;
                 let a0 = lo[axes[0]] + 0.5 * dx_a;
                 let b0 = lo[axes[1]] + 0.5 * dx_b;
-                pts = crate::run::run_with_budget(|| {
+                pts = run_with_budget(|| {
                     (0..na)
                         .into_par_iter()
                         .flat_map(|ia| {
@@ -1204,11 +1135,7 @@ impl SphRt {
         mech_interfaces: &HashMap<(u32, String), FrameRef>,
         thermal: &mut Option<ThermalRt>,
     ) -> Result<Option<Self>, String> {
-        let dom_comps: Vec<&Component> = project
-            .components
-            .iter()
-            .filter(|c| c.kind == "sph_domain")
-            .collect();
+        let dom_comps: Vec<&Component> = project.components.iter().filter(|c| c.kind == "sph_domain").collect();
         if dom_comps.is_empty() {
             return Ok(None);
         }
@@ -1238,8 +1165,9 @@ impl SphRt {
 
         for dcomp in dom_comps {
             let p = P { comp: dcomp, project, case };
-            let dim3 = p.choice("dim").starts_with("3D");
-            let plane_str = p.choice("plane");
+            let dp = SphDomainParams::try_read(&p)?;
+            let dim3 = dp.dim.starts_with("3D");
+            let plane_str = dp.plane;
             let normal_axis = if plane_str.starts_with("x–z") {
                 1
             } else if plane_str.starts_with("y–z") {
@@ -1250,7 +1178,7 @@ impl SphRt {
             let (ax0, ax1) = plane_axes(normal_axis);
             let axes = [ax0, ax1, normal_axis];
 
-            let wall_str = p.choice("wall_mode");
+            let wall_str = dp.wall_mode;
             let wall_mode = if wall_str.starts_with("Closed") {
                 WallMode::ClosedBox
             } else if wall_str.starts_with("Open all") {
@@ -1262,8 +1190,8 @@ impl SphRt {
             };
 
             // Determine domain bounding box and optional asset walls before resolving dx from box span
-            let mut center = p.vec3("center")?;
-            let mut size = p.vec3("size")?;
+            let mut center = dp.center;
+            let mut size = dp.size;
             for s in &mut size {
                 *s = s.abs().max(1e-4);
             }
@@ -1286,86 +1214,70 @@ impl SphRt {
             let detail_str = if !dcomp.params.contains_key("detail") && dcomp.params.contains_key("dx") {
                 DETAIL_LEVELS[5].to_string()
             } else {
-                p.choice("detail")
+                dp.detail
             };
-            let particles_across = p.int("particles_across").unwrap_or(40) as i64;
-            let explicit_dx = p.num("dx").unwrap_or(0.025);
-            let size_plane = if dim3 {
-                size
-            } else {
-                [size[axes[0]], size[axes[1]], size[axes[2]]]
-            };
+            let particles_across = dp.particles_across;
+            let explicit_dx = dp.dx;
+            let size_plane = if dim3 { size } else { [size[axes[0]], size[axes[1]], size[axes[2]]] };
             let dx_dom = resolve_dx(&detail_str, dim3, size_plane, particles_across, explicit_dx);
 
-            let h_ratio = p.num("h_ratio").unwrap_or(1.3).clamp(1.05, 2.0);
-            let boundary_layers = p.int("boundary_layers").unwrap_or(3).clamp(1, 4) as isize;
-            let dfsph_tol = p.num("dfsph_tol").unwrap_or(1e-4).clamp(1e-6, 1e-2);
+            let h_ratio = dp.h_ratio.clamp(1.05, 2.0);
+            let boundary_layers = dp.boundary_layers.clamp(1, 4) as isize;
+            let dfsph_tol = dp.dfsph_tol.clamp(1e-6, 1e-2);
 
-            let kernel = if p.choice("kernel").starts_with("Cubic") {
-                KernelKind::CubicSpline
-            } else {
-                KernelKind::WendlandC2
-            };
-            let solver_mode = if p.choice("solver").contains("WCSPH") {
-                SolverMode::DeltaWcsph
-            } else {
-                SolverMode::Dfsph
-            };
+            let kernel = if dp.kernel.starts_with("Cubic") { KernelKind::CubicSpline } else { KernelKind::WendlandC2 };
+            let solver_mode = if dp.solver.contains("WCSPH") { SolverMode::DeltaWcsph } else { SolverMode::Dfsph };
 
-            let fluid_name = p.choice("fluid");
-            let (mut rho0, mut nu, mut k_th, mut cp, mut beta_th, def_sigma, def_t0) =
-                fluid_props(&fluid_name);
+            let fluid_name = dp.fluid;
+            let (mut rho0, mut nu, mut k_th, mut cp, mut beta_th, _def_sigma, _def_t0) = fluid_props(&fluid_name);
             if fluid_name == "Custom" {
-                rho0 = p.num("rho")?.max(1.0);
-                nu = p.num("nu")?.max(0.0);
-                k_th = p.num("k")?.max(0.0);
-                cp = p.num("cp")?.max(1.0);
-                beta_th = p.num("beta")?;
+                rho0 = dp.rho.max(1.0);
+                nu = dp.nu.max(0.0);
+                k_th = dp.k.max(0.0);
+                cp = dp.cp.max(1.0);
+                beta_th = dp.beta;
             }
-            let sigma = p.num("surface_tension").unwrap_or(def_sigma).max(0.0);
-            let contact_angle = p.num("contact_angle")?.clamp(0.0, 180.0);
-            let thermal_on = p.boolean("thermal");
-            let t0 = p.num("T0").unwrap_or(def_t0).max(1.0);
-            let buoyancy = p.boolean("buoyancy");
-            let use_grav = p.boolean("gravity");
+            let sigma = dp.surface_tension.max(0.0);
+            let contact_angle = dp.contact_angle.clamp(0.0, 180.0);
+            let thermal_on = dp.thermal;
+            let t0 = dp.t0.max(1.0);
+            let buoyancy = dp.buoyancy;
+            let use_grav = dp.gravity;
             let g_world = if use_grav { project.study.gravity } else { [0.0; 3] };
 
-            let rheology = if p.choice("rheology").starts_with("Carreau") {
+            let rheology = if dp.rheology.starts_with("Carreau") {
                 RheologyMode::CarreauYasuda {
-                    nu0: p.num("cy_nu0")?.max(1e-8),
-                    nu_inf: p.num("cy_nu_inf")?.max(1e-8),
-                    lambda: p.num("cy_lambda")?.max(0.0),
-                    n: p.num("cy_n")?.max(0.05),
-                    a: p.num("cy_a")?.max(0.1),
+                    nu0: dp.cy_nu0.max(1e-8),
+                    nu_inf: dp.cy_nu_inf.max(1e-8),
+                    lambda: dp.cy_lambda.max(0.0),
+                    n: dp.cy_n.max(0.05),
+                    a: dp.cy_a.max(0.1),
                 }
             } else {
                 RheologyMode::Newtonian
             };
 
-            let c0 = p.num("c0")?.max(0.0);
-            let delta_sph = p.num("delta_sph")?.max(0.0);
-            let xsph = p.num("xsph")?.clamp(0.0, 0.5);
-            let alpha_visc = p.num("alpha_visc")?.max(0.0);
-            let cfl = p.num("cfl")?.clamp(0.05, 0.9);
+            let c0 = dp.c0.max(0.0);
+            let delta_sph = dp.delta_sph.max(0.0);
+            let xsph = dp.xsph.clamp(0.0, 0.5);
+            let alpha_visc = dp.alpha_visc.max(0.0);
+            let cfl = dp.cfl.clamp(0.05, 0.9);
             let output_detail = if !dcomp.params.contains_key("output_detail")
                 && (dcomp.params.contains_key("frame_px") || dcomp.params.contains_key("vol_cells"))
             {
                 OUTPUT_DETAILS[1].to_string()
             } else {
-                p.choice("output_detail")
+                dp.output_detail
             };
-            let custom_frame_px = p.int("frame_px").unwrap_or(120) as i64;
-            let custom_vol_cells = p.int("vol_cells").unwrap_or(48) as i64;
-            let particle_stride = p.int("particle_stride").unwrap_or(1).clamp(1, 64) as usize;
-            let viz_max_particles = p.int("viz_max_particles").unwrap_or(100_000).clamp(1_000, 500_000) as usize;
-            let max_particles = (p.int("max_particles")? as usize).clamp(100, 2_000_000);
+            let custom_frame_px = dp.frame_px;
+            let custom_vol_cells = dp.vol_cells;
+            let particle_stride = dp.particle_stride.clamp(1, 64) as usize;
+            let viz_max_particles = dp.viz_max_particles.clamp(1_000, 500_000) as usize;
+            let max_particles = (dp.max_particles as usize).clamp(100, 2_000_000);
 
             let child_ids = children_of.get(&dcomp.id).cloned().unwrap_or_default();
-            let child_comps: Vec<&Component> = project
-                .components
-                .iter()
-                .filter(|c| child_ids.contains(&c.id))
-                .collect();
+            let child_comps: Vec<&Component> =
+                project.components.iter().filter(|c| child_ids.contains(&c.id)).collect();
 
             // Pre-resolve all wired liquid regions and emitters BEFORE creating the solver and
             // container walls so the smoothing length h, wall particle lattice, and "Match domain"
@@ -1408,19 +1320,20 @@ impl SphRt {
             let mut prepared_liquids = Vec::new();
             for lc in child_comps.iter().filter(|c| c.kind == "sph_liquid") {
                 let lp = P { comp: lc, project, case };
-                let src = lp.choice("source");
-                let center_l = lp.vec3("center")?;
-                let vel0_w = lp.vec3("vel0")?;
+                let lparams = SphLiquidParams::try_read(&lp)?;
+                let src = lparams.source;
+                let center_l = lparams.center;
+                let vel0_w = lparams.vel0;
                 let vel0_s = solver_from_world(vel0_w, dim3, axes);
-                let t_init = if thermal_on { lp.num("T0")?.max(1.0) } else { t0 };
+                let t_init = if thermal_on { lparams.t0.max(1.0) } else { t0 };
                 let l_detail = if !lc.params.contains_key("detail") && lc.params.contains_key("dx") {
                     REGION_DETAIL_LEVELS[6].to_string()
                 } else {
-                    lp.choice("detail")
+                    lparams.detail
                 };
-                let l_across = lp.int("particles_across").unwrap_or(24) as i64;
-                let l_explicit_dx = lp.num("dx").unwrap_or(dx_dom);
-                let packing = packing_code(&lp.choice("packing"));
+                let l_across = lparams.particles_across;
+                let l_explicit_dx = lparams.dx;
+                let packing = packing_code(&lparams.packing);
                 let seed = (lc.id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
 
                 let (dx_l, geom) = if src.starts_with("Geometry")
@@ -1438,30 +1351,26 @@ impl SphRt {
                     let dx_l = resolve_region_dx(&l_detail, dx_dom, dim3, span, l_across, l_explicit_dx);
                     (dx_l, PreparedLiquidGeom::Asset { shape, smin, smax })
                 } else if src.starts_with("Sphere") {
-                    let r_raw = lp.num("radius")?.abs().max(1e-4);
+                    let r_raw = lparams.radius.abs().max(1e-4);
                     let dx_l = resolve_region_dx(&l_detail, dx_dom, dim3, 2.0 * r_raw, l_across, l_explicit_dx);
                     let c_s = solver_from_world(center_l, dim3, axes);
                     (dx_l, PreparedLiquidGeom::Sphere { c_s, r_raw })
                 } else if src.starts_with("Cylinder") {
-                    let r_raw = lp.num("radius")?.abs().max(1e-4);
-                    let h_raw = lp.num("height")?.abs().max(1e-4);
+                    let r_raw = lparams.radius.abs().max(1e-4);
+                    let h_raw = lparams.height.abs().max(1e-4);
                     let span = (2.0 * r_raw).max(h_raw);
                     let dx_l = resolve_region_dx(&l_detail, dx_dom, dim3, span, l_across, l_explicit_dx);
                     let c_s = solver_from_world(center_l, dim3, axes);
                     (dx_l, PreparedLiquidGeom::Cylinder { c_s, r_raw, h_raw })
                 } else {
-                    let sz = lp.vec3("size")?;
+                    let sz = lparams.size;
                     let c_s = solver_from_world(center_l, dim3, axes);
                     let sz_s = if dim3 {
                         [sz[0].abs(), sz[1].abs(), sz[2].abs()]
                     } else {
                         [sz[axes[0]].abs(), sz[axes[1]].abs(), 0.0]
                     };
-                    let span = if dim3 {
-                        sz_s[0].max(sz_s[1]).max(sz_s[2])
-                    } else {
-                        sz_s[0].max(sz_s[1])
-                    };
+                    let span = if dim3 { sz_s[0].max(sz_s[1]).max(sz_s[2]) } else { sz_s[0].max(sz_s[1]) };
                     let dx_l = resolve_region_dx(&l_detail, dx_dom, dim3, span, l_across, l_explicit_dx);
                     (dx_l, PreparedLiquidGeom::Box { c_s, sz_s })
                 };
@@ -1471,8 +1380,9 @@ impl SphRt {
             let mut prepared_emitters = Vec::new();
             for ec in child_comps.iter().filter(|c| c.kind == "sph_inlet") {
                 let ep = P { comp: ec, project, case };
-                let pos_w = ep.vec3("pos")?;
-                let dir_w = ep.vec3("dir")?;
+                let eparams = SphInletParams::try_read(&ep)?;
+                let pos_w = eparams.pos;
+                let dir_w = eparams.dir;
                 let pos_s = solver_from_world(pos_w, dim3, axes);
                 let dir_s = solver_from_world(dir_w, dim3, axes);
                 let (dir, tan_u, tan_v) = ortho_basis(dir_s);
@@ -1480,20 +1390,20 @@ impl SphRt {
                 let e_detail = if !ec.params.contains_key("detail") && ec.params.contains_key("dx") {
                     REGION_DETAIL_LEVELS[6].to_string()
                 } else {
-                    ep.choice("detail")
+                    eparams.detail
                 };
-                let e_across = ep.int("particles_across").unwrap_or(8) as i64;
-                let e_explicit_dx = ep.num("dx").unwrap_or(dx_dom);
-                let packing = packing_code(&ep.choice("packing"));
-                let layer_spacing = ep.num("layer_spacing").unwrap_or(1.0).clamp(0.6, 1.5);
+                let e_across = eparams.particles_across;
+                let e_explicit_dx = eparams.dx;
+                let packing = packing_code(&eparams.packing);
+                let layer_spacing = eparams.layer_spacing.clamp(0.6, 1.5);
 
-                let is_circle = ep.choice("opening").starts_with("Circle");
+                let is_circle = eparams.opening.starts_with("Circle");
                 let (span, raw_a, raw_b, raw_r) = if is_circle {
-                    let r = ep.num("radius")?.abs().max(1e-4);
+                    let r = eparams.radius.abs().max(1e-4);
                     (2.0 * r, 0.0, 0.0, r)
                 } else {
-                    let sa = ep.num("size_a")?.abs().max(1e-4);
-                    let sb = ep.num("size_b")?.abs().max(1e-4);
+                    let sa = eparams.size_a.abs().max(1e-4);
+                    let sb = eparams.size_b.abs().max(1e-4);
                     (if dim3 { sa.max(sb) } else { sa }, sa, sb, 0.0)
                 };
                 let dx_e = resolve_region_dx(&e_detail, dx_dom, dim3, span, e_across, e_explicit_dx);
@@ -1510,11 +1420,11 @@ impl SphRt {
                     raw_a,
                     raw_b,
                     raw_r,
-                    speed_fn: ep.func("speed"),
-                    temp_fn: ep.func("T"),
-                    t_start: ep.num("t_start")?,
-                    t_end: ep.num("t_end")?,
-                    max_particles: (ep.int("max_particles")? as usize).max(1),
+                    speed_fn: eparams.speed,
+                    temp_fn: eparams.temp,
+                    t_start: eparams.t_start,
+                    t_end: eparams.t_end,
+                    max_particles: (eparams.max_particles as usize).max(1),
                 });
             }
 
@@ -1602,7 +1512,7 @@ impl SphRt {
                             let ny = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round().max(1.0) as isize;
                             let nz = ((bounds_max[2] - bounds_min[2] + 2.0 * pad) / dx).round().max(1.0) as isize;
                             if let VolumeShape::Mesh(accel) = shape {
-                                wall_samples = crate::run::run_with_budget(|| {
+                                wall_samples = run_with_budget(|| {
                                     (0..nx)
                                         .into_par_iter()
                                         .flat_map(|ix| {
@@ -1628,7 +1538,7 @@ impl SphRt {
                         } else {
                             let na = ((bounds_max[0] - bounds_min[0] + 2.0 * pad) / dx).round().max(1.0) as isize;
                             let nb = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round().max(1.0) as isize;
-                            wall_samples = crate::run::run_with_budget(|| {
+                            wall_samples = run_with_budget(|| {
                                 (0..na)
                                     .into_par_iter()
                                     .flat_map(|ia| {
@@ -1671,11 +1581,7 @@ impl SphRt {
                                 best_a = a;
                             }
                         }
-                        if best_v > 1e-9 {
-                            (best_a, g_solver[best_a] < 0.0)
-                        } else {
-                            (best_a, true)
-                        }
+                        if best_v > 1e-9 { (best_a, g_solver[best_a] < 0.0) } else { (best_a, true) }
                     };
                     let open_face = |ix: isize, iy: isize, iz: isize| -> bool {
                         if wall_mode != WallMode::OpenTop {
@@ -1710,14 +1616,7 @@ impl SphRt {
                 }
             }
             if boundary_layers == 1 && !wall_samples.is_empty() {
-                normalize_akinci_boundary(
-                    &mut wall_samples,
-                    &solver.kern,
-                    dim3,
-                    rho0,
-                    solver.mass,
-                    solver.mass,
-                );
+                normalize_akinci_boundary(&mut wall_samples, &solver.kern, dim3, rho0, solver.mass, solver.mass);
             }
             for (pw, psi) in wall_samples {
                 solver.push_static_boundary(pw, psi, u32::MAX);
@@ -1737,7 +1636,7 @@ impl SphRt {
                         let na = ((smax[0] - smin[0]) / dx_l).ceil().max(1.0) as isize;
                         let nb = ((smax[1] - smin[1]) / dx_l).ceil().max(1.0) as isize;
                         let nc = if dim3 { ((smax[2] - smin[2]) / dx_l).ceil().max(1.0) as isize } else { 1 };
-                        let seeded: Vec<[f64; 3]> = crate::run::run_with_budget(|| {
+                        let seeded: Vec<[f64; 3]> = run_with_budget(|| {
                             (0..na)
                                 .into_par_iter()
                                 .flat_map(|ia| {
@@ -1861,10 +1760,7 @@ impl SphRt {
                 let shape = if pe.is_circle {
                     EmitterShape::Circle { radius: pe.raw_r.max(0.5 * dx_e) }
                 } else {
-                    EmitterShape::Rect {
-                        size_a: pe.raw_a.max(dx_e),
-                        size_b: pe.raw_b.max(dx_e),
-                    }
+                    EmitterShape::Rect { size_a: pe.raw_a.max(dx_e), size_b: pe.raw_b.max(dx_e) }
                 };
                 let em_idx = solver.emitters.len();
                 solver.emitters.push(SphEmitter {
@@ -1898,10 +1794,8 @@ impl SphRt {
                 .iter()
                 .filter(|c| c.kind == "sph_body")
                 .map(|bc| {
-                    let cb = mech_interfaces
-                        .get(&(bc.id, "body".to_string()))
-                        .and_then(|f| f.body_id())
-                        .filter(|b| *b >= 0);
+                    let cb =
+                        mech_interfaces.get(&(bc.id, "body".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
                     (*bc, cb)
                 })
                 .collect();
@@ -1909,160 +1803,150 @@ impl SphRt {
 
             for (bc, chrono_body) in body_comps {
                 let bp = P { comp: bc, project, case };
-                let src = bp.choice("source");
-                let loads = bp.boolean("loads") && chrono_body.is_some();
-                let heat_mode = if bp.choice("heat").starts_with("Resolved") {
-                    BodyHeatMode::Resolved
-                } else {
-                    BodyHeatMode::Adiabatic
-                };
-                let t_wall_fn = bp.func("T_wall");
-                let h_wall = bp.num("h_wall")?.max(0.0);
-                let adhesion = bp.num("adhesion")?.max(0.0);
+                let bparams = SphBodyParams::try_read(&bp)?;
+                let src = bparams.source;
+                let loads = bparams.loads && chrono_body.is_some();
+                let heat_mode =
+                    if bparams.heat.starts_with("Resolved") { BodyHeatMode::Resolved } else { BodyHeatMode::Adiabatic };
+                let t_wall_fn = bparams.t_wall;
+                let h_wall = bparams.h_wall.max(0.0);
+                let adhesion = bparams.adhesion.max(0.0);
                 let b_detail = if !bc.params.contains_key("detail") && bc.params.contains_key("surface_detail") {
                     BODY_DETAIL_LEVELS[4].to_string()
                 } else if !bc.params.contains_key("detail") && bc.params.contains_key("dx") {
                     BODY_DETAIL_LEVELS[5].to_string()
                 } else {
-                    bp.choice("detail")
+                    bparams.detail
                 };
-                let b_factor = bp.num("surface_detail").unwrap_or(1.5);
-                let b_explicit_dx = bp.num("dx").unwrap_or(dx);
+                let b_factor = bparams.surface_detail;
+                let b_explicit_dx = bparams.dx;
                 let dx_b = resolve_body_dx(&b_detail, dx, b_factor, b_explicit_dx);
-                let b_layers = bp.int("boundary_layers").unwrap_or(3).clamp(1, 4) as usize;
+                let b_layers = bparams.boundary_layers.clamp(1, 4) as usize;
                 let mass_b = if dim3 { rho0 * dx_b * dx_b * dx_b } else { rho0 * dx_b * dx_b };
 
                 let heat_ext = if heat_mode == BodyHeatMode::Resolved {
-                    if let Some(th) = thermal.as_mut() {
-                        th.ext_attach(bc.id, "heat")?
-                    } else {
-                        None
-                    }
+                    if let Some(th) = thermal.as_mut() { th.ext_attach(bc.id, "heat")? } else { None }
                 } else {
                     None
                 };
 
                 let mut local_poly2d: Option<Vec<Vec<[f64; 2]>>> = None;
-                let (pos_w, quat_w, vel_w, omega_w, local_tris): ([f64; 3], [f64; 4], [f64; 3], [f64; 3], Vec<cgeom::Tri>) =
-                    if src.starts_with("Geometry")
-                        && let Some(gref) = bc.geom.as_ref()
-                    {
-                        let (shape, mut tris) = extract_asset_shape(project, case, gref.asset_id, dim3, axes)?;
-                        let mut poly2d = match shape {
-                            VolumeShape::Poly2d { polys, .. } => Some(polys),
-                            VolumeShape::Mesh(_) => None,
-                        };
-                        let (vol_m, vc_m) = cgeom::volume_centroid(&tris);
-                        let (_, glo, ghi) = tri_aabbs(&tris);
-                        let c_mesh = if vol_m > 1e-18 {
-                            vc_m
-                        } else if glo[0].is_finite() {
-                            [0.5 * (glo[0] + ghi[0]), 0.5 * (glo[1] + ghi[1]), 0.5 * (glo[2] + ghi[2])]
-                        } else {
-                            [0.0; 3]
-                        };
-                        if let Some(b) = chrono_body {
-                            let s = cx.sim.body_get(b);
-                            let b_pos = [s[0], s[1], s[2]];
-                            let b_quat = [s[3], s[4], s[5], s[6]];
-                            // If the asset was authored in world coordinates near the Chrono body pose
-                            // rather than body-local coordinates around the origin, transform vertices
-                            // cleanly into the Chrono body's local frame so torque lever arms stay exact.
-                            if vec_norm(b_pos) > 1e-6
-                                && vec_norm(cgeom::sub(c_mesh, b_pos)) < vec_norm(c_mesh)
-                            {
-                                let qb_inv = qconj(b_quat);
-                                for tri in &mut tris {
-                                    for v in tri.iter_mut() {
-                                        *v = qrot(qb_inv, cgeom::sub(*v, b_pos));
-                                    }
-                                }
-                                if let Some(polys) = poly2d.as_mut() {
-                                    let (bp2, bq2) = project_pose_to_2d(b_pos, b_quat, axes);
-                                    let q2_inv = qconj(bq2);
-                                    for poly in polys.iter_mut() {
-                                        for pt in poly.iter_mut() {
-                                            let lp = qrot(q2_inv, [pt[0] - bp2[0], pt[1] - bp2[1], 0.0]);
-                                            *pt = [lp[0], lp[1]];
-                                        }
-                                    }
-                                }
-                            }
-                            local_poly2d = poly2d;
-                            (b_pos, b_quat, [s[7], s[8], s[9]], [s[10], s[11], s[12]], tris)
-                        } else {
-                            // Unwired Geometry asset: use world-positioned asset coordinates directly
-                            // without double-translating/rotating by `pos`/`rot`. Shift vertices by
-                            // `-c_mesh` into local frame and set `pos_w = c_mesh` for accurate torques.
+                let (pos_w, quat_w, vel_w, omega_w, local_tris): (
+                    [f64; 3],
+                    [f64; 4],
+                    [f64; 3],
+                    [f64; 3],
+                    Vec<cgeom::Tri>,
+                ) = if src.starts_with("Geometry")
+                    && let Some(gref) = bc.geom.as_ref()
+                {
+                    let (shape, mut tris) = extract_asset_shape(project, case, gref.asset_id, dim3, axes)?;
+                    let mut poly2d = match shape {
+                        VolumeShape::Poly2d { polys, .. } => Some(polys),
+                        VolumeShape::Mesh(_) => None,
+                    };
+                    let (vol_m, vc_m) = cgeom::volume_centroid(&tris);
+                    let (_, glo, ghi) = tri_aabbs(&tris);
+                    let c_mesh = if vol_m > 1e-18 {
+                        vc_m
+                    } else if glo[0].is_finite() {
+                        [0.5 * (glo[0] + ghi[0]), 0.5 * (glo[1] + ghi[1]), 0.5 * (glo[2] + ghi[2])]
+                    } else {
+                        [0.0; 3]
+                    };
+                    if let Some(b) = chrono_body {
+                        let s = cx.sim.body_get(b);
+                        let b_pos = [s[0], s[1], s[2]];
+                        let b_quat = [s[3], s[4], s[5], s[6]];
+                        // If the asset was authored in world coordinates near the Chrono body pose
+                        // rather than body-local coordinates around the origin, transform vertices
+                        // cleanly into the Chrono body's local frame so torque lever arms stay exact.
+                        if vec_norm(b_pos) > 1e-6 && vec_norm(cgeom::sub(c_mesh, b_pos)) < vec_norm(c_mesh) {
+                            let qb_inv = qconj(b_quat);
                             for tri in &mut tris {
                                 for v in tri.iter_mut() {
-                                    *v = cgeom::sub(*v, c_mesh);
+                                    *v = qrot(qb_inv, cgeom::sub(*v, b_pos));
                                 }
                             }
-                            let mut pos_asset = c_mesh;
                             if let Some(polys) = poly2d.as_mut() {
+                                let (bp2, bq2) = project_pose_to_2d(b_pos, b_quat, axes);
+                                let q2_inv = qconj(bq2);
                                 for poly in polys.iter_mut() {
                                     for pt in poly.iter_mut() {
-                                        pt[0] -= c_mesh[axes[0]];
-                                        pt[1] -= c_mesh[axes[1]];
+                                        let lp = qrot(q2_inv, [pt[0] - bp2[0], pt[1] - bp2[1], 0.0]);
+                                        *pt = [lp[0], lp[1]];
                                     }
                                 }
-                                pos_asset[axes[2]] = plane_world;
                             }
-                            local_poly2d = poly2d;
-                            (pos_asset, [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3], tris)
                         }
-                    } else if let Some(b) = chrono_body {
-                        let s = cx.sim.body_get(b);
-                        let (verts, raw_tris, _) = cx.sim.body_visual(b);
-                        let tris: Vec<cgeom::Tri> = raw_tris
-                            .iter()
-                            .filter_map(|&[i0, i1, i2]| {
-                                let a = *verts.get(i0 as usize)?;
-                                let b = *verts.get(i1 as usize)?;
-                                let c = *verts.get(i2 as usize)?;
-                                Some([
-                                    [a[0] as f64, a[1] as f64, a[2] as f64],
-                                    [b[0] as f64, b[1] as f64, b[2] as f64],
-                                    [c[0] as f64, c[1] as f64, c[2] as f64],
-                                ])
-                            })
-                            .collect();
-                        let tris = if tris.is_empty() {
-                            let r = bp.num("radius")?.max(dx_b);
-                            cgeom::sphere_mesh(r, 20)
-                        } else {
-                            tris
-                        };
-                        ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], [s[7], s[8], s[9]], [s[10], s[11], s[12]], tris)
+                        local_poly2d = poly2d;
+                        (b_pos, b_quat, [s[7], s[8], s[9]], [s[10], s[11], s[12]], tris)
                     } else {
-                        let shape = bp.choice("shape");
-                        let tris = if shape == "Box" {
-                            cgeom::box_mesh(bp.vec3("size")?)
-                        } else if shape == "Cylinder" {
-                            cgeom::cylinder_mesh(bp.num("radius")?.max(dx_b), bp.num("height")?.max(dx_b), 24)
-                        } else {
-                            cgeom::sphere_mesh(bp.num("radius")?.max(dx_b), 20)
-                        };
-                        (bp.vec3("pos")?, euler_quat(bp.vec3("rot")?), [0.0; 3], [0.0; 3], tris)
+                        // Unwired Geometry asset: use world-positioned asset coordinates directly
+                        // without double-translating/rotating by `pos`/`rot`. Shift vertices by
+                        // `-c_mesh` into local frame and set `pos_w = c_mesh` for accurate torques.
+                        for tri in &mut tris {
+                            for v in tri.iter_mut() {
+                                *v = cgeom::sub(*v, c_mesh);
+                            }
+                        }
+                        let mut pos_asset = c_mesh;
+                        if let Some(polys) = poly2d.as_mut() {
+                            for poly in polys.iter_mut() {
+                                for pt in poly.iter_mut() {
+                                    pt[0] -= c_mesh[axes[0]];
+                                    pt[1] -= c_mesh[axes[1]];
+                                }
+                            }
+                            pos_asset[axes[2]] = plane_world;
+                        }
+                        local_poly2d = poly2d;
+                        (pos_asset, [1.0, 0.0, 0.0, 0.0], [0.0; 3], [0.0; 3], tris)
+                    }
+                } else if let Some(b) = chrono_body {
+                    let s = cx.sim.body_get(b);
+                    let (verts, raw_tris, _) = cx.sim.body_visual(b);
+                    let tris: Vec<cgeom::Tri> = raw_tris
+                        .iter()
+                        .filter_map(|&[i0, i1, i2]| {
+                            let a = *verts.get(i0 as usize)?;
+                            let b = *verts.get(i1 as usize)?;
+                            let c = *verts.get(i2 as usize)?;
+                            Some([
+                                [a[0] as f64, a[1] as f64, a[2] as f64],
+                                [b[0] as f64, b[1] as f64, b[2] as f64],
+                                [c[0] as f64, c[1] as f64, c[2] as f64],
+                            ])
+                        })
+                        .collect();
+                    let tris = if tris.is_empty() {
+                        let r = bparams.radius.max(dx_b);
+                        cgeom::sphere_mesh(r, 20)
+                    } else {
+                        tris
                     };
+                    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]], [s[7], s[8], s[9]], [s[10], s[11], s[12]], tris)
+                } else {
+                    let shape = bparams.shape;
+                    let tris = if shape == "Box" {
+                        cgeom::box_mesh(bparams.size)
+                    } else if shape == "Cylinder" {
+                        cgeom::cylinder_mesh(bparams.radius.max(dx_b), bparams.height.max(dx_b), 24)
+                    } else {
+                        cgeom::sphere_mesh(bparams.radius.max(dx_b), 20)
+                    };
+                    (bparams.pos, euler_quat(bparams.rot), [0.0; 3], [0.0; 3], tris)
+                };
 
                 let (pos_s, quat_s) = if dim3 { (pos_w, quat_w) } else { project_pose_to_2d(pos_w, quat_w, axes) };
                 let vel_s = solver_from_world(vel_w, dim3, axes);
-                let omega_s = if dim3 {
-                    omega_w
-                } else {
-                    [0.0, 0.0, plane_handedness(axes) * omega_w[axes[2]]]
-                };
+                let omega_s = if dim3 { omega_w } else { [0.0, 0.0, plane_handedness(axes) * omega_w[axes[2]]] };
                 // Multi-layer volumetric bodies (`b_layers >= 2`) expand inward shell thickness to
                 // cover kernel support `R = 2h` and keep exact geometric volume mass `rho0 * dx_b^d`
                 // without half-space Akinci division. True single-layer shells (`b_layers == 1` or
                 // open thin surfaces) apply Akinci surface normalization.
-                let eff_layers = if b_layers >= 2 {
-                    b_layers.max((solver.kern.r_sup / dx_b).ceil() as usize).min(8)
-                } else {
-                    1
-                };
+                let eff_layers =
+                    if b_layers >= 2 { b_layers.max((solver.kern.r_sup / dx_b).ceil() as usize).min(8) } else { 1 };
                 let (mut local_samples, is_surface_shell, solid_shape) = sample_body_local_particles(
                     &local_tris,
                     local_poly2d.as_deref(),
@@ -2074,22 +1958,10 @@ impl SphRt {
                     mass_b,
                 );
                 if let Some(shape) = solid_shape {
-                    solid_cullers.push(SolidCuller {
-                        shape,
-                        pos_s,
-                        q_inv: qconj(quat_s),
-                        dim3,
-                    });
+                    solid_cullers.push(SolidCuller { shape, pos_s, q_inv: qconj(quat_s), dim3 });
                 }
                 if is_surface_shell {
-                    normalize_akinci_boundary(
-                        &mut local_samples,
-                        &solver.kern,
-                        dim3,
-                        rho0,
-                        mass_b,
-                        solver.mass,
-                    );
+                    normalize_akinci_boundary(&mut local_samples, &solver.kern, dim3, rho0, mass_b, solver.mass);
                 }
                 let body_idx = solver.bodies.len();
                 let b_start = solver.b_pos.len();
@@ -2097,11 +1969,7 @@ impl SphRt {
                 for (lp_s, psi) in local_samples {
                     if is_static {
                         let rl = qrot(quat_s, lp_s);
-                        let wp = [
-                            pos_s[0] + rl[0],
-                            pos_s[1] + rl[1],
-                            if dim3 { pos_s[2] + rl[2] } else { 0.0 },
-                        ];
+                        let wp = [pos_s[0] + rl[0], pos_s[1] + rl[1], if dim3 { pos_s[2] + rl[2] } else { 0.0 }];
                         solver.push_static_boundary(wp, psi, body_idx as u32);
                     } else {
                         solver.push_moving_boundary(lp_s, psi, body_idx as u32);
@@ -2167,11 +2035,7 @@ impl SphRt {
                     };
                     let i_geom = (dx_s * dx_s + dy_s * dy_s + dz_s * dz_s) / 18.0;
                     let vol = cgeom::volume_centroid(&local_tris).0;
-                    let m_disp = if vol > 1e-18 {
-                        rho0 * vol
-                    } else {
-                        rho0 * dx_s * dy_s * dz_s
-                    };
+                    let m_disp = if vol > 1e-18 { rho0 * vol } else { rho0 * dx_s * dy_s * dz_s };
                     (body_mass * i_geom, 0.65 * m_disp, 0.25 * m_disp * i_geom)
                 } else {
                     let (d0, d1, area_2d) = if let Some(polys) = local_poly2d.as_ref() {
@@ -2193,22 +2057,11 @@ impl SphRt {
                         let d1 = if blo2.is_finite() { (bhi2 - blo2).abs().max(dx_b) } else { dx_b };
                         (d0, d1, area.max(0.0))
                     } else {
-                        let d0 = if blo[0].is_finite() {
-                            (bhi[axes[0]] - blo[axes[0]]).abs().max(dx_b)
-                        } else {
-                            dx_b
-                        };
-                        let d1 = if blo[0].is_finite() {
-                            (bhi[axes[1]] - blo[axes[1]]).abs().max(dx_b)
-                        } else {
-                            dx_b
-                        };
+                        let d0 = if blo[0].is_finite() { (bhi[axes[0]] - blo[axes[0]]).abs().max(dx_b) } else { dx_b };
+                        let d1 = if blo[0].is_finite() { (bhi[axes[1]] - blo[axes[1]]).abs().max(dx_b) } else { dx_b };
                         let vol = cgeom::volume_centroid(&local_tris).0;
-                        let thick = if blo[0].is_finite() {
-                            (bhi[axes[2]] - blo[axes[2]]).abs().max(1e-6)
-                        } else {
-                            0.05
-                        };
+                        let thick =
+                            if blo[0].is_finite() { (bhi[axes[2]] - blo[axes[2]]).abs().max(1e-6) } else { 0.05 };
                         (d0, d1, (vol / thick).max(0.0))
                     };
                     let i_geom = (d0 * d0 + d1 * d1) / 12.0;
@@ -2293,9 +2146,10 @@ impl SphRt {
             let mut probes3 = Vec::new();
             for pc in child_comps.iter().filter(|c| c.kind == "sph_probe") {
                 let pp = P { comp: pc, project, case };
-                let pos_w = pp.vec3("pos")?;
+                let pparams = SphProbeParams::try_read(&pp)?;
+                let pos_w = pparams.pos;
                 let pos_s = solver_from_world(pos_w, dim3, axes);
-                let radius_scale = pp.num("radius_scale").unwrap_or(1.0).clamp(0.5, 3.0);
+                let radius_scale = pparams.radius_scale.clamp(0.5, 3.0);
                 let ch_start = rt.out.len();
                 let sample = solver.sample_probe_scaled(pos_s, radius_scale);
                 let vw = force_world_from_solver(sample.vel, dim3, axes, 1.0);
@@ -2452,13 +2306,7 @@ impl SphRt {
 
     /// Gather phase of an SPH macro step: snapshots Chrono body kinematics and thermal wall temperatures
     /// at `t0` and updates emitter targets without mutating `sim` or `thermal`. Returns `want_field`.
-    pub(crate) fn prepare_step(
-        &mut self,
-        sim: &mut Sim,
-        thermal: Option<&ThermalRt>,
-        t0: f64,
-        dt: f64,
-    ) -> bool {
+    pub(crate) fn prepare_step(&mut self, sim: &mut Sim, thermal: Option<&ThermalRt>, t0: f64, dt: f64) -> bool {
         let field = std::mem::take(&mut self.want_field);
         let t_mid = t0 + 0.5 * dt;
 
@@ -2474,17 +2322,10 @@ impl SphRt {
                     let omg_w = [s[10], s[11], s[12]];
                     bl.cached_pos = pos_w;
                     bl.cached_quat = quat_w;
-                    let (pos_s, quat_s) = if d.dim3 {
-                        (pos_w, quat_w)
-                    } else {
-                        project_pose_to_2d(pos_w, quat_w, d.axes)
-                    };
+                    let (pos_s, quat_s) =
+                        if d.dim3 { (pos_w, quat_w) } else { project_pose_to_2d(pos_w, quat_w, d.axes) };
                     let vel_s = solver_from_world(vel_w, d.dim3, d.axes);
-                    let omg_s = if d.dim3 {
-                        omg_w
-                    } else {
-                        [0.0, 0.0, hand * omg_w[d.axes[2]]]
-                    };
+                    let omg_s = if d.dim3 { omg_w } else { [0.0, 0.0, hand * omg_w[d.axes[2]]] };
                     d.solver.update_body_kinematics(bl.body_idx, pos_s, quat_s, vel_s, omg_s);
                 }
                 let tw = if let (Some(th), Some(ei)) = (thermal, bl.heat_ext) {
@@ -2511,7 +2352,7 @@ impl SphRt {
     /// Pure-Rust SPH particle solve phase across all domains under the active CPU thread budget.
     /// Touches no Chrono FFI or ThermalNet state so it may overlap with disjoint Wave-A domains.
     pub(crate) fn solve_step(&mut self, dt: f64) {
-        crate::run::run_with_budget(|| {
+        run_with_budget(|| {
             for d in &mut self.domains {
                 d.solver.step_outer(dt);
             }
@@ -2548,26 +2389,10 @@ impl SphRt {
                         bl.has_app = true;
                         (fw, tw)
                     } else {
-                        let mu_a = if bl.body_mass > 1e-12 {
-                            bl.added_mass / bl.body_mass
-                        } else {
-                            0.0
-                        };
-                        let mu_ar = if bl.body_inertia > 1e-12 {
-                            bl.added_inertia / bl.body_inertia
-                        } else {
-                            0.0
-                        };
-                        let omega_f = if mu_a > 0.5 {
-                            (1.5 / (1.0 + mu_a)).clamp(0.20, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let omega_t = if mu_ar > 0.5 {
-                            (1.5 / (1.0 + mu_ar)).clamp(0.20, 1.0)
-                        } else {
-                            1.0
-                        };
+                        let mu_a = if bl.body_mass > 1e-12 { bl.added_mass / bl.body_mass } else { 0.0 };
+                        let mu_ar = if bl.body_inertia > 1e-12 { bl.added_inertia / bl.body_inertia } else { 0.0 };
+                        let omega_f = if mu_a > 0.5 { (1.5 / (1.0 + mu_a)).clamp(0.20, 1.0) } else { 1.0 };
+                        let omega_t = if mu_ar > 0.5 { (1.5 / (1.0 + mu_ar)).clamp(0.20, 1.0) } else { 1.0 };
                         let fs = if omega_f < 1.0 {
                             [
                                 omega_f * fw[0] + (1.0 - omega_f) * bl.f_app[0],
@@ -2631,11 +2456,7 @@ impl SphRt {
                     // or very low-heat-capacity node (C -> 0) relaxes smoothly to fluid temperature
                     // without violating the Second Law or dropping below absolute zero.
                     let raw_debt_rate = bl.heat_debt / dt_win;
-                    let max_flux = if cap.is_finite() {
-                        0.25 * cap * tw_bar.max(1.0) / dt_win
-                    } else {
-                        f64::INFINITY
-                    };
+                    let max_flux = if cap.is_finite() { 0.25 * cap * tw_bar.max(1.0) / dt_win } else { f64::INFINITY };
                     let debt_rate = if g_bar > 1e-12 && cap.is_finite() {
                         let stiff_scale = cap / (cap + g_bar * dt_win);
                         (raw_debt_rate * stiff_scale).clamp(-max_flux, max_flux)
@@ -2700,13 +2521,7 @@ impl SphRt {
         }
     }
 
-    pub fn step(
-        &mut self,
-        sim: &mut Sim,
-        thermal: Option<&mut ThermalRt>,
-        t0: f64,
-        dt: f64,
-    ) -> Result<(), String> {
+    pub fn step(&mut self, sim: &mut Sim, thermal: Option<&mut ThermalRt>, t0: f64, dt: f64) -> Result<(), String> {
         let field = self.prepare_step(sim, thermal.as_deref(), t0, dt);
         self.solve_step(dt);
         self.finish_step(sim, thermal, t0, dt, field);
@@ -2796,8 +2611,10 @@ impl SphRt {
 impl crate::assemble::Built {
     /// Advances SPH fluid domains over a study step and exchanges FSI forces/torques and thermal heat flows.
     pub(crate) fn sph_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
-        if let Some(s) = self.sph.as_mut() {
-            s.step(&mut self.sim, self.thermal.as_mut(), t0, dt)?;
+        if let Some(mut s) = self.domains.take_typed::<SphRt>() {
+            let r = s.step(&mut self.sim, self.domains.get_mut_typed::<crate::thermal_net::Runtime>(), t0, dt);
+            self.domains.put_typed(s);
+            r?;
         }
         Ok(())
     }
@@ -2867,7 +2684,8 @@ fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame
         let mut vsol = vec![0u8; vlen];
         let mut vphi = vec![0.0f32; vlen];
         let hi = [d.lo[0] + d.size[0], d.lo[1] + d.size[1], d.lo[2] + d.size[2]];
-        d.solver.splat_volume(n, d.lo, hi, d.thermal, &mut ux, &mut uy, &mut uz, &mut vp, &mut vt, &mut vsol, &mut vphi);
+        d.solver
+            .splat_volume(n, d.lo, hi, d.thermal, &mut ux, &mut uy, &mut uz, &mut vp, &mut vt, &mut vsol, &mut vphi);
         Some(Box::new(VolFrame {
             n,
             ux: QField::new(&ux),
@@ -2887,11 +2705,7 @@ fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame
 
     // Export particle frames (honor user particle_stride and viz_max_particles cap)
     let nf = d.solver.pos.len();
-    let budget_stride = if nf > d.viz_max_particles {
-        (nf + d.viz_max_particles - 1) / d.viz_max_particles
-    } else {
-        1
-    };
+    let budget_stride = if nf > d.viz_max_particles { (nf + d.viz_max_particles - 1) / d.viz_max_particles } else { 1 };
     let stride = d.particle_stride.max(1).max(budget_stride);
     let cap = (nf + stride - 1) / stride;
     let mut p_pos = Vec::with_capacity(cap);
@@ -2911,9 +2725,7 @@ fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame
         p_splash.push(d.solver.splash[idx] as f32);
     }
     let eff_dx = if stride > 1 && nf > p_pos.len() {
-        (d.solver.p.dx
-            * (nf as f64 / p_pos.len().max(1) as f64).powf(if d.dim3 { 1.0 / 3.0 } else { 0.5 }))
-            as f32
+        (d.solver.p.dx * (nf as f64 / p_pos.len().max(1) as f64).powf(if d.dim3 { 1.0 / 3.0 } else { 0.5 })) as f32
     } else {
         0.0
     };
@@ -2948,8 +2760,10 @@ fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame
 
 /// Model-time validation rules for SPH components and connections.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
-    let err = |out: &mut Vec<Issue>, c: u32, msg: String| out.push(Issue { error: true, comp: Some(c), conn: None, msg });
-    let warn = |out: &mut Vec<Issue>, c: u32, msg: String| out.push(Issue { error: false, comp: Some(c), conn: None, msg });
+    let err =
+        |out: &mut Vec<Issue>, c: u32, msg: String| out.push(Issue { error: true, comp: Some(c), conn: None, msg });
+    let warn =
+        |out: &mut Vec<Issue>, c: u32, msg: String| out.push(Issue { error: false, comp: Some(c), conn: None, msg });
 
     let sph_comps: Vec<&Component> = p.components.iter().filter(|c| is_sph(&c.kind)).collect();
     if sph_comps.is_empty() {
@@ -3009,14 +2823,22 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if n_across < 4 {
                         err(out, c.id, format!("{}: particles along longest side must be at least 4", c.name));
                     } else if n_across > 512 {
-                        warn(out, c.id, format!("{}: particles along longest side ({n_across}) will be clamped to 512", c.name));
+                        warn(
+                            out,
+                            c.id,
+                            format!("{}: particles along longest side ({n_across}) will be clamped to 512", c.name),
+                        );
                     }
                 }
                 if let Ok(hr) = pv.num("h_ratio") {
                     if hr <= 1.0 || hr > 2.5 {
                         err(out, c.id, format!("{}: smoothing length ratio h / Δx must lie in (1.0, 2.5]", c.name));
                     } else if !(1.05..=2.0).contains(&hr) {
-                        warn(out, c.id, format!("{}: smoothing length ratio h / Δx ({hr}) will be clamped to [1.05, 2.0]", c.name));
+                        warn(
+                            out,
+                            c.id,
+                            format!("{}: smoothing length ratio h / Δx ({hr}) will be clamped to [1.05, 2.0]", c.name),
+                        );
                     }
                 }
                 if let Ok(bl) = pv.int("boundary_layers")
@@ -3053,11 +2875,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     } else {
                         let explicit_dx = pv.num("dx").unwrap_or(0.025);
                         let n_across = pv.int("particles_across").unwrap_or(40) as i64;
-                        let sz_plane = if dim3 {
-                            sz
-                        } else {
-                            [sz[axes[0]], sz[axes[1]], sz[axes[2]]]
-                        };
+                        let sz_plane = if dim3 { sz } else { [sz[axes[0]], sz[axes[1]], sz[axes[2]]] };
                         let dx_eff = resolve_dx(&detail_str, dim3, sz_plane, n_across, explicit_dx);
                         if dx_eff > 0.0 {
                             let n_est = if dim3 {
@@ -3080,7 +2898,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                 }
                 if pv.choice("wall_mode").starts_with("Geometry") && c.geom.is_none() {
-                    err(out, c.id, format!("{}: container mode 'Geometry asset' requires a bound Geometry Asset", c.name));
+                    err(
+                        out,
+                        c.id,
+                        format!("{}: container mode 'Geometry asset' requires a bound Geometry Asset", c.name),
+                    );
                 }
                 if !wired(c.id, "objects") {
                     warn(out, c.id, format!("{}: no liquid region, body, inlet, or probe wired to 'objects'", c.name));
@@ -3119,7 +2941,14 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, c.id, format!("{}: 'Geometry asset' selected, but no Geometry Asset is bound", c.name));
                 }
                 if pv.choice("source").starts_with("Wired") && !wired(c.id, "body") {
-                    warn(out, c.id, format!("{}: 'Wired body' selected, but 'body' is not connected (using fallback shape)", c.name));
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "{}: 'Wired body' selected, but 'body' is not connected (using fallback shape)",
+                            c.name
+                        ),
+                    );
                 }
                 let b_detail = if !c.params.contains_key("detail") && c.params.contains_key("surface_detail") {
                     BODY_DETAIL_LEVELS[4].to_string()
@@ -3134,7 +2963,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if sd <= 0.0 {
                         err(out, c.id, format!("{}: boundary sampling factor must be positive", c.name));
                     } else if !(0.5..=2.5).contains(&sd) {
-                        warn(out, c.id, format!("{}: boundary sampling factor ({sd}) will be clamped to [0.5, 2.5]", c.name));
+                        warn(
+                            out,
+                            c.id,
+                            format!("{}: boundary sampling factor ({sd}) will be clamped to [0.5, 2.5]", c.name),
+                        );
                     }
                 }
                 if b_detail == BODY_DETAIL_LEVELS[5]
@@ -3230,7 +3063,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if ls <= 0.0 {
                         err(out, c.id, format!("{}: streamwise emission spacing must be positive", c.name));
                     } else if !(0.6..=1.5).contains(&ls) {
-                        warn(out, c.id, format!("{}: streamwise emission spacing ({ls}) will be clamped to [0.6, 1.5]", c.name));
+                        warn(
+                            out,
+                            c.id,
+                            format!("{}: streamwise emission spacing ({ls}) will be clamped to [0.6, 1.5]", c.name),
+                        );
                     }
                 }
             }
@@ -3242,7 +3079,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if rs <= 0.0 {
                         err(out, c.id, format!("{}: sampling kernel scale must be positive", c.name));
                     } else if !(0.5..=3.0).contains(&rs) {
-                        warn(out, c.id, format!("{}: sampling kernel scale ({rs}) will be clamped to [0.5, 3.0]", c.name));
+                        warn(
+                            out,
+                            c.id,
+                            format!("{}: sampling kernel scale ({rs}) will be clamped to [0.5, 3.0]", c.name),
+                        );
                     }
                 }
             }
@@ -3290,7 +3131,11 @@ mod tests {
         let mut solver = SphSolver::new(params, KernelKind::WendlandC2);
         for ix in 0..4 {
             for iy in 0..4 {
-                solver.push_fluid_particle([(ix as f64 + 0.5) * 0.05, (iy as f64 + 0.5) * 0.05, 0.0], [0.2, 0.0, 0.0], 310.0);
+                solver.push_fluid_particle(
+                    [(ix as f64 + 0.5) * 0.05, (iy as f64 + 0.5) * 0.05, 0.0],
+                    [0.2, 0.0, 0.0],
+                    310.0,
+                );
             }
         }
         solver.finalize_setup();

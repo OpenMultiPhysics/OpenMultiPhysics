@@ -271,7 +271,9 @@ fn flow2d_model(p: &crate::assemble::P) -> Result<Option<(CavModel, CavFluid)>, 
 
 /// Model checks of the cavitation option.
 pub fn flow2d_validate(p: &crate::assemble::P, c: &crate::model::Component, out: &mut Vec<crate::validate::Issue>) {
-    let err = |out: &mut Vec<crate::validate::Issue>, msg: String| out.push(crate::validate::Issue { error: true, comp: Some(c.id), conn: None, msg });
+    let err = |out: &mut Vec<crate::validate::Issue>, msg: String| {
+        out.push(crate::validate::Issue { error: true, comp: Some(c.id), conn: None, msg })
+    };
     match flow2d_model(p) {
         Ok(None) => {}
         Ok(Some((m, fl))) => {
@@ -298,7 +300,12 @@ pub fn flow2d_validate(p: &crate::assemble::P, c: &crate::model::Component, out:
 
 /// One-way cavitation on the final flow field of `fvm_flow_2d`: vapour transport over four
 /// flow-through times (implicit pseudo-time), metrics of the component. Does nothing when off.
-pub fn flow2d_post(p: &crate::assemble::P, sv: &super::solver::FlowSolver, res: &mut crate::run::CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn flow2d_post(
+    p: &crate::assemble::P,
+    sv: &super::solver::FlowSolver,
+    res: &mut crate::run::CaseResult,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let Some((model, fl)) = flow2d_model(p)? else {
         return Ok(());
     };
@@ -308,7 +315,9 @@ pub fn flow2d_post(p: &crate::assemble::P, sv: &super::solver::FlowSolver, res: 
     let p_ref = p.num("p_ref_abs")?;
     let p_abs: Vec<f64> = sv.pressure().iter().map(|v| v + p_ref).collect();
     // inflow faces carry pure liquid, others zero gradient
-    let bc: Vec<Bc> = (0..mesh.n_boundary()).map(|i| if sv.f.phi[ni + i] < 0.0 { Bc::Value(0.0) } else { Bc::Gradient(0.0) }).collect();
+    let bc: Vec<Bc> = (0..mesh.n_boundary())
+        .map(|i| if sv.f.phi[ni + i] < 0.0 { Bc::Value(0.0) } else { Bc::Gradient(0.0) })
+        .collect();
     // flow-through time: domain size / largest cell speed
     let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
     for x in &mesh.points {
@@ -330,7 +339,9 @@ pub fn flow2d_post(p: &crate::assemble::P, sv: &super::solver::FlowSolver, res: 
     let amax = m.alpha.iter().copied().fold(0.0, f64::max);
     let pmin = p_abs.iter().copied().fold(f64::INFINITY, f64::min);
     let u_in: f64 = p.num("u_in").unwrap_or(0.0).abs();
-    let push = |res: &mut crate::run::CaseResult, n: &str, v: f64, u: &str| res.metrics.push((name.clone(), n.to_string(), v, u.to_string()));
+    let push = |res: &mut crate::run::CaseResult, n: &str, v: f64, u: &str| {
+        res.metrics.push((name.clone(), n.to_string(), v, u.to_string()))
+    };
     push(res, "vapour volume (cavitation)", vol, "m³");
     push(res, "max vapour fraction (cavitation)", amax, "-");
     push(res, "minimum absolute pressure", pmin, "Pa");
@@ -344,7 +355,9 @@ pub fn flow2d_post(p: &crate::assemble::P, sv: &super::solver::FlowSolver, res: 
         fl.p_v
     ));
     if amax > 0.1 {
-        log(format!("{name}: warning: vapour fraction above 0.1 — the one-way coupling no longer holds (the vapour would change the flow)"));
+        log(format!(
+            "{name}: warning: vapour fraction above 0.1 — the one-way coupling no longer holds (the vapour would change the flow)"
+        ));
     }
     Ok(())
 }

@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 /// Native `wgpu` backend hooks registered by `omp-render::pde_gpu`.
 pub struct GpuBackend {
     pub status: fn() -> Result<GpuInfo, GpuError>,
-    pub try_solve_f64: fn(&CsrMatrix<f64>, &[f64], &mut [f64], GpuKrylov, bool, &SolverOptions, Device) -> Option<SolveStats>,
+    pub try_solve_f64:
+        fn(&CsrMatrix<f64>, &[f64], &mut [f64], GpuKrylov, bool, &SolverOptions, Device) -> Option<SolveStats>,
 }
 
 static BACKEND: OnceLock<GpuBackend> = OnceLock::new();

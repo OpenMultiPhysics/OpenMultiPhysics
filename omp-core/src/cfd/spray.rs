@@ -41,7 +41,7 @@
 //! volumes are multiplied by the parcel `weight` (the real droplets a parcel stands for; as a rate for a
 //! steady spray: droplets per second, so volumes become m³/s).
 
-use crate::cfd::geom::{add, dot, norm, scale, sub, V3};
+use crate::cfd::geom::{V3, add, dot, norm, scale, sub};
 use crate::cfd::viz::VolFrame;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -295,7 +295,21 @@ impl OkaParams {
     /// Published values for quartz sand on steel (`K = 65`, `k1 = −0.12`, `k2 = 2.3 H_v^0.038`, `k3 = 0.19`,
     /// `n1 = 0.71 H_v^0.14`, `n2 = 2.4 H_v^−0.94`).
     pub fn sand_on_metal(hv: f64) -> OkaParams {
-        OkaParams { hv, k: 65.0, a: 1.0, k1: -0.12, k2_prime: 2.3, q3: 0.038, k3: 0.19, s1: 0.71, q1: 0.14, s2: 2.4, q2: -0.94, v_ref: 104.0, d_ref: 326.0e-6 }
+        OkaParams {
+            hv,
+            k: 65.0,
+            a: 1.0,
+            k1: -0.12,
+            k2_prime: 2.3,
+            q3: 0.038,
+            k3: 0.19,
+            s1: 0.71,
+            q1: 0.14,
+            s2: 2.4,
+            q2: -0.94,
+            v_ref: 104.0,
+            d_ref: 326.0e-6,
+        }
     }
 
     /// Erosion per unit particle mass at normal impact `E90` [mm³/kg].
@@ -365,13 +379,38 @@ pub struct Wall {
 
 impl Wall {
     /// Wall with a map of `nu × nv` bins; the in-plane axes are built from the normal.
-    pub fn new(name: &str, point: V3, normal: V3, bounds: [f64; 4], nu: usize, nv: usize, response: WallResponse, erosion: ErosionModel) -> Wall {
+    pub fn new(
+        name: &str,
+        point: V3,
+        normal: V3,
+        bounds: [f64; 4],
+        nu: usize,
+        nv: usize,
+        response: WallResponse,
+        erosion: ErosionModel,
+    ) -> Wall {
         let n = crate::cfd::geom::unit(normal);
         let helper = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
         let e_u = crate::cfd::geom::unit(crate::cfd::geom::cross(n, helper));
         let e_v = crate::cfd::geom::cross(n, e_u);
         let nb = nu.max(1) * nv.max(1);
-        Wall { name: name.into(), point, normal: n, e_u, e_v, bounds, response, erosion, map: ErosionMap { nu: nu.max(1), nv: nv.max(1), count: vec![0.0; nb], mass: vec![0.0; nb], volume: vec![0.0; nb] } }
+        Wall {
+            name: name.into(),
+            point,
+            normal: n,
+            e_u,
+            e_v,
+            bounds,
+            response,
+            erosion,
+            map: ErosionMap {
+                nu: nu.max(1),
+                nv: nv.max(1),
+                count: vec![0.0; nb],
+                mass: vec![0.0; nb],
+                volume: vec![0.0; nb],
+            },
+        }
     }
 
     /// Area of the patch [m²].
@@ -381,8 +420,10 @@ impl Wall {
 
     fn bin(&self, u: f64, v: f64) -> usize {
         let b = &self.bounds;
-        let i = (((u - b[0]) / (b[1] - b[0])) * self.map.nu as f64).floor().clamp(0.0, (self.map.nu - 1) as f64) as usize;
-        let j = (((v - b[2]) / (b[3] - b[2])) * self.map.nv as f64).floor().clamp(0.0, (self.map.nv - 1) as f64) as usize;
+        let i =
+            (((u - b[0]) / (b[1] - b[0])) * self.map.nu as f64).floor().clamp(0.0, (self.map.nu - 1) as f64) as usize;
+        let j =
+            (((v - b[2]) / (b[3] - b[2])) * self.map.nv as f64).floor().clamp(0.0, (self.map.nv - 1) as f64) as usize;
         j * self.map.nu + i
     }
 
@@ -513,7 +554,18 @@ impl Rng {
 
 /// `n` parcels from a point in a cone of half angle `half_angle` [rad] about `dir`, all with speed `speed` and
 /// diameter `d`; the weights make the spray carry the liquid mass flow `mass_flow` [kg/s].
-pub fn inject_cone(rng: &mut Rng, n: usize, origin: V3, dir: V3, half_angle: f64, speed: f64, d: f64, t: f64, mass_flow: f64, rho_l: f64) -> Vec<Droplet> {
+pub fn inject_cone(
+    rng: &mut Rng,
+    n: usize,
+    origin: V3,
+    dir: V3,
+    half_angle: f64,
+    speed: f64,
+    d: f64,
+    t: f64,
+    mass_flow: f64,
+    rho_l: f64,
+) -> Vec<Droplet> {
     let axis = crate::cfd::geom::unit(dir);
     let helper = if axis[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let e1 = crate::cfd::geom::unit(crate::cfd::geom::cross(axis, helper));
@@ -531,7 +583,12 @@ pub fn inject_cone(rng: &mut Rng, n: usize, origin: V3, dir: V3, half_angle: f64
         .collect()
 }
 
-fn run_one(field: &FrozenField, cfg: &SprayConfig, walls: &[Wall], mut dr: Droplet) -> (Droplet, Vec<Impact>, Vec<(usize, f64)>) {
+fn run_one(
+    field: &FrozenField,
+    cfg: &SprayConfig,
+    walls: &[Wall],
+    mut dr: Droplet,
+) -> (Droplet, Vec<Impact>, Vec<(usize, f64)>) {
     let liq = &cfg.liquid;
     let gas = &cfg.gas;
     let h_cell = field.cell().iter().cloned().fold(f64::INFINITY, f64::min);
@@ -587,7 +644,12 @@ fn run_one(field: &FrozenField, cfg: &SprayConfig, walls: &[Wall], mut dr: Dropl
                 let xh = add(dr.x, scale(dx, fr));
                 let rel = sub(xh, wl.point);
                 let (uu, vv) = (dot(rel, wl.e_u), dot(rel, wl.e_v));
-                if uu >= wl.bounds[0] && uu <= wl.bounds[1] && vv >= wl.bounds[2] && vv <= wl.bounds[3] && hit.is_none_or(|(_, f0)| fr < f0) {
+                if uu >= wl.bounds[0]
+                    && uu <= wl.bounds[1]
+                    && vv >= wl.bounds[2]
+                    && vv <= wl.bounds[3]
+                    && hit.is_none_or(|(_, f0)| fr < f0)
+                {
                     hit = Some((wi, fr));
                 }
             }
@@ -637,7 +699,16 @@ fn run_one(field: &FrozenField, cfg: &SprayConfig, walls: &[Wall], mut dr: Dropl
             let vn = dot(dr.v, wl.normal);
             let alpha = if speed > 0.0 { (-vn / speed).clamp(0.0, 1.0).asin() } else { 0.0 };
             let rel = sub(dr.x, wl.point);
-            impacts.push(Impact { wall: wi, u: dot(rel, wl.e_u), v: dot(rel, wl.e_v), mass: dr.mass(liq.rho), speed, alpha, d: dr.d, weight: dr.weight });
+            impacts.push(Impact {
+                wall: wi,
+                u: dot(rel, wl.e_u),
+                v: dot(rel, wl.e_v),
+                mass: dr.mass(liq.rho),
+                speed,
+                alpha,
+                d: dr.d,
+                weight: dr.weight,
+            });
             match wl.response {
                 WallResponse::Stick => {
                     dr.alive = false;
@@ -664,7 +735,9 @@ fn deposit(walls: &mut [Wall], impacts: Vec<Impact>) {
         let bin = wl.bin(im.u, im.v);
         let vol = match wl.erosion {
             ErosionModel::None => 0.0,
-            ErosionModel::Finnie { flow_stress, psi, k } => finnie_volume(im.mass, im.speed, im.alpha, flow_stress, psi, k),
+            ErosionModel::Finnie { flow_stress, psi, k } => {
+                finnie_volume(im.mass, im.speed, im.alpha, flow_stress, psi, k)
+            }
             ErosionModel::Oka(o) => o.volume(im.mass, im.speed, im.d, im.alpha),
         };
         wl.map.count[bin] += im.weight;
@@ -676,7 +749,8 @@ fn deposit(walls: &mut [Wall], impacts: Vec<Impact>) {
 /// Advances every parcel to `cfg.t_end` (parcels are independent) and accumulates the impact / erosion maps of the
 /// walls. Deterministic: the accumulation runs in parcel order.
 pub fn simulate(field: &FrozenField, cfg: &SprayConfig, droplets: Vec<Droplet>, mut walls: Vec<Wall>) -> SprayResult {
-    let outs: Vec<(Droplet, Vec<Impact>, Vec<(usize, f64)>)> = droplets.into_par_iter().map(|d| run_one(field, cfg, &walls, d)).collect();
+    let outs: Vec<(Droplet, Vec<Impact>, Vec<(usize, f64)>)> =
+        droplets.into_par_iter().map(|d| run_one(field, cfg, &walls, d)).collect();
     let nb = field.n[0] * field.n[1] * field.n[2];
     let mut vapor_mass = vec![0.0; nb];
     let mut evaporated = 0.0;
@@ -707,7 +781,15 @@ pub struct LocalGas {
 /// `lo` / `size` is the box the parcels live in (they escape through its faces unless a wall stops them); the
 /// walls and their maps carry over from step to step. Returns the evaporated mass [kg] (weights applied) and the
 /// number of wall impacts of the step. Dead parcels (`alive == false`) are skipped.
-pub fn advance_in_local_flow(env: &[LocalGas], cfg: &SprayConfig, dt: f64, lo: V3, size: V3, droplets: &mut [Droplet], walls: &mut [Wall]) -> (f64, usize) {
+pub fn advance_in_local_flow(
+    env: &[LocalGas],
+    cfg: &SprayConfig,
+    dt: f64,
+    lo: V3,
+    size: V3,
+    droplets: &mut [Droplet],
+    walls: &mut [Wall],
+) -> (f64, usize) {
     let mut c = *cfg;
     c.t_end = dt;
     c.dt_max = c.dt_max.min(dt);

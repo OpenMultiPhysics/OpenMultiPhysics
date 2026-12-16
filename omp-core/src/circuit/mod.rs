@@ -12,11 +12,13 @@ pub mod cells;
 pub mod control;
 pub mod defs;
 pub mod devices;
+pub mod docs;
 pub mod engine;
 pub mod linalg;
 pub mod link;
 pub mod logic;
 pub mod machines;
+pub mod params;
 pub mod piezo;
 pub mod semi;
 pub mod stdcells;
@@ -25,6 +27,8 @@ pub mod viz;
 pub mod waveform;
 
 pub use defs::{defs, is_circuit, notes};
+pub use docs::{channel_notes, specific_help};
+pub use link::validate;
 
 /// Result channel behind a circuit component's `Domain::Signal` output interface, for wired
 /// `ctl_*` control blocks (`SignalGraph`).

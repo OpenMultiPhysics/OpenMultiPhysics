@@ -453,10 +453,7 @@ impl SafetyRelay {
 
     pub fn reset(&mut self) {
         let disc = self.discrepancy_s;
-        *self = Self {
-            discrepancy_s: disc,
-            ..Self::default()
-        };
+        *self = Self { discrepancy_s: disc, ..Self::default() };
     }
 }
 
@@ -636,9 +633,7 @@ impl FunctionBlock {
             "F_TRIG" => Ok(Self::FTrig(FTrig::default())),
             "SR" => Ok(Self::Sr(Sr::default())),
             "RS" => Ok(Self::Rs(Rs::default())),
-            "SAFETYRELAY" | "SAFETY_RELAY" | "SF_ESTOP" => {
-                Ok(Self::SafetyRelay(SafetyRelay::default()))
-            }
+            "SAFETYRELAY" | "SAFETY_RELAY" | "SF_ESTOP" => Ok(Self::SafetyRelay(SafetyRelay::default())),
             "PID" | "DISCRETEPID" | "DISCRETE_PID" => Ok(Self::DiscretePid(DiscretePid::default())),
             "RAMP" => Ok(Self::Ramp(Ramp::default())),
             other => Err(format!("unknown IEC 61131-3 function block type '{other}'")),
@@ -681,8 +676,13 @@ impl FunctionBlock {
     /// Primary boolean/power output pin name used when embedded inline in a Ladder rung.
     pub fn ladder_out_pin(&self) -> &'static str {
         match self {
-            Self::Ton(_) | Self::Tof(_) | Self::Tp(_) | Self::Ctu(_) | Self::Ctd(_)
-            | Self::RTrig(_) | Self::FTrig(_) => "Q",
+            Self::Ton(_)
+            | Self::Tof(_)
+            | Self::Tp(_)
+            | Self::Ctu(_)
+            | Self::Ctd(_)
+            | Self::RTrig(_)
+            | Self::FTrig(_) => "Q",
             Self::Ctud(_) => "QU",
             Self::Sr(_) | Self::Rs(_) => "Q1",
             Self::SafetyRelay(_) => "SAFE_OK",

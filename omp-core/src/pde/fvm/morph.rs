@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use super::mesh::{add, cross, dot, norm, scale, sub, CellShape, Mesh, MeshBuilder, V3};
+use super::mesh::{CellShape, Mesh, MeshBuilder, V3, add, cross, dot, norm, scale, sub};
 
 /// Wendland's C² function φ(r/R) = (1 − r/R)⁴ (4 r/R + 1) for r < R, 0 beyond the support radius R.
 #[inline]
@@ -176,7 +176,14 @@ impl RbfMorph {
     /// `pts` with a subset of them as centres, adding the worst-interpolated point until the largest
     /// error is below `tol` [m] or `max_centres` centres are used. Returns the interpolant and the
     /// indices (into `pts`) of the selected centres.
-    pub fn fit_greedy(pts: &[V3], disp: &[V3], radius: f64, dim: usize, tol: f64, max_centres: usize) -> Result<(RbfMorph, Vec<usize>), String> {
+    pub fn fit_greedy(
+        pts: &[V3],
+        disp: &[V3],
+        radius: f64,
+        dim: usize,
+        tol: f64,
+        max_centres: usize,
+    ) -> Result<(RbfMorph, Vec<usize>), String> {
         let n = pts.len();
         if n != disp.len() {
             return Err("RBF: number of points and displacements differ".into());
@@ -192,11 +199,17 @@ impl RbfMorph {
                 sel.push(i);
             }
         };
-        let imax = (0..n).max_by(|&a, &b| norm(disp[a]).partial_cmp(&norm(disp[b])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        let imax = (0..n)
+            .max_by(|&a, &b| norm(disp[a]).partial_cmp(&norm(disp[b])).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0);
         push(imax, &mut sel);
         for d in 0..dim {
-            let lo = (0..n).min_by(|&a, &b| pts[a][d].partial_cmp(&pts[b][d]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
-            let hi = (0..n).max_by(|&a, &b| pts[a][d].partial_cmp(&pts[b][d]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+            let lo = (0..n)
+                .min_by(|&a, &b| pts[a][d].partial_cmp(&pts[b][d]).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(0);
+            let hi = (0..n)
+                .max_by(|&a, &b| pts[a][d].partial_cmp(&pts[b][d]).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(0);
             push(lo, &mut sel);
             push(hi, &mut sel);
         }
@@ -206,7 +219,11 @@ impl RbfMorph {
         // independent set explicitly: the first seed, the point farthest from it, the point farthest from
         // that line and, in 3D, the point farthest from that plane. Only the first `dim` coordinates count.
         let pd = |p: V3| -> V3 { if dim == 2 { [p[0], p[1], 0.0] } else { p } };
-        let farthest = |dist: &dyn Fn(V3) -> f64| (0..n).max_by(|&i, &j| dist(pd(pts[i])).partial_cmp(&dist(pd(pts[j]))).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+        let farthest = |dist: &dyn Fn(V3) -> f64| {
+            (0..n)
+                .max_by(|&i, &j| dist(pd(pts[i])).partial_cmp(&dist(pd(pts[j]))).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(0)
+        };
         let a = pd(pts[sel[0]]);
         let ib = farthest(&|p| norm(sub(p, a)));
         push(ib, &mut sel);
@@ -285,7 +302,8 @@ impl RbfMorph {
 
 /// Mesh nodes on the boundary faces, sorted.
 pub fn boundary_nodes(mesh: &Mesh) -> Vec<usize> {
-    let mut v: Vec<usize> = (mesh.n_internal..mesh.n_faces()).flat_map(|f| mesh.face_nodes[f].iter().copied()).collect();
+    let mut v: Vec<usize> =
+        (mesh.n_internal..mesh.n_faces()).flat_map(|f| mesh.face_nodes[f].iter().copied()).collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -310,7 +328,14 @@ pub fn patch_nodes(mesh: &Mesh, names: &[&str]) -> Vec<usize> {
 /// node of the mesh is held fixed), the interior follows the RBF interpolant. With `greedy_tol`
 /// the centres are reduced greedily to that error [m] (at most `max_centres`). Returns the moved
 /// points and the interpolant.
-pub fn morph_points(mesh: &Mesh, nodes: &[usize], disp: &[V3], radius: f64, greedy_tol: Option<f64>, max_centres: usize) -> Result<(Vec<V3>, RbfMorph), String> {
+pub fn morph_points(
+    mesh: &Mesh,
+    nodes: &[usize],
+    disp: &[V3],
+    radius: f64,
+    greedy_tol: Option<f64>,
+    max_centres: usize,
+) -> Result<(Vec<V3>, RbfMorph), String> {
     if nodes.len() != disp.len() {
         return Err("morph: number of nodes and displacements differ".into());
     }
@@ -358,7 +383,10 @@ pub struct MeshQuality {
 impl MeshQuality {
     /// No inverted cell, volume ratios within [1/r, r], non-orthogonality below `max_deg`.
     pub fn acceptable(&self, r: f64, max_deg: f64) -> bool {
-        self.inverted == 0 && self.min_volume_ratio > 1.0 / r && self.max_volume_ratio < r && self.max_nonorth_deg < max_deg
+        self.inverted == 0
+            && self.min_volume_ratio > 1.0 / r
+            && self.max_volume_ratio < r
+            && self.max_nonorth_deg < max_deg
     }
 }
 
@@ -438,7 +466,8 @@ fn signed_cells(mesh: &Mesh, pts: &[V3]) -> (Vec<f64>, Vec<V3>) {
             cw[nb] = add(cw[nb], scale(pc, pv));
         }
     }
-    let cen: Vec<V3> = (0..nc).map(|c| if vol[c].abs() > 1e-300 { scale(cw[c], 1.0 / vol[c]) } else { c0[c] }).collect();
+    let cen: Vec<V3> =
+        (0..nc).map(|c| if vol[c].abs() > 1e-300 { scale(cw[c], 1.0 / vol[c]) } else { c0[c] }).collect();
     (vol, cen)
 }
 
@@ -446,7 +475,8 @@ fn signed_cells(mesh: &Mesh, pts: &[V3]) -> (Vec<f64>, Vec<V3>) {
 pub fn quality(mesh: &Mesh, pts: &[V3]) -> MeshQuality {
     let (v0, _) = signed_cells(mesh, &mesh.points);
     let (v1, cen) = signed_cells(mesh, pts);
-    let mut q = MeshQuality { inverted: 0, min_volume_ratio: f64::INFINITY, max_volume_ratio: 0.0, max_nonorth_deg: 0.0 };
+    let mut q =
+        MeshQuality { inverted: 0, min_volume_ratio: f64::INFINITY, max_volume_ratio: 0.0, max_nonorth_deg: 0.0 };
     for c in 0..mesh.n_cells() {
         let r = v1[c] / v0[c].abs().max(1e-300) * v0[c].signum();
         if !(r > 1e-12) {
@@ -526,7 +556,12 @@ pub fn rebuild(mesh: &Mesh, pts: &[V3]) -> Result<(Mesh, Vec<usize>), String> {
     let to_old = m
         .points
         .iter()
-        .map(|&p| by_point.get(&key(p)).copied().ok_or_else(|| "rebuild: a point of the rebuilt mesh is not one of the moved points".to_string()))
+        .map(|&p| {
+            by_point
+                .get(&key(p))
+                .copied()
+                .ok_or_else(|| "rebuild: a point of the rebuilt mesh is not one of the moved points".to_string())
+        })
         .collect::<Result<Vec<usize>, String>>()?;
     // face correspondence by node set
     let mut old: HashMap<Vec<usize>, usize> = HashMap::new();
@@ -539,7 +574,10 @@ pub fn rebuild(mesh: &Mesh, pts: &[V3]) -> Result<(Mesh, Vec<usize>), String> {
     for f in 0..m.n_faces() {
         let mut k: Vec<usize> = m.face_nodes[f].iter().map(|&i| to_old[i]).collect();
         k.sort_unstable();
-        map.push(*old.get(&k).ok_or_else(|| format!("rebuild: face {f} (nodes {k:?}) has no counterpart in the original mesh"))?);
+        map.push(
+            *old.get(&k)
+                .ok_or_else(|| format!("rebuild: face {f} (nodes {k:?}) has no counterpart in the original mesh"))?,
+        );
     }
     Ok((m, map))
 }
@@ -578,7 +616,8 @@ pub fn morph_gradient(mesh: &Mesh, radius: f64, dj_dx: &[V3]) -> Result<Vec<(usi
     for &i in &bn {
         is_b[i] = true;
     }
-    let mut out: Vec<(usize, V3)> = bn.iter().map(|&i| (i, [dj_dx[i][0], dj_dx[i][1], if dim == 3 { dj_dx[i][2] } else { 0.0 }])).collect();
+    let mut out: Vec<(usize, V3)> =
+        bn.iter().map(|&i| (i, [dj_dx[i][0], dj_dx[i][1], if dim == 3 { dj_dx[i][2] } else { 0.0 }])).collect();
     let r2 = radius * radius;
     for comp in 0..dim {
         let mut r = vec![0.0; n];

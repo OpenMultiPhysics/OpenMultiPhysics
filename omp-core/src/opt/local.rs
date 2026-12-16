@@ -15,13 +15,7 @@ pub struct LocalOptResult {
 fn clamp_vec(x: &[f64], lo: &[f64], hi: &[f64]) -> Vec<f64> {
     x.iter()
         .enumerate()
-        .map(|(i, &v)| {
-            if v.is_finite() {
-                v.clamp(lo[i], hi[i])
-            } else {
-                0.5 * (lo[i] + hi[i])
-            }
-        })
+        .map(|(i, &v)| if v.is_finite() { v.clamp(lo[i], hi[i]) } else { 0.5 * (lo[i] + hi[i]) })
         .collect()
 }
 
@@ -41,11 +35,7 @@ pub fn nelder_mead_box(
     let d = x0.len();
     if d == 0 {
         let f = eval(x0);
-        return LocalOptResult {
-            x: Vec::new(),
-            f,
-            evals: 1,
-        };
+        return LocalOptResult { x: Vec::new(), f, evals: 1 };
     }
 
     let mut simplex: Vec<Vec<f64>> = Vec::with_capacity(d + 1);
@@ -55,11 +45,7 @@ pub fn nelder_mead_box(
         let mut p = base.clone();
         let span = (hi[j] - lo[j]).max(1e-12);
         let step = 0.08 * span;
-        p[j] = if p[j] + step <= hi[j] {
-            p[j] + step
-        } else {
-            (p[j] - step).max(lo[j])
-        };
+        p[j] = if p[j] + step <= hi[j] { p[j] + step } else { (p[j] - step).max(lo[j]) };
         simplex.push(p);
     }
 
@@ -75,11 +61,7 @@ pub fn nelder_mead_box(
     }
     simplex.truncate(fvals.len());
     if fvals.is_empty() {
-        return LocalOptResult {
-            x: base,
-            f: f64::INFINITY,
-            evals: 0,
-        };
+        return LocalOptResult { x: base, f: f64::INFINITY, evals: 0 };
     }
 
     let n_v = simplex.len();
@@ -122,9 +104,7 @@ pub fn nelder_mead_box(
 
         // Reflection
         let xr = clamp_vec(
-            &(0..d)
-                .map(|j| centroid[j] + alpha * (centroid[j] - simplex[worst][j]))
-                .collect::<Vec<_>>(),
+            &(0..d).map(|j| centroid[j] + alpha * (centroid[j] - simplex[worst][j])).collect::<Vec<_>>(),
             lo,
             hi,
         );
@@ -142,13 +122,8 @@ pub fn nelder_mead_box(
 
         if fr < fvals[best] {
             if evals < max_evals {
-                let xe = clamp_vec(
-                    &(0..d)
-                        .map(|j| centroid[j] + gamma * (xr[j] - centroid[j]))
-                        .collect::<Vec<_>>(),
-                    lo,
-                    hi,
-                );
+                let xe =
+                    clamp_vec(&(0..d).map(|j| centroid[j] + gamma * (xr[j] - centroid[j])).collect::<Vec<_>>(), lo, hi);
                 let fe = {
                     let v = eval(&xe);
                     evals += 1;
@@ -168,18 +143,10 @@ pub fn nelder_mead_box(
         // Contraction
         if evals < max_evals {
             let xc = if fr < fvals[worst] {
-                clamp_vec(
-                    &(0..d)
-                        .map(|j| centroid[j] + rho * (xr[j] - centroid[j]))
-                        .collect::<Vec<_>>(),
-                    lo,
-                    hi,
-                )
+                clamp_vec(&(0..d).map(|j| centroid[j] + rho * (xr[j] - centroid[j])).collect::<Vec<_>>(), lo, hi)
             } else {
                 clamp_vec(
-                    &(0..d)
-                        .map(|j| centroid[j] + rho * (simplex[worst][j] - centroid[j]))
-                        .collect::<Vec<_>>(),
+                    &(0..d).map(|j| centroid[j] + rho * (simplex[worst][j] - centroid[j])).collect::<Vec<_>>(),
                     lo,
                     hi,
                 )
@@ -213,11 +180,7 @@ pub fn nelder_mead_box(
 
     order.sort_by(|&a, &b| fvals[a].total_cmp(&fvals[b]));
     let best = order[0];
-    LocalOptResult {
-        x: simplex[best].clone(),
-        f: fvals[best],
-        evals,
-    }
+    LocalOptResult { x: simplex[best].clone(), f: fvals[best], evals }
 }
 
 struct KktSolution {
@@ -228,12 +191,7 @@ struct KktSolution {
     scale: f64,
 }
 
-fn fit_quadratic_kkt(
-    y: &[Vec<f64>],
-    f_vals: &[f64],
-    kopt: usize,
-    h_prev: &Mat<f64>,
-) -> Result<KktSolution, ()> {
+fn fit_quadratic_kkt(y: &[Vec<f64>], f_vals: &[f64], kopt: usize, h_prev: &Mat<f64>) -> Result<KktSolution, ()> {
     let m = y.len();
     let d = y[0].len();
     let xk = &y[kopt];
@@ -258,10 +216,7 @@ fn fit_quadratic_kkt(
 
     let scale = max_norm.max(1e-12);
     let inv_scale = 1.0 / scale;
-    let s_hat: Vec<Vec<f64>> = s_vecs
-        .iter()
-        .map(|sv| sv.iter().map(|&v| v * inv_scale).collect())
-        .collect();
+    let s_hat: Vec<Vec<f64>> = s_vecs.iter().map(|sv| sv.iter().map(|&v| v * inv_scale).collect()).collect();
 
     let dim_kkt = m + 1 + d;
     let mut w_scaled = Mat::<f64>::zeros(dim_kkt, dim_kkt);
@@ -372,9 +327,7 @@ fn fit_quadratic_kkt(
 
     // Unscale g by 1/scale and dH by 1/scale^2 (using normalized s_hat).
     let inv_scale2 = inv_scale * inv_scale;
-    let g: Vec<f64> = (0..d)
-        .map(|c| sol[m + 1 + c] * inv_scale)
-        .collect();
+    let g: Vec<f64> = (0..d).map(|c| sol[m + 1 + c] * inv_scale).collect();
     if g.iter().any(|v| !v.is_finite()) {
         return Err(());
     }
@@ -399,13 +352,7 @@ fn fit_quadratic_kkt(
         }
     }
 
-    Ok(KktSolution {
-        g,
-        h_new,
-        w_inv,
-        s_hat,
-        scale,
-    })
+    Ok(KktSolution { g, h_new, w_inv, s_hat, scale })
 }
 
 fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
@@ -447,9 +394,7 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
         }
         let mut free = vec![true; d];
         for i in 0..d {
-            if (s[i] <= lo_s[i] + 1e-14 && r_grad[i] >= 0.0)
-                || (s[i] >= hi_s[i] - 1e-14 && r_grad[i] <= 0.0)
-            {
+            if (s[i] <= lo_s[i] + 1e-14 && r_grad[i] >= 0.0) || (s[i] >= hi_s[i] - 1e-14 && r_grad[i] <= 0.0) {
                 free[i] = false;
                 r_grad[i] = 0.0;
             }
@@ -479,11 +424,7 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
             let diff_ball = ss - delta * delta;
             let disc = sp * sp - pp * diff_ball;
             if diff_ball >= 0.0 {
-                alpha_ball = if sp >= 0.0 || disc < 0.0 {
-                    0.0
-                } else {
-                    ((-sp + disc.sqrt()) / pp).max(0.0)
-                };
+                alpha_ball = if sp >= 0.0 || disc < 0.0 { 0.0 } else { ((-sp + disc.sqrt()) / pp).max(0.0) };
             } else if disc >= 0.0 {
                 alpha_ball = ((-sp + disc.sqrt()) / pp).max(0.0);
             }
@@ -497,22 +438,13 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
             }
         }
         let alpha_max = alpha_ball.min(alpha_box).max(0.0);
-        let alpha_opt = if php > 1e-16 * pp {
-            alpha_max.min((-gp / php).max(0.0))
-        } else {
-            alpha_max
-        };
+        let alpha_opt = if php > 1e-16 * pp { alpha_max.min((-gp / php).max(0.0)) } else { alpha_max };
 
-        let s_new: Vec<f64> = (0..d)
-            .map(|i| (s[i] + alpha_opt * p[i]).clamp(lo_s[i], hi_s[i]))
-            .collect();
+        let s_new: Vec<f64> = (0..d).map(|i| (s[i] + alpha_opt * p[i]).clamp(lo_s[i], hi_s[i])).collect();
         if s_new.iter().any(|v| !v.is_finite()) {
             break;
         }
-        let diff_norm = (0..d)
-            .map(|i| (s_new[i] - s[i]).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        let diff_norm = (0..d).map(|i| (s_new[i] - s[i]).powi(2)).sum::<f64>().sqrt();
         s = s_new;
         if !diff_norm.is_finite() {
             break;
@@ -521,9 +453,7 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
             // Slide along trust-region sphere tangent if Cauchy direction pointed outward at ball boundary
             if ss > 1e-30 && ss >= (1.0 - 1e-12) * delta * delta && sp > 0.0 {
                 let coeff = sp / ss;
-                let mut p_tan: Vec<f64> = (0..d)
-                    .map(|i| if free[i] { p[i] - coeff * s[i] } else { 0.0 })
-                    .collect();
+                let mut p_tan: Vec<f64> = (0..d).map(|i| if free[i] { p[i] - coeff * s[i] } else { 0.0 }).collect();
                 let pt_norm = norm2_sq(&p_tan).sqrt();
                 if pt_norm.is_finite() && pt_norm > 1e-12 {
                     for v in &mut p_tan {
@@ -534,9 +464,8 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
                     let mut best_q = q_cur;
                     for &frac in &[0.5, 0.25, 0.1, 0.02] {
                         let step = frac * delta;
-                        let mut cand: Vec<f64> = (0..d)
-                            .map(|i| (s[i] + step * p_tan[i]).clamp(lo_s[i], hi_s[i]))
-                            .collect();
+                        let mut cand: Vec<f64> =
+                            (0..d).map(|i| (s[i] + step * p_tan[i]).clamp(lo_s[i], hi_s[i])).collect();
                         let cn = norm2_sq(&cand).sqrt();
                         if cn > delta && cn > 1e-30 {
                             let scale = delta / cn;
@@ -597,11 +526,7 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
                         let diff_ball = norm2_sq(&s) - delta * delta;
                         let disc = sd * sd - dd * diff_ball;
                         let a_ball = if diff_ball >= 0.0 {
-                            if sd >= 0.0 || disc < 0.0 {
-                                0.0
-                            } else {
-                                ((-sd + disc.sqrt()) / dd).max(0.0)
-                            }
+                            if sd >= 0.0 || disc < 0.0 { 0.0 } else { ((-sd + disc.sqrt()) / dd).max(0.0) }
                         } else if disc >= 0.0 {
                             ((-sd + disc.sqrt()) / dd).max(0.0)
                         } else {
@@ -612,12 +537,9 @@ fn trsbox(xk: &[f64], g: &[f64], h: &Mat<f64>, delta: f64) -> (Vec<f64>, f64) {
                     a_max = a_max.max(0.0);
                     let mut s_cand = s.clone();
                     for (r, &idx_v) in f_idx.iter().enumerate() {
-                        s_cand[idx_v] =
-                            (s[idx_v] + a_max * dn_col[(r, 0)]).clamp(lo_s[idx_v], hi_s[idx_v]);
+                        s_cand[idx_v] = (s[idx_v] + a_max * dn_col[(r, 0)]).clamp(lo_s[idx_v], hi_s[idx_v]);
                     }
-                    if s_cand.iter().all(|v| v.is_finite())
-                        && norm2_sq(&s_cand).sqrt() <= delta + 1e-12
-                    {
+                    if s_cand.iter().all(|v| v.is_finite()) && norm2_sq(&s_cand).sqrt() <= delta + 1e-12 {
                         let qc = eval_q(&s_cand);
                         let qs = eval_q(&s);
                         if qc.is_finite() && qs.is_finite() && qc < qs {
@@ -638,10 +560,7 @@ fn build_poised_points(center: &[f64], step: f64) -> Vec<Vec<f64>> {
     let d = center.len();
     let npt = 2 * d + 1;
     let step = step.clamp(1e-6, 0.25);
-    let base: Vec<f64> = center
-        .iter()
-        .map(|&v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 })
-        .collect();
+    let base: Vec<f64> = center.iter().map(|&v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }).collect();
 
     let mut y = Vec::with_capacity(npt);
     y.push(base.clone());
@@ -673,13 +592,7 @@ fn build_poised_points(center: &[f64], step: f64) -> Vec<Vec<f64>> {
     y
 }
 
-fn altmov_step(
-    y: &[Vec<f64>],
-    kopt: usize,
-    far: usize,
-    adelt: f64,
-    kkt: &KktSolution,
-) -> Option<Vec<f64>> {
+fn altmov_step(y: &[Vec<f64>], kopt: usize, far: usize, adelt: f64, kkt: &KktSolution) -> Option<Vec<f64>> {
     let m = y.len();
     let d = y[0].len();
     if !adelt.is_finite() || adelt <= 0.0 {
@@ -687,9 +600,7 @@ fn altmov_step(
     }
     let inv_scale = 1.0 / kkt.scale;
     let inv_scale2 = inv_scale * inv_scale;
-    let g_l: Vec<f64> = (0..d)
-        .map(|c| kkt.w_inv[(m + 1 + c, far)] * inv_scale)
-        .collect();
+    let g_l: Vec<f64> = (0..d).map(|c| kkt.w_inv[(m + 1 + c, far)] * inv_scale).collect();
     if g_l.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -831,11 +742,7 @@ pub fn bobyqa(
     let d = x0.len();
     if d == 0 {
         let f = eval(x0);
-        return LocalOptResult {
-            x: Vec::new(),
-            f,
-            evals: 1,
-        };
+        return LocalOptResult { x: Vec::new(), f, evals: 1 };
     }
     let npt = 2 * d + 1;
     if max_evals <= npt + 2 {
@@ -847,22 +754,12 @@ pub fn bobyqa(
         if u.len() != d || u.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let phys: Vec<f64> = (0..d)
-            .map(|i| (lo[i] + u[i].clamp(0.0, 1.0) * span[i]).clamp(lo[i], hi[i]))
-            .collect();
-        if phys.iter().all(|v| v.is_finite()) {
-            Some(phys)
-        } else {
-            None
-        }
+        let phys: Vec<f64> = (0..d).map(|i| (lo[i] + u[i].clamp(0.0, 1.0) * span[i]).clamp(lo[i], hi[i])).collect();
+        if phys.iter().all(|v| v.is_finite()) { Some(phys) } else { None }
     };
     let u0: Vec<f64> = (0..d)
         .map(|i| {
-            let x_clamped = if x0[i].is_finite() {
-                x0[i].clamp(lo[i], hi[i])
-            } else {
-                0.5 * (lo[i] + hi[i])
-            };
+            let x_clamped = if x0[i].is_finite() { x0[i].clamp(lo[i], hi[i]) } else { 0.5 * (lo[i] + hi[i]) };
             ((x_clamped - lo[i]) / span[i]).clamp(0.0, 1.0)
         })
         .collect();
@@ -883,9 +780,7 @@ pub fn bobyqa(
         f_vals.push(fv);
     }
 
-    let mut kopt = (0..npt)
-        .min_by(|&a, &b| f_vals[a].total_cmp(&f_vals[b]))
-        .unwrap_or(0);
+    let mut kopt = (0..npt).min_by(|&a, &b| f_vals[a].total_cmp(&f_vals[b])).unwrap_or(0);
     let mut h_mat = Mat::<f64>::zeros(d, d);
     let mut delta = rho;
     let mut repairs_at_rho = 0usize;
@@ -911,9 +806,8 @@ pub fn bobyqa(
                 break;
             }
             if pt.len() == d && pt.iter().all(|v| v.is_finite()) {
-                let phys: Vec<f64> = (0..d)
-                    .map(|i| (lo[i] + pt[i].clamp(0.0, 1.0) * span[i]).clamp(lo[i], hi[i]))
-                    .collect();
+                let phys: Vec<f64> =
+                    (0..d).map(|i| (lo[i] + pt[i].clamp(0.0, 1.0) * span[i]).clamp(lo[i], hi[i])).collect();
                 if phys.iter().all(|v| v.is_finite()) {
                     let fv = eval(&phys);
                     *evals += 1;
@@ -922,9 +816,7 @@ pub fn bobyqa(
                 }
             }
         }
-        *kopt = (0..new_f.len())
-            .min_by(|&a, &b| new_f[a].total_cmp(&new_f[b]))
-            .unwrap_or(0);
+        *kopt = (0..new_f.len()).min_by(|&a, &b| new_f[a].total_cmp(&new_f[b])).unwrap_or(0);
         *y = new_y;
         *f_vals = new_f;
         *h_mat = Mat::<f64>::zeros(d, d);
@@ -988,9 +880,7 @@ pub fn bobyqa(
         let mut need_rho_check = snorm < 0.5 * rho;
 
         if !need_rho_check {
-            let u_new: Vec<f64> = (0..d)
-                .map(|i| (y[kopt][i] + s[i]).clamp(0.0, 1.0))
-                .collect();
+            let u_new: Vec<f64> = (0..d).map(|i| (y[kopt][i] + s[i]).clamp(0.0, 1.0)).collect();
             let Some(f_new) = ({
                 if u_new.iter().all(|v| v.is_finite()) {
                     to_phys(&u_new).map(|phys| {
@@ -1196,14 +1086,7 @@ pub fn bobyqa(
         }
     }
 
-    let x_best = to_phys(&y[kopt]).unwrap_or_else(|| {
-        (0..d)
-            .map(|i| (lo[i] + u0[i] * span[i]).clamp(lo[i], hi[i]))
-            .collect()
-    });
-    LocalOptResult {
-        x: x_best,
-        f: f_vals[kopt],
-        evals,
-    }
+    let x_best =
+        to_phys(&y[kopt]).unwrap_or_else(|| (0..d).map(|i| (lo[i] + u0[i] * span[i]).clamp(lo[i], hi[i])).collect());
+    LocalOptResult { x: x_best, f: f_vals[kopt], evals }
 }

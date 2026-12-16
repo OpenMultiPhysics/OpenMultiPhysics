@@ -37,29 +37,41 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
+#[cfg(not(feature = "cad-solidcraft"))]
+use crate::geom::solidcraft_bridge::SolidCraftHost;
 use omp_cad::{
-    AssemblyAsset, CadFeatureKind, CadPart, ConnectionPort, PartEvalCache, PartInstance,
-    PhysicsRole, PlcIoProfile, PortKind, SimReadyMetadata, Transform3D, compute_mass_props,
-    evaluate_part, material_density_kg_m3,
+    AssemblyAsset, CadFeatureKind, CadPart, ConnectionPort, PartEvalCache, PartInstance, PhysicsRole, PlcIoProfile,
+    PortKind, SimReadyMetadata, Transform3D, compute_mass_props, evaluate_part, material_density_kg_m3,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "cad-solidcraft")]
 use serde_json::json;
+#[cfg(feature = "cad-solidcraft")]
 use solidcraft_embed::{M_TO_MM, SolidCraftHost};
 
+#[cfg(not(feature = "cad-solidcraft"))]
+const M_TO_MM: f64 = 1.0e3;
+
+#[cfg(not(feature = "cad-solidcraft"))]
+const CAD_DISABLED_ERR: &str =
+    "SolidCraft CAD kernel is not enabled in this headless build (enable feature `cad-solidcraft`)";
+
 use super::{SurfaceMeshPreview, TopologySnapshot, VolumeField3D};
-use crate::fe::geom::{V2, V3};
+#[cfg(feature = "cad-solidcraft")]
+use crate::fe::geom::V2;
+use crate::fe::geom::V3;
 use crate::geom::cad_bridge::evaluate_assembly_for_case;
 use crate::geom::eval::{case_env, eval_asset};
+#[cfg(feature = "cad-solidcraft")]
+use crate::geom::export_implicit::simplify_contour_rdp;
 use crate::geom::export_implicit::{
-    Contour2D, SurfaceMesh3D, compute_smooth_vertex_normals, export_vtu_scalar_field,
-    extrude_contours_2d_to_mesh, mesh_to_implicit_3d, mesh_to_sdf_grid_3d, simplify_contour_rdp,
+    Contour2D, SurfaceMesh3D, compute_smooth_vertex_normals, export_vtu_scalar_field, extrude_contours_2d_to_mesh,
+    mesh_to_implicit_3d, mesh_to_sdf_grid_3d,
 };
-use crate::geom::implicit::{
-    DomainRole, GearboxHousingParams, Implicit3D, ImplicitRegion3D, MultiRegionImplicit3D,
-};
-use crate::geom::solidcraft_bridge::{
-    evaluate_solidcraft_assembly_for_case, host_to_assembly_asset,
-};
+use crate::geom::implicit::{DomainRole, GearboxHousingParams, Implicit3D, ImplicitRegion3D, MultiRegionImplicit3D};
+use crate::geom::solidcraft_bridge::evaluate_solidcraft_assembly_for_case;
+#[cfg(feature = "cad-solidcraft")]
+use crate::geom::solidcraft_bridge::host_to_assembly_asset;
 use crate::geom::{GeomInterfaceDef, GeomSelector};
 use crate::model::Project;
 
@@ -185,11 +197,7 @@ fn mesh_bbox_3d(verts: &[V3]) -> Option<[V3; 2]> {
             hi[k] = hi[k].max(p[k]);
         }
     }
-    if lo[0].is_finite() {
-        Some([lo, hi])
-    } else {
-        None
-    }
+    if lo[0].is_finite() { Some([lo, hi]) } else { None }
 }
 
 fn mesh_signed_volume(verts: &[V3], tris: &[[u32; 3]]) -> f64 {
@@ -202,20 +210,13 @@ fn mesh_signed_volume(verts: &[V3], tris: &[[u32; 3]]) -> f64 {
         let a = verts[i0];
         let b = verts[i1];
         let c = verts[i2];
-        let cr = [
-            b[1] * c[2] - b[2] * c[1],
-            b[2] * c[0] - b[0] * c[2],
-            b[0] * c[1] - b[1] * c[0],
-        ];
+        let cr = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
         s += a[0] * cr[0] + a[1] * cr[1] + a[2] * cr[2];
     }
     s / 6.0
 }
 
-fn resolve_cad_source<'a>(
-    project: &'a Project,
-    assembly_or_geom_id: &str,
-) -> Result<ResolvedCadSource<'a>, String> {
+fn resolve_cad_source<'a>(project: &'a Project, assembly_or_geom_id: &str) -> Result<ResolvedCadSource<'a>, String> {
     let query = assembly_or_geom_id.trim();
 
     // 1. Search `project.assemblies` by name, part id, or instance id (or pick first when empty).
@@ -243,22 +244,14 @@ fn resolve_cad_source<'a>(
                 if solid.verts.is_empty() || solid.tris.is_empty() {
                     continue;
                 }
-                let world_verts: Vec<V3> = solid
-                    .verts
-                    .iter()
-                    .map(|&v| inst.transform.transform_point(v))
-                    .collect();
+                let world_verts: Vec<V3> = solid.verts.iter().map(|&v| inst.transform.transform_point(v)).collect();
                 let vol = if inst.local_mass_props.volume.is_finite() && inst.local_mass_props.volume.abs() > 0.0 {
                     inst.local_mass_props.volume.abs()
                 } else {
                     mesh_signed_volume(&world_verts, &solid.tris).abs()
                 };
                 parts.push(EvaluatedCadPartMesh {
-                    name: if inst.name.is_empty() {
-                        inst.instance_id.clone()
-                    } else {
-                        inst.name.clone()
-                    },
+                    name: if inst.name.is_empty() { inst.instance_id.clone() } else { inst.name.clone() },
                     verts: world_verts,
                     tris: solid.tris.clone(),
                     volume_m3: vol,
@@ -277,31 +270,20 @@ fn resolve_cad_source<'a>(
                 } else {
                     mesh_signed_volume(&pm.verts, &pm.tris).abs()
                 };
-                parts.push(EvaluatedCadPartMesh {
-                    name: k,
-                    verts: pm.verts,
-                    tris: pm.tris,
-                    volume_m3: vol,
-                });
+                parts.push(EvaluatedCadPartMesh { name: k, verts: pm.verts, tris: pm.tris, volume_m3: vol });
             }
         }
         if parts.is_empty() {
             return Err(format!("CAD assembly '{}' evaluated to zero triangle meshes", asm.name));
         }
-        return Ok(ResolvedCadSource {
-            label: asm.name.clone(),
-            parts,
-            interfaces: &[],
-        });
+        return Ok(ResolvedCadSource { label: asm.name.clone(), parts, interfaces: &[] });
     }
 
     // 2. Search `project.geometries` by numeric ID or name (or pick first when empty).
     let matched_geom = if query.is_empty() {
         project.geometries.first()
     } else {
-        project.geometries.iter().find(|g| {
-            g.name.eq_ignore_ascii_case(query) || g.id.to_string() == query
-        })
+        project.geometries.iter().find(|g| g.name.eq_ignore_ascii_case(query) || g.id.to_string() == query)
     };
 
     if let Some(geom) = matched_geom {
@@ -330,9 +312,7 @@ fn resolve_cad_source<'a>(
     if query.is_empty() {
         Err("project contains no CAD assemblies or geometry assets".to_string())
     } else {
-        Err(format!(
-            "no CAD assembly or geometry asset matching '{query}' found in project"
-        ))
+        Err(format!("no CAD assembly or geometry asset matching '{query}' found in project"))
     }
 }
 
@@ -349,12 +329,7 @@ fn point_in_tri_xy(px: f64, py: f64, a: V3, b: V3, c: V3) -> bool {
 /// Evaluates whether each `(ix, iy)` cell center lies inside `part` on its XY mid-plane slice
 /// (`z_mid = 0.5 * (zmin + zmax)`), using BVH-accelerated [`mesh_to_sdf_grid_3d`] for 3D solids
 /// and direct 2D XY triangle containment for planar 2D meshes.
-fn sample_part_xy_mask(
-    part: &EvaluatedCadPartMesh,
-    bbox_2d: ([f64; 2], [f64; 2]),
-    nx: usize,
-    ny: usize,
-) -> Vec<bool> {
+fn sample_part_xy_mask(part: &EvaluatedCadPartMesh, bbox_2d: ([f64; 2], [f64; 2]), nx: usize, ny: usize) -> Vec<bool> {
     let mut inside = vec![false; nx * ny];
     let Some([pmin, pmax]) = mesh_bbox_3d(&part.verts) else {
         return inside;
@@ -409,10 +384,8 @@ fn sample_part_xy_mask(
             }
         }
     } else {
-        let sample_bbox = [
-            [bbox_2d.0[0], bbox_2d.0[1], z_mid - dz_half],
-            [bbox_2d.1[0], bbox_2d.1[1], z_mid + dz_half],
-        ];
+        let sample_bbox =
+            [[bbox_2d.0[0], bbox_2d.0[1], z_mid - dz_half], [bbox_2d.1[0], bbox_2d.1[1], z_mid + dz_half]];
         let imp = mesh_to_implicit_3d(&part.verts, &part.tris, sample_bbox, [nx.max(3), ny.max(3), 3]);
         for ix in 0..nx {
             let cx = bbox_2d.0[0] + (ix as f64 + 0.5) * dx;
@@ -427,14 +400,7 @@ fn sample_part_xy_mask(
     inside
 }
 
-fn selector_matches_cell_2d(
-    sel: &GeomSelector,
-    cx: f64,
-    cy: f64,
-    z_mid: f64,
-    dx: f64,
-    dy: f64,
-) -> bool {
+fn selector_matches_cell_2d(sel: &GeomSelector, cx: f64, cy: f64, z_mid: f64, dx: f64, dy: f64) -> bool {
     let cell_r = 0.75 * dx.hypot(dy);
     match sel {
         GeomSelector::Box { min, max } => {
@@ -452,21 +418,15 @@ fn selector_matches_cell_2d(
             if len < 1e-12 {
                 return false;
             }
-            let d = ((cx - point[0]) * normal[0]
-                + (cy - point[1]) * normal[1]
-                + (z_mid - point[2]) * normal[2])
-                .abs()
+            let d = ((cx - point[0]) * normal[0] + (cy - point[1]) * normal[1] + (z_mid - point[2]) * normal[2]).abs()
                 / len;
             d <= tol.abs().max(cell_r)
         }
-        GeomSelector::Nearest { point } => {
-            (cx - point[0]).powi(2) + (cy - point[1]).powi(2) <= (1.5 * cell_r).powi(2)
-        }
+        GeomSelector::Nearest { point } => (cx - point[0]).powi(2) + (cy - point[1]).powi(2) <= (1.5 * cell_r).powi(2),
         GeomSelector::Paint { pts, radius } => {
             let r = radius.abs().max(cell_r);
             let r2 = r * r;
-            pts.iter()
-                .any(|p| (cx - p[0]).powi(2) + (cy - p[1]).powi(2) <= r2)
+            pts.iter().any(|p| (cx - p[0]).powi(2) + (cy - p[1]).powi(2) <= r2)
         }
         _ => false,
     }
@@ -508,10 +468,7 @@ pub fn cad_assembly_to_domain_2d(
         }
     }
     if !lo[0].is_finite() || (hi[0] - lo[0]) <= 1e-12 || (hi[1] - lo[1]) <= 1e-12 {
-        return Err(format!(
-            "CAD source '{}' has degenerate XY bounding box",
-            source.label
-        ));
+        return Err(format!("CAD source '{}' has degenerate XY bounding box", source.label));
     }
     let bbox = ([lo[0], lo[1]], [hi[0], hi[1]]);
     let dx = (bbox.1[0] - bbox.0[0]) / nx as f64;
@@ -583,10 +540,7 @@ pub fn cad_assembly_to_domain_2d(
             let cx = bbox.0[0] + (ix as f64 + 0.5) * dx;
             for iy in 0..ny {
                 let cy = bbox.0[1] + (iy as f64 + 0.5) * dy;
-                let hit = iface
-                    .selectors
-                    .iter()
-                    .any(|s| selector_matches_cell_2d(s, cx, cy, z_mid, dx, dy));
+                let hit = iface.selectors.iter().any(|s| selector_matches_cell_2d(s, cx, cy, z_mid, dx, dy));
                 if !hit {
                     continue;
                 }
@@ -631,9 +585,7 @@ pub fn cad_assembly_to_domain_2d(
     }
     if load_cells.is_empty() {
         'outer_r: for ix in (0..nx).rev() {
-            let col_solid: Vec<usize> = (0..ny)
-                .filter(|&iy| passive[ix * ny + iy] != Some(false))
-                .collect();
+            let col_solid: Vec<usize> = (0..ny).filter(|&iy| passive[ix * ny + iy] != Some(false)).collect();
             if !col_solid.is_empty() {
                 let mid = col_solid[col_solid.len() / 2];
                 load_cells.push((ix, mid));
@@ -666,16 +618,7 @@ pub fn cad_assembly_to_domain_2d(
         load_cells.len(),
     );
 
-    Ok(CadDomainMask2D {
-        bbox,
-        nx,
-        ny,
-        passive,
-        fixed_cells,
-        load_cells,
-        solid_frac,
-        summary,
-    })
+    Ok(CadDomainMask2D { bbox, nx, ny, passive, fixed_cells, load_cells, solid_frac, summary })
 }
 
 /// Evaluates a CAD [`AssemblyAsset`] or [`GeometryAsset`] from `project` and converts every part
@@ -707,10 +650,7 @@ pub fn cad_assembly_to_multiregion_sdf_3d(
 
     let max_span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-4);
     let pad = (0.05 * max_span).max(1e-4);
-    let overall_bbox = [
-        [lo[0] - pad, lo[1] - pad, lo[2] - pad],
-        [hi[0] + pad, hi[1] + pad, hi[2] + pad],
-    ];
+    let overall_bbox = [[lo[0] - pad, lo[1] - pad, lo[2] - pad], [hi[0] + pad, hi[1] + pad, hi[2] + pad]];
 
     // Order parts: DesignZone -> PassiveSolid -> PassiveVoid.
     let mut order: Vec<usize> = (0..source.parts.len()).collect();
@@ -729,15 +669,10 @@ pub fn cad_assembly_to_multiregion_sdf_3d(
         let Some([pmin, pmax]) = mesh_bbox_3d(&part.verts) else {
             continue;
         };
-        let pspan = (pmax[0] - pmin[0])
-            .max(pmax[1] - pmin[1])
-            .max(pmax[2] - pmin[2])
-            .max(1e-4);
+        let pspan = (pmax[0] - pmin[0]).max(pmax[1] - pmin[1]).max(pmax[2] - pmin[2]).max(1e-4);
         let ppad = (0.05 * pspan).max(1e-4);
-        let pbbox = [
-            [pmin[0] - ppad, pmin[1] - ppad, pmin[2] - ppad],
-            [pmax[0] + ppad, pmax[1] + ppad, pmax[2] + ppad],
-        ];
+        let pbbox =
+            [[pmin[0] - ppad, pmin[1] - ppad, pmin[2] - ppad], [pmax[0] + ppad, pmax[1] + ppad, pmax[2] + ppad]];
         let role = match classify_part_name(&part.name) {
             SemanticTag::DesignZone => DomainRole::DesignZone,
             SemanticTag::PassiveSolid => DomainRole::PassiveSolid,
@@ -757,21 +692,12 @@ pub fn cad_assembly_to_multiregion_sdf_3d(
         } else {
             mesh_to_implicit_3d(&part.verts, &part.tris, pbbox, res)
         };
-        regions.push(ImplicitRegion3D {
-            id: (reg_idx + 1) as u32,
-            name: part.name.clone(),
-            role,
-            sdf,
-            bbox: pbbox,
-        });
+        regions.push(ImplicitRegion3D { id: (reg_idx + 1) as u32, name: part.name.clone(), role, sdf, bbox: pbbox });
         part_names.push(part.name.clone());
     }
 
     if regions.is_empty() {
-        return Err(format!(
-            "CAD source '{}' produced zero valid 3D SDF regions",
-            source.label
-        ));
+        return Err(format!("CAD source '{}' produced zero valid 3D SDF regions", source.label));
     }
 
     Ok(CadDomainSdf3D {
@@ -787,19 +713,13 @@ pub fn cad_assembly_to_multiregion_sdf_3d(
 // ============================================================================
 
 fn sanitize_ident(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
+    let cleaned: String =
+        raw.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
+    if trimmed.is_empty() { fallback.to_string() } else { trimmed.to_string() }
 }
 
+#[cfg(feature = "cad-solidcraft")]
 fn point_in_poly_2d(p: V2, poly: &[V2]) -> bool {
     let n = poly.len();
     if n < 3 {
@@ -822,6 +742,7 @@ fn point_in_poly_2d(p: V2, poly: &[V2]) -> bool {
 /// Adaptively simplifies a closed 2D contour into a crisp polygon (targeting `<= max_pts` vertices
 /// while preserving `>= 4` vertices) and converts coordinates from SI meters to SolidCraft mm,
 /// removing any near-duplicate vertices (`< 1e-3` mm).
+#[cfg(feature = "cad-solidcraft")]
 fn prepare_sketch_loop_mm(contour: &Contour2D, max_pts: usize) -> Vec<[f64; 2]> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
@@ -884,9 +805,7 @@ fn prepare_sketch_loop_mm(contour: &Contour2D, max_pts: usize) -> Vec<[f64; 2]> 
             let cur = pts_mm[i];
             let next = pts_mm[(i + 1) % n];
             let chord = (next[0] - prev[0]).hypot(next[1] - prev[1]);
-            let cross = ((cur[0] - prev[0]) * (next[1] - prev[1])
-                - (cur[1] - prev[1]) * (next[0] - prev[0]))
-                .abs();
+            let cross = ((cur[0] - prev[0]) * (next[1] - prev[1]) - (cur[1] - prev[1]) * (next[0] - prev[0])).abs();
             let perp = if chord > 1e-12 { cross / chord } else { 0.0 };
             if perp > col_tol_mm || n - (i - filtered.len()) <= 3 {
                 filtered.push(cur);
@@ -899,6 +818,7 @@ fn prepare_sketch_loop_mm(contour: &Contour2D, max_pts: usize) -> Vec<[f64; 2]> 
     pts_mm
 }
 
+#[cfg(feature = "cad-solidcraft")]
 fn extrude_sketch_loop(
     host: &mut SolidCraftHost,
     pts_mm: &[[f64; 2]],
@@ -911,14 +831,8 @@ fn extrude_sketch_loop(
     if pts_mm.len() < 3 {
         return Err("sketch loop has fewer than 3 unique points".to_string());
     }
-    host.execute(
-        "sketch.create",
-        json!({ "plane": "XY", "name": sketch_name }),
-    )?;
-    if let Err(e) = host.execute(
-        "sketch.line",
-        json!({ "points": pts_mm, "closed": true, "infer": false }),
-    ) {
+    host.execute("sketch.create", json!({ "plane": "XY", "name": sketch_name }))?;
+    if let Err(e) = host.execute("sketch.line", json!({ "points": pts_mm, "closed": true, "infer": false })) {
         let _ = host.execute("sketch.cancel", json!({}));
         return Err(e);
     }
@@ -949,6 +863,7 @@ fn extrude_sketch_loop(
 ///
 /// Returns an `Err(...)` if contour dimensions or `thickness_m` are below SolidCraft B-Rep kernel
 /// precision (`< 1e-5` m) or if all sketch extrusions fail to produce a valid solid body.
+#[cfg(feature = "cad-solidcraft")]
 pub fn contours_2d_to_solidcraft_host(
     contours: &[Contour2D],
     thickness_m: f64,
@@ -990,10 +905,8 @@ pub fn contours_2d_to_solidcraft_host(
     }
 
     let min_area = 1e-10 * diag_m * diag_m;
-    let valid: Vec<&Contour2D> = contours
-        .iter()
-        .filter(|c| c.closed && c.points.len() >= 3 && c.signed_area().abs() > min_area)
-        .collect();
+    let valid: Vec<&Contour2D> =
+        contours.iter().filter(|c| c.closed && c.points.len() >= 3 && c.signed_area().abs() > min_area).collect();
     if valid.is_empty() {
         return Err("no valid closed 2D contours available for SolidCraft B-Rep extrusion".to_string());
     }
@@ -1036,12 +949,7 @@ pub fn contours_2d_to_solidcraft_host(
 
     let max_depth = depth.iter().copied().max().unwrap_or(0);
     let mut host = SolidCraftHost::new(&clean_name);
-    let _ = host.add_parameter(
-        "thickness",
-        &format!("{thickness_mm:.4} mm"),
-        "mm",
-        "Extrusion thickness",
-    );
+    let _ = host.add_parameter("thickness", &format!("{thickness_mm:.4} mm"), "mm", "Extrusion thickness");
 
     let mut warnings: Vec<String> = Vec::new();
     let mut body_counter = 0usize;
@@ -1059,33 +967,14 @@ pub fn contours_2d_to_solidcraft_host(
             body_counter += 1;
             let pts_mm = prepare_sketch_loop_mm(valid[i], 96);
             let sk_name = format!("OuterProfile_{body_counter}");
-            let bname = if body_counter == 1 {
-                clean_name.clone()
-            } else {
-                format!("{clean_name}_{body_counter}")
-            };
-            let ok = match extrude_sketch_loop(
-                &mut host,
-                &pts_mm,
-                thickness_mm,
-                "new",
-                &sk_name,
-                Some(&bname),
-                None,
-            ) {
+            let bname = if body_counter == 1 { clean_name.clone() } else { format!("{clean_name}_{body_counter}") };
+            let ok = match extrude_sketch_loop(&mut host, &pts_mm, thickness_mm, "new", &sk_name, Some(&bname), None) {
                 Ok(()) => true,
                 Err(err) => {
                     let coarse_mm = prepare_sketch_loop_mm(valid[i], 32);
                     let sk_retry = format!("OuterProfileCoarse_{body_counter}");
-                    match extrude_sketch_loop(
-                        &mut host,
-                        &coarse_mm,
-                        thickness_mm,
-                        "new",
-                        &sk_retry,
-                        Some(&bname),
-                        None,
-                    ) {
+                    match extrude_sketch_loop(&mut host, &coarse_mm, thickness_mm, "new", &sk_retry, Some(&bname), None)
+                    {
                         Ok(()) => true,
                         Err(err2) => {
                             warnings.push(format!(
@@ -1105,15 +994,9 @@ pub fn contours_2d_to_solidcraft_host(
                     hole_counter += 1;
                     let h_mm = prepare_sketch_loop_mm(valid[hi], 64);
                     let h_sk = format!("HoleCut_{hole_counter}");
-                    if let Err(err) = extrude_sketch_loop(
-                        &mut host,
-                        &h_mm,
-                        thickness_mm,
-                        "cut",
-                        &h_sk,
-                        None,
-                        Some(&bname),
-                    ) {
+                    if let Err(err) =
+                        extrude_sketch_loop(&mut host, &h_mm, thickness_mm, "cut", &h_sk, None, Some(&bname))
+                    {
                         let coarse_mm = prepare_sketch_loop_mm(valid[hi], 24);
                         let h_retry = format!("HoleCutCoarse_{hole_counter}");
                         if let Err(err2) = extrude_sketch_loop(
@@ -1138,19 +1021,14 @@ pub fn contours_2d_to_solidcraft_host(
 
     // Verify at least one valid B-Rep solid body was produced; never silently substitute a fake box.
     let min_vol_m3 = (min_area * thickness_m.abs()).max(1e-18);
-    let has_valid_body = host
-        .bodies_si()
-        .iter()
-        .any(|b| b.volume_m3 > min_vol_m3 && !b.tris.is_empty());
+    let has_valid_body = host.bodies_si().iter().any(|b| b.volume_m3 > min_vol_m3 && !b.tris.is_empty());
     if !has_valid_body {
         let detail = if warnings.is_empty() {
             "solidcore produced zero non-empty solid bodies".to_string()
         } else {
             warnings.join("; ")
         };
-        return Err(format!(
-            "SolidCraft B-Rep sketch extrusion failed for '{clean_name}': {detail}"
-        ));
+        return Err(format!("SolidCraft B-Rep sketch extrusion failed for '{clean_name}': {detail}"));
     }
 
     if !warnings.is_empty() {
@@ -1159,7 +1037,19 @@ pub fn contours_2d_to_solidcraft_host(
     Ok(host)
 }
 
+/// Converts closed 2D topology iso-contours into a SolidCraft B-Rep [`SolidCraftHost`].
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn contours_2d_to_solidcraft_host(
+    contours: &[Contour2D],
+    thickness_m: f64,
+    part_name: &str,
+) -> Result<SolidCraftHost, String> {
+    let _ = (contours, thickness_m, part_name);
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Exports closed 2D topology contours to an AP214/AP242 B-Rep `.step` file via SolidCraft.
+#[cfg(feature = "cad-solidcraft")]
 pub fn export_contours_2d_to_step(
     contours: &[Contour2D],
     thickness_m: f64,
@@ -1170,6 +1060,18 @@ pub fn export_contours_2d_to_step(
     let path_str = path.to_string_lossy().to_string();
     host.export_step(&path_str)?;
     Ok(path_str)
+}
+
+/// Exports closed 2D topology contours to an AP214/AP242 B-Rep `.step` file via SolidCraft.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn export_contours_2d_to_step(
+    contours: &[Contour2D],
+    thickness_m: f64,
+    part_name: &str,
+    path: &Path,
+) -> Result<String, String> {
+    let _ = (contours, thickness_m, part_name, path);
+    Err(CAD_DISABLED_ERR.to_string())
 }
 
 /// Builds a parametric SolidCraft B-Rep gearbox housing twin matching [`GearboxHousingParams`],
@@ -1185,10 +1087,8 @@ pub fn export_contours_2d_to_step(
 /// - Twin internal cylindrical gear pockets hollowed inside the housing (`operation: "cut"`).
 /// - Through-going machined cylindrical bearing bores (`operation: "cut"`).
 /// - Mounting flange bolt holes (`2 * bolt_count_per_side`, default 6, `operation: "cut"`).
-pub fn gearbox_params_to_solidcraft_host(
-    p: &GearboxHousingParams,
-    name: &str,
-) -> Result<SolidCraftHost, String> {
+#[cfg(feature = "cad-solidcraft")]
+pub fn gearbox_params_to_solidcraft_host(p: &GearboxHousingParams, name: &str) -> Result<SolidCraftHost, String> {
     let body_name = sanitize_ident(name, "GearboxHousing");
 
     // Clamp dimensions in SI meters (matching ribbed_gearbox_housing_3d), then convert to mm.
@@ -1209,9 +1109,7 @@ pub fn gearbox_params_to_solidcraft_host(
     let fl_w = (p.flange_width.abs() * M_TO_MM).clamp(4.0, 0.6 * min_h);
     let fl_t = (p.flange_thickness.abs() * M_TO_MM).clamp(2.0, 0.40 * hz);
     let bore_r = (p.bearing_bore_radius.abs() * M_TO_MM).clamp(2.0, 0.42 * hy.min(hz));
-    let boss_r = (p.bearing_boss_radius.abs() * M_TO_MM)
-        .max(bore_r + 2.5)
-        .min(0.75 * hy.min(hz));
+    let boss_r = (p.bearing_boss_radius.abs() * M_TO_MM).max(bore_r + 2.5).min(0.75 * hy.min(hz));
     let boss_ext = (p.bearing_boss_protrusion.abs() * M_TO_MM).clamp(1.0, 0.5 * hx);
     let rib_t = (p.rib_thickness.abs() * M_TO_MM).clamp(1.5, 0.25 * min_h);
     let rib_h = (p.rib_height.abs() * M_TO_MM).clamp(0.0, 0.45 * min_h);
@@ -1302,11 +1200,7 @@ pub fn gearbox_params_to_solidcraft_host(
         let rib_z = (lz - fl_t - 0.5 * fillet).max(5.0);
         let rib_zc = -hz + fl_t + 0.5 * rib_z;
         for i in 0..nx {
-            let u = if nx == 1 {
-                0.5
-            } else {
-                i as f64 / (nx - 1) as f64
-            };
+            let u = if nx == 1 { 0.5 } else { i as f64 / (nx - 1) as f64 };
             let rx = (u - 0.5) * span_x;
             let _ = host.execute(
                 "solid.box",
@@ -1326,11 +1220,7 @@ pub fn gearbox_params_to_solidcraft_host(
         let span_y = (ly - 2.0 * fillet - 2.0 * rib_t).max(0.0);
         let rib_x = (lx - 2.0 * fillet).max(5.0);
         for j in 0..ny {
-            let v = if ny == 1 {
-                0.5
-            } else {
-                j as f64 / (ny - 1) as f64
-            };
+            let v = if ny == 1 { 0.5 } else { j as f64 / (ny - 1) as f64 };
             let ry = (v - 0.5) * span_y;
             let _ = host.execute(
                 "solid.box",
@@ -1404,11 +1294,7 @@ pub fn gearbox_params_to_solidcraft_host(
     let bolt_span_x = lx.max(10.0);
     let mut hole_idx = 0usize;
     for i in 0..n_bolts {
-        let u = if n_bolts == 1 {
-            0.5
-        } else {
-            i as f64 / (n_bolts - 1) as f64
-        };
+        let u = if n_bolts == 1 { 0.5 } else { i as f64 / (n_bolts - 1) as f64 };
         let bx = (u - 0.5) * bolt_span_x;
         for &sy in &[-1.0_f64, 1.0_f64] {
             hole_idx += 1;
@@ -1428,11 +1314,16 @@ pub fn gearbox_params_to_solidcraft_host(
 
     let bodies = host.bodies_si();
     if bodies.is_empty() || bodies.iter().all(|b| b.volume_m3 <= 1e-12) {
-        return Err(format!(
-            "SolidCraft gearbox housing '{body_name}' produced no valid solid body"
-        ));
+        return Err(format!("SolidCraft gearbox housing '{body_name}' produced no valid solid body"));
     }
     Ok(host)
+}
+
+/// Builds a parametric SolidCraft B-Rep gearbox housing twin matching [`GearboxHousingParams`].
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn gearbox_params_to_solidcraft_host(p: &GearboxHousingParams, name: &str) -> Result<SolidCraftHost, String> {
+    let _ = (p, name);
+    Err(CAD_DISABLED_ERR.to_string())
 }
 
 // ============================================================================
@@ -1450,11 +1341,7 @@ pub fn snapshot_to_surface_mesh_3d(snap: &TopologySnapshot) -> Option<SurfaceMes
         && !preview.verts.is_empty()
         && !preview.tris.is_empty()
     {
-        let verts: Vec<V3> = preview
-            .verts
-            .iter()
-            .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
-            .collect();
+        let verts: Vec<V3> = preview.verts.iter().map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect();
         let tris = preview.tris.clone();
         let normals: Vec<V3> = tris
             .iter()
@@ -1468,24 +1355,12 @@ pub fn snapshot_to_surface_mesh_3d(snap: &TopologySnapshot) -> Option<SurfaceMes
                 let c = verts[i2];
                 let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                 let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-                let n = [
-                    e1[1] * e2[2] - e1[2] * e2[1],
-                    e1[2] * e2[0] - e1[0] * e2[2],
-                    e1[0] * e2[1] - e1[1] * e2[0],
-                ];
+                let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
                 let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                if l.is_finite() && l > 1e-30 {
-                    [n[0] / l, n[1] / l, n[2] / l]
-                } else {
-                    [0.0, 0.0, 1.0]
-                }
+                if l.is_finite() && l > 1e-30 { [n[0] / l, n[1] / l, n[2] / l] } else { [0.0, 0.0, 1.0] }
             })
             .collect();
-        return Some(SurfaceMesh3D {
-            verts,
-            tris,
-            normals,
-        });
+        return Some(SurfaceMesh3D { verts, tris, normals });
     }
 
     if !snap.contours.is_empty() {
@@ -1493,16 +1368,10 @@ pub fn snapshot_to_surface_mesh_3d(snap: &TopologySnapshot) -> Option<SurfaceMes
             .contours
             .iter()
             .filter(|c| c.closed && c.pts.len() >= 3)
-            .map(|c| Contour2D {
-                points: c.pts.clone(),
-                closed: true,
-            })
+            .map(|c| Contour2D { points: c.pts.clone(), closed: true })
             .collect();
         if !contours_2d.is_empty() {
-            let z1 = snap
-                .extrusion_thickness_m
-                .filter(|&t| t.is_finite() && t > 0.0)
-                .unwrap_or(0.01);
+            let z1 = snap.extrusion_thickness_m.filter(|&t| t.is_finite() && t > 0.0).unwrap_or(0.01);
             let mesh = extrude_contours_2d_to_mesh(&contours_2d, 0.0, z1);
             if !mesh.tris.is_empty() {
                 return Some(mesh);
@@ -1522,11 +1391,7 @@ pub fn build_surface_mesh_preview(
     label: impl Into<String>,
     vertex_scalars: Option<(Vec<f32>, &str, &str)>,
 ) -> SurfaceMeshPreview {
-    let verts: Vec<[f32; 3]> = mesh
-        .verts
-        .iter()
-        .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-        .collect();
+    let verts: Vec<[f32; 3]> = mesh.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
     let vertex_normals = compute_smooth_vertex_normals(&mesh.verts, &mesh.tris);
     let (scalars, scalar_label, scalar_unit) = match vertex_scalars {
         Some((vals, sl, su)) if vals.len() == verts.len() => (vals, sl.to_string(), su.to_string()),
@@ -1560,21 +1425,13 @@ pub fn build_surface_mesh_preview_multi(
     fields: BTreeMap<String, (Vec<f32>, String)>,
     primary_key: Option<&str>,
 ) -> SurfaceMeshPreview {
-    let verts: Vec<[f32; 3]> = mesh
-        .verts
-        .iter()
-        .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-        .collect();
+    let verts: Vec<[f32; 3]> = mesh.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
     let nv = verts.len();
     let vertex_normals = compute_smooth_vertex_normals(&mesh.verts, &mesh.tris);
-    let vertex_fields: BTreeMap<String, (Vec<f32>, String)> = fields
-        .into_iter()
-        .filter(|(_, (vals, _))| vals.len() == nv)
-        .collect();
+    let vertex_fields: BTreeMap<String, (Vec<f32>, String)> =
+        fields.into_iter().filter(|(_, (vals, _))| vals.len() == nv).collect();
 
-    let chosen = primary_key
-        .and_then(|k| vertex_fields.get_key_value(k))
-        .or_else(|| vertex_fields.iter().next());
+    let chosen = primary_key.and_then(|k| vertex_fields.get_key_value(k)).or_else(|| vertex_fields.iter().next());
     let (vertex_scalars, scalar_label, scalar_unit) = match chosen {
         Some((k, (vals, unit))) => (vals.clone(), k.clone(), unit.clone()),
         None => (Vec::new(), String::new(), String::new()),
@@ -1637,10 +1494,7 @@ fn step_fmt_real(x: f64, out: &mut String) {
 /// `ADVANCED_FACE` triangles via `ORIENTED_EDGE` / `EDGE_LOOP` / `FACE_OUTER_BOUND` topology,
 /// emitting a `CLOSED_SHELL` + `MANIFOLD_SOLID_BREP` when `mesh.is_watertight_manifold()` holds
 /// (or an `OPEN_SHELL` + `SHELL_BASED_SURFACE_MODEL` otherwise).
-pub fn export_surface_mesh_3d_to_step_string(
-    mesh: &SurfaceMesh3D,
-    name: &str,
-) -> Result<String, String> {
+pub fn export_surface_mesh_3d_to_step_string(mesh: &SurfaceMesh3D, name: &str) -> Result<String, String> {
     if mesh.verts.is_empty() || mesh.tris.is_empty() {
         return Err("cannot export empty SurfaceMesh3D to STEP".to_string());
     }
@@ -1658,10 +1512,7 @@ pub fn export_surface_mesh_3d_to_step_string(
     };
 
     // AP242 product, unit (mm / rad / sr), and 3D geometric representation context preamble.
-    let app = emit(
-        "APPLICATION_CONTEXT('managed model based 3d engineering')",
-        &mut data,
-    );
+    let app = emit("APPLICATION_CONTEXT('managed model based 3d engineering')", &mut data);
     let _ = emit(
         &format!(
             "APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#{app})"
@@ -1669,22 +1520,10 @@ pub fn export_surface_mesh_3d_to_step_string(
         &mut data,
     );
     let pctx = emit(&format!("PRODUCT_CONTEXT('',#{app},'mechanical')"), &mut data);
-    let pdctx = emit(
-        &format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"),
-        &mut data,
-    );
-    let mm = emit(
-        "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))",
-        &mut data,
-    );
-    let rad = emit(
-        "(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))",
-        &mut data,
-    );
-    let sr = emit(
-        "(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())",
-        &mut data,
-    );
+    let pdctx = emit(&format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"), &mut data);
+    let mm = emit("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))", &mut data);
+    let rad = emit("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))", &mut data);
+    let sr = emit("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())", &mut data);
     let unc = emit(
         &format!(
             "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#{mm},'distance_accuracy_value','confusion accuracy')"
@@ -1701,39 +1540,15 @@ pub fn export_surface_mesh_3d_to_step_string(
     let orig_pt = emit("CARTESIAN_POINT('',(0.,0.,0.))", &mut data);
     let orig_z = emit("DIRECTION('',(0.,0.,1.))", &mut data);
     let orig_x = emit("DIRECTION('',(1.,0.,0.))", &mut data);
-    let origin = emit(
-        &format!("AXIS2_PLACEMENT_3D('',#{orig_pt},#{orig_z},#{orig_x})"),
-        &mut data,
-    );
+    let origin = emit(&format!("AXIS2_PLACEMENT_3D('',#{orig_pt},#{orig_z},#{orig_x})"), &mut data);
 
-    let prod = emit(
-        &format!("PRODUCT({part_esc},{part_esc},'',(#{pctx}))"),
-        &mut data,
-    );
-    let pdf = emit(
-        &format!("PRODUCT_DEFINITION_FORMATION('','',#{prod})"),
-        &mut data,
-    );
-    let pd = emit(
-        &format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdctx})"),
-        &mut data,
-    );
-    let pds = emit(
-        &format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"),
-        &mut data,
-    );
-    let srep = emit(
-        &format!("SHAPE_REPRESENTATION({part_esc},(#{origin}),#{ctx})"),
-        &mut data,
-    );
-    let _ = emit(
-        &format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{srep})"),
-        &mut data,
-    );
-    let _ = emit(
-        &format!("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#{prod}))"),
-        &mut data,
-    );
+    let prod = emit(&format!("PRODUCT({part_esc},{part_esc},'',(#{pctx}))"), &mut data);
+    let pdf = emit(&format!("PRODUCT_DEFINITION_FORMATION('','',#{prod})"), &mut data);
+    let pd = emit(&format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdctx})"), &mut data);
+    let pds = emit(&format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"), &mut data);
+    let srep = emit(&format!("SHAPE_REPRESENTATION({part_esc},(#{origin}),#{ctx})"), &mut data);
+    let _ = emit(&format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{srep})"), &mut data);
+    let _ = emit(&format!("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#{prod}))"), &mut data);
 
     // Filter valid non-degenerate triangles and collect referenced vertices.
     let nv = mesh.verts.len();
@@ -1752,11 +1567,7 @@ pub fn export_surface_mesh_3d_to_step_string(
         }
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let cr = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
+        let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
         if cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] <= 1e-28 {
             continue;
         }
@@ -1816,15 +1627,9 @@ pub fn export_surface_mesh_3d_to_step_string(
             coord_buf.push_str("))");
             let dir_id = emit(&coord_buf, &mut data);
             let vec_id = emit(&format!("VECTOR('',#{dir_id},1.)"), &mut data);
-            let line_id = emit(
-                &format!("LINE('',#{},#{vec_id})", pt_ids[u as usize]),
-                &mut data,
-            );
+            let line_id = emit(&format!("LINE('',#{},#{vec_id})", pt_ids[u as usize]), &mut data);
             let ec_id = emit(
-                &format!(
-                    "EDGE_CURVE('',#{},#{},#{line_id},.T.)",
-                    vp_ids[u as usize], vp_ids[v as usize]
-                ),
+                &format!("EDGE_CURVE('',#{},#{},#{line_id},.T.)", vp_ids[u as usize], vp_ids[v as usize]),
                 &mut data,
             );
             edge_curves.insert((u, v), ec_id);
@@ -1840,11 +1645,7 @@ pub fn export_surface_mesh_3d_to_step_string(
         let c = mesh.verts[i2];
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let cr = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
+        let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
         let n_len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(1e-30);
         let n = [cr[0] / n_len, cr[1] / n_len, cr[2] / n_len];
         let r_len = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt().max(1e-30);
@@ -1870,34 +1671,18 @@ pub fn export_surface_mesh_3d_to_step_string(
         coord_buf.push_str("))");
         let dr_id = emit(&coord_buf, &mut data);
 
-        let ax_id = emit(
-            &format!("AXIS2_PLACEMENT_3D('',#{},#{dn_id},#{dr_id})", pt_ids[i0]),
-            &mut data,
-        );
+        let ax_id = emit(&format!("AXIS2_PLACEMENT_3D('',#{},#{dn_id},#{dr_id})", pt_ids[i0]), &mut data);
         let pl_id = emit(&format!("PLANE('',#{ax_id})"), &mut data);
 
         let mut oe_ids = [0u64; 3];
         for (ei, &(ea, eb)) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].iter().enumerate() {
-            let (u, v, sense) = if ea < eb {
-                (ea, eb, ".T.")
-            } else {
-                (eb, ea, ".F.")
-            };
+            let (u, v, sense) = if ea < eb { (ea, eb, ".T.") } else { (eb, ea, ".F.") };
             let ec_id = edge_curves[&(u, v)];
-            oe_ids[ei] = emit(
-                &format!("ORIENTED_EDGE('',*,*,#{ec_id},{sense})"),
-                &mut data,
-            );
+            oe_ids[ei] = emit(&format!("ORIENTED_EDGE('',*,*,#{ec_id},{sense})"), &mut data);
         }
-        let loop_id = emit(
-            &format!("EDGE_LOOP('',(#{},#{},#{}))", oe_ids[0], oe_ids[1], oe_ids[2]),
-            &mut data,
-        );
+        let loop_id = emit(&format!("EDGE_LOOP('',(#{},#{},#{}))", oe_ids[0], oe_ids[1], oe_ids[2]), &mut data);
         let fob_id = emit(&format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"), &mut data);
-        let af_id = emit(
-            &format!("ADVANCED_FACE('',(#{fob_id}),#{pl_id},.T.)"),
-            &mut data,
-        );
+        let af_id = emit(&format!("ADVANCED_FACE('',(#{fob_id}),#{pl_id},.T.)"), &mut data);
         face_ids.push(af_id);
     }
 
@@ -1911,36 +1696,18 @@ pub fn export_surface_mesh_3d_to_step_string(
 
     if mesh.is_watertight_manifold() && mesh.volume() > 0.0 {
         let shell_id = emit(&format!("CLOSED_SHELL({part_esc},({face_list}))"), &mut data);
-        let brep_id = emit(
-            &format!("MANIFOLD_SOLID_BREP({part_esc},#{shell_id})"),
-            &mut data,
-        );
-        let abrep_id = emit(
-            &format!(
-                "ADVANCED_BREP_SHAPE_REPRESENTATION({part_esc},(#{brep_id},#{origin}),#{ctx})"
-            ),
-            &mut data,
-        );
-        let _ = emit(
-            &format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{srep},#{abrep_id})"),
-            &mut data,
-        );
+        let brep_id = emit(&format!("MANIFOLD_SOLID_BREP({part_esc},#{shell_id})"), &mut data);
+        let abrep_id =
+            emit(&format!("ADVANCED_BREP_SHAPE_REPRESENTATION({part_esc},(#{brep_id},#{origin}),#{ctx})"), &mut data);
+        let _ = emit(&format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{srep},#{abrep_id})"), &mut data);
     } else {
         let shell_id = emit(&format!("OPEN_SHELL({part_esc},({face_list}))"), &mut data);
-        let sbsm_id = emit(
-            &format!("SHELL_BASED_SURFACE_MODEL({part_esc},(#{shell_id}))"),
-            &mut data,
-        );
+        let sbsm_id = emit(&format!("SHELL_BASED_SURFACE_MODEL({part_esc},(#{shell_id}))"), &mut data);
         let mssr_id = emit(
-            &format!(
-                "MANIFOLD_SURFACE_SHAPE_REPRESENTATION({part_esc},(#{sbsm_id},#{origin}),#{ctx})"
-            ),
+            &format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION({part_esc},(#{sbsm_id},#{origin}),#{ctx})"),
             &mut data,
         );
-        let _ = emit(
-            &format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{srep},#{mssr_id})"),
-            &mut data,
-        );
+        let _ = emit(&format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{srep},#{mssr_id})"), &mut data);
     }
 
     let mut out = String::with_capacity(data.len() + 384);
@@ -1958,14 +1725,9 @@ pub fn export_surface_mesh_3d_to_step_string(
 }
 
 /// Exports any 3D [`SurfaceMesh3D`] as an ISO-10303-21 AP242 faceted B-Rep `.step` file at `path`.
-pub fn export_surface_mesh_3d_to_step(
-    mesh: &SurfaceMesh3D,
-    path: &Path,
-    name: &str,
-) -> Result<String, String> {
+pub fn export_surface_mesh_3d_to_step(mesh: &SurfaceMesh3D, path: &Path, name: &str) -> Result<String, String> {
     let step_txt = export_surface_mesh_3d_to_step_string(mesh, name)?;
-    std::fs::write(path, step_txt)
-        .map_err(|e| format!("failed writing STEP file '{}': {e}", path.display()))?;
+    std::fs::write(path, step_txt).map_err(|e| format!("failed writing STEP file '{}': {e}", path.display()))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -1974,23 +1736,13 @@ pub fn export_surface_mesh_3d_to_step(
 /// reusing [`export_vtu_scalar_field`].
 pub fn export_volume_field_3d_vtu_string(field: &VolumeField3D) -> Result<String, String> {
     if field.nx < 2 || field.ny < 2 || field.nz < 2 {
-        return Err(format!(
-            "VolumeField3D requires nx, ny, nz >= 2 (got {}x{}x{})",
-            field.nx, field.ny, field.nz
-        ));
+        return Err(format!("VolumeField3D requires nx, ny, nz >= 2 (got {}x{}x{})", field.nx, field.ny, field.nz));
     }
     let n_pts = field.nx * field.ny * field.nz;
     if field.density.len() != n_pts {
-        return Err(format!(
-            "VolumeField3D density length {} != nx*ny*nz ({n_pts})",
-            field.density.len()
-        ));
+        return Err(format!("VolumeField3D density length {} != nx*ny*nz ({n_pts})", field.density.len()));
     }
-    let o = [
-        field.origin[0] as f64,
-        field.origin[1] as f64,
-        field.origin[2] as f64,
-    ];
+    let o = [field.origin[0] as f64, field.origin[1] as f64, field.origin[2] as f64];
     let sp = [
         (field.spacing[0] as f64).abs().max(1e-9),
         (field.spacing[1] as f64).abs().max(1e-9),
@@ -2010,17 +1762,11 @@ pub fn export_volume_field_3d_vtu_string(field: &VolumeField3D) -> Result<String
         .iter()
         .filter(|(_, (vals, _))| vals.len() == n_pts)
         .map(|(k, (vals, _))| {
-            let v64: Vec<f64> = vals
-                .iter()
-                .map(|&v| if v.is_finite() { v as f64 } else { 0.0 })
-                .collect();
+            let v64: Vec<f64> = vals.iter().map(|&v| if v.is_finite() { v as f64 } else { 0.0 }).collect();
             (k.clone(), v64)
         })
         .collect();
-    let extra_refs: Vec<(&str, &[f64])> = extra_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_slice()))
-        .collect();
+    let extra_refs: Vec<(&str, &[f64])> = extra_owned.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
 
     // `export_vtu_scalar_field` traverses `(i in 0..=nx-1, j in 0..=ny-1, k in 0..=nz-1)` in
     // exact `(i * ny + j) * nz + k` order matching `VolumeField3D::density`.
@@ -2046,8 +1792,7 @@ pub fn export_volume_field_3d_vtu_string(field: &VolumeField3D) -> Result<String
 /// ParaView `.vtu` file at `path`.
 pub fn export_volume_field_3d_vtu(field: &VolumeField3D, path: &Path) -> Result<String, String> {
     let vtu = export_volume_field_3d_vtu_string(field)?;
-    std::fs::write(path, vtu)
-        .map_err(|e| format!("failed writing 3D VTU file '{}': {e}", path.display()))?;
+    std::fs::write(path, vtu).map_err(|e| format!("failed writing 3D VTU file '{}': {e}", path.display()))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -2081,17 +1826,9 @@ fn cluster_faces_by_crease(mesh: &SurfaceMesh3D, crease_deg: f64) -> Vec<u32> {
             let c = mesh.verts[i2];
             let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let n = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            ];
+            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if l.is_finite() && l > 1e-30 {
-                [n[0] / l, n[1] / l, n[2] / l]
-            } else {
-                [0.0, 0.0, 1.0]
-            }
+            if l.is_finite() && l > 1e-30 { [n[0] / l, n[1] / l, n[2] / l] } else { [0.0, 0.0, 1.0] }
         })
         .collect();
 
@@ -2107,9 +1844,7 @@ fn cluster_faces_by_crease(mesh: &SurfaceMesh3D, crease_deg: f64) -> Vec<u32> {
     for inc in edge_tris.values() {
         if inc.len() == 2 {
             let (a, b) = (inc[0], inc[1]);
-            let dot = face_n[a][0] * face_n[b][0]
-                + face_n[a][1] * face_n[b][1]
-                + face_n[a][2] * face_n[b][2];
+            let dot = face_n[a][0] * face_n[b][0] + face_n[a][1] * face_n[b][1] + face_n[a][2] * face_n[b][2];
             if dot >= cos_thresh {
                 adj[a].push(b);
                 adj[b].push(a);
@@ -2157,63 +1892,59 @@ pub fn promote_snapshot_to_assembly(
     name: &str,
     material_id: Option<&str>,
 ) -> Result<(AssemblyAsset, SimReadyMetadata), String> {
-    let display_name = if name.trim().is_empty() {
-        "TopOptPart".to_string()
-    } else {
-        name.trim().to_string()
-    };
+    let display_name = if name.trim().is_empty() { "TopOptPart".to_string() } else { name.trim().to_string() };
     let asset_id = sanitize_ident(&display_name, "topopt_part").to_ascii_lowercase();
 
-    // When a multi-region motor snapshot contains `"rotor_iron"` alongside stator/winding/magnet
-    // overlays, restrict B-Rep contour extrusion to `"rotor_iron"` so regions do not overwrite each
-    // other.
-    let mut distinct_regions: Vec<&str> = snap
-        .contours
-        .iter()
-        .filter(|c| c.closed && c.pts.len() >= 3 && !c.region.trim().is_empty())
-        .map(|c| c.region.trim())
-        .collect();
-    distinct_regions.sort_unstable();
-    distinct_regions.dedup();
-    let filter_rotor_iron = distinct_regions.len() > 1
-        && distinct_regions
+    #[cfg(feature = "cad-solidcraft")]
+    let asm_opt: Option<AssemblyAsset> = {
+        // When a multi-region motor snapshot contains `"rotor_iron"` alongside stator/winding/magnet
+        // overlays, restrict B-Rep contour extrusion to `"rotor_iron"` so regions do not overwrite each
+        // other.
+        let mut distinct_regions: Vec<&str> = snap
+            .contours
             .iter()
-            .any(|r| r.eq_ignore_ascii_case("rotor_iron"));
+            .filter(|c| c.closed && c.pts.len() >= 3 && !c.region.trim().is_empty())
+            .map(|c| c.region.trim())
+            .collect();
+        distinct_regions.sort_unstable();
+        distinct_regions.dedup();
+        let filter_rotor_iron =
+            distinct_regions.len() > 1 && distinct_regions.iter().any(|r| r.eq_ignore_ascii_case("rotor_iron"));
 
-    let closed_contours: Vec<Contour2D> = snap
-        .contours
-        .iter()
-        .filter(|c| {
-            c.closed
-                && c.pts.len() >= 3
-                && (!filter_rotor_iron || c.region.trim().eq_ignore_ascii_case("rotor_iron"))
-        })
-        .map(|c| Contour2D {
-            points: c.pts.clone(),
-            closed: true,
-        })
-        .collect();
+        let closed_contours: Vec<Contour2D> = snap
+            .contours
+            .iter()
+            .filter(|c| {
+                c.closed
+                    && c.pts.len() >= 3
+                    && (!filter_rotor_iron || c.region.trim().eq_ignore_ascii_case("rotor_iron"))
+            })
+            .map(|c| Contour2D { points: c.pts.clone(), closed: true })
+            .collect();
 
-    let prefer_2d_brep =
-        !closed_contours.is_empty() && (snap.extrusion_thickness_m.is_some() || snap.mesh_3d.is_none());
+        let prefer_2d_brep =
+            !closed_contours.is_empty() && (snap.extrusion_thickness_m.is_some() || snap.mesh_3d.is_none());
 
-    let mut asm_opt: Option<AssemblyAsset> = None;
-    if prefer_2d_brep {
-        let thickness = snap.extrusion_thickness_m.unwrap_or(0.01);
-        if let Ok(mut host) = contours_2d_to_solidcraft_host(&closed_contours, thickness, &display_name) {
-            let asm = host_to_assembly_asset(&mut host, &display_name, material_id);
-            if !asm.parts.is_empty() {
-                asm_opt = Some(asm);
+        let mut out: Option<AssemblyAsset> = None;
+        if prefer_2d_brep {
+            let thickness = snap.extrusion_thickness_m.unwrap_or(0.01);
+            if let Ok(mut host) = contours_2d_to_solidcraft_host(&closed_contours, thickness, &display_name) {
+                let asm = host_to_assembly_asset(&mut host, &display_name, material_id);
+                if !asm.parts.is_empty() {
+                    out = Some(asm);
+                }
             }
         }
-    }
+        out
+    };
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let asm_opt: Option<AssemblyAsset> = None;
 
     let asm = match asm_opt {
         Some(a) => a,
         None => {
-            let mesh = snapshot_to_surface_mesh_3d(snap).ok_or_else(|| {
-                "snapshot contains neither a 3D surface mesh nor closed 2D contours".to_string()
-            })?;
+            let mesh = snapshot_to_surface_mesh_3d(snap)
+                .ok_or_else(|| "snapshot contains neither a 3D surface mesh nor closed 2D contours".to_string())?;
             let face_ids = cluster_faces_by_crease(&mesh, 35.0);
             let mut part = CadPart::new(&asset_id, &display_name);
             part.material_id = material_id.map(str::to_string);
@@ -2256,10 +1987,7 @@ pub fn promote_snapshot_to_assembly(
         };
         if let Ok(solid) = evaluate_part(part, &BTreeMap::new()) {
             let rho = material_density_kg_m3(
-                inst.material_override
-                    .as_deref()
-                    .or(part.material_id.as_deref())
-                    .or(material_id),
+                inst.material_override.as_deref().or(part.material_id.as_deref()).or(material_id),
             );
             let mp = compute_mass_props(&solid, rho);
             total_mass_kg += mp.mass.abs();
@@ -2321,17 +2049,12 @@ mod tests {
 
     fn make_plate_with_hole_contours() -> Vec<Contour2D> {
         vec![
-            Contour2D {
-                points: vec![[0.0, 0.0], [0.08, 0.0], [0.08, 0.05], [0.0, 0.05]],
-                closed: true,
-            },
-            Contour2D {
-                points: vec![[0.03, 0.015], [0.03, 0.035], [0.05, 0.035], [0.05, 0.015]],
-                closed: true,
-            },
+            Contour2D { points: vec![[0.0, 0.0], [0.08, 0.0], [0.08, 0.05], [0.0, 0.05]], closed: true },
+            Contour2D { points: vec![[0.03, 0.015], [0.03, 0.035], [0.05, 0.035], [0.05, 0.015]], closed: true },
         ]
     }
 
+    #[cfg(feature = "cad-solidcraft")]
     #[test]
     fn solidcraft_step_roundtrip_and_gearbox_host() {
         let contours = make_plate_with_hole_contours();
@@ -2340,10 +2063,7 @@ mod tests {
             .expect("export_contours_2d_to_step should succeed");
         let step_bytes = std::fs::read(&step_path).expect("STEP file must exist on disk");
         let step_txt = String::from_utf8_lossy(&step_bytes);
-        assert!(
-            step_txt.contains("ISO-10303-21"),
-            "STEP output must contain ISO-10303-21 header"
-        );
+        assert!(step_txt.contains("ISO-10303-21"), "STEP output must contain ISO-10303-21 header");
         let _ = std::fs::remove_file(&tmp);
 
         // Parametric gearbox SolidCraft host twin
@@ -2358,36 +2078,17 @@ mod tests {
         // default outer_size[1] = 0.18 m (hy = 0.09 m), wall = 0.008 m -> sidewall midpoint y = +/-0.086 m.
         let main_body = &bodies[0];
         let sdf_bbox = [
-            [
-                main_body.bbox_min_m[0] - 0.01,
-                main_body.bbox_min_m[1] - 0.01,
-                main_body.bbox_min_m[2] - 0.01,
-            ],
-            [
-                main_body.bbox_max_m[0] + 0.01,
-                main_body.bbox_max_m[1] + 0.01,
-                main_body.bbox_max_m[2] + 0.01,
-            ],
+            [main_body.bbox_min_m[0] - 0.01, main_body.bbox_min_m[1] - 0.01, main_body.bbox_min_m[2] - 0.01],
+            [main_body.bbox_max_m[0] + 0.01, main_body.bbox_max_m[1] + 0.01, main_body.bbox_max_m[2] + 0.01],
         ];
         let gb_sdf = mesh_to_implicit_3d(&main_body.verts_m, &main_body.tris, sdf_bbox, [15, 25, 15]);
-        assert!(
-            gb_sdf.eval([0.0, 0.086, 0.0]) < 0.0,
-            "+Y exterior sidewall must remain solid and unpunctured"
-        );
-        assert!(
-            gb_sdf.eval([0.0, -0.086, 0.0]) < 0.0,
-            "-Y exterior sidewall must remain solid and unpunctured"
-        );
-        assert!(
-            gb_sdf.eval([0.0, 0.036, 0.0]) > 0.0,
-            "interior gear pocket center must be hollow"
-        );
+        assert!(gb_sdf.eval([0.0, 0.086, 0.0]) < 0.0, "+Y exterior sidewall must remain solid and unpunctured");
+        assert!(gb_sdf.eval([0.0, -0.086, 0.0]) < 0.0, "-Y exterior sidewall must remain solid and unpunctured");
+        assert!(gb_sdf.eval([0.0, 0.036, 0.0]) > 0.0, "interior gear pocket center must be hollow");
 
         // Micrometer-scale contours below B-Rep precision must return a clear Err rather than silently clamping.
-        let micro_contour = vec![Contour2D {
-            points: vec![[0.0, 0.0], [4e-6, 0.0], [4e-6, 2e-6], [0.0, 2e-6]],
-            closed: true,
-        }];
+        let micro_contour =
+            vec![Contour2D { points: vec![[0.0, 0.0], [4e-6, 0.0], [4e-6, 2e-6], [0.0, 2e-6]], closed: true }];
         assert!(
             contours_2d_to_solidcraft_host(&micro_contour, 0.22e-6, "Waveguide").is_err(),
             "sub-10um photonics contours should return Err instead of clamping 100x"
@@ -2402,22 +2103,15 @@ mod tests {
             bbox_2d: ([0.0, 0.0], [0.08, 0.05]),
             contours: contours
                 .iter()
-                .map(|c| ContourPoly {
-                    region: "solid".to_string(),
-                    closed: true,
-                    pts: c.points.clone(),
-                })
+                .map(|c| ContourPoly { region: "solid".to_string(), closed: true, pts: c.points.clone() })
                 .collect(),
             extrusion_thickness_m: Some(0.010),
             ..TopologySnapshot::default()
         };
         let (asm_2d, meta_2d) =
-            promote_snapshot_to_assembly(&snap_2d, "PlateTopOpt", Some("al_6061_t6"))
-                .expect("promote 2D snapshot");
-        assert!(
-            asm_2d.solidcraft_json.is_some(),
-            "2D promotion should preserve SolidCraft B-Rep JSON"
-        );
+            promote_snapshot_to_assembly(&snap_2d, "PlateTopOpt", Some("al_6061_t6")).expect("promote 2D snapshot");
+        #[cfg(feature = "cad-solidcraft")]
+        assert!(asm_2d.solidcraft_json.is_some(), "2D promotion should preserve SolidCraft B-Rep JSON");
         assert_eq!(meta_2d.ports.len(), 1);
         assert_eq!(meta_2d.ports[0].kind, PortKind::BaseMount);
         let rep_2d = verify_asset_physics_report(&asm_2d, &meta_2d);
@@ -2434,13 +2128,9 @@ mod tests {
         assert_eq!(preview.vertex_normals.len(), preview.verts.len());
         assert_eq!(preview.vertex_scalars.len(), preview.verts.len());
 
-        let snap_3d = TopologySnapshot {
-            mesh_3d: Some(preview),
-            ..TopologySnapshot::default()
-        };
+        let snap_3d = TopologySnapshot { mesh_3d: Some(preview), ..TopologySnapshot::default() };
         let (asm_3d, meta_3d) =
-            promote_snapshot_to_assembly(&snap_3d, "MeshTopOpt", Some("steel_s355"))
-                .expect("promote 3D snapshot");
+            promote_snapshot_to_assembly(&snap_3d, "MeshTopOpt", Some("steel_s355")).expect("promote 3D snapshot");
         assert_eq!(asm_3d.parts.len(), 1);
         match &asm_3d.parts[0].features[0].kind {
             CadFeatureKind::ImportedMesh { face_ids, tris, .. } => {
@@ -2500,8 +2190,8 @@ mod tests {
         }
         proj.assemblies.push(asm);
 
-        let mask = cad_assembly_to_domain_2d(&proj, "BracketAsm", 20, 10)
-            .expect("cad_assembly_to_domain_2d should succeed");
+        let mask =
+            cad_assembly_to_domain_2d(&proj, "BracketAsm", 20, 10).expect("cad_assembly_to_domain_2d should succeed");
         assert_eq!(mask.passive.len(), 200);
         // Column-major index ix * ny + iy: left boss at ix=1, iy=5 -> PassiveSolid
         assert_eq!(mask.passive[1 * 10 + 5], Some(true));
@@ -2525,8 +2215,8 @@ mod tests {
         let mesh_3d = extrude_contours_2d_to_mesh(&contours, 0.0, 0.015);
         assert!(mesh_3d.is_watertight_manifold());
 
-        let step_txt = export_surface_mesh_3d_to_step_string(&mesh_3d, "OrganicBracket3D")
-            .expect("faceted B-Rep STEP string");
+        let step_txt =
+            export_surface_mesh_3d_to_step_string(&mesh_3d, "OrganicBracket3D").expect("faceted B-Rep STEP string");
         assert!(step_txt.starts_with("ISO-10303-21;"));
         assert!(step_txt.contains("MANIFOLD_SOLID_BREP"));
         assert!(step_txt.contains("CLOSED_SHELL"));

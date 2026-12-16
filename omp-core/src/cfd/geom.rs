@@ -100,7 +100,13 @@ fn quad(m: &mut Vec<Tri>, a: V3, b: V3, c: V3, d: V3) {
 
 pub fn box_mesh(s: V3) -> Vec<Tri> {
     let h = scale(s, 0.5);
-    let p = |i: usize| [if i & 1 != 0 { h[0] } else { -h[0] }, if i & 2 != 0 { h[1] } else { -h[1] }, if i & 4 != 0 { h[2] } else { -h[2] }];
+    let p = |i: usize| {
+        [
+            if i & 1 != 0 { h[0] } else { -h[0] },
+            if i & 2 != 0 { h[1] } else { -h[1] },
+            if i & 4 != 0 { h[2] } else { -h[2] },
+        ]
+    };
     let mut m = vec![];
     for f in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
         quad(&mut m, p(f[0]), p(f[1]), p(f[2]), p(f[3]));
@@ -147,11 +153,12 @@ pub fn extrude(poly: &[[f64; 2]], l: f64) -> Vec<Tri> {
 }
 
 pub fn circle(r: f64, n: usize) -> Vec<[f64; 2]> {
-    (0..n.max(8)).map(|i| {
-        let a = 2.0 * PI * i as f64 / n.max(8) as f64;
-        [r * a.cos(), r * a.sin()]
-    })
-    .collect()
+    (0..n.max(8))
+        .map(|i| {
+            let a = 2.0 * PI * i as f64 / n.max(8) as f64;
+            [r * a.cos(), r * a.sin()]
+        })
+        .collect()
 }
 
 pub fn rect(w: f64, h: f64) -> Vec<[f64; 2]> {
@@ -182,7 +189,10 @@ pub fn naca4(code: &str, c: f64, n: usize) -> Result<Vec<[f64; 2]>, String> {
         } else if x < pc {
             (mc / (pc * pc) * (2.0 * pc * x - x * x), 2.0 * mc / (pc * pc) * (pc - x))
         } else {
-            (mc / ((1.0 - pc) * (1.0 - pc)) * (1.0 - 2.0 * pc + 2.0 * pc * x - x * x), 2.0 * mc / ((1.0 - pc) * (1.0 - pc)) * (pc - x))
+            (
+                mc / ((1.0 - pc) * (1.0 - pc)) * (1.0 - 2.0 * pc + 2.0 * pc * x - x * x),
+                2.0 * mc / ((1.0 - pc) * (1.0 - pc)) * (pc - x),
+            )
         };
         let th = dy.atan();
         let s = if upper { 1.0 } else { -1.0 };
@@ -198,8 +208,17 @@ pub fn naca4(code: &str, c: f64, n: usize) -> Result<Vec<[f64; 2]>, String> {
 /// mirror image, thrusting +z when turning about −z). Blades start at the hub radius.
 /// `t_min`: smallest section thickness [m]: a lattice only resolves solids of at least a cell or two, so thinner
 /// sections are thickened (the camber line and the chord stay).
-#[allow(clippy::too_many_arguments)]
-pub fn propeller(blades: usize, d: f64, hub: f64, c_root: f64, c_tip: f64, pitch: f64, tc: f64, ccw: bool, t_min: f64) -> Vec<Tri> {
+pub fn propeller(
+    blades: usize,
+    d: f64,
+    hub: f64,
+    c_root: f64,
+    c_tip: f64,
+    pitch: f64,
+    tc: f64,
+    ccw: bool,
+    t_min: f64,
+) -> Vec<Tri> {
     let d = d.max(1e-9);
     let rt = 0.5 * d;
     let rh = (0.5 * hub).clamp(0.02 * rt, 0.6 * rt);
@@ -265,7 +284,10 @@ pub fn propeller(blades: usize, d: f64, hub: f64, c_root: f64, c_tip: f64, pitch
         .max(0.35 * c_root);
     m.extend(cylinder_mesh(rh, hz, 32));
     if !ccw {
-        m = m.into_iter().map(|t| [[t[0][0], -t[0][1], t[0][2]], [t[2][0], -t[2][1], t[2][2]], [t[1][0], -t[1][1], t[1][2]]]).collect();
+        m = m
+            .into_iter()
+            .map(|t| [[t[0][0], -t[0][1], t[0][2]], [t[2][0], -t[2][1], t[2][2]], [t[1][0], -t[1][1], t[1][2]]])
+            .collect();
     }
     m
 }
@@ -273,7 +295,8 @@ pub fn propeller(blades: usize, d: f64, hub: f64, c_root: f64, c_tip: f64, pitch
 /// Triangles of an STL file (binary or ASCII) scaled by `s`.
 pub fn read_stl(path: &str, s: f64) -> Result<Vec<Tri>, String> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let ascii = data.starts_with(b"solid") && std::str::from_utf8(&data[..data.len().min(4096)]).map(|t| t.contains("facet")).unwrap_or(false);
+    let ascii = data.starts_with(b"solid")
+        && std::str::from_utf8(&data[..data.len().min(4096)]).map(|t| t.contains("facet")).unwrap_or(false);
     let mut m = vec![];
     if ascii {
         let text = String::from_utf8_lossy(&data);
@@ -316,7 +339,11 @@ pub fn read_stl(path: &str, s: f64) -> Result<Vec<Tri>, String> {
 pub fn parse_poly(t: &str) -> Result<Vec<[f64; 2]>, String> {
     let mut v = vec![];
     for part in t.split([';', '\n']) {
-        let n: Vec<f64> = part.split([' ', ',', '\t']).filter(|x| !x.trim().is_empty()).filter_map(|x| x.trim().parse().ok()).collect();
+        let n: Vec<f64> = part
+            .split([' ', ',', '\t'])
+            .filter(|x| !x.trim().is_empty())
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
         match n.len() {
             0 => {}
             2 => v.push([n[0], n[1]]),
@@ -331,7 +358,11 @@ pub fn parse_poly(t: &str) -> Result<Vec<[f64; 2]>, String> {
 
 /// Convex hull (counter-clockwise) of points in the plane.
 pub fn convex_hull(mut p: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    p.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal).then(a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal)));
+    p.sort_by(|a, b| {
+        a[0].partial_cmp(&b[0])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
     p.dedup();
     if p.len() < 3 {
         return p;
@@ -340,7 +371,8 @@ pub fn convex_hull(mut p: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     let mut h: Vec<[f64; 2]> = vec![];
     for pass in 0..2 {
         let start = h.len();
-        let it: Box<dyn Iterator<Item = &[f64; 2]>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        let it: Box<dyn Iterator<Item = &[f64; 2]>> =
+            if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
         for q in it {
             while h.len() >= start + 2 && cr(h[h.len() - 2], h[h.len() - 1], *q) <= 0.0 {
                 h.pop();

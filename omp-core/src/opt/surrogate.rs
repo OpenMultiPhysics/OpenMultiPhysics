@@ -5,18 +5,17 @@
 
 use crate::opt::bo::{log_ei, log_ei_and_grad};
 use crate::opt::gp::{
-    build_r_from_f, dot, dubrule_bii_diag, solve_gls_and_lml, solve_lower, solve_lower_t,
-    solve_upper, solve_upper_t, GaussianProcess, MeanKind,
+    GaussianProcess, MeanKind, build_r_from_f, dot, dubrule_bii_diag, solve_gls_and_lml, solve_lower, solve_lower_t,
+    solve_upper, solve_upper_t,
 };
 use crate::opt::kpi::objective_to_min;
-use crate::opt::lbfgsb::{minimize_box_split, slsqp_penalty, LbfgsbConfig, LbfgsbResult};
-use crate::opt::nsga2::{assign_crowding_distance, fast_nondominated_sort, Individual, Nsga2Solver};
+use crate::opt::lbfgsb::{LbfgsbConfig, LbfgsbResult, minimize_box_split, slsqp_penalty};
+use crate::opt::nsga2::{Individual, Nsga2Solver, assign_crowding_distance, fast_nondominated_sort};
 use crate::opt::pce::Pce;
 use crate::opt::pinn::{MlpPinn, PinnConfig};
 use crate::opt::samplers::{DomainCodec, SobolSeq};
 use crate::opt::schema::{
-    Candidate, Constraint, EvalStatus, Objective, OptGoal, SurrogateConfig, SurrogateDiagnostics,
-    SurrogateKind,
+    Candidate, Constraint, EvalStatus, Objective, OptGoal, SurrogateConfig, SurrogateDiagnostics, SurrogateKind,
 };
 use faer::linalg::solvers::SolveLstsq;
 use faer::{Mat, Side};
@@ -118,11 +117,7 @@ fn rbf_dphi_over_r(r: f64, kernel: RbfKernel, eps: f64, dim: usize) -> f64 {
 }
 
 fn euclid_dist(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).powi(2))
-        .sum::<f64>()
-        .sqrt()
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
 }
 
 fn solve_rbf_system(
@@ -199,11 +194,7 @@ fn solve_rbf_system(
             norm_m = norm_m.max(col_m);
             norm_inv = norm_inv.max(col_inv);
         }
-        let cond_est = if inv_finite {
-            norm_m * norm_inv
-        } else {
-            f64::INFINITY
-        };
+        let cond_est = if inv_finite { norm_m * norm_inv } else { f64::INFINITY };
 
         // Relative linear residual ||M x - rhs||_2 / ||rhs||_2
         let mut res_sq = 0.0f64;
@@ -218,11 +209,7 @@ fn solve_rbf_system(
             res_sq += diff * diff;
             rhs_sq += rhs_i * rhs_i;
         }
-        let rel_res = if res_sq.is_finite() {
-            (res_sq / rhs_sq.max(1e-30)).sqrt()
-        } else {
-            f64::INFINITY
-        };
+        let rel_res = if res_sq.is_finite() { (res_sq / rhs_sq.max(1e-30)).sqrt() } else { f64::INFINITY };
 
         // Exact Rippa (1999) LOO error vector: e_i = w_i / (M^{-1})_{ii}
         let mut errs_valid: Vec<(usize, f64)> = Vec::with_capacity(n);
@@ -271,8 +258,7 @@ fn solve_rbf_system(
             None => true,
             Some((fb_valid, fb_res, fb_cond, _)) => {
                 valid_diag > *fb_valid
-                    || (valid_diag == *fb_valid
-                        && (rel_res < *fb_res || (rel_res == *fb_res && cond_est < *fb_cond)))
+                    || (valid_diag == *fb_valid && (rel_res < *fb_res || (rel_res == *fb_res && cond_est < *fb_cond)))
             }
         };
         if take_fb {
@@ -306,9 +292,7 @@ impl RbfSurrogate {
         if d == 0 {
             return Err("RbfSurrogate::fit requires dimension >= 1".into());
         }
-        if x.iter().any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
-            || y.iter().any(|v| !v.is_finite())
-        {
+        if x.iter().any(|r| r.len() != d || r.iter().any(|v| !v.is_finite())) || y.iter().any(|v| !v.is_finite()) {
             return Err("RbfSurrogate::fit received mismatched or non-finite inputs".into());
         }
 
@@ -327,17 +311,10 @@ impl RbfSurrogate {
                 x_span[j] = sp;
             }
         }
-        let x_norm: Vec<Vec<f64>> = x
-            .iter()
-            .map(|r| (0..d).map(|j| (r[j] - x_lo[j]) / x_span[j]).collect())
-            .collect();
+        let x_norm: Vec<Vec<f64>> = x.iter().map(|r| (0..d).map(|j| (r[j] - x_lo[j]) / x_span[j]).collect()).collect();
 
         let y_mean = y.iter().sum::<f64>() / n as f64;
-        let var = if n > 1 {
-            y.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / n as f64
-        } else {
-            0.0
-        };
+        let var = if n > 1 { y.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / n as f64 } else { 0.0 };
         let y_std_raw = var.sqrt();
         if n == 1 || y_std_raw <= 1e-15 {
             return Ok(Self {
@@ -362,13 +339,7 @@ impl RbfSurrogate {
 
         // Use linear polynomial tail when P = [1, X_norm] has full column rank
         let has_linear_tail = if n >= d + 2 {
-            let p_mat = Mat::<f64>::from_fn(n, d + 1, |i, j| {
-                if j == 0 {
-                    1.0
-                } else {
-                    x_norm[i][j - 1]
-                }
-            });
+            let p_mat = Mat::<f64>::from_fn(n, d + 1, |i, j| if j == 0 { 1.0 } else { x_norm[i][j - 1] });
             let pt_p = p_mat.transpose() * p_mat.as_ref();
             pt_p.llt(Side::Lower).is_ok()
         } else {
@@ -391,11 +362,7 @@ impl RbfSurrogate {
             }
         }
         nn_dists.sort_by(|a, b| a.total_cmp(b));
-        let median_nn = nn_dists
-            .get(nn_dists.len() / 2)
-            .copied()
-            .unwrap_or(0.5)
-            .max(1e-4);
+        let median_nn = nn_dists.get(nn_dists.len() / 2).copied().unwrap_or(0.5).max(1e-4);
         let max_nn = nn_dists.last().copied().unwrap_or(0.5).max(1e-4);
 
         let candidates_eps: Vec<f64> = if let Some(e) = eps_override {
@@ -403,39 +370,27 @@ impl RbfSurrogate {
         } else {
             match kernel {
                 RbfKernel::ThinPlateSpline => vec![1.0],
-                RbfKernel::Gaussian => [
-                    0.01, 0.02, 0.04, 0.07, 0.12, 0.2, 0.35, 0.6, 1.0, 1.7, 2.8, 4.8,
-                ]
-                .iter()
-                .map(|&c| c / median_nn)
-                .collect(),
-                RbfKernel::WendlandC2 => [1.5, 2.2, 3.2, 4.5, 6.5, 10.0]
+                RbfKernel::Gaussian => [0.01, 0.02, 0.04, 0.07, 0.12, 0.2, 0.35, 0.6, 1.0, 1.7, 2.8, 4.8]
                     .iter()
-                    .map(|&mult| 1.0 / (mult * max_nn))
+                    .map(|&c| c / median_nn)
                     .collect(),
+                RbfKernel::WendlandC2 => {
+                    [1.5, 2.2, 3.2, 4.5, 6.5, 10.0].iter().map(|&mult| 1.0 / (mult * max_nn)).collect()
+                }
             }
         };
 
         let mut best: Option<(f64, Vec<f64>, Vec<f64>, f64, f64, f64, f64)> = None;
         for eps in candidates_eps {
-            if let Some((w, pc, ridge, ss_err, q2, nrmse)) = solve_rbf_system(
-                &x_norm,
-                y,
-                &y_norm,
-                y_mean,
-                y_std_raw,
-                &dist_mat,
-                has_linear_tail,
-                kernel,
-                eps,
-            ) {
+            if let Some((w, pc, ridge, ss_err, q2, nrmse)) =
+                solve_rbf_system(&x_norm, y, &y_norm, y_mean, y_std_raw, &dist_mat, has_linear_tail, kernel, eps)
+            {
                 let take = match &best {
                     None => true,
                     Some((_, _, _, _, best_sse, best_q2, _)) => {
                         let cur_full = q2.is_finite();
                         let best_full = best_q2.is_finite();
-                        (cur_full && !best_full)
-                            || (cur_full == best_full && ss_err < *best_sse)
+                        (cur_full && !best_full) || (cur_full == best_full && ss_err < *best_sse)
                     }
                 };
                 if take {
@@ -468,9 +423,7 @@ impl RbfSurrogate {
 
     #[inline]
     fn normalize_x(&self, x: &[f64]) -> Vec<f64> {
-        (0..self.dim)
-            .map(|j| (x.get(j).copied().unwrap_or(0.0) - self.x_lo[j]) / self.x_span[j])
-            .collect()
+        (0..self.dim).map(|j| (x.get(j).copied().unwrap_or(0.0) - self.x_lo[j]) / self.x_span[j]).collect()
     }
 
     /// Evaluates the RBF prediction at `x`.
@@ -507,9 +460,7 @@ impl RbfSurrogate {
                 }
             }
         }
-        (0..self.dim)
-            .map(|j| (self.y_std / self.x_span[j]) * grad_norm[j])
-            .collect()
+        (0..self.dim).map(|j| (self.y_std / self.x_span[j]) * grad_norm[j]).collect()
     }
 
     /// Evaluates `(value, df/dx)` at `x` in a single pass over RBF centers.
@@ -536,9 +487,7 @@ impl RbfSurrogate {
             }
         }
         let val = self.y_mean + self.y_std * val_norm;
-        let grad = (0..self.dim)
-            .map(|j| (self.y_std / self.x_span[j]) * grad_norm[j])
-            .collect();
+        let grad = (0..self.dim).map(|j| (self.y_std / self.x_span[j]) * grad_norm[j]).collect();
         (val, grad)
     }
 
@@ -592,11 +541,7 @@ fn target_std_like_gp(y: &[f64]) -> f64 {
         return m.abs().max(1e-12);
     }
     let s = (y.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / n as f64).sqrt();
-    if s <= 1e-15 {
-        m.abs().max(1e-12)
-    } else {
-        s
-    }
+    if s <= 1e-15 { m.abs().max(1e-12) } else { s }
 }
 
 /// Kennedy & O'Hagan (2000) autoregressive multi-fidelity Gaussian Process `f_H(x) = rho * f_L(x) + delta(x)`
@@ -672,17 +617,10 @@ impl CoKriging {
         let rho_ols = if den > 1e-24 { (num / den).clamp(-5.0, 5.0) } else { 1.0 };
 
         let eval_delta_lml = |rho_try: f64, restarts: usize| -> Result<(f64, GaussianProcess, Vec<f64>), String> {
-            let d_vec: Vec<f64> = y_high
-                .iter()
-                .zip(mu_l_at_h.iter())
-                .map(|(&yh, &ml)| yh - rho_try * ml)
-                .collect();
+            let d_vec: Vec<f64> = y_high.iter().zip(mu_l_at_h.iter()).map(|(&yh, &ml)| yh - rho_try * ml).collect();
             let d_mean = d_vec.iter().sum::<f64>() / n_high as f64;
-            let d_var = if n_high > 1 {
-                d_vec.iter().map(|&v| (v - d_mean).powi(2)).sum::<f64>() / n_high as f64
-            } else {
-                0.0
-            };
+            let d_var =
+                if n_high > 1 { d_vec.iter().map(|&v| (v - d_mean).powi(2)).sum::<f64>() / n_high as f64 } else { 0.0 };
             let d_std_raw = d_var.sqrt();
             let gp_d = GaussianProcess::fit(x_high, &d_vec, MeanKind::Ordinary, restarts, seed ^ 0x434f)?;
             // Jacobian of y_norm = (d - d_mean) / d_std_raw puts LML on a common physical scale across rho
@@ -826,13 +764,10 @@ impl CoKriging {
         solve_lower(&l_mat, n_tot, &mut f_blk[n_tot..2 * n_tot]);
 
         let r_blk = build_r_from_f(&f_blk, n_tot, 2, 1e-12);
-        let mut z_y: Vec<f64> = (0..n_tot)
-            .map(|i| if i < n_low { y_low[i] } else { y_high[i - n_low] })
-            .collect();
+        let mut z_y: Vec<f64> = (0..n_tot).map(|i| if i < n_low { y_low[i] } else { y_high[i - n_low] }).collect();
         solve_lower(&l_mat, n_tot, &mut z_y);
 
-        let (beta_blk, alpha_blk, _) =
-            solve_gls_and_lml(&l_mat, &f_blk, &r_blk, &z_y, logdet, n_tot, 2);
+        let (beta_blk, alpha_blk, _) = solve_gls_and_lml(&l_mat, &f_blk, &r_blk, &z_y, logdet, n_tot, 2);
 
         // Exact Dubrule (1983) LOO on the n_high HF observations (diagonal-only)
         let bii = dubrule_bii_diag(&l_mat, &f_blk, &r_blk, n_tot, 2, n_low);
@@ -848,11 +783,7 @@ impl CoKriging {
             y_min = y_min.min(y_high[k]);
             y_max = y_max.max(y_high[k]);
         }
-        let q2_loo = if ss_tot > 1e-30 {
-            1.0 - ss_err / ss_tot
-        } else {
-            1.0
-        };
+        let q2_loo = if ss_tot > 1e-30 { 1.0 - ss_err / ss_tot } else { 1.0 };
         let rmse = (ss_err / n_high as f64).sqrt();
         let span = (y_max - y_min).max(target_std_like_gp(y_high)).max(1e-12);
         let nrmse_loo = rmse / span;
@@ -908,10 +839,7 @@ impl CoKriging {
         solve_lower(&self.l_mat, n_tot, &mut w);
         let w_norm2 = dot(&w, &w);
 
-        let mut t = [
-            rho - dot(&self.f_blk[0..n_tot], &w),
-            1.0 - dot(&self.f_blk[n_tot..2 * n_tot], &w),
-        ];
+        let mut t = [rho - dot(&self.f_blk[0..n_tot], &w), 1.0 - dot(&self.f_blk[n_tot..2 * n_tot], &w)];
         solve_upper_t(&self.r_blk, 2, &mut t);
         let t_norm2 = t[0] * t[0] + t[1] * t[1];
 
@@ -967,10 +895,7 @@ impl CoKriging {
         solve_lower(&self.l_mat, n_tot, &mut w);
         let w_norm2 = dot(&w, &w);
 
-        let mut t = [
-            rho - dot(&self.f_blk[0..n_tot], &w),
-            1.0 - dot(&self.f_blk[n_tot..2 * n_tot], &w),
-        ];
+        let mut t = [rho - dot(&self.f_blk[0..n_tot], &w), 1.0 - dot(&self.f_blk[n_tot..2 * n_tot], &w)];
         solve_upper_t(&self.r_blk, 2, &mut t);
         let t_norm2 = t[0] * t[0] + t[1] * t[1];
 
@@ -1015,7 +940,11 @@ impl CoKriging {
         let warning = if self.q2_loo < 0.95 {
             Some(format!(
                 "Co-Kriging HF LOO Q² = {:.3} < 0.95 for '{}' (n_H = {}, n_L = {}, rho = {:.2})",
-                self.q2_loo, output_name, self.x_high.len(), self.x_low.len(), self.rho
+                self.q2_loo,
+                output_name,
+                self.x_high.len(),
+                self.x_low.len(),
+                self.rho
             ))
         } else {
             None
@@ -1032,13 +961,7 @@ impl CoKriging {
 
     /// Cost-weighted multi-fidelity infill selection returning `(x_next, query_high_fidelity)`
     /// (`true` = high fidelity, `false` = low fidelity).
-    pub fn suggest_mf_next(
-        &self,
-        best_y: f64,
-        cost_low: f64,
-        cost_high: f64,
-        seed: u64,
-    ) -> (Vec<f64>, bool) {
+    pub fn suggest_mf_next(&self, best_y: f64, cost_low: f64, cost_high: f64, seed: u64) -> (Vec<f64>, bool) {
         let d = self.dim;
         let c_l = cost_low.max(1e-12);
         let c_h = cost_high.max(1e-12);
@@ -1067,11 +990,8 @@ impl CoKriging {
 
         let n_pool = (256 * d.min(4)).clamp(256, 1024);
         let mut sb = SobolSeq::new(d, true, seed ^ 0x4d46_424f);
-        let mut pool: Vec<Vec<f64>> = sb
-            .draw(n_pool)
-            .into_iter()
-            .map(|u| (0..d).map(|j| lo[j] + u[j] * (hi[j] - lo[j])).collect())
-            .collect();
+        let mut pool: Vec<Vec<f64>> =
+            sb.draw(n_pool).into_iter().map(|u| (0..d).map(|j| lo[j] + u[j] * (hi[j] - lo[j])).collect()).collect();
 
         // Polish top candidates for HF log-EI via L-BFGS-B
         let mut scored_ei: Vec<(usize, f64)> = crate::opt::opt_par_install(|| {
@@ -1085,18 +1005,8 @@ impl CoKriging {
         });
         scored_ei.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let lcfg = LbfgsbConfig {
-            max_iter: 30,
-            m: 6,
-            gtol: 1e-6,
-            ftol: 1e-10,
-            max_evals: 60,
-        };
-        let top_starts: Vec<Vec<f64>> = scored_ei
-            .iter()
-            .take(4)
-            .map(|&(idx, _)| pool[idx].clone())
-            .collect();
+        let lcfg = LbfgsbConfig { max_iter: 30, m: 6, gtol: 1e-6, ftol: 1e-10, max_evals: 60 };
+        let top_starts: Vec<Vec<f64>> = scored_ei.iter().take(4).map(|&(idx, _)| pool[idx].clone()).collect();
         let polished: Vec<LbfgsbResult> = crate::opt::opt_par_install(|| {
             top_starts
                 .par_iter()
@@ -1194,11 +1104,7 @@ impl CoKriging {
             }
         }
 
-        if best_util > f64::NEG_INFINITY {
-            (best_pt, best_is_hf)
-        } else {
-            (fallback_pt, fallback_hf)
-        }
+        if best_util > f64::NEG_INFINITY { (best_pt, best_is_hf) } else { (fallback_pt, fallback_hf) }
     }
 }
 
@@ -1322,16 +1228,12 @@ impl SurrogateModel {
         match self {
             Self::Pinn(pinn) => {
                 let compiled = pinn.compiled_inference();
-                let ys = compiled
-                    .predict_batch(xs)
-                    .unwrap_or_else(|_| pinn.predict_batch(xs));
+                let ys = compiled.predict_batch(xs).unwrap_or_else(|_| pinn.predict_batch(xs));
                 ys.into_iter().map(|y| (y, 0.0)).collect()
             }
             _ => {
                 if xs.len() >= 32 {
-                    crate::opt::opt_par_install(|| {
-                        xs.par_iter().map(|x| self.predict(x)).collect()
-                    })
+                    crate::opt::opt_par_install(|| xs.par_iter().map(|x| self.predict(x)).collect())
                 } else {
                     xs.iter().map(|x| self.predict(x)).collect()
                 }
@@ -1451,33 +1353,16 @@ pub fn screen_surrogate(
         scalar: f64,
     }
 
-    let make_rec = |u: Vec<f64>,
-                    raw_objs: Vec<f64>,
-                    min_objs: Vec<f64>,
-                    cons: Vec<f64>,
-                    stds: Vec<f64>|
-     -> Option<ScreenRec> {
-        if raw_objs.iter().any(|v| !v.is_finite()) || cons.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        let max_viol = cons.iter().fold(0.0f64, |acc, &g| acc.max(g));
-        let feasible = max_viol <= 0.0;
-        let scalar: f64 = objectives[..k_obj]
-            .iter()
-            .zip(min_objs.iter())
-            .map(|(o, &m)| o.weight * m)
-            .sum();
-        Some(ScreenRec {
-            u,
-            raw_objs,
-            min_objs,
-            cons,
-            stds,
-            feasible,
-            max_viol,
-            scalar,
-        })
-    };
+    let make_rec =
+        |u: Vec<f64>, raw_objs: Vec<f64>, min_objs: Vec<f64>, cons: Vec<f64>, stds: Vec<f64>| -> Option<ScreenRec> {
+            if raw_objs.iter().any(|v| !v.is_finite()) || cons.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            let max_viol = cons.iter().fold(0.0f64, |acc, &g| acc.max(g));
+            let feasible = max_viol <= 0.0;
+            let scalar: f64 = objectives[..k_obj].iter().zip(min_objs.iter()).map(|(o, &m)| o.weight * m).sum();
+            Some(ScreenRec { u, raw_objs, min_objs, cons, stds, feasible, max_viol, scalar })
+        };
 
     let build_rec = |u: Vec<f64>| -> Option<ScreenRec> {
         let (raw_objs, min_objs, cons, stds) = eval_point(&u);
@@ -1486,12 +1371,8 @@ pub fn screen_surrogate(
 
     let eval_batch = |pts: &[Vec<f64>]| -> Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
         let n = pts.len();
-        let obj_preds: Vec<Vec<(f64, f64)>> = (0..k_obj)
-            .map(|m| obj_surrogates[m].predict_batch(pts))
-            .collect();
-        let con_preds: Vec<Vec<(f64, f64)>> = (0..k_con)
-            .map(|m| con_surrogates[m].predict_batch(pts))
-            .collect();
+        let obj_preds: Vec<Vec<(f64, f64)>> = (0..k_obj).map(|m| obj_surrogates[m].predict_batch(pts)).collect();
+        let con_preds: Vec<Vec<(f64, f64)>> = (0..k_con).map(|m| con_surrogates[m].predict_batch(pts)).collect();
         (0..n)
             .map(|i| {
                 let mut raw_objs = Vec::with_capacity(k_obj);
@@ -1517,9 +1398,7 @@ pub fn screen_surrogate(
     let mut recs: Vec<ScreenRec> = pool_u
         .into_iter()
         .zip(qmc_evals)
-        .filter_map(|(u, (raw_objs, min_objs, cons, stds))| {
-            make_rec(u, raw_objs, min_objs, cons, stds)
-        })
+        .filter_map(|(u, (raw_objs, min_objs, cons, stds))| make_rec(u, raw_objs, min_objs, cons, stds))
         .collect();
 
     if k_obj == 1 {
@@ -1535,13 +1414,7 @@ pub fn screen_surrogate(
 
         let lo = vec![0.0; d];
         let hi = vec![1.0; d];
-        let cfg = LbfgsbConfig {
-            max_iter: 40,
-            m: 8,
-            gtol: 1e-6,
-            ftol: 1e-10,
-            max_evals: 80,
-        };
+        let cfg = LbfgsbConfig { max_iter: 40, m: 8, gtol: 1e-6, ftol: 1e-10, max_evals: 80 };
         let obj0 = &objectives[0];
         let surr0 = &obj_surrogates[0];
         let map_scalar_val = |raw: f64| -> f64 {
@@ -1557,14 +1430,8 @@ pub fn screen_surrogate(
         };
         let map_scalar_val_grad = |raw: f64, g_raw: Vec<f64>| -> (f64, Vec<f64>) {
             match obj0.goal {
-                OptGoal::Minimize => (
-                    obj0.weight * raw,
-                    g_raw.into_iter().map(|v| obj0.weight * v).collect(),
-                ),
-                OptGoal::Maximize => (
-                    -obj0.weight * raw,
-                    g_raw.into_iter().map(|v| -obj0.weight * v).collect(),
-                ),
+                OptGoal::Minimize => (obj0.weight * raw, g_raw.into_iter().map(|v| obj0.weight * v).collect()),
+                OptGoal::Maximize => (-obj0.weight * raw, g_raw.into_iter().map(|v| -obj0.weight * v).collect()),
                 OptGoal::Target(t) => {
                     let diff = raw - t;
                     let eps = 1e-12;
@@ -1609,11 +1476,7 @@ pub fn screen_surrogate(
                         })
                         .0
                     };
-                    if x_opt.iter().all(|v| v.is_finite()) {
-                        build_rec(x_opt)
-                    } else {
-                        None
-                    }
+                    if x_opt.iter().all(|v| v.is_finite()) { build_rec(x_opt) } else { None }
                 })
                 .collect()
         });
@@ -1656,21 +1519,14 @@ pub fn screen_surrogate(
         });
         order
     } else {
-        let mut inds: Vec<Individual> = recs
-            .iter()
-            .map(|r| Individual::new(r.u.clone(), r.min_objs.clone(), r.cons.clone()))
-            .collect();
+        let mut inds: Vec<Individual> =
+            recs.iter().map(|r| Individual::new(r.u.clone(), r.min_objs.clone(), r.cons.clone())).collect();
         let fronts = fast_nondominated_sort(&mut inds);
         let mut order = Vec::with_capacity(recs.len());
         for front in fronts {
             assign_crowding_distance(&mut inds, &front);
             let mut sorted_f = front;
-            sorted_f.sort_by(|&a, &b| {
-                inds[b]
-                    .crowding
-                    .total_cmp(&inds[a].crowding)
-                    .then_with(|| a.cmp(&b))
-            });
+            sorted_f.sort_by(|&a, &b| inds[b].crowding.total_cmp(&inds[a].crowding).then_with(|| a.cmp(&b)));
             order.extend(sorted_f);
         }
         order
@@ -1689,10 +1545,8 @@ pub fn screen_surrogate(
             if selected.contains(&idx) {
                 continue;
             }
-            let min_dist = selected
-                .iter()
-                .map(|&s| euclid_dist(&recs[idx].u, &recs[s].u))
-                .fold(f64::INFINITY, f64::min);
+            let min_dist =
+                selected.iter().map(|&s| euclid_dist(&recs[idx].u, &recs[s].u)).fold(f64::INFINITY, f64::min);
             if min_dist < 1e-6 {
                 continue;
             }

@@ -18,8 +18,8 @@
 //!
 //! Gaspari & Cohn 1999, *Q. J. R. Meteorol. Soc.* 125, 723–757, eq. 4.10 (support `2c`).
 
-use super::{innovation, meas_cov, DMat, Filter, StateModel};
-use crate::rom::linalg::{cholesky, chol_solve_mat, sym_eig};
+use super::{DMat, Filter, StateModel, innovation, meas_cov};
+use crate::rom::linalg::{chol_solve_mat, cholesky, sym_eig};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
@@ -105,7 +105,12 @@ impl EnKf {
         if let Some(loc) = &opts.localization
             && (loc.state_pos.len() != n || loc.obs_pos.len() != model.ny())
         {
-            return Err(format!("localization: {} state and {} measurement positions, expected {n} and {}", loc.state_pos.len(), loc.obs_pos.len(), model.ny()));
+            return Err(format!(
+                "localization: {} state and {} measurement positions, expected {n} and {}",
+                loc.state_pos.len(),
+                loc.obs_pos.len(),
+                model.ny()
+            ));
         }
         let mut rng = ChaCha8Rng::seed_from_u64(opts.seed);
         let l = cholesky(p0)?;
@@ -162,7 +167,14 @@ impl EnKf {
         a
     }
 
-    fn analysis_stochastic(&mut self, y: &[f64], r: &DMat, a: &DMat, hx: &[Vec<f64>], ybar: &[f64]) -> Result<(), String> {
+    fn analysis_stochastic(
+        &mut self,
+        y: &[f64],
+        r: &DMat,
+        a: &DMat,
+        hx: &[Vec<f64>],
+        ybar: &[f64],
+    ) -> Result<(), String> {
         let ne = self.ens.len();
         let ny = y.len();
         let n = self.model.nx();
@@ -282,14 +294,18 @@ impl EnKf {
                 let rows: Vec<Result<Vec<f64>, String>> = (0..n)
                     .into_par_iter()
                     .map(|i| {
-                        let rho: Vec<f64> = (0..ny).map(|o| gaspari_cohn(dist(&loc.state_pos[i], &loc.obs_pos[o]), loc.half_width)).collect();
+                        let rho: Vec<f64> = (0..ny)
+                            .map(|o| gaspari_cohn(dist(&loc.state_pos[i], &loc.obs_pos[o]), loc.half_width))
+                            .collect();
                         let ai = a.row(i);
                         if rho.iter().all(|v| *v <= 0.0) {
                             return Ok(ai.iter().map(|v| mean[i] + v).collect());
                         }
                         let rinv = DMat::diag(&(0..ny).map(|o| rho[o] / r.at(o, o)).collect::<Vec<f64>>());
                         let (wbar, w) = Self::etkf_weights(&ha, &rinv, &d)?;
-                        Ok((0..ne).map(|j| mean[i] + (0..ne).map(|k| ai[k] * (wbar[k] + w.at(k, j))).sum::<f64>()).collect())
+                        Ok((0..ne)
+                            .map(|j| mean[i] + (0..ne).map(|k| ai[k] * (wbar[k] + w.at(k, j))).sum::<f64>())
+                            .collect())
                     })
                     .collect();
                 for (i, row) in rows.into_iter().enumerate() {
@@ -326,7 +342,8 @@ impl Filter for EnKf {
         let t = self.t;
         self.ens.par_iter_mut().for_each(|x| model.step(x, &u, t, dt));
         let q = self.model.process_noise(dt);
-        if q.rows == self.mean.len() && q.max_abs() > 0.0
+        if q.rows == self.mean.len()
+            && q.max_abs() > 0.0
             && let Ok(l) = cholesky(&q)
         {
             let zero = vec![0.0; q.rows];

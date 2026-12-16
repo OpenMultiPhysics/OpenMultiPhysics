@@ -18,6 +18,7 @@ pub mod abaqus;
 pub mod amr;
 pub mod cache;
 pub mod deck;
+pub mod defs;
 pub mod electro;
 pub mod geom;
 pub mod implicit_mesh;
@@ -28,6 +29,7 @@ pub mod mesh2d;
 pub mod mesh3d;
 pub mod meshops;
 pub mod nastran;
+pub mod params;
 pub mod patch;
 pub mod periodic;
 pub mod quality;
@@ -36,8 +38,12 @@ pub mod sizing;
 pub mod sweep;
 pub mod vtopo;
 
+pub use defs::{channel_notes, defs, specific_help};
 pub use patch::{PatchInfo, PatchOrigin, SurfKind};
-pub use select::{CadFaceId, DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE, IMPORT_PATCH_BASE, Picked, SelCache, SurfaceGraph, WHOLE_PATCH_COVER};
+pub use select::{
+    CadFaceId, DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE, IMPORT_PATCH_BASE, Picked, SelCache, SurfaceGraph,
+    WHOLE_PATCH_COVER,
+};
 
 use geom::{V3, add, cross, dist, dot, scale, sub, unit};
 use serde::{Deserialize, Serialize};
@@ -77,12 +83,36 @@ impl BoolOp {
 #[serde(tag = "type")]
 pub enum Shape {
     // ---- solids (3D)
-    Box { center: V3, size: V3, rot: V3 },
-    Sphere { center: V3, r: f64 },
-    Cylinder { a: V3, b: V3, r: f64 },
-    Cone { a: V3, b: V3, ra: f64, rb: f64 },
-    Torus { center: V3, axis: V3, major: f64, minor: f64 },
-    Ellipsoid { center: V3, semi: V3 },
+    Box {
+        center: V3,
+        size: V3,
+        rot: V3,
+    },
+    Sphere {
+        center: V3,
+        r: f64,
+    },
+    Cylinder {
+        a: V3,
+        b: V3,
+        r: f64,
+    },
+    Cone {
+        a: V3,
+        b: V3,
+        ra: f64,
+        rb: f64,
+    },
+    Torus {
+        center: V3,
+        axis: V3,
+        major: f64,
+        minor: f64,
+    },
+    Ellipsoid {
+        center: V3,
+        semi: V3,
+    },
     /// Closed triangle surface (STL / OBJ export of a CAD model, or a STEP / IGES / BREP file),
     /// usable in booleans. Its surface is divided into patches that areas can select by number
     /// ([`Selector::CadFace`]): the B-rep faces of a CAD file, the groups of an OBJ / STL file, or
@@ -96,22 +126,63 @@ pub enum Shape {
         crease: f64,
     },
     /// Ready-made volume mesh (Gmsh .msh, Abaqus .inp, TetGen); replaces the mesher.
-    VolumeMesh { path: String, scale: f64, offset: V3 },
+    VolumeMesh {
+        path: String,
+        scale: f64,
+        offset: V3,
+    },
     // ---- planar regions (2D, in the part plane's u-v coordinates)
-    Rect { center: [f64; 2], size: [f64; 2], angle: f64 },
-    Circle { center: [f64; 2], r: f64 },
-    Ellipse { center: [f64; 2], semi: [f64; 2], angle: f64 },
-    Polygon { pts: Vec<[f64; 2]> },
+    Rect {
+        center: [f64; 2],
+        size: [f64; 2],
+        angle: f64,
+    },
+    Circle {
+        center: [f64; 2],
+        r: f64,
+    },
+    Ellipse {
+        center: [f64; 2],
+        semi: [f64; 2],
+        angle: f64,
+    },
+    Polygon {
+        pts: Vec<[f64; 2]>,
+    },
     /// Triangulated (possibly curved) shell surface from STL / OBJ.
-    ShellMesh { path: String, scale: f64, offset: V3 },
+    ShellMesh {
+        path: String,
+        scale: f64,
+        offset: V3,
+    },
     // ---- curves (1D)
-    Line { a: V3, b: V3 },
+    Line {
+        a: V3,
+        b: V3,
+    },
     /// Circular arc around `axis` through `center`, starting at `start`, sweeping `angle` degrees.
-    Arc { center: V3, start: V3, axis: V3, angle: f64 },
-    Polyline { pts: Vec<V3> },
-    Helix { center: V3, axis: V3, radius: f64, pitch: f64, turns: f64 },
+    Arc {
+        center: V3,
+        start: V3,
+        axis: V3,
+        angle: f64,
+    },
+    Polyline {
+        pts: Vec<V3>,
+    },
+    Helix {
+        center: V3,
+        axis: V3,
+        radius: f64,
+        pitch: f64,
+        turns: f64,
+    },
     /// Polyline read from a CSV / text file of x, y, z rows.
-    PointsFile { path: String, scale: f64, offset: V3 },
+    PointsFile {
+        path: String,
+        scale: f64,
+        offset: V3,
+    },
 }
 
 impl Shape {
@@ -169,7 +240,10 @@ impl Shape {
     }
 
     pub fn is_import(&self) -> bool {
-        matches!(self, Shape::SurfaceMesh { .. } | Shape::VolumeMesh { .. } | Shape::ShellMesh { .. } | Shape::PointsFile { .. })
+        matches!(
+            self,
+            Shape::SurfaceMesh { .. } | Shape::VolumeMesh { .. } | Shape::ShellMesh { .. } | Shape::PointsFile { .. }
+        )
     }
 }
 
@@ -208,22 +282,42 @@ impl Plane {
 #[serde(tag = "type")]
 pub enum Selector {
     /// Nodes within `radius` of painted points (brush strokes on the mesh).
-    Paint { pts: Vec<V3>, radius: f64 },
+    Paint {
+        pts: Vec<V3>,
+        radius: f64,
+    },
     /// Explicit node numbers of the current mesh.
-    Nodes { ids: Vec<u32> },
-    Box { min: V3, max: V3 },
-    Sphere { center: V3, r: f64 },
+    Nodes {
+        ids: Vec<u32>,
+    },
+    Box {
+        min: V3,
+        max: V3,
+    },
+    Sphere {
+        center: V3,
+        r: f64,
+    },
     /// Nodes within `tol` of the plane through `point` with `normal`.
-    Plane { point: V3, normal: V3, tol: f64 },
+    Plane {
+        point: V3,
+        normal: V3,
+        tol: f64,
+    },
     /// The node nearest to a point.
-    Nearest { point: V3 },
+    Nearest {
+        point: V3,
+    },
     /// Every node (or every boundary node of a solid).
     All,
     /// Tangent chain on the surface: the facets (solids: boundary facets, shells: elements)
     /// reachable from the facet nearest to `seed` across shared edges, while neighbouring facet
     /// normals differ by less than `angle` degrees. Evaluated on every mesh, so it survives
     /// remeshing (see [`select`]).
-    Tangent { seed: V3, angle: f64 },
+    Tangent {
+        seed: V3,
+        angle: f64,
+    },
     /// Tangent chain of edges from the edge nearest to `seed`, turning by less than `angle`
     /// degrees at every node. Solids follow crease edges (dihedral angle above `crease` degrees),
     /// shells their outline, lines their elements.
@@ -239,7 +333,10 @@ pub enum Selector {
     /// STL / OBJ files (see [`patch`]; [`select::import_patches`] lists them). Parts without an
     /// imported surface select nothing. (The name is from the CAD-only first version; stored files
     /// keep it.)
-    CadFace { feature: u32, face: u32 },
+    CadFace {
+        feature: u32,
+        face: u32,
+    },
 }
 
 fn default_crease() -> f64 {
@@ -354,7 +451,9 @@ impl ElemShape {
     pub fn faces(self) -> &'static [&'static [usize]] {
         match self.linear() {
             ElemShape::Tet4 => &[&[1, 2, 3], &[0, 3, 2], &[0, 1, 3], &[0, 2, 1]],
-            ElemShape::Hex8 => &[&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]],
+            ElemShape::Hex8 => {
+                &[&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]]
+            }
             ElemShape::Tri3 => &[&[0, 1], &[1, 2], &[2, 0]],
             ElemShape::Quad4 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
             _ => &[&[0], &[1]],
@@ -367,7 +466,9 @@ impl ElemShape {
             ElemShape::Tri6 => &[[0, 1], [1, 2], [2, 0]],
             ElemShape::Quad8 => &[[0, 1], [1, 2], [2, 3], [3, 0]],
             ElemShape::Tet10 => &[[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]],
-            ElemShape::Hex20 => &[[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]],
+            ElemShape::Hex20 => {
+                &[[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]
+            }
             _ => &[],
         }
     }
@@ -387,27 +488,135 @@ pub struct ElemInfo {
 
 pub const ELEMENTS: &[ElemInfo] = &[
     ElemInfo { label: "Euler beam", chrono: "ChElementBeamEuler", dim: PartDim::Line, shape: ElemShape::Seg2, code: 0 },
-    ElemInfo { label: "IGA beam (Cosserat rod)", chrono: "ChElementBeamIGA", dim: PartDim::Line, shape: ElemShape::Seg2, code: 1 },
-    ElemInfo { label: "Tapered Timoshenko beam", chrono: "ChElementBeamTaperedTimoshenko", dim: PartDim::Line, shape: ElemShape::Seg2, code: 2 },
-    ElemInfo { label: "Tapered Timoshenko beam (FPM)", chrono: "ChElementBeamTaperedTimoshenkoFPM", dim: PartDim::Line, shape: ElemShape::Seg2, code: 3 },
-    ElemInfo { label: "ANCF beam 3243", chrono: "ChElementBeamANCF_3243", dim: PartDim::Line, shape: ElemShape::Seg2, code: 4 },
-    ElemInfo { label: "ANCF beam 3333", chrono: "ChElementBeamANCF_3333", dim: PartDim::Line, shape: ElemShape::Seg3, code: 5 },
+    ElemInfo {
+        label: "IGA beam (Cosserat rod)",
+        chrono: "ChElementBeamIGA",
+        dim: PartDim::Line,
+        shape: ElemShape::Seg2,
+        code: 1,
+    },
+    ElemInfo {
+        label: "Tapered Timoshenko beam",
+        chrono: "ChElementBeamTaperedTimoshenko",
+        dim: PartDim::Line,
+        shape: ElemShape::Seg2,
+        code: 2,
+    },
+    ElemInfo {
+        label: "Tapered Timoshenko beam (FPM)",
+        chrono: "ChElementBeamTaperedTimoshenkoFPM",
+        dim: PartDim::Line,
+        shape: ElemShape::Seg2,
+        code: 3,
+    },
+    ElemInfo {
+        label: "ANCF beam 3243",
+        chrono: "ChElementBeamANCF_3243",
+        dim: PartDim::Line,
+        shape: ElemShape::Seg2,
+        code: 4,
+    },
+    ElemInfo {
+        label: "ANCF beam 3333",
+        chrono: "ChElementBeamANCF_3333",
+        dim: PartDim::Line,
+        shape: ElemShape::Seg3,
+        code: 5,
+    },
     ElemInfo { label: "ANCF cable", chrono: "ChElementCableANCF", dim: PartDim::Line, shape: ElemShape::Seg2, code: 6 },
     ElemInfo { label: "Truss bar", chrono: "ChElementBar", dim: PartDim::Line, shape: ElemShape::Seg2, code: 7 },
     ElemInfo { label: "Spring-damper", chrono: "ChElementSpring", dim: PartDim::Line, shape: ElemShape::Seg2, code: 8 },
-    ElemInfo { label: "Reissner shell (4-node)", chrono: "ChElementShellReissner4", dim: PartDim::Shell, shape: ElemShape::Quad4, code: 20 },
-    ElemInfo { label: "ANCF shell 3423 (4-node)", chrono: "ChElementShellANCF_3423", dim: PartDim::Shell, shape: ElemShape::Quad4, code: 21 },
-    ElemInfo { label: "ANCF shell 3443 (4-node)", chrono: "ChElementShellANCF_3443", dim: PartDim::Shell, shape: ElemShape::Quad4, code: 22 },
-    ElemInfo { label: "ANCF shell 3833 (8-node)", chrono: "ChElementShellANCF_3833", dim: PartDim::Shell, shape: ElemShape::Quad8, code: 23 },
-    ElemInfo { label: "BST thin shell (triangle)", chrono: "ChElementShellBST", dim: PartDim::Shell, shape: ElemShape::Tri3, code: 24 },
-    ElemInfo { label: "Tetra 4 (corotational)", chrono: "ChElementTetraCorot_4", dim: PartDim::Solid, shape: ElemShape::Tet4, code: 40 },
-    ElemInfo { label: "Tetra 10 (corotational)", chrono: "ChElementTetraCorot_10", dim: PartDim::Solid, shape: ElemShape::Tet10, code: 41 },
-    ElemInfo { label: "Hexa 8 (corotational)", chrono: "ChElementHexaCorot_8", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 42 },
-    ElemInfo { label: "Hexa 20 (corotational)", chrono: "ChElementHexaCorot_20", dim: PartDim::Solid, shape: ElemShape::Hex20, code: 43 },
-    ElemInfo { label: "Hexa ANCF 3813", chrono: "ChElementHexaANCF_3813", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 44 },
-    ElemInfo { label: "Hexa ANCF 3813_9", chrono: "ChElementHexaANCF_3813_9", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 45 },
-    ElemInfo { label: "Hexa ANCF 3843", chrono: "ChElementHexaANCF_3843", dim: PartDim::Solid, shape: ElemShape::Hex8, code: 46 },
-    ElemInfo { label: "Tetra 4_P (scalar field)", chrono: "ChElementTetraCorot_4_P", dim: PartDim::Solid, shape: ElemShape::Tet4, code: 47 },
+    ElemInfo {
+        label: "Reissner shell (4-node)",
+        chrono: "ChElementShellReissner4",
+        dim: PartDim::Shell,
+        shape: ElemShape::Quad4,
+        code: 20,
+    },
+    ElemInfo {
+        label: "ANCF shell 3423 (4-node)",
+        chrono: "ChElementShellANCF_3423",
+        dim: PartDim::Shell,
+        shape: ElemShape::Quad4,
+        code: 21,
+    },
+    ElemInfo {
+        label: "ANCF shell 3443 (4-node)",
+        chrono: "ChElementShellANCF_3443",
+        dim: PartDim::Shell,
+        shape: ElemShape::Quad4,
+        code: 22,
+    },
+    ElemInfo {
+        label: "ANCF shell 3833 (8-node)",
+        chrono: "ChElementShellANCF_3833",
+        dim: PartDim::Shell,
+        shape: ElemShape::Quad8,
+        code: 23,
+    },
+    ElemInfo {
+        label: "BST thin shell (triangle)",
+        chrono: "ChElementShellBST",
+        dim: PartDim::Shell,
+        shape: ElemShape::Tri3,
+        code: 24,
+    },
+    ElemInfo {
+        label: "Tetra 4 (corotational)",
+        chrono: "ChElementTetraCorot_4",
+        dim: PartDim::Solid,
+        shape: ElemShape::Tet4,
+        code: 40,
+    },
+    ElemInfo {
+        label: "Tetra 10 (corotational)",
+        chrono: "ChElementTetraCorot_10",
+        dim: PartDim::Solid,
+        shape: ElemShape::Tet10,
+        code: 41,
+    },
+    ElemInfo {
+        label: "Hexa 8 (corotational)",
+        chrono: "ChElementHexaCorot_8",
+        dim: PartDim::Solid,
+        shape: ElemShape::Hex8,
+        code: 42,
+    },
+    ElemInfo {
+        label: "Hexa 20 (corotational)",
+        chrono: "ChElementHexaCorot_20",
+        dim: PartDim::Solid,
+        shape: ElemShape::Hex20,
+        code: 43,
+    },
+    ElemInfo {
+        label: "Hexa ANCF 3813",
+        chrono: "ChElementHexaANCF_3813",
+        dim: PartDim::Solid,
+        shape: ElemShape::Hex8,
+        code: 44,
+    },
+    ElemInfo {
+        label: "Hexa ANCF 3813_9",
+        chrono: "ChElementHexaANCF_3813_9",
+        dim: PartDim::Solid,
+        shape: ElemShape::Hex8,
+        code: 45,
+    },
+    ElemInfo {
+        label: "Hexa ANCF 3843",
+        chrono: "ChElementHexaANCF_3843",
+        dim: PartDim::Solid,
+        shape: ElemShape::Hex8,
+        code: 46,
+    },
+    ElemInfo {
+        label: "Tetra 4_P (scalar field)",
+        chrono: "ChElementTetraCorot_4_P",
+        dim: PartDim::Solid,
+        shape: ElemShape::Tet4,
+        code: 47,
+    },
 ];
 
 pub fn elem_info(label: &str) -> Option<&'static ElemInfo> {
@@ -561,7 +770,11 @@ impl Mesh {
             2 => {
                 for e in &self.elems {
                     let c: Vec<V3> = (0..lin.n_nodes()).map(|k| self.nodes[e[k] as usize]).collect();
-                    let a = if c.len() == 3 { cross(sub(c[1], c[0]), sub(c[2], c[0])) } else { cross(sub(c[2], c[0]), sub(c[3], c[1])) };
+                    let a = if c.len() == 3 {
+                        cross(sub(c[1], c[0]), sub(c[2], c[0]))
+                    } else {
+                        cross(sub(c[2], c[0]), sub(c[3], c[1]))
+                    };
                     for k in e {
                         nrm[*k as usize] = add(nrm[*k as usize], a);
                     }
@@ -597,11 +810,13 @@ impl Mesh {
                 let key = (a.min(b), a.max(b));
                 let id = *mid.entry(key).or_insert_with(|| {
                     let mut p = scale(add(nodes[a as usize], nodes[b as usize]), 0.5);
-                    if boundary[a as usize] && boundary[b as usize]
+                    if boundary[a as usize]
+                        && boundary[b as usize]
                         && let Some(q) = project(p)
-                            && dist(p, q) < 0.25 * dist(nodes[a as usize], nodes[b as usize]) {
-                                p = q;
-                            }
+                        && dist(p, q) < 0.25 * dist(nodes[a as usize], nodes[b as usize])
+                    {
+                        p = q;
+                    }
                     nodes.push(p);
                     (nodes.len() - 1) as u32
                 });
@@ -614,7 +829,13 @@ impl Mesh {
     }
 
     pub fn stats(&self) -> String {
-        let base = format!("{} nodes, {} elements ({:?}), {} boundary facets", self.nodes.len(), self.elems.len(), self.shape, self.bfaces.len());
+        let base = format!(
+            "{} nodes, {} elements ({:?}), {} boundary facets",
+            self.nodes.len(),
+            self.elems.len(),
+            self.shape,
+            self.bfaces.len()
+        );
         // quality line for the run log (skipped for very large meshes: see `quality_report` for the full report)
         if self.elems.is_empty() || self.elems.len() > 300_000 || quality::CellKind::of(self.shape).is_none() {
             return base;
@@ -656,11 +877,7 @@ impl Mesh {
 
     /// Element indices belonging to region `r`.
     pub fn elems_in_region(&self, r: u32) -> Vec<usize> {
-        self.elems
-            .iter()
-            .enumerate()
-            .filter_map(|(ei, _)| (self.elem_region_of(ei) == r).then_some(ei))
-            .collect()
+        self.elems.iter().enumerate().filter_map(|(ei, _)| (self.elem_region_of(ei) == r).then_some(ei)).collect()
     }
 
     /// All boundary facets of individual regions: outer mesh boundary facets once plus BOTH sides
@@ -819,7 +1036,13 @@ impl Mesh {
                 }
             }
             Selector::Nearest { point } => {
-                if let Some((i, _)) = self.nodes.iter().enumerate().filter(|(i, _)| ok(*i)).min_by(|a, b| dist(*a.1, *point).partial_cmp(&dist(*b.1, *point)).unwrap()) {
+                if let Some((i, _)) = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| ok(*i))
+                    .min_by(|a, b| dist(*a.1, *point).partial_cmp(&dist(*b.1, *point)).unwrap())
+                {
                     out[i] = true;
                 }
             }
@@ -859,7 +1082,8 @@ impl Mesh {
         let p = |k: usize| self.nodes[f.nodes[k] as usize];
         match self.facet_corners() {
             3 => dist(x, geom::closest_on_tri(x, p(0), p(1), p(2))),
-            4 => dist(x, geom::closest_on_tri(x, p(0), p(1), p(2))).min(dist(x, geom::closest_on_tri(x, p(0), p(2), p(3)))),
+            4 => dist(x, geom::closest_on_tri(x, p(0), p(1), p(2)))
+                .min(dist(x, geom::closest_on_tri(x, p(0), p(2), p(3)))),
             2 => {
                 let (a, b) = (p(0), p(1));
                 let ab = sub(b, a);
@@ -921,7 +1145,12 @@ impl Mesh {
             let face_aware = patches
                 && match s {
                     Selector::Paint { .. } => (dim == PartDim::Solid && surf) || dim == PartDim::Shell,
-                    Selector::Box { .. } | Selector::Sphere { .. } => (dim == PartDim::Solid && surf) || (dim == PartDim::Shell && !picked.is_empty() && picked.iter().all(|i| self.boundary[*i as usize])),
+                    Selector::Box { .. } | Selector::Sphere { .. } => {
+                        (dim == PartDim::Solid && surf)
+                            || (dim == PartDim::Shell
+                                && !picked.is_empty()
+                                && picked.iter().all(|i| self.boundary[*i as usize]))
+                    }
                     _ => false,
                 };
             if !face_aware {
@@ -1004,11 +1233,16 @@ impl Mesh {
                     }
                 }
             }
-            let whole: std::collections::HashSet<u32> = cover.into_iter().filter(|(_, (got, all))| *got >= WHOLE_PATCH_COVER * *all).map(|(k, _)| k).collect();
+            let whole: std::collections::HashSet<u32> =
+                cover.into_iter().filter(|(_, (got, all))| *got >= WHOLE_PATCH_COVER * *all).map(|(k, _)| k).collect();
             let mut any = false;
             for (i, f) in self.bfaces.iter().enumerate() {
                 let k = self.face_patch[i];
-                let take = if k == u32::MAX { f.nodes[..nc].iter().all(|n| set.contains(n)) } else { hit.contains(&k) && (whole.contains(&k) || inside(self.facet_centroid(f))) };
+                let take = if k == u32::MAX {
+                    f.nodes[..nc].iter().all(|n| set.contains(n))
+                } else {
+                    hit.contains(&k) && (whole.contains(&k) || inside(self.facet_centroid(f)))
+                };
                 if take {
                     facets[i] = true;
                     any = true;
@@ -1046,7 +1280,11 @@ impl Mesh {
             k.sort_unstable();
             k
         };
-        let old: HashMap<Vec<u32>, u32> = if self.face_patch.len() == self.bfaces.len() { self.bfaces.iter().zip(&self.face_patch).map(|(f, p)| (key(f), *p)).collect() } else { HashMap::new() };
+        let old: HashMap<Vec<u32>, u32> = if self.face_patch.len() == self.bfaces.len() {
+            self.bfaces.iter().zip(&self.face_patch).map(|(f, p)| (key(f), *p)).collect()
+        } else {
+            HashMap::new()
+        };
         self.finalize();
         if !old.is_empty() {
             self.face_patch = self.bfaces.iter().map(|f| old.get(&key(f)).copied().unwrap_or(u32::MAX)).collect();
@@ -1112,7 +1350,9 @@ fn push_ordered_face_mids(corners: &[usize], elem: &[u32], lin_n: usize, mids: &
     let n_edges = if corners.len() == 2 { 1 } else { corners.len() };
     for k in 0..n_edges {
         let (a, b) = (corners[k], corners[(k + 1) % corners.len()]);
-        if let Some((mi, _)) = mids.iter().enumerate().find(|(_, me)| (me[0] == a && me[1] == b) || (me[0] == b && me[1] == a)) {
+        if let Some((mi, _)) =
+            mids.iter().enumerate().find(|(_, me)| (me[0] == a && me[1] == b) || (me[0] == b && me[1] == a))
+        {
             out.push(elem[lin_n + mi]);
         }
     }
@@ -1173,14 +1413,8 @@ pub fn curved_facet_nodal_areas(pts: &[V3]) -> Vec<V3> {
             const A2: f64 = 0.10810301816807023;
             const B2: f64 = 0.4459484909159649;
             const W2: f64 = 0.22338158967801147 * 0.5;
-            const QP: [(f64, f64, f64); 6] = [
-                (A1, B1, W1),
-                (B1, A1, W1),
-                (B1, B1, W1),
-                (A2, B2, W2),
-                (B2, A2, W2),
-                (B2, B2, W2),
-            ];
+            const QP: [(f64, f64, f64); 6] =
+                [(A1, B1, W1), (B1, A1, W1), (B1, B1, W1), (A2, B2, W2), (B2, A2, W2), (B2, B2, W2)];
             let mut out = vec![[0.0; 3]; 6];
             for &(r, s, w) in &QP {
                 let l0 = 1.0 - r - s;
@@ -1318,7 +1552,12 @@ fn fe_import_stamps(features: &[Feature]) -> Vec<(String, u64, u64, u32)> {
 /// Key of the mesh cache: geometry, external import timestamps, and settings.
 pub fn mesh_key(part: &FePart, p: &MeshParams) -> String {
     let stamps = fe_import_stamps(&part.features);
-    format!("{}|{:?}|{:?}", serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(), stamps, p)
+    format!(
+        "{}|{:?}|{:?}",
+        serde_json::to_string(&(&part.dim, &part.features, &part.plane)).unwrap_or_default(),
+        stamps,
+        p
+    )
 }
 
 /// The mesh of a part if [`mesh`] has computed it already, without meshing or waiting (for a
@@ -1370,7 +1609,11 @@ pub const CANCELLED: &str = "meshing cancelled";
 
 /// [`mesh`] that stops with the error [`CANCELLED`] soon after `cancel` is set (the meshers check it
 /// between passes and attempts; results are unchanged when it is not set).
-pub fn mesh_cancellable(part: &FePart, p: &MeshParams, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<Arc<Mesh>, String> {
+pub fn mesh_cancellable(
+    part: &FePart,
+    p: &MeshParams,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Arc<Mesh>, String> {
     struct Reset(Option<Arc<std::sync::atomic::AtomicBool>>);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -1460,6 +1703,13 @@ fn brush(pts: &[V3], radius: f64) -> impl Fn(V3) -> bool + '_ {
     }
     move |x: V3| {
         let c = key(x);
-        (-1..=1).any(|i| (-1..=1).any(|j| (-1..=1).any(|k| grid.get(&[c[0] + i, c[1] + j, c[2] + k]).is_some_and(|l| l.iter().any(|q| dist(x, pts[*q]) <= radius)))))
+        (-1..=1).any(|i| {
+            (-1..=1).any(|j| {
+                (-1..=1).any(|k| {
+                    grid.get(&[c[0] + i, c[1] + j, c[2] + k])
+                        .is_some_and(|l| l.iter().any(|q| dist(x, pts[*q]) <= radius))
+                })
+            })
+        })
     }
 }

@@ -282,11 +282,7 @@ impl LaminateLayup {
 /// * `"[0/90]2s"` — repeated sub-laminate (`0, 90, 0, 90` mirrored)
 /// * `"[0/45/90_bar]s"` — odd-symmetric laminate (center ply `90` is not duplicated)
 /// * `"[0/90/0]"` — explicit full stack (`symmetric = false`)
-pub fn parse_stackup_notation(
-    notation: &str,
-    ply_t: f64,
-    mat: &PlyMaterial,
-) -> Result<LaminateLayup, String> {
+pub fn parse_stackup_notation(notation: &str, ply_t: f64, mat: &PlyMaterial) -> Result<LaminateLayup, String> {
     if !(ply_t > 0.0 && ply_t.is_finite()) {
         return Err("ply thickness must be positive and finite".into());
     }
@@ -320,9 +316,7 @@ pub fn parse_stackup_notation(
         }
     }
     if !digits.is_empty() {
-        repeat = digits
-            .parse::<usize>()
-            .map_err(|_| format!("invalid repeat count '{digits}' in '{notation}'"))?;
+        repeat = digits.parse::<usize>().map_err(|_| format!("invalid repeat count '{digits}' in '{notation}'"))?;
         if repeat == 0 {
             return Err(format!("repeat count must be >= 1 in '{notation}'"));
         }
@@ -341,10 +335,8 @@ pub fn parse_stackup_notation(
         let is_last = ti + 1 == tokens.len();
 
         // Detect odd-symmetry center bar marker (e.g. "90_bar", "90bar", "90̄")
-        if let Some(stripped) = tok
-            .strip_suffix("_bar")
-            .or_else(|| tok.strip_suffix("bar"))
-            .or_else(|| tok.strip_suffix('\u{0304}'))
+        if let Some(stripped) =
+            tok.strip_suffix("_bar").or_else(|| tok.strip_suffix("bar")).or_else(|| tok.strip_suffix('\u{0304}'))
         {
             if !is_last {
                 return Err(format!("bar marker only allowed on last ply before ']s' in '{notation}'"));
@@ -355,10 +347,7 @@ pub fn parse_stackup_notation(
 
         // Detect optional subscript repeat count (e.g. "0_2", "45_3")
         let (angle_str, ply_rep) = if let Some((a, r)) = tok.split_once('_') {
-            let n = r
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid ply repeat '_{r}' in '{notation}'"))?;
+            let n = r.trim().parse::<usize>().map_err(|_| format!("invalid ply repeat '_{r}' in '{notation}'"))?;
             if n == 0 {
                 return Err(format!("ply repeat must be >= 1 in '{notation}'"));
             }
@@ -373,30 +362,19 @@ pub fn parse_stackup_notation(
             .or_else(|| angle_str.strip_prefix("+-"))
             .or_else(|| angle_str.strip_prefix("+/-"))
         {
-            let ang: f64 = rest
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid angle '{angle_str}' in '{notation}'"))?;
+            let ang: f64 = rest.trim().parse().map_err(|_| format!("invalid angle '{angle_str}' in '{notation}'"))?;
             for _ in 0..ply_rep {
                 base_angles.push(ang);
                 base_angles.push(-ang);
             }
-        } else if let Some(rest) = angle_str
-            .strip_prefix('∓')
-            .or_else(|| angle_str.strip_prefix("-+"))
-        {
-            let ang: f64 = rest
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid angle '{angle_str}' in '{notation}'"))?;
+        } else if let Some(rest) = angle_str.strip_prefix('∓').or_else(|| angle_str.strip_prefix("-+")) {
+            let ang: f64 = rest.trim().parse().map_err(|_| format!("invalid angle '{angle_str}' in '{notation}'"))?;
             for _ in 0..ply_rep {
                 base_angles.push(-ang);
                 base_angles.push(ang);
             }
         } else {
-            let ang: f64 = angle_str
-                .parse()
-                .map_err(|_| format!("invalid angle '{angle_str}' in '{notation}'"))?;
+            let ang: f64 = angle_str.parse().map_err(|_| format!("invalid angle '{angle_str}' in '{notation}'"))?;
             for _ in 0..ply_rep {
                 base_angles.push(ang);
             }
@@ -408,11 +386,7 @@ pub fn parse_stackup_notation(
         repeated.extend_from_slice(&base_angles);
     }
 
-    let make_layer = |ang: f64| PlyLayer {
-        thickness: ply_t,
-        angle_deg: ang,
-        material: mat.clone(),
-    };
+    let make_layer = |ang: f64| PlyLayer { thickness: ply_t, angle_deg: ang, material: mat.clone() };
 
     if sym && center_bar {
         // Odd symmetric: expand explicitly so center ply is not duplicated
@@ -422,17 +396,9 @@ pub fn parse_stackup_notation(
                 full.push(make_layer(a));
             }
         }
-        Ok(LaminateLayup {
-            layers: full,
-            symmetric: false,
-            offset: 0.0,
-        })
+        Ok(LaminateLayup { layers: full, symmetric: false, offset: 0.0 })
     } else {
-        Ok(LaminateLayup {
-            layers: repeated.into_iter().map(make_layer).collect(),
-            symmetric: sym,
-            offset: 0.0,
-        })
+        Ok(LaminateLayup { layers: repeated.into_iter().map(make_layer).collect(), symmetric: sym, offset: 0.0 })
     }
 }
 
@@ -448,11 +414,7 @@ pub fn strain_transform_matrix(angle_deg: f64) -> [[f64; 3]; 3] {
     let c2 = c * c;
     let s2 = s * s;
     let cs = c * s;
-    [
-        [c2, s2, cs],
-        [s2, c2, -cs],
-        [-2.0 * cs, 2.0 * cs, c2 - s2],
-    ]
+    [[c2, s2, cs], [s2, c2, -cs], [-2.0 * cs, 2.0 * cs, c2 - s2]]
 }
 
 /// Transformed plane-stress reduced stiffness $\bar{\mathbf{Q}}(\theta) = \mathbf{T}_\varepsilon^T \mathbf{Q} \mathbf{T}_\varepsilon$ [Pa].
@@ -747,19 +709,8 @@ pub struct CltResponse {
 
 /// Solves the 6×6 CLT system $\begin{bmatrix} A & B \\ B & D \end{bmatrix} \begin{bmatrix} \varepsilon^0 \\ \kappa \end{bmatrix} = \begin{bmatrix} N \\ M \end{bmatrix}$
 /// and recovers bottom and top material-axis stresses and strains for every ply.
-pub fn solve_clt(
-    abd: &AbdMatrix,
-    n_force: [f64; 3],
-    m_moment: [f64; 3],
-) -> Result<CltResponse, String> {
-    let rhs = [
-        n_force[0],
-        n_force[1],
-        n_force[2],
-        m_moment[0],
-        m_moment[1],
-        m_moment[2],
-    ];
+pub fn solve_clt(abd: &AbdMatrix, n_force: [f64; 3], m_moment: [f64; 3]) -> Result<CltResponse, String> {
+    let rhs = [n_force[0], n_force[1], n_force[2], m_moment[0], m_moment[1], m_moment[2]];
     let sol = solve_6x6(abd.abd, rhs)?;
     let eps0 = [sol[0], sol[1], sol[2]];
     let kappa = [sol[3], sol[4], sol[5]];
@@ -768,21 +719,11 @@ pub fn solve_clt(
     for ply in &abd.plies {
         let t_eps = strain_transform_matrix(ply.angle_deg);
         let eval_at = |z: f64| -> PlyStationState {
-            let strain_xy = [
-                eps0[0] + z * kappa[0],
-                eps0[1] + z * kappa[1],
-                eps0[2] + z * kappa[2],
-            ];
+            let strain_xy = [eps0[0] + z * kappa[0], eps0[1] + z * kappa[1], eps0[2] + z * kappa[2]];
             let strain_12 = mat3_vec(&t_eps, strain_xy);
             let stress_12 = mat3_vec(&ply.q_local, strain_12);
             let stress_xy = mat3_vec(&ply.q_bar, strain_xy);
-            PlyStationState {
-                z,
-                strain_xy,
-                strain_12,
-                stress_xy,
-                stress_12,
-            }
+            PlyStationState { z, strain_xy, strain_12, stress_xy, stress_12 }
         };
         plies.push(PlyState {
             ply_index: ply.index,
@@ -792,13 +733,7 @@ pub fn solve_clt(
         });
     }
 
-    Ok(CltResponse {
-        n_force,
-        m_moment,
-        midplane_strain: eps0,
-        curvature: kappa,
-        plies,
-    })
+    Ok(CltResponse { n_force, m_moment, midplane_strain: eps0, curvature: kappa, plies })
 }
 
 // --------------------------------------------------------------------------- Failure Criteria (Tsai-Wu, Hashin, Puck, Max Stress, Max Strain)
@@ -838,11 +773,7 @@ impl HashinResult {
             (self.matrix_tension, "Matrix Tension"),
             (self.matrix_compression, "Matrix Compression"),
         ];
-        pairs
-            .into_iter()
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|x| x.1)
-            .unwrap_or("None")
+        pairs.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1).unwrap_or("None")
     }
 }
 
@@ -922,11 +853,7 @@ pub struct PlyFailureReport {
 /// Evaluates Tsai–Wu, Hashin 2D, Puck 2D (default CFRP inclination parameters), Max Stress,
 /// and Max Strain failure criteria for a material-axis stress `stress_12 = [sigma_1, sigma_2, tau_12]` [Pa]
 /// and strain `strain_12 = [eps_1, eps_2, gamma_12]` [-].
-pub fn evaluate_ply_failure(
-    stress_12: [f64; 3],
-    strain_12: [f64; 3],
-    mat: &PlyMaterial,
-) -> PlyFailureReport {
+pub fn evaluate_ply_failure(stress_12: [f64; 3], strain_12: [f64; 3], mat: &PlyMaterial) -> PlyFailureReport {
     evaluate_ply_failure_with_puck(stress_12, strain_12, mat, PuckParams::default())
 }
 
@@ -968,17 +895,9 @@ pub fn evaluate_ply_failure_with_puck(
     };
 
     // 2. Hashin 2D (1980)
-    let h_ft = if s1 >= 0.0 {
-        (s1 / xt).powi(2) + (t12 / s12).powi(2)
-    } else {
-        0.0
-    };
+    let h_ft = if s1 >= 0.0 { (s1 / xt).powi(2) + (t12 / s12).powi(2) } else { 0.0 };
     let h_fc = if s1 < 0.0 { (-s1 / xc).powi(2) } else { 0.0 };
-    let h_mt = if s2 >= 0.0 {
-        (s2 / yt).powi(2) + (t12 / s12).powi(2)
-    } else {
-        0.0
-    };
+    let h_mt = if s2 >= 0.0 { (s2 / yt).powi(2) + (t12 / s12).powi(2) } else { 0.0 };
     let (h_mc, h_mc_rf) = if s2 < 0.0 {
         let q_mc = (s2 / (2.0 * st)).powi(2) + (t12 / s12).powi(2);
         let l_mc = ((yc / (2.0 * st)).powi(2) - 1.0) * (s2 / yc);
@@ -1020,11 +939,7 @@ pub fn evaluate_ply_failure_with_puck(
         let fe = ((t12 / s12).powi(2) + term * term).sqrt() + p_plus * s2 / s12;
         (PuckIffMode::ModeA, fe, 0.0)
     } else {
-        let ratio = if t12.abs() > 1e-30 {
-            (-s2) / t12.abs()
-        } else {
-            f64::INFINITY
-        };
+        let ratio = if t12.abs() > 1e-30 { (-s2) / t12.abs() } else { f64::INFINITY };
         let boundary = r_tt_a / tau_21c;
         if ratio <= boundary {
             let fe = ((t12 * t12 + (p_minus * s2).powi(2)).sqrt() + p_minus * s2) / s12;
@@ -1079,13 +994,7 @@ pub fn evaluate_ply_failure_with_puck(
         failed: me_max >= 1.0,
     };
 
-    PlyFailureReport {
-        tsai_wu,
-        hashin,
-        puck,
-        max_stress,
-        max_strain,
-    }
+    PlyFailureReport { tsai_wu, hashin, puck, max_stress, max_strain }
 }
 
 /// Failure criterion selector for First-Ply Failure (FPF) load-factor computation.
@@ -1134,10 +1043,7 @@ pub fn first_ply_failure(
     let extract_rf_mode = |rep: &PlyFailureReport| -> (f64, String) {
         match criterion {
             FailureCriterion::TsaiWu => (rep.tsai_wu.strength_ratio, "Tsai-Wu".into()),
-            FailureCriterion::Hashin => (
-                rep.hashin.reserve_factor,
-                format!("Hashin {}", rep.hashin.dominant_mode()),
-            ),
+            FailureCriterion::Hashin => (rep.hashin.reserve_factor, format!("Hashin {}", rep.hashin.dominant_mode())),
             FailureCriterion::Puck => {
                 let m = if rep.puck.fiber_failure >= rep.puck.iff_exposure {
                     "Puck FF".to_string()

@@ -405,8 +405,8 @@ impl CatalystBrick {
                     // Update NH3 surface coverage implicitly in [0, 1]
                     let sink_rate = (r_des + r_std + 2.0 * r_fast + (4.0 / 3.0) * r_no2 + r_ox)
                         / (th.max(1e-9) * kin.omega_nh3_mol_m3);
-                    let th_new = ((th + dt * r_ads / kin.omega_nh3_mol_m3) / (1.0 + dt * sink_rate.max(0.0)))
-                        .clamp(0.0, 1.0);
+                    let th_new =
+                        ((th + dt * r_ads / kin.omega_nh3_mol_m3) / (1.0 + dt * sink_rate.max(0.0))).clamp(0.0, 1.0);
                     self.theta_nh3[i] = th_new;
 
                     // Update gas mole fractions over axial cell residence time
@@ -565,11 +565,7 @@ pub struct WallFlowDpf {
 
 impl WallFlowDpf {
     pub fn new(cfg: DpfConfig, initial_soot_kg: f64, t_init_k: f64) -> Self {
-        Self {
-            cfg,
-            soot_mass_kg: initial_soot_kg.max(0.0),
-            temp_k: t_init_k,
-        }
+        Self { cfg, soot_mass_kg: initial_soot_kg.max(0.0), temp_k: t_init_k }
     }
 
     /// Total porous wall filtration area $A_{\text{filt}} = 4 n_{\text{in}} a L$ [m²].

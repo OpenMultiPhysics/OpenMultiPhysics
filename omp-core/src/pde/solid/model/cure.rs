@@ -2,15 +2,14 @@
 //! control) under a prescribed cure cycle or adiabatically, with the glass transition temperature, the
 //! CHILE resin modulus and the chemical shrinkage strain that follow from the degree of cure.
 
-use super::{Checks, Out, interp, pos};
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, ParamDef, choice, num};
+use super::params::{CURE_ADIA, CURE_MODES, CURE_RAMP, SolidCureParams};
+use super::{Checks, Out, check_pos, interp};
+use crate::comp_def::{Cat, CompDef, Dim};
 use crate::model::Project;
-use crate::pde::solid::cure::{KamalSourour, R_GAS, chile_modulus, dibenedetto_tg, integrate, nth_order_isothermal, shrinkage_strain};
-
-const MODES: &[&str] = &["Isothermal", "Ramp and hold", "Adiabatic"];
-const RAMP: &[&str] = &["Ramp and hold"];
-const ADIA: &[&str] = &["Adiabatic"];
+use crate::params::P;
+use crate::pde::solid::cure::{
+    KamalSourour, R_GAS, chile_modulus, dibenedetto_tg, integrate, nth_order_isothermal, shrinkage_strain,
+};
 
 pub(super) const NOTES: &str = "Degree of cure α(t) of a thermoset resin from the Kamal–Sourour model (Kamal & Sourour 1973)\n\n\
 $$ \\frac{d\\alpha}{dt} = \\frac{(k_1 + k_2 \\alpha^m)(1 - \\alpha)^n}{1 + e^{C(\\alpha - \\alpha_{c0} - \\alpha_{cT} T)}}, \\quad k_i = A_i e^{-E_i / (R T)} $$\n\n\
@@ -26,34 +25,6 @@ deviation at the end).\n\
 • Use the results as the time-dependent resin modulus and the eigenstrain of a residual-stress analysis.";
 
 pub(super) fn def() -> CompDef {
-    let (g_k, g_t, g_p) = ("Kinetics (Kamal-Sourour)", "Temperature", "Resin properties");
-    let params: Vec<ParamDef> = vec![
-        num("a1", "A1", g_k, "1/s", 1.0e5),
-        num("e1", "E1", g_k, "J/mol", 70.0e3),
-        num("a2", "A2", g_k, "1/s", 2.0e5),
-        num("e2", "E2", g_k, "J/mol", 60.0e3),
-        num("m", "Exponent m", g_k, "-", 0.5),
-        num("n", "Exponent n", g_k, "-", 1.5),
-        num("diff_c", "Diffusion coefficient C (0: off)", g_k, "-", 30.0),
-        num("alpha_c0", "Critical cure α_c0", g_k, "-", -1.5),
-        num("alpha_ct", "Critical cure slope α_cT", g_k, "1/K", 5.5e-3).help("Critical degree of cure α_c = α_c0 + α_cT T at which diffusion takes over."),
-        num("alpha0", "Initial degree of cure", g_k, "-", 0.0),
-        choice("mode", "Temperature history", g_t, MODES, "Ramp and hold"),
-        num("t0", "Initial (isothermal) temperature T0", g_t, "K", 293.15),
-        num("ramp", "Heating rate", g_t, "K/s", 2.0 / 60.0).when("mode", RAMP),
-        num("t_hold", "Hold temperature", g_t, "K", 450.0).when("mode", RAMP),
-        num("h_r", "Reaction heat H_r", g_t, "J/kg", 4.0e5).when("mode", ADIA),
-        num("cp", "Specific heat c_p", g_t, "J/(kg·K)", 1500.0).when("mode", ADIA),
-        num("tg0", "Tg of the uncured resin", g_p, "K", 258.0),
-        num("tg_inf", "Tg of the fully cured resin", g_p, "K", 483.0),
-        num("lambda_tg", "DiBenedetto λ", g_p, "-", 0.4),
-        num("e_0", "Modulus before gelation E0", g_p, "Pa", 1.0e6),
-        num("e_inf", "Modulus fully cured E∞", g_p, "Pa", 3.5e9),
-        num("alpha_gel", "Gel point α_gel", g_p, "-", 0.5),
-        num("alpha_diff", "End of the modulus build-up α_diff", g_p, "-", 0.95),
-        num("gamma_chile", "CHILE curvature γ", g_p, "-", 0.0),
-        num("v_sh", "Total volumetric shrinkage V_sh", g_p, "-", 0.06),
-    ];
     CompDef {
         kind: super::CURE,
         name: "Cure kinetics (Kamal-Sourour, Tg, modulus, shrinkage)",
@@ -66,35 +37,37 @@ pub(super) fn def() -> CompDef {
                       autocatalytic model with diffusion control, with the glass transition (DiBenedetto), the CHILE resin modulus and the \
                       chemical shrinkage strain. Transient study. Wire 'part' to the composite FE part and 'thermal' to autoclave/oven temperature BCs on the model map (also runs standalone).",
         interfaces: super::part_interfaces(),
-        params,
+        params: SolidCureParams::param_defs(),
     }
 }
 
 pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let cp = SolidCureParams::try_read(p)?;
+    let name = &p.comp.name;
     let st = &p.project.study;
     let t_end = st.t_end;
     let dt = st.dt;
     if !(t_end > 0.0 && dt > 0.0) {
-        return Err(format!("{}: the study needs a positive end time and time step", p.comp.name));
+        return Err(format!("{name}: the study needs a positive end time and time step"));
     }
     let n_steps = ((t_end / dt).ceil() as usize).clamp(1, 10_000_000);
     let ks = KamalSourour {
-        a1: p.num("a1")?.max(0.0),
-        e1: p.num("e1")?,
-        a2: p.num("a2")?.max(0.0),
-        e2: p.num("e2")?,
-        m: p.num("m")?,
-        n: p.num("n")?,
-        diff_c: p.num("diff_c")?.max(0.0),
-        alpha_c0: p.num("alpha_c0")?,
-        alpha_ct: p.num("alpha_ct")?,
+        a1: cp.a1.max(0.0),
+        e1: cp.e1,
+        a2: cp.a2.max(0.0),
+        e2: cp.e2,
+        m: cp.m,
+        n: cp.n,
+        diff_c: cp.diff_c.max(0.0),
+        alpha_c0: cp.alpha_c0,
+        alpha_ct: cp.alpha_ct,
     };
-    let alpha0 = p.num("alpha0")?.clamp(0.0, 1.0);
-    let mut t0 = pos(p, "t0")?;
-    let mode = p.choice("mode");
-    let (ramp, mut t_hold) = (p.num("ramp")?.abs(), p.num("t_hold")?);
+    let alpha0 = cp.alpha0.clamp(0.0, 1.0);
+    let mut t0 = check_pos(name, "t0", cp.t0)?;
+    let mode = cp.mode.clone();
+    let (ramp, mut t_hold) = (cp.ramp.abs(), cp.t_hold);
     if let Some(tv) = super::map_temp(p) {
-        if mode != MODES[1] {
+        if mode != CURE_MODES[1] {
             if !crate::validate::analysis_map::is_param_driven(p.comp, "t0") {
                 t0 = tv;
             }
@@ -102,19 +75,21 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
             t_hold = tv;
         }
     }
+    let mode_for_closure = mode.clone();
     let temp = move |t: f64| -> f64 {
-        if mode == RAMP[0] {
+        if mode_for_closure == CURE_RAMP[0] {
             let up = if t_hold >= t0 { (t0 + ramp * t).min(t_hold) } else { (t0 - ramp * t).max(t_hold) };
             if ramp > 0.0 { up } else { t0 }
         } else {
             t0
         }
     };
-    let adiabatic = if p.choice("mode") == ADIA[0] { Some(pos(p, "h_r")? / pos(p, "cp")?) } else { None };
+    let adiabatic =
+        if mode == CURE_ADIA[0] { Some(check_pos(name, "h_r", cp.h_r)? / check_pos(name, "cp", cp.cp)?) } else { None };
     let s = integrate(&ks, &temp, alpha0, t_end, n_steps, adiabatic);
-    let (tg0, tgi, lam) = (pos(p, "tg0")?, pos(p, "tg_inf")?, p.num("lambda_tg")?);
-    let (e0, ei, ag, ad, gm) = (p.num("e_0")?, p.num("e_inf")?, p.num("alpha_gel")?, p.num("alpha_diff")?, p.num("gamma_chile")?);
-    let vsh = p.num("v_sh")?;
+    let (tg0, tgi, lam) = (check_pos(name, "tg0", cp.tg0)?, check_pos(name, "tg_inf", cp.tg_inf)?, cp.lambda_tg);
+    let (e0, ei, ag, ad, gm) = (cp.e_0, cp.e_inf, cp.alpha_gel, cp.alpha_diff, cp.gamma_chile);
+    let vsh = cp.v_sh;
     let ts: Vec<f64> = s.iter().map(|q| q.t).collect();
     let al: Vec<f64> = s.iter().map(|q| q.alpha).collect();
     let tk: Vec<f64> = s.iter().map(|q| q.temp).collect();
@@ -134,7 +109,15 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
     out.series("resin modulus (CHILE)", "Pa", &to, &samp(&em));
     out.series("chemical shrinkage strain", "-", &to, &samp(&sh));
     let last = *s.last().unwrap();
-    log(format!("{}: {} RK4 steps of {:.4e} s; α(t_end) = {:.5}, T = {:.2} K, Tg = {:.2} K", p.comp.name, n_steps, t_end / n_steps as f64, last.alpha, last.temp, tg.last().copied().unwrap_or(f64::NAN)));
+    log(format!(
+        "{}: {} RK4 steps of {:.4e} s; α(t_end) = {:.5}, T = {:.2} K, Tg = {:.2} K",
+        p.comp.name,
+        n_steps,
+        t_end / n_steps as f64,
+        last.alpha,
+        last.temp,
+        tg.last().copied().unwrap_or(f64::NAN)
+    ));
     out.metric("final degree of cure", last.alpha, "-");
     out.metric("final Tg", *tg.last().unwrap(), "K");
     out.metric("final resin modulus", *em.last().unwrap(), "Pa");
@@ -153,13 +136,20 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         out.metric("adiabatic temperature rise", t_max - t0, "K");
         out.metric("energy balance (T − T0) − (H_r/c_p)(α − α0)", (last.temp - t0) - dtad * (last.alpha - alpha0), "K");
     }
-    if ks.a2 == 0.0 && ks.diff_c == 0.0 && adiabatic.is_none() && p.choice("mode") == MODES[0] && alpha0 == 0.0 {
+    if ks.a2 == 0.0 && ks.diff_c == 0.0 && adiabatic.is_none() && mode == CURE_MODES[0] && alpha0 == 0.0 {
         let k1 = ks.a1 * (-ks.e1 / (R_GAS * t0)).exp();
         let exact = nth_order_isothermal(k1, ks.n, t_end);
         out.metric("n-th order closed form α(t_end)", exact, "-");
         out.metric("deviation from the closed form", last.alpha - exact, "-");
     }
-    out.curve("Tg versus degree of cure", "α", "-", "K", (0..=50).map(|i| i as f64 / 50.0).collect(), (0..=50).map(|i| dibenedetto_tg(i as f64 / 50.0, tg0, tgi, lam)).collect());
+    out.curve(
+        "Tg versus degree of cure",
+        "α",
+        "-",
+        "K",
+        (0..=50).map(|i| i as f64 / 50.0).collect(),
+        (0..=50).map(|i| dibenedetto_tg(i as f64 / 50.0, tg0, tgi, lam)).collect(),
+    );
     out.curve("cure rate versus degree of cure", "α", "-", "1/s", samp(&al), samp(&rate));
     Ok(())
 }
@@ -176,10 +166,10 @@ pub(super) fn validate(p: &P, project: &Project, v: &mut Checks) {
     if p.num("alpha_gel").unwrap_or(0.0) >= p.num("alpha_diff").unwrap_or(1.0) {
         v.err("α_gel must be below α_diff".into());
     }
-    if p.choice("mode") == ADIA[0] {
+    if p.choice("mode") == CURE_ADIA[0] {
         v.positive(p, &["h_r", "cp"]);
     }
-    if p.choice("mode") == RAMP[0] && p.num("ramp").unwrap_or(0.0) <= 0.0 {
+    if p.choice("mode") == CURE_RAMP[0] && p.num("ramp").unwrap_or(0.0) <= 0.0 {
         v.err("the heating rate must be positive".into());
     }
     let st = &project.study;

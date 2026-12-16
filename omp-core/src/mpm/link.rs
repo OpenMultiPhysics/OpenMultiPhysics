@@ -15,11 +15,13 @@ use serde::{Deserialize, Serialize};
 use super::cpu_fallback::{
     BodyKinState, CpuFallbackSolver, MaterialKind, MeshSdfGrid, MpmDomainCfg, RigidKind, SolverMode,
 };
-use super::{CHANNELS, KIND};
-use crate::assemble::{Ctx, P, Probe, Target, TriSurf, Visual};
+use super::{CHANNELS, KIND, MpmDomainParams};
+use crate::assemble::{Ctx, Probe, Target, Visual};
 use crate::chrono::{FrameRef, Sim};
 use crate::hydroelastic::sdf::SparseVoxelSdf;
 use crate::model::{Project, base64_decode};
+use crate::params::P;
+use crate::scene::TriSurf;
 
 const T_CMD: Duration = Duration::from_secs(120);
 const T_STEP: Duration = Duration::from_secs(3600);
@@ -27,25 +29,40 @@ const T_STEP: Duration = Duration::from_secs(3600);
 pub const MAX_SNAPSHOT_PARTICLES: usize = 20_000;
 
 /// Folders searched for the standalone `omp-mpm` executable (`OMP_MPM_DIR`, `lib/mpm`,
-/// package roots, and workspace `target/{release,debug}`).
+/// package roots, and workspace `target/{dist,release,debug}`).
 pub fn mpm_search_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(d) = std::env::var_os("OMP_MPM_DIR") {
+    if let Some(d) = std::env::var_os("OMP_MPM_DIR")
+        && !d.is_empty()
+    {
         v.push(PathBuf::from(d));
     }
     for r in crate::platform::roots() {
         v.push(r.join("lib").join("mpm"));
         v.push(r.clone());
     }
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
     v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
     v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
     v
 }
 
 /// Path of the standalone `omp-mpm` executable, if present.
-pub fn locate_mpm() -> Option<PathBuf> {
+pub fn locate_mpm_standalone() -> Option<PathBuf> {
     let file = if cfg!(windows) { "omp-mpm.exe" } else { "omp-mpm" };
     mpm_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+}
+
+/// Path of the `omp-mpm` executable (or the unified `omp-gpu` fallback), if present.
+pub fn locate_mpm() -> Option<PathBuf> {
+    locate_mpm_standalone().or_else(crate::cfd::helper::locate_gpu)
+}
+
+fn resolve_mpm_cmd() -> Option<(PathBuf, Option<&'static str>)> {
+    if let Some(path) = locate_mpm_standalone() {
+        return Some((path, None));
+    }
+    crate::cfd::helper::locate_gpu().map(|path| (path, Some("mpm")))
 }
 
 enum HelperMsg {
@@ -78,8 +95,12 @@ struct HelloReply {
 }
 
 impl HelperReply for HelloReply {
-    fn ok(&self) -> bool { self.ok }
-    fn error(&self) -> Option<&str> { self.error.as_deref() }
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 #[derive(Serialize)]
@@ -150,8 +171,12 @@ struct InitReply {
 }
 
 impl HelperReply for InitReply {
-    fn ok(&self) -> bool { self.ok }
-    fn error(&self) -> Option<&str> { self.error.as_deref() }
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 #[derive(Serialize)]
@@ -209,8 +234,12 @@ struct StepReply {
 }
 
 impl HelperReply for StepReply {
-    fn ok(&self) -> bool { self.ok }
-    fn error(&self) -> Option<&str> { self.error.as_deref() }
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 #[derive(Serialize)]
@@ -233,8 +262,12 @@ struct GetParticlesReply {
 }
 
 impl HelperReply for GetParticlesReply {
-    fn ok(&self) -> bool { self.ok }
-    fn error(&self) -> Option<&str> { self.error.as_deref() }
+    fn ok(&self) -> bool {
+        self.ok
+    }
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 struct MpmHelper {
@@ -247,29 +280,35 @@ struct MpmHelper {
 
 impl MpmHelper {
     fn spawn() -> Result<(Self, HelloReply), String> {
-        let path = locate_mpm().ok_or_else(|| {
-            let dirs: Vec<String> = mpm_search_dirs().iter().map(|d| d.display().to_string()).collect();
+        let (path, subcmd) = resolve_mpm_cmd().ok_or_else(|| {
+            let dirs: Vec<String> = mpm_search_dirs()
+                .into_iter()
+                .chain(crate::cfd::helper::gpu_search_dirs())
+                .map(|d| d.display().to_string())
+                .collect();
             format!(
-                "the omp-mpm helper executable was not found (build it with cargo build --release -p mpm --bin omp-mpm, or set OMP_MPM_DIR). Searched: {}",
+                "the omp-mpm / omp-gpu helper executable was not found (build it with cargo build --release -p omp-gpu, or set OMP_GPU_DIR / OMP_MPM_DIR). Searched: {}",
                 dirs.join("; ")
             )
         })?;
-        let mut h = Self::spawn_path(&path)?;
+        let mut h = Self::spawn_path(&path, subcmd)?;
         let hello: HelloReply = h.call(&HelloReq { cmd: "hello" }, Duration::from_secs(30))?;
         Ok((h, hello))
     }
 
-    fn spawn_path(path: &Path) -> Result<Self, String> {
+    fn spawn_path(path: &Path, subcmd: Option<&str>) -> Result<Self, String> {
         let mut cmd = Command::new(path);
+        cmd.env_remove("OMP_GPU_MODE");
+        if let Some(arg) = subcmd {
+            cmd.arg(arg);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", path.display()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", path.display()))?;
         let stdin = std::io::BufWriter::new(child.stdin.take().ok_or("omp-mpm stdin")?);
         let mut stdout = BufReader::new(child.stdout.take().ok_or("omp-mpm stdout")?);
         let err = child.stderr.take().ok_or("omp-mpm stderr")?;
@@ -317,13 +356,7 @@ impl MpmHelper {
             })
             .map_err(|e| e.to_string())?;
 
-        Ok(Self {
-            child,
-            stdin,
-            rx,
-            stderr,
-            dead: false,
-        })
+        Ok(Self { child, stdin, rx, stderr, dead: false })
     }
 
     fn take_console(&self) -> Vec<String> {
@@ -334,16 +367,8 @@ impl MpmHelper {
         self.dead = true;
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let detail = self
-            .stderr
-            .lock()
-            .map(|v| v[v.len().saturating_sub(6)..].join(" | "))
-            .unwrap_or_default();
-        if detail.is_empty() {
-            format!("omp-mpm {what}")
-        } else {
-            format!("omp-mpm {what}: {detail}")
-        }
+        let detail = self.stderr.lock().map(|v| v[v.len().saturating_sub(6)..].join(" | ")).unwrap_or_default();
+        if detail.is_empty() { format!("omp-mpm {what}") } else { format!("omp-mpm {what}: {detail}") }
     }
 
     fn call<Req: Serialize, Resp: for<'de> Deserialize<'de> + HelperReply>(
@@ -361,28 +386,18 @@ impl MpmHelper {
         match self.rx.recv_timeout(timeout) {
             Ok(HelperMsg::Line(resp)) => match serde_json::from_str::<Resp>(&resp) {
                 Ok(v) if v.ok() => Ok(v),
-                Ok(v) => Err(format!(
-                    "omp-mpm: {}",
-                    v.error().unwrap_or("unknown helper error")
-                )),
+                Ok(v) => Err(format!("omp-mpm: {}", v.error().unwrap_or("unknown helper error"))),
                 Err(parse_err) => {
                     if let Ok(st) = serde_json::from_str::<ReplyStatus>(&resp)
                         && !st.ok
                     {
-                        return Err(format!(
-                            "omp-mpm: {}",
-                            st.error.as_deref().unwrap_or("unknown helper error")
-                        ));
+                        return Err(format!("omp-mpm: {}", st.error.as_deref().unwrap_or("unknown helper error")));
                     }
                     Err(format!("omp-mpm invalid JSON reply '{resp}': {parse_err}"))
                 }
             },
-            Ok(HelperMsg::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                Err(self.fail("ended unexpectedly"))
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                Err(self.fail(&format!("timed out after {} s", timeout.as_secs())))
-            }
+            Ok(HelperMsg::Eof) | Err(RecvTimeoutError::Disconnected) => Err(self.fail("ended unexpectedly")),
+            Err(RecvTimeoutError::Timeout) => Err(self.fail(&format!("timed out after {} s", timeout.as_secs()))),
         }
     }
 }
@@ -459,11 +474,7 @@ fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let tx = 2.0 * (y * v[2] - z * v[1]);
     let ty = 2.0 * (z * v[0] - x * v[2]);
     let tz = 2.0 * (x * v[1] - y * v[0]);
-    [
-        v[0] + w * tx + (y * tz - z * ty),
-        v[1] + w * ty + (z * tx - x * tz),
-        v[2] + w * tz + (x * ty - y * tx),
-    ]
+    [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)]
 }
 
 /// Samples a closed `TriSurf` mesh into a regular body-local `MeshSdfGrid` using
@@ -480,10 +491,7 @@ fn sample_tri_surf_sdf(surf: &TriSurf, dx_fallback: f64) -> Result<MeshSdfGrid, 
             hi[k] = hi[k].max(f64::from(pt[k]));
         }
     }
-    let span = (hi[0] - lo[0])
-        .max(hi[1] - lo[1])
-        .max(hi[2] - lo[2])
-        .max(1e-6);
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-6);
     let target_h = (0.2 * dx_fallback.max(1e-3)).max(span / 64.0);
     let res = (span / target_h).ceil().clamp(32.0, 64.0) as usize;
     let vg = SparseVoxelSdf::from_tri_surf(surf, res, None)?;
@@ -506,12 +514,7 @@ fn sample_tri_surf_sdf(surf: &TriSurf, dx_fallback: f64) -> Result<MeshSdfGrid, 
             }
         }
     }
-    Ok(MeshSdfGrid {
-        origin,
-        h,
-        dims,
-        values,
-    })
+    Ok(MeshSdfGrid { origin, h, dims, values })
 }
 
 fn resolve_body(
@@ -554,9 +557,7 @@ fn resolve_body(
             }
         }
     }
-    let chrono_id = bid.ok_or_else(|| {
-        format!("coupled component '{trimmed}' does not map to a Chrono rigid body")
-    })?;
+    let chrono_id = bid.ok_or_else(|| format!("coupled component '{trimmed}' does not map to a Chrono rigid body"))?;
 
     let mut kind = RigidKind::Sphere;
     let mut dims = [0.5 * dx_fallback, 0.0, 0.0];
@@ -564,14 +565,7 @@ fn resolve_body(
     let mut mesh_sdf: Option<Arc<MeshSdfGrid>> = None;
     let mut matched_visual = false;
     for v in &cx.visuals {
-        if let Visual::Body {
-            id,
-            shape,
-            dims: vdims,
-            offset: voff,
-            surf,
-            ..
-        } = v
+        if let Visual::Body { id, shape, dims: vdims, offset: voff, surf, .. } = v
             && *id == chrono_id
         {
             matched_visual = true;
@@ -655,23 +649,10 @@ fn resolve_body(
     let pv = P { comp, project, case };
     let mu = pv.num("friction").unwrap_or(0.5).max(0.0);
 
-    Ok(CoupledBody {
-        chrono_id,
-        body_idx: 0,
-        kind,
-        dims,
-        offset,
-        mu,
-        mesh_sdf,
-        mesh_sdf_id: None,
-    })
+    Ok(CoupledBody { chrono_id, body_idx: 0, kind, dims, offset, mu, mesh_sdf, mesh_sdf_id: None })
 }
 
-fn ensure_body_loads(
-    cx: &mut Ctx,
-    body_loads: &mut HashMap<i32, [i32; 6]>,
-    bid: i32,
-) -> Result<(), String> {
+fn ensure_body_loads(cx: &mut Ctx, body_loads: &mut HashMap<i32, [i32; 6]>, bid: i32) -> Result<(), String> {
     if bid < 0 || body_loads.contains_key(&bid) {
         return Ok(());
     }
@@ -695,11 +676,7 @@ pub(crate) fn build(
     _mech_interfaces: &HashMap<(u32, String), FrameRef>,
     targets: &HashMap<(u32, String), Target>,
 ) -> Result<Option<MpmRt>, String> {
-    let comps: Vec<&crate::model::Component> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == KIND)
-        .collect();
+    let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| c.kind == KIND).collect();
     if comps.is_empty() {
         return Ok(None);
     }
@@ -715,27 +692,28 @@ pub(crate) fn build(
         let p = P { comp: c, project, case };
         let ctx_err = |e: String| if e.starts_with(&c.name) { e } else { format!("{}: {e}", c.name) };
 
-        let mat = MaterialKind::from_choice(&p.choice("material"));
-        let solver_mode = SolverMode::from_choice(&p.choice("solver_mode"));
+        let mp = MpmDomainParams::try_read(&p).map_err(ctx_err)?;
+        let mat = MaterialKind::from_choice(&mp.material);
+        let solver_mode = SolverMode::from_choice(&mp.solver_mode);
         let cfg = MpmDomainCfg {
             material: mat,
-            box_min: p.vec3("box_min").map_err(ctx_err)?,
-            box_max: p.vec3("box_max").map_err(ctx_err)?,
-            seed_min: p.vec3("seed_min").map_err(ctx_err)?,
-            seed_max: p.vec3("seed_max").map_err(ctx_err)?,
-            dx: p.num("dx").map_err(ctx_err)?,
-            rho: p.num("rho").map_err(ctx_err)?,
-            young: p.num("young").map_err(ctx_err)?,
-            nu: p.num("nu").map_err(ctx_err)?,
-            friction_angle: p.num("friction_angle").map_err(ctx_err)?,
-            hardening: p.num("hardening").map_err(ctx_err)?,
-            viscosity: p.num("viscosity").unwrap_or(1.0),
-            wall_friction: p.num("wall_friction").unwrap_or(-1.0),
-            side_wall_friction: p.num("side_wall_friction").unwrap_or(-1.0),
-            ppc: p.int("ppc").map_err(ctx_err)?.max(1) as usize,
-            cfl: p.num("cfl").unwrap_or(0.4),
+            box_min: mp.box_min,
+            box_max: mp.box_max,
+            seed_min: mp.seed_min,
+            seed_max: mp.seed_max,
+            dx: mp.dx,
+            rho: mp.rho,
+            young: mp.young,
+            nu: mp.nu,
+            friction_angle: mp.friction_angle,
+            hardening: mp.hardening,
+            viscosity: mp.viscosity,
+            wall_friction: mp.wall_friction,
+            side_wall_friction: mp.side_wall_friction,
+            ppc: mp.ppc.max(1) as usize,
+            cfl: mp.cfl,
             gravity: project.study.gravity,
-            init_vel: p.vec3("init_vel").unwrap_or([0.0; 3]),
+            init_vel: mp.init_vel,
             solver_mode,
         };
         let sub_per_axis = (cfg.ppc.max(1) as f64).cbrt().round().max(1.0);
@@ -745,7 +723,7 @@ pub(crate) fn build(
         let mut seen_names = HashSet::new();
         let mut seen_ids = HashSet::new();
         let mut next_sdf_id = 0u32;
-        for raw in p.text("coupled_bodies").split(';') {
+        for raw in mp.coupled_bodies.split(';') {
             let bname = raw.trim();
             if bname.is_empty() || !seen_names.insert(bname.to_string()) {
                 continue;
@@ -764,7 +742,7 @@ pub(crate) fn build(
             bodies.push(cb);
         }
 
-        let backend_choice = p.choice("backend");
+        let backend_choice = mp.backend;
         let want_helper = !backend_choice.eq_ignore_ascii_case("CPU");
         let require_gpu = backend_choice.eq_ignore_ascii_case("GPU");
 
@@ -811,21 +789,10 @@ pub(crate) fn build(
                     };
                     match helper.call::<_, InitReply>(&req, T_CMD) {
                         Ok(reply) => {
-                            let dev = if reply.device_name.is_empty() {
-                                "unknown"
-                            } else {
-                                reply.device_name.as_str()
-                            };
-                            let rt = if reply.runtime.is_empty() {
-                                "cpu"
-                            } else {
-                                reply.runtime.as_str()
-                            };
-                            let db = if reply.device_backend.is_empty() {
-                                "cpu"
-                            } else {
-                                reply.device_backend.as_str()
-                            };
+                            let dev = if reply.device_name.is_empty() { "unknown" } else { reply.device_name.as_str() };
+                            let rt = if reply.runtime.is_empty() { "cpu" } else { reply.runtime.as_str() };
+                            let db =
+                                if reply.device_backend.is_empty() { "cpu" } else { reply.device_backend.as_str() };
                             let desc = format!("{rt}/{db} ({dev})");
                             let com = reply.com.unwrap_or([
                                 0.5 * (cfg.seed_min[0] + cfg.seed_max[0]),
@@ -997,20 +964,13 @@ pub(crate) fn build(
     }
 
     let body_ids: Vec<i32> = body_set.into_iter().collect();
-    let body_index: HashMap<i32, usize> = body_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &bid)| (bid, idx))
-        .collect();
+    let body_index: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(idx, &bid)| (bid, idx)).collect();
     for dom in &mut domains {
         for cb in &mut dom.bodies {
             cb.body_idx = body_index[&cb.chrono_id];
         }
     }
-    let body_loads_dense: Vec<Option<[i32; 6]>> = body_ids
-        .iter()
-        .map(|bid| body_loads.get(bid).copied())
-        .collect();
+    let body_loads_dense: Vec<Option<[i32; 6]>> = body_ids.iter().map(|bid| body_loads.get(bid).copied()).collect();
     let nb = body_ids.len();
 
     let buf = Arc::new(Mutex::new(out.clone()));
@@ -1089,15 +1049,8 @@ impl MpmRt {
                         req_b.vel = kin.vel;
                         req_b.angvel = kin.angvel;
                     }
-                    let req = StepReq {
-                        cmd: "step",
-                        dt,
-                        include_particles: false,
-                        bodies: &dom.bodies_req_buf,
-                    };
-                    let rep: StepReply = helper
-                        .call(&req, T_STEP)
-                        .map_err(|e| format!("{}: {e}", dom.name))?;
+                    let req = StepReq { cmd: "step", dt, include_particles: false, bodies: &dom.bodies_req_buf };
+                    let rep: StepReply = helper.call(&req, T_STEP).map_err(|e| format!("{}: {e}", dom.name))?;
                     for (bi, wv) in rep.wrenches.iter().enumerate() {
                         let Some(cb) = dom.bodies.get(bi) else { continue };
                         let f = wv.force;
@@ -1190,10 +1143,7 @@ impl MpmRt {
             let pts = match &mut dom.backend {
                 DomainBackend::CpuFallback(cpu) => cpu.particle_positions(MAX_SNAPSHOT_PARTICLES),
                 DomainBackend::Helper(helper) => {
-                    let req = GetParticlesReq {
-                        cmd: "get_particles",
-                        max_particles: MAX_SNAPSHOT_PARTICLES,
-                    };
+                    let req = GetParticlesReq { cmd: "get_particles", max_particles: MAX_SNAPSHOT_PARTICLES };
                     match helper.call::<_, GetParticlesReply>(&req, T_CMD) {
                         Ok(reply) => {
                             if let Some(b64) = reply.positions_b64 {
@@ -1210,10 +1160,8 @@ impl MpmRt {
                                         pts
                                     }
                                     None => {
-                                        self.warnings.push(format!(
-                                            "{}: invalid base64 payload in get_particles",
-                                            dom.name
-                                        ));
+                                        self.warnings
+                                            .push(format!("{}: invalid base64 payload in get_particles", dom.name));
                                         Vec::new()
                                     }
                                 }
@@ -1222,8 +1170,7 @@ impl MpmRt {
                             }
                         }
                         Err(e) => {
-                            self.warnings
-                                .push(format!("{}: get_particles failed: {e}", dom.name));
+                            self.warnings.push(format!("{}: get_particles failed: {e}", dom.name));
                             Vec::new()
                         }
                     }
@@ -1251,7 +1198,7 @@ impl MpmRt {
 impl crate::assemble::Built {
     /// Advances all MPM continuum domains across `dt` [s] and pushes reaction wrenches to Chrono.
     pub(crate) fn mpm_step(&mut self, dt: f64) -> Result<(), String> {
-        if let Some(m) = self.mpm.as_mut() {
+        if let Some(m) = self.domains.get_mut_typed::<MpmRt>() {
             m.step(&mut self.sim, dt)?;
         }
         Ok(())

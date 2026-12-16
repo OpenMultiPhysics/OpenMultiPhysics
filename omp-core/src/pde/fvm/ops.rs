@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use rayon::prelude::*;
 
 use super::linalg::{LduMatrix, TopologyKey};
-use super::mesh::{dot, scale, add, Mesh, V3};
+use super::mesh::{Mesh, V3, add, dot, scale};
 
 /// Minimum cell/face count to parallelize FVM cell and face operators with Rayon.
 const PAR_CELL_MIN: usize = 16384;
@@ -75,13 +75,7 @@ impl MeshCellFaces {
                 face_enc[pos_n] = ((f as u32) << 1) | 1;
             }
         }
-        Some(Self {
-            topo_id: mesh.topo_id,
-            ni,
-            key: TopologyKey::new(nc, &mesh.owner, &mesh.neighbour),
-            ptr,
-            face_enc,
-        })
+        Some(Self { topo_id: mesh.topo_id, ni, key: TopologyKey::new(nc, &mesh.owner, &mesh.neighbour), ptr, face_enc })
     }
 
     #[inline]
@@ -237,7 +231,8 @@ pub fn gradient(mesh: &Mesh, phi: &[f64], bvals: &[f64], scheme: GradScheme) -> 
                                         let w = mesh.weight[f];
                                         let mut pf = w * phi[p] + (1.0 - w) * phi[n];
                                         if pass > 0 {
-                                            pf += dot(add(scale(g_prev[p], w), scale(g_prev[n], 1.0 - w)), mesh.skew[f]);
+                                            pf +=
+                                                dot(add(scale(g_prev[p], w), scale(g_prev[n], 1.0 - w)), mesh.skew[f]);
                                         }
                                         let sgn_pf = if is_nei { -pf } else { pf };
                                         acc = add(acc, scale(s, sgn_pf));
@@ -399,7 +394,8 @@ fn ho_face_value(mesh: &Mesh, f: usize, flux: f64, phi: &[f64], grad: &[V3], sch
     let p = mesh.owner[f];
     let n = mesh.neighbour[f];
     let w = mesh.weight[f];
-    let (u, dn, r_u, d_ud) = if flux >= 0.0 { (p, n, mesh.r_own[f], mesh.d[f]) } else { (n, p, mesh.r_nei[f], scale(mesh.d[f], -1.0)) };
+    let (u, dn, r_u, d_ud) =
+        if flux >= 0.0 { (p, n, mesh.r_own[f], mesh.d[f]) } else { (n, p, mesh.r_nei[f], scale(mesh.d[f], -1.0)) };
     let mut cd = w * phi[p] + (1.0 - w) * phi[n];
     if mesh.skewed && matches!(scheme, ConvScheme::Central | ConvScheme::BoundedCentral) {
         cd += dot(add(scale(grad[p], w), scale(grad[n], 1.0 - w)), mesh.skew[f]);
@@ -445,7 +441,15 @@ pub struct Transport<'a> {
 
 /// Adds convection and diffusion of the components `fields[c]` (gradients `grads[c]`, boundary
 /// conditions `bcs[c]`, all of the same kind per face) to `a` and the right-hand sides `b[c]`.
-pub fn assemble_transport(mesh: &Mesh, t: &Transport, fields: &[&[f64]], grads: &[&[V3]], bcs: &[&[Bc]], a: &mut LduMatrix, b: &mut [Vec<f64>]) {
+pub fn assemble_transport(
+    mesh: &Mesh,
+    t: &Transport,
+    fields: &[&[f64]],
+    grads: &[&[V3]],
+    bcs: &[&[Bc]],
+    a: &mut LduMatrix,
+    b: &mut [Vec<f64>],
+) {
     let ni = mesh.n_internal;
     let m = fields.len();
     let nc = mesh.n_cells();
@@ -455,11 +459,8 @@ pub fn assemble_transport(mesh: &Mesh, t: &Transport, fields: &[&[f64]], grads: 
             let Some(cf) = cf else { return false };
             // 1. Parallel face-only upper / lower assembly (1-to-1 per internal face)
             let fchunk = (ni / (rayon::current_num_threads() * 4).max(1)).max(256);
-            a.upper
-                .par_chunks_mut(fchunk)
-                .zip(a.lower.par_chunks_mut(fchunk))
-                .enumerate()
-                .for_each(|(ci, (uc, lc))| {
+            a.upper.par_chunks_mut(fchunk).zip(a.lower.par_chunks_mut(fchunk)).enumerate().for_each(
+                |(ci, (uc, lc))| {
                     let base = ci * fchunk;
                     for (k, (uf, lf)) in uc.iter_mut().zip(lc.iter_mut()).enumerate() {
                         let f = base + k;
@@ -474,7 +475,8 @@ pub fn assemble_transport(mesh: &Mesh, t: &Transport, fields: &[&[f64]], grads: 
                             *lf -= g;
                         }
                     }
-                });
+                },
+            );
 
             // 2. Parallel cell-gather assembly of diag and b[0..m] in exact increasing face-index order
             let eval_cell = |cell: usize, d_in: f64, b_in: [f64; 3]| -> (f64, [f64; 3]) {
@@ -598,18 +600,16 @@ pub fn assemble_transport(mesh: &Mesh, t: &Transport, fields: &[&[f64]], grads: 
             let chunk = (nc / (rayon::current_num_threads() * 4).max(1)).max(256);
             match m {
                 1 => {
-                    a.diag
-                        .par_chunks_mut(chunk)
-                        .zip(b[0].par_chunks_mut(chunk))
-                        .enumerate()
-                        .for_each(|(ci, (dc, b0c))| {
+                    a.diag.par_chunks_mut(chunk).zip(b[0].par_chunks_mut(chunk)).enumerate().for_each(
+                        |(ci, (dc, b0c))| {
                             let base = ci * chunk;
                             for k in 0..dc.len() {
                                 let (d, bv) = eval_cell(base + k, dc[k], [b0c[k], 0.0, 0.0]);
                                 dc[k] = d;
                                 b0c[k] = bv[0];
                             }
-                        });
+                        },
+                    );
                 }
                 2 => {
                     let (b0, rest) = b.split_at_mut(1);
@@ -764,7 +764,15 @@ pub fn assemble_transport(mesh: &Mesh, t: &Transport, fields: &[&[f64]], grads: 
 }
 
 /// Adds the implicit time derivative ∂φ/∂t V with old levels `old[c]` (and `old2[c]` for BDF2).
-pub fn add_ddt(mesh: &Mesh, dt: f64, scheme: TimeScheme, old: &[&[f64]], old2: Option<&[&[f64]]>, a: &mut LduMatrix, b: &mut [Vec<f64>]) {
+pub fn add_ddt(
+    mesh: &Mesh,
+    dt: f64,
+    scheme: TimeScheme,
+    old: &[&[f64]],
+    old2: Option<&[&[f64]]>,
+    a: &mut LduMatrix,
+    b: &mut [Vec<f64>],
+) {
     let nc = mesh.n_cells();
     if nc >= PAR_CELL_MIN {
         let chunk = (nc / (rayon::current_num_threads() * 4).max(1)).max(256);
@@ -862,11 +870,8 @@ pub fn relax(mesh: &Mesh, alpha: f64, fields: &[&[f64]], a: &mut LduMatrix, b: &
             match m {
                 1 => {
                     let f0 = fields[0];
-                    a.diag
-                        .par_chunks_mut(chunk)
-                        .zip(b[0].par_chunks_mut(chunk))
-                        .enumerate()
-                        .for_each(|(ci, (dc, b0c))| {
+                    a.diag.par_chunks_mut(chunk).zip(b[0].par_chunks_mut(chunk)).enumerate().for_each(
+                        |(ci, (dc, b0c))| {
                             let base = ci * chunk;
                             for k in 0..dc.len() {
                                 let i = base + k;
@@ -875,7 +880,8 @@ pub fn relax(mesh: &Mesh, alpha: f64, fields: &[&[f64]], a: &mut LduMatrix, b: &
                                 b0c[k] += (dn - d0) * f0[i];
                                 dc[k] = dn;
                             }
-                        });
+                        },
+                    );
                 }
                 2 => {
                     let (f0, f1) = (fields[0], fields[1]);

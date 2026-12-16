@@ -231,11 +231,7 @@ pub fn norm3(a: [f64; 3]) -> f64 {
 
 #[inline]
 pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -255,11 +251,7 @@ pub fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
 
 #[inline]
 pub fn mat3_t(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    [
-        [a[0][0], a[1][0], a[2][0]],
-        [a[0][1], a[1][1], a[2][1]],
-        [a[0][2], a[1][2], a[2][2]],
-    ]
+    [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]]
 }
 
 #[inline]
@@ -360,11 +352,7 @@ pub fn so3_log(r: [[f64; 3]; 3]) -> [f64; 3] {
     if theta < PI - 1e-4 {
         return scale3(w_vee, theta / (2.0 * theta.sin()));
     }
-    let m = [
-        [r[0][0] + 1.0, r[0][1], r[0][2]],
-        [r[1][0], r[1][1] + 1.0, r[1][2]],
-        [r[2][0], r[2][1], r[2][2] + 1.0],
-    ];
+    let m = [[r[0][0] + 1.0, r[0][1], r[0][2]], [r[1][0], r[1][1] + 1.0, r[1][2]], [r[2][0], r[2][1], r[2][2] + 1.0]];
     let mut best = [m[0][0], m[1][0], m[2][0]];
     let mut best_n = norm3(best);
     for col in 1..3 {
@@ -601,12 +589,7 @@ pub(crate) fn xform_motion_vec(x: &[[f64; 6]; 6], v: [f64; 6]) -> [f64; 6] {
 pub(crate) fn xform_force_vec(x: &[[f64; 6]; 6], f: [f64; 6]) -> [f64; 6] {
     let mut out = [0.0; 6];
     for c in 0..3 {
-        out[c] = x[0][c] * f[0]
-            + x[1][c] * f[1]
-            + x[2][c] * f[2]
-            + x[3][c] * f[3]
-            + x[4][c] * f[4]
-            + x[5][c] * f[5];
+        out[c] = x[0][c] * f[0] + x[1][c] * f[1] + x[2][c] * f[2] + x[3][c] * f[3] + x[4][c] * f[4] + x[5][c] * f[5];
         out[c + 3] = x[0][c] * f[3] + x[1][c] * f[4] + x[2][c] * f[5];
     }
     out
@@ -683,10 +666,7 @@ pub(crate) fn transform_spatial_inertia(x: &[[f64; 6]; 6], i_mat: &[[f64; 6]; 6]
 // ------------------------------------------------------------------------------------------------
 
 /// Computes lower-triangular Cholesky factor $L$ ($A = L L^T$) for an SPD matrix ($dim \le N$).
-pub(crate) fn cholesky_spd<const N: usize>(
-    a: &[[f64; N]; N],
-    dim: usize,
-) -> Result<[[f64; N]; N], String> {
+pub(crate) fn cholesky_spd<const N: usize>(a: &[[f64; N]; N], dim: usize) -> Result<[[f64; N]; N], String> {
     let mut l = [[0.0; N]; N];
     for i in 0..dim {
         for j in 0..=i {
@@ -708,11 +688,7 @@ pub(crate) fn cholesky_spd<const N: usize>(
 }
 
 /// Solves $(L L^T) x = b$ given lower-triangular Cholesky factor $L$ ($dim \le N$).
-pub(crate) fn cholesky_solve<const N: usize>(
-    l: &[[f64; N]; N],
-    b: &[f64; N],
-    dim: usize,
-) -> [f64; N] {
+pub(crate) fn cholesky_solve<const N: usize>(l: &[[f64; N]; N], b: &[f64; N], dim: usize) -> [f64; N] {
     let mut y = [0.0; N];
     for i in 0..dim {
         let mut s = b[i];
@@ -733,10 +709,7 @@ pub(crate) fn cholesky_solve<const N: usize>(
 }
 
 /// Computes $(L L^T)^{-1}$ given lower-triangular Cholesky factor $L$ ($dim \le N$).
-pub(crate) fn invert_spd_from_chol<const N: usize>(
-    l: &[[f64; N]; N],
-    dim: usize,
-) -> [[f64; N]; N] {
+pub(crate) fn invert_spd_from_chol<const N: usize>(l: &[[f64; N]; N], dim: usize) -> [[f64; N]; N] {
     let mut inv = [[0.0; N]; N];
     for col in 0..dim {
         let mut y = [0.0; N];
@@ -759,11 +732,7 @@ pub(crate) fn invert_spd_from_chol<const N: usize>(
 }
 
 /// Solves symmetric positive-definite $A x = b$ ($n \le \text{MAX\_DOF}$) via Cholesky $L L^T$.
-pub(crate) fn solve_spd<const N: usize>(
-    a: &[[f64; N]; N],
-    b: &[f64; N],
-    dim: usize,
-) -> Result<[f64; N], String> {
+pub(crate) fn solve_spd<const N: usize>(a: &[[f64; N]; N], b: &[f64; N], dim: usize) -> Result<[f64; N], String> {
     let l = cholesky_spd(a, dim)?;
     Ok(cholesky_solve(&l, b, dim))
 }
@@ -782,10 +751,7 @@ impl SerialChain {
         q_nom: Vec<f64>,
     ) -> Result<Self, String> {
         if joints.is_empty() || joints.len() > MAX_DOF {
-            return Err(format!(
-                "serial chain DOF ({}) must be in 1..={MAX_DOF}",
-                joints.len()
-            ));
+            return Err(format!("serial chain DOF ({}) must be in 1..={MAX_DOF}", joints.len()));
         }
         let mut normalized_joints = Vec::with_capacity(joints.len());
         let mut spatial_inertias = Vec::with_capacity(joints.len());
@@ -861,14 +827,7 @@ impl SerialChain {
             }
             *qv = qv.clamp(normalized_joints[i].q_min, normalized_joints[i].q_max);
         }
-        Ok(SerialChain {
-            joints: normalized_joints,
-            spatial_inertias,
-            tcp_rot,
-            tcp_pos,
-            gravity,
-            q_nom: qn,
-        })
+        Ok(SerialChain { joints: normalized_joints, spatial_inertias, tcp_rot, tcp_pos, gravity, q_nom: qn })
     }
 
     pub fn n_dof(&self) -> usize {
@@ -881,8 +840,8 @@ impl SerialChain {
         if trimmed.is_empty() {
             return Err("chain_json is empty".into());
         }
-        let parsed: ChainJson = serde_json::from_str(trimmed)
-            .map_err(|e| format!("failed to parse chain_json: {e}"))?;
+        let parsed: ChainJson =
+            serde_json::from_str(trimmed).map_err(|e| format!("failed to parse chain_json: {e}"))?;
         let mut joints = Vec::with_capacity(parsed.joints.len());
         for (i, j) in parsed.joints.into_iter().enumerate() {
             let jtype = match j.kind.as_deref() {
@@ -942,21 +901,14 @@ impl SerialChain {
 
     /// Resolves either a built-in preset (`"Planar 2R"`, `"3R Spatial"`, `"6R Articulated"`) or
     /// `"Custom JSON"` from `chain_json`, optionally verifying/adapting to `expected_dof`.
-    pub fn from_preset_or_json(
-        preset: &str,
-        chain_json: &str,
-        expected_dof: usize,
-    ) -> Result<Self, String> {
+    pub fn from_preset_or_json(preset: &str, chain_json: &str, expected_dof: usize) -> Result<Self, String> {
         if !(1..=MAX_DOF).contains(&expected_dof) {
             return Err(format!("n_dof ({expected_dof}) must be in 1..={MAX_DOF}"));
         }
         if preset == "Custom JSON" || preset.trim().is_empty() {
             let chain = SerialChain::from_json_str(chain_json)?;
             if chain.n_dof() != expected_dof {
-                return Err(format!(
-                    "chain_json defines {} joint(s), but n_dof is {expected_dof}",
-                    chain.n_dof()
-                ));
+                return Err(format!("chain_json defines {} joint(s), but n_dof is {expected_dof}", chain.n_dof()));
             }
             return Ok(chain);
         }
@@ -968,8 +920,8 @@ impl SerialChain {
         if !(1..=MAX_DOF).contains(&n_dof) {
             return Err(format!("n_dof ({n_dof}) must be in 1..={MAX_DOF}"));
         }
-        let make_link = |idx: usize, axis: [f64; 3], pos: [f64; 3], com: [f64; 3], mass: f64, i_diag: [f64; 3]| {
-            JointSpec {
+        let make_link =
+            |idx: usize, axis: [f64; 3], pos: [f64; 3], com: [f64; 3], mass: f64, i_diag: [f64; 3]| JointSpec {
                 name: format!("j{}", idx + 1),
                 joint_type: JointType::Revolute,
                 axis,
@@ -977,17 +929,12 @@ impl SerialChain {
                 parent_to_joint_pos: pos,
                 mass,
                 com,
-                inertia_com: [
-                    [i_diag[0], 0.0, 0.0],
-                    [0.0, i_diag[1], 0.0],
-                    [0.0, 0.0, i_diag[2]],
-                ],
+                inertia_com: [[i_diag[0], 0.0, 0.0], [0.0, i_diag[1], 0.0], [0.0, 0.0, i_diag[2]]],
                 q_min: -PI,
                 q_max: PI,
                 qd_max: 10.0,
                 tau_max: 200.0,
-            }
-        };
+            };
         match name {
             "Planar 2R" => {
                 let mut joints = vec![
@@ -995,7 +942,14 @@ impl SerialChain {
                     make_link(1, [0.0, 0.0, 1.0], [0.5, 0.0, 0.0], [0.20, 0.0, 0.0], 1.5, [0.01, 0.03, 0.03]),
                 ];
                 for i in 2..n_dof {
-                    joints.push(make_link(i, [0.0, 0.0, 1.0], [0.3, 0.0, 0.0], [0.15, 0.0, 0.0], 1.0, [0.005, 0.01, 0.01]));
+                    joints.push(make_link(
+                        i,
+                        [0.0, 0.0, 1.0],
+                        [0.3, 0.0, 0.0],
+                        [0.15, 0.0, 0.0],
+                        1.0,
+                        [0.005, 0.01, 0.01],
+                    ));
                 }
                 joints.truncate(n_dof);
                 SerialChain::new(joints, I3, [0.4, 0.0, 0.0], [0.0, 0.0, -9.81], vec![0.0; n_dof])
@@ -1007,7 +961,14 @@ impl SerialChain {
                     make_link(2, [0.0, 1.0, 0.0], [0.5, 0.0, 0.0], [0.20, 0.0, 0.0], 1.8, [0.015, 0.04, 0.04]),
                 ];
                 for i in 3..n_dof {
-                    joints.push(make_link(i, [0.0, 1.0, 0.0], [0.3, 0.0, 0.0], [0.15, 0.0, 0.0], 1.0, [0.005, 0.01, 0.01]));
+                    joints.push(make_link(
+                        i,
+                        [0.0, 1.0, 0.0],
+                        [0.3, 0.0, 0.0],
+                        [0.15, 0.0, 0.0],
+                        1.0,
+                        [0.005, 0.01, 0.01],
+                    ));
                 }
                 joints.truncate(n_dof);
                 SerialChain::new(joints, I3, [0.4, 0.0, 0.0], [0.0, 0.0, -9.81], vec![0.0; n_dof])
@@ -1022,7 +983,14 @@ impl SerialChain {
                     make_link(5, [1.0, 0.0, 0.0], [0.08, 0.0, 0.0], [0.03, 0.0, 0.0], 0.5, [0.003, 0.003, 0.003]),
                 ];
                 for i in 6..n_dof {
-                    joints.push(make_link(i, [0.0, 0.0, 1.0], [0.08, 0.0, 0.0], [0.03, 0.0, 0.0], 0.4, [0.002, 0.002, 0.002]));
+                    joints.push(make_link(
+                        i,
+                        [0.0, 0.0, 1.0],
+                        [0.08, 0.0, 0.0],
+                        [0.03, 0.0, 0.0],
+                        0.4,
+                        [0.002, 0.002, 0.002],
+                    ));
                 }
                 joints.truncate(n_dof);
                 SerialChain::new(joints, I3, [0.10, 0.0, 0.0], [0.0, 0.0, -9.81], vec![0.0; n_dof])
@@ -1077,15 +1045,7 @@ impl SerialChain {
         }
         let tcp_rot = mat3_mul(r_cur, self.tcp_rot);
         let tcp_pos = add3(p_cur, mat3_vec(r_cur, self.tcp_pos));
-        Ok(FkState {
-            n_dof: n,
-            r_world,
-            p_world,
-            x_i_p,
-            s_axis,
-            tcp_rot,
-            tcp_pos,
-        })
+        Ok(FkState { n_dof: n, r_world, p_world, x_i_p, s_axis, tcp_rot, tcp_pos })
     }
 
     /// World-frame geometric Jacobian at the TCP origin in `[linear(3); angular(3)]` row order.
@@ -1157,11 +1117,7 @@ impl SerialChain {
 
     /// Computes both zero-accel RNEA bias torque $C(q,\dot{q})\dot{q} + \mathbf{g}(q)$ and
     /// classical TCP drift acceleration $\dot{J}(q,\dot{q})\dot{q}$ in a single kinematics/velocity pass.
-    pub(crate) fn rnea_bias_and_tcp_drift_from_fk(
-        &self,
-        fk: &FkState,
-        qd: &[f64],
-    ) -> ([f64; MAX_DOF], [f64; 6]) {
+    pub(crate) fn rnea_bias_and_tcp_drift_from_fk(&self, fk: &FkState, qd: &[f64]) -> ([f64; MAX_DOF], [f64; 6]) {
         let n = fk.n_dof;
         let mut v = [[0.0; 6]; MAX_DOF];
         let mut a_drift = [[0.0; 6]; MAX_DOF];
@@ -1204,7 +1160,8 @@ impl SerialChain {
         let w_w = mat3_vec(rn, [v[n - 1][0], v[n - 1][1], v[n - 1][2]]);
         let v_w = add3(mat3_vec(rn, [v[n - 1][3], v[n - 1][4], v[n - 1][5]]), cross3(w_w, r_tcp_w));
         let alpha_w = mat3_vec(rn, [a_drift[n - 1][0], a_drift[n - 1][1], a_drift[n - 1][2]]);
-        let a_sp_w = add3(mat3_vec(rn, [a_drift[n - 1][3], a_drift[n - 1][4], a_drift[n - 1][5]]), cross3(alpha_w, r_tcp_w));
+        let a_sp_w =
+            add3(mat3_vec(rn, [a_drift[n - 1][3], a_drift[n - 1][4], a_drift[n - 1][5]]), cross3(alpha_w, r_tcp_w));
         let a_cl_w = add3(a_sp_w, cross3(w_w, v_w));
         (tau, [a_cl_w[0], a_cl_w[1], a_cl_w[2], alpha_w[0], alpha_w[1], alpha_w[2]])
     }
@@ -1433,12 +1390,7 @@ impl SerialChain {
 
     /// Stack-allocated analytical RNEA derivatives reusing a precomputed [`FkState`] with contiguous
     /// `[i][k][r]` 6D vectors and zero heap allocations (Carpentier & Mansard 2018).
-    pub(crate) fn rnea_derivatives_from_fk_stack(
-        &self,
-        fk: &FkState,
-        qd: &[f64],
-        qdd: &[f64],
-    ) -> RneaDerivativesStack {
+    pub(crate) fn rnea_derivatives_from_fk_stack(&self, fk: &FkState, qd: &[f64], qdd: &[f64]) -> RneaDerivativesStack {
         let n = fk.n_dof;
         let a0 = [0.0, 0.0, 0.0, -self.gravity[0], -self.gravity[1], -self.gravity[2]];
 
@@ -1543,12 +1495,7 @@ impl SerialChain {
 
     /// Analytical derivatives of RNEA inverse dynamics (Carpentier & Mansard 2018):
     /// returns $\partial\tau/\partial q$, $\partial\tau/\partial\dot{q}$, and $\partial\tau/\partial\ddot{q} = M(q)$.
-    pub fn rnea_derivatives(
-        &self,
-        q: &[f64],
-        qd: &[f64],
-        qdd: &[f64],
-    ) -> Result<RneaDerivatives, String> {
+    pub fn rnea_derivatives(&self, q: &[f64], qd: &[f64], qdd: &[f64]) -> Result<RneaDerivatives, String> {
         self.check_q_len(q, "q")?;
         self.check_q_len(qd, "qd")?;
         self.check_q_len(qdd, "qdd")?;
@@ -1602,12 +1549,7 @@ impl SerialChain {
     /// $\partial\ddot{q}/\partial q = -M^{-1}\partial\tau/\partial q$,
     /// $\partial\ddot{q}/\partial\dot{q} = -M^{-1}\partial\tau/\partial\dot{q}$,
     /// $\partial\ddot{q}/\partial\tau = M^{-1}$.
-    pub fn aba_derivatives(
-        &self,
-        q: &[f64],
-        qd: &[f64],
-        tau: &[f64],
-    ) -> Result<AbaDerivatives, String> {
+    pub fn aba_derivatives(&self, q: &[f64], qd: &[f64], tau: &[f64]) -> Result<AbaDerivatives, String> {
         let d = self.aba_derivatives_stack(q, qd, tau)?;
         let n = self.joints.len();
         Ok(AbaDerivatives {

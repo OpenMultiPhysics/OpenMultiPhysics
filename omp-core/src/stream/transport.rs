@@ -63,7 +63,10 @@ pub struct LoopbackTransport {
 pub fn loopback_pair() -> (LoopbackTransport, LoopbackTransport) {
     let (a_tx, b_rx) = mpsc::channel();
     let (b_tx, a_rx) = mpsc::channel();
-    (LoopbackTransport { tx: a_tx, rx: a_rx, label: "loopback A".into() }, LoopbackTransport { tx: b_tx, rx: b_rx, label: "loopback B".into() })
+    (
+        LoopbackTransport { tx: a_tx, rx: a_rx, label: "loopback A".into() },
+        LoopbackTransport { tx: b_tx, rx: b_rx, label: "loopback B".into() },
+    )
 }
 
 impl Transport for LoopbackTransport {

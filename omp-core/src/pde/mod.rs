@@ -53,8 +53,10 @@ pub mod sparse;
 pub mod assembly;
 pub mod dg;
 pub mod direct;
+pub mod domain_docs;
 pub mod eigen;
 pub mod field2d;
+pub mod field2d_params;
 pub mod fvm;
 pub mod maxwell;
 pub mod mesh;
@@ -62,8 +64,8 @@ pub mod mixed;
 pub mod quad;
 pub mod rf;
 pub mod rf_topopt_comps;
-pub mod space;
 pub mod solid;
+pub mod space;
 pub mod topopt;
 pub mod vibroacoustic;
 pub mod vibroacoustic_cavity;
@@ -72,6 +74,7 @@ pub mod weakform_ast;
 
 pub use amg::{Amg, AmgInfo, AmgOptions, Coarsening, Cycle, Prolongation, Smoother};
 pub use ams::{Ams, AmsOptions};
+pub use domain_docs::{channel_notes, defs, specific_help, validate};
 pub use krylov::{
     IdentityPrecond, LinearOperator, Preconditioner, SolveStats, SolverOptions, StopReason, bicgstab, cg, cocg, gmres,
     minres,

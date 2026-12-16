@@ -24,7 +24,9 @@ use std::path::Path;
 /// Regressor family of the POD coefficients.
 pub fn parse_kind(s: &str) -> Result<SurrogateKind, String> {
     match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-        "" | "auto" | "gp" | "gpr" | "kriging" | "gp_matern52" | "gpmatern52" | "pod_gp" => Ok(SurrogateKind::GpMatern52),
+        "" | "auto" | "gp" | "gpr" | "kriging" | "gp_matern52" | "gpmatern52" | "pod_gp" => {
+            Ok(SurrogateKind::GpMatern52)
+        }
         "pce" | "pod_pce" | "polynomial_chaos" => Ok(SurrogateKind::Pce),
         "rbf" | "pod_rbf" => Ok(SurrogateKind::Rbf),
         "pinn" | "mlp" | "nn" | "pod_nn" | "mlppinn" | "mlp_pinn" => Ok(SurrogateKind::MlpPinn),
@@ -45,7 +47,13 @@ pub struct FieldRomOptions {
 
 impl Default for FieldRomOptions {
     fn default() -> Self {
-        FieldRomOptions { pod: PodOptions::default(), kind: SurrogateKind::GpMatern52, surrogate: SurrogateConfig::default(), seed: 1, truncation_variance: true }
+        FieldRomOptions {
+            pod: PodOptions::default(),
+            kind: SurrogateKind::GpMatern52,
+            surrogate: SurrogateConfig::default(),
+            seed: 1,
+            truncation_variance: true,
+        }
     }
 }
 
@@ -100,7 +108,10 @@ impl FieldRom {
     ) -> Result<FieldRom, String> {
         let m = params.len();
         if m < 2 || fields.len() != m {
-            return Err(format!("a field ROM needs at least 2 samples with one field each (got {m} parameter sets, {} fields)", fields.len()));
+            return Err(format!(
+                "a field ROM needs at least 2 samples with one field each (got {m} parameter sets, {} fields)",
+                fields.len()
+            ));
         }
         let d = param_names.len();
         if d == 0 {
@@ -157,8 +168,13 @@ impl FieldRom {
     }
 
     /// Trains on a snapshot set (one field per snapshot, the snapshot parameters as inputs).
-    pub fn from_snapshots(set: &SnapshotSet, bounds: Option<Vec<(f64, f64)>>, opts: &FieldRomOptions) -> Result<FieldRom, String> {
-        let mut rom = FieldRom::train(&set.params, &set.snapshots, set.param_names.clone(), bounds, set.meta.clone(), opts)?;
+    pub fn from_snapshots(
+        set: &SnapshotSet,
+        bounds: Option<Vec<(f64, f64)>>,
+        opts: &FieldRomOptions,
+    ) -> Result<FieldRom, String> {
+        let mut rom =
+            FieldRom::train(&set.params, &set.snapshots, set.param_names.clone(), bounds, set.meta.clone(), opts)?;
         rom.param_units = set.param_units.clone();
         Ok(rom)
     }
@@ -181,7 +197,8 @@ impl FieldRom {
             .into_par_iter()
             .map(|k| {
                 let y: Vec<f64> = f.train_coeffs.iter().map(|a| a[k]).collect();
-                SurrogateModel::fit_unit(kind, &x_unit, &y, &cfg, seed.wrapping_add(k as u64)).map_err(|e| format!("POD coefficient {k}: {e}"))
+                SurrogateModel::fit_unit(kind, &x_unit, &y, &cfg, seed.wrapping_add(k as u64))
+                    .map_err(|e| format!("POD coefficient {k}: {e}"))
             })
             .collect::<Result<_, _>>()?;
         let stochastic = regressors.iter().any(|m| matches!(m, SurrogateModel::Gp(_) | SurrogateModel::CoKriging(_)));

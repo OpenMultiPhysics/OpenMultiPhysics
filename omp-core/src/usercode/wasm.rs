@@ -47,31 +47,48 @@ impl WasmBackend {
                 imp.name()
             )));
         }
-        let host = Host { limits: StoreLimitsBuilder::new().memory_size(limits.memory_bytes).memories(1).tables(4).table_elements(100_000).instances(1).build() };
+        let host = Host {
+            limits: StoreLimitsBuilder::new()
+                .memory_size(limits.memory_bytes)
+                .memories(1)
+                .tables(4)
+                .table_elements(100_000)
+                .instances(1)
+                .build(),
+        };
         let mut store = Store::new(engine, host);
         store.limiter(|h| &mut h.limits);
         // the start function and the data segments run during instantiation: they use fuel as well
         store.set_fuel(limits.fuel_per_call).map_err(|e| fail(e.to_string()))?;
         let linker = Linker::<Host>::new(engine);
-        let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| fail(format!("instantiation failed: {e}")))?;
-        let memory = instance.get_memory(&store, "memory").ok_or_else(|| fail("no exported memory named 'memory'".into()))?;
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| fail(format!("instantiation failed: {e}")))?;
+        let memory =
+            instance.get_memory(&store, "memory").ok_or_else(|| fail("no exported memory named 'memory'".into()))?;
         if memory.data_size(&store) > limits.memory_bytes {
-            return Err(fail(format!("initial memory of {} bytes exceeds the limit of {} bytes", memory.data_size(&store), limits.memory_bytes)));
+            return Err(fail(format!(
+                "initial memory of {} bytes exceeds the limit of {} bytes",
+                memory.data_size(&store),
+                limits.memory_bytes
+            )));
         }
-        let version: TypedFunc<(), i32> =
-            instance.get_typed_func(&store, "omp_abi_version").map_err(|_| fail("missing export 'omp_abi_version' (() -> i32)".into()))?;
+        let version: TypedFunc<(), i32> = instance
+            .get_typed_func(&store, "omp_abi_version")
+            .map_err(|_| fail("missing export 'omp_abi_version' (() -> i32)".into()))?;
         let v = version.call(&mut store, ()).map_err(|e| fail(format!("omp_abi_version failed: {e}")))?;
         if v != ABI_VERSION {
             return Err(fail(format!("ABI version {v}, this build supports version {ABI_VERSION}")));
         }
-        let alloc: TypedFunc<i32, i32> =
-            instance.get_typed_func(&store, "omp_alloc").map_err(|_| fail("missing export 'omp_alloc' ((i32) -> i32)".into()))?;
+        let alloc: TypedFunc<i32, i32> = instance
+            .get_typed_func(&store, "omp_alloc")
+            .map_err(|_| fail("missing export 'omp_alloc' ((i32) -> i32)".into()))?;
         let mut funcs = HashMap::new();
         for entry in Entry::ALL {
             if instance.get_export(&store, entry.symbol()).is_some() {
-                let f: EntryFn = instance
-                    .get_typed_func(&store, entry.symbol())
-                    .map_err(|_| fail(format!("export '{}' must have the signature (i32, i32, i32, i32) -> i32", entry.symbol())))?;
+                let f: EntryFn = instance.get_typed_func(&store, entry.symbol()).map_err(|_| {
+                    fail(format!("export '{}' must have the signature (i32, i32, i32, i32) -> i32", entry.symbol()))
+                })?;
                 funcs.insert(entry, f);
             }
         }
@@ -103,7 +120,9 @@ impl WasmBackend {
 
     fn map_trap(&self, entry: Entry, e: wasmi::Error, budget: u64) -> UserCodeError {
         match e.as_trap_code() {
-            Some(TrapCode::OutOfFuel) => UserCodeError::OutOfFuel { module: self.name.clone(), entry: entry.symbol(), fuel: budget },
+            Some(TrapCode::OutOfFuel) => {
+                UserCodeError::OutOfFuel { module: self.name.clone(), entry: entry.symbol(), fuel: budget }
+            }
             _ => UserCodeError::Trap { module: self.name.clone(), entry: entry.symbol(), msg: e.to_string() },
         }
     }
@@ -132,7 +151,13 @@ impl WasmBackend {
     }
 
     /// The call itself, with the fuel already set.
-    fn call_armed(&mut self, entry: Entry, input: &[f64], n_out: usize, budget: u64) -> Result<Vec<f64>, UserCodeError> {
+    fn call_armed(
+        &mut self,
+        entry: Entry,
+        input: &[f64],
+        n_out: usize,
+        budget: u64,
+    ) -> Result<Vec<f64>, UserCodeError> {
         let n_in = input.len();
         let total = n_in + n_out;
         let ptr = match self.alloc.call(&mut self.store, total as i32) {
@@ -149,7 +174,10 @@ impl WasmBackend {
                 return Err(UserCodeError::Io {
                     module: self.name.clone(),
                     entry: entry.symbol(),
-                    msg: format!("omp_alloc({total}) returned {ptr}: the region lies outside the {} byte memory", mem.len()),
+                    msg: format!(
+                        "omp_alloc({total}) returned {ptr}: the region lies outside the {} byte memory",
+                        mem.len()
+                    ),
                 });
             }
             for (i, v) in input.iter().enumerate() {
@@ -157,7 +185,10 @@ impl WasmBackend {
             }
             mem[base + 8 * n_in..base + 8 * total].fill(0);
         }
-        let func = self.funcs.get(&entry).ok_or_else(|| UserCodeError::Missing { module: self.name.clone(), entry: entry.symbol() })?;
+        let func = self
+            .funcs
+            .get(&entry)
+            .ok_or_else(|| UserCodeError::Missing { module: self.name.clone(), entry: entry.symbol() })?;
         let args = (ptr, n_in as i32, ptr + 8 * n_in as i32, n_out as i32);
         let status = match func.call(&mut self.store, args) {
             Ok(s) => s,

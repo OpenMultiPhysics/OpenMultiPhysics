@@ -8,11 +8,12 @@
 //! wires show how the charge flows through the schematic.
 
 use super::control::CtrlKind;
-use super::engine::{Circuit, Elem, Gate, Kind, GMIN};
+use super::engine::{Circuit, Elem, GMIN, Gate, Kind};
 use super::link::{Nets, Runtime};
-use crate::assemble::P;
-use crate::library::{self, Domain};
-use crate::model::{fmt_num, Project, Value};
+use crate::comp_def::Domain;
+use crate::library;
+use crate::model::{Project, Value, fmt_num};
+use crate::params::P;
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -318,7 +319,11 @@ pub fn route(a: [f32; 2], da: [f32; 2], b: [f32; 2], db: [f32; 2]) -> Vec<[f32; 
         while out.len() >= 2 {
             let (q, r) = (out[out.len() - 2], out[out.len() - 1]);
             let col = ((r[0] - q[0]) * (p[1] - r[1]) - (r[1] - q[1]) * (p[0] - r[0])).abs() < 1e-3;
-            if col { out.pop(); } else { break; }
+            if col {
+                out.pop();
+            } else {
+                break;
+            }
         }
         out.push(p);
     }
@@ -371,14 +376,20 @@ fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
             vec![(*p, -i), (*n, i)]
         }
         Kind::Ccvs { p, n, sp, sn, .. } => vec![(*sp, cur(0)), (*sn, -cur(0)), (*p, cur(1)), (*n, -cur(1))],
-        Kind::Cccs { p, n, sp, sn, beta } => vec![(*sp, cur(0)), (*sn, -cur(0)), (*p, -beta * cur(0)), (*n, beta * cur(0))],
-        Kind::Xfmr { p1, n1, p2, n2, ratio } => vec![(*p1, cur(0)), (*n1, -cur(0)), (*p2, -ratio * cur(0)), (*n2, ratio * cur(0))],
+        Kind::Cccs { p, n, sp, sn, beta } => {
+            vec![(*sp, cur(0)), (*sn, -cur(0)), (*p, -beta * cur(0)), (*n, beta * cur(0))]
+        }
+        Kind::Xfmr { p1, n1, p2, n2, ratio } => {
+            vec![(*p1, cur(0)), (*n1, -cur(0)), (*p2, -ratio * cur(0)), (*n2, ratio * cur(0))]
+        }
         Kind::Diode { a, k, id, .. } => vec![(*a, *id), (*k, -*id)],
         Kind::Sw(s) => {
             let i = s.i_tr - s.i_d;
             vec![(s.d, i), (s.s, -i)]
         }
-        Kind::AvgLeg { dcp, dcn, out, duty, .. } => vec![(*dcp, -duty * cur(0)), (*out, cur(0)), (*dcn, -(1.0 - duty) * cur(0))],
+        Kind::AvgLeg { dcp, dcn, out, duty, .. } => {
+            vec![(*dcp, -duty * cur(0)), (*out, cur(0)), (*dcn, -(1.0 - duty) * cur(0))]
+        }
         Kind::Pmsm(m) => (0..3).map(|k| (m.nodes[k], m.iabc[k])).collect(),
         Kind::Im(m) => (0..3).map(|k| (m.nodes[k], m.iabc[k])).collect(),
         Kind::Dcm(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
@@ -433,7 +444,8 @@ fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
             let mut cs = vec![];
             for (&pin, &s) in [d.q, d.qn].iter().zip(&[d.s_q, 1.0 - d.s_q]) {
                 if pin != 0 {
-                    let (gp, gn) = if dv <= 1e-6 { (d.g_off, d.g_off) } else { (s * g_on + d.g_off, (1.0 - s) * g_on + d.g_off) };
+                    let (gp, gn) =
+                        if dv <= 1e-6 { (d.g_off, d.g_off) } else { (s * g_on + d.g_off, (1.0 - s) * g_on + d.g_off) };
                     let vo = vol(pin);
                     cs.push((pin, -(gp * (vdd - vo) - gn * (vo - vss))));
                 }
@@ -448,7 +460,8 @@ fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
             let mut cs = vec![];
             for (&pin, &s) in [l.q, l.qn].iter().zip(&[l.s_q, 1.0 - l.s_q]) {
                 if pin != 0 {
-                    let (gp, gn) = if dv <= 1e-6 { (l.g_off, l.g_off) } else { (s * g_on + l.g_off, (1.0 - s) * g_on + l.g_off) };
+                    let (gp, gn) =
+                        if dv <= 1e-6 { (l.g_off, l.g_off) } else { (s * g_on + l.g_off, (1.0 - s) * g_on + l.g_off) };
                     let vo = vol(pin);
                     cs.push((pin, -(gp * (vdd - vo) - gn * (vo - vss))));
                 }
@@ -492,7 +505,13 @@ fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
 }
 
 /// Complex counterpart of [`contribs`] for the AC solution (the elements of the sweep).
-fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64, inject: Option<(usize, usize)>) -> Vec<(usize, Complex64)> {
+fn ac_contribs(
+    c: &Circuit,
+    e: &Elem,
+    xs: &[Complex64],
+    f: f64,
+    inject: Option<(usize, usize)>,
+) -> Vec<(usize, Complex64)> {
     let nn = c.n_nodes;
     let w = std::f64::consts::TAU * f;
     let br = nn - 1 + e.br;
@@ -516,7 +535,9 @@ fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64, inject: Option<(
         }
         Kind::V(s) => vec![(s.p, xs[br]), (s.n, -xs[br])],
         Kind::Vcvs { p, n, .. } => vec![(*p, xs[br]), (*n, -xs[br])],
-        Kind::Xfmr { p1, n1, p2, n2, ratio } => vec![(*p1, xs[br]), (*n1, -xs[br]), (*p2, -xs[br] * *ratio), (*n2, xs[br] * *ratio)],
+        Kind::Xfmr { p1, n1, p2, n2, ratio } => {
+            vec![(*p1, xs[br]), (*n1, -xs[br]), (*p2, -xs[br] * *ratio), (*n2, xs[br] * *ratio)]
+        }
         Kind::Dcm(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::Batt(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::Tec(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
@@ -530,7 +551,9 @@ fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64, inject: Option<(
             vec![(*p, -i), (*n, i)]
         }
         Kind::Ccvs { p, n, sp, sn, .. } => vec![(*sp, xs[br]), (*sn, -xs[br]), (*p, xs[br + 1]), (*n, -xs[br + 1])],
-        Kind::Cccs { p, n, sp, sn, beta } => vec![(*sp, xs[br]), (*sn, -xs[br]), (*p, -xs[br] * *beta), (*n, xs[br] * *beta)],
+        Kind::Cccs { p, n, sp, sn, beta } => {
+            vec![(*sp, xs[br]), (*sn, -xs[br]), (*p, -xs[br] * *beta), (*n, xs[br] * *beta)]
+        }
         // small-signal conductance of the operating point (Shockley diode, switch states, solar cell)
         Kind::Diode { a, k, is, nvt, vd, .. } => {
             let i = (v(*a) - v(*k)) * (is / nvt * (vd / nvt).min(80.0).exp() + GMIN);
@@ -540,7 +563,9 @@ fn ac_contribs(c: &Circuit, e: &Elem, xs: &[Complex64], f: f64, inject: Option<(
             let i = (v(s.d) - v(s.s)) * s.ac_conductance();
             vec![(s.d, i), (s.s, -i)]
         }
-        Kind::AvgLeg { dcp, dcn, out, duty, .. } => vec![(*dcp, -xs[br] * *duty), (*out, xs[br]), (*dcn, -xs[br] * (1.0 - *duty))],
+        Kind::AvgLeg { dcp, dcn, out, duty, .. } => {
+            vec![(*dcp, -xs[br] * *duty), (*out, xs[br]), (*dcn, -xs[br] * (1.0 - *duty))]
+        }
         Kind::Pv(c) => {
             let i = (v(c.p) - v(c.n)) * (-c.g_op).max(0.0);
             vec![(c.p, i), (c.n, -i)]
@@ -637,7 +662,15 @@ impl Recorder {
         for c in project.components.iter().filter(|c| super::is_circuit(&c.kind)) {
             if matches!(
                 c.kind.as_str(),
-                "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac" | "el_schmitt" | "el_comparator"
+                "el_gate"
+                    | "el_dff"
+                    | "el_dlatch"
+                    | "el_clock"
+                    | "el_pattern"
+                    | "el_adc"
+                    | "el_dac"
+                    | "el_schmitt"
+                    | "el_comparator"
             ) {
                 has_logic = true;
             }
@@ -710,8 +743,23 @@ impl Recorder {
             lo[1] = lo[1].min(c.pos[1] - 0.5 * size[1]);
             hi[0] = hi[0].max(c.pos[0] + 0.5 * size[0]);
             hi[1] = hi[1].max(c.pos[1] + 0.5 * size[1]);
-            layout.comps.push(CircGeo { name: c.name.clone(), kind: c.kind.clone(), pos: c.pos, size, pins, label, machine: mi, wave });
-            comps.push(CompRec { name: c.name.clone(), kind: c.kind.clone(), pins: rec_pins, elems: elems_of.get(c.name.as_str()).cloned().unwrap_or_default(), main });
+            layout.comps.push(CircGeo {
+                name: c.name.clone(),
+                kind: c.kind.clone(),
+                pos: c.pos,
+                size,
+                pins,
+                label,
+                machine: mi,
+                wave,
+            });
+            comps.push(CompRec {
+                name: c.name.clone(),
+                kind: c.kind.clone(),
+                pins: rec_pins,
+                elems: elems_of.get(c.name.as_str()).cloned().unwrap_or_default(),
+                main,
+            });
         }
         // wires along the connections
         let map_paths = crate::layout_flow::conn_paths(project);
@@ -720,7 +768,9 @@ impl Recorder {
             let ka = (con.a.comp, con.a.interface.clone());
             let kb = (con.b.comp, con.b.interface.clone());
             let (Some(&(ca, ga, ta)), Some(&(cb, gb, tb))) = (pin_of.get(&ka), pin_of.get(&kb)) else { continue };
-            let (Some(&(posa, dira)), Some(&(posb, dirb))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
+            let (Some(&(posa, dira)), Some(&(posb, dirb))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else {
+                continue;
+            };
             let pts = if (con.auto_sides || con.ends.is_some())
                 && let Some((mp, _, _)) = map_paths.get(ci).and_then(|o| o.as_ref())
                 && mp.len() >= 2
@@ -844,7 +894,13 @@ impl Recorder {
     }
 
     /// Wire currents (a → b) from the pin currents (into the components) by KCL over the tree.
-    fn wire_flows<T: Copy + Default + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Neg<Output = T>>(&self, pin_i: &[T], n_wires: usize) -> Vec<T> {
+    fn wire_flows<
+        T: Copy + Default + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Neg<Output = T>,
+    >(
+        &self,
+        pin_i: &[T],
+        n_wires: usize,
+    ) -> Vec<T> {
         // current leaving a pin into the wires
         let mut sub: Vec<T> = pin_i.iter().map(|x| -*x).collect();
         let mut out = vec![T::default(); n_wires];
@@ -1024,7 +1080,16 @@ impl Recorder {
         // controllers (no elements): their signals
         if let Some(k) = circ.ctrls.iter().find(|k| k.comp == c.name) {
             st.x = match &k.kind {
-                CtrlKind::Foc(f) => vec![fin(f.w_ref * 30.0 / std::f64::consts::PI), fin(f.t_ref), fin(f.idq_ref[0]), fin(f.idq_ref[1]), fin(f.idq[0]), fin(f.idq[1]), fin(f.vdq[0]), fin(f.vdq[1])],
+                CtrlKind::Foc(f) => vec![
+                    fin(f.w_ref * 30.0 / std::f64::consts::PI),
+                    fin(f.t_ref),
+                    fin(f.idq_ref[0]),
+                    fin(f.idq_ref[1]),
+                    fin(f.idq[0]),
+                    fin(f.idq[1]),
+                    fin(f.vdq[0]),
+                    fin(f.vdq[1]),
+                ],
                 CtrlKind::Vhz(f) => vec![fin(f.f), fin(f.vpk)],
                 CtrlKind::Dc(f) => vec![fin(f.w_ref * 30.0 / std::f64::consts::PI), fin(f.i_ref), fin(f.u)],
                 CtrlKind::Afe(f) => vec![fin(f.vdc_r), fin(f.idq_ref[0]), fin(f.idq_ref[1]), fin(f.p)],
@@ -1065,7 +1130,9 @@ impl Recorder {
                 }
             };
             for e in &circ.elems {
-                if let Kind::Dff(d) = &e.kind && d.violations > 0 {
+                if let Kind::Dff(d) = &e.kind
+                    && d.violations > 0
+                {
                     if d.setup_violations > 0 {
                         let t_s = d.last_setup_violation_t.or(d.last_violation_t).unwrap_or(circ.t);
                         push_if_new(&e.comp, "setup", t_s, d.setup_violations);
@@ -1098,7 +1165,8 @@ impl Recorder {
                 }
                 Err(_) => continue,
             };
-            let vol = |n: usize| if n == 0 { Complex64::new(0.0, 0.0) } else { xs.get(n - 1).copied().unwrap_or_default() };
+            let vol =
+                |n: usize| if n == 0 { Complex64::new(0.0, 0.0) } else { xs.get(n - 1).copied().unwrap_or_default() };
             let mut pin_i = vec![Complex64::new(0.0, 0.0); self.pin_tab.len()];
             for c in &self.comps {
                 let mut cs: Vec<(usize, Complex64)> = vec![];
@@ -1127,7 +1195,12 @@ impl Recorder {
                     [pair(va - vb), pair(i)]
                 })
                 .collect();
-            self.viz.ac.push(AcFrame { f: *f, v: (0..circ.n_nodes).map(|n| pair(vol(n))).collect(), w: flows.iter().map(|z| pair(*z)).collect(), c: comps });
+            self.viz.ac.push(AcFrame {
+                f: *f,
+                v: (0..circ.n_nodes).map(|n| pair(vol(n))).collect(),
+                w: flows.iter().map(|z| pair(*z)).collect(),
+                c: comps,
+            });
         }
     }
 
@@ -1162,7 +1235,9 @@ fn label_of(c: &crate::model::Component, p: &P) -> String {
                 format!("Ron {}", si(num("r_on"), "Ω"))
             } else {
                 match c.params.get("preset") {
-                    Some(Value::Choice(s)) if s != "Custom" => s.split(" (").next().unwrap_or("").chars().take(24).collect(),
+                    Some(Value::Choice(s)) if s != "Custom" => {
+                        s.split(" (").next().unwrap_or("").chars().take(24).collect()
+                    }
                     _ => String::new(),
                 }
             }
@@ -1175,7 +1250,13 @@ fn label_of(c: &crate::model::Component, p: &P) -> String {
         },
         "el_opamp" => format!("GBW {}", si(num("gbw"), "Hz")),
         "el_comparator" => format!("tpd {}", si(num("tpd"), "s")),
-        "el_schmitt" => if p.boolean("inverting") { "INV Schmitt".into() } else { "Schmitt".into() },
+        "el_schmitt" => {
+            if p.boolean("inverting") {
+                "INV Schmitt".into()
+            } else {
+                "Schmitt".into()
+            }
+        }
         "el_gate" => p.choice("func"),
         "el_dff" => "DFF".into(),
         "el_dlatch" => "DLatch".into(),
@@ -1210,7 +1291,13 @@ fn label_of(c: &crate::model::Component, p: &P) -> String {
 
 // ----------------------------------------------------------------------------------- machines
 
-fn machine_geo(project: &Project, rt: &Runtime, c: &crate::model::Component, e: usize, ctrl: Option<usize>) -> MotorGeo {
+fn machine_geo(
+    project: &Project,
+    rt: &Runtime,
+    c: &crate::model::Component,
+    e: usize,
+    ctrl: Option<usize>,
+) -> MotorGeo {
     let circ = &rt.circuit;
     let _ = project;
     let mut g = MotorGeo { comp: c.name.clone(), ..Default::default() };
@@ -1255,7 +1342,12 @@ fn machine_geo(project: &Project, rt: &Runtime, c: &crate::model::Component, e: 
                 // field weakening holds the steady-state voltage at (1 − headroom) of the limit: its envelope is the drive's
                 let vmax = f.k_u * f.vdc_nom * f.v_lim * if f.fw { 1.0 - super::control::FW_HEADROOM } else { 1.0 };
                 g.limit = pmsm_limit(&g, f.i_max, vmax);
-                g.limit_label = format!("torque limit: |i| ≤ {} A, |v| ≤ {} V{}", fmt_num(f.i_max), fmt_num((vmax * 10.0).round() / 10.0), if f.fw { " (field weakening)" } else { "" });
+                g.limit_label = format!(
+                    "torque limit: |i| ≤ {} A, |v| ≤ {} V{}",
+                    fmt_num(f.i_max),
+                    fmt_num((vmax * 10.0).round() / 10.0),
+                    if f.fw { " (field weakening)" } else { "" }
+                );
             }
             CtrlKind::Vhz(f) => {
                 g.ctrl = "V/Hz".into();
@@ -1270,7 +1362,11 @@ fn machine_geo(project: &Project, rt: &Runtime, c: &crate::model::Component, e: 
                 let t_cap = g.psif * f.i_max;
                 // voltage line cut by the current limit
                 let w_k = (f.vdc_nom - g.rs * f.i_max) / g.psif.max(1e-12);
-                g.limit = vec![[0.0, t_cap.min(t_stall) as f32], [w_k.max(0.0) as f32, t_cap.min(t_stall) as f32], [w_nl as f32, 0.0]];
+                g.limit = vec![
+                    [0.0, t_cap.min(t_stall) as f32],
+                    [w_k.max(0.0) as f32, t_cap.min(t_stall) as f32],
+                    [w_nl as f32, 0.0],
+                ];
                 g.limit_label = format!("limit: |i| ≤ {} A, supply {} V", fmt_num(f.i_max), fmt_num(f.vdc_nom));
             }
             CtrlKind::Afe(_) | CtrlKind::Dab(_) => {}

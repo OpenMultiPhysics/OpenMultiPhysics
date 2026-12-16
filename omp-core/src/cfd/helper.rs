@@ -14,26 +14,66 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-/// Folders searched for the unified `omp-lbm` helper (`OMP_LBM_DIR`, `lib/lbm`, package roots,
-/// and workspace `target/{release,debug}`).
+/// Folders searched for the unified multi-call `omp-gpu` helper (`OMP_GPU_DIR`, `lib/gpu`,
+/// package roots, and workspace `target/{dist,release,debug}`).
+pub fn gpu_search_dirs() -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Some(d) = std::env::var_os("OMP_GPU_DIR")
+        && !d.is_empty()
+    {
+        v.push(PathBuf::from(d));
+    }
+    for r in crate::platform::roots() {
+        v.push(r.join("lib").join("gpu"));
+        v.push(r.clone());
+    }
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
+    v
+}
+
+/// Path of the unified multi-call `omp-gpu` helper executable, if installed.
+pub fn locate_gpu() -> Option<PathBuf> {
+    let file = if cfg!(windows) { "omp-gpu.exe" } else { "omp-gpu" };
+    gpu_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+}
+
+/// Folders searched for the standalone `omp-lbm` helper (`OMP_LBM_DIR`, `lib/lbm`, package roots,
+/// and workspace `target/{dist,release,debug}`).
 pub fn lbm_search_dirs() -> Vec<PathBuf> {
     let mut v = vec![];
-    if let Some(d) = std::env::var_os("OMP_LBM_DIR") {
+    if let Some(d) = std::env::var_os("OMP_LBM_DIR")
+        && !d.is_empty()
+    {
         v.push(PathBuf::from(d));
     }
     for r in crate::platform::roots() {
         v.push(r.join("lib").join("lbm"));
         v.push(r.clone());
     }
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
     v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
     v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
     v
 }
 
-/// Path of the unified `omp-lbm` Protocol v3 helper executable, if installed.
-pub fn locate_lbm() -> Option<PathBuf> {
+/// Path of the standalone `omp-lbm` Protocol v3 helper executable, if installed.
+pub fn locate_lbm_standalone() -> Option<PathBuf> {
     let file = if cfg!(windows) { "omp-lbm.exe" } else { "omp-lbm" };
     lbm_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+}
+
+/// Path of the `omp-lbm` Protocol v3 helper executable (or the unified `omp-gpu` fallback), if installed.
+pub fn locate_lbm() -> Option<PathBuf> {
+    locate_lbm_standalone().or_else(locate_gpu)
+}
+
+fn resolve_lbm_cmd() -> Option<(PathBuf, Option<&'static str>)> {
+    if let Some(path) = locate_lbm_standalone() {
+        return Some((path, None));
+    }
+    locate_gpu().map(|path| (path, Some("lbm")))
 }
 
 enum Msg {
@@ -89,11 +129,7 @@ const GPU_CONCURRENCY_LARGE_GRID_CELLS: usize = 250_000;
 /// large-grid dispatches per GPU device index, `None` = default policy).
 fn gpu_concurrency_env() -> Option<usize> {
     static VAL: OnceLock<Option<usize>> = OnceLock::new();
-    *VAL.get_or_init(|| {
-        std::env::var("OMP_LBM_GPU_CONCURRENCY")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-    })
+    *VAL.get_or_init(|| std::env::var("OMP_LBM_GPU_CONCURRENCY").ok().and_then(|s| s.trim().parse::<usize>().ok()))
 }
 
 /// Effective per-GPU concurrency limit for a domain with `n_cells` cells (`None` = unlimited).
@@ -136,14 +172,8 @@ impl Drop for GpuStepPermit {
 fn acquire_gpu_permit(device_id: usize, limit: usize) -> GpuStepPermit {
     static MAP: OnceLock<Mutex<HashMap<usize, Arc<GpuDeviceSem>>>> = OnceLock::new();
     let sem = {
-        let mut guard = MAP
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard
-            .entry(device_id)
-            .or_insert_with(|| Arc::new(GpuDeviceSem::default()))
-            .clone()
+        let mut guard = MAP.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(device_id).or_insert_with(|| Arc::new(GpuDeviceSem::default())).clone()
     };
     let tid = std::thread::current().id();
     let mut active = sem.active_threads.lock().unwrap_or_else(|e| e.into_inner());
@@ -165,22 +195,14 @@ fn acquire_gpu_permit(device_id: usize, limit: usize) -> GpuStepPermit {
 /// Acquires RAII concurrency permits for all throttled GPU slots in canonical ascending
 /// `device_id` order (deduplicated per device using the strictest limit), preventing AB-BA
 /// deadlocks when multiple cases concurrently drive multi-GPU domain sets.
-pub(crate) fn acquire_gpu_permits_ordered(
-    slots: impl IntoIterator<Item = (usize, usize)>,
-) -> Vec<GpuStepPermit> {
+pub(crate) fn acquire_gpu_permits_ordered(slots: impl IntoIterator<Item = (usize, usize)>) -> Vec<GpuStepPermit> {
     let mut per_device: BTreeMap<usize, usize> = BTreeMap::new();
     for (device_id, n_cells) in slots {
         if let Some(limit) = gpu_concurrency_limit(n_cells) {
-            per_device
-                .entry(device_id)
-                .and_modify(|cur| *cur = (*cur).min(limit))
-                .or_insert(limit);
+            per_device.entry(device_id).and_modify(|cur| *cur = (*cur).min(limit)).or_insert(limit);
         }
     }
-    per_device
-        .into_iter()
-        .map(|(device_id, limit)| acquire_gpu_permit(device_id, limit))
-        .collect()
+    per_device.into_iter().map(|(device_id, limit)| acquire_gpu_permit(device_id, limit)).collect()
 }
 
 /// Writes a slice of `f32` in little-endian wire order directly into `w` with zero intermediate
@@ -223,9 +245,7 @@ fn shm_total_bytes_env() -> usize {
     *VAL.get_or_init(|| match std::env::var("OMP_LBM_SHM_MB") {
         Ok(s) => match s.trim().parse::<usize>() {
             Ok(0) => 0,
-            Ok(mb) => mb
-                .saturating_mul(1024 * 1024)
-                .clamp(MIN_SHM_TOTAL_BYTES, MAX_SHM_TOTAL_BYTES),
+            Ok(mb) => mb.saturating_mul(1024 * 1024).clamp(MIN_SHM_TOTAL_BYTES, MAX_SHM_TOTAL_BYTES),
             Err(_) => DEFAULT_SHM_TOTAL_BYTES,
         },
         Err(_) => DEFAULT_SHM_TOTAL_BYTES,
@@ -239,8 +259,7 @@ const fn shm_align_up(n: usize, align: usize) -> usize {
 
 mod shm_ipc {
     use super::{
-        MAX_SHM_TOTAL_BYTES, MIN_SHM_TOTAL_BYTES, SHM_PAGE_ALIGN, SHM_PAYLOAD_ALIGN,
-        SHM_THRESHOLD_BYTES, shm_align_up,
+        MAX_SHM_TOTAL_BYTES, MIN_SHM_TOTAL_BYTES, SHM_PAGE_ALIGN, SHM_PAYLOAD_ALIGN, SHM_THRESHOLD_BYTES, shm_align_up,
     };
     use std::fs::{File, OpenOptions};
     use std::io;
@@ -264,22 +283,12 @@ mod shm_ipc {
             let fd = file.as_raw_fd();
             // SAFETY: `fd` is an open read/write file descriptor of length >= `len`, `len > 0`.
             let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                )
+                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
             };
             if ptr.is_null() || ptr == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            Ok(RawMap {
-                ptr: ptr.cast::<u8>(),
-                len,
-            })
+            Ok(RawMap { ptr: ptr.cast::<u8>(), len })
         }
 
         impl Drop for RawMap {
@@ -337,16 +346,8 @@ mod shm_ipc {
             let hi = (len_u64 >> 32) as u32;
             let lo = (len_u64 & 0xFFFF_FFFF) as u32;
             // SAFETY: `h_file` is a valid open read/write file handle of size >= `len`.
-            let handle = unsafe {
-                CreateFileMappingW(
-                    h_file,
-                    std::ptr::null_mut(),
-                    PAGE_READWRITE,
-                    hi,
-                    lo,
-                    std::ptr::null(),
-                )
-            };
+            let handle =
+                unsafe { CreateFileMappingW(h_file, std::ptr::null_mut(), PAGE_READWRITE, hi, lo, std::ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -360,11 +361,7 @@ mod shm_ipc {
                 }
                 return Err(err);
             }
-            Ok(RawMap {
-                ptr: ptr.cast::<u8>(),
-                len,
-                handle,
-            })
+            Ok(RawMap { ptr: ptr.cast::<u8>(), len, handle })
         }
 
         impl Drop for RawMap {
@@ -438,34 +435,17 @@ mod shm_ipc {
 
     pub(super) fn create(total_bytes: usize) -> io::Result<(ShmTx, ShmRx, PathBuf)> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let half = shm_align_up((total_bytes / 2).max(MIN_SHM_TOTAL_BYTES / 2), SHM_PAGE_ALIGN)
-            .min(MAX_SHM_TOTAL_BYTES / 2);
+        let half =
+            shm_align_up((total_bytes / 2).max(MIN_SHM_TOTAL_BYTES / 2), SHM_PAGE_ALIGN).min(MAX_SHM_TOTAL_BYTES / 2);
         let total = half * 2;
         let pid = std::process::id();
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("omp_lbm_shm_{pid}_{id}.bin"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
         file.set_len(total as u64)?;
         let map = os_map::map_file(&file, total)?;
-        let mapping = Arc::new(ShmMapping {
-            map,
-            _file: file,
-            half_bytes: half,
-            path: Mutex::new(Some(path.clone())),
-        });
-        Ok((
-            ShmTx {
-                mapping: mapping.clone(),
-                cursor: 0,
-            },
-            ShmRx { mapping },
-            path,
-        ))
+        let mapping = Arc::new(ShmMapping { map, _file: file, half_bytes: half, path: Mutex::new(Some(path.clone())) });
+        Ok((ShmTx { mapping: mapping.clone(), cursor: 0 }, ShmRx { mapping }, path))
     }
 
     impl ShmTx {
@@ -481,16 +461,13 @@ mod shm_ipc {
 
         #[inline]
         pub(super) fn can_ever_fit(&self, byte_len: usize) -> bool {
-            byte_len >= SHM_THRESHOLD_BYTES
-                && shm_align_up(byte_len, SHM_PAYLOAD_ALIGN) <= self.mapping.half_bytes
+            byte_len >= SHM_THRESHOLD_BYTES && shm_align_up(byte_len, SHM_PAYLOAD_ALIGN) <= self.mapping.half_bytes
         }
 
         #[inline]
         pub(super) fn can_fit_at_cursor(&self, byte_len: usize) -> bool {
             let aligned = shm_align_up(byte_len, SHM_PAYLOAD_ALIGN);
-            self.cursor
-                .checked_add(aligned)
-                .is_some_and(|end| end <= self.mapping.half_bytes)
+            self.cursor.checked_add(aligned).is_some_and(|end| end <= self.mapping.half_bytes)
         }
 
         /// Unlinks the backing file early on Unix once both processes hold open `mmap` views,
@@ -517,9 +494,7 @@ mod shm_ipc {
                 return None;
             }
             // SAFETY: Region A `[0..half_bytes)` is written exclusively by `ShmTx`.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(self.mapping.map.ptr.add(offset), byte_len)
-            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.mapping.map.ptr.add(offset), byte_len) };
             #[cfg(target_endian = "little")]
             {
                 dst.copy_from_slice(bytemuck::cast_slice(data));
@@ -551,9 +526,7 @@ mod shm_ipc {
                 let abs_off = self.mapping.half_bytes + offset;
                 // SAFETY: `abs_off + len <= 2 * half_bytes == map.len` and `omp-lbm` finished
                 // writing Region B before emitting the stdout `@@OMP SHM` descriptor.
-                let src = unsafe {
-                    std::slice::from_raw_parts(self.mapping.map.ptr.add(abs_off), len)
-                };
+                let src = unsafe { std::slice::from_raw_parts(self.mapping.map.ptr.add(abs_off), len) };
                 dst.copy_from_slice(src);
             }
             true
@@ -564,9 +537,7 @@ mod shm_ipc {
             assert!(offset + bytes.len() <= self.mapping.half_bytes);
             let abs_off = self.mapping.half_bytes + offset;
             // SAFETY: test-only write into valid Region B bounds.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(self.mapping.map.ptr.add(abs_off), bytes.len())
-            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.mapping.map.ptr.add(abs_off), bytes.len()) };
             dst.copy_from_slice(bytes);
             fence(Ordering::Release);
         }
@@ -576,9 +547,7 @@ mod shm_ipc {
             assert!(offset + len <= self.mapping.half_bytes);
             fence(Ordering::Acquire);
             // SAFETY: test-only read from valid Region A bounds.
-            let src = unsafe {
-                std::slice::from_raw_parts(self.mapping.map.ptr.add(offset), len)
-            };
+            let src = unsafe { std::slice::from_raw_parts(self.mapping.map.ptr.add(offset), len) };
             src.to_vec()
         }
     }
@@ -625,9 +594,7 @@ fn parse_shm_line(rest: &str) -> Option<(usize, usize)> {
 /// Wire size in bytes of one protocol command line (`line\n`) plus optional float32 binary payload.
 #[inline]
 fn command_wire_bytes(line: &str, payload: Option<&[f32]>) -> usize {
-    line.len()
-        .saturating_add(1)
-        .saturating_add(payload.map_or(0, |p| p.len().saturating_mul(4)))
+    line.len().saturating_add(1).saturating_add(payload.map_or(0, |p| p.len().saturating_mul(4)))
 }
 
 pub struct Helper {
@@ -678,16 +645,20 @@ fn clean(s: &str) -> String {
 }
 
 impl Helper {
-    /// Starts `omp-lbm`, issues `HELLO`, verifies Protocol v3, and returns `(helper, hello_line)`.
+    /// Starts `omp-lbm` (or `omp-gpu lbm`), issues `HELLO`, verifies Protocol v3, and returns `(helper, hello_line)`.
     pub fn spawn_lbm() -> Result<(Helper, String), String> {
-        let path = locate_lbm().ok_or_else(|| {
-            let dirs: Vec<String> = lbm_search_dirs().iter().map(|d| d.display().to_string()).collect();
+        let (path, subcmd) = resolve_lbm_cmd().ok_or_else(|| {
+            let dirs: Vec<String> = lbm_search_dirs()
+                .into_iter()
+                .chain(gpu_search_dirs())
+                .map(|d| d.display().to_string())
+                .collect();
             format!(
-                "the omp-lbm CFD helper was not found (build it with cargo build --release -p lbm --bin omp-lbm, or set OMP_LBM_DIR). Searched: {}",
+                "the omp-lbm / omp-gpu CFD helper was not found (build it with cargo build --release -p omp-gpu, or set OMP_GPU_DIR / OMP_LBM_DIR). Searched: {}",
                 dirs.join("; ")
             )
         })?;
-        let mut h = Self::spawn_path("omp-lbm", &path)?;
+        let mut h = Self::spawn_path("omp-lbm", &path, subcmd)?;
         let hello = h.call("HELLO", None, Duration::from_secs(60))?;
         let ver = hello.first("HELLO").map(|f| f.join(" ")).unwrap_or_default();
         if !ver.contains("proto=3") {
@@ -759,8 +730,12 @@ impl Helper {
         &mut self.read_buf
     }
 
-    fn spawn_path(name: &'static str, path: &std::path::Path) -> Result<Helper, String> {
+    fn spawn_path(name: &'static str, path: &std::path::Path, subcmd: Option<&str>) -> Result<Helper, String> {
         let mut cmd = Command::new(path);
+        cmd.env_remove("OMP_GPU_MODE");
+        if let Some(arg) = subcmd {
+            cmd.arg(arg);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -838,7 +813,8 @@ impl Helper {
                     } else {
                         None
                     };
-                    let bytes: usize = at.and_then(|k| rest.split_whitespace().nth(k).and_then(|b| b.parse().ok())).unwrap_or(0);
+                    let bytes: usize =
+                        at.and_then(|k| rest.split_whitespace().nth(k).and_then(|b| b.parse().ok())).unwrap_or(0);
                     let shm_desc = if at.is_some() { pending_shm.take() } else { None };
                     if rest.starts_with("IBMF ") || rest.starts_with("PART ") {
                         // marker forces / particle state: the line goes with its payload (also an empty one)
@@ -846,9 +822,7 @@ impl Helper {
                         if bytes > 0 {
                             let read_ok = if let Some((off, shm_len)) = shm_desc {
                                 shm_len == bytes
-                                    && shm_rx_thread
-                                        .get()
-                                        .is_some_and(|r| r.read_into(off, bytes, &mut data))
+                                    && shm_rx_thread.get().is_some_and(|r| r.read_into(off, bytes, &mut data))
                             } else {
                                 out.read_exact(&mut data).is_ok()
                             };
@@ -868,10 +842,7 @@ impl Helper {
                     if bytes > 0 {
                         let mut data = take_pooled_buf(&bin_pool_thread, bytes);
                         let read_ok = if let Some((off, shm_len)) = shm_desc {
-                            shm_len == bytes
-                                && shm_rx_thread
-                                    .get()
-                                    .is_some_and(|r| r.read_into(off, bytes, &mut data))
+                            shm_len == bytes && shm_rx_thread.get().is_some_and(|r| r.read_into(off, bytes, &mut data))
                         } else {
                             out.read_exact(&mut data).is_ok()
                         };
@@ -925,8 +896,7 @@ impl Helper {
 
     /// Returns the effective per-GPU concurrency limit for this helper (`None` = unlimited).
     pub fn gpu_concurrency_limit(&self) -> Option<usize> {
-        self.gpu_slot
-            .and_then(|(_, n_cells)| gpu_concurrency_limit(n_cells))
+        self.gpu_slot.and_then(|(_, n_cells)| gpu_concurrency_limit(n_cells))
     }
 
     /// Whether this helper's grid qualifies for per-GPU concurrency throttling.
@@ -961,7 +931,11 @@ impl Helper {
         std::thread::sleep(Duration::from_millis(50));
         let tail = self.console_tail(12);
         let errs: Vec<&String> = tail.iter().filter(|l| l.contains("Error") || l.contains("error")).collect();
-        let detail = if errs.is_empty() { tail.join(" | ") } else { errs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | ") };
+        let detail = if errs.is_empty() {
+            tail.join(" | ")
+        } else {
+            errs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | ")
+        };
         format!("{} {what}{}", self.name, if detail.is_empty() { String::new() } else { format!(": {detail}") })
     }
 
@@ -1032,26 +1006,16 @@ impl Helper {
         }
         let mut drained = Vec::new();
         let payload_bytes = payload.map_or(0, |p| p.len().saturating_mul(4));
-        let uses_shm = self
-            .shm_tx
-            .as_ref()
-            .is_some_and(|tx| payload.is_some() && tx.can_ever_fit(payload_bytes));
+        let uses_shm = self.shm_tx.as_ref().is_some_and(|tx| payload.is_some() && tx.can_ever_fit(payload_bytes));
         if uses_shm {
-            let needs_drain = self.pipelined > 0
-                && self
-                    .shm_tx
-                    .as_ref()
-                    .is_some_and(|tx| !tx.can_fit_at_cursor(payload_bytes));
+            let needs_drain =
+                self.pipelined > 0 && self.shm_tx.as_ref().is_some_and(|tx| !tx.can_fit_at_cursor(payload_bytes));
             if needs_drain {
                 drained = self.drain_pipelined(timeout)?;
             }
         }
         // When using SHM, only the compact ~24-byte `SHM <off> <len>\n` descriptor crosses the pipe.
-        let wire_bytes = if uses_shm {
-            line.len().saturating_add(32)
-        } else {
-            command_wire_bytes(line, payload)
-        };
+        let wire_bytes = if uses_shm { line.len().saturating_add(32) } else { command_wire_bytes(line, payload) };
         if self.pipelined > 0 && self.pipelined_bytes.saturating_add(wire_bytes) > PIPELINE_FLUSH_BYTES {
             let more = self.drain_pipelined(timeout)?;
             drained.extend(more);
@@ -1108,11 +1072,7 @@ impl Helper {
                 }
             }
         }
-        if let Some(err) = first_err {
-            Err(err)
-        } else {
-            Ok(replies)
-        }
+        if let Some(err) = first_err { Err(err) } else { Ok(replies) }
     }
 
     /// Waits for the reply block of one command (up to `timeout`).
@@ -1137,16 +1097,8 @@ impl Helper {
         let _gpu_permit = self.maybe_acquire_gpu_permit(line);
         self.send(line, payload)?;
         let n_pipe = self.pipelined;
-        let pre_res = if n_pipe > 0 {
-            self.drain_n_pipelined(n_pipe, timeout)
-        } else {
-            Ok(Vec::new())
-        };
-        let main_res = if self.dead {
-            Err(format!("{} is not running", self.name))
-        } else {
-            self.reply(timeout)
-        };
+        let pre_res = if n_pipe > 0 { self.drain_n_pipelined(n_pipe, timeout) } else { Ok(Vec::new()) };
+        let main_res = if self.dead { Err(format!("{} is not running", self.name)) } else { self.reply(timeout) };
         self.gpu_permit = None;
         match (pre_res, main_res) {
             (Ok(pre), Ok(r)) => Ok((pre, r)),
@@ -1175,7 +1127,10 @@ impl Helper {
     /// [`Helper::recv_async`], [`Helper::recv_async_timeout`], or [`Helper::recv_async_draining`].
     pub fn send_async(&mut self, cmd: &str) -> Result<(), String> {
         if self.in_flight {
-            return Err(format!("{}: cannot send async command while a previous async command is still in flight", self.name));
+            return Err(format!(
+                "{}: cannot send async command while a previous async command is still in flight",
+                self.name
+            ));
         }
         let permit = self.maybe_acquire_gpu_permit(cmd);
         if let Err(e) = self.send(cmd, None) {
@@ -1192,7 +1147,10 @@ impl Helper {
     /// via [`acquire_gpu_permits_ordered`]).
     pub(crate) fn send_async_with_external_permit(&mut self, cmd: &str) -> Result<(), String> {
         if self.in_flight {
-            return Err(format!("{}: cannot send async command while a previous async command is still in flight", self.name));
+            return Err(format!(
+                "{}: cannot send async command while a previous async command is still in flight",
+                self.name
+            ));
         }
         self.send(cmd, None)?;
         self.in_flight = true;
@@ -1211,16 +1169,8 @@ impl Helper {
         }
         self.in_flight = false;
         let n_pipe = self.pipelined;
-        let pre_res = if n_pipe > 0 {
-            self.drain_n_pipelined(n_pipe, timeout)
-        } else {
-            Ok(Vec::new())
-        };
-        let main_res = if self.dead {
-            Err(format!("{} is not running", self.name))
-        } else {
-            self.reply(timeout)
-        };
+        let pre_res = if n_pipe > 0 { self.drain_n_pipelined(n_pipe, timeout) } else { Ok(Vec::new()) };
+        let main_res = if self.dead { Err(format!("{} is not running", self.name)) } else { self.reply(timeout) };
         self.gpu_permit = None;
         match (pre_res, main_res) {
             (Ok(pre), Ok(r)) => Ok((pre, r)),
@@ -1354,15 +1304,7 @@ fn parse_device_line(f: &[&str]) -> Option<DeviceInfo> {
             name_parts.push(tok);
         }
     }
-    Some(DeviceInfo {
-        id,
-        mem_mb,
-        compute_units,
-        is_gpu,
-        name: name_parts.join(" "),
-        runtime,
-        backend,
-    })
+    Some(DeviceInfo { id, mem_mb, compute_units, is_gpu, name: name_parts.join(" "), runtime, backend })
 }
 
 fn norm_dev_name(s: &str) -> String {
@@ -1381,11 +1323,7 @@ pub fn deduplicate_gpus(infos: &[DeviceInfo]) -> Vec<(i32, u64)> {
     if gpus.is_empty() {
         return vec![];
     }
-    let cuda_names: Vec<String> = gpus
-        .iter()
-        .filter(|d| d.runtime == "cuda")
-        .map(|d| norm_dev_name(&d.name))
-        .collect();
+    let cuda_names: Vec<String> = gpus.iter().filter(|d| d.runtime == "cuda").map(|d| norm_dev_name(&d.name)).collect();
     let mut out: Vec<(i32, u64)> = vec![];
     // Track (normalized_name, runtime_or_backend) so two physical identical GPUs under one backend
     // are both kept while another backend's alias of the same physical card is dropped.
@@ -1414,26 +1352,27 @@ pub fn deduplicate_gpus(infos: &[DeviceInfo]) -> Vec<(i32, u64)> {
     out
 }
 
-/// Compute devices seen by `omp-lbm` with parsed `runtime`/`backend` metadata.
+/// Compute devices seen by `omp-lbm` (or `omp-gpu lbm`) with parsed `runtime`/`backend` metadata.
 pub fn device_infos() -> Result<Vec<DeviceInfo>, String> {
-    let path = locate_lbm().ok_or_else(|| {
-        let dirs: Vec<String> = lbm_search_dirs().iter().map(|d| d.display().to_string()).collect();
+    let (path, subcmd) = resolve_lbm_cmd().ok_or_else(|| {
+        let dirs: Vec<String> = lbm_search_dirs()
+            .into_iter()
+            .chain(gpu_search_dirs())
+            .map(|d| d.display().to_string())
+            .collect();
         format!(
-            "the omp-lbm CFD helper was not found (build it with cargo build --release -p lbm --bin omp-lbm, or set OMP_LBM_DIR). Searched: {}",
+            "the omp-lbm / omp-gpu CFD helper was not found (build it with cargo build --release -p omp-gpu, or set OMP_GPU_DIR / OMP_LBM_DIR). Searched: {}",
             dirs.join("; ")
         )
     })?;
-    let mut h = Helper::spawn_path("omp-lbm", &path)?;
+    let mut h = Helper::spawn_path("omp-lbm", &path, subcmd)?;
     let r = h.call("DEVICES", None, Duration::from_secs(60))?;
     Ok(r.all("DEVICE").into_iter().filter_map(|f| parse_device_line(&f)).collect())
 }
 
 /// Compute devices seen by an installed helper: `(id, memory MB, is GPU, name)`.
 pub fn devices() -> Result<Vec<(i32, u64, bool, String)>, String> {
-    Ok(device_infos()?
-        .into_iter()
-        .map(|d| (d.id, d.mem_mb, d.is_gpu, d.name))
-        .collect())
+    Ok(device_infos()?.into_iter().map(|d| (d.id, d.mem_mb, d.is_gpu, d.name)).collect())
 }
 
 /// Decodes a little-endian float32 payload.
@@ -1450,9 +1389,7 @@ pub fn f32s(b: &[u8]) -> Vec<f32> {
     }
     #[cfg(not(target_endian = "little"))]
     {
-        b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+        b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
     }
 }
 

@@ -4,7 +4,7 @@
 
 use crate::opt::copula::{log_norm_cdf, norm_cdf, norm_inv_cdf, norm_pdf};
 use crate::opt::gp::GaussianProcess;
-use crate::opt::lbfgsb::{minimize_box_split, LbfgsbConfig, LbfgsbResult};
+use crate::opt::lbfgsb::{LbfgsbConfig, LbfgsbResult, minimize_box_split};
 use crate::opt::nsga2::{hypervolume, hypervolume_improvement_with_qmc};
 use crate::opt::samplers::SobolSeq;
 use rayon::prelude::*;
@@ -32,11 +32,7 @@ pub fn log_h(z: f64) -> f64 {
         }
     }
     let inv_z2 = 1.0 / (z * z);
-    let series = 1.0
-        + inv_z2
-            * (-3.0
-                + inv_z2
-                    * (15.0 + inv_z2 * (-105.0 + inv_z2 * (945.0 - 10_395.0 * inv_z2))));
+    let series = 1.0 + inv_z2 * (-3.0 + inv_z2 * (15.0 + inv_z2 * (-105.0 + inv_z2 * (945.0 - 10_395.0 * inv_z2))));
     -0.5 * z * z - LOG_SQRT_2PI - 2.0 * (-z).ln() + series.max(1e-16).ln()
 }
 
@@ -51,13 +47,7 @@ pub fn log_ei(mu: f64, std: f64, f_best: f64) -> f64 {
 }
 
 /// Computes `(log_ei, d_log_ei_dx)` analytically without underflow even in deep tails.
-pub fn log_ei_and_grad(
-    mu: f64,
-    std: f64,
-    dmu: &[f64],
-    dstd: &[f64],
-    f_best: f64,
-) -> (f64, Vec<f64>) {
+pub fn log_ei_and_grad(mu: f64, std: f64, dmu: &[f64], dstd: &[f64], f_best: f64) -> (f64, Vec<f64>) {
     let d = dmu.len();
     if std <= ei_std_tol(mu, f_best) {
         let imp = f_best - mu;
@@ -73,9 +63,7 @@ pub fn log_ei_and_grad(
     let d_mu = -(log_norm_cdf(z) - lh).exp() / std;
     let log_phi = -0.5 * z * z - LOG_SQRT_2PI;
     let d_std = (log_phi - lh).exp() / std;
-    let grad: Vec<f64> = (0..d)
-        .map(|i| d_mu * dmu[i] + d_std * dstd[i])
-        .collect();
+    let grad: Vec<f64> = (0..d).map(|i| d_mu * dmu[i] + d_std * dstd[i]).collect();
     (val, grad)
 }
 
@@ -85,11 +73,7 @@ pub fn prob_feasible(con_gps: &[GaussianProcess], x: &[f64]) -> f64 {
         .iter()
         .map(|gp| {
             let (mu, std) = gp.predict(x);
-            if std <= pof_std_tol(mu) {
-                if mu <= 0.0 { 1.0 } else { 0.0 }
-            } else {
-                norm_cdf(-mu / std)
-            }
+            if std <= pof_std_tol(mu) { if mu <= 0.0 { 1.0 } else { 0.0 } } else { norm_cdf(-mu / std) }
         })
         .product()
 }
@@ -198,12 +182,7 @@ fn cei_phase1_and_grad(con_gps: &[GaussianProcess], x: &[f64]) -> (f64, Vec<f64>
 /// - Phase II (`f_best_feas = Some(f*)`): `log(EI(x)) + sum_m log P(g_m(x) <= 0)`.
 /// - Phase I (`f_best_feas = None`): `sum_m log P(g_m(x) <= 0) - 1e-3 * sum_m max(0, mu_m)`
 ///   to locate the feasible region first.
-pub fn cei_log(
-    obj_gp: &GaussianProcess,
-    con_gps: &[GaussianProcess],
-    x: &[f64],
-    f_best_feas: Option<f64>,
-) -> f64 {
+pub fn cei_log(obj_gp: &GaussianProcess, con_gps: &[GaussianProcess], x: &[f64], f_best_feas: Option<f64>) -> f64 {
     match f_best_feas {
         Some(f_best) => {
             let lpf = log_prob_feasible(con_gps, x);
@@ -249,11 +228,7 @@ fn psi_1d(a: f64, b: f64, mu: f64, s: f64) -> f64 {
 #[inline]
 fn psi_1d_and_grad(b: f64, mu: f64, s: f64) -> (f64, f64, f64) {
     if s <= ei_std_tol(mu, b) {
-        return if mu <= b {
-            ((b - mu).max(0.0), -1.0, 0.0)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
+        return if mu <= b { ((b - mu).max(0.0), -1.0, 0.0) } else { (0.0, 0.0, 0.0) };
     }
     let z = (b - mu) / s;
     let cdf = norm_cdf(z);
@@ -263,11 +238,7 @@ fn psi_1d_and_grad(b: f64, mu: f64, s: f64) -> (f64, f64, f64) {
 }
 
 fn nondominated_2d(pareto_pts: &[(f64, f64)], ref_pt: (f64, f64)) -> Vec<(f64, f64)> {
-    let mut pts: Vec<(f64, f64)> = pareto_pts
-        .iter()
-        .copied()
-        .filter(|&(x, y)| x < ref_pt.0 && y < ref_pt.1)
-        .collect();
+    let mut pts: Vec<(f64, f64)> = pareto_pts.iter().copied().filter(|&(x, y)| x < ref_pt.0 && y < ref_pt.1).collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut nd: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
     let mut best_y = f64::INFINITY;
@@ -280,16 +251,10 @@ fn nondominated_2d(pareto_pts: &[(f64, f64)], ref_pt: (f64, f64)) -> Vec<(f64, f
     nd
 }
 
-fn ehvi_2d_sorted(
-    nd: &[(f64, f64)],
-    ref_pt: (f64, f64),
-    mu: (f64, f64),
-    std: (f64, f64),
-) -> f64 {
+fn ehvi_2d_sorted(nd: &[(f64, f64)], ref_pt: (f64, f64), mu: (f64, f64), std: (f64, f64)) -> f64 {
     let k = nd.len();
     if k == 0 {
-        return psi_1d(ref_pt.0, ref_pt.0, mu.0, std.0)
-            * psi_1d(ref_pt.1, ref_pt.1, mu.1, std.1);
+        return psi_1d(ref_pt.0, ref_pt.0, mu.0, std.0) * psi_1d(ref_pt.1, ref_pt.1, mu.1, std.1);
     }
 
     let mut ehvi = 0.0;
@@ -326,10 +291,7 @@ fn ehvi_2d_sorted_and_grad(
             return (0.0, vec![0.0; d]);
         }
         let grad = (0..d)
-            .map(|i| {
-                (dp0_m * dmu.0[i] + dp0_s * dstd.0[i]) * p1
-                    + p0 * (dp1_m * dmu.1[i] + dp1_s * dstd.1[i])
-            })
+            .map(|i| (dp0_m * dmu.0[i] + dp0_s * dstd.0[i]) * p1 + p0 * (dp1_m * dmu.1[i] + dp1_s * dstd.1[i]))
             .collect();
         return (val, grad);
     }
@@ -360,19 +322,12 @@ fn ehvi_2d_sorted_and_grad(
     if ehvi <= 0.0 {
         return (0.0, vec![0.0; d]);
     }
-    let grad = (0..d)
-        .map(|i| d_mu0 * dmu.0[i] + d_s0 * dstd.0[i] + d_mu1 * dmu.1[i] + d_s1 * dstd.1[i])
-        .collect();
+    let grad = (0..d).map(|i| d_mu0 * dmu.0[i] + d_s0 * dstd.0[i] + d_mu1 * dmu.1[i] + d_s1 * dstd.1[i]).collect();
     (ehvi, grad)
 }
 
 /// Exact analytical 2D Expected Hypervolume Improvement (Emmerich et al. 2011 / Yang et al. 2019).
-pub fn ehvi_2d(
-    pareto_pts: &[(f64, f64)],
-    ref_pt: (f64, f64),
-    mu: (f64, f64),
-    std: (f64, f64),
-) -> f64 {
+pub fn ehvi_2d(pareto_pts: &[(f64, f64)], ref_pt: (f64, f64), mu: (f64, f64), std: (f64, f64)) -> f64 {
     let nd = nondominated_2d(pareto_pts, ref_pt);
     ehvi_2d_sorted(&nd, ref_pt, mu, std)
 }
@@ -405,10 +360,7 @@ fn ehvi_nd_cached(
         return 0.0;
     }
     if k == 1 {
-        let f_best = pareto_pts
-            .iter()
-            .map(|p| p[0])
-            .fold(ref_pt[0], f64::min);
+        let f_best = pareto_pts.iter().map(|p| p[0]).fold(ref_pt[0], f64::min);
         return log_ei(mu[0], std[0], f_best).exp();
     }
     if k == 2 {
@@ -467,19 +419,9 @@ fn ehvi_nd_cached(
 /// - `K == 2`: exact analytical [`ehvi_2d`],
 /// - `K == 3`: QMC expectation over exact 3D hypervolume improvement,
 /// - `K >= 4`: bias-free QMC integration via [`hypervolume_improvement_with_qmc`].
-pub fn ehvi_nd(
-    pareto_pts: &[Vec<f64>],
-    ref_pt: &[f64],
-    mu: &[f64],
-    std: &[f64],
-    qmc_normals: &[Vec<f64>],
-) -> f64 {
+pub fn ehvi_nd(pareto_pts: &[Vec<f64>], ref_pt: &[f64], mu: &[f64], std: &[f64], qmc_normals: &[Vec<f64>]) -> f64 {
     let k = ref_pt.len();
-    let base_hv_3d = if k == 3 {
-        hypervolume(pareto_pts, ref_pt)
-    } else {
-        0.0
-    };
+    let base_hv_3d = if k == 3 { hypervolume(pareto_pts, ref_pt) } else { 0.0 };
     let qmc_unit: Vec<Vec<f64>> = if k >= 4 {
         let mut sb = SobolSeq::new(k, true, 0x4856_4951);
         sb.draw(512)
@@ -511,11 +453,7 @@ fn local_penalization_log(x: &[f64], centers: &[Vec<f64>], radius: f64) -> f64 {
 }
 
 /// Fixed-radius Gaussian local penalization value and gradient `(log_pen, d_log_pen_dx)`.
-fn local_penalization_log_and_grad(
-    x: &[f64],
-    centers: &[Vec<f64>],
-    radius: f64,
-) -> (f64, Vec<f64>) {
+fn local_penalization_log_and_grad(x: &[f64], centers: &[Vec<f64>], radius: f64) -> (f64, Vec<f64>) {
     let d = x.len();
     if centers.is_empty() {
         return (0.0, vec![0.0; d]);
@@ -589,17 +527,10 @@ pub fn suggest_batch(
     } else {
         Vec::new()
     };
-    let base_hv_3d = if k_obj == 3 {
-        hypervolume(pareto_pts, ref_pt)
-    } else {
-        0.0
-    };
+    let base_hv_3d = if k_obj == 3 { hypervolume(pareto_pts, ref_pt) } else { 0.0 };
     let qmc_normals: Vec<Vec<f64>> = if k_obj >= 3 {
         let mut sb = SobolSeq::new(k_obj, true, seed ^ 0x4548_5649);
-        sb.draw(128)
-            .into_iter()
-            .map(|u| u.into_iter().map(norm_inv_cdf).collect())
-            .collect()
+        sb.draw(128).into_iter().map(|u| u.into_iter().map(norm_inv_cdf).collect()).collect()
     } else {
         Vec::new()
     };
@@ -619,13 +550,7 @@ pub fn suggest_batch(
     let pen_radius = (0.35 * median_ell * (d as f64).sqrt()).clamp(0.04, 0.45);
     let lo = vec![0.0; d];
     let hi = vec![1.0; d];
-    let lbfgs_cfg = LbfgsbConfig {
-        max_iter: 40,
-        m: 6,
-        gtol: 1e-6,
-        ftol: 1e-10,
-        max_evals: 80,
-    };
+    let lbfgs_cfg = LbfgsbConfig { max_iter: 40, m: 6, gtol: 1e-6, ftol: 1e-10, max_evals: 80 };
 
     let mut chosen = Vec::with_capacity(batch_size);
 
@@ -658,25 +583,14 @@ pub fn suggest_batch(
                         mu.push(m);
                         std.push(s);
                     }
-                    let hv_imp = ehvi_nd_cached(
-                        pareto_pts,
-                        ref_pt,
-                        &mu,
-                        &std,
-                        &qmc_normals,
-                        &qmc_unit,
-                        base_hv_3d,
-                    );
+                    let hv_imp = ehvi_nd_cached(pareto_pts, ref_pt, &mu, &std, &qmc_normals, &qmc_unit, base_hv_3d);
                     (hv_imp.max(1e-300)).ln() + lpf + pen
                 }
             }
         };
 
         let mut scored: Vec<(usize, f64)> = crate::opt::opt_par_install(|| {
-            pool.par_iter()
-                .enumerate()
-                .map(|(i, p)| (i, eval_acq(p, &bel_objs, &bel_cons, &exclude_centers)))
-                .collect()
+            pool.par_iter().enumerate().map(|(i, p)| (i, eval_acq(p, &bel_objs, &bel_cons, &exclude_centers))).collect()
         });
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -722,8 +636,7 @@ pub fn suggest_batch(
                                     };
                                     (log_hv + lpf, g)
                                 };
-                                let (pen, gpen) =
-                                    local_penalization_log_and_grad(pt, &exclude_centers, pen_radius);
+                                let (pen, gpen) = local_penalization_log_and_grad(pt, &exclude_centers, pen_radius);
                                 for j in 0..d {
                                     grad[j] += gpen[j];
                                 }
@@ -774,9 +687,8 @@ pub fn suggest_batch(
 
         // Clamp away from exact duplicates of already-excluded points if identical
         if exclude_centers.iter().any(|c| sq_dist(&best_x, c) < 1e-12)
-            && let Some(&(idx, _)) = scored
-                .iter()
-                .find(|&&(i, _)| exclude_centers.iter().all(|c| sq_dist(&pool[i], c) >= 1e-8))
+            && let Some(&(idx, _)) =
+                scored.iter().find(|&&(i, _)| exclude_centers.iter().all(|c| sq_dist(&pool[i], c) >= 1e-8))
         {
             best_x = pool[idx].clone();
         }

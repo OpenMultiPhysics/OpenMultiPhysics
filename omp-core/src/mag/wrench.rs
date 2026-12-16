@@ -140,11 +140,8 @@ fn solve_sym3_pinv(a_in: [[f64; 3]; 3], b: [f64; 3]) -> ([f64; 3], [f64; 3]) {
         let aqq = a[q][q];
         let apq = a[p][q];
         let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
+        let t =
+            if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = t * c;
         let r = 3 - p - q;
@@ -324,7 +321,10 @@ mod tests {
                 }
             }
             for k in 0..3 {
-                assert!(f_sum[k].abs() < 1e-12 && m_sum[k].abs() < 1e-12, "residual F {f_sum:?} M {m_sum:?} about {pt:?}");
+                assert!(
+                    f_sum[k].abs() < 1e-12 && m_sum[k].abs() < 1e-12,
+                    "residual F {f_sum:?} M {m_sum:?} about {pt:?}"
+                );
             }
         }
         // the module's moment transfer agrees with the center-of-mass wrench of the rotor
@@ -433,7 +433,9 @@ mod tests {
                 let n01 = n00 + (nx + 1) as u32;
                 let n11 = n01 + 1;
                 for tri in [[n00, n10, n11], [n00, n11, n01]] {
-                    let c = tri.iter().fold([0.0, 0.0], |a, &n| [a[0] + nodes[n as usize][0] / 3.0, a[1] + nodes[n as usize][1] / 3.0]);
+                    let c = tri.iter().fold([0.0, 0.0], |a, &n| {
+                        [a[0] + nodes[n as usize][0] / 3.0, a[1] + nodes[n as usize][1] / 3.0]
+                    });
                     reg.push(region_of(c[0], c[1]));
                     elems.push(tri.to_vec());
                 }
@@ -456,7 +458,15 @@ mod tests {
             }
         });
         let mut m = Fem2dModel::new(mesh, 0.05).unwrap();
-        let iron = MagMaterial { name: "Iron".into(), bh: BhCurve::linear(500.0), sigma: 0.0, alpha_r: 0.0, t_ref: 25.0, k_stack: 1.0, pm: None };
+        let iron = MagMaterial {
+            name: "Iron".into(),
+            bh: BhCurve::linear(500.0),
+            sigma: 0.0,
+            alpha_r: 0.0,
+            t_ref: 25.0,
+            k_stack: 1.0,
+            pm: None,
+        };
         m.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
         m.set_region(1, RegionProp2D { mat: iron, ..Default::default() });
         m.set_region(2, RegionProp2D { mat: MagMaterial::air(), j_src: 2.0e6, ..Default::default() });
@@ -477,11 +487,17 @@ mod tests {
         assert!((sum[0] - w.force[0]).abs() < 1e-9 * scale, "sum Fx {} vs wrench {}", sum[0], w.force[0]);
         assert!((sum[1] - w.force[1]).abs() < 1e-9 * scale, "sum Fy {} vs wrench {}", sum[1], w.force[1]);
         // the nodal loads carry the torque about the same center as well
-        assert!((mom[2] - w.torque[2]).abs() < 1e-9 * (w.torque[2].abs() + scale * 0.1), "moment {} vs torque {}", mom[2], w.torque[2]);
+        assert!(
+            (mom[2] - w.torque[2]).abs() < 1e-9 * (w.torque[2].abs() + scale * 0.1),
+            "moment {} vs torque {}",
+            mom[2],
+            w.torque[2]
+        );
         assert!(w.torque[2].abs() > 1e-9 * scale, "offset center must give a non-zero torque");
 
         // conservative mapping onto a coarser structural node set preserves BOTH resultant force AND moment
-        let target_pos: Vec<[f64; 3]> = (0..6).flat_map(|i| (0..4).map(move |j| [0.02 * i as f64, 0.02 * j as f64 + 0.01, 0.0])).collect();
+        let target_pos: Vec<[f64; 3]> =
+            (0..6).flat_map(|i| (0..4).map(move |j| [0.02 * i as f64, 0.02 * j as f64 + 0.01, 0.0])).collect();
         let mut map = Vec::new();
         for (mi, p) in pos.iter().enumerate() {
             if fm[mi].iter().all(|x| *x == 0.0) {
@@ -508,7 +524,11 @@ mod tests {
 
         // distribute_wrench_to_nodes reproduces any 3D wrench exactly on a 3D node cloud
         let cloud_3d: Vec<[f64; 3]> = (0..3)
-            .flat_map(|i| (0..3).flat_map(move |j| (0..2).map(move |k| [0.05 * i as f64, 0.04 * j as f64 - 0.02, 0.03 * k as f64 - 0.015])))
+            .flat_map(|i| {
+                (0..3).flat_map(move |j| {
+                    (0..2).map(move |k| [0.05 * i as f64, 0.04 * j as f64 - 0.02, 0.03 * k as f64 - 0.015])
+                })
+            })
             .collect();
         let w3 = EmLoad { force: [12.5, -7.25, 3.5], torque: [-0.8, 1.4, -2.6] };
         let orig3 = [0.2, -0.1, 0.05];

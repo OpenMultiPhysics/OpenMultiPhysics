@@ -2,20 +2,17 @@
 //! periodic voxel RVE (fibres, spheres, layers), or of a short-fibre composite from the two-step
 //! Mori–Tanaka / orientation-averaging model.
 
-use super::{Checks, FieldMesh, Out, count, map_temp, nf, pos};
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, ParamDef, choice, int, num};
+use super::params::{RVE_SHORT, RVE_VOXEL, SolidRveParams};
+use super::{Checks, FieldMesh, Out, check_pos, clamp_count, map_temp, nf};
+use crate::comp_def::{Cat, CompDef, Dim};
+use crate::params::P;
 use crate::pde::solid::mat::{C6, engineering_constants, inv6, iso3d};
 use crate::pde::solid::micromech::{
-    Closure, eshelby_spheroid, halpin_tsai, hashin_shtrikman, kg_from_enu, layered_stiffness, mori_tanaka, mori_tanaka_conductivity, rayleigh_square_array, rule_of_mixtures, short_fibre_stiffness,
+    Closure, eshelby_spheroid, halpin_tsai, hashin_shtrikman, kg_from_enu, layered_stiffness, mori_tanaka,
+    mori_tanaka_conductivity, rayleigh_square_array, rule_of_mixtures, short_fibre_stiffness,
 };
 use crate::pde::solid::rve::VoxelRve;
 use std::f64::consts::PI;
-
-const INCLUSIONS: &[&str] = &["Fibres (square array)", "Spheres (cubic array)", "Layers", "Short fibres (Mori-Tanaka, analytic)"];
-const VOXEL: &[&str] = &["Fibres (square array)", "Spheres (cubic array)", "Layers"];
-const SHORT: &[&str] = &["Short fibres (Mori-Tanaka, analytic)"];
-const CLOSURES: &[&str] = &["Hybrid", "Linear", "Quadratic"];
 
 pub(super) const NOTES: &str = "Effective properties of a two-phase composite (isotropic matrix and inclusion phases).\n\n\
 • Voxel RVE (Fibres along x in a square array, Spheres in a simple cubic array, Layers normal to z): n³ hexahedral voxels take the \
@@ -32,25 +29,6 @@ hybrid closure for a_ijkl (Advani & Tucker 1987, 1990). Conductivity: Mori–Tan
 conductivity tensor, the reference values and the voxel phase map of the mid cross-section.";
 
 pub(super) fn def() -> CompDef {
-    let (g_geo, g_ph) = ("Microstructure", "Phases");
-    let params: Vec<ParamDef> = vec![
-        choice("inclusion", "Inclusion", g_geo, INCLUSIONS, "Fibres (square array)"),
-        num("vf", "Inclusion volume fraction", g_geo, "-", 0.5).help("Fibres ≤ 0.785, spheres ≤ 0.524 (touching inclusions)."),
-        int("n_vox", "Voxels per edge", g_geo, 16).when("inclusion", VOXEL).help("n³ voxels, 3(n³) displacement unknowns: 16 → 12 k, 24 → 41 k DOFs. The staircase error of E2 falls about as 1/n."),
-        num("aspect", "Fibre aspect ratio ℓ/d", g_geo, "-", 20.0).when("inclusion", SHORT),
-        num("a11", "Orientation a11", g_geo, "-", 0.7).when("inclusion", SHORT),
-        num("a22", "Orientation a22", g_geo, "-", 0.25).when("inclusion", SHORT),
-        choice("closure", "Closure of a_ijkl", g_geo, CLOSURES, "Hybrid").when("inclusion", SHORT),
-        num("em", "Matrix E", g_ph, "Pa", 3.5e9),
-        num("num", "Matrix ν", g_ph, "-", 0.35),
-        num("km", "Matrix conductivity", g_ph, "W/(m·K)", 0.2),
-        num("alpha_m", "Matrix CTE α_m", g_ph, "1/K", 60.0e-6),
-        num("ef", "Inclusion E", g_ph, "Pa", 72.0e9),
-        num("nuf", "Inclusion ν", g_ph, "-", 0.22),
-        num("kf", "Inclusion conductivity", g_ph, "W/(m·K)", 1.0),
-        num("alpha_f", "Inclusion CTE α_f", g_ph, "1/K", 5.0e-6),
-        num("t_ref", "Reference temperature T_ref", g_ph, "K", 293.15),
-    ];
     CompDef {
         kind: super::RVE,
         name: "RVE homogenization (periodic voxels, Mori-Tanaka)",
@@ -64,7 +42,7 @@ pub(super) fn def() -> CompDef {
                       orientation averaging. Engineering constants with rule-of-mixtures, Halpin–Tsai, Hashin–Shtrikman and Backus references. \
                       Wire 'part' to a composite FE part and 'thermal' to thermal BCs on the model map (also runs standalone).",
         interfaces: super::part_interfaces(),
-        params,
+        params: SolidRveParams::param_defs(),
     }
 }
 
@@ -94,8 +72,19 @@ fn report_c(out: &mut Out, c: &C6) -> Result<(), String> {
 /// Rosen & Hashin 1970):
 ///   α_eff = α_m I_2 + ((α_f − α_m) / (1/(3 K_f) − 1/(3 K_m))) · (S_eff I_2 − I_2 / (3 K_m))
 /// where S_eff = C_eff⁻¹ and I_2 = [1, 1, 1, 0, 0, 0]ᵀ.
-#[allow(clippy::too_many_arguments)]
-fn report_thermal(out: &mut Out, c: &C6, em: f64, num_: f64, am: f64, ef: f64, nuf: f64, af: f64, vf: f64, t_op: f64, dt: f64) -> Result<(), String> {
+fn report_thermal(
+    out: &mut Out,
+    c: &C6,
+    em: f64,
+    num_: f64,
+    am: f64,
+    ef: f64,
+    nuf: f64,
+    af: f64,
+    vf: f64,
+    t_op: f64,
+    dt: f64,
+) -> Result<(), String> {
     let s = inv6(c)?;
     let km_bulk = em / (3.0 * (1.0 - 2.0 * num_));
     let kf_bulk = ef / (3.0 * (1.0 - 2.0 * nuf));
@@ -137,32 +126,37 @@ fn report_thermal(out: &mut Out, c: &C6, em: f64, num_: f64, am: f64, ef: f64, n
 }
 
 pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(), String> {
-    let (em, num_, km) = (pos(p, "em")?, p.num("num")?, pos(p, "km")?);
-    let (ef, nuf, kf) = (pos(p, "ef")?, p.num("nuf")?, pos(p, "kf")?);
-    let (am, af) = (p.num("alpha_m")?, p.num("alpha_f")?);
-    let t_ref = pos(p, "t_ref")?;
+    let rp = SolidRveParams::try_read(p)?;
+    let name = &p.comp.name;
+    let (em, num_, km) = (check_pos(name, "em", rp.em)?, rp.num_val, check_pos(name, "km", rp.km)?);
+    let (ef, nuf, kf) = (check_pos(name, "ef", rp.ef)?, rp.nuf, check_pos(name, "kf", rp.kf)?);
+    let (am, af) = (rp.alpha_m, rp.alpha_f);
+    let t_ref = check_pos(name, "t_ref", rp.t_ref)?;
     let t_op = map_temp(p).unwrap_or(t_ref);
     let dt = t_op - t_ref;
-    let vf_t = p.num("vf")?;
+    let vf_t = rp.vf;
     let (cm, cf) = (iso3d(em, num_), iso3d(ef, nuf));
-    let inc = p.choice("inclusion");
-    if inc == SHORT[0] {
-        let (a11, a22) = (p.num("a11")?, p.num("a22")?);
+    let inc = rp.inclusion.as_str();
+    if inc == RVE_SHORT[0] {
+        let (a11, a22) = (rp.a11, rp.a22);
         let a33 = 1.0 - a11 - a22;
         if a11 < 0.0 || a22 < 0.0 || a33 < -1e-12 {
-            return Err(format!("{}: the orientation tensor needs a11, a22 ≥ 0 and a11 + a22 ≤ 1", p.comp.name));
+            return Err(format!("{name}: the orientation tensor needs a11, a22 ≥ 0 and a11 + a22 ≤ 1"));
         }
         let a2 = [[a11, 0.0, 0.0], [0.0, a22, 0.0], [0.0, 0.0, a33.max(0.0)]];
-        let cl = match p.choice("closure").as_str() {
+        let cl = match rp.closure.as_str() {
             "Linear" => Closure::Linear,
             "Quadratic" => Closure::Quadratic,
             _ => Closure::Hybrid,
         };
-        let aspect = pos(p, "aspect")?;
+        let aspect = check_pos(name, "aspect", rp.aspect)?;
         let c = short_fibre_stiffness(em, num_, ef, nuf, vf_t, aspect, &a2, cl)?;
         let ud = mori_tanaka(&cm, &cf, vf_t, &eshelby_spheroid(num_, aspect))?;
         let eud = engineering_constants(&ud)?;
-        log(format!("{}: short fibres ℓ/d = {aspect}, v_f = {vf_t}, a = diag({a11}, {a22}, {:.3}); aligned E1 = {:.4e} Pa", p.comp.name, a33, eud.e[0]));
+        log(format!(
+            "{name}: short fibres ℓ/d = {aspect}, v_f = {vf_t}, a = diag({a11}, {a22}, {:.3}); aligned E1 = {:.4e} Pa",
+            a33, eud.e[0]
+        ));
         out.metric("aligned unit cell E1 (Mori-Tanaka)", eud.e[0], "Pa");
         out.metric("aligned unit cell E2 (Mori-Tanaka)", eud.e[1], "Pa");
         out.metric("volume fraction", vf_t, "-");
@@ -170,18 +164,24 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         report_thermal(out, &c, em, num_, am, ef, nuf, af, vf_t, t_op, dt)?;
         let kmt = mori_tanaka_conductivity(km, kf, vf_t, aspect);
         // orientation average of the transversely isotropic conductivity: k = k_T I + (k_A − k_T) a
-        let kd = [kmt[1] + (kmt[0] - kmt[1]) * a11, kmt[1] + (kmt[0] - kmt[1]) * a22, kmt[1] + (kmt[0] - kmt[1]) * a33.max(0.0)];
+        let kd = [
+            kmt[1] + (kmt[0] - kmt[1]) * a11,
+            kmt[1] + (kmt[0] - kmt[1]) * a22,
+            kmt[1] + (kmt[0] - kmt[1]) * a33.max(0.0),
+        ];
         out.both("k11", "W/(m·K)", kd[0]);
         out.both("k22", "W/(m·K)", kd[1]);
         out.both("k33", "W/(m·K)", kd[2]);
         return Ok(());
     }
-    let n = count(p, "n_vox", 2, 64)?;
+    let n = clamp_count(rp.n_vox, 2, 64);
     let size = 1.0f64;
-    let rve = match inc.as_str() {
+    let rve = match inc {
         "Spheres (cubic array)" => {
             let r = (3.0 * vf_t / (4.0 * PI)).cbrt() * size;
-            VoxelRve::from_indicator(n, size, 1, &move |x| ((x[0] - 0.5).powi(2) + (x[1] - 0.5).powi(2) + (x[2] - 0.5).powi(2)).sqrt() < r)
+            VoxelRve::from_indicator(n, size, 1, &move |x| {
+                ((x[0] - 0.5).powi(2) + (x[1] - 0.5).powi(2) + (x[2] - 0.5).powi(2)).sqrt() < r
+            })
         }
         "Layers" => VoxelRve::from_indicator(n, size, 1, &move |x| x[2] < vf_t * size),
         _ => {
@@ -199,7 +199,7 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         out.both(nm, "W/(m·K)", res.k[i][i]);
     }
     let eng = engineering_constants(&res.c)?;
-    match inc.as_str() {
+    match inc {
         "Spheres (cubic array)" => {
             let (k1, g1) = kg_from_enu(em, num_);
             let (k2, g2) = kg_from_enu(ef, nuf);
@@ -243,7 +243,7 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         }
     }
     // phase map of the mid cross-section (fibres: y-z plane at x = ½; spheres and layers: x-z plane at y = ½)
-    let fibres = inc == VOXEL[0];
+    let fibres = inc == RVE_VOXEL[0];
     let (verts, tris, vals) = phase_slice(&rve, n, fibres);
     let fm = FieldMesh { verts, tris, lines: vec![], points: vec![] };
     out.fields(&fm, &[0.0], &[vec![nf("inclusion phase (mid section)", "-", vals)]], "");
@@ -264,10 +264,16 @@ fn phase_slice(rve: &VoxelRve, n: usize, fibres: bool) -> (Vec<[f32; 3]>, Vec<[u
     for j in 0..=n {
         for i in 0..=n {
             let (u, v) = (i as f64 * h, j as f64 * h);
-            verts.push(if fibres { [0.5 * rve.size as f32, u as f32, v as f32] } else { [u as f32, 0.5 * rve.size as f32, v as f32] });
+            verts.push(if fibres {
+                [0.5 * rve.size as f32, u as f32, v as f32]
+            } else {
+                [u as f32, 0.5 * rve.size as f32, v as f32]
+            });
             let mut s = 0.0;
             let mut c = 0.0;
-            for (a, b) in [(i.wrapping_sub(1), j.wrapping_sub(1)), (i, j.wrapping_sub(1)), (i.wrapping_sub(1), j), (i, j)] {
+            for (a, b) in
+                [(i.wrapping_sub(1), j.wrapping_sub(1)), (i, j.wrapping_sub(1)), (i.wrapping_sub(1), j), (i, j)]
+            {
                 if a < n && b < n {
                     s += frac(a, b);
                     c += 1.0;
@@ -296,8 +302,12 @@ pub(super) fn validate(p: &P, v: &mut Checks) {
     v.range(p, "nuf", -0.99, 0.499);
     let vf = p.num("vf").unwrap_or(0.0);
     match p.choice("inclusion").as_str() {
-        "Fibres (square array)" if vf > PI / 4.0 => v.err("fibres in a square array touch above v_f = π/4 = 0.785".into()),
-        "Spheres (cubic array)" if vf > PI / 6.0 => v.err("spheres in a cubic array touch above v_f = π/6 = 0.524".into()),
+        "Fibres (square array)" if vf > PI / 4.0 => {
+            v.err("fibres in a square array touch above v_f = π/4 = 0.785".into())
+        }
+        "Spheres (cubic array)" if vf > PI / 6.0 => {
+            v.err("spheres in a cubic array touch above v_f = π/6 = 0.524".into())
+        }
         "Layers" if vf >= 1.0 => v.err("the layer fraction must be below 1".into()),
         "Short fibres (Mori-Tanaka, analytic)" => {
             v.positive(p, &["aspect"]);
@@ -311,7 +321,7 @@ pub(super) fn validate(p: &P, v: &mut Checks) {
         }
         _ => {}
     }
-    if VOXEL.contains(&p.choice("inclusion").as_str()) {
+    if RVE_VOXEL.contains(&p.choice("inclusion").as_str()) {
         let n = p.int("n_vox").unwrap_or(0);
         if n < 4 {
             v.err("at least 4 voxels per edge are needed".into());

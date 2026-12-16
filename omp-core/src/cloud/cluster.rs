@@ -79,19 +79,28 @@ pub fn shq(s: &str) -> String {
 
 /// Whether `s` is a name of lower case letters, digits and `-` (at most 52 characters, no leading or trailing `-`).
 pub fn ident_ok(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 52 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !s.starts_with('-') && !s.ends_with('-')
+    !s.is_empty()
+        && s.len() <= 52
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
 }
 
 /// Whether `s` has only characters that are safe in a script line (letters, digits and `- _ . : / @ = , $ ~ +`).
 pub fn plain_ok(s: &str) -> bool {
-    s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@' | '=' | ',' | '$' | '~' | '+'))
+    s.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@' | '=' | ',' | '$' | '~' | '+')
+    })
 }
 
 impl ClusterSpec {
     /// Checks the settings against the limits of the launchers (names, counts, characters that are allowed).
     pub fn check(&self) -> Result<(), String> {
         if !ident_ok(&self.name) {
-            return Err(format!("the name '{}' must be lower case letters, digits and '-' (at most 52 characters)", self.name));
+            return Err(format!(
+                "the name '{}' must be lower case letters, digits and '-' (at most 52 characters)",
+                self.name
+            ));
         }
         if self.workers == 0 || self.workers > 100_000 {
             return Err("--workers must be between 1 and 100000".into());
@@ -99,9 +108,16 @@ impl ClusterSpec {
         if self.cpus == 0 || self.jobs == 0 {
             return Err("--cpus and --jobs must be at least 1".into());
         }
-        for (what, v) in [("--mem", &self.mem), ("--time", &self.time), ("--exe", &self.exe), ("--endpoints-dir", &self.endpoints_dir)] {
+        for (what, v) in [
+            ("--mem", &self.mem),
+            ("--time", &self.time),
+            ("--exe", &self.exe),
+            ("--endpoints-dir", &self.endpoints_dir),
+        ] {
             if !plain_ok(v) {
-                return Err(format!("{what} '{v}' has characters that are not allowed (letters, digits and - _ . : / @ = , $ ~ +)"));
+                return Err(format!(
+                    "{what} '{v}' has characters that are not allowed (letters, digits and - _ . : / @ = , $ ~ +)"
+                ));
             }
         }
         for (what, v) in [("--partition", &self.partition), ("--account", &self.account)] {
@@ -166,7 +182,10 @@ trap 'rm -f "$URL_FILE"' EXIT
     Ok(Launcher {
         files: vec![(format!("{}.sbatch", s.name), script)],
         submit: vec!["sbatch".into(), format!("{}.sbatch", s.name)],
-        hint: format!("clients: eval \"$(omp-cli cluster endpoints {})\" ; export OMP_REMOTE_TOKEN=$OMP_WORKER_TOKEN", s.endpoints_dir),
+        hint: format!(
+            "clients: eval \"$(omp-cli cluster endpoints {})\" ; export OMP_REMOTE_TOKEN=$OMP_WORKER_TOKEN",
+            s.endpoints_dir
+        ),
     })
 }
 
@@ -218,7 +237,11 @@ pub fn cli(args: &[String]) -> Result<String, String> {
     let Some(kind) = args.first().map(|s| s.as_str()) else { return Err(usage().to_string()) };
     if kind == "endpoints" {
         let dir = args.get(1).ok_or("usage: omp-cli cluster endpoints <dir>")?;
-        let dir = if let Some(rest) = dir.strip_prefix("$HOME/") { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest) } else { PathBuf::from(dir) };
+        let dir = if let Some(rest) = dir.strip_prefix("$HOME/") {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest)
+        } else {
+            PathBuf::from(dir)
+        };
         return endpoints_export(&dir);
     }
     if matches!(kind, "k8s" | "kubernetes" | "ray") {

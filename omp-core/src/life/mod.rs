@@ -43,11 +43,12 @@ pub mod sn;
 pub mod spectral;
 pub mod thermal;
 
-use crate::assemble::P;
-use crate::library::{boolean, choice, int, num, text, Cat, CompDef, Dim, ParamDef};
-use crate::model::{fmt_num, Component, Project};
-use crate::run::{CaseResult, ChannelMeta};
-use crate::validate::Issue;
+use crate::comp_def::{Cat, CompDef, Dim, ParamDef, boolean, choice, int, num, text};
+use crate::issue::Issue;
+use crate::model::{Component, Project, fmt_num};
+use crate::params::P;
+use crate::result::ChannelMeta;
+use crate::run::CaseResult;
 use alt::ALT_MODELS;
 use battery::BATTERY_CHEMISTRIES;
 use capacitor::CAP_PRESETS;
@@ -100,7 +101,8 @@ const ENG_ONLY: &[&str] = &[SOLDER_PRESETS[4]];
 const DARV_ONLY: &[&str] = &[SOLDER_PRESETS[5]];
 const LESIT_ONLY: &[&str] = &[WIRE_MODELS[0]];
 const BAYERER_ALL: &[&str] = &[WIRE_MODELS[1], WIRE_MODELS[2], WIRE_MODELS[3]];
-const ARRH_LIKE: &[&str] = &[AGING_MODELS[0], AGING_MODELS[3], AGING_MODELS[4], AGING_MODELS[5], AGING_MODELS[6], AGING_MODELS[7]];
+const ARRH_LIKE: &[&str] =
+    &[AGING_MODELS[0], AGING_MODELS[3], AGING_MODELS[4], AGING_MODELS[5], AGING_MODELS[6], AGING_MODELS[7]];
 const RULE_MODELS: &[&str] = &[AGING_MODELS[1], AGING_MODELS[2]];
 const CAP_OR_SIMONI: &[&str] = &[AGING_MODELS[2], AGING_MODELS[3]];
 const INSUL_CLASS_ONLY: &[&str] = &[AGING_MODELS[3]];
@@ -154,15 +156,35 @@ fn meas(label: &'static str, help: &'static str) -> ParamDef {
 }
 
 fn t_skip() -> ParamDef {
-    num("t_skip", "Ignore until", "Signals", "s", 0.0).help("Start-up transient: samples before this time are not evaluated.")
+    num("t_skip", "Ignore until", "Signals", "s", 0.0)
+        .help("Start-up transient: samples before this time are not evaluated.")
 }
 
 fn t_unit() -> ParamDef {
-    choice("t_unit", "Temperature unit of the channel", "Signals", T_UNITS, T_UNITS[0]).help("Auto reads the unit of the channel (K or °C).")
+    choice("t_unit", "Temperature unit of the channel", "Signals", T_UNITS, T_UNITS[0])
+        .help("Auto reads the unit of the channel (K or °C).")
 }
 
-fn def(kind: &'static str, name: &'static str, icon: &'static str, chrono: &'static str, description: &'static str, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Analysis, also: &[Dim::D3], icon, chrono, description, interfaces: vec![], params }
+fn def(
+    kind: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    chrono: &'static str,
+    description: &'static str,
+    params: Vec<ParamDef>,
+) -> CompDef {
+    CompDef {
+        kind,
+        name,
+        dim: Dim::D0,
+        cat: Cat::Analysis,
+        also: &[Dim::D3],
+        icon,
+        chrono,
+        description,
+        interfaces: vec![],
+        params,
+    }
 }
 
 fn fatigue_params() -> Vec<ParamDef> {
@@ -214,29 +236,67 @@ fn fatigue_params() -> Vec<ParamDef> {
     v
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_life_solder` (excluding shared projection params).
+    pub struct LifeSolderParams {
+        meas: text("Temperature channel", "Signals", "")
+            .help("Temperature history of the joint or die attach layer, 'Component | temperature'."),
+        t_unit: choice("Temperature unit of the channel", "Signals", T_UNITS, T_UNITS[0])
+            .help("Auto reads the unit of the channel (K or °C)."),
+        t_skip: num("Ignore until", "Signals", "s", 0.0)
+            .help("Start-up transient: samples before this time are not evaluated."),
+        preset: choice("Life law", "Life law", SOLDER_PRESETS, SOLDER_PRESETS[1])
+            .help("Coffin-Manson / Norris-Landzberg (SnPb, SAC305, custom), Engelmaier cyclic shear strain, or Darveaux inelastic strain-energy density ΔW."),
+        n_exp: num("Swing exponent n", "Life law", "-", 2.0)
+            .when("preset", NL_N)
+            .help("Coffin-Manson / Norris-Landzberg temperature-swing exponent n [-]."),
+        f_exp: num("Frequency exponent m", "Life law", "-", 0.33)
+            .when("preset", NL_CUSTOM)
+            .help("Norris-Landzberg cyclic frequency exponent m [-]."),
+        ea_k: num("Activation temperature Ea/k", "Life law", "K", 1414.0)
+            .when("preset", NL_CUSTOM)
+            .help("Arrhenius activation temperature Ea/k_B [K]."),
+        n_ref: num("Reference life N_ref", "Reference test", "cycles", 3000.0)
+            .when("preset", NL_REF)
+            .help("Cycles to failure at the reference thermal-cycling test."),
+        dt_ref: num("Reference swing ΔT_ref", "Reference test", "K", 165.0)
+            .when("preset", NL_REF)
+            .help("-40 to 125 °C: 165 K."),
+        f_ref: num("Reference frequency f_ref", "Reference test", "1/day", 24.0)
+            .when("preset", NL_REF)
+            .help("Cycles per day of the reference test."),
+        tmax_ref: num("Reference peak temperature", "Reference test", "K", 398.15)
+            .when("preset", NL_REF)
+            .help("Maximum cycle temperature Tmax_ref [K] of the reference test (398.15 K = 125 °C)."),
+        dnp_mm: num("Distance to neutral point L_D", "Joint geometry", "mm", 5.0)
+            .when("preset", ENG_OR_DARV)
+            .help("Half-diagonal distance from neutral center to corner joint [mm] for Engelmaier / Darveaux."),
+        delta_cte_ppm: num("CTE mismatch Δα", "Joint geometry", "ppm/K", 13.0)
+            .when("preset", ENG_OR_DARV)
+            .help("Absolute CTE mismatch |α_sub − α_die| [ppm/K] (e.g. ~13 ppm/K for Si on FR-4, ~4 ppm/K for SiC on AlN)."),
+        solder_thick_mm: num("Solder bondline thickness h_s", "Joint geometry", "mm", 0.10)
+            .when("preset", ENG_OR_DARV)
+            .help("Solder standoff / bondline thickness h_s [mm]."),
+        eng_f: num("Engelmaier non-ideal factor F", "Joint geometry", "-", 1.0)
+            .when("preset", ENG_ONLY)
+            .help("Empirical factor F in Δγ = F·L_D·Δα·ΔT / h_s (typically 0.7–1.5)."),
+        eng_eps_f: num("Fatigue ductility εf'", "Joint geometry", "-", 0.325)
+            .when("preset", ENG_ONLY)
+            .help("Engelmaier fatigue ductility coefficient εf' (0.325 for SnPb, ~0.25–0.30 for SAC305)."),
+        crack_len_mm: num("Crack propagation length a", "Joint geometry", "mm", 2.0)
+            .when("preset", DARV_ONLY)
+            .help("Characteristic pad / die crack propagation length a [mm] in Darveaux N_α = N_0 + a/(da/dN)."),
+        gate: num("Smallest swing counted", "Method", "K", 1.0)
+            .help("Rainflow hysteresis gate [K]."),
+        cycles_per_day: num("Cycle frequency (0: from the run)", "Method", "1/day", 0.0)
+            .help("Frequency in Norris-Landzberg / Engelmaier. 0 infers from the run duration."),
+        mission_cycles_per_day: num("Mission frequency override (0: off)", "Method", "1/day", 0.0)
+            .help("Explicit field mission cycle frequency [1/day] preventing short transient runs (< 1 h) from inflating f_cyc; overrides cycles_per_day when > 0."),
+    }
+}
+
 fn solder_params() -> Vec<ParamDef> {
-    let mut v = vec![
-        meas("Temperature channel", "Temperature history of the joint or die attach layer, 'Component | temperature'."),
-        t_unit(),
-        t_skip(),
-        choice("preset", "Life law", "Life law", SOLDER_PRESETS, SOLDER_PRESETS[1]).help("Coffin-Manson / Norris-Landzberg (SnPb, SAC305, custom), Engelmaier cyclic shear strain, or Darveaux inelastic strain-energy density ΔW."),
-        num("n_exp", "Swing exponent n", "Life law", "-", 2.0).when("preset", NL_N).help("Coffin-Manson / Norris-Landzberg temperature-swing exponent n [-]."),
-        num("f_exp", "Frequency exponent m", "Life law", "-", 0.33).when("preset", NL_CUSTOM).help("Norris-Landzberg cyclic frequency exponent m [-]."),
-        num("ea_k", "Activation temperature Ea/k", "Life law", "K", 1414.0).when("preset", NL_CUSTOM).help("Arrhenius activation temperature Ea/k_B [K]."),
-        num("n_ref", "Reference life N_ref", "Reference test", "cycles", 3000.0).when("preset", NL_REF).help("Cycles to failure at the reference thermal-cycling test."),
-        num("dt_ref", "Reference swing ΔT_ref", "Reference test", "K", 165.0).when("preset", NL_REF).help("-40 to 125 °C: 165 K."),
-        num("f_ref", "Reference frequency f_ref", "Reference test", "1/day", 24.0).when("preset", NL_REF).help("Cycles per day of the reference test."),
-        num("tmax_ref", "Reference peak temperature", "Reference test", "K", 398.15).when("preset", NL_REF).help("Maximum cycle temperature Tmax_ref [K] of the reference test (398.15 K = 125 °C)."),
-        num("dnp_mm", "Distance to neutral point L_D", "Joint geometry", "mm", 5.0).when("preset", ENG_OR_DARV).help("Half-diagonal distance from neutral center to corner joint [mm] for Engelmaier / Darveaux."),
-        num("delta_cte_ppm", "CTE mismatch Δα", "Joint geometry", "ppm/K", 13.0).when("preset", ENG_OR_DARV).help("Absolute CTE mismatch |α_sub − α_die| [ppm/K] (e.g. ~13 ppm/K for Si on FR-4, ~4 ppm/K for SiC on AlN)."),
-        num("solder_thick_mm", "Solder bondline thickness h_s", "Joint geometry", "mm", 0.10).when("preset", ENG_OR_DARV).help("Solder standoff / bondline thickness h_s [mm]."),
-        num("eng_f", "Engelmaier non-ideal factor F", "Joint geometry", "-", 1.0).when("preset", ENG_ONLY).help("Empirical factor F in Δγ = F·L_D·Δα·ΔT / h_s (typically 0.7–1.5)."),
-        num("eng_eps_f", "Fatigue ductility εf'", "Joint geometry", "-", 0.325).when("preset", ENG_ONLY).help("Engelmaier fatigue ductility coefficient εf' (0.325 for SnPb, ~0.25–0.30 for SAC305)."),
-        num("crack_len_mm", "Crack propagation length a", "Joint geometry", "mm", 2.0).when("preset", DARV_ONLY).help("Characteristic pad / die crack propagation length a [mm] in Darveaux N_α = N_0 + a/(da/dN)."),
-        num("gate", "Smallest swing counted", "Method", "K", 1.0).help("Rainflow hysteresis gate [K]."),
-        num("cycles_per_day", "Cycle frequency (0: from the run)", "Method", "1/day", 0.0).help("Frequency in Norris-Landzberg / Engelmaier. 0 infers from the run duration."),
-        num("mission_cycles_per_day", "Mission frequency override (0: off)", "Method", "1/day", 0.0).help("Explicit field mission cycle frequency [1/day] preventing short transient runs (< 1 h) from inflating f_cyc; overrides cycles_per_day when > 0."),
-    ];
+    let mut v = LifeSolderParams::param_defs();
     v.extend(projection_params(0.50));
     v
 }
@@ -290,48 +350,94 @@ fn aging_params() -> Vec<ParamDef> {
     v
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_life_bearing` (excluding shared projection params).
+    pub struct LifeBearingParams {
+        meas: text("Radial load channel", "Signals", "")
+            .help("Channel of the radial bearing load, 'Component | channel'."),
+        scale: num("Force per channel unit", "Signals", "N/unit", 1.0)
+            .help("Scale factor converting radial load channel to force [N]."),
+        offset: num("Force offset", "Signals", "N", 0.0)
+            .help("Constant radial load offset [N]."),
+        ax_meas: text("Axial load channel (optional)", "Signals", "")
+            .help("Optional channel supplying axial thrust load F_a."),
+        ax_scale: num("Axial force per channel unit", "Signals", "N/unit", 1.0)
+            .help("Scale factor [N/unit] for axial load."),
+        speed_meas: text("Speed channel (empty: constant speed)", "Signals", "")
+            .help("Optional channel supplying rotational speed."),
+        speed_scale: num("rpm per channel unit", "Signals", "rpm/unit", 1.0)
+            .help("1 for rpm, 9.5493 for rad/s."),
+        rpm: num("Constant speed", "Signals", "rpm", 1000.0)
+            .help("Constant rotational speed [rpm] when no speed channel is specified."),
+        t_skip: num("Ignore until", "Signals", "s", 0.0)
+            .help("Start-up transient: samples before this time are not evaluated."),
+        bearing_type("type"): choice("Bearing type", "Bearing", BEARING_KINDS, BEARING_KINDS[0])
+            .help("Life exponent p = 3 for ball, 10/3 for roller bearings."),
+        c_dyn: num("Basic dynamic load rating C", "Bearing", "N", 50000.0)
+            .help("Rated load for 10^6 revolutions at 90 % reliability."),
+        x_fac: num("Radial factor X", "Bearing", "-", 1.0)
+            .help("P = X·Fr + Y·Fa."),
+        y_fac: num("Axial factor Y", "Bearing", "-", 0.0)
+            .help("Axial load factor Y [-] in P = X·Fr + Y·Fa."),
+        life_mod: choice("Life", "Modified life", LIFE_MODS, LIFE_MODS[0])
+            .help("Basic rating life L10 or Modified life L10m = a1·a_life·L10."),
+        reliability: num("Reliability", "Modified life", "%", 90.0)
+            .when("life_mod", MODIFIED)
+            .help("Survival probability [%] for Weibull a1 factor."),
+        weibull_e: num("Weibull slope e", "Modified life", "-", 1.5)
+            .when("life_mod", MODIFIED)
+            .help("Weibull slope e of bearing life distribution."),
+        a1_user: num("Reliability factor a1 (0: from the reliability)", "Modified life", "-", 0.0)
+            .when("life_mod", MODIFIED)
+            .help("Direct a1 override (> 0 replaces Weibull a1)."),
+        a_life: num("Life modification factor a_life", "Modified life", "-", 1.0)
+            .when("life_mod", MODIFIED)
+            .help("User-supplied life modification factor a_life (1 = none)."),
+    }
+}
+
 fn bearing_params() -> Vec<ParamDef> {
-    let mut v = vec![
-        meas("Radial load channel", "Channel of the radial bearing load, 'Component | channel'."),
-        num("scale", "Force per channel unit", "Signals", "N/unit", 1.0).help("Scale factor converting radial load channel to force [N]."),
-        num("offset", "Force offset", "Signals", "N", 0.0).help("Constant radial load offset [N]."),
-        text("ax_meas", "Axial load channel (optional)", "Signals", "").help("Optional channel supplying axial thrust load F_a."),
-        num("ax_scale", "Axial force per channel unit", "Signals", "N/unit", 1.0).help("Scale factor [N/unit] for axial load."),
-        text("speed_meas", "Speed channel (empty: constant speed)", "Signals", "").help("Optional channel supplying rotational speed."),
-        num("speed_scale", "rpm per channel unit", "Signals", "rpm/unit", 1.0).help("1 for rpm, 9.5493 for rad/s."),
-        num("rpm", "Constant speed", "Signals", "rpm", 1000.0).help("Constant rotational speed [rpm] when no speed channel is specified."),
-        t_skip(),
-        choice("type", "Bearing type", "Bearing", BEARING_KINDS, BEARING_KINDS[0]).help("Life exponent p = 3 for ball, 10/3 for roller bearings."),
-        num("c_dyn", "Basic dynamic load rating C", "Bearing", "N", 50000.0).help("Rated load for 10^6 revolutions at 90 % reliability."),
-        num("x_fac", "Radial factor X", "Bearing", "-", 1.0).help("P = X·Fr + Y·Fa."),
-        num("y_fac", "Axial factor Y", "Bearing", "-", 0.0).help("Axial load factor Y [-] in P = X·Fr + Y·Fa."),
-        choice("life_mod", "Life", "Modified life", LIFE_MODS, LIFE_MODS[0]).help("Basic rating life L10 or Modified life L10m = a1·a_life·L10."),
-        num("reliability", "Reliability", "Modified life", "%", 90.0).when("life_mod", MODIFIED).help("Survival probability [%] for Weibull a1 factor."),
-        num("weibull_e", "Weibull slope e", "Modified life", "-", 1.5).when("life_mod", MODIFIED).help("Weibull slope e of bearing life distribution."),
-        num("a1_user", "Reliability factor a1 (0: from the reliability)", "Modified life", "-", 0.0).when("life_mod", MODIFIED).help("Direct a1 override (> 0 replaces Weibull a1)."),
-        num("a_life", "Life modification factor a_life", "Modified life", "-", 1.0).when("life_mod", MODIFIED).help("User-supplied life modification factor a_life (1 = none)."),
-    ];
+    let mut v = LifeBearingParams::param_defs();
     v.extend(projection_params(0.10));
     v
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_life_battery` (excluding shared projection params).
+    pub struct LifeBatteryParams {
+        meas: text("Current channel", "Signals", "")
+            .help("Cell or pack current [A], 'Component | channel' (discharge positive for SOC & Li-plating tracking)."),
+        t_skip: num("Ignore until", "Signals", "s", 0.0)
+            .help("Start-up transient: samples before this time are not evaluated."),
+        t_meas: text("Temperature channel (optional)", "Signals", "")
+            .help("Optional channel supplying cell temperature."),
+        t_unit: choice("Temperature unit of the channel", "Signals", T_UNITS, T_UNITS[0])
+            .help("Auto reads the unit of the channel (K or °C)."),
+        t_cell: num("Cell temperature without a channel", "Signals", "°C", 25.0)
+            .help("Constant cell temperature [°C] when no temperature channel is given."),
+        v_meas: text("Voltage channel (optional)", "Signals", "")
+            .help("Optional channel supplying cell terminal voltage [V]."),
+        v_cal: num("Cell voltage without a channel", "Signals", "V", 3.7)
+            .help("Storage / mean voltage [V] when no voltage channel is given."),
+        chemistry: choice("Cell chemistry model", "Cell", BATTERY_CHEMISTRIES, BATTERY_CHEMISTRIES[0])
+            .help("LiFePO4 (Wang 2011 cycle + Schmalstieg calendar) or NMC/NCA (Schmalstieg 2014 DOD-weighted cycle + internal resistance rise ΔR0/R0)."),
+        cap_ah: num("Nominal capacity", "Cell", "Ah", 2.3)
+            .help("Nominal fresh cell or pack capacity [Ah] (> 0)."),
+        soc0: num("Initial state of charge SOC_0", "Cell", "-", 0.80)
+            .help("Initial SOC in [0, 1] used to integrate SOC(t) for rainflow DOD swing calculation."),
+        eol: num("End of life: capacity loss", "Cell", "%", 20.0)
+            .help("End-of-life capacity fade threshold [%] (> 0; 20 % = 80 % SOH)."),
+        calendar: boolean("Calendar fade", "Cell", true)
+            .help("Include time- and voltage-dependent calendar fade alongside cycle fade."),
+        cycle_scale: num("Cycle fade scale", "Calibration", "-", 1.0)
+            .help("Dimensionless multiplier scaling cycle capacity fade."),
+        cal_scale: num("Calendar fade scale", "Calibration", "-", 1.0)
+            .help("Dimensionless multiplier scaling calendar fade."),
+    }
+}
+
 fn battery_params() -> Vec<ParamDef> {
-    let mut v = vec![
-        meas("Current channel", "Cell or pack current [A], 'Component | channel' (discharge positive for SOC & Li-plating tracking)."),
-        t_skip(),
-        text("t_meas", "Temperature channel (optional)", "Signals", "").help("Optional channel supplying cell temperature."),
-        t_unit(),
-        num("t_cell", "Cell temperature without a channel", "Signals", "°C", 25.0).help("Constant cell temperature [°C] when no temperature channel is given."),
-        text("v_meas", "Voltage channel (optional)", "Signals", "").help("Optional channel supplying cell terminal voltage [V]."),
-        num("v_cal", "Cell voltage without a channel", "Signals", "V", 3.7).help("Storage / mean voltage [V] when no voltage channel is given."),
-        choice("chemistry", "Cell chemistry model", "Cell", BATTERY_CHEMISTRIES, BATTERY_CHEMISTRIES[0]).help("LiFePO4 (Wang 2011 cycle + Schmalstieg calendar) or NMC/NCA (Schmalstieg 2014 DOD-weighted cycle + internal resistance rise ΔR0/R0)."),
-        num("cap_ah", "Nominal capacity", "Cell", "Ah", 2.3).help("Nominal fresh cell or pack capacity [Ah] (> 0)."),
-        num("soc0", "Initial state of charge SOC_0", "Cell", "-", 0.80).help("Initial SOC in [0, 1] used to integrate SOC(t) for rainflow DOD swing calculation."),
-        num("eol", "End of life: capacity loss", "Cell", "%", 20.0).help("End-of-life capacity fade threshold [%] (> 0; 20 % = 80 % SOH)."),
-        boolean("calendar", "Calendar fade", "Cell", true).help("Include time- and voltage-dependent calendar fade alongside cycle fade."),
-        num("cycle_scale", "Cycle fade scale", "Calibration", "-", 1.0).help("Dimensionless multiplier scaling cycle capacity fade."),
-        num("cal_scale", "Calendar fade scale", "Calibration", "-", 1.0).help("Dimensionless multiplier scaling calendar fade."),
-    ];
+    let mut v = LifeBatteryParams::param_defs();
     v.extend(projection_params(0.50));
     v
 }
@@ -508,75 +614,160 @@ fn creep_params() -> Vec<ParamDef> {
     v
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_life_crack` (excluding shared projection params).
+    pub struct LifeCrackParams {
+        meas: text("Stress or ΔK channel", "Signals", "")
+            .help("Far-field stress [Pa] or direct stress-intensity channel 'Component | channel'."),
+        input_mode: choice("Channel quantity", "Signals", CRACK_INPUTS, CRACK_INPUTS[0])
+            .help("Interpret scaled channel as far-field stress [Pa] (computing ΔK = Y·Δσ·√(πa)) or direct ΔK [MPa·√m]."),
+        scale: num("Scale per channel unit", "Signals", "-", 1.0)
+            .help("Value = scale · channel + offset."),
+        offset: num("Constant offset", "Signals", "-", 0.0)
+            .help("Constant mean stress [Pa] or K offset [MPa·√m]."),
+        t_skip: num("Ignore until", "Signals", "s", 0.0)
+            .help("Start-up transient: samples before this time are not evaluated."),
+        gate: num("Rainflow gate", "Signals", "-", 0.0)
+            .help("Rainflow hysteresis gate in channel units."),
+        law: choice("Crack growth law", "LEFM law", CRACK_LAWS, CRACK_LAWS[0])
+            .help("Paris-Erdogan, Walker (R-ratio sensitive), or Forman (rapid growth near K_Ic)."),
+        c_paris: num("Paris coefficient C", "LEFM law", "m/(cyc·(MPa√m)^m)", 6.9e-12)
+            .help("Crack growth pre-factor C [m/cycle / (MPa·√m)^m] (e.g. 6.9e-12 for ferritic steel at m = 3)."),
+        m_exp: num("Paris exponent m", "LEFM law", "-", 3.0)
+            .help("Crack growth exponent m (typically 2.5–4.0 for metals)."),
+        dk_th: num("Threshold ΔK_th", "LEFM law", "MPa·√m", 3.0)
+            .help("Fatigue crack growth threshold ΔK_th [MPa·√m]; cycles below ΔK_th cause zero growth."),
+        k_ic: num("Fracture toughness K_Ic", "LEFM law", "MPa·√m", 60.0)
+            .help("Plane-strain fracture toughness K_Ic [MPa·√m] triggering unstable fracture."),
+        walker_gamma: num("Walker exponent γ", "LEFM law", "-", 0.5)
+            .when("law", CRACK_WALKER)
+            .help("Walker R-ratio exponent γ in [0, 1] for ΔK_eff = ΔK / (1 − R)^(1−γ)."),
+        geometry: choice("Crack geometry Y(a/W)", "Geometry", CRACK_GEOMS, CRACK_GEOMS[0])
+            .help("Stress-intensity geometry correction factor Y(a/W)."),
+        a0_m: num("Initial crack length a_0", "Geometry", "m", 1.0e-3)
+            .help("Initial flaw size a_0 [m] (> 0)."),
+        a_max_m: num("Maximum crack length a_max", "Geometry", "m", 2.0e-2)
+            .help("Geometric crack-length failure limit a_max [m] (> a_0)."),
+        width_m: num("Section width W", "Geometry", "m", 5.0e-2)
+            .help("Plate / ligament width W [m] for SENT / CCT geometry factors."),
+        y_const: num("Custom geometry factor Y", "Geometry", "-", 1.12)
+            .when("geometry", CRACK_CUSTOM_Y)
+            .help("Constant geometry factor Y when 'Custom constant Y' is selected."),
+    }
+}
+
 fn crack_params() -> Vec<ParamDef> {
-    let mut v = vec![
-        meas("Stress or ΔK channel", "Far-field stress [Pa] or direct stress-intensity channel 'Component | channel'."),
-        choice("input_mode", "Channel quantity", "Signals", CRACK_INPUTS, CRACK_INPUTS[0]).help("Interpret scaled channel as far-field stress [Pa] (computing ΔK = Y·Δσ·√(πa)) or direct ΔK [MPa·√m]."),
-        num("scale", "Scale per channel unit", "Signals", "-", 1.0).help("Value = scale · channel + offset."),
-        num("offset", "Constant offset", "Signals", "-", 0.0).help("Constant mean stress [Pa] or K offset [MPa·√m]."),
-        t_skip(),
-        num("gate", "Rainflow gate", "Signals", "-", 0.0).help("Rainflow hysteresis gate in channel units."),
-        choice("law", "Crack growth law", "LEFM law", CRACK_LAWS, CRACK_LAWS[0]).help("Paris-Erdogan, Walker (R-ratio sensitive), or Forman (rapid growth near K_Ic)."),
-        num("c_paris", "Paris coefficient C", "LEFM law", "m/(cyc·(MPa√m)^m)", 6.9e-12).help("Crack growth pre-factor C [m/cycle / (MPa·√m)^m] (e.g. 6.9e-12 for ferritic steel at m = 3)."),
-        num("m_exp", "Paris exponent m", "LEFM law", "-", 3.0).help("Crack growth exponent m (typically 2.5–4.0 for metals)."),
-        num("dk_th", "Threshold ΔK_th", "LEFM law", "MPa·√m", 3.0).help("Fatigue crack growth threshold ΔK_th [MPa·√m]; cycles below ΔK_th cause zero growth."),
-        num("k_ic", "Fracture toughness K_Ic", "LEFM law", "MPa·√m", 60.0).help("Plane-strain fracture toughness K_Ic [MPa·√m] triggering unstable fracture."),
-        num("walker_gamma", "Walker exponent γ", "LEFM law", "-", 0.5).when("law", CRACK_WALKER).help("Walker R-ratio exponent γ in [0, 1] for ΔK_eff = ΔK / (1 − R)^(1−γ)."),
-        choice("geometry", "Crack geometry Y(a/W)", "Geometry", CRACK_GEOMS, CRACK_GEOMS[0]).help("Stress-intensity geometry correction factor Y(a/W)."),
-        num("a0_m", "Initial crack length a_0", "Geometry", "m", 1.0e-3).help("Initial flaw size a_0 [m] (> 0)."),
-        num("a_max_m", "Maximum crack length a_max", "Geometry", "m", 2.0e-2).help("Geometric crack-length failure limit a_max [m] (> a_0)."),
-        num("width_m", "Section width W", "Geometry", "m", 5.0e-2).help("Plate / ligament width W [m] for SENT / CCT geometry factors."),
-        num("y_const", "Custom geometry factor Y", "Geometry", "-", 1.12).when("geometry", CRACK_CUSTOM_Y).help("Constant geometry factor Y when 'Custom constant Y' is selected."),
-    ];
+    let mut v = LifeCrackParams::param_defs();
     v.extend(projection_params(0.50));
     v
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_life_gear` (excluding shared projection params).
+    pub struct LifeGearParams {
+        meas: text("Pinion torque channel", "Signals", "")
+            .help("Pinion shaft torque channel [N·m], 'Component | channel'."),
+        torque_scale: num("Torque per channel unit", "Signals", "N·m/unit", 1.0)
+            .help("Scale factor converting torque channel to N·m."),
+        speed_meas: text("Pinion speed channel (optional)", "Signals", "")
+            .help("Optional shaft speed channel; leave empty for constant 'rpm'."),
+        speed_scale: num("rpm per channel unit", "Signals", "rpm/unit", 1.0)
+            .help("1 for rpm, 9.5493 for rad/s."),
+        rpm: num("Constant pinion speed", "Signals", "rpm", 1500.0)
+            .help("Constant pinion rotational speed [rpm] when no speed channel is given."),
+        t_skip: num("Ignore until", "Signals", "s", 0.0)
+            .help("Start-up transient: samples before this time are not evaluated."),
+        preset: choice("Gear pair geometry", "Gear pair", GEAR_PRESETS, GEAR_PRESETS[0])
+            .help("FZG Type-C spur, EV 800 V helical input stage, or Custom involute geometry."),
+        z1: int("Pinion teeth z1", "Gear pair", 19)
+            .when("preset", GEAR_CUSTOM)
+            .help("Number of teeth on pinion."),
+        z2: int("Wheel teeth z2", "Gear pair", 71)
+            .when("preset", GEAR_CUSTOM)
+            .help("Number of teeth on wheel."),
+        mn_mm: num("Normal module m_n", "Gear pair", "mm", 2.5)
+            .when("preset", GEAR_CUSTOM)
+            .help("Normal module m_n [mm]."),
+        helix_deg: num("Helix angle β", "Gear pair", "deg", 0.0)
+            .when("preset", GEAR_CUSTOM)
+            .help("Helix angle β [deg] (0 = spur gear)."),
+        face_width_mm: num("Face width b", "Gear pair", "mm", 20.0)
+            .when("preset", GEAR_CUSTOM)
+            .help("Active face width b [mm]."),
+        sigma_fp_mpa: num("Allowable root stress σ_FP", "Gear pair", "MPa", 460.0)
+            .when("preset", GEAR_CUSTOM)
+            .help("Allowable tooth-root bending stress σ_FP [MPa]."),
+        sigma_hp_mpa: num("Allowable contact stress σ_HP", "Gear pair", "MPa", 1500.0)
+            .when("preset", GEAR_CUSTOM)
+            .help("Allowable Hertzian flank contact stress σ_HP [MPa]."),
+        k_a: num("Application factor K_A", "Rating factors", "-", 1.0)
+            .help("External overload / application factor K_A >= 1.0."),
+        accuracy_grade: int("Accuracy grade", "Rating factors", 5)
+            .help("Gear manufacturing accuracy grade (5 = precision ground EV, 7 = standard industrial)."),
+    }
+}
+
 fn gear_params() -> Vec<ParamDef> {
-    let mut v = vec![
-        meas("Pinion torque channel", "Pinion shaft torque channel [N·m], 'Component | channel'."),
-        num("torque_scale", "Torque per channel unit", "Signals", "N·m/unit", 1.0).help("Scale factor converting torque channel to N·m."),
-        text("speed_meas", "Pinion speed channel (optional)", "Signals", "").help("Optional shaft speed channel; leave empty for constant 'rpm'."),
-        num("speed_scale", "rpm per channel unit", "Signals", "rpm/unit", 1.0).help("1 for rpm, 9.5493 for rad/s."),
-        num("rpm", "Constant pinion speed", "Signals", "rpm", 1500.0).help("Constant pinion rotational speed [rpm] when no speed channel is given."),
-        t_skip(),
-        choice("preset", "Gear pair geometry", "Gear pair", GEAR_PRESETS, GEAR_PRESETS[0]).help("FZG Type-C spur, EV 800 V helical input stage, or Custom involute geometry."),
-        int("z1", "Pinion teeth z1", "Gear pair", 19).when("preset", GEAR_CUSTOM).help("Number of teeth on pinion."),
-        int("z2", "Wheel teeth z2", "Gear pair", 71).when("preset", GEAR_CUSTOM).help("Number of teeth on wheel."),
-        num("mn_mm", "Normal module m_n", "Gear pair", "mm", 2.5).when("preset", GEAR_CUSTOM).help("Normal module m_n [mm]."),
-        num("helix_deg", "Helix angle β", "Gear pair", "deg", 0.0).when("preset", GEAR_CUSTOM).help("Helix angle β [deg] (0 = spur gear)."),
-        num("face_width_mm", "Face width b", "Gear pair", "mm", 20.0).when("preset", GEAR_CUSTOM).help("Active face width b [mm]."),
-        num("sigma_fp_mpa", "Allowable root stress σ_FP", "Gear pair", "MPa", 460.0).when("preset", GEAR_CUSTOM).help("Allowable tooth-root bending stress σ_FP [MPa]."),
-        num("sigma_hp_mpa", "Allowable contact stress σ_HP", "Gear pair", "MPa", 1500.0).when("preset", GEAR_CUSTOM).help("Allowable Hertzian flank contact stress σ_HP [MPa]."),
-        num("k_a", "Application factor K_A", "Rating factors", "-", 1.0).help("External overload / application factor K_A >= 1.0."),
-        int("accuracy_grade", "Accuracy grade", "Rating factors", 5).help("Gear manufacturing accuracy grade (5 = precision ground EV, 7 = standard industrial)."),
-    ];
+    let mut v = LifeGearParams::param_defs();
     v.extend(projection_params(0.01));
     v
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_life_wear` (excluding shared projection params).
+    pub struct LifeWearParams {
+        meas: text("Force (Archard) or pressure (Cavitation) channel", "Signals", "")
+            .help("Contact normal force [N] for Archard wear, or local static fluid pressure [Pa] for cavitation erosion."),
+        scale: num("Scale per channel unit", "Signals", "-", 1.0)
+            .help("Value = scale · channel + offset."),
+        offset: num("Constant offset", "Signals", "-", 0.0)
+            .help("Constant force [N] or pressure [Pa] offset."),
+        vel_meas: text("Sliding / flow velocity channel (optional)", "Signals", "")
+            .help("Optional sliding speed [m/s] (Archard) or flow velocity [m/s] (Cavitation)."),
+        vel_scale: num("Velocity channel scale", "Signals", "m/s/unit", 1.0)
+            .help("Scale factor converting velocity channel to m/s."),
+        v_const: num("Constant velocity (if no channel)", "Signals", "m/s", 2.0)
+            .help("Constant sliding or flow velocity [m/s] when 'vel_meas' is empty."),
+        t_meas: text("Fluid temperature channel (optional, cavitation)", "Signals", "")
+            .when("model", WEAR_CAV)
+            .help("Optional fluid temperature channel computing water vapor pressure p_v(T) via Buck's correlation."),
+        t_unit: choice("Temperature unit of the channel", "Signals", T_UNITS, T_UNITS[0])
+            .help("Auto reads the unit of the channel (K or °C)."),
+        t_skip: num("Ignore until", "Signals", "s", 0.0)
+            .help("Start-up transient: samples before this time are not evaluated."),
+        model: choice("Wear / erosion law", "Wear law", WEAR_MODELS, WEAR_MODELS[0])
+            .help("Archard sliding wear V = (K/H)∫|F_n||v_s|dt or Knapp / Franc-Michel hydraulic cavitation erosion."),
+        wear_limit_m: num("Allowable wear / erosion depth h_lim", "Wear law", "m", 1.0e-3)
+            .help("End-of-life wear or erosion depth limit h_lim [m] (> 0)."),
+        archard_k: num("Archard wear coefficient K", "Archard sliding wear", "-", 1.0e-5)
+            .when("model", WEAR_ARCHARD)
+            .help("Dimensionless Archard wear coefficient K (1e-7 lubricated, 1e-5 boundary, 1e-3 dry abrasive)."),
+        hardness_pa: num("Softer surface hardness H", "Archard sliding wear", "Pa", 2.0e9)
+            .when("model", WEAR_ARCHARD)
+            .help("Indentation hardness H [Pa] of the wearing surface (~2e9 Pa for 200 HV steel)."),
+        contact_area_m2: num("Nominal contact area A", "Archard sliding wear", "m²", 1.0e-4)
+            .when("model", WEAR_ARCHARD)
+            .help("Nominal sliding contact area A [m²] converting wear volume to wear depth h = V/A."),
+        p_vapor_pa: num("Fluid vapor pressure p_v (if no T channel)", "Cavitation erosion", "Pa", 2338.0)
+            .when("model", WEAR_CAV)
+            .help("Saturation vapor pressure p_v [Pa] (2338 Pa for water at 20 °C)."),
+        cav_rate_ref: num("Reference erosion rate ḣ_ref", "Cavitation erosion", "m/s", 1.0e-8)
+            .when("model", WEAR_CAV)
+            .help("Reference cavitation erosion rate [m/s] at v_ref and Δp_ref (1e-8 m/s = 36 µm/h)."),
+        cav_v_ref: num("Reference flow velocity v_ref", "Cavitation erosion", "m/s", 20.0)
+            .when("model", WEAR_CAV)
+            .help("Reference flow speed v_ref [m/s] in Knapp scaling (v / v_ref)^n."),
+        cav_vel_exp: num("Knapp velocity exponent n_cav", "Cavitation erosion", "-", 6.0)
+            .when("model", WEAR_CAV)
+            .help("Velocity power exponent n_cav (typically 5–7; 6.0 is Knapp's law)."),
+        cav_dp_ref: num("Reference collapse underpressure Δp_ref", "Cavitation erosion", "Pa", 1.0e5)
+            .when("model", WEAR_CAV)
+            .help("Reference underpressure scale Δp_ref [Pa]."),
+    }
+}
+
 fn wear_params() -> Vec<ParamDef> {
-    let mut v = vec![
-        meas("Force (Archard) or pressure (Cavitation) channel", "Contact normal force [N] for Archard wear, or local static fluid pressure [Pa] for cavitation erosion."),
-        num("scale", "Scale per channel unit", "Signals", "-", 1.0).help("Value = scale · channel + offset."),
-        num("offset", "Constant offset", "Signals", "-", 0.0).help("Constant force [N] or pressure [Pa] offset."),
-        text("vel_meas", "Sliding / flow velocity channel (optional)", "Signals", "").help("Optional sliding speed [m/s] (Archard) or flow velocity [m/s] (Cavitation)."),
-        num("vel_scale", "Velocity channel scale", "Signals", "m/s/unit", 1.0).help("Scale factor converting velocity channel to m/s."),
-        num("v_const", "Constant velocity (if no channel)", "Signals", "m/s", 2.0).help("Constant sliding or flow velocity [m/s] when 'vel_meas' is empty."),
-        text("t_meas", "Fluid temperature channel (optional, cavitation)", "Signals", "").when("model", WEAR_CAV).help("Optional fluid temperature channel computing water vapor pressure p_v(T) via Buck's correlation."),
-        t_unit(),
-        t_skip(),
-        choice("model", "Wear / erosion law", "Wear law", WEAR_MODELS, WEAR_MODELS[0]).help("Archard sliding wear V = (K/H)∫|F_n||v_s|dt or Knapp / Franc-Michel hydraulic cavitation erosion."),
-        num("wear_limit_m", "Allowable wear / erosion depth h_lim", "Wear law", "m", 1.0e-3).help("End-of-life wear or erosion depth limit h_lim [m] (> 0)."),
-        num("archard_k", "Archard wear coefficient K", "Archard sliding wear", "-", 1.0e-5).when("model", WEAR_ARCHARD).help("Dimensionless Archard wear coefficient K (1e-7 lubricated, 1e-5 boundary, 1e-3 dry abrasive)."),
-        num("hardness_pa", "Softer surface hardness H", "Archard sliding wear", "Pa", 2.0e9).when("model", WEAR_ARCHARD).help("Indentation hardness H [Pa] of the wearing surface (~2e9 Pa for 200 HV steel)."),
-        num("contact_area_m2", "Nominal contact area A", "Archard sliding wear", "m²", 1.0e-4).when("model", WEAR_ARCHARD).help("Nominal sliding contact area A [m²] converting wear volume to wear depth h = V/A."),
-        num("p_vapor_pa", "Fluid vapor pressure p_v (if no T channel)", "Cavitation erosion", "Pa", 2338.0).when("model", WEAR_CAV).help("Saturation vapor pressure p_v [Pa] (2338 Pa for water at 20 °C)."),
-        num("cav_rate_ref", "Reference erosion rate ḣ_ref", "Cavitation erosion", "m/s", 1.0e-8).when("model", WEAR_CAV).help("Reference cavitation erosion rate [m/s] at v_ref and Δp_ref (1e-8 m/s = 36 µm/h)."),
-        num("cav_v_ref", "Reference flow velocity v_ref", "Cavitation erosion", "m/s", 20.0).when("model", WEAR_CAV).help("Reference flow speed v_ref [m/s] in Knapp scaling (v / v_ref)^n."),
-        num("cav_vel_exp", "Knapp velocity exponent n_cav", "Cavitation erosion", "-", 6.0).when("model", WEAR_CAV).help("Velocity power exponent n_cav (typically 5–7; 6.0 is Knapp's law)."),
-        num("cav_dp_ref", "Reference collapse underpressure Δp_ref", "Cavitation erosion", "Pa", 1.0e5).when("model", WEAR_CAV).help("Reference underpressure scale Δp_ref [Pa]."),
-    ];
+    let mut v = LifeWearParams::param_defs();
     v.extend(projection_params(0.50));
     v
 }
@@ -742,24 +933,64 @@ pub fn defs() -> Vec<CompDef> {
     ]
 }
 
+/// Per-attribute help overrides for the lifetime/reliability domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `ctl_life_*` monitors.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    if is_life(kind) { Some(notes(kind)) } else { None }
+}
+
 /// Help text of a life monitor kind (component notes).
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        "ctl_life_fatigue" => "Reads a stress or load channel after the run (stress [Pa] = scale · channel + offset). Supports ASTM E1049 rainflow + Basquin S-N (Goodman, Gerber, Soderberg, Morrow, Walker, Marin factors), Strain-Life LCF (Coffin-Manson-Basquin + Ramberg-Osgood + Neuber notch), Welch PSD spectral methods (Dirlik, narrow-band, Tovo-Benasciutti), and Steinberg 3-band vibration. Projection presets and user-defined JSON presets convert even tiny short-run damages into operating years and Weibull B10/B1 lives.",
-        "ctl_life_solder" => "Reads a temperature channel after the run and counts thermal cycles via ASTM E1049 rainflow (or periodic Downing-Socie closure in steady-state window mode). Supports Coffin-Manson, Norris-Landzberg (SnPb, SAC305, custom), Engelmaier shear-strain, and Darveaux strain-energy ΔW. Set mission_cycles_per_day on short transient runs (< 1 h) to avoid inflating the inferred daily cycle rate.",
-        "ctl_life_bondwire" => "Reads junction temperature (and optional device current) after the run. Evaluates LESIT (Held et al. 1997) or Bayerer (CIPS 2008) with optional automatic per-cycle t_on extraction, live I/n_wires, and Si IGBT, SiC MOSFET Al-wire, or Cu/Ag-sinter presets.",
-        "ctl_life_aging" => "Integrates thermal or electro-thermal aging damage D = ∫ dt / L(T) from a temperature channel: Arrhenius, Montsinger 10 K rule, voltage-derated capacitor, IEC insulation classes A/B/F/H/N + Simoni voltage stress, Emsley-Stevens transformer Kraft cellulose DP decay, Gillen elastomer compression-set, Wagner parabolic high-T oxidation, and LED L70 lumen maintenance.",
-        "ctl_life_bearing" => "Reads radial (and optional axial) load and speed channels after the run to compute basic ISO 281 L10 and modified L10m = a1·a_life·L10 life plus unified operating-year and Weibull B10/B1 projections.",
-        "ctl_life_battery" => "Reads current (and optional temperature and voltage) channels after the run. Supports Wang (2011) LiFePO4 and Schmalstieg (2014) NMC/NCA (with internal resistance rise ΔR0/R0), rainflow SOC-swing DOD weighting, and cold fast-charge Li-plating risk detection.",
-        "ctl_life_alt" => "Post-processes an elevated-stress accelerated test simulation against field use conditions using Arrhenius, Peck T+RH, Norris-Landzberg, Inverse Power Law, or Combined Eyring/Arrhenius+IPL models. Integrates equivalent field time ∫AF(t)dt and computes zero-failure Lipson-Sheth / Weibull chi-squared test duration sizing.",
-        "ctl_life_power_module" => "Multi-mechanism power-module reliability monitor combining timed-rainflow package interconnect fatigue (CIPS 08 Si IGBT, SiC MOSFET Al wire, Cu wire / Ag sinter, Double-Sided Cooling sintered Cu clip with 0.75× DBC peel relief, Press-Pack bondwire- & solder-free pressure contact with β = 4, LESIT, Custom, or User preset), die-attach solder fatigue (Norris-Landzberg / Engelmaier / Darveaux; exempt in Press-Pack), and DBC/AMB ceramic delamination (Al2O3 / AlN / Si3N4) through a series competing-risks Weibull model.",
-        "ctl_life_semiconductor" => "Die-level intrinsic wear-out monitor supporting gate-oxide TDDB (E, 1/E, and V models with Weibull area scaling), Black electromigration + Blech-length immortality check, NBTI/PBTI reaction-diffusion with AC recovery, Hot-Carrier Injection, and terrestrial cosmic-ray FIT with Ziegler barometric altitude scaling.",
-        "ctl_life_capacitor" => "DC-link capacitor lifetime monitor computing internal ESR ripple self-heating ΔT_core = I_rms²·ESR·R_th,ca and evaluating Al-Electrolytic or MKP Film wear-out under time-varying temperature, DC bus voltage, ripple current, and optional Peck humidity.",
-        "ctl_life_creep" => "High-temperature creep rupture monitor integrating Robinson life-fraction D_c = ∫dt/t_r(σ,T) via Larson-Miller or Norton-Bailey + Monkman-Grant with optional bilinear creep-fatigue interaction.",
-        "ctl_life_crack" => "Linear-elastic fracture mechanics fatigue crack-growth monitor integrating Paris-Erdogan, Walker, or Forman da/dN cycle-by-cycle with Y(a/W) geometry correction to fracture.",
-        "ctl_life_gear" => "Gear tooth-root bending and Hertzian flank contact fatigue monitor wrapping the open analytical involute gear rating and Palmgren-Miner duty integrator.",
-        "ctl_life_wear" => "Sliding wear (Archard V = K/H·∫|F_n||v_s|dt) and hydraulic cavitation erosion (Knapp / Franc-Michel when p < p_v(T)) lifetime monitor.",
-        "ctl_life_mission" => "Combines weighted steady-state annual damage from any ctl_life_* monitor across all Case Setup operating regimes using inline weights, a ctl_lut1d / ctl_lut2d block, or a project TableAsset, plus rainflow-counted inter-case macro thermal transition swings. In LUT duty histogram mode, evaluates 1D or 2D stress/temperature/ΔT duty tables directly on single- or multi-case runs.",
+        "ctl_life_fatigue" => {
+            "Reads a stress or load channel after the run (stress [Pa] = scale · channel + offset). Supports ASTM E1049 rainflow + Basquin S-N (Goodman, Gerber, Soderberg, Morrow, Walker, Marin factors), Strain-Life LCF (Coffin-Manson-Basquin + Ramberg-Osgood + Neuber notch), Welch PSD spectral methods (Dirlik, narrow-band, Tovo-Benasciutti), and Steinberg 3-band vibration. Projection presets and user-defined JSON presets convert even tiny short-run damages into operating years and Weibull B10/B1 lives."
+        }
+        "ctl_life_solder" => {
+            "Reads a temperature channel after the run and counts thermal cycles via ASTM E1049 rainflow (or periodic Downing-Socie closure in steady-state window mode). Supports Coffin-Manson, Norris-Landzberg (SnPb, SAC305, custom), Engelmaier shear-strain, and Darveaux strain-energy ΔW. Set mission_cycles_per_day on short transient runs (< 1 h) to avoid inflating the inferred daily cycle rate."
+        }
+        "ctl_life_bondwire" => {
+            "Reads junction temperature (and optional device current) after the run. Evaluates LESIT (Held et al. 1997) or Bayerer (CIPS 2008) with optional automatic per-cycle t_on extraction, live I/n_wires, and Si IGBT, SiC MOSFET Al-wire, or Cu/Ag-sinter presets."
+        }
+        "ctl_life_aging" => {
+            "Integrates thermal or electro-thermal aging damage D = ∫ dt / L(T) from a temperature channel: Arrhenius, Montsinger 10 K rule, voltage-derated capacitor, IEC insulation classes A/B/F/H/N + Simoni voltage stress, Emsley-Stevens transformer Kraft cellulose DP decay, Gillen elastomer compression-set, Wagner parabolic high-T oxidation, and LED L70 lumen maintenance."
+        }
+        "ctl_life_bearing" => {
+            "Reads radial (and optional axial) load and speed channels after the run to compute basic ISO 281 L10 and modified L10m = a1·a_life·L10 life plus unified operating-year and Weibull B10/B1 projections."
+        }
+        "ctl_life_battery" => {
+            "Reads current (and optional temperature and voltage) channels after the run. Supports Wang (2011) LiFePO4 and Schmalstieg (2014) NMC/NCA (with internal resistance rise ΔR0/R0), rainflow SOC-swing DOD weighting, and cold fast-charge Li-plating risk detection."
+        }
+        "ctl_life_alt" => {
+            "Post-processes an elevated-stress accelerated test simulation against field use conditions using Arrhenius, Peck T+RH, Norris-Landzberg, Inverse Power Law, or Combined Eyring/Arrhenius+IPL models. Integrates equivalent field time ∫AF(t)dt and computes zero-failure Lipson-Sheth / Weibull chi-squared test duration sizing."
+        }
+        "ctl_life_power_module" => {
+            "Multi-mechanism power-module reliability monitor combining timed-rainflow package interconnect fatigue (CIPS 08 Si IGBT, SiC MOSFET Al wire, Cu wire / Ag sinter, Double-Sided Cooling sintered Cu clip with 0.75× DBC peel relief, Press-Pack bondwire- & solder-free pressure contact with β = 4, LESIT, Custom, or User preset), die-attach solder fatigue (Norris-Landzberg / Engelmaier / Darveaux; exempt in Press-Pack), and DBC/AMB ceramic delamination (Al2O3 / AlN / Si3N4) through a series competing-risks Weibull model."
+        }
+        "ctl_life_semiconductor" => {
+            "Die-level intrinsic wear-out monitor supporting gate-oxide TDDB (E, 1/E, and V models with Weibull area scaling), Black electromigration + Blech-length immortality check, NBTI/PBTI reaction-diffusion with AC recovery, Hot-Carrier Injection, and terrestrial cosmic-ray FIT with Ziegler barometric altitude scaling."
+        }
+        "ctl_life_capacitor" => {
+            "DC-link capacitor lifetime monitor computing internal ESR ripple self-heating ΔT_core = I_rms²·ESR·R_th,ca and evaluating Al-Electrolytic or MKP Film wear-out under time-varying temperature, DC bus voltage, ripple current, and optional Peck humidity."
+        }
+        "ctl_life_creep" => {
+            "High-temperature creep rupture monitor integrating Robinson life-fraction D_c = ∫dt/t_r(σ,T) via Larson-Miller or Norton-Bailey + Monkman-Grant with optional bilinear creep-fatigue interaction."
+        }
+        "ctl_life_crack" => {
+            "Linear-elastic fracture mechanics fatigue crack-growth monitor integrating Paris-Erdogan, Walker, or Forman da/dN cycle-by-cycle with Y(a/W) geometry correction to fracture."
+        }
+        "ctl_life_gear" => {
+            "Gear tooth-root bending and Hertzian flank contact fatigue monitor wrapping the open analytical involute gear rating and Palmgren-Miner duty integrator."
+        }
+        "ctl_life_wear" => {
+            "Sliding wear (Archard V = K/H·∫|F_n||v_s|dt) and hydraulic cavitation erosion (Knapp / Franc-Michel when p < p_v(T)) lifetime monitor."
+        }
+        "ctl_life_mission" => {
+            "Combines weighted steady-state annual damage from any ctl_life_* monitor across all Case Setup operating regimes using inline weights, a ctl_lut1d / ctl_lut2d block, or a project TableAsset, plus rainflow-counted inter-case macro thermal transition swings. In LUT duty histogram mode, evaluates 1D or 2D stress/temperature/ΔT duty tables directly on single- or multi-case runs."
+        }
         _ => "",
     }
 }
@@ -772,8 +1003,10 @@ fn split_meas(s: &str) -> Option<(&str, &str)> {
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in p.components.iter().filter(|c| is_life(&c.kind)) {
         let pp = P { comp: c, project: p, case: 0 };
-        let err = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
-        let warn = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
+        let err =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
+        let warn =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
 
         let chans: &[&str] = match c.kind.as_str() {
             "ctl_life_battery" => &["meas", "t_meas", "v_meas"],
@@ -799,8 +1032,15 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 continue;
             }
             match split_meas(s) {
-                Some((comp, _)) if !p.components.iter().any(|x| x.name == comp) => err(out, format!("channel '{s}': no component '{comp}'")),
-                Some((comp, _)) if p.components.iter().any(|x| x.name == comp && is_life(&x.kind)) => err(out, format!("channel '{s}': a life monitor has no channels to measure (its results appear after the run)")),
+                Some((comp, _)) if !p.components.iter().any(|x| x.name == comp) => {
+                    err(out, format!("channel '{s}': no component '{comp}'"))
+                }
+                Some((comp, _)) if p.components.iter().any(|x| x.name == comp && is_life(&x.kind)) => err(
+                    out,
+                    format!(
+                        "channel '{s}': a life monitor has no channels to measure (its results appear after the run)"
+                    ),
+                ),
                 Some(_) => {}
                 None => warn(out, format!("channel '{s}' is not 'Component | channel'; it must name a unique channel")),
             }
@@ -852,21 +1092,32 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     } else if src == SN_SOURCES[2] {
                         let id = pp.text("material");
                         match p.material(id.trim()) {
-                            None => err(out, format!("material '{}' not found in the project or the built-in library", id.trim())),
+                            None => err(
+                                out,
+                                format!("material '{}' not found in the project or the built-in library", id.trim()),
+                            ),
                             Some(m) => {
                                 if let Err(e) = sn::SnCurve::from_material(&m) {
                                     err(out, e);
                                 }
                             }
                         }
-                    } else if let Err(e) = sn::SnCurve::from_two_points(pp.num("s1").unwrap_or(0.0), pp.num("n1").unwrap_or(0.0), pp.num("s2").unwrap_or(0.0), pp.num("n2").unwrap_or(0.0)) {
+                    } else if let Err(e) = sn::SnCurve::from_two_points(
+                        pp.num("s1").unwrap_or(0.0),
+                        pp.num("n1").unwrap_or(0.0),
+                        pp.num("s2").unwrap_or(0.0),
+                        pp.num("n2").unwrap_or(0.0),
+                    ) {
                         err(out, e);
                     }
                     for k in ["k_surface", "k_size", "k_load", "k_temp", "k_rel", "k_misc"] {
                         pos(out, k, "the Marin factors");
                     }
                     let mc = pp.choice("mean_corr");
-                    if src != SN_SOURCES[2] && matches!(mc.as_str(), "Goodman" | "Gerber") && pp.num("su").is_ok_and(|v| v <= 0.0) {
+                    if src != SN_SOURCES[2]
+                        && matches!(mc.as_str(), "Goodman" | "Gerber")
+                        && pp.num("su").is_ok_and(|v| v <= 0.0)
+                    {
                         err(out, format!("the {mc} correction needs the ultimate strength S_u"));
                     }
                     if src != SN_SOURCES[2] && mc == "Soderberg" && pp.num("sy").is_ok_and(|v| v <= 0.0) {
@@ -877,7 +1128,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         pos(out, "st_nref", "the reference cycles");
                         pos(out, "st_b", "the Steinberg exponent");
                     }
-                    if SPECTRAL.contains(&method.as_str()) && c.params.get("psd_segments").is_some_and(|v| matches!(v, crate::model::Value::Int(i) if *i < 0)) {
+                    if SPECTRAL.contains(&method.as_str())
+                        && c.params
+                            .get("psd_segments")
+                            .is_some_and(|v| matches!(v, crate::model::Value::Int(i) if *i < 0))
+                    {
                         err(out, "the number of PSD segments must not be negative".into());
                     }
                     if p.study.out_dt <= 0.0 && SPECTRAL.contains(&method.as_str()) {
@@ -891,7 +1146,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     pos(out, "dnp_mm", "distance to neutral point L_D");
                     pos(out, "solder_thick_mm", "solder thickness h_s");
                 } else {
-                    for (k, w) in [("n_ref", "the reference life"), ("dt_ref", "the reference swing"), ("f_ref", "the reference frequency"), ("tmax_ref", "the reference peak temperature")] {
+                    for (k, w) in [
+                        ("n_ref", "the reference life"),
+                        ("dt_ref", "the reference swing"),
+                        ("f_ref", "the reference frequency"),
+                        ("tmax_ref", "the reference peak temperature"),
+                    ] {
                         pos(out, k, w);
                     }
                 }
@@ -900,7 +1160,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if pp.choice("model") == WIRE_MODELS[0] {
                     pos(out, "a", "the LESIT coefficient A");
                 } else {
-                    for (k, w) in [("t_on", "t_on"), ("i_foot", "the current per bond foot"), ("v_class", "the voltage class"), ("d_wire", "the wire diameter")] {
+                    for (k, w) in [
+                        ("t_on", "t_on"),
+                        ("i_foot", "the current per bond foot"),
+                        ("v_class", "the voltage class"),
+                        ("d_wire", "the wire diameter"),
+                    ] {
                         pos(out, k, w);
                     }
                 }
@@ -1003,8 +1268,15 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     let target = pp.text("target_monitor");
                     if target.trim().is_empty() {
                         warn(out, "no 'target_monitor' set: the multi-case mission combiner needs a ctl_life_* component name".into());
-                    } else if !p.components.iter().any(|x| x.name.trim().eq_ignore_ascii_case(target.trim()) && is_life(&x.kind) && x.kind != "ctl_life_mission") {
-                        err(out, format!("target_monitor '{}': no life monitor component with that name", target.trim()));
+                    } else if !p.components.iter().any(|x| {
+                        x.name.trim().eq_ignore_ascii_case(target.trim())
+                            && is_life(&x.kind)
+                            && x.kind != "ctl_life_mission"
+                    }) {
+                        err(
+                            out,
+                            format!("target_monitor '{}': no life monitor component with that name", target.trim()),
+                        );
                     }
                     let t_q = pp.text("t_meas");
                     if !t_q.trim().is_empty() {
@@ -1013,17 +1285,31 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 err(out, format!("macro temperature channel '{}': no component '{comp}'", t_q.trim()));
                             }
                             Some((comp, _)) if p.components.iter().any(|x| x.name == comp && is_life(&x.kind)) => {
-                                err(out, format!("macro temperature channel '{}': cannot measure another life monitor", t_q.trim()));
+                                err(
+                                    out,
+                                    format!(
+                                        "macro temperature channel '{}': cannot measure another life monitor",
+                                        t_q.trim()
+                                    ),
+                                );
                             }
                             Some(_) => {}
-                            None => warn(out, format!("macro temperature channel '{}' is not 'Component | channel'", t_q.trim())),
+                            None => warn(
+                                out,
+                                format!("macro temperature channel '{}' is not 'Component | channel'", t_q.trim()),
+                            ),
                         }
                     }
                 } else if mission::resolve_mission_table(p, &lut_c, &tab_n).is_none() {
                     err(out, "LUT duty histogram mode needs a valid ctl_lut1d / ctl_lut2d component ('lut_comp') or project TableAsset ('table_name')".into());
                 }
                 if !lut_c.trim().is_empty() && mission::resolve_mission_table(p, &lut_c, "").is_none() {
-                    err(out, format!("lookup table '{lut_c}' not found as a valid ctl_lut1d, ctl_lut2d, or project TableAsset"));
+                    err(
+                        out,
+                        format!(
+                            "lookup table '{lut_c}' not found as a valid ctl_lut1d, ctl_lut2d, or project TableAsset"
+                        ),
+                    );
                 }
             }
             _ => {}
@@ -1054,7 +1340,11 @@ pub fn finalize(project: &Project, case: usize, res: &mut CaseResult) -> Vec<Str
                             data[rep.offset + k] = *v;
                         }
                     }
-                    res.channels.push(ChannelMeta { comp: c.name.clone(), name: rep.hist_name.clone(), unit: rep.hist_unit.clone() });
+                    res.channels.push(ChannelMeta {
+                        comp: c.name.clone(),
+                        name: rep.hist_name.clone(),
+                        unit: rep.hist_unit.clone(),
+                    });
                     res.data.push(data);
                 }
                 let show = |n: &str| rep.get(n).map(|v| format!("{n} {}", fmt_num(v)));
@@ -1071,7 +1361,12 @@ pub fn finalize(project: &Project, case: usize, res: &mut CaseResult) -> Vec<Str
                 .iter()
                 .filter_map(|n| show(n))
                 .collect();
-                log.push(format!("life monitor {}: {}{}", c.name, parts.join(", "), if rep.note.is_empty() { String::new() } else { format!(" ({})", rep.note) }));
+                log.push(format!(
+                    "life monitor {}: {}{}",
+                    c.name,
+                    parts.join(", "),
+                    if rep.note.is_empty() { String::new() } else { format!(" ({})", rep.note) }
+                ));
             }
             Err(e) => log.push(format!("warning: life monitor {}: {e}", c.name)),
         }
@@ -1098,7 +1393,13 @@ pub fn fatigue_tool(res: &CaseResult, a: &serde_json::Value) -> Result<String, S
         "steinberg" => METHODS[4],
         o => return Err(format!("unknown method '{o}' (rainflow, dirlik, narrow_band, tovo_benasciutti, steinberg)")),
     };
-    let curve = curve_from_args(jnum(a, "sf", 900e6), jnum(a, "b", -0.09), jnum(a, "su", 0.0), jnum(a, "se", 0.0), a.get("mean_correction").and_then(|v| v.as_str()).unwrap_or("none"));
+    let curve = curve_from_args(
+        jnum(a, "sf", 900e6),
+        jnum(a, "b", -0.09),
+        jnum(a, "su", 0.0),
+        jnum(a, "se", 0.0),
+        a.get("mean_correction").and_then(|v| v.as_str()).unwrap_or("none"),
+    );
     if !(curve.sf > 0.0) || !(curve.b < 0.0) {
         return Err("Basquin needs sf > 0 and b < 0".into());
     }
@@ -1108,10 +1409,22 @@ pub fn fatigue_tool(res: &CaseResult, a: &serde_json::Value) -> Result<String, S
         nseg: jnum(a, "psd_segments", 8.0).max(0.0) as usize,
         f_min: jnum(a, "f_min", 0.0),
         f_max: jnum(a, "f_max", 0.0),
-        steinberg: spectral::Steinberg { z_allow: jnum(a, "z_allow", 1e-3), n_ref: jnum(a, "n_ref", 2e7), b: jnum(a, "steinberg_b", 6.4) },
+        steinberg: spectral::Steinberg {
+            z_allow: jnum(a, "z_allow", 1e-3),
+            n_ref: jnum(a, "n_ref", 2e7),
+            b: jnum(a, "steinberg_b", 6.4),
+        },
         fn_hz: jnum(a, "natural_frequency", 0.0),
     };
-    let r = analyze_stress_channel(res, q, jnum(a, "scale", 1.0), jnum(a, "offset", 0.0), method, &sa, jnum(a, "t_skip", 0.0))?;
+    let r = analyze_stress_channel(
+        res,
+        q,
+        jnum(a, "scale", 1.0),
+        jnum(a, "offset", 0.0),
+        method,
+        &sa,
+        jnum(a, "t_skip", 0.0),
+    )?;
     let mut s = format!("fatigue of '{q}' by {method} (case {}):\n", res.case);
     for (n, v, u) in &r.metrics {
         s += &format!("  {n}: {} {u}\n", fmt_num(*v));

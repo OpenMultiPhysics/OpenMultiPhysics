@@ -149,7 +149,12 @@ impl SimplexMesh {
     /// Builds the topology of a mesh from its vertices and cells (`dim` 2: the first three entries of
     /// every cell, 3: all four). Inverted cells are reoriented, degenerate ones are an error. All
     /// boundary facets get tag 0 ("boundary"); see [`SimplexMesh::tag_boundary`].
-    pub fn new(dim: usize, nodes: Vec<[f64; 3]>, mut cells: Vec<[u32; 4]>, region: Vec<u32>) -> Result<SimplexMesh, String> {
+    pub fn new(
+        dim: usize,
+        nodes: Vec<[f64; 3]>,
+        mut cells: Vec<[u32; 4]>,
+        region: Vec<u32>,
+    ) -> Result<SimplexMesh, String> {
         if dim != 2 && dim != 3 {
             return Err(format!("simplex mesh: dimension {dim} is not 2 or 3"));
         }
@@ -370,10 +375,14 @@ impl SimplexMesh {
     /// Defines the boundary tags: `names[tag]`, and `f(facet centroid, outward unit normal)` gives
     /// the tag of every boundary facet.
     pub fn tag_boundary(&mut self, names: Vec<String>, f: impl Fn([f64; 3], [f64; 3]) -> u32) {
-        let tags: Vec<u32> = self.bnd.iter().map(|b| {
-            let (c, n, _) = self.facet_geometry(b);
-            f(c, n)
-        }).collect();
+        let tags: Vec<u32> = self
+            .bnd
+            .iter()
+            .map(|b| {
+                let (c, n, _) = self.facet_geometry(b);
+                f(c, n)
+            })
+            .collect();
         for (b, t) in self.bnd.iter_mut().zip(tags) {
             b.tag = t;
         }
@@ -468,7 +477,9 @@ impl SimplexMesh {
     /// Total measure of the domain (area / volume, with the cell maps of a curved mesh).
     pub fn total_measure(&self) -> f64 {
         let q = super::quad::simplex(self.dim, if self.curved { 4 } else { 1 });
-        (0..self.n_cells()).map(|c| q.pts.iter().zip(&q.w).map(|(x, w)| w * self.map(c, *x).det.abs()).sum::<f64>()).sum()
+        (0..self.n_cells())
+            .map(|c| q.pts.iter().zip(&q.w).map(|(x, w)| w * self.map(c, *x).det.abs()).sum::<f64>())
+            .sum()
     }
 
     // ------------------------------------------------------------------------------- generators
@@ -563,7 +574,9 @@ impl SimplexMesh {
             [cx + r * t.cos(), cy + r * t.sin(), 0.0]
         });
         let rm = 0.5 * (r_in + r_out);
-        m.tag_boundary(vec!["inner".into(), "outer".into()], |c, _| if ((c[0] - cx).powi(2) + (c[1] - cy).powi(2)).sqrt() < rm { 0 } else { 1 });
+        m.tag_boundary(vec!["inner".into(), "outer".into()], |c, _| {
+            if ((c[0] - cx).powi(2) + (c[1] - cy).powi(2)).sqrt() < rm { 0 } else { 1 }
+        });
         Ok(m)
     }
 
@@ -653,7 +666,8 @@ impl SimplexMesh {
             }
             cells.push(c);
         }
-        let region = if fm.elem_region.len() == fm.elems.len() { fm.elem_region.clone() } else { vec![0; fm.elems.len()] };
+        let region =
+            if fm.elem_region.len() == fm.elems.len() { fm.elem_region.clone() } else { vec![0; fm.elems.len()] };
         let mut m = SimplexMesh::new(dim, nodes, cells, region)?;
         if quad {
             let loc: &[[usize; 2]] = if dim == 2 { &TRI_EDGES } else { &TET_EDGES };

@@ -15,7 +15,7 @@
 
 use num_complex::Complex64;
 
-use super::engine::{Coef, Node, GMIN};
+use super::engine::{Coef, GMIN, Node};
 use super::machines::Mech;
 use super::thermal::Heat;
 use crate::model::FnSpec;
@@ -144,11 +144,7 @@ pub fn limvds(vnew: f64, vold: f64) -> f64 {
             vn.max(-0.5)
         }
     }
-    if vold < 0.0 {
-        -pos(-vnew, -vold)
-    } else {
-        pos(vnew, vold)
-    }
+    if vold < 0.0 { -pos(-vnew, -vold) } else { pos(vnew, vold) }
 }
 
 // --------------------------------------------------------------------------- safe smooth math & AD
@@ -297,11 +293,7 @@ pub fn pn_depletion(vj: f64, cj0: f64, phi_j: f64, mj: f64, fc: f64) -> (f64, f6
     let one_m = 1.0 - mj;
     let q_at = |v: f64| -> f64 {
         let arg = (1.0 - v / phi_j).max(1e-6);
-        if one_m.abs() > 1e-6 {
-            cj0 * phi_j / one_m * (1.0 - arg.powf(one_m))
-        } else {
-            -cj0 * phi_j * arg.ln()
-        }
+        if one_m.abs() > 1e-6 { cj0 * phi_j / one_m * (1.0 - arg.powf(one_m)) } else { -cj0 * phi_j * arg.ln() }
     };
     if vj <= vfc {
         let arg = (1.0 - vj / phi_j).max(1e-6);
@@ -615,11 +607,7 @@ impl EkvmosParams {
         let vt0_base = self.vth_at_temp(tj_c);
         let mu_t = self.mu0.max(1e-6) * (tk / tref).powf(-self.k_mu);
         let i_spec_pref = 2.0 * cox * (weff / leff) * phi_t * phi_t;
-        let inv_2vsat_l = if self.vsat > 0.0 && self.vsat < 1e11 {
-            1.0 / (2.0 * self.vsat * leff)
-        } else {
-            0.0
-        };
+        let inv_2vsat_l = if self.vsat > 0.0 && self.vsat < 1e11 { 1.0 / (2.0 * self.vsat * leff) } else { 0.0 };
         let mult = self.mult.max(1e-9);
         let is_b = if self.is_bulk > 0.0 {
             shockley_is_temp(self.is_bulk * mult, tj_c, self.t_nom, self.n_bulk, self.eg_bulk, self.xti_bulk)
@@ -782,12 +770,7 @@ impl EkvmosParams {
             let ds = 0.02;
             let p_sum = vds.add(vdsat);
             let p_dif = vds.sub(vdsat);
-            let v_clamp = p_sum
-                .mul(p_sum)
-                .add_c(ds * ds)
-                .sqrt()
-                .sub(p_dif.mul(p_dif).add_c(ds * ds).sqrt())
-                .scale(0.5);
+            let v_clamp = p_sum.mul(p_sum).add_c(ds * ds).sqrt().sub(p_dif.mul(p_dif).add_c(ds * ds).sqrt()).scale(0.5);
             let v_clamp_abs = v_clamp.smooth_abs(dv);
             let r_vc = v_clamp.mul(v_clamp).add_c(dv * dv).sqrt();
             let vs_e = vs_min.add(r_vc.sub(v_clamp).scale(0.5));
@@ -816,12 +799,7 @@ impl EkvmosParams {
         let qf2 = qf.mul(qf);
         let qr2 = qr.mul(qr);
         let qfr = qf.mul(qr);
-        let qi_bar = qf2
-            .add(qfr)
-            .add(qr2)
-            .scale(2.0 / 3.0)
-            .add(qf.add(qr).scale(0.5))
-            .div(sq);
+        let qi_bar = qf2.add(qfr).add(qr2).scale(2.0 / 3.0).add(qf.add(qr).scale(0.5)).div(sq);
         let deg3 = qf2
             .mul(qf)
             .scale(2.0)
@@ -829,11 +807,7 @@ impl EkvmosParams {
             .add(qf.mul(qr2).scale(6.0))
             .add(qr2.mul(qr).scale(3.0))
             .scale(2.0 / 15.0);
-        let deg2 = qf2
-            .scale(5.0)
-            .add(qfr.scale(10.0))
-            .add(qr2.scale(9.0))
-            .scale(1.0 / 12.0);
+        let deg2 = qf2.scale(5.0).add(qfr.scale(10.0)).add(qr2.scale(9.0)).scale(1.0 / 12.0);
         let deg1 = qf.add(qr.scale(2.0)).scale(1.0 / 6.0);
         let qd_bar = deg3.add(deg2).add(deg1).div(sq.mul(sq));
         let qs_bar = qi_bar.sub(qd_bar);
@@ -843,11 +817,8 @@ impl EkvmosParams {
         let q_d_int = pref.mul(qd_bar);
         let q_s_int = pref.mul(qs_bar);
         let n_m1_over_n = Dual3::c(1.0).sub(Dual3::c(1.0).div(n_slope));
-        let q_b_int = n_m1_over_n
-            .mul(q_i_int)
-            .scale(-1.0)
-            .sub(r_pinch.scale(cox_tot * gamma))
-            .add(vgp_neg.scale(cox_tot));
+        let q_b_int =
+            n_m1_over_n.mul(q_i_int).scale(-1.0).sub(r_pinch.scale(cox_tot * gamma)).add(vgp_neg.scale(cox_tot));
         let q_g_int = q_i_int.add(q_b_int).scale(-1.0);
 
         // Extrinsic overlap charges (conserved pairwise across G-S, G-D, G-B).
@@ -887,12 +858,7 @@ impl EkvmosParams {
         let i_bs_phys = p * i_bs_int;
         let i_bd_phys = p * i_bd_int;
 
-        let i_dc = [
-            ids_phys - i_bd_phys,
-            0.0,
-            -ids_phys - i_bs_phys,
-            i_bs_phys + i_bd_phys,
-        ];
+        let i_dc = [ids_phys - i_bd_phys, 0.0, -ids_phys - i_bs_phys, i_bs_phys + i_bd_phys];
 
         let g_chan_d = ids_int.grad4();
         let mut g_mat = [[0.0; 4]; 4];
@@ -919,12 +885,7 @@ impl EkvmosParams {
         // Still guard exact sum to zero:
         let q = [q_d_phys, q_g_phys, q_s_phys, q_b_phys];
 
-        let mut cap = [
-            qd_tot_int.grad4(),
-            qg_tot_int.grad4(),
-            qs_tot_int.grad4(),
-            qb_tot_int.grad4(),
-        ];
+        let mut cap = [qd_tot_int.grad4(), qg_tot_int.grad4(), qs_tot_int.grad4(), qb_tot_int.grad4()];
         // Add junction depletion capacitances c_jbs (B-S) and c_jbd (B-D):
         cap[3][3] += c_jbs + c_jbd;
         cap[3][2] -= c_jbs;
@@ -934,9 +895,8 @@ impl EkvmosParams {
         cap[0][3] -= c_jbd;
         cap[0][0] += c_jbd;
 
-        let p_diss = ((vd - vs) * ids_phys).max(0.0)
-            + ((vb - vs) * i_bs_phys).max(0.0)
-            + ((vb - vd) * i_bd_phys).max(0.0);
+        let p_diss =
+            ((vd - vs) * ids_phys).max(0.0) + ((vb - vs) * i_bs_phys).max(0.0) + ((vb - vd) * i_bd_phys).max(0.0);
 
         EkvmosEval {
             ids: ids_phys,
@@ -1318,12 +1278,7 @@ impl BjtParams {
 
     /// Generic small-signal PNP (2N3906 class).
     pub fn small_signal_pnp() -> Self {
-        Self {
-            is_pnp: true,
-            bf: 120.0,
-            vaf: 80.0,
-            ..Self::small_signal_npn()
-        }
+        Self { is_pnp: true, bf: 120.0, vaf: 80.0, ..Self::small_signal_npn() }
     }
 
     pub fn preset(name: &str) -> Option<Self> {
@@ -1410,11 +1365,7 @@ impl BjtParams {
         let mut g_mat = [
             [-dic_dvbc, dic_dvbe + dic_dvbc, -dic_dvbe],
             [-dib_dvbc, dib_dvbe + dib_dvbc, -dib_dvbe],
-            [
-                dic_dvbc + dib_dvbc,
-                -(dic_dvbe + dic_dvbc + dib_dvbe + dib_dvbc),
-                dic_dvbe + dib_dvbe,
-            ],
+            [dic_dvbc + dib_dvbc, -(dic_dvbe + dic_dvbc + dib_dvbe + dib_dvbc), dic_dvbe + dib_dvbe],
         ];
         // Add tiny GMIN shunts to ensure non-singularity when completely cut off.
         g_mat[0][0] += GMIN;
@@ -1432,11 +1383,7 @@ impl BjtParams {
 
         // Physical charges on [c', b', e']:
         let q = [-p * q_bc_int, p * (q_be_int + q_bc_int), -p * q_be_int];
-        let cap = [
-            [c_bc, -c_bc, 0.0],
-            [-c_bc, c_be + c_bc, -c_be],
-            [0.0, -c_be, c_be],
-        ];
+        let cap = [[c_bc, -c_bc, 0.0], [-c_bc, c_be + c_bc, -c_be], [0.0, -c_be, c_be]];
 
         let ic = p * ic_int;
         let ib = p * ib_int;
@@ -1541,23 +1488,19 @@ impl BjtParams {
 
 #[inline]
 fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     if det.abs() < 1e-30 {
         return None;
     }
     let inv = 1.0 / det;
-    let x0 = (b[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (b[1] * a[2][2] - a[1][2] * b[2])
+    let x0 = (b[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (b[1] * a[2][2] - a[1][2] * b[2])
         + a[0][2] * (b[1] * a[2][1] - a[1][1] * b[2]))
         * inv;
-    let x1 = (a[0][0] * (b[1] * a[2][2] - a[1][2] * b[2])
-        - b[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+    let x1 = (a[0][0] * (b[1] * a[2][2] - a[1][2] * b[2]) - b[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * b[2] - b[1] * a[2][0]))
         * inv;
-    let x2 = (a[0][0] * (a[1][1] * b[2] - b[1] * a[2][1])
-        - a[0][1] * (a[1][0] * b[2] - b[1] * a[2][0])
+    let x2 = (a[0][0] * (a[1][1] * b[2] - b[1] * a[2][1]) - a[0][1] * (a[1][0] * b[2] - b[1] * a[2][0])
         + b[0] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
         * inv;
     Some([x0, x1, x2])
@@ -1969,11 +1912,7 @@ impl ShockleyState {
 
     pub fn ac_admittance(&self, omega: f64) -> Complex64 {
         let y_j = Complex64::new(self.g_j, omega * self.c_d);
-        if self.params.rs <= 0.0 {
-            y_j
-        } else {
-            y_j / (Complex64::new(1.0, 0.0) + self.params.rs * y_j)
-        }
+        if self.params.rs <= 0.0 { y_j } else { y_j / (Complex64::new(1.0, 0.0) + self.params.rs * y_j) }
     }
 
     pub fn refresh_derivs(&mut self, v_ak: f64, cf_be: Coef) {
@@ -2171,11 +2110,7 @@ impl BhCurve {
     pub fn from_bh_table(bh_pts: &[[f64; 2]]) -> Result<Self, String> {
         let hb_pts: Vec<[f64; 2]> = bh_pts.iter().map(|p| [p[1], p[0]]).collect();
         let has_neg = hb_pts.iter().any(|p| p[0] < 0.0);
-        let sp = if has_neg {
-            PchipSpline::new(&hb_pts, 1e-9)?
-        } else {
-            PchipSpline::new_odd(&hb_pts, 1e-9)?
-        };
+        let sp = if has_neg { PchipSpline::new(&hb_pts, 1e-9)? } else { PchipSpline::new_odd(&hb_pts, 1e-9)? };
         Ok(BhCurve::PchipBH(sp))
     }
 
@@ -2249,23 +2184,11 @@ impl BhCurve {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SatIndModel {
     /// Core B-H curve + geometry: `H_core(B) l_c + (k_stack A_c g / (μ_0 A_g)) B = N i`, `ψ = N k_stack A_c B`.
-    CoreBH {
-        bh: BhCurve,
-        n_turns: f64,
-        a_c: f64,
-        l_c: f64,
-        gap: f64,
-        k_stack: f64,
-    },
+    CoreBH { bh: BhCurve, n_turns: f64, a_c: f64, l_c: f64, gap: f64, k_stack: f64 },
     /// Monotone PCHIP `ψ(i)` curve with asymptotic linear inductance `L_∞`.
     PsiTable(PchipSpline),
     /// Smooth inductance curve `L_diff(i) = L_∞ + (L_0 - L_∞) / (1 + (i / i_sat)^(2n))`.
-    SmoothL {
-        l0: f64,
-        l_inf: f64,
-        i_sat: f64,
-        n: f64,
-    },
+    SmoothL { l0: f64, l_inf: f64, i_sat: f64, n: f64 },
 }
 
 /// Core loss Steinmetz/eddy post-processing parameters (`p_fe = k_i V_c |dB/dt|^α (ΔB)^(β-α) + k_e V_c (dB/dt)²`).
@@ -2312,11 +2235,7 @@ impl SatInductorParams {
                 let c_gap = ks * g / MU0;
                 // Solve H_core(B) * lc + (ks * g / mu0) * B = N * i
                 let target = n * i;
-                let mut b = if c_gap > 0.0 {
-                    (target / (c_gap + lc / (1000.0 * MU0))).clamp(-3.0, 3.0)
-                } else {
-                    0.0
-                };
+                let mut b = if c_gap > 0.0 { (target / (c_gap + lc / (1000.0 * MU0))).clamp(-3.0, 3.0) } else { 0.0 };
                 for _ in 0..40 {
                     let (h, dh) = bh.h_of_b(b);
                     let f = h * lc + c_gap * b - target;
@@ -2349,16 +2268,40 @@ impl SatInductorParams {
                 } else {
                     // 16-point Gauss-Legendre on [0, atan(i / isat)] with ξ = isat · tan(θ):
                     const GL16_X: [f64; 16] = [
-                        -0.9894009349916499, -0.9445750230732326, -0.8656312023878317, -0.7554044083550030,
-                        -0.6178762444026437, -0.4580167776572274, -0.2816035507792589, -0.0950125098376374,
-                         0.0950125098376374,  0.2816035507792589,  0.4580167776572274,  0.6178762444026437,
-                         0.7554044083550030,  0.8656312023878317,  0.9445750230732326,  0.9894009349916499,
+                        -0.9894009349916499,
+                        -0.9445750230732326,
+                        -0.8656312023878317,
+                        -0.7554044083550030,
+                        -0.6178762444026437,
+                        -0.4580167776572274,
+                        -0.2816035507792589,
+                        -0.0950125098376374,
+                        0.0950125098376374,
+                        0.2816035507792589,
+                        0.4580167776572274,
+                        0.6178762444026437,
+                        0.7554044083550030,
+                        0.8656312023878317,
+                        0.9445750230732326,
+                        0.9894009349916499,
                     ];
                     const GL16_W: [f64; 16] = [
-                        0.0271524594117541, 0.0622535239386479, 0.0951585116824928, 0.1246289712555339,
-                        0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
-                        0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
-                        0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541,
+                        0.0271524594117541,
+                        0.0622535239386479,
+                        0.0951585116824928,
+                        0.1246289712555339,
+                        0.1495959888165767,
+                        0.1691565193950025,
+                        0.1826034150449236,
+                        0.1894506104550685,
+                        0.1894506104550685,
+                        0.1826034150449236,
+                        0.1691565193950025,
+                        0.1495959888165767,
+                        0.1246289712555339,
+                        0.0951585116824928,
+                        0.0622535239386479,
+                        0.0271524594117541,
                     ];
                     let th_max = u_abs.atan();
                     let half = 0.5 * th_max;
@@ -2380,16 +2323,40 @@ impl SatInductorParams {
     pub fn stored_energy(&self, i: f64) -> f64 {
         let (psi_i, _, _) = self.eval_psi_ld(i);
         const GL16_X: [f64; 16] = [
-            -0.9894009349916499, -0.9445750230732326, -0.8656312023878317, -0.7554044083550030,
-            -0.6178762444026437, -0.4580167776572274, -0.2816035507792589, -0.0950125098376374,
-             0.0950125098376374,  0.2816035507792589,  0.4580167776572274,  0.6178762444026437,
-             0.7554044083550030,  0.8656312023878317,  0.9445750230732326,  0.9894009349916499,
+            -0.9894009349916499,
+            -0.9445750230732326,
+            -0.8656312023878317,
+            -0.7554044083550030,
+            -0.6178762444026437,
+            -0.4580167776572274,
+            -0.2816035507792589,
+            -0.0950125098376374,
+            0.0950125098376374,
+            0.2816035507792589,
+            0.4580167776572274,
+            0.6178762444026437,
+            0.7554044083550030,
+            0.8656312023878317,
+            0.9445750230732326,
+            0.9894009349916499,
         ];
         const GL16_W: [f64; 16] = [
-            0.0271524594117541, 0.0622535239386479, 0.0951585116824928, 0.1246289712555339,
-            0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
-            0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
-            0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541,
+            0.0271524594117541,
+            0.0622535239386479,
+            0.0951585116824928,
+            0.1246289712555339,
+            0.1495959888165767,
+            0.1691565193950025,
+            0.1826034150449236,
+            0.1894506104550685,
+            0.1894506104550685,
+            0.1826034150449236,
+            0.1691565193950025,
+            0.1495959888165767,
+            0.1246289712555339,
+            0.0951585116824928,
+            0.0622535239386479,
+            0.0271524594117541,
         ];
         let half = 0.5 * i;
         let mut w_co = 0.0;
@@ -2638,11 +2605,8 @@ impl Lut2d {
 
     /// Evaluates `(f(i, x), ∂f/∂i, ∂f/∂x)`.
     pub fn eval(&self, i_raw: f64, x: f64) -> (f64, f64, f64) {
-        let (sgn, i) = if self.odd_in_i && i_raw < 0.0 && self.i_grid[0] >= 0.0 {
-            (-1.0, -i_raw)
-        } else {
-            (1.0, i_raw)
-        };
+        let (sgn, i) =
+            if self.odd_in_i && i_raw < 0.0 && self.i_grid[0] >= 0.0 { (-1.0, -i_raw) } else { (1.0, i_raw) };
         let ni = self.i_grid.len();
         let nx = self.x_grid.len();
 
@@ -2698,16 +2662,40 @@ impl Lut2d {
     /// Exact co-energy x-derivative `F_em = ∂/∂x ∫_0^i ψ(ξ, x) dξ` via 16-pt Gauss-Legendre along `i`.
     pub fn coenergy_force(&self, i: f64, x: f64) -> f64 {
         const GL16_X: [f64; 16] = [
-            -0.9894009349916499, -0.9445750230732326, -0.8656312023878317, -0.7554044083550030,
-            -0.6178762444026437, -0.4580167776572274, -0.2816035507792589, -0.0950125098376374,
-             0.0950125098376374,  0.2816035507792589,  0.4580167776572274,  0.6178762444026437,
-             0.7554044083550030,  0.8656312023878317,  0.9445750230732326,  0.9894009349916499,
+            -0.9894009349916499,
+            -0.9445750230732326,
+            -0.8656312023878317,
+            -0.7554044083550030,
+            -0.6178762444026437,
+            -0.4580167776572274,
+            -0.2816035507792589,
+            -0.0950125098376374,
+            0.0950125098376374,
+            0.2816035507792589,
+            0.4580167776572274,
+            0.6178762444026437,
+            0.7554044083550030,
+            0.8656312023878317,
+            0.9445750230732326,
+            0.9894009349916499,
         ];
         const GL16_W: [f64; 16] = [
-            0.0271524594117541, 0.0622535239386479, 0.0951585116824928, 0.1246289712555339,
-            0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
-            0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
-            0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541,
+            0.0271524594117541,
+            0.0622535239386479,
+            0.0951585116824928,
+            0.1246289712555339,
+            0.1495959888165767,
+            0.1691565193950025,
+            0.1826034150449236,
+            0.1894506104550685,
+            0.1894506104550685,
+            0.1826034150449236,
+            0.1691565193950025,
+            0.1495959888165767,
+            0.1246289712555339,
+            0.0951585116824928,
+            0.0622535239386479,
+            0.0271524594117541,
         ];
         let half = 0.5 * i;
         let mut f_em = 0.0;
@@ -2742,10 +2730,7 @@ pub enum SolenoidMag {
         l_leak: f64,
     },
     /// 2D LUT `ψ(i, x)` and optional explicit `F(i, x)` (otherwise computed via exact co-energy `∂W'/∂x`).
-    Lut {
-        psi: Lut2d,
-        force: Option<Lut2d>,
-    },
+    Lut { psi: Lut2d, force: Option<Lut2d> },
 }
 
 /// Parameters for `el_solenoid` (electrical + magnetic + internal plunger ODE).
@@ -2828,11 +2813,7 @@ impl SolenoidParams {
                 let ks = k_stack.clamp(0.05, 1.0);
                 let gap = (g0 + gap_sign * x).max(g_min.max(1e-7));
                 let r_ext = gap / (MU0 * ag) + r_leak.max(0.0);
-                let drext_dx = if g0 + gap_sign * x > g_min.max(1e-7) {
-                    gap_sign / (MU0 * ag)
-                } else {
-                    0.0
-                };
+                let drext_dx = if g0 + gap_sign * x > g_min.max(1e-7) { gap_sign / (MU0 * ag) } else { 0.0 };
                 // Solve H_core(B) * lc + ks * ac * r_ext * B = N * i
                 let target = n * i;
                 let c_ext = ks * ac * r_ext;
@@ -2896,16 +2877,40 @@ impl SolenoidParams {
     /// Magnetic coenergy `W'(i, x) = ∫_0^i ψ(ξ, x) dξ` [J].
     pub fn coenergy(&self, i: f64, x: f64) -> f64 {
         const GL16_X: [f64; 16] = [
-            -0.9894009349916499, -0.9445750230732326, -0.8656312023878317, -0.7554044083550030,
-            -0.6178762444026437, -0.4580167776572274, -0.2816035507792589, -0.0950125098376374,
-             0.0950125098376374,  0.2816035507792589,  0.4580167776572274,  0.6178762444026437,
-             0.7554044083550030,  0.8656312023878317,  0.9445750230732326,  0.9894009349916499,
+            -0.9894009349916499,
+            -0.9445750230732326,
+            -0.8656312023878317,
+            -0.7554044083550030,
+            -0.6178762444026437,
+            -0.4580167776572274,
+            -0.2816035507792589,
+            -0.0950125098376374,
+            0.0950125098376374,
+            0.2816035507792589,
+            0.4580167776572274,
+            0.6178762444026437,
+            0.7554044083550030,
+            0.8656312023878317,
+            0.9445750230732326,
+            0.9894009349916499,
         ];
         const GL16_W: [f64; 16] = [
-            0.0271524594117541, 0.0622535239386479, 0.0951585116824928, 0.1246289712555339,
-            0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
-            0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
-            0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541,
+            0.0271524594117541,
+            0.0622535239386479,
+            0.0951585116824928,
+            0.1246289712555339,
+            0.1495959888165767,
+            0.1691565193950025,
+            0.1826034150449236,
+            0.1894506104550685,
+            0.1894506104550685,
+            0.1826034150449236,
+            0.1691565193950025,
+            0.1495959888165767,
+            0.1246289712555339,
+            0.0951585116824928,
+            0.0622535239386479,
+            0.0271524594117541,
         ];
         let half = 0.5 * i;
         let mut w_co = 0.0;
@@ -3014,14 +3019,7 @@ impl SolenoidState {
     ///   R(x) = m·a(x) − (F_em + F_spring_stop(x, v(x)) + F_ext(t1)) = 0
     /// Solved with safeguarded bracketed Newton. When `freeze_fem` is `Some(f)`, holds `F_em = f`
     /// (used for stage prediction in `prepare`); when `None`, evaluates `F_em(i_cur, x)` implicitly.
-    fn solve_mech_step(
-        &self,
-        t0: f64,
-        t1: f64,
-        cf: Coef,
-        i_cur: f64,
-        freeze_fem: Option<f64>,
-    ) -> (f64, f64, f64) {
+    fn solve_mech_step(&self, t0: f64, t1: f64, cf: Coef, i_cur: f64, freeze_fem: Option<f64>) -> (f64, f64, f64) {
         let (x0, v0) = (self.mech.theta, self.mech.omega);
         let f_em0 = self.f_em0;
         if !(cf.a0 > 0.0 && cf.a0.is_finite()) {
@@ -3052,11 +3050,7 @@ impl SolenoidState {
             } else {
                 let dx = 1e-7 * (1.0 + x.abs());
                 let dfe_dx = (self.params.eval(i_cur, x + dx).f_em - fe) / dx;
-                if dfe_dx.is_finite() {
-                    (j_lin - dfe_dx).max(0.25 * j_lin)
-                } else {
-                    j_lin
-                }
+                if dfe_dx.is_finite() { (j_lin - dfe_dx).max(0.25 * j_lin) } else { j_lin }
             };
             (r, jac, v, fe)
         };
@@ -3181,11 +3175,8 @@ impl SolenoidState {
             self.vm = v0;
             self.mech.advance(t1, h, f_mean, None);
         } else {
-            let (x1, v1, fe1) = if h > 0.0 {
-                self.solve_mech_step(t1 - h, t1, cf, i_cur, None)
-            } else {
-                (x0, v0, f_em0)
-            };
+            let (x1, v1, fe1) =
+                if h > 0.0 { self.solve_mech_step(t1 - h, t1, cf, i_cur, None) } else { (x0, v0, f_em0) };
             f_em1 = fe1;
             self.xm = x0;
             self.vm = v0;

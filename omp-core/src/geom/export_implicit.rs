@@ -17,9 +17,7 @@
 
 use super::implicit::{Implicit2D, Implicit3D};
 use crate::fe::geom::{V2, V3};
-use crate::gltf_export::{
-    Colormap, GlbMaterial, GlbMesh, GlbScene, sample_colormap_linear, srgb_to_linear, write_glb,
-};
+use crate::gltf_export::{Colormap, GlbMaterial, GlbMesh, GlbScene, sample_colormap_linear, srgb_to_linear, write_glb};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
@@ -86,11 +84,7 @@ fn cut_edge_2d(
     let fa = gf[key.0 as usize];
     let fb = gf[key.1 as usize];
     let denom = fa - fb;
-    let t = if denom.abs() > 1e-30 {
-        (fa / denom).clamp(1e-5, 1.0 - 1e-5)
-    } else {
-        0.5
-    };
+    let t = if denom.abs() > 1e-30 { (fa / denom).clamp(1e-5, 1.0 - 1e-5) } else { 0.5 };
     let p = [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])];
     let id = verts.len() as u32;
     verts.push(p);
@@ -267,10 +261,8 @@ pub fn extract_contours_2d(
     let mut contours = Vec::new();
 
     // Open polylines (clipped at bbox boundary)
-    let mut starts: Vec<u32> = has_pred
-        .iter()
-        .filter_map(|(&v, &pred)| (!pred && next_of.contains_key(&v)).then_some(v))
-        .collect();
+    let mut starts: Vec<u32> =
+        has_pred.iter().filter_map(|(&v, &pred)| (!pred && next_of.contains_key(&v)).then_some(v)).collect();
     starts.sort_unstable();
 
     for start in starts {
@@ -285,18 +277,12 @@ pub fn extract_contours_2d(
             match next_of.get(&cur) {
                 Some(&nxt) if !visited[nxt as usize] => cur = nxt,
                 Some(&nxt) if nxt == start => {
-                    contours.push(Contour2D {
-                        points: pts,
-                        closed: true,
-                    });
+                    contours.push(Contour2D { points: pts, closed: true });
                     break;
                 }
                 _ => {
                     if pts.len() >= 2 {
-                        contours.push(Contour2D {
-                            points: pts,
-                            closed: false,
-                        });
+                        contours.push(Contour2D { points: pts, closed: false });
                     }
                     break;
                 }
@@ -327,15 +313,9 @@ pub fn extract_contours_2d(
             }
         }
         if pts.len() >= 3 && closed {
-            contours.push(Contour2D {
-                points: pts,
-                closed: true,
-            });
+            contours.push(Contour2D { points: pts, closed: true });
         } else if pts.len() >= 2 {
-            contours.push(Contour2D {
-                points: pts,
-                closed: false,
-            });
+            contours.push(Contour2D { points: pts, closed: false });
         }
     }
 
@@ -413,16 +393,8 @@ pub fn smooth_contour_taubin_pinned(
                 let cur = contour.points[i];
                 let next = contour.points[(i + 1) % n];
                 let avg = [0.5 * (prev[0] + next[0]), 0.5 * (prev[1] + next[1])];
-                let nx = if pin_x[i] {
-                    cur[0]
-                } else {
-                    (cur[0] + w * (avg[0] - cur[0])).clamp(xmin, xmax)
-                };
-                let ny = if pin_y[i] {
-                    cur[1]
-                } else {
-                    (cur[1] + w * (avg[1] - cur[1])).clamp(ymin, ymax)
-                };
+                let nx = if pin_x[i] { cur[0] } else { (cur[0] + w * (avg[0] - cur[0])).clamp(xmin, xmax) };
+                let ny = if pin_y[i] { cur[1] } else { (cur[1] + w * (avg[1] - cur[1])).clamp(ymin, ymax) };
                 buf[i] = [nx, ny];
             }
             contour.points.copy_from_slice(&buf);
@@ -437,11 +409,7 @@ fn point_seg_dist2_2d(p: V2, a: V2, b: V2) -> f64 {
     let apx = p[0] - a[0];
     let apy = p[1] - a[1];
     let l2 = abx * abx + aby * aby;
-    let t = if l2 > 1e-30 {
-        ((apx * abx + apy * aby) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if l2 > 1e-30 { ((apx * abx + apy * aby) / l2).clamp(0.0, 1.0) } else { 0.0 };
     let dx = apx - t * abx;
     let dy = apy - t * aby;
     dx * dx + dy * dy
@@ -477,10 +445,7 @@ fn rdp_open_indices(pts: &[V2], eps2: f64) -> Vec<usize> {
             stack.push((best_i, e));
         }
     }
-    keep.into_iter()
-        .enumerate()
-        .filter_map(|(i, k)| k.then_some(i))
-        .collect()
+    keep.into_iter().enumerate().filter_map(|(i, k)| k.then_some(i)).collect()
 }
 
 /// Simplifies an open or closed 2D contour using the Ramer–Douglas–Peucker algorithm
@@ -495,10 +460,7 @@ pub fn simplify_contour_rdp(contour: &Contour2D, eps: f64) -> Contour2D {
     }
     if !contour.closed {
         let idxs = rdp_open_indices(&contour.points, eps * eps);
-        return Contour2D {
-            points: idxs.into_iter().map(|i| contour.points[i]).collect(),
-            closed: false,
-        };
+        return Contour2D { points: idxs.into_iter().map(|i| contour.points[i]).collect(), closed: false };
     }
 
     // Deduplicate trailing wrap-around vertex if present.
@@ -514,17 +476,10 @@ pub fn simplify_contour_rdp(contour: &Contour2D, eps: f64) -> Contour2D {
     }
     let n = pts.len();
     if n <= 4 {
-        return Contour2D {
-            points: pts,
-            closed: true,
-        };
+        return Contour2D { points: pts, closed: true };
     }
 
-    let orig_area = Contour2D {
-        points: pts.clone(),
-        closed: true,
-    }
-    .signed_area();
+    let orig_area = Contour2D { points: pts.clone(), closed: true }.signed_area();
 
     // Find approximately diametral pair (i0, i1) on the closed loop.
     let mut cx = 0.0;
@@ -554,10 +509,7 @@ pub fn simplify_contour_rdp(contour: &Contour2D, eps: f64) -> Contour2D {
         }
     }
     if i1 == i0 {
-        return Contour2D {
-            points: pts,
-            closed: true,
-        };
+        return Contour2D { points: pts, closed: true };
     }
 
     // Build two open chains: i0 -> ... -> i1 and i1 -> ... -> i0.
@@ -594,10 +546,7 @@ pub fn simplify_contour_rdp(contour: &Contour2D, eps: f64) -> Contour2D {
             out.push(chain_b[idx]);
         }
         if out.len() >= 4 {
-            let cand = Contour2D {
-                points: out,
-                closed: true,
-            };
+            let cand = Contour2D { points: out, closed: true };
             let new_area = cand.signed_area();
             if orig_area.abs() <= 1e-18 || new_area * orig_area > 0.0 {
                 return cand;
@@ -606,10 +555,7 @@ pub fn simplify_contour_rdp(contour: &Contour2D, eps: f64) -> Contour2D {
         cur_eps *= 0.5;
     }
 
-    Contour2D {
-        points: pts,
-        closed: true,
-    }
+    Contour2D { points: pts, closed: true }
 }
 
 // ============================================================================
@@ -623,11 +569,7 @@ pub fn export_dxf_2d(contours: &[Contour2D], layer: &str) -> String {
 
 /// Exports multiple named DXF layers with coordinate scaling (`scale = 1000.0, insunits = 4` for mm;
 /// `scale = 1.0, insunits = 6` for meters).
-pub fn export_dxf_multi_2d(
-    layers: &[(&str, &[Contour2D])],
-    scale: f64,
-    insunits: u16,
-) -> String {
+pub fn export_dxf_multi_2d(layers: &[(&str, &[Contour2D])], scale: f64, insunits: u16) -> String {
     let mut out = String::with_capacity(4096);
     let _ = writeln!(out, "0\nSECTION\n2\nHEADER");
     let _ = writeln!(out, "9\n$ACADVER\n1\nAC1015");
@@ -669,8 +611,7 @@ pub fn export_svg_2d(contours: &[Contour2D], width_px: f64, stroke_width: f64) -
         }
     }
     if !lo[0].is_finite() {
-        return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"></svg>\n"
-            .to_string();
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"></svg>\n".to_string();
     }
     let sx = (hi[0] - lo[0]).max(1e-9);
     let sy = (hi[1] - lo[1]).max(1e-9);
@@ -752,11 +693,7 @@ fn sub3(a: V3, b: V3) -> V3 {
 
 #[inline]
 fn cross3(a: V3, b: V3) -> V3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -814,9 +751,7 @@ impl SurfaceMesh3D {
                 }
             }
         }
-        directed
-            .keys()
-            .all(|&(u, v)| directed.get(&(v, u)).copied() == Some(1))
+        directed.keys().all(|&(u, v)| directed.get(&(v, u)).copied() == Some(1))
     }
 }
 
@@ -850,13 +785,7 @@ impl SdfGrid3D {
     ///
     /// Uses `rayon` parallelism over X-slices when not already executing inside a rayon worker
     /// thread (`rayon::current_thread_index().is_none()`) and the grid has at least 4096 nodes.
-    pub fn sample(
-        sdf: &Implicit3D,
-        bbox: [V3; 2],
-        nx: usize,
-        ny: usize,
-        nz: usize,
-    ) -> Self {
+    pub fn sample(sdf: &Implicit3D, bbox: [V3; 2], nx: usize, ny: usize, nz: usize) -> Self {
         let nx = nx.max(3);
         let ny = ny.max(3);
         let nz = nz.max(3);
@@ -881,43 +810,20 @@ impl SdfGrid3D {
 
         if rayon::current_thread_index().is_none() && total >= 4096 {
             use rayon::prelude::*;
-            phi.par_chunks_exact_mut(stride_i)
-                .enumerate()
-                .for_each(|(i, slice)| fill_slice(i, slice));
+            phi.par_chunks_exact_mut(stride_i).enumerate().for_each(|(i, slice)| fill_slice(i, slice));
         } else {
             for (i, slice) in phi.chunks_exact_mut(stride_i).enumerate() {
                 fill_slice(i, slice);
             }
         }
 
-        Self {
-            bbox,
-            nx,
-            ny,
-            nz,
-            dx,
-            dy,
-            dz,
-            phi,
-        }
+        Self { bbox, nx, ny, nz, dx, dy, dz, phi }
     }
 
     /// Convenience constructor taking cell counts `(cells_x, cells_y, cells_z)` (`>= 2`),
     /// sampling `(cells_x + 1) x (cells_y + 1) x (cells_z + 1)` grid vertices.
-    pub fn sample_cells(
-        sdf: &Implicit3D,
-        bbox: [V3; 2],
-        cells_x: usize,
-        cells_y: usize,
-        cells_z: usize,
-    ) -> Self {
-        Self::sample(
-            sdf,
-            bbox,
-            cells_x.max(2) + 1,
-            cells_y.max(2) + 1,
-            cells_z.max(2) + 1,
-        )
+    pub fn sample_cells(sdf: &Implicit3D, bbox: [V3; 2], cells_x: usize, cells_y: usize, cells_z: usize) -> Self {
+        Self::sample(sdf, bbox, cells_x.max(2) + 1, cells_y.max(2) + 1, cells_z.max(2) + 1)
     }
 
     /// Flat index for node `(i, j, k)`.
@@ -1041,16 +947,8 @@ fn cut_edge_3d_grid(
     let fa = gf[key.0 as usize];
     let fb = gf[key.1 as usize];
     let denom = fa - fb;
-    let t = if denom.abs() > 1e-30 {
-        (fa / denom).clamp(1e-5, 1.0 - 1e-5)
-    } else {
-        0.5
-    };
-    let p = [
-        pa[0] + t * (pb[0] - pa[0]),
-        pa[1] + t * (pb[1] - pa[1]),
-        pa[2] + t * (pb[2] - pa[2]),
-    ];
+    let t = if denom.abs() > 1e-30 { (fa / denom).clamp(1e-5, 1.0 - 1e-5) } else { 0.5 };
+    let p = [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])];
     let id = verts.len() as u32;
     verts.push(p);
     edge_map.insert(key, id);
@@ -1104,11 +1002,7 @@ pub fn extract_surface_3d_from_grid(
         let pb = verts[b as usize];
         let pc = verts[c as usize];
         let n = cross3(sub3(pb, pa), sub3(pc, pa));
-        let cen = [
-            (pa[0] + pb[0] + pc[0]) / 3.0,
-            (pa[1] + pb[1] + pc[1]) / 3.0,
-            (pa[2] + pb[2] + pc[2]) / 3.0,
-        ];
+        let cen = [(pa[0] + pb[0] + pc[0]) / 3.0, (pa[1] + pb[1] + pc[1]) / 3.0, (pa[2] + pb[2] + pc[2]) / 3.0];
         if dot3(n, sub3(out_ref, cen)) >= 0.0 {
             tris.push([a, b, c]);
         } else {
@@ -1117,14 +1011,7 @@ pub fn extract_surface_3d_from_grid(
     };
 
     // Kuhn 6-tetrahedron decomposition of the unit cube along body diagonal (0,0,0) -> (1,1,1)
-    let perms = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
+    let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
     for i in 0..cells_x {
         for j in 0..cells_y {
             for k in 0..cells_z {
@@ -1248,11 +1135,7 @@ pub fn extract_surface_3d_from_grid(
             }
             let mut committed = false;
             for alpha in [1.0, 0.5, 0.25] {
-                let cand = [
-                    orig[0] + alpha * dv[0],
-                    orig[1] + alpha * dv[1],
-                    orig[2] + alpha * dv[2],
-                ];
+                let cand = [orig[0] + alpha * dv[0], orig[1] + alpha * dv[1], orig[2] + alpha * dv[2]];
                 verts[vi] = cand;
                 let mut ok = true;
                 for &ti in &v_tris[vi] {
@@ -1292,19 +1175,11 @@ pub fn extract_surface_3d_from_grid(
             let c = verts[t[2] as usize];
             let n = cross3(sub3(b, a), sub3(c, a));
             let l = norm3(n);
-            if l > 1e-30 {
-                [n[0] / l, n[1] / l, n[2] / l]
-            } else {
-                [0.0, 0.0, 1.0]
-            }
+            if l > 1e-30 { [n[0] / l, n[1] / l, n[2] / l] } else { [0.0, 0.0, 1.0] }
         })
         .collect();
 
-    SurfaceMesh3D {
-        verts,
-        tris,
-        normals,
-    }
+    SurfaceMesh3D { verts, tris, normals }
 }
 
 /// Extracts a watertight manifold triangle mesh of `sdf(p) = iso` over `bbox = [min, max]` [m]
@@ -1377,11 +1252,7 @@ impl CellQef {
             return [0.0, 0.0, 0.0];
         }
         let inv_n = 1.0 / self.count as f64;
-        let p_bar = [
-            self.mass_sum[0] * inv_n,
-            self.mass_sum[1] * inv_n,
-            self.mass_sum[2] * inv_n,
-        ];
+        let p_bar = [self.mass_sum[0] * inv_n, self.mass_sum[1] * inv_n, self.mass_sum[2] * inv_n];
 
         // Shifted RHS `rhs = b - A * p_bar` so minimum-norm pseudoinverse biases toward `p_bar`.
         let ap = [
@@ -1392,11 +1263,8 @@ impl CellQef {
         let rhs = [self.b[0] - ap[0], self.b[1] - ap[1], self.b[2] - ap[2]];
 
         // 3×3 symmetric Jacobi eigendecomposition: A = V * diag(evals) * V^T.
-        let mut m = [
-            [self.a[0], self.a[1], self.a[2]],
-            [self.a[1], self.a[3], self.a[4]],
-            [self.a[2], self.a[4], self.a[5]],
-        ];
+        let mut m =
+            [[self.a[0], self.a[1], self.a[2]], [self.a[1], self.a[3], self.a[4]], [self.a[2], self.a[4], self.a[5]]];
         let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         for _ in 0..10 {
             // Find largest off-diagonal element among (0,1), (0,2), (1,2).
@@ -1489,14 +1357,10 @@ fn grid_unit_normal(grid: &SdfGrid3D, p: V3) -> V3 {
         let tx = fx - ix as f64;
         let ty = fy - iy as f64;
         let tz = fz - iz as f64;
-        let c00 = grid.phi[grid.idx(ix, iy, iz)] * (1.0 - tx)
-            + grid.phi[grid.idx(ix + 1, iy, iz)] * tx;
-        let c10 = grid.phi[grid.idx(ix, iy + 1, iz)] * (1.0 - tx)
-            + grid.phi[grid.idx(ix + 1, iy + 1, iz)] * tx;
-        let c01 = grid.phi[grid.idx(ix, iy, iz + 1)] * (1.0 - tx)
-            + grid.phi[grid.idx(ix + 1, iy, iz + 1)] * tx;
-        let c11 = grid.phi[grid.idx(ix, iy + 1, iz + 1)] * (1.0 - tx)
-            + grid.phi[grid.idx(ix + 1, iy + 1, iz + 1)] * tx;
+        let c00 = grid.phi[grid.idx(ix, iy, iz)] * (1.0 - tx) + grid.phi[grid.idx(ix + 1, iy, iz)] * tx;
+        let c10 = grid.phi[grid.idx(ix, iy + 1, iz)] * (1.0 - tx) + grid.phi[grid.idx(ix + 1, iy + 1, iz)] * tx;
+        let c01 = grid.phi[grid.idx(ix, iy, iz + 1)] * (1.0 - tx) + grid.phi[grid.idx(ix + 1, iy, iz + 1)] * tx;
+        let c11 = grid.phi[grid.idx(ix, iy + 1, iz + 1)] * (1.0 - tx) + grid.phi[grid.idx(ix + 1, iy + 1, iz + 1)] * tx;
         let c0 = c00 * (1.0 - ty) + c10 * ty;
         let c1 = c01 * (1.0 - ty) + c11 * ty;
         c0 * (1.0 - tz) + c1 * tz
@@ -1505,19 +1369,12 @@ fn grid_unit_normal(grid: &SdfGrid3D, p: V3) -> V3 {
     let hy = 0.25 * grid.dy.abs().max(1e-9);
     let hz = 0.25 * grid.dz.abs().max(1e-9);
     let g = [
-        (sample_trilinear([p[0] + hx, p[1], p[2]]) - sample_trilinear([p[0] - hx, p[1], p[2]]))
-            / (2.0 * hx),
-        (sample_trilinear([p[0], p[1] + hy, p[2]]) - sample_trilinear([p[0], p[1] - hy, p[2]]))
-            / (2.0 * hy),
-        (sample_trilinear([p[0], p[1], p[2] + hz]) - sample_trilinear([p[0], p[1], p[2] - hz]))
-            / (2.0 * hz),
+        (sample_trilinear([p[0] + hx, p[1], p[2]]) - sample_trilinear([p[0] - hx, p[1], p[2]])) / (2.0 * hx),
+        (sample_trilinear([p[0], p[1] + hy, p[2]]) - sample_trilinear([p[0], p[1] - hy, p[2]])) / (2.0 * hy),
+        (sample_trilinear([p[0], p[1], p[2] + hz]) - sample_trilinear([p[0], p[1], p[2] - hz])) / (2.0 * hz),
     ];
     let l = norm3(g);
-    if l.is_finite() && l > 1e-24 {
-        [g[0] / l, g[1] / l, g[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l.is_finite() && l > 1e-24 { [g[0] / l, g[1] / l, g[2] / l] } else { [0.0, 0.0, 1.0] }
 }
 
 /// Extracts a sharp-feature 3D surface mesh of `phi = iso` from a pre-sampled [`SdfGrid3D`]
@@ -1573,11 +1430,7 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
     };
 
     let hermite_crossing = |pa: V3, fa: f64, pb: V3, fb: f64| -> (V3, V3) {
-        let mut t = if (fa - fb).abs() > 1e-30 {
-            (fa / (fa - fb)).clamp(1e-5, 1.0 - 1e-5)
-        } else {
-            0.5
-        };
+        let mut t = if (fa - fb).abs() > 1e-30 { (fa / (fa - fb)).clamp(1e-5, 1.0 - 1e-5) } else { 0.5 };
         if let Some(field) = sdf {
             let mut ta = 0.0;
             let mut tb = 1.0;
@@ -1585,11 +1438,7 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
             // Refine crossing by 4 steps of bracketed bisection.
             for _ in 0..4 {
                 let tm = 0.5 * (ta + tb);
-                let pm = [
-                    pa[0] + tm * (pb[0] - pa[0]),
-                    pa[1] + tm * (pb[1] - pa[1]),
-                    pa[2] + tm * (pb[2] - pa[2]),
-                ];
+                let pm = [pa[0] + tm * (pb[0] - pa[0]), pa[1] + tm * (pb[1] - pa[1]), pa[2] + tm * (pb[2] - pa[2])];
                 let vm = field.eval(pm) - iso;
                 if (vm <= 0.0) == (va <= 0.0) {
                     ta = tm;
@@ -1598,31 +1447,15 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
                     tb = tm;
                 }
             }
-            let pb_b = [
-                pa[0] + tb * (pb[0] - pa[0]),
-                pa[1] + tb * (pb[1] - pa[1]),
-                pa[2] + tb * (pb[2] - pa[2]),
-            ];
+            let pb_b = [pa[0] + tb * (pb[0] - pa[0]), pa[1] + tb * (pb[1] - pa[1]), pa[2] + tb * (pb[2] - pa[2])];
             let vb = field.eval(pb_b) - iso;
-            let s = if (va - vb).abs() > 1e-30 {
-                (va / (va - vb)).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
+            let s = if (va - vb).abs() > 1e-30 { (va / (va - vb)).clamp(0.0, 1.0) } else { 0.5 };
             t = (ta + s * (tb - ta)).clamp(1e-6, 1.0 - 1e-6);
-            let p = [
-                pa[0] + t * (pb[0] - pa[0]),
-                pa[1] + t * (pb[1] - pa[1]),
-                pa[2] + t * (pb[2] - pa[2]),
-            ];
+            let p = [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])];
             let n = field.unit_normal(p, grad_eps);
             (p, n)
         } else {
-            let p = [
-                pa[0] + t * (pb[0] - pa[0]),
-                pa[1] + t * (pb[1] - pa[1]),
-                pa[2] + t * (pb[2] - pa[2]),
-            ];
+            let p = [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])];
             let n = grid_unit_normal(grid, p);
             (p, n)
         }
@@ -1652,9 +1485,7 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
                         }
                         let ck = k - dk;
                         let cen = cell_center(i, cj, ck);
-                        qefs.entry(cell_key(i, cj, ck))
-                            .or_default()
-                            .add(sub3(p, cen), n);
+                        qefs.entry(cell_key(i, cj, ck)).or_default().add(sub3(p, cen), n);
                     }
                 }
                 if j >= 1 && j < cells_y && k >= 1 && k < cells_z {
@@ -1693,9 +1524,7 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
                         }
                         let ck = k - dk;
                         let cen = cell_center(ci, j, ck);
-                        qefs.entry(cell_key(ci, j, ck))
-                            .or_default()
-                            .add(sub3(p, cen), n);
+                        qefs.entry(cell_key(ci, j, ck)).or_default().add(sub3(p, cen), n);
                     }
                 }
                 if i >= 1 && i < cells_x && k >= 1 && k < cells_z {
@@ -1734,9 +1563,7 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
                         }
                         let cj = j - dj;
                         let cen = cell_center(ci, cj, k);
-                        qefs.entry(cell_key(ci, cj, k))
-                            .or_default()
-                            .add(sub3(p, cen), n);
+                        qefs.entry(cell_key(ci, cj, k)).or_default().add(sub3(p, cen), n);
                     }
                 }
                 if i >= 1 && i < cells_x && j >= 1 && j < cells_y {
@@ -1781,12 +1608,9 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
     // Triangulate each dual quad along its shorter diagonal.
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(quads.len() * 2);
     for q in quads {
-        let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
-            cell_to_vid.get(&q[0]),
-            cell_to_vid.get(&q[1]),
-            cell_to_vid.get(&q[2]),
-            cell_to_vid.get(&q[3]),
-        ) else {
+        let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) =
+            (cell_to_vid.get(&q[0]), cell_to_vid.get(&q[1]), cell_to_vid.get(&q[2]), cell_to_vid.get(&q[3]))
+        else {
             continue;
         };
         if v0 == v1 || v1 == v2 || v2 == v3 || v3 == v0 || v0 == v2 || v1 == v3 {
@@ -1804,11 +1628,7 @@ pub fn extract_surface_3d_dual_contouring_from_grid(
     }
 
     let normals = recompute_face_normals(&verts, &tris);
-    SurfaceMesh3D {
-        verts,
-        tris,
-        normals,
-    }
+    SurfaceMesh3D { verts, tris, normals }
 }
 
 /// Extracts a sharp-feature 3D surface mesh of `sdf(p) = iso` over `bbox = [min, max]` [m]
@@ -1838,12 +1658,8 @@ pub fn extract_surface_3d_with_method(
     method: IsoExtractMethod,
 ) -> SurfaceMesh3D {
     match method {
-        IsoExtractMethod::MarchingTetrahedra => {
-            extract_surface_3d(sdf, bbox, nx, ny, nz, iso, project_iters)
-        }
-        IsoExtractMethod::DualContouring => {
-            extract_surface_3d_dual_contouring(sdf, bbox, nx, ny, nz, iso)
-        }
+        IsoExtractMethod::MarchingTetrahedra => extract_surface_3d(sdf, bbox, nx, ny, nz, iso, project_iters),
+        IsoExtractMethod::DualContouring => extract_surface_3d_dual_contouring(sdf, bbox, nx, ny, nz, iso),
     }
 }
 
@@ -1894,11 +1710,7 @@ fn recompute_face_normals(verts: &[V3], tris: &[[u32; 3]]) -> Vec<V3> {
             }
             let n = cross3(sub3(verts[i1], verts[i0]), sub3(verts[i2], verts[i0]));
             let l = norm3(n);
-            if l.is_finite() && l > 1e-30 {
-                [n[0] / l, n[1] / l, n[2] / l]
-            } else {
-                [0.0, 0.0, 1.0]
-            }
+            if l.is_finite() && l > 1e-30 { [n[0] / l, n[1] / l, n[2] / l] } else { [0.0, 0.0, 1.0] }
         })
         .collect()
 }
@@ -1909,13 +1721,7 @@ fn recompute_face_normals(verts: &[V3], tris: &[[u32; 3]]) -> Vec<V3> {
 ///
 /// Each vertex displacement uses local backtracking (`alpha in [1.0, 0.5, 0.25]`) with a
 /// triangle-flip and area-collapse guard so no triangles invert. Recomputes `mesh.normals`.
-pub fn fair_surface_taubin(
-    mesh: &mut SurfaceMesh3D,
-    iters: usize,
-    lambda: f64,
-    mu: f64,
-    crease_cos: f64,
-) {
+pub fn fair_surface_taubin(mesh: &mut SurfaceMesh3D, iters: usize, lambda: f64, mu: f64, crease_cos: f64) {
     let nv = mesh.verts.len();
     let nt = mesh.tris.len();
     if nv == 0 || nt == 0 || iters == 0 {
@@ -1965,11 +1771,7 @@ pub fn fair_surface_taubin(
         }
     }
     for (&(u, v), inc) in &edge_tris {
-        let is_locked = if inc.len() != 2 {
-            true
-        } else {
-            dot3(face_unit[inc[0]], face_unit[inc[1]]) < crease_cos
-        };
+        let is_locked = if inc.len() != 2 { true } else { dot3(face_unit[inc[0]], face_unit[inc[1]]) < crease_cos };
         if is_locked {
             locked[u as usize] = true;
             locked[v as usize] = true;
@@ -2020,11 +1822,7 @@ pub fn fair_surface_taubin(
 
                 let mut committed = false;
                 for alpha in [1.0, 0.5, 0.25] {
-                    mesh.verts[vi] = [
-                        orig[0] + alpha * dv[0],
-                        orig[1] + alpha * dv[1],
-                        orig[2] + alpha * dv[2],
-                    ];
+                    mesh.verts[vi] = [orig[0] + alpha * dv[0], orig[1] + alpha * dv[1], orig[2] + alpha * dv[2]];
                     let mut ok = true;
                     for &ti in &v_tris[vi] {
                         let t = mesh.tris[ti];
@@ -2035,9 +1833,7 @@ pub fn fair_surface_taubin(
                         let l_new = norm3(n_new);
                         let (n_ref, l_ref) = ref_normals[ti];
                         if !l_new.is_finite()
-                            || (l_ref > 1e-24
-                                && (l_new < 0.05 * l_ref
-                                    || dot3(n_new, n_ref) <= 0.1 * l_new * l_ref))
+                            || (l_ref > 1e-24 && (l_new < 0.05 * l_ref || dot3(n_new, n_ref) <= 0.1 * l_new * l_ref))
                         {
                             ok = false;
                             break;
@@ -2130,8 +1926,7 @@ fn segs_properly_intersect_2d(a: V2, b: V2, c: V2, d: V2) -> bool {
     let o2 = orient2(a, b, d);
     let o3 = orient2(c, d, a);
     let o4 = orient2(c, d, b);
-    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
-        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
 }
 
 /// Returns `true` if point `q` lies inside or on the boundary of CCW triangle `(a, b, c)`.
@@ -2234,11 +2029,7 @@ fn bridge_hole_into_poly(poly: &mut Vec<(V2, u32)>, hole: &[(V2, u32)]) {
                 let is_vert = t <= 1e-12 || t >= 1.0 - 1e-12;
                 let v_idx = if t <= 1e-12 { i } else { j };
                 best_ix = ix;
-                hit_edge = Some(if is_vert {
-                    (v_idx, v_idx, true)
-                } else {
-                    (i, j, false)
-                });
+                hit_edge = Some(if is_vert { (v_idx, v_idx, true) } else { (i, j, false) });
             }
         }
     }
@@ -2424,9 +2215,7 @@ fn ear_clip_ccw(mut poly: Vec<(V2, u32)>) -> Vec<[u32; 3]> {
                     .find(|&i| {
                         let ip = (i + n - 1) % n;
                         let inx = (i + 1) % n;
-                        poly[ip].1 != poly[inx].1
-                            && poly[ip].1 != poly[i].1
-                            && poly[i].1 != poly[inx].1
+                        poly[ip].1 != poly[inx].1 && poly[ip].1 != poly[i].1 && poly[i].1 != poly[inx].1
                     })
                     .unwrap_or(0)
             })
@@ -2588,16 +2377,8 @@ pub fn extrude_contours_2d_to_mesh(contours: &[Contour2D], z0: f64, z1: f64) -> 
 
         // Sort holes by rightmost vertex x descending so bridges never cross unbridged holes.
         hole_indices.sort_by(|&a, &b| {
-            let max_a = loops[a]
-                .0
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::NEG_INFINITY, f64::max);
-            let max_b = loops[b]
-                .0
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::NEG_INFINITY, f64::max);
+            let max_a = loops[a].0.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let max_b = loops[b].0.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
             max_b.total_cmp(&max_a)
         });
 
@@ -2666,11 +2447,7 @@ pub fn extrude_contours_2d_to_mesh(contours: &[Contour2D], z0: f64, z1: f64) -> 
     }
 
     let normals = recompute_face_normals(&verts, &tris);
-    SurfaceMesh3D {
-        verts,
-        tris,
-        normals,
-    }
+    SurfaceMesh3D { verts, tris, normals }
 }
 
 // ============================================================================
@@ -2679,11 +2456,7 @@ pub fn extrude_contours_2d_to_mesh(contours: &[Contour2D], z0: f64, z1: f64) -> 
 
 /// Exports a [`SurfaceMesh3D`] to Binary (`binary = true`) or ASCII (`binary = false`) STL bytes.
 pub fn export_stl_3d(mesh: &SurfaceMesh3D, solid_name: &str, binary: bool) -> Vec<u8> {
-    if binary {
-        export_stl_binary_3d(mesh, solid_name)
-    } else {
-        export_stl_ascii_3d(mesh, solid_name).into_bytes()
-    }
+    if binary { export_stl_binary_3d(mesh, solid_name) } else { export_stl_ascii_3d(mesh, solid_name).into_bytes() }
 }
 
 /// Exports a [`SurfaceMesh3D`] to Binary STL (`84 + 50 * n_tris` bytes, SI meters).
@@ -2692,11 +2465,7 @@ pub fn export_stl_binary_3d(mesh: &SurfaceMesh3D, header_text: &str) -> Vec<u8> 
     let mut out = Vec::with_capacity(84 + 50 * n_tris);
 
     let mut header = [0u8; 80];
-    let label = if header_text.is_empty() {
-        "OpenMultiPhysics Implicit3D STL"
-    } else {
-        header_text
-    };
+    let label = if header_text.is_empty() { "OpenMultiPhysics Implicit3D STL" } else { header_text };
     let bytes = label.as_bytes();
     let copy_len = bytes.len().min(80);
     header[..copy_len].copy_from_slice(&bytes[..copy_len]);
@@ -2725,11 +2494,7 @@ pub fn export_stl_binary_3d(mesh: &SurfaceMesh3D, header_text: &str) -> Vec<u8> 
 
 /// Exports a [`SurfaceMesh3D`] to ASCII STL format (SI meters).
 pub fn export_stl_ascii_3d(mesh: &SurfaceMesh3D, solid_name: &str) -> String {
-    let name = if solid_name.trim().is_empty() {
-        "implicit_solid"
-    } else {
-        solid_name.trim()
-    };
+    let name = if solid_name.trim().is_empty() { "implicit_solid" } else { solid_name.trim() };
     let mut out = String::with_capacity(mesh.tris.len() * 180 + 64);
     let _ = writeln!(out, "solid {name}");
     for (ti, t) in mesh.tris.iter().enumerate() {
@@ -2778,11 +2543,7 @@ pub fn export_3mf_model_xml(mesh: &SurfaceMesh3D, object_name: &str, unit: Three
         ThreeMfUnit::Millimeter => ("millimeter", 1000.0),
         ThreeMfUnit::Meter => ("meter", 1.0),
     };
-    let raw_name = if object_name.trim().is_empty() {
-        "implicit_part"
-    } else {
-        object_name.trim()
-    };
+    let raw_name = if object_name.trim().is_empty() { "implicit_part" } else { object_name.trim() };
     let name = xml_escape_attr(raw_name);
     let mut out = String::with_capacity(mesh.verts.len() * 48 + mesh.tris.len() * 40 + 512);
     let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -2806,11 +2567,7 @@ pub fn export_3mf_model_xml(mesh: &SurfaceMesh3D, object_name: &str, unit: Three
     let _ = writeln!(out, "        </vertices>");
     let _ = writeln!(out, "        <triangles>");
     for t in &mesh.tris {
-        let _ = writeln!(
-            out,
-            "          <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>",
-            t[0], t[1], t[2]
-        );
+        let _ = writeln!(out, "          <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>", t[0], t[1], t[2]);
     }
     let _ = writeln!(out, "        </triangles>");
     let _ = writeln!(out, "      </mesh>");
@@ -2872,11 +2629,7 @@ pub fn export_3mf_zip_bytes(mesh: &SurfaceMesh3D, unit: ThreeMfUnit, name: &str)
         let crc = crc_hasher.sum();
 
         let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        let deflated = if enc.write_all(data).is_ok() {
-            enc.finish().ok()
-        } else {
-            None
-        };
+        let deflated = if enc.write_all(data).is_ok() { enc.finish().ok() } else { None };
         let (method, payload): (u16, &[u8]) = match deflated.as_deref() {
             Some(c) if c.len() < data.len() => (8u16, c),
             _ => (0u16, data),
@@ -2951,16 +2704,9 @@ pub fn export_3mf_zip_bytes(mesh: &SurfaceMesh3D, unit: ThreeMfUnit, name: &str)
 /// Exports a [`SurfaceMesh3D`] to Wavefront `.obj` text (SI meters) with `o <name>`, vertex
 /// positions `v`, area-weighted smooth vertex normals `vn`, and indexed faces `f v//vn`.
 pub fn export_obj_3d(mesh: &SurfaceMesh3D, name: &str) -> String {
-    let obj_name: String = name
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
-    let obj_name = if obj_name.is_empty() {
-        "implicit_solid".to_string()
-    } else {
-        obj_name
-    };
+    let obj_name: String =
+        name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    let obj_name = if obj_name.is_empty() { "implicit_solid".to_string() } else { obj_name };
     let smooth_n = compute_smooth_vertex_normals(&mesh.verts, &mesh.tris);
     let mut out = String::with_capacity(mesh.verts.len() * 64 + mesh.tris.len() * 32 + 128);
     let _ = writeln!(out, "# OpenMultiPhysics 3D Surface Mesh (SI meters)");
@@ -2983,22 +2729,9 @@ pub fn export_obj_3d(mesh: &SurfaceMesh3D, name: &str) -> String {
 /// Exports a [`SurfaceMesh3D`] to a binary glTF 2.0 (`.glb`) archive with area-weighted smooth
 /// vertex normals and optional linear-space Turbo colormap vertex colors when `vertex_scalars` is
 /// supplied (`len == mesh.verts.len()`).
-pub fn export_glb_3d(
-    mesh: &SurfaceMesh3D,
-    color: [u8; 4],
-    vertex_scalars: Option<&[f32]>,
-    name: &str,
-) -> Vec<u8> {
-    let mesh_name = if name.trim().is_empty() {
-        "implicit_solid".to_string()
-    } else {
-        name.trim().to_string()
-    };
-    let positions: Vec<[f32; 3]> = mesh
-        .verts
-        .iter()
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-        .collect();
+pub fn export_glb_3d(mesh: &SurfaceMesh3D, color: [u8; 4], vertex_scalars: Option<&[f32]>, name: &str) -> Vec<u8> {
+    let mesh_name = if name.trim().is_empty() { "implicit_solid".to_string() } else { name.trim().to_string() };
+    let positions: Vec<[f32; 3]> = mesh.verts.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
     let normals = compute_smooth_vertex_normals(&mesh.verts, &mesh.tris);
     let mut indices = Vec::with_capacity(mesh.tris.len() * 3);
     for t in &mesh.tris {
@@ -3038,11 +2771,7 @@ pub fn export_glb_3d(
             let span = (smax - smin).max(1e-12);
             colors.reserve(scalars.len());
             for &s in scalars {
-                let t = if s.is_finite() {
-                    ((s - smin) / span).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = if s.is_finite() { ((s - smin) / span).clamp(0.0, 1.0) } else { 0.0 };
                 let mut rgba = sample_colormap_linear(Colormap::Turbo, t);
                 rgba[3] = alpha;
                 colors.push(rgba);
@@ -3112,29 +2841,10 @@ impl MeshBvh {
             let a = verts[i0];
             let b = verts[i1];
             let c = verts[i2];
-            let bmin = [
-                a[0].min(b[0]).min(c[0]),
-                a[1].min(b[1]).min(c[1]),
-                a[2].min(b[2]).min(c[2]),
-            ];
-            let bmax = [
-                a[0].max(b[0]).max(c[0]),
-                a[1].max(b[1]).max(c[1]),
-                a[2].max(b[2]).max(c[2]),
-            ];
-            let centroid = [
-                (a[0] + b[0] + c[0]) / 3.0,
-                (a[1] + b[1] + c[1]) / 3.0,
-                (a[2] + b[2] + c[2]) / 3.0,
-            ];
-            prims.push(TriPrim {
-                a,
-                b,
-                c,
-                centroid,
-                bmin,
-                bmax,
-            });
+            let bmin = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[2].min(b[2]).min(c[2])];
+            let bmax = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]), a[2].max(b[2]).max(c[2])];
+            let centroid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+            prims.push(TriPrim { a, b, c, centroid, bmin, bmax });
         }
         let n = prims.len();
         let mut nodes = Vec::with_capacity((2 * n).max(1));
@@ -3160,14 +2870,7 @@ impl MeshBvh {
         let count = end - start;
         let idx = nodes.len() as u32;
         if count <= 4 {
-            nodes.push(BvhNode {
-                bmin,
-                bmax,
-                left: 0,
-                right: 0,
-                start: start as u32,
-                count: count as u32,
-            });
+            nodes.push(BvhNode { bmin, bmax, left: 0, right: 0, start: start as u32, count: count as u32 });
             return idx;
         }
         let ex = cmax[0] - cmin[0];
@@ -3181,17 +2884,8 @@ impl MeshBvh {
             2
         };
         let mid = start + count / 2;
-        prims[start..end].select_nth_unstable_by(mid - start, |u, v| {
-            u.centroid[axis].total_cmp(&v.centroid[axis])
-        });
-        nodes.push(BvhNode {
-            bmin,
-            bmax,
-            left: 0,
-            right: 0,
-            start: 0,
-            count: 0,
-        });
+        prims[start..end].select_nth_unstable_by(mid - start, |u, v| u.centroid[axis].total_cmp(&v.centroid[axis]));
+        nodes.push(BvhNode { bmin, bmax, left: 0, right: 0, start: 0, count: 0 });
         let left = Self::build_node(prims, nodes, start, mid);
         let right = Self::build_node(prims, nodes, mid, end);
         nodes[idx as usize].left = left;
@@ -3263,11 +2957,7 @@ impl MeshBvh {
         let va = d3 * d6 - d5 * d4;
         if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
             let denom = (d4 - d3) + (d5 - d6);
-            let w = if denom.abs() > 1e-30 {
-                (d4 - d3) / denom
-            } else {
-                0.0
-            };
+            let w = if denom.abs() > 1e-30 { (d4 - d3) / denom } else { 0.0 };
             let bc = sub3(c, b);
             let q = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
             let d = sub3(p, q);
@@ -3278,11 +2968,7 @@ impl MeshBvh {
         let denom = if sum.abs() > 1e-30 { 1.0 / sum } else { 0.0 };
         let v = vb * denom;
         let w = vc * denom;
-        let q = [
-            a[0] + ab[0] * v + ac[0] * w,
-            a[1] + ab[1] * v + ac[1] * w,
-            a[2] + ab[2] * v + ac[2] * w,
-        ];
+        let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
         let d = sub3(p, q);
         dot3(d, d)
     }
@@ -3313,7 +2999,8 @@ impl MeshBvh {
                 }
             } else {
                 let dl = Self::aabb_dist2(p, self.nodes[node.left as usize].bmin, self.nodes[node.left as usize].bmax);
-                let dr = Self::aabb_dist2(p, self.nodes[node.right as usize].bmin, self.nodes[node.right as usize].bmax);
+                let dr =
+                    Self::aabb_dist2(p, self.nodes[node.right as usize].bmin, self.nodes[node.right as usize].bmax);
                 // Push farther child first so nearer child is popped first.
                 if dl <= dr {
                     if dr < best_d2 && sp < stack.len() {
@@ -3490,16 +3177,7 @@ pub fn mesh_to_sdf_grid_3d(
     let total = nx * ny * nz;
 
     if verts.is_empty() || tris.is_empty() {
-        return SdfGrid3D {
-            bbox,
-            nx,
-            ny,
-            nz,
-            dx,
-            dy,
-            dz,
-            phi: vec![f64::INFINITY; total],
-        };
+        return SdfGrid3D { bbox, nx, ny, nz, dx, dy, dz, phi: vec![f64::INFINITY; total] };
     }
 
     let bvh = MeshBvh::build(verts, tris);
@@ -3520,25 +3198,14 @@ pub fn mesh_to_sdf_grid_3d(
 
     if rayon::current_thread_index().is_none() && total >= 512 {
         use rayon::prelude::*;
-        phi.par_chunks_exact_mut(stride_i)
-            .enumerate()
-            .for_each(|(i, slice)| fill_slice(i, slice));
+        phi.par_chunks_exact_mut(stride_i).enumerate().for_each(|(i, slice)| fill_slice(i, slice));
     } else {
         for (i, slice) in phi.chunks_exact_mut(stride_i).enumerate() {
             fill_slice(i, slice);
         }
     }
 
-    SdfGrid3D {
-        bbox,
-        nx,
-        ny,
-        nz,
-        dx,
-        dy,
-        dz,
-        phi,
-    }
+    SdfGrid3D { bbox, nx, ny, nz, dx, dy, dz, phi }
 }
 
 /// Samples a closed triangle mesh `(verts, tris)` into an [`Implicit3D::DensityGrid3D`] signed
@@ -3546,20 +3213,8 @@ pub fn mesh_to_sdf_grid_3d(
 ///
 /// Stores `rho = -phi` with `iso = 0.0` so [`Implicit3D::eval`] returns `iso - rho(p) = phi(p)`
 /// directly (`< 0` inside solid, `> 0` outside).
-pub fn mesh_to_implicit_3d(
-    verts: &[V3],
-    tris: &[[u32; 3]],
-    bbox: [V3; 2],
-    res: [usize; 3],
-) -> Implicit3D {
-    let grid = mesh_to_sdf_grid_3d(
-        verts,
-        tris,
-        bbox,
-        res[0].max(3),
-        res[1].max(3),
-        res[2].max(3),
-    );
+pub fn mesh_to_implicit_3d(verts: &[V3], tris: &[[u32; 3]], bbox: [V3; 2], res: [usize; 3]) -> Implicit3D {
+    let grid = mesh_to_sdf_grid_3d(verts, tris, bbox, res[0].max(3), res[1].max(3), res[2].max(3));
     Implicit3D::DensityGrid3D {
         origin: grid.bbox[0],
         dx: grid.dx,
@@ -3611,29 +3266,16 @@ pub fn export_vtu_scalar_field(
         }
     }
 
-    let raw_name = if field_name.trim().is_empty() {
-        "phi"
-    } else {
-        field_name.trim()
-    };
+    let raw_name = if field_name.trim().is_empty() { "phi" } else { field_name.trim() };
     let name = xml_escape_attr(raw_name);
 
     let mut out = String::with_capacity(n_pts * 32 + n_cells * 36 + 512);
     let _ = writeln!(out, "<?xml version=\"1.0\"?>");
-    let _ = writeln!(
-        out,
-        "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"
-    );
+    let _ = writeln!(out, "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">");
     let _ = writeln!(out, "  <UnstructuredGrid>");
-    let _ = writeln!(
-        out,
-        "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">"
-    );
+    let _ = writeln!(out, "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">");
     let _ = writeln!(out, "      <PointData Scalars=\"{name}\">");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">");
     for v in &values {
         let _ = write!(out, "{v:.7e} ");
     }
@@ -3643,10 +3285,7 @@ pub fn export_vtu_scalar_field(
             continue;
         }
         let esc_ename = xml_escape_attr(ename);
-        let _ = writeln!(
-            out,
-            "        <DataArray type=\"Float64\" Name=\"{esc_ename}\" format=\"ascii\">"
-        );
+        let _ = writeln!(out, "        <DataArray type=\"Float64\" Name=\"{esc_ename}\" format=\"ascii\">");
         for v in evals {
             let _ = write!(out, "{v:.7e} ");
         }
@@ -3655,10 +3294,7 @@ pub fn export_vtu_scalar_field(
     let _ = writeln!(out, "      </PointData>");
 
     let _ = writeln!(out, "      <Points>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">");
     for p in &coords {
         let _ = writeln!(out, "{:.7e} {:.7e} {:.7e}", p[0], p[1], p[2]);
     }
@@ -3666,10 +3302,7 @@ pub fn export_vtu_scalar_field(
     let _ = writeln!(out, "      </Points>");
 
     let _ = writeln!(out, "      <Cells>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">");
     for i in 0..nx {
         for j in 0..ny {
             for k in 0..nz {
@@ -3689,18 +3322,12 @@ pub fn export_vtu_scalar_field(
         }
     }
     let _ = writeln!(out, "        </DataArray>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">");
     for c in 1..=n_cells {
         let _ = write!(out, "{} ", c * 8);
     }
     let _ = writeln!(out, "\n        </DataArray>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">");
     for _ in 0..n_cells {
         let _ = write!(out, "12 ");
     }
@@ -3726,13 +3353,7 @@ pub fn export_vtu_scalar_field_3d(
 
 /// Exports a 2D [`Implicit2D`] SDF field on an `(nx+1) x (ny+1)` quad grid (`VTK_QUAD = 9`) in the
 /// `z = 0` plane to VTK XML UnstructuredGrid (`.vtu`) text.
-pub fn export_vtu_scalar_field_2d(
-    sdf: &Implicit2D,
-    bbox: [V2; 2],
-    nx: usize,
-    ny: usize,
-    field_name: &str,
-) -> String {
+pub fn export_vtu_scalar_field_2d(sdf: &Implicit2D, bbox: [V2; 2], nx: usize, ny: usize, field_name: &str) -> String {
     let nx = nx.max(1);
     let ny = ny.max(1);
     let dx = (bbox[1][0] - bbox[0][0]) / nx as f64;
@@ -3740,29 +3361,16 @@ pub fn export_vtu_scalar_field_2d(
     let n_pts = (nx + 1) * (ny + 1);
     let n_cells = nx * ny;
     let pid = |i: usize, j: usize| i * (ny + 1) + j;
-    let raw_name = if field_name.trim().is_empty() {
-        "phi"
-    } else {
-        field_name.trim()
-    };
+    let raw_name = if field_name.trim().is_empty() { "phi" } else { field_name.trim() };
     let name = xml_escape_attr(raw_name);
 
     let mut out = String::with_capacity(n_pts * 32 + n_cells * 24 + 512);
     let _ = writeln!(out, "<?xml version=\"1.0\"?>");
-    let _ = writeln!(
-        out,
-        "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"
-    );
+    let _ = writeln!(out, "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">");
     let _ = writeln!(out, "  <UnstructuredGrid>");
-    let _ = writeln!(
-        out,
-        "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">"
-    );
+    let _ = writeln!(out, "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">");
     let _ = writeln!(out, "      <PointData Scalars=\"{name}\">");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">");
     for i in 0..=nx {
         let x = bbox[0][0] + i as f64 * dx;
         for j in 0..=ny {
@@ -3773,10 +3381,7 @@ pub fn export_vtu_scalar_field_2d(
     let _ = writeln!(out, "\n        </DataArray>");
     let _ = writeln!(out, "      </PointData>");
     let _ = writeln!(out, "      <Points>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">");
     for i in 0..=nx {
         let x = bbox[0][0] + i as f64 * dx;
         for j in 0..=ny {
@@ -3787,35 +3392,19 @@ pub fn export_vtu_scalar_field_2d(
     let _ = writeln!(out, "        </DataArray>");
     let _ = writeln!(out, "      </Points>");
     let _ = writeln!(out, "      <Cells>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">");
     for i in 0..nx {
         for j in 0..ny {
-            let _ = writeln!(
-                out,
-                "{} {} {} {}",
-                pid(i, j),
-                pid(i + 1, j),
-                pid(i + 1, j + 1),
-                pid(i, j + 1)
-            );
+            let _ = writeln!(out, "{} {} {} {}", pid(i, j), pid(i + 1, j), pid(i + 1, j + 1), pid(i, j + 1));
         }
     }
     let _ = writeln!(out, "        </DataArray>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">");
     for c in 1..=n_cells {
         let _ = write!(out, "{} ", c * 4);
     }
     let _ = writeln!(out, "\n        </DataArray>");
-    let _ = writeln!(
-        out,
-        "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">"
-    );
+    let _ = writeln!(out, "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">");
     for _ in 0..n_cells {
         let _ = write!(out, "9 ");
     }
@@ -3839,21 +3428,14 @@ mod tests {
     #[test]
     fn marching_squares_annulus_contours_and_dxf_svg_valid() {
         // Annulus r_in = 0.015 m, r_out = 0.030 m -> two closed loops (CCW outer + CW inner)
-        let ring = Implicit2D::Annulus {
-            center: [0.0, 0.0],
-            inner_radius: 0.015,
-            outer_radius: 0.030,
-        };
+        let ring = Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: 0.015, outer_radius: 0.030 };
         let contours = extract_contours_2d(&ring, [[-0.04, -0.04], [0.04, 0.04]], 64, 64, 0.0, 3);
         assert_eq!(contours.len(), 2, "expected outer + inner loop");
         assert!(contours.iter().all(|c| c.closed));
 
         let total_area: f64 = contours.iter().map(|c| c.signed_area()).sum();
         let expected_area = PI * (0.030_f64.powi(2) - 0.015_f64.powi(2));
-        assert!(
-            (total_area - expected_area).abs() / expected_area < 0.01,
-            "area {total_area} vs {expected_area}"
-        );
+        assert!((total_area - expected_area).abs() / expected_area < 0.01, "area {total_area} vs {expected_area}");
 
         let dxf = export_dxf_2d(&contours, "ROTOR_IRON");
         assert!(dxf.contains("SECTION"));
@@ -3868,10 +3450,7 @@ mod tests {
         assert!(svg.contains("</svg>"));
 
         // Open polyline emits separate `<path fill="none">` without chord-wedge fill
-        let open_arc = Contour2D {
-            points: vec![[0.0, 0.0], [0.01, 0.01], [0.02, 0.0]],
-            closed: false,
-        };
+        let open_arc = Contour2D { points: vec![[0.0, 0.0], [0.01, 0.01], [0.02, 0.0]], closed: false };
         let svg_open = export_svg_2d(&[open_arc], 200.0, 1.0);
         assert!(svg_open.contains("fill=\"none\""));
         assert!(!svg_open.contains("fill-rule=\"evenodd\""));
@@ -3880,27 +3459,18 @@ mod tests {
     #[test]
     fn marching_tetrahedra_sphere_watertight_stl_3mf_vtu() {
         let r = 0.020;
-        let sphere = Implicit3D::Sphere {
-            center: [0.0, 0.0, 0.0],
-            radius: r,
-        };
+        let sphere = Implicit3D::Sphere { center: [0.0, 0.0, 0.0], radius: r };
         let bbox = [[-0.03, -0.03, -0.03], [0.03, 0.03, 0.03]];
         let mesh = extract_surface_3d(&sphere, bbox, 18, 18, 18, 0.0, 3);
         assert!(mesh.is_watertight_manifold(), "sphere mesh must be watertight manifold");
 
         let vol = mesh.volume();
         let expected_vol = 4.0 / 3.0 * PI * r.powi(3);
-        assert!(
-            (vol - expected_vol).abs() / expected_vol < 0.03,
-            "volume {vol} vs {expected_vol}"
-        );
+        assert!((vol - expected_vol).abs() / expected_vol < 0.03, "volume {vol} vs {expected_vol}");
 
         let area = mesh.surface_area();
         let expected_area = 4.0 * PI * r * r;
-        assert!(
-            (area - expected_area).abs() / expected_area < 0.03,
-            "area {area} vs {expected_area}"
-        );
+        assert!((area - expected_area).abs() / expected_area < 0.03, "area {area} vs {expected_area}");
 
         // Binary STL byte-length check: 84 + 50 * n_tris
         let stl_bin = export_stl_3d(&mesh, "sphere", true);
@@ -3932,41 +3502,20 @@ mod tests {
     #[test]
     fn extrude_2d_with_hole_watertight_exact_volume_and_exporters() {
         // 0.10 x 0.06 m CCW outer plate with 0.04 x 0.02 m CW centered hole, extruded 0.02 m.
-        let outer = Contour2D {
-            points: vec![[0.0, 0.0], [0.10, 0.0], [0.10, 0.06], [0.0, 0.06]],
-            closed: true,
-        };
-        let hole = Contour2D {
-            points: vec![[0.03, 0.02], [0.03, 0.04], [0.07, 0.04], [0.07, 0.02]],
-            closed: true,
-        };
+        let outer = Contour2D { points: vec![[0.0, 0.0], [0.10, 0.0], [0.10, 0.06], [0.0, 0.06]], closed: true };
+        let hole = Contour2D { points: vec![[0.03, 0.02], [0.03, 0.04], [0.07, 0.04], [0.07, 0.02]], closed: true };
         let mesh = extrude_contours_2d_to_mesh(&[outer, hole], 0.0, 0.02);
-        assert!(
-            mesh.is_watertight_manifold(),
-            "extruded plate with hole must be watertight manifold"
-        );
+        assert!(mesh.is_watertight_manifold(), "extruded plate with hole must be watertight manifold");
         let expected_vol = (0.10 * 0.06 - 0.04 * 0.02) * 0.02;
         let vol = mesh.volume();
-        assert!(
-            (vol - expected_vol).abs() < 1e-12,
-            "volume {vol} vs expected {expected_vol}"
-        );
+        assert!((vol - expected_vol).abs() < 1e-12, "volume {vol} vs expected {expected_vol}");
 
         // OPC-ZIP 3MF check (local header PK\x03\x04, EOCD PK\x05\x06, and omp_cad::import_3mf round-trip)
         let zip_3mf = export_3mf_zip_bytes(&mesh, ThreeMfUnit::Millimeter, "plate_with_hole");
         assert!(zip_3mf.starts_with(b"PK\x03\x04"), "3MF must start with ZIP local header");
-        assert!(
-            zip_3mf.windows(4).any(|w| w == b"PK\x05\x06"),
-            "3MF must contain ZIP EOCD record"
-        );
-        assert!(
-            zip_3mf.windows(19).any(|w| w == b"[Content_Types].xml"),
-            "3MF must contain [Content_Types].xml"
-        );
-        assert!(
-            zip_3mf.windows(16).any(|w| w == b"3D/3dmodel.model"),
-            "3MF must contain 3D/3dmodel.model"
-        );
+        assert!(zip_3mf.windows(4).any(|w| w == b"PK\x05\x06"), "3MF must contain ZIP EOCD record");
+        assert!(zip_3mf.windows(19).any(|w| w == b"[Content_Types].xml"), "3MF must contain [Content_Types].xml");
+        assert!(zip_3mf.windows(16).any(|w| w == b"3D/3dmodel.model"), "3MF must contain 3D/3dmodel.model");
         let reimported = omp_cad::import_3mf(&zip_3mf).expect("omp_cad::import_3mf should parse exported 3MF");
         assert_eq!(reimported.parts.len(), 1);
 
@@ -4023,10 +3572,7 @@ mod tests {
         assert!(simp.points.len() >= 4 && simp.points.len() < n);
 
         // BVH mesh_to_sdf_grid_3d & mesh_to_implicit_3d accuracy on an axis-aligned box [0,0.04] x [0,0.04] x [0,0.04]
-        let box_c = Contour2D {
-            points: vec![[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]],
-            closed: true,
-        };
+        let box_c = Contour2D { points: vec![[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]], closed: true };
         let mut box_mesh = extrude_contours_2d_to_mesh(&[box_c], 0.0, 0.04);
         assert!(box_mesh.is_watertight_manifold());
 
@@ -4039,17 +3585,11 @@ mod tests {
         let grid = mesh_to_sdf_grid_3d(&box_mesh.verts, &box_mesh.tris, sdf_bbox, 9, 9, 9);
         // Center node (4, 4, 4) is at [0.02, 0.02, 0.02] -> exact distance to box face is -0.02 m.
         let phi_center = grid.phi[grid.idx(4, 4, 4)];
-        assert!(
-            (phi_center - (-0.02)).abs() < 1e-9,
-            "box center SDF {phi_center} vs -0.02"
-        );
+        assert!((phi_center - (-0.02)).abs() < 1e-9, "box center SDF {phi_center} vs -0.02");
         // Corner node (0, 0, 0) is at [-0.02, -0.02, -0.02] -> exact distance to [0,0,0] is sqrt(3)*0.02.
         let phi_corner = grid.phi[grid.idx(0, 0, 0)];
         let expected_corner = (3.0_f64).sqrt() * 0.02;
-        assert!(
-            (phi_corner - expected_corner).abs() < 1e-9,
-            "box corner SDF {phi_corner} vs {expected_corner}"
-        );
+        assert!((phi_corner - expected_corner).abs() < 1e-9, "box corner SDF {phi_corner} vs {expected_corner}");
 
         let imp = mesh_to_implicit_3d(&box_mesh.verts, &box_mesh.tris, sdf_bbox, [9, 9, 9]);
         assert!((imp.eval([0.02, 0.02, 0.02]) - (-0.02)).abs() < 1e-9);
@@ -4073,28 +3613,19 @@ mod tests {
             ],
             closed: true,
         };
-        let hole_spine = Contour2D {
-            points: vec![[0.01, 0.04], [0.01, 0.06], [0.03, 0.06], [0.03, 0.04]],
-            closed: true,
-        };
-        let hole_lower = Contour2D {
-            points: vec![[0.06, 0.01], [0.06, 0.02], [0.08, 0.02], [0.08, 0.01]],
-            closed: true,
-        };
-        let hole_upper = Contour2D {
-            points: vec![[0.05, 0.08], [0.05, 0.09], [0.08, 0.09], [0.08, 0.08]],
-            closed: true,
-        };
+        let hole_spine =
+            Contour2D { points: vec![[0.01, 0.04], [0.01, 0.06], [0.03, 0.06], [0.03, 0.04]], closed: true };
+        let hole_lower =
+            Contour2D { points: vec![[0.06, 0.01], [0.06, 0.02], [0.08, 0.02], [0.08, 0.01]], closed: true };
+        let hole_upper =
+            Contour2D { points: vec![[0.05, 0.08], [0.05, 0.09], [0.08, 0.09], [0.08, 0.08]], closed: true };
         let height = 0.015;
         let mesh = extrude_contours_2d_to_mesh(
             &[outer.clone(), hole_spine.clone(), hole_lower.clone(), hole_upper.clone()],
             0.0,
             height,
         );
-        assert!(
-            mesh.is_watertight_manifold(),
-            "concave C-shape with multiple holes must extrude watertightly"
-        );
+        assert!(mesh.is_watertight_manifold(), "concave C-shape with multiple holes must extrude watertightly");
         // Area of C = 0.10*0.10 - 0.06*0.04 = 0.0076; holes = 0.0004 + 0.0002 + 0.0003 = 0.0009
         let expected_vol = (outer.signed_area().abs()
             - hole_spine.signed_area().abs()
@@ -4109,19 +3640,13 @@ mod tests {
         );
 
         // Micrometer-scale photonic waveguide (4 um x 2 um with 1 um x 0.8 um cutout, 0.22 um slab)
-        let wg_outer = Contour2D {
-            points: vec![[0.0, 0.0], [4e-6, 0.0], [4e-6, 2e-6], [0.0, 2e-6]],
-            closed: true,
-        };
+        let wg_outer = Contour2D { points: vec![[0.0, 0.0], [4e-6, 0.0], [4e-6, 2e-6], [0.0, 2e-6]], closed: true };
         let wg_hole = Contour2D {
             points: vec![[1.5e-6, 0.6e-6], [1.5e-6, 1.4e-6], [2.5e-6, 1.4e-6], [2.5e-6, 0.6e-6]],
             closed: true,
         };
         let wg_mesh = extrude_contours_2d_to_mesh(&[wg_outer, wg_hole], 0.0, 0.22e-6);
-        assert!(
-            wg_mesh.is_watertight_manifold(),
-            "micrometer-scale photonic waveguide must extrude watertightly"
-        );
+        assert!(wg_mesh.is_watertight_manifold(), "micrometer-scale photonic waveguide must extrude watertightly");
         let wg_expected = (4e-6 * 2e-6 - 1e-6 * 0.8e-6) * 0.22e-6;
         assert!(
             (wg_mesh.volume() - wg_expected).abs() / wg_expected < 1e-10,
@@ -4138,21 +3663,9 @@ mod tests {
     #[test]
     fn dual_contouring_preserves_sharp_box_corners_and_volume() {
         // Sharp axis-aligned box [-0.02, 0.02]^3 inside off-grid bbox so faces cross interior cells.
-        let bx = Implicit3D::Box {
-            center: [0.0, 0.0, 0.0],
-            half_extents: [0.02, 0.02, 0.02],
-        };
+        let bx = Implicit3D::Box { center: [0.0, 0.0, 0.0], half_extents: [0.02, 0.02, 0.02] };
         let bbox = [[-0.033, -0.033, -0.033], [0.033, 0.033, 0.033]];
-        let dc = extract_surface_3d_with_method(
-            &bx,
-            bbox,
-            12,
-            12,
-            12,
-            0.0,
-            0,
-            IsoExtractMethod::DualContouring,
-        );
+        let dc = extract_surface_3d_with_method(&bx, bbox, 12, 12, 12, 0.0, 0, IsoExtractMethod::DualContouring);
         assert!(dc.is_watertight_manifold(), "dual contouring box must be watertight");
         let expected_vol = 0.04_f64.powi(3);
         let dc_vol = dc.volume();
@@ -4164,9 +3677,7 @@ mod tests {
         let min_corner_dist = dc
             .verts
             .iter()
-            .map(|v| {
-                ((v[0] - 0.02).powi(2) + (v[1] - 0.02).powi(2) + (v[2] - 0.02).powi(2)).sqrt()
-            })
+            .map(|v| ((v[0] - 0.02).powi(2) + (v[1] - 0.02).powi(2) + (v[2] - 0.02).powi(2)).sqrt())
             .fold(f64::INFINITY, f64::min);
         assert!(
             min_corner_dist < 5e-4,

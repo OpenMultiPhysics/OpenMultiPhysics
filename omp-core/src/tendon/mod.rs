@@ -78,10 +78,10 @@
 pub mod link;
 pub mod mimic;
 
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, boolean, func, interface, num, text};
+use crate::issue::Issue;
+use crate::library::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, interface};
 use crate::model::{Component, FnSpec, Project, StudyKind};
-use crate::validate::Issue;
+use crate::params::P;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 
@@ -112,19 +112,14 @@ pub const MIMIC_CHANNELS: &[(&str, &str)] = &[
 ];
 
 /// Control-signal outputs of `spatial_tendon`: `(interface_name, result_channel_name)`.
-pub const TENDON_SIGNALS: &[(&str, &str)] = &[
-    ("tension", "tension_start"),
-    ("length", "length"),
-];
+pub const TENDON_SIGNALS: &[(&str, &str)] = &[("tension", "tension_start"), ("length", "length")];
 
 /// Control-signal outputs of `mimic_joint`: `(interface_name, result_channel_name)`.
-pub const MIMIC_SIGNALS: &[(&str, &str)] = &[
-    ("error", "error"),
-    ("effort", "effort"),
-];
+pub const MIMIC_SIGNALS: &[(&str, &str)] = &[("error", "error"), ("effort", "effort")];
 
 /// Default example routing JSON for a newly dropped `spatial_tendon`.
-pub const DEFAULT_PATH_JSON: &str = r#"[{"kind":"anchor","body":"ground","pos":[0,0,0]},{"kind":"anchor","body":"BodyA","pos":[0,0,1]}]"#;
+pub const DEFAULT_PATH_JSON: &str =
+    r#"[{"kind":"anchor","body":"ground","pos":[0,0,0]},{"kind":"anchor","body":"BodyA","pos":[0,0,1]}]"#;
 
 /// Maximum magnitude of the cumulative Euler–Eytelwein exponent $\sum s_i \mu_i \theta_i$ to guard against overflow.
 const MAX_CAPSTAN_EXP: f64 = 30.0;
@@ -208,8 +203,7 @@ pub fn parse_path_json(raw: &str) -> Result<Vec<WaypointSpec>, String> {
     if trimmed.is_empty() {
         return Err("path_json is empty (expected a JSON array of at least 2 waypoints)".into());
     }
-    let wps: Vec<WaypointSpec> = serde_json::from_str(trimmed)
-        .map_err(|e| format!("invalid path_json: {e}"))?;
+    let wps: Vec<WaypointSpec> = serde_json::from_str(trimmed).map_err(|e| format!("invalid path_json: {e}"))?;
     if wps.len() < 2 {
         return Err(format!("path_json needs at least 2 waypoints (got {})", wps.len()));
     }
@@ -250,17 +244,81 @@ pub fn is_ground_name(name: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("ground")
 }
 
-// ------------------------------------------------------------------ library definitions
+// ------------------------------------------------------------------ typed parameter schemas
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `spatial_tendon`.
+    pub struct SpatialTendonParams {
+        path_json: text("Routing path (JSON)", "Routing", DEFAULT_PATH_JSON)
+            .help("Ordered JSON array of waypoints: {\"kind\":\"anchor\"|\"pinhole\"|\"roller\", \"body\":\"Name\"|\"ground\", \"pos\":[x,y,z], \"axis\":[ax,ay,az], \"radius\":R, \"mu\":mu, \"side\":0|+1|-1, \"turns\":0}. First and last waypoints must be anchors."),
+        stiffness: num("Axial stiffness k", "Tendon", "N/m", 1.0e4)
+            .help("Unilateral tensile stiffness k [N/m] in T = max(0, k·(L − L_rest) + c·dL/dt)."),
+        damping: num("Axial damping c", "Tendon", "N·s/m", 50.0)
+            .help("Viscous axial damping c [N·s/m] while taut (clamped so total tension stays >= 0)."),
+        rest_length: num("Rest length (<= 0 = auto)", "Tendon", "m", 0.0)
+            .help("Unstretched tendon length L_rest [m]. Values <= 0 automatically adopt the assembled t = 0 routed path length."),
+        v_eps: num("Friction slip regularization v_eps", "Friction", "m/s", 1.0e-3)
+            .help("Velocity scale v_eps > 0 [m/s] of the smooth tanh(v_slip / v_eps) transition in Euler–Eytelwein capstan friction."),
+        winch_radius: num("Winch drum radius", "Winch", "m", 0.02)
+            .help("Drum radius r_winch [m] when the optional 'shaft' interface is wired: positive shaft rotation reels in by r_winch·Δθ and feels −r_winch·T_0 torque."),
+        payout: func("Active reel-in payout", "Winch", "t [s]", "m", FnSpec::Const { v: 0.0 })
+            .help("Time-varying reel-in length p(t) [m] subtracted from L_rest (positive reels in and increases tension). Can also be driven by a ctl_actuator or ctl_pid targeting 'Tendon | payout'."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `mimic_joint`.
+    pub struct MimicJointParams {
+        master: text("Master joint name", "Coupling", "")
+            .help("Exact component name of the master revolute, prismatic, motor_rot, or motor_lin joint."),
+        slave: text("Slave joint name", "Coupling", "")
+            .help("Exact component name of the slave revolute, prismatic, motor_rot, or motor_lin joint."),
+        ratio: num("Mimic ratio k", "Coupling", "-", 1.0)
+            .help("Transmission multiplier k in q_slave = k·q_master + offset (e.g. -1 for symmetric opposing parallel-jaw grippers)."),
+        offset: num("Coordinate offset b", "Coupling", "m / rad", 0.0)
+            .help("Constant offset b in q_slave = k·q_master + b (measured from initial assembly configuration q(0) = 0)."),
+        kp: num("Coupling stiffness k_p", "Compliance", "N/m or N·m/rad", 1.0e4)
+            .help("Proportional stiffness k_p of the mimic constraint Q = −(k_p·e + k_d·ė)."),
+        kd: num("Coupling damping k_d", "Compliance", "N·s/m or N·m·s/rad", 1.0e2)
+            .help("Derivative damping k_d of the mimic constraint Q = −(k_p·e + k_d·ė)."),
+        max_effort: num("Max effort (0 = unlimited)", "Compliance", "N or N·m", 0.0)
+            .help("Optional symmetric saturation clamp on |Q| [N for prismatic slave, N·m for revolute slave]. 0 disables clamping."),
+        bilateral: boolean("Bilateral reaction on master", "Compliance", true)
+            .help("When enabled, applies the exact virtual-work reaction −k·Q to the master joint (passive, energy-conserving coupling). Disable for a one-way active follower."),
+    }
+}
+
+// ------------------------------------------------------------------ library definitions & docs
 
 /// Library definitions for `spatial_tendon` and `mimic_joint`.
 pub fn defs() -> Vec<CompDef> {
     vec![tendon_def(), mimic_def()]
 }
 
+/// Per-attribute help overrides for the tendon domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `spatial_tendon` and `mimic_joint`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    match kind {
+        TENDON => Some(
+            "Massless, unilateral elastic tendon routed through an ordered JSON list of 3D waypoints ('path_json') attached to rigid bodies or ground: terminal 'anchor' points, sliding 'pinhole' eyelets with wrap-angle friction, and circular 'roller' pulleys with exact tangent entry/exit geometry, arc wrap angle, and smooth tanh-regularized Euler–Eytelwein capstan friction T_out = T_in·exp(±μθ). Applies exact equal-and-opposite world forces and roller friction torques to every touched body.\n\n\
+- Winch & control: wire the optional 'shaft' interface for electric-motor winch payout (rest length shrinks by r_winch·Δθ with exact −r_winch·T_0 shaft reaction torque), or drive 'payout' via a time function or ctl_actuator / ctl_pid block. Exposes 'tension' and 'length' as Domain::Signal outputs.\n\
+- Channels: length [m], length_rate [m/s], tension_start [N], tension_end [N], capstan_ratio [-], wrap_angle [rad], winch_torque [N·m].",
+        ),
+        MIMIC => Some(
+            "Couples two existing 1-DOF joints ('master' and 'slave' — any combination of revolute, prismatic, motor_rot, or motor_lin) so q_slave = ratio·q_master + offset via a compliant PD law Q = −(k_p·e + k_d·ė) without adding redundant kinematic constraints.\n\n\
+- Bilateral coupling: when 'bilateral' is true (default), applies exact virtual-work reaction −ratio·Q back onto the master joint so energy and momentum balances close identically. Set 'max_effort' > 0 to clamp |Q|.\n\
+- Control signals & channels: exposes 'error' and 'effort' as Domain::Signal outputs; records master_coord, slave_coord, error, error_rate, effort, and master_reaction.",
+        ),
+        _ => None,
+    }
+}
+
 fn tendon_def() -> CompDef {
-    let mut interfaces: Vec<InterfaceDef> = vec![
-        interface("shaft", Domain::Shaft, false, Side::Left),
-    ];
+    let mut interfaces: Vec<InterfaceDef> = vec![interface("shaft", Domain::Shaft, false, Side::Left)];
     for (sig, _) in TENDON_SIGNALS {
         interfaces.push(interface(sig, Domain::Signal, true, Side::Right));
     }
@@ -274,22 +332,7 @@ fn tendon_def() -> CompDef {
         chrono: "Pure-Rust Euler–Eytelwein routed tendon (Chrono body accumulators + shaft torque)",
         description: "Massless, unilateral elastic tendon routed through an ordered JSON list of 3D waypoints ('path_json') attached to rigid bodies or ground: terminal 'anchor' points, sliding 'pinhole' eyelets with wrap-angle friction, and circular 'roller' pulleys with exact tangent entry/exit geometry, arc wrap angle, Euler–Eytelwein capstan friction T_out = T_in·exp(±μθ) (tanh-regularized around zero slip), and exact action–reaction forces and friction torques on every touched body. Wire the optional 'shaft' interface for active electric-motor winch payout (rest length shrinks by r_winch·θ_shaft with exact −r_winch·T_0 reaction torque on the shaft), or drive 'payout' via a time function or ctl_actuator / ctl_pid block. Exposes 'tension' and 'length' as control-signal outputs.",
         interfaces,
-        params: vec![
-            text("path_json", "Routing path (JSON)", "Routing", DEFAULT_PATH_JSON)
-                .help("Ordered JSON array of waypoints: {\"kind\":\"anchor\"|\"pinhole\"|\"roller\", \"body\":\"Name\"|\"ground\", \"pos\":[x,y,z], \"axis\":[ax,ay,az], \"radius\":R, \"mu\":mu, \"side\":0|+1|-1, \"turns\":0}. First and last waypoints must be anchors."),
-            num("stiffness", "Axial stiffness k", "Tendon", "N/m", 1.0e4)
-                .help("Unilateral tensile stiffness k [N/m] in T = max(0, k·(L − L_rest) + c·dL/dt)."),
-            num("damping", "Axial damping c", "Tendon", "N·s/m", 50.0)
-                .help("Viscous axial damping c [N·s/m] while taut (clamped so total tension stays >= 0)."),
-            num("rest_length", "Rest length (<= 0 = auto)", "Tendon", "m", 0.0)
-                .help("Unstretched tendon length L_rest [m]. Values <= 0 automatically adopt the assembled t = 0 routed path length."),
-            num("v_eps", "Friction slip regularization v_eps", "Friction", "m/s", 1.0e-3)
-                .help("Velocity scale v_eps > 0 [m/s] of the smooth tanh(v_slip / v_eps) transition in Euler–Eytelwein capstan friction."),
-            num("winch_radius", "Winch drum radius", "Winch", "m", 0.02)
-                .help("Drum radius r_winch [m] when the optional 'shaft' interface is wired: positive shaft rotation reels in by r_winch·Δθ and feels −r_winch·T_0 torque."),
-            func("payout", "Active reel-in payout", "Winch", "t [s]", "m", FnSpec::Const { v: 0.0 })
-                .help("Time-varying reel-in length p(t) [m] subtracted from L_rest (positive reels in and increases tension). Can also be driven by a ctl_actuator or ctl_pid targeting 'Tendon | payout'."),
-        ],
+        params: SpatialTendonParams::param_defs(),
     }
 }
 
@@ -308,24 +351,7 @@ fn mimic_def() -> CompDef {
         chrono: "Pure-Rust bilateral PD mimic joint coupler (Chrono body accumulators)",
         description: "Couples two existing 1-DOF joints ('master' and 'slave' — any combination of revolute, prismatic, motor_rot, or motor_lin) so the slave coordinate tracks q_slave = ratio·q_master + offset via a compliant PD law Q = −(k_p·e + k_d·ė). Supports revolute–revolute (linked fingers), prismatic–prismatic (parallel-jaw grippers with ratio = −1), and cross-domain revolute–prismatic transmissions without adding redundant kinematic constraints. When 'bilateral' is enabled, applies the exact virtual-work reaction −ratio·Q onto the master joint so mechanical energy and momentum balances close identically. Exposes 'error' and 'effort' as control-signal outputs.",
         interfaces,
-        params: vec![
-            text("master", "Master joint name", "Coupling", "")
-                .help("Exact component name of the master revolute, prismatic, motor_rot, or motor_lin joint."),
-            text("slave", "Slave joint name", "Coupling", "")
-                .help("Exact component name of the slave revolute, prismatic, motor_rot, or motor_lin joint."),
-            num("ratio", "Mimic ratio k", "Coupling", "-", 1.0)
-                .help("Transmission multiplier k in q_slave = k·q_master + offset (e.g. -1 for symmetric opposing parallel-jaw grippers)."),
-            num("offset", "Coordinate offset b", "Coupling", "m / rad", 0.0)
-                .help("Constant offset b in q_slave = k·q_master + b (measured from initial assembly configuration q(0) = 0)."),
-            num("kp", "Coupling stiffness k_p", "Compliance", "N/m or N·m/rad", 1.0e4)
-                .help("Proportional stiffness k_p of the mimic constraint Q = −(k_p·e + k_d·ė)."),
-            num("kd", "Coupling damping k_d", "Compliance", "N·s/m or N·m·s/rad", 1.0e2)
-                .help("Derivative damping k_d of the mimic constraint Q = −(k_p·e + k_d·ė)."),
-            num("max_effort", "Max effort (0 = unlimited)", "Compliance", "N or N·m", 0.0)
-                .help("Optional symmetric saturation clamp on |Q| [N for prismatic slave, N·m for revolute slave]. 0 disables clamping."),
-            boolean("bilateral", "Bilateral reaction on master", "Compliance", true)
-                .help("When enabled, applies the exact virtual-work reaction −k·Q to the master joint (passive, energy-conserving coupling). Disable for a one-way active follower."),
-        ],
+        params: MimicJointParams::param_defs(),
     }
 }
 
@@ -340,8 +366,10 @@ pub fn is_mimic_joint_kind(kind: &str) -> bool {
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in p.components.iter().filter(|c| is_tendon(&c.kind)) {
         let pp = P { comp: c, project: p, case: 0 };
-        let err = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
-        let warn = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
+        let err =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
+        let warn =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
 
         if p.study.kind != StudyKind::Transient {
             warn(out, format!("{}: only active in Transient studies (ignored in {:?})", c.name, p.study.kind));
@@ -378,9 +406,10 @@ fn validate_tendon(
     {
         err(out, "v_eps must be > 0 m/s".into());
     }
-    let shaft_wired = p.connections.iter().any(|k| {
-        (k.a.comp == c.id && k.a.interface == "shaft") || (k.b.comp == c.id && k.b.interface == "shaft")
-    });
+    let shaft_wired = p
+        .connections
+        .iter()
+        .any(|k| (k.a.comp == c.id && k.a.interface == "shaft") || (k.b.comp == c.id && k.b.interface == "shaft"));
     if let Ok(rw) = pp.num("winch_radius") {
         if rw < 0.0 {
             err(out, "winch_radius must be >= 0 m".into());
@@ -402,7 +431,10 @@ fn validate_tendon(
                 }
             }
             if wps.iter().all(|w| is_ground_name(&w.body)) {
-                warn(out, "all tendon waypoints are attached to ground: the tendon exerts no load on any moving body".into());
+                warn(
+                    out,
+                    "all tendon waypoints are attached to ground: the tendon exerts no load on any moving body".into(),
+                );
             }
         }
     }
@@ -425,7 +457,13 @@ fn validate_mimic(
         err(out, "master joint name must be set".into());
     } else if let Some(mc) = p.components.iter().find(|o| o.name == m_name) {
         if !is_mimic_joint_kind(&mc.kind) {
-            err(out, format!("master '{m_name}' has kind '{}' (expected revolute, prismatic, motor_rot, or motor_lin)", mc.kind));
+            err(
+                out,
+                format!(
+                    "master '{m_name}' has kind '{}' (expected revolute, prismatic, motor_rot, or motor_lin)",
+                    mc.kind
+                ),
+            );
         }
     } else {
         err(out, format!("master joint '{m_name}' was not found in the model"));
@@ -435,7 +473,13 @@ fn validate_mimic(
         err(out, "slave joint name must be set".into());
     } else if let Some(sc) = p.components.iter().find(|o| o.name == s_name) {
         if !is_mimic_joint_kind(&sc.kind) {
-            err(out, format!("slave '{s_name}' has kind '{}' (expected revolute, prismatic, motor_rot, or motor_lin)", sc.kind));
+            err(
+                out,
+                format!(
+                    "slave '{s_name}' has kind '{}' (expected revolute, prismatic, motor_rot, or motor_lin)",
+                    sc.kind
+                ),
+            );
         }
     } else {
         err(out, format!("slave joint '{s_name}' was not found in the model"));
@@ -491,11 +535,7 @@ pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -583,12 +623,7 @@ pub struct BodyKin {
 
 impl Default for BodyKin {
     fn default() -> Self {
-        Self {
-            pos: [0.0; 3],
-            quat: [1.0, 0.0, 0.0, 0.0],
-            vel: [0.0; 3],
-            angvel: [0.0; 3],
-        }
+        Self { pos: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0], vel: [0.0; 3], angvel: [0.0; 3] }
     }
 }
 
@@ -691,7 +726,6 @@ pub struct TendonEval {
 ///   `active = false` (lift-off) on clear chords, and keeps `sense = 0.0` while `side == 0 && !active`.
 /// * When `capstan || turns > 0.0` and `prev_theta` is `Some(th_p)`, continuously unwraps
 ///   `theta_raw` against `th_p` to eliminate $2\pi$ jumps across $0 / 2\pi$.
-#[allow(clippy::too_many_arguments)]
 pub fn solve_roller_tangents_with_prev(
     center: [f64; 3],
     axis_unit: [f64; 3],
@@ -711,11 +745,7 @@ pub fn solve_roller_tangents_with_prev(
     let da = norm3(ua);
     let db = norm3(ub);
     if da < 1e-12 || db < 1e-12 {
-        let out_sense = if side == 0 && !capstan && turns <= 0.0 {
-            0.0
-        } else {
-            prev_sense
-        };
+        let out_sense = if side == 0 && !capstan && turns <= 0.0 { 0.0 } else { prev_sense };
         return (center, center, 0.0, out_sense, false);
     }
 
@@ -740,11 +770,7 @@ pub fn solve_roller_tangents_with_prev(
         let cz = dot3(axis_unit, cross3(ua, ub));
         if d_seg < radius - 1e-12 {
             // Segment intersects roller disk: choose minor-angle wrap around the obstacle
-            if cz < -1e-12 * da * db {
-                -1.0
-            } else {
-                1.0
-            }
+            if cz < -1e-12 * da * db { -1.0 } else { 1.0 }
         } else if cz > 1e-12 * da * db {
             -1.0 // minor angle ua -> ub is CCW, so convex outside wrap is CW
         } else {
@@ -791,11 +817,7 @@ pub fn solve_roller_tangents_with_prev(
     let p_out = add3(center, scale3(n_out, radius));
 
     if !capstan && turns <= 0.0 {
-        let wrap = if theta_raw >= -1e-12 {
-            theta_raw.max(0.0)
-        } else {
-            theta_raw + TAU
-        };
+        let wrap = if theta_raw >= -1e-12 { theta_raw.max(0.0) } else { theta_raw + TAU };
         if wrap <= 1e-12 {
             let out_sense = if side == 0 { 0.0 } else { sigma };
             return (center, center, 0.0, out_sense, false);
@@ -806,11 +828,7 @@ pub fn solve_roller_tangents_with_prev(
         let wrap = if let Some(th_prev) = prev_theta {
             (th_prev + wrap_pi(theta_raw - th_prev)).max(0.0)
         } else {
-            let base_wrap = if theta_raw >= -1e-12 {
-                theta_raw.max(0.0)
-            } else {
-                theta_raw + TAU
-            };
+            let base_wrap = if theta_raw >= -1e-12 { theta_raw.max(0.0) } else { theta_raw + TAU };
             base_wrap + TAU * turns.max(0.0)
         };
         (p_in, p_out, wrap, sigma, true)
@@ -818,7 +836,6 @@ pub fn solve_roller_tangents_with_prev(
 }
 
 /// Computes exact tangent entry/exit points and wrap angle for a circular roller.
-#[allow(clippy::too_many_arguments)]
 pub fn solve_roller_tangents(
     center: [f64; 3],
     axis_unit: [f64; 3],
@@ -852,10 +869,7 @@ pub const ROLLER_ARC_SAMPLES: usize = 12;
 /// Keeping this count invariant across frames (even when a unilateral roller lifts off)
 /// ensures the `Visual::Mesh` `lines` topology stays constant across every animation snapshot.
 pub fn tendon_polyline_len(waypoints: &[WaypointDef]) -> usize {
-    waypoints
-        .iter()
-        .map(|w| if w.kind == WaypointKind::Roller { ROLLER_ARC_SAMPLES + 2 } else { 1 })
-        .sum()
+    waypoints.iter().map(|w| if w.kind == WaypointKind::Roller { ROLLER_ARC_SAMPLES + 2 } else { 1 }).sum()
 }
 
 /// Converged world-frame waypoint routing geometry (shared by force evaluation and 3D polyline visualization).
@@ -926,11 +940,7 @@ pub(crate) fn solve_tendon_routing_into(
     for (i, w) in waypoints.iter().enumerate() {
         let bk = bodies(i, w.body);
         let c = bk.world_point(w.local_pos);
-        let a = if w.kind == WaypointKind::Roller {
-            unit3(bk.world_dir(w.local_axis))
-        } else {
-            [0.0, 0.0, 1.0]
-        };
+        let a = if w.kind == WaypointKind::Roller { unit3(bk.world_dir(w.local_axis)) } else { [0.0, 0.0, 1.0] };
         geom.kins.push(bk);
         geom.centers.push(c);
         geom.axes.push(a);
@@ -972,9 +982,7 @@ pub(crate) fn solve_tendon_routing_into(
                     geom.senses[i],
                     prev_th,
                 );
-                max_delta = max_delta
-                    .max(norm3(sub3(new_in, geom.p_in[i])))
-                    .max(norm3(sub3(new_out, geom.p_out[i])));
+                max_delta = max_delta.max(norm3(sub3(new_in, geom.p_in[i]))).max(norm3(sub3(new_out, geom.p_out[i])));
                 geom.p_in[i] = new_in;
                 geom.p_out[i] = new_out;
                 geom.theta_wp[i] = th;
@@ -1117,7 +1125,6 @@ pub fn eval_tendon_polyline(
 
 /// Zero-allocation tendon evaluation writing intermediate routing geometry, segment tensions,
 /// and action–reaction forces into `scratch`.
-#[allow(clippy::too_many_arguments)]
 pub fn eval_tendon_with_scratch(
     waypoints: &[WaypointDef],
     params: TendonParams,
@@ -1131,13 +1138,7 @@ pub fn eval_tendon_with_scratch(
     let n = waypoints.len();
     debug_assert!(n >= 2);
 
-    solve_tendon_routing_into(
-        waypoints,
-        bodies_by_wp,
-        prev_roller_senses,
-        prev_roller_thetas,
-        &mut scratch.geom,
-    );
+    solve_tendon_routing_into(waypoints, bodies_by_wp, prev_roller_senses, prev_roller_thetas, &mut scratch.geom);
     let geom = &scratch.geom;
 
     scratch.active_idx.clear();
@@ -1205,11 +1206,7 @@ pub fn eval_tendon_with_scratch(
             WaypointKind::Pinhole => {
                 let d_in = scratch.seg_dir[k - 1];
                 let d_out = scratch.seg_dir[k];
-                if norm3(d_in) > 0.5 && norm3(d_out) > 0.5 {
-                    dot3(d_in, d_out).clamp(-1.0, 1.0).acos()
-                } else {
-                    0.0
-                }
+                if norm3(d_in) > 0.5 && norm3(d_out) > 0.5 { dot3(d_in, d_out).clamp(-1.0, 1.0).acos() } else { 0.0 }
             }
             WaypointKind::Anchor => 0.0,
         };
@@ -1271,9 +1268,8 @@ pub fn eval_tendon_with_scratch(
         scratch.in_arc_rate[k] = r * phi_in_dot;
         scratch.out_arc_rate[k] = r * phi_out_dot;
         // Sum == (d_in.t_in - 1)*R*phi_in_dot + (1 - d_out.t_out)*R*phi_out_dot
-        length_rate += scratch.slide_before[k]
-            + (scratch.out_arc_rate[k] - scratch.in_arc_rate[k])
-            + scratch.slide_after[k];
+        length_rate +=
+            scratch.slide_before[k] + (scratch.out_arc_rate[k] - scratch.in_arc_rate[k]) + scratch.slide_after[k];
     }
 
     // 4. Constitutive unilateral tension T_base
@@ -1328,11 +1324,7 @@ pub fn eval_tendon_with_scratch(
     for k in 1..(na - 1) {
         weighted_g += scratch.arc_len[k] * scratch.arc_g_avg[k];
     }
-    let g_bar = if total_len > 1e-12 && weighted_g > 1e-30 {
-        weighted_g / total_len
-    } else {
-        1.0
-    };
+    let g_bar = if total_len > 1e-12 && weighted_g > 1e-30 { weighted_g / total_len } else { 1.0 };
 
     let t0 = if t_base > 0.0 { t_base / g_bar } else { 0.0 };
     scratch.segment_tensions.clear();
@@ -1356,11 +1348,7 @@ pub fn eval_tendon_with_scratch(
             let ia = active_idx[e];
             let ib = active_idx[e + 1];
             let f_vec = scale3(scratch.seg_dir[e], te);
-            scratch.forces.push(BodyPointForce {
-                body: waypoints[ia].body,
-                point: geom.p_out[ia],
-                force: f_vec,
-            });
+            scratch.forces.push(BodyPointForce { body: waypoints[ia].body, point: geom.p_out[ia], force: f_vec });
             scratch.force_wp.push(ia);
             scratch.forces.push(BodyPointForce {
                 body: waypoints[ib].body,
@@ -1488,7 +1476,12 @@ mod tests {
 
         // Must reject roller with non-positive radius or non-anchor endpoints
         assert!(parse_path_json(r#"[{"kind":"anchor","body":"A","pos":[0,0,0]}]"#).is_err());
-        assert!(parse_path_json(r#"[{"kind":"pinhole","body":"A","pos":[0,0,0]},{"kind":"anchor","body":"B","pos":[1,0,0]}]"#).is_err());
+        assert!(
+            parse_path_json(
+                r#"[{"kind":"pinhole","body":"A","pos":[0,0,0]},{"kind":"anchor","body":"B","pos":[1,0,0]}]"#
+            )
+            .is_err()
+        );
         assert!(parse_path_json(r#"[{"kind":"anchor","body":"A","pos":[0,0,0]},{"kind":"roller","body":"R","pos":[0.5,0,0],"radius":0.0},{"kind":"anchor","body":"B","pos":[1,0,0]}]"#).is_err());
     }
 
@@ -1567,13 +1560,8 @@ mod tests {
             roller(1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r, 0.5, -1),
             anchor(2, [-1.0, -r, 0.0]),
         ];
-        let params = TendonParams {
-            stiffness: 1000.0,
-            damping: 0.0,
-            rest_length: 2.0,
-            v_eps: 1e-3,
-            winch_radius: 0.02,
-        };
+        let params =
+            TendonParams { stiffness: 1000.0, damping: 0.0, rest_length: 2.0, v_eps: 1e-3, winch_radius: 0.02 };
         let bodies = |id: i32| match id {
             0 => BodyKin { vel: [v, 0.0, 0.0], ..Default::default() },
             1 => BodyKin { angvel: [0.0, 0.0, -v / r], ..Default::default() },
@@ -1595,10 +1583,30 @@ mod tests {
             anchor(3, [-0.1, 0.15, 0.2]),
         ];
         let base_bodies = [
-            BodyKin { pos: [-0.8, 0.3, 0.1], quat: [1.0, 0.0, 0.0, 0.0], vel: [0.3, -0.4, 0.2], angvel: [0.5, -0.2, 0.7] },
-            BodyKin { pos: [-0.2, 0.1, 0.4], quat: [1.0, 0.0, 0.0, 0.0], vel: [-0.1, 0.2, -0.3], angvel: [0.1, 0.4, -0.2] },
-            BodyKin { pos: [0.4, 0.2, 0.0], quat: [1.0, 0.0, 0.0, 0.0], vel: [0.25, 0.15, -0.1], angvel: [0.6, 1.8, -0.4] },
-            BodyKin { pos: [0.9, -0.5, 0.3], quat: [1.0, 0.0, 0.0, 0.0], vel: [-0.2, 0.5, 0.1], angvel: [-0.3, 0.2, 0.4] },
+            BodyKin {
+                pos: [-0.8, 0.3, 0.1],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [0.3, -0.4, 0.2],
+                angvel: [0.5, -0.2, 0.7],
+            },
+            BodyKin {
+                pos: [-0.2, 0.1, 0.4],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [-0.1, 0.2, -0.3],
+                angvel: [0.1, 0.4, -0.2],
+            },
+            BodyKin {
+                pos: [0.4, 0.2, 0.0],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [0.25, 0.15, -0.1],
+                angvel: [0.6, 1.8, -0.4],
+            },
+            BodyKin {
+                pos: [0.9, -0.5, 0.3],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [-0.2, 0.5, 0.1],
+                angvel: [-0.3, 0.2, 0.4],
+            },
         ];
         let advance = |dt: f64| -> [BodyKin; 4] {
             let mut out = base_bodies;
@@ -1622,12 +1630,7 @@ mod tests {
         let evp = eval_tendon(&wps, params, |i| bp[i as usize], 0.0, 0.0, &ev0.roller_senses);
         let evm = eval_tendon(&wps, params, |i| bm[i as usize], 0.0, 0.0, &ev0.roller_senses);
         let fd_rate = (evp.length - evm.length) / (2.0 * eps);
-        assert!(
-            (ev0.length_rate - fd_rate).abs() < 1e-6,
-            "analytic dL/dt = {} vs FD = {}",
-            ev0.length_rate,
-            fd_rate
-        );
+        assert!((ev0.length_rate - fd_rate).abs() < 1e-6, "analytic dL/dt = {} vs FD = {}", ev0.length_rate, fd_rate);
     }
 
     #[test]
@@ -1697,16 +1700,8 @@ mod tests {
 
     #[test]
     fn path_reversal_symmetry_with_pinhole_friction() {
-        let wps_fwd = vec![
-            anchor(0, [-1.0, 0.0, 0.0]),
-            pinhole(1, [0.0, 0.0, 0.0], 0.4),
-            anchor(2, [0.0, -1.0, 0.0]),
-        ];
-        let wps_rev = vec![
-            anchor(2, [0.0, -1.0, 0.0]),
-            pinhole(1, [0.0, 0.0, 0.0], 0.4),
-            anchor(0, [-1.0, 0.0, 0.0]),
-        ];
+        let wps_fwd = vec![anchor(0, [-1.0, 0.0, 0.0]), pinhole(1, [0.0, 0.0, 0.0], 0.4), anchor(2, [0.0, -1.0, 0.0])];
+        let wps_rev = vec![anchor(2, [0.0, -1.0, 0.0]), pinhole(1, [0.0, 0.0, 0.0], 0.4), anchor(0, [-1.0, 0.0, 0.0])];
         let params = TendonParams { stiffness: 2000.0, damping: 0.0, rest_length: 1.8, v_eps: 1e-4, winch_radius: 0.0 };
         let bodies = |id: i32| match id {
             0 => BodyKin { vel: [0.05, 0.0, 0.0], ..Default::default() },
@@ -1726,7 +1721,8 @@ mod tests {
     #[test]
     fn unilateral_slack_tendon_zero_force() {
         let wps = vec![anchor(0, [0.0, 0.0, 0.0]), anchor(1, [0.5, 0.0, 0.0])];
-        let params = TendonParams { stiffness: 1000.0, damping: 10.0, rest_length: 1.0, v_eps: 1e-3, winch_radius: 0.02 };
+        let params =
+            TendonParams { stiffness: 1000.0, damping: 10.0, rest_length: 1.0, v_eps: 1e-3, winch_radius: 0.02 };
         let ev = eval_tendon(&wps, params, |_| BodyKin::default(), 0.0, 0.0, &[1.0; 2]);
         assert_eq!(ev.tension_start, 0.0);
         assert_eq!(ev.tension_end, 0.0);
@@ -1840,10 +1836,7 @@ mod tests {
             -1.0,
             Some(th_prev),
         );
-        assert!(
-            (th_step2 - th_step1).abs() < 0.25,
-            "capstan unwrap jumped: th1={th_step1}, th2={th_step2}"
-        );
+        assert!((th_step2 - th_step1).abs() < 0.25, "capstan unwrap jumped: th1={th_step1}, th2={th_step2}");
     }
 
     #[test]
@@ -1858,13 +1851,7 @@ mod tests {
             roller(1, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r, 0.5, -1),
             anchor(2, [0.0, -r, 0.0]), // base pos, overridden by Body 2 below
         ];
-        let params = TendonParams {
-            stiffness: 1000.0,
-            damping: 0.0,
-            rest_length: 1.5,
-            v_eps: 1e-4,
-            winch_radius: 0.0,
-        };
+        let params = TendonParams { stiffness: 1000.0, damping: 0.0, rest_length: 1.5, v_eps: 1e-4, winch_radius: 0.0 };
         let bodies_entry_unpeel = |id: i32| match id {
             0 => BodyKin { vel: [0.0, 0.5, 0.0], ..Default::default() },
             2 => BodyKin { pos: [r, -1.0 + r, 0.0], ..Default::default() },
@@ -1879,11 +1866,7 @@ mod tests {
         );
 
         let bodies_exit_unpeel = |id: i32| match id {
-            2 => BodyKin {
-                pos: [r, -1.0 + r, 0.0],
-                vel: [0.5, 0.0, 0.0],
-                ..Default::default()
-            },
+            2 => BodyKin { pos: [r, -1.0 + r, 0.0], vel: [0.5, 0.0, 0.0], ..Default::default() },
             _ => BodyKin::default(),
         };
         let ev_exit = eval_tendon(&wps, params, bodies_exit_unpeel, 0.0, 0.0, &[-1.0; 3]);

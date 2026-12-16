@@ -49,11 +49,7 @@ impl SpatialGrid {
     fn cell_of(pos: [f64; 3], inv_cell: f64, dim3: bool) -> [i32; 3] {
         let ix = (pos[0] * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32;
         let iy = (pos[1] * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32;
-        let iz = if dim3 {
-            (pos[2] * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32
-        } else {
-            0
-        };
+        let iz = if dim3 { (pos[2] * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32 } else { 0 };
         [ix, iy, iz]
     }
 
@@ -72,8 +68,7 @@ impl SpatialGrid {
 
     #[inline]
     fn hash_cell(c: [i32; 3], mask: usize) -> usize {
-        let h = (c[0] as u32)
-            .wrapping_mul(73_856_093)
+        let h = (c[0] as u32).wrapping_mul(73_856_093)
             ^ (c[1] as u32).wrapping_mul(19_349_663)
             ^ (c[2] as u32).wrapping_mul(83_492_791);
         (h as usize) & mask
@@ -133,20 +128,13 @@ impl SpatialGrid {
 
         let nx = (c_max[0] as i64) - (c_min[0] as i64) + 1;
         let ny = (c_max[1] as i64) - (c_min[1] as i64) + 1;
-        let nz = if dim3 {
-            (c_max[2] as i64) - (c_min[2] as i64) + 1
-        } else {
-            1
-        };
+        let nz = if dim3 { (c_max[2] as i64) - (c_min[2] as i64) + 1 } else { 1 };
         let max_dense = (8 * n).max(4096).min(4_000_000) as i64;
         let use_dense = all_finite
             && nx > 0
             && ny > 0
             && nz > 0
-            && nx
-                .checked_mul(ny)
-                .and_then(|v| v.checked_mul(nz))
-                .is_some_and(|tot| tot <= max_dense);
+            && nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)).is_some_and(|tot| tot <= max_dense);
 
         if use_dense {
             self.dense = true;
@@ -297,20 +285,13 @@ impl SpatialGrid {
 
         let nx = (c_max[0] as i64) - (c_min[0] as i64) + 1;
         let ny = (c_max[1] as i64) - (c_min[1] as i64) + 1;
-        let nz = if dim3 {
-            (c_max[2] as i64) - (c_min[2] as i64) + 1
-        } else {
-            1
-        };
+        let nz = if dim3 { (c_max[2] as i64) - (c_min[2] as i64) + 1 } else { 1 };
         let max_dense = (8 * n).max(4096).min(4_000_000) as i64;
         let use_dense = all_finite
             && nx > 0
             && ny > 0
             && nz > 0
-            && nx
-                .checked_mul(ny)
-                .and_then(|v| v.checked_mul(nz))
-                .is_some_and(|tot| tot <= max_dense);
+            && nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)).is_some_and(|tot| tot <= max_dense);
 
         let (table_size, nx_u, ny_u, mask, use_u64) = if use_dense {
             self.dense = true;
@@ -487,11 +468,8 @@ impl SpatialGrid {
         }
 
         if use_dense {
-            count_slices
-                .into_par_iter()
-                .zip(id_slices.into_par_iter())
-                .enumerate()
-                .for_each(|(p, (cslice, id_slice))| {
+            count_slices.into_par_iter().zip(id_slices.into_par_iter()).enumerate().for_each(
+                |(p, (cslice, id_slice))| {
                     let b0 = p * buckets_per_part;
                     let off0 = offsets[b0];
                     for c in 0..actual_chunks {
@@ -502,7 +480,8 @@ impl SpatialGrid {
                             id_slice[dst] = id;
                         }
                     }
-                });
+                },
+            );
         } else if use_u64 {
             let mut key_slices: Vec<&mut [u64]> = Vec::with_capacity(actual_parts);
             let mut rem_k = &mut self.sorted_key[..n];
@@ -583,13 +562,8 @@ impl SpatialGrid {
     }
 
     #[inline]
-    fn for_each_neighbor_dim<const DIM3: bool, F>(
-        &self,
-        pos: &[[f64; 3]],
-        q: [f64; 3],
-        r_sup2: f64,
-        mut f: F,
-    ) where
+    fn for_each_neighbor_dim<const DIM3: bool, F>(&self, pos: &[[f64; 3]], q: [f64; 3], r_sup2: f64, mut f: F)
+    where
         F: FnMut(usize, [f64; 3], f64),
     {
         if self.sorted_id.is_empty() || r_sup2 <= 0.0 {
@@ -607,13 +581,8 @@ impl SpatialGrid {
     /// Visit every particle `j` within `radius` (`r^2 < radius^2`) of `q`, supporting radii
     /// larger than `cell_size` (e.g., scaled flow probes) without falling back to an `O(N)` scan.
     #[inline]
-    pub fn for_each_neighbor_radius<F>(
-        &self,
-        pos: &[[f64; 3]],
-        q: [f64; 3],
-        radius: f64,
-        mut f: F,
-    ) where
+    pub fn for_each_neighbor_radius<F>(&self, pos: &[[f64; 3]], q: [f64; 3], radius: f64, mut f: F)
+    where
         F: FnMut(usize, [f64; 3], f64),
     {
         if self.sorted_id.is_empty() || radius <= 0.0 || !radius.is_finite() {
@@ -649,11 +618,7 @@ impl SpatialGrid {
         let c_hi = Self::cell_of([q[0] + r_pad, q[1] + r_pad, q[2] + r_pad], self.inv_cell, DIM3);
         let sx = (c_hi[0] as i64 - c_lo[0] as i64 + 1).max(0) as usize;
         let sy = (c_hi[1] as i64 - c_lo[1] as i64 + 1).max(0) as usize;
-        let sz = if DIM3 {
-            (c_hi[2] as i64 - c_lo[2] as i64 + 1).max(0) as usize
-        } else {
-            1
-        };
+        let sz = if DIM3 { (c_hi[2] as i64 - c_lo[2] as i64 + 1).max(0) as usize } else { 1 };
         let n_cells = sx.saturating_mul(sy).saturating_mul(sz);
         if n_cells > pos.len().max(256) {
             for (j, &pj) in pos.iter().enumerate() {
@@ -809,12 +774,7 @@ impl SpatialGrid {
         }
     }
 
-    fn any_neighbor_within_dim<const DIM3: bool>(
-        &self,
-        pos: &[[f64; 3]],
-        q: [f64; 3],
-        r2_lim: f64,
-    ) -> bool {
+    fn any_neighbor_within_dim<const DIM3: bool>(&self, pos: &[[f64; 3]], q: [f64; 3], r2_lim: f64) -> bool {
         if !q[0].is_finite() || !q[1].is_finite() || (DIM3 && !q[2].is_finite()) {
             return false;
         }
@@ -823,11 +783,7 @@ impl SpatialGrid {
         let c_hi = Self::cell_of([q[0] + r_pad, q[1] + r_pad, q[2] + r_pad], self.inv_cell, DIM3);
         let sx = (c_hi[0] as i64 - c_lo[0] as i64 + 1).max(0) as usize;
         let sy = (c_hi[1] as i64 - c_lo[1] as i64 + 1).max(0) as usize;
-        let sz = if DIM3 {
-            (c_hi[2] as i64 - c_lo[2] as i64 + 1).max(0) as usize
-        } else {
-            1
-        };
+        let sz = if DIM3 { (c_hi[2] as i64 - c_lo[2] as i64 + 1).max(0) as usize } else { 1 };
         if sx.saturating_mul(sy).saturating_mul(sz) > pos.len().max(256) {
             return pos.iter().any(|&pj| {
                 let rx = q[0] - pj[0];
@@ -1039,11 +995,7 @@ mod tests {
             let mut hash_cell_pts = dense_pts.clone();
             hash_cell_pts[4095] = [5.0e6, -5.0e6, if dim3 { 5.0e6 } else { 0.0 }];
 
-            for (label, pts) in [
-                ("dense", &dense_pts),
-                ("hash_u64", &hash_u64_pts),
-                ("hash_cell", &hash_cell_pts),
-            ] {
+            for (label, pts) in [("dense", &dense_pts), ("hash_u64", &hash_u64_pts), ("hash_cell", &hash_cell_pts)] {
                 let mut g_ser = SpatialGrid::new();
                 g_ser.build_serial(pts, 0.15, dim3);
                 let mut g_par = SpatialGrid::new();

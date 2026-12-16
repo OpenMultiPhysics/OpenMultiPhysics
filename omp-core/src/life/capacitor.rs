@@ -24,19 +24,15 @@
 //!   (steep voltage exponent $n_v \approx 8.0$, $E_a \approx 0.85\text{ eV}$, Peck $n_{\text{rh}} \approx 2.66$).
 //! * Cumulative Miner aging damage: $D = \int dt / L(T_{\text{core}}(t), V(t), \text{RH})$.
 
-use crate::assemble::P;
-use crate::life::monitor::{find_channel, series, to_kelvin, Report};
+use crate::life::monitor::{Report, find_channel, series, to_kelvin};
 use crate::life::presets::resolve_capacitor_preset;
-use crate::life::project::{emit_projection, project_life, select_window, ProjectionSpec};
+use crate::life::project::{ProjectionSpec, emit_projection, project_life, select_window};
 use crate::life::thermal::{arrhenius_life, ten_degree_life};
+use crate::params::P;
 use crate::run::CaseResult;
 
 /// Capacitor technology presets for `ctl_life_capacitor`.
-pub const CAP_PRESETS: &[&str] = &[
-    "Al-Electrolytic",
-    "MKP Film",
-    "Custom",
-];
+pub const CAP_PRESETS: &[&str] = &["Al-Electrolytic", "MKP Film", "Custom"];
 
 /// Compute core hotspot temperature rise $\Delta T_{\text{core}}(t)$ [K] from ripple current
 /// history `i_rip` [A], ESR [$\Omega$], core-to-ambient thermal resistance `r_th_ca` [K/W], and
@@ -112,11 +108,7 @@ pub fn capacitor_life_h(
     } else {
         1.0
     };
-    let rh_fac = if rh_exp != 0.0 && rh > 0.0 && rh_ref > 0.0 {
-        (rh_ref / rh).powf(rh_exp)
-    } else {
-        1.0
-    };
+    let rh_fac = if rh_exp != 0.0 && rh > 0.0 && rh_ref > 0.0 { (rh_ref / rh).powf(rh_exp) } else { 1.0 };
     l_th * v_fac * rh_fac
 }
 
@@ -166,14 +158,26 @@ pub fn evaluate_capacitor(p: &P, res: &CaseResult) -> Result<Report, String> {
     let mut use_arrhenius = if is_custom { p.boolean("use_arrhenius") } else { is_film };
     let mut l_ref_h = p.num("l_ref")?;
     let mut t_ref_k = p.num("t_ref_c")? + 273.15;
-    let mut ea_ev = if is_custom { p.num("ea_ev")? } else if is_film { 0.85 } else { 0.94 };
+    let mut ea_ev = if is_custom {
+        p.num("ea_ev")?
+    } else if is_film {
+        0.85
+    } else {
+        0.94
+    };
     let mut doubling_k = if is_custom { p.num("doubling")? } else { 10.0 };
     let mut v_rated = p.num("v_rated")?;
     let mut v_exp = if is_custom {
         p.num("v_exp")?
     } else {
         let u = p.num("v_exp")?;
-        if u > 0.0 { u } else if is_film { 8.0 } else { 3.0 }
+        if u > 0.0 {
+            u
+        } else if is_film {
+            8.0
+        } else {
+            3.0
+        }
     };
     let rh = p.num("rh_pct")?;
     let rh_ref = p.num("rh_ref_pct")?;
@@ -184,15 +188,27 @@ pub fn evaluate_capacitor(p: &P, res: &CaseResult) -> Result<Report, String> {
 
     if let Some(ref cp) = user_cap {
         use_arrhenius = cp.use_arrhenius;
-        if cp.l_ref_h > 0.0 { l_ref_h = cp.l_ref_h; }
+        if cp.l_ref_h > 0.0 {
+            l_ref_h = cp.l_ref_h;
+        }
         t_ref_k = cp.t_ref_c + 273.15;
         ea_ev = cp.ea_ev;
-        if cp.doubling_k > 0.0 { doubling_k = cp.doubling_k; }
-        if cp.v_rated > 0.0 { v_rated = cp.v_rated; }
+        if cp.doubling_k > 0.0 {
+            doubling_k = cp.doubling_k;
+        }
+        if cp.v_rated > 0.0 {
+            v_rated = cp.v_rated;
+        }
         v_exp = cp.v_exp;
-        if let Some(v) = cp.esr { esr = v.max(0.0); }
-        if let Some(v) = cp.r_th_ca { r_th_ca = v.max(0.0); }
-        if let Some(v) = cp.rh_exp { rh_exp = v; }
+        if let Some(v) = cp.esr {
+            esr = v.max(0.0);
+        }
+        if let Some(v) = cp.r_th_ca {
+            r_th_ca = v.max(0.0);
+        }
+        if let Some(v) = cp.rh_exp {
+            rh_exp = v;
+        }
     }
     if !(l_ref_h > 0.0) {
         return Err("capacitor reference life L_ref must be positive".into());

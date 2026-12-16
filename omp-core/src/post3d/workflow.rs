@@ -12,8 +12,8 @@
 //! heat generation whose analytic solution is known:
 //! $T(x) = T_0 + (T_1 - T_0)\,x/L + \frac{q}{2k}\,x\,(L - x)$.
 
-use super::mapper::{map_nodal, MapMethod};
-use super::{scale, TetMesh, V3};
+use super::mapper::{MapMethod, map_nodal};
+use super::{TetMesh, V3, scale};
 use crate::fe::geom::norm;
 
 /// Equivalent nodal thermal loads [N] of the nodal temperature field `temp` [K] on `mesh` for an
@@ -82,7 +82,12 @@ pub fn thermal_to_structural_demo() -> Result<ThermalMapDemo, String> {
     let cons_lin = map_nodal(&thermal, &lin, &structural, MapMethod::Consistent, None)?;
     let vs = structural.volume();
     let max_err = structural.nodes.iter().zip(&cons.values).map(|(p, t)| (t - analytic(*p)).abs()).fold(0.0, f64::max);
-    let max_err_lin = structural.nodes.iter().zip(&cons_lin.values).map(|(p, t)| (t - (t0 + (t1 - t0) * p[0] / l)).abs()).fold(0.0, f64::max);
+    let max_err_lin = structural
+        .nodes
+        .iter()
+        .zip(&cons_lin.values)
+        .map(|(p, t)| (t - (t0 + (t1 - t0) * p[0] / l)).abs())
+        .fold(0.0, f64::max);
 
     let loads = thermal_load_vector(&structural, &l2.values, t_ref, alpha, young, nu);
     let mut sum = [0.0; 3];
@@ -118,6 +123,16 @@ pub fn demo_report_text(d: &ThermalMapDemo) -> String {
          consistent mapping: max error vs analytic {:.3e} K (linear field {:.3e} K)\n\
          thermal load vector: |sum| {:.3e} N (equilibrium), max nodal load {:.3e} N\n\
          free elongation alpha*mean(dT)*L = {:.6e} m\n",
-        d.n_thermal_nodes, d.n_struct_nodes, d.mean_t_thermal, d.mean_t_l2, d.mean_t_lumped, d.mean_t_consistent, d.max_err_consistent, d.max_err_consistent_linear, d.load_sum, d.load_max, d.free_elongation
+        d.n_thermal_nodes,
+        d.n_struct_nodes,
+        d.mean_t_thermal,
+        d.mean_t_l2,
+        d.mean_t_lumped,
+        d.mean_t_consistent,
+        d.max_err_consistent,
+        d.max_err_consistent_linear,
+        d.load_sum,
+        d.load_max,
+        d.free_elongation
     )
 }

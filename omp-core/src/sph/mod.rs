@@ -16,5 +16,5 @@ pub mod kernel;
 pub mod link;
 pub mod solver;
 
-pub use defs::{defs, is_sph, notes};
+pub use defs::{channel_notes, defs, is_sph, notes, specific_help};
 pub use link::{SphRt, validate};

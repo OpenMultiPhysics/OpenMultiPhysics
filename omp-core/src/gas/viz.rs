@@ -108,14 +108,24 @@ pub fn outline_from_faces(len: f64, d: &[f32], frame: [f32; 4]) -> Option<Outlin
         return None;
     }
     let n = d.len() - 1;
-    let wall: Vec<[f32; 2]> = d.iter().enumerate().map(|(j, dj)| [(len * j as f64 / n as f64) as f32, 0.5 * dj]).collect();
+    let wall: Vec<[f32; 2]> =
+        d.iter().enumerate().map(|(j, dj)| [(len * j as f64 / n as f64) as f32, 0.5 * dj]).collect();
     let imin = d.iter().position(|v| *v <= dmin).unwrap_or(0);
     let throat = (imin > 0 && imin < n).then(|| wall[imin][0]);
     let mut marks = vec![];
     if let Some(x) = throat {
         marks.push(("narrowest section".to_string(), x));
     }
-    Some(OutlineGeo { wall, axisymmetric: true, throat, marks, dyn_marks: vec![], back_pressure: None, stations: vec![], frame })
+    Some(OutlineGeo {
+        wall,
+        axisymmetric: true,
+        throat,
+        marks,
+        dyn_marks: vec![],
+        back_pressure: None,
+        stations: vec![],
+        frame,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,8 +334,16 @@ pub(super) enum Role {
 
 /// Builds the map layout of the network. `nets` are the groups of wired gas interfaces, `role` the
 /// role of each interface in the network, `vol_net` the node (net) of each node volume.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>], net_of: &HashMap<(u32, String), usize>, role: &dyn Fn(&(u32, String)) -> Option<Role>, vol_net: &HashMap<usize, usize>, signals: &[Vec<(u32, String)>], p_amb: f64) -> FlowLayout {
+pub(super) fn layout(
+    project: &Project,
+    rt: &Runtime,
+    nets: &[Vec<(u32, String)>],
+    net_of: &HashMap<(u32, String), usize>,
+    role: &dyn Fn(&(u32, String)) -> Option<Role>,
+    vol_net: &HashMap<usize, usize>,
+    signals: &[Vec<(u32, String)>],
+    p_amb: f64,
+) -> FlowLayout {
     let mut interfaces: HashMap<(u32, String), [f32; 2]> = HashMap::new();
     for c in project.components.iter().filter(|c| super::is_gas(&c.kind)) {
         for (p, pt, _) in library::interface_points(c) {
@@ -334,13 +352,19 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
     }
     let comp = |name: &str| project.components.iter().find(|c| c.name == name && super::is_gas(&c.kind));
     let kind_of: HashMap<u32, &str> = project.components.iter().map(|c| (c.id, c.kind.as_str())).collect();
-    let is_inj = |m: &(u32, String)| matches!(kind_of.get(&m.0).copied(), Some("gas_fuel_injector") | Some("gas_injector"));
+    let is_inj =
+        |m: &(u32, String)| matches!(kind_of.get(&m.0).copied(), Some("gas_fuel_injector") | Some("gas_injector"));
     // node hubs: a volume interface, else the flow element interfaces (injectors excluded: they are drawn
     // onto the pipe they spray into), else the pipe ends, else the injector interfaces
     let hubs: Vec<Option<[f32; 2]>> = nets
         .iter()
         .map(|mem| {
-            let of = |r: Role, inj: bool| -> Vec<[f32; 2]> { mem.iter().filter(|m| role(m) == Some(r) && is_inj(m) == inj).filter_map(|m| interfaces.get(m).copied()).collect() };
+            let of = |r: Role, inj: bool| -> Vec<[f32; 2]> {
+                mem.iter()
+                    .filter(|m| role(m) == Some(r) && is_inj(m) == inj)
+                    .filter_map(|m| interfaces.get(m).copied())
+                    .collect()
+            };
             if mem.len() < 2 {
                 return None;
             }
@@ -348,12 +372,20 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
             if let Some(p) = v.first() {
                 return Some(*p);
             }
-            centroid(&of(Role::Flow, false)).or_else(|| centroid(&of(Role::End, false))).or_else(|| centroid(&of(Role::Flow, true)))
+            centroid(&of(Role::Flow, false))
+                .or_else(|| centroid(&of(Role::End, false)))
+                .or_else(|| centroid(&of(Role::Flow, true)))
         })
         .collect();
-    let hub_of = |id: u32, interface: &str| -> Option<[f32; 2]> { net_of.get(&(id, interface.to_string())).and_then(|n| hubs[*n]) };
+    let hub_of = |id: u32, interface: &str| -> Option<[f32; 2]> {
+        net_of.get(&(id, interface.to_string())).and_then(|n| hubs[*n])
+    };
     let interface_of = |id: u32, interface: &str| interfaces.get(&(id, interface.to_string())).copied();
-    let mut out = FlowLayout { species: rt.report_species.iter().map(|k| rt.mech.species[*k].name.clone()).collect(), p_amb, ..Default::default() };
+    let mut out = FlowLayout {
+        species: rt.report_species.iter().map(|k| rt.mech.species[*k].name.clone()).collect(),
+        p_amb,
+        ..Default::default()
+    };
     let mut extra_pts: Vec<[f32; 2]> = vec![];
 
     // ------------------------------------------------------------------ pipes
@@ -365,10 +397,12 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let periodic = matches!(p.ends, [End::Pipe(a, 1), End::Pipe(b, 0)] if a == b && rt.pipes[a].comp == p.comp);
         let path = if periodic {
             let r = 0.42 * library::MAP_BOX[1];
-            (0..=72).map(|i| {
-                let a = 2.0 * std::f32::consts::PI * i as f32 / 72.0 - 0.5 * std::f32::consts::PI;
-                [pos[0] + r * a.cos(), pos[1] + r * a.sin()]
-            }).collect()
+            (0..=72)
+                .map(|i| {
+                    let a = 2.0 * std::f32::consts::PI * i as f32 / 72.0 - 0.5 * std::f32::consts::PI;
+                    [pos[0] + r * a.cos(), pos[1] + r * a.sin()]
+                })
+                .collect()
         } else {
             match (c, kind.as_str()) {
                 (Some(c), "gas_helmholtz") | (Some(c), "gas_quarter_wave") => {
@@ -378,7 +412,8 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
                     vec![a, [pos[0] + dir[0] * reach, pos[1] + dir[1] * reach]]
                 }
                 (Some(c), _) => {
-                    let (pa, pb) = if kind == "gas_muffler" || kind == super::nozzle::KIND { ("in", "out") } else { ("a", "b") };
+                    let (pa, pb) =
+                        if kind == "gas_muffler" || kind == super::nozzle::KIND { ("in", "out") } else { ("a", "b") };
                     let a = hub_of(c.id, pa).or_else(|| interface_of(c.id, pa)).unwrap_or(pos);
                     let b = hub_of(c.id, pb).or_else(|| interface_of(c.id, pb)).unwrap_or(pos);
                     curve(a, pos, b)
@@ -404,7 +439,17 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
             }
             _ => None,
         };
-        out.pipes.push(PipeGeo { comp: p.comp.clone(), kind, len: p.len, n: p.n, d, path, periodic, closed: [p.ends[0] == End::Wall, p.ends[1] == End::Wall], outline });
+        out.pipes.push(PipeGeo {
+            comp: p.comp.clone(),
+            kind,
+            len: p.len,
+            n: p.n,
+            d,
+            path,
+            periodic,
+            closed: [p.ends[0] == End::Wall, p.ends[1] == End::Wall],
+            outline,
+        });
     }
 
     // ------------------------------------------------------------------ volumes
@@ -429,7 +474,15 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         } else {
             ("ambient".to_string(), [0.0, 0.0], false)
         };
-        out.vols.push(VolGeo { comp: v.comp.clone(), kind, tag: v.tag.clone(), v: v.v, pos, show, fixed: v.fixed.is_some() });
+        out.vols.push(VolGeo {
+            comp: v.comp.clone(),
+            kind,
+            tag: v.tag.clone(),
+            v: v.v,
+            pos,
+            show,
+            fixed: v.fixed.is_some(),
+        });
     }
 
     // ------------------------------------------------------------------ cylinders
@@ -441,9 +494,10 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let pe = interface_of(id, "exhaust").unwrap_or([pos[0] + 38.0, pos[1]]);
         for (interface, p) in [("intake", pi), ("exhaust", pe)] {
             if let Some(h) = hub_of(id, interface)
-                && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5 {
-                    out.links.push([p, h]);
-                }
+                && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5
+            {
+                out.links.push([p, h]);
+            }
         }
         extra_pts.push([pos[0] - 40.0, pos[1] - 40.0]);
         extra_pts.push([pos[0] + 40.0, pos[1] + 140.0]);
@@ -545,11 +599,18 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
             let on_pipe = hub_of(id, "node").and_then(|h| {
                 out.pipes.iter().filter(|p| !p.periodic && p.path.len() >= 2).find_map(|p| {
                     let close = |q: [f32; 2]| (q[0] - h[0]).hypot(q[1] - h[1]) < 2.0;
-                    let end = if close(p.path[0]) { 0 } else if close(p.path[p.path.len() - 1]) { 1 } else { return None };
+                    let end = if close(p.path[0]) {
+                        0
+                    } else if close(p.path[p.path.len() - 1]) {
+                        1
+                    } else {
+                        return None;
+                    };
                     let plen: f32 = p.path.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
                     let (q, t) = along_from_end(&p.path, end, (0.3 * plen).min(36.0));
                     let n = rot(t);
-                    let n = if n[0] * (q[0] - centre[0]) + n[1] * (q[1] - centre[1]) >= 0.0 { n } else { [-n[0], -n[1]] };
+                    let n =
+                        if n[0] * (q[0] - centre[0]) + n[1] * (q[1] - centre[1]) >= 0.0 { n } else { [-n[0], -n[1]] };
                     Some((q, n))
                 })
             });
@@ -575,9 +636,10 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         if !snapped {
             for (interface, p) in [(pa, Some(a)), (pb, b)] {
                 if let (Some(p), Some(h)) = (p, if interface.is_empty() { None } else { hub_of(id, interface) })
-                    && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5 {
-                        out.links.push([p, h]);
-                    }
+                    && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5
+                {
+                    out.links.push([p, h]);
+                }
             }
         }
         out.flows.push(FlowGeo { comp: f.comp.clone(), kind, pos, a, b, d, d2, shaft, show });
@@ -587,9 +649,10 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         let Some(h) = hubs[ni] else { continue };
         for m in mem.iter().filter(|m| role(m) == Some(Role::Vol)) {
             if let Some(p) = interfaces.get(m)
-                && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5 {
-                    out.links.push([*p, h]);
-                }
+                && (p[0] - h[0]).hypot(p[1] - h[1]) > 0.5
+            {
+                out.links.push([*p, h]);
+            }
         }
     }
 
@@ -623,9 +686,14 @@ pub(super) fn layout(project: &Project, rt: &Runtime, nets: &[Vec<(u32, String)>
         extra_pts.push(pos);
     }
     // control wires run from the ECU to each device it drives (nets without an ECU are internal)
-    let pos_of = |m: &(u32, String)| -> Option<[f32; 2]> { moved.get(&m.0).copied().or_else(|| interfaces.get(m).copied()) };
+    let pos_of =
+        |m: &(u32, String)| -> Option<[f32; 2]> { moved.get(&m.0).copied().or_else(|| interfaces.get(m).copied()) };
     for mem in signals.iter().filter(|m| m.len() > 1) {
-        let ecu = mem.iter().find(|m| kind_of.get(&m.0).copied() == Some("gas_ecu")).and_then(|m| project.comp(m.0)).map(|c| c.pos);
+        let ecu = mem
+            .iter()
+            .find(|m| kind_of.get(&m.0).copied() == Some("gas_ecu"))
+            .and_then(|m| project.comp(m.0))
+            .map(|c| c.pos);
         if let Some(e) = ecu {
             for m in mem.iter().filter(|m| kind_of.get(&m.0).copied() != Some("gas_ecu")) {
                 if let Some(p) = pos_of(m) {
@@ -729,7 +797,8 @@ impl Runtime {
                     let r = &self.rotors[*rotor];
                     let open_f: f64 = (0..3)
                         .map(|j| {
-                            let a = super::rotary::RotaryRotor::cycle_deg_1080(r.theta + r.phase + (j as f64) * 2.0 * PI);
+                            let a =
+                                super::rotary::RotaryRotor::cycle_deg_1080(r.theta + r.phase + (j as f64) * 2.0 * PI);
                             r.ports[*which].open_frac(a)
                         })
                         .sum::<f64>()
@@ -741,12 +810,22 @@ impl Runtime {
                 FlowKind::Injector { .. } => (if fl.mdot_mean.abs() > 0.0 { 1.0 } else { 0.0 }, 0.0),
                 FlowKind::Source { q } => (1.0, q.eval(t)),
                 FlowKind::Throttle(th) => (th.frac, th.angle()),
-                FlowKind::FuelInj(inj) => (if inj.inj_rate > 0.0 { 1.0 } else { 0.0 }, if inj.cut { 0.0 } else { inj.mass * 1e6 }),
+                FlowKind::FuelInj(inj) => {
+                    (if inj.inj_rate > 0.0 { 1.0 } else { 0.0 }, if inj.cut { 0.0 } else { inj.mass * 1e6 })
+                }
             };
             f.flows.push([fl.mdot_mean as f32, open as f32, aux as f32]);
         }
         for c in &self.cyls {
-            f.cyls.push([c.theta as f32, c.x as f32, c.lift[0] as f32, c.lift[1] as f32, c.xb as f32, c.q_rate as f32, c.cycle_deg(c.theta) as f32]);
+            f.cyls.push([
+                c.theta as f32,
+                c.x as f32,
+                c.lift[0] as f32,
+                c.lift[1] as f32,
+                c.xb as f32,
+                c.q_rate as f32,
+                c.cycle_deg(c.theta) as f32,
+            ]);
         }
         for r in &self.rotors {
             let p0 = self.vols[r.vols[0]].p as f32;
@@ -780,12 +859,29 @@ impl Runtime {
         f.ecus = self
             .ecus
             .iter()
-            .map(|e| vec![e.rpm as f32, e.pedal_now as f32, e.throttle_cmd as f32, (e.map_p * 1e-5) as f32, e.advance as f32, (e.fuel_mass * 1e6) as f32, e.pulse_ms as f32, if e.lambda_meas.is_finite() { e.lambda_meas as f32 } else { 0.0 }, (e.trim * 100.0) as f32, if e.rev_cut || e.decel_cut { 1.0 } else { 0.0 }])
+            .map(|e| {
+                vec![
+                    e.rpm as f32,
+                    e.pedal_now as f32,
+                    e.throttle_cmd as f32,
+                    (e.map_p * 1e-5) as f32,
+                    e.advance as f32,
+                    (e.fuel_mass * 1e6) as f32,
+                    e.pulse_ms as f32,
+                    if e.lambda_meas.is_finite() { e.lambda_meas as f32 } else { 0.0 },
+                    (e.trim * 100.0) as f32,
+                    if e.rev_cut || e.decel_cut { 1.0 } else { 0.0 },
+                ]
+            })
             .collect();
-        f.sparks = self.cyls.iter().map(|c| match &c.spark {
-            Some(sp) => [sp.advance as f32, sp.since.min(1e6) as f32, sp.knock as f32, 1.0],
-            None => [0.0; 4],
-        }).collect();
+        f.sparks = self
+            .cyls
+            .iter()
+            .map(|c| match &c.spark {
+                Some(sp) => [sp.advance as f32, sp.since.min(1e6) as f32, sp.knock as f32, 1.0],
+                None => [0.0; 4],
+            })
+            .collect();
         f.mics = self.mics.iter().map(|m| m.p as f32).collect();
         f
     }

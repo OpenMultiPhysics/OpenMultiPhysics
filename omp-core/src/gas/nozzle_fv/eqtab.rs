@@ -79,15 +79,30 @@ impl EqTable {
         }
         // inert: every element of the species is carried by this species only
         let carriers = |e: &str| mech.species.iter().filter(|s| s.atoms(e) > 0.0).count();
-        let inert: Vec<usize> = (0..ns).filter(|k| !mech.species[*k].elems.is_empty() && mech.species[*k].elems.iter().all(|(e, _)| carriers(e) == 1)).collect();
+        let inert: Vec<usize> = (0..ns)
+            .filter(|k| {
+                !mech.species[*k].elems.is_empty() && mech.species[*k].elems.iter().all(|(e, _)| carriers(e) == 1)
+            })
+            .collect();
         let frac: f64 = (0..ns).filter(|k| !inert.contains(k)).map(|k| y[k].max(0.0)).sum();
         if frac < 1e-9 {
             return None;
         }
-        let bt: Vec<f64> = names.iter().map(|e| (0..ns).filter(|k| !inert.contains(k)).map(|k| y[k].max(0.0) * mech.species[k].atoms(e) / mech.species[k].w).sum::<f64>() / frac).collect();
+        let bt: Vec<f64> = names
+            .iter()
+            .map(|e| {
+                (0..ns)
+                    .filter(|k| !inert.contains(k))
+                    .map(|k| y[k].max(0.0) * mech.species[k].atoms(e) / mech.species[k].w)
+                    .sum::<f64>()
+                    / frac
+            })
+            .collect();
         let elems: Vec<String> = names.iter().zip(&bt).filter(|(_, b)| **b > 0.0).map(|(e, _)| e.clone()).collect();
         let b: Vec<f64> = bt.iter().copied().filter(|b| *b > 0.0).collect();
-        let tab: Vec<usize> = (0..ns).filter(|k| !inert.contains(k) && mech.species[*k].elems.iter().all(|(e, _)| elems.contains(e))).collect();
+        let tab: Vec<usize> = (0..ns)
+            .filter(|k| !inert.contains(k) && mech.species[*k].elems.iter().all(|(e, _)| elems.contains(e)))
+            .collect();
         if tab.is_empty() || elems.is_empty() {
             return None;
         }
@@ -111,7 +126,14 @@ impl EqTable {
                 {
                     let r = tv(mech, &tab, &a, &w, &b, t0 + dt * start as f64, rho, &mut lam);
                     lam_start = lam.clone();
-                    store(mech, &tab, &r, t0 + dt * start as f64, &mut e_col[start], &mut y_col[start * ntab..(start + 1) * ntab]);
+                    store(
+                        mech,
+                        &tab,
+                        &r,
+                        t0 + dt * start as f64,
+                        &mut e_col[start],
+                        &mut y_col[start * ntab..(start + 1) * ntab],
+                    );
                 }
                 for it in start + 1..nt {
                     let t = t0 + dt * it as f64;
@@ -258,7 +280,8 @@ impl EqTable {
                 }
                 e_in + frac * e_tab_t(t) - e
             };
-            let mut a = (((t_guess.clamp(tlo, thi) - self.t0) / self.dt).floor() * self.dt + self.t0).min(thi - self.dt);
+            let mut a =
+                (((t_guess.clamp(tlo, thi) - self.t0) / self.dt).floor() * self.dt + self.t0).min(thi - self.dt);
             let mut fa = f(a);
             let mut b = a + self.dt;
             let mut fb = f(b);
@@ -324,12 +347,22 @@ impl EqTable {
 }
 
 /// Equilibrium at (T, ρ) of the table species: ln c_k [kmol/m³] (λ warm-started and updated).
-#[allow(clippy::too_many_arguments)]
-fn tv(mech: &Mech, tab: &[usize], a: &[Vec<f64>], _w: &[f64], b: &[f64], t: f64, rho: f64, lam: &mut [f64]) -> Vec<f64> {
+fn tv(
+    mech: &Mech,
+    tab: &[usize],
+    a: &[Vec<f64>],
+    _w: &[f64],
+    b: &[f64],
+    t: f64,
+    rho: f64,
+    lam: &mut [f64],
+) -> Vec<f64> {
     let ne = b.len();
     let lc0 = (P_REF / (RU * t)).ln();
     let g: Vec<f64> = tab.iter().map(|k| mech.species[*k].h_rt(t) - mech.species[*k].s_r(t)).collect();
-    let lnc = |lam: &[f64]| -> Vec<f64> { (0..tab.len()).map(|i| lc0 - g[i] + (0..ne).map(|j| a[i][j] * lam[j]).sum::<f64>()).collect() };
+    let lnc = |lam: &[f64]| -> Vec<f64> {
+        (0..tab.len()).map(|i| lc0 - g[i] + (0..ne).map(|j| a[i][j] * lam[j]).sum::<f64>()).collect()
+    };
     let target: Vec<f64> = b.iter().map(|bj| (rho * bj).ln()).collect();
     for _ in 0..200 {
         let x = lnc(lam);

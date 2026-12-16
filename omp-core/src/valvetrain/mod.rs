@@ -18,5 +18,5 @@ pub mod engine;
 pub mod link;
 pub mod viz;
 
-pub use defs::{defs, is_vt, notes};
+pub use defs::{channel_notes, defs, is_vt, notes, specific_help};
 pub use link::validate;

@@ -14,7 +14,7 @@
 //! e, c_s = Δx/(√3·Δt_LBM), m_a the added mass along e. κ is the part of that impulse that acts as the one-exchange
 //! feedback of the scheme. β, C and κ are calibrated against the LBM helper (`omp-lbm`; sudden start of a sphere and of a circular cylinder).
 
-use super::geom::{add, cross, dot, norm, scale, sub, Tri, V3};
+use super::geom::{Tri, V3, add, cross, dot, norm, scale, sub};
 use std::f64::consts::PI;
 
 /// Fluid the immersed-boundary forcing band (trilinear kernel, 2 forcing passes) carries at once, per unit wetted
@@ -235,10 +235,13 @@ pub fn sheet_moments(tris: &[Tri]) -> (f64, [[f64; 3]; 3]) {
 
 /// Projected wetted area Σ (a·n·e)²/|a·n| of oriented area elements (area × unit normal) along `e`.
 fn projected(elems: &[V3], e: V3) -> f64 {
-    elems.iter().map(|an| {
-        let a = norm(*an);
-        if a > 0.0 { dot(*an, e).powi(2) / a } else { 0.0 }
-    }).sum()
+    elems
+        .iter()
+        .map(|an| {
+            let a = norm(*an);
+            if a > 0.0 { dot(*an, e).powi(2) / a } else { 0.0 }
+        })
+        .sum()
 }
 
 /// Wetted area Σ|a·n| of oriented area elements.
@@ -258,7 +261,13 @@ pub fn estimate(shape: &Shape, rho: f64, elems: &[V3]) -> AddedMass {
             // a_i = √(5⟨x_i²⟩) (an ellipsoid has ⟨x_i²⟩ = a_i²/5)
             let a = ev.map(|x| (5.0 * x.max(0.0) / v.max(1e-300)).sqrt().max(1e-12));
             let k = ellipsoid_coeffs(a);
-            AddedMass { dirs, m: k.map(|ki| rho * v * ki), a_p: dirs.map(|e| projected(elems, e)), a_w: wetted(elems), plane: false }
+            AddedMass {
+                dirs,
+                m: k.map(|ki| rho * v * ki),
+                a_p: dirs.map(|e| projected(elems, e)),
+                a_w: wetted(elems),
+                plane: false,
+            }
         }
         Shape::Sheet { a, m2 } => {
             let (ev, dirs) = sym_eig3(m2);
@@ -269,7 +278,13 @@ pub fn estimate(shape: &Shape, rho: f64, elems: &[V3]) -> AddedMass {
             let ax = [s[0].max(1e-6 * amax), s[1].max(1e-6 * amax), s[2].max(1e-6 * amax)];
             let k = ellipsoid_coeffs(ax);
             let vol = 4.0 / 3.0 * PI * ax[0] * ax[1] * ax[2];
-            AddedMass { dirs, m: k.map(|ki| rho * vol * ki), a_p: dirs.map(|e| 2.0 * projected(elems, e)), a_w: 2.0 * wetted(elems).max(a), plane: false }
+            AddedMass {
+                dirs,
+                m: k.map(|ki| rho * vol * ki),
+                a_p: dirs.map(|e| 2.0 * projected(elems, e)),
+                a_w: 2.0 * wetted(elems).max(a),
+                plane: false,
+            }
         }
         Shape::Section { a, m2, span } => {
             let (ev, dirs) = sym_eig3(m2);
@@ -281,19 +296,37 @@ pub fn estimate(shape: &Shape, rho: f64, elems: &[V3]) -> AddedMass {
             AddedMass { dirs, m, a_p: dirs.map(|e| projected(elems, e)), a_w: wetted(elems), plane: true }
         }
         Shape::Line2 { l, dir, span } => {
-            let t = { let n = norm([dir[0], dir[1], 0.0]); if n > 0.0 { [dir[0] / n, dir[1] / n, 0.0] } else { [1.0, 0.0, 0.0] } };
+            let t = {
+                let n = norm([dir[0], dir[1], 0.0]);
+                if n > 0.0 { [dir[0] / n, dir[1] / n, 0.0] } else { [1.0, 0.0, 0.0] }
+            };
             let nrm = [-t[1], t[0], 0.0];
             // flat plate of half chord l/2: ρπ(l/2)² per unit span normal to it, none along it
-            AddedMass { dirs: [nrm, t, z], m: [rho * PI * 0.25 * l * l * span, 0.0, 0.0], a_p: [2.0 * l * span, 0.0, 0.0], a_w: 2.0 * l * span, plane: true }
+            AddedMass {
+                dirs: [nrm, t, z],
+                m: [rho * PI * 0.25 * l * l * span, 0.0, 0.0],
+                a_p: [2.0 * l * span, 0.0, 0.0],
+                a_w: 2.0 * l * span,
+                plane: true,
+            }
         }
         Shape::Line3 { l, r, dir } => {
             let t = if norm(dir) > 0.0 { scale(dir, 1.0 / norm(dir)) } else { [1.0, 0.0, 0.0] };
             let e1 = if t[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let n1 = { let c = cross(t, e1); scale(c, 1.0 / norm(c)) };
+            let n1 = {
+                let c = cross(t, e1);
+                scale(c, 1.0 / norm(c))
+            };
             let n2 = cross(t, n1);
             // circular cylinder: ρπr² per unit length across it; projected area πrL
             let mc = rho * PI * r * r * l;
-            AddedMass { dirs: [n1, n2, t], m: [mc, mc, 0.0], a_p: [PI * r * l, PI * r * l, 0.0], a_w: 2.0 * PI * r * l, plane: true }
+            AddedMass {
+                dirs: [n1, n2, t],
+                m: [mc, mc, 0.0],
+                a_p: [PI * r * l, PI * r * l, 0.0],
+                a_w: 2.0 * PI * r * l,
+                plane: true,
+            }
         }
     }
 }
@@ -318,11 +351,28 @@ pub struct Stability {
 /// `fe`: an FE part (its first wet mode carries up to 1.1 × the rigid share). `ibm`: immersed boundary (detailed
 /// coupling, its forcing band counts); `dim3`: 3D lattice. `rho`, `nu`: fluid density [kg/m³] and kinematic viscosity
 /// [m²/s]; `dx`, `dt_lbm`: cell size [m] and LBM step [s]; `dt`: study step [s].
-#[allow(clippy::too_many_arguments)]
-pub fn stability(am: &AddedMass, m_s: f64, fe: bool, ibm: bool, dim3: bool, rho: f64, nu: f64, dx: f64, dt_lbm: f64, dt: f64, omega: f64) -> Stability {
+pub fn stability(
+    am: &AddedMass,
+    m_s: f64,
+    fe: bool,
+    ibm: bool,
+    dim3: bool,
+    rho: f64,
+    nu: f64,
+    dx: f64,
+    dt_lbm: f64,
+    dt: f64,
+    omega: f64,
+) -> Stability {
     let c_s = dx / (3f64.sqrt() * dt_lbm);
     let f = if fe { FE_MODE_FACTOR } else { 1.0 };
-    let band = if !ibm { 0.0 } else if dim3 { BAND_3D } else { BAND_2D };
+    let band = if !ibm {
+        0.0
+    } else if dim3 {
+        BAND_3D
+    } else {
+        BAND_2D
+    };
     // a call spans whole LBM steps (at least one)
     let t_call = dt.max(dt_lbm);
     let k = am.k_imp(rho, nu, dx, c_s, t_call, band);
@@ -336,8 +386,19 @@ pub fn stability(am: &AddedMass, m_s: f64, fe: bool, ibm: bool, dim3: bool, rho:
 /// Largest study step [s], a whole number of LBM steps (at least one), at which the feedback ratio r₀ of the object stays
 /// within `r0_max` (r₀ grows with the step, so this is a bisection), searched up to `dt_max`; the arguments are those of
 /// [`stability`]. `None` when one LBM step already exceeds `r0_max`.
-#[allow(clippy::too_many_arguments)]
-pub fn max_step(am: &AddedMass, m_s: f64, fe: bool, ibm: bool, dim3: bool, rho: f64, nu: f64, dx: f64, dt_lbm: f64, dt_max: f64, r0_max: f64) -> Option<f64> {
+pub fn max_step(
+    am: &AddedMass,
+    m_s: f64,
+    fe: bool,
+    ibm: bool,
+    dim3: bool,
+    rho: f64,
+    nu: f64,
+    dx: f64,
+    dt_lbm: f64,
+    dt_max: f64,
+    r0_max: f64,
+) -> Option<f64> {
     let r0 = |n: u64| stability(am, m_s, fe, ibm, dim3, rho, nu, dx, dt_lbm, n as f64 * dt_lbm, 1.0).r0;
     if r0(1) > r0_max {
         return None;
@@ -371,7 +432,11 @@ impl Update {
     /// constant relaxation 1/(1 + r₀) of the one-degree-of-freedom model is a good start).
     pub fn new(fe: bool, omega0: f64) -> Update {
         let omega0 = omega0.clamp(0.02, 1.0);
-        if fe { Update::IqnIls { omega0, r_hist: vec![], xt_hist: vec![] } } else { Update::Aitken { omega0, omega: omega0, r_prev: None } }
+        if fe {
+            Update::IqnIls { omega0, r_hist: vec![], xt_hist: vec![] }
+        } else {
+            Update::Aitken { omega0, omega: omega0, r_prev: None }
+        }
     }
 
     /// Forgets the iterations of the previous step.
@@ -535,11 +600,7 @@ pub fn drag_impedance(f_fluid: V3, v_rel: V3, m: f64, dt: f64) -> f64 {
         return 0.0;
     }
     let d_imp = (f_resist / v_mag).clamp(0.0, 2.0 * m / dt);
-    if dt * d_imp / m > 0.25 {
-        d_imp
-    } else {
-        0.0
-    }
+    if dt * d_imp / m > 0.25 { d_imp } else { 0.0 }
 }
 
 /// Evaluates the Robin-stabilized fluid force `F_apply = F_fluid + d_eff · (v_pred − v_cur)` [N]
@@ -555,11 +616,7 @@ pub fn robin_drag_force(f_fluid: V3, v_pred: V3, v_cur: V3, d_imp: f64, m: f64, 
     }
     let d_eff = if m > 0.0 && dt_sub > 0.0 {
         let ratio = (d_imp * dt_sub / m).min(50.0);
-        if ratio > 0.05 {
-            (m / dt_sub) * (1.0 - (-ratio).exp())
-        } else {
-            d_imp
-        }
+        if ratio > 0.05 { (m / dt_sub) * (1.0 - (-ratio).exp()) } else { d_imp }
     } else {
         d_imp
     };
@@ -571,7 +628,9 @@ mod tests {
     #[test]
     fn enclosed_impulse_telescopes_and_reduces_to_the_rate_form() {
         use super::super::geom::{add, cross, scale, sub};
-        let e = |p0: [f64; 3], l0: [f64; 3], p1: [f64; 3], l1: [f64; 3]| -> [f64; 13] { [9.0, p0[0], p0[1], p0[2], l0[0], l0[1], l0[2], p1[0], p1[1], p1[2], l1[0], l1[1], l1[2]] };
+        let e = |p0: [f64; 3], l0: [f64; 3], p1: [f64; 3], l1: [f64; 3]| -> [f64; 13] {
+            [9.0, p0[0], p0[1], p0[2], l0[0], l0[1], l0[2], p1[0], p1[1], p1[2], l1[0], l1[1], l1[2]]
+        };
         let (c0, v, n) = ([10.0, 20.0, 30.0], [0.01, -0.02, 0.03], 4.0);
         let (p0, l0, p1, l1) = ([0.1, 0.2, -0.3], [1.0, -2.0, 0.5], [0.15, 0.1, -0.2], [0.7, -1.5, 0.9]);
         // first call: the rate form of Kempe & Fröhlich times n
@@ -579,7 +638,10 @@ mod tests {
         let (jp, jl) = super::enclosed_impulse(&mut prev, &e(p0, l0, p1, l1), c0, v, n);
         let want = add(sub(l1, l0), cross(scale(v, n), scale(add(p0, p1), 0.5)));
         for k in 0..3 {
-            assert!((jp[k] - (p1[k] - p0[k])).abs() < 1e-12 && (jl[k] - want[k]).abs() < 1e-12, "{jp:?} {jl:?} {want:?}");
+            assert!(
+                (jp[k] - (p1[k] - p0[k])).abs() < 1e-12 && (jl[k] - want[k]).abs() < 1e-12,
+                "{jp:?} {jl:?} {want:?}"
+            );
         }
         // second call from a shifted pose: the momentum impulses add up to P₁ − P₀ of the first call's start, and the
         // angular impulses (moved to the origin) to the change of the absolute angular momentum
@@ -621,7 +683,14 @@ mod tests {
         let mesh = super::super::geom::sphere_mesh(r, 48);
         let elems: Vec<V3> = mesh.iter().map(|t| scale(cross(sub(t[1], t[0]), sub(t[2], t[0])), 0.5)).collect();
         let v = 4.0 / 3.0 * PI * r * r * r;
-        let am = estimate(&Shape::Solid { v, m2: [[v * r * r / 5.0, 0.0, 0.0], [0.0, v * r * r / 5.0, 0.0], [0.0, 0.0, v * r * r / 5.0]] }, 1.0, &elems);
+        let am = estimate(
+            &Shape::Solid {
+                v,
+                m2: [[v * r * r / 5.0, 0.0, 0.0], [0.0, v * r * r / 5.0, 0.0], [0.0, 0.0, v * r * r / 5.0]],
+            },
+            1.0,
+            &elems,
+        );
         let aw = 4.0 * PI * r * r;
         for (n, want) in [(1.0, 1.042), (4.0, 1.720)] {
             let k = am.k_imp(1.0, 0.01, 1.0, 1.0 / 3f64.sqrt(), n, BAND_3D);
@@ -638,9 +707,19 @@ mod tests {
         // R = 35 mm cylinder (ρ_b = 750) in water on 5 mm cells, 8.834e-5 s per LBM step (cfd_floating_buoy_2d): r₀ is
         // 1.1 at 1 ms (stable on the helper) and 2.0 at 2 ms (unstable at every load relaxation)
         let (r, rho, nu, dx, dtl) = (0.035, 1000.0, 0.015, 0.005, 8.834e-5);
-        let poly: Vec<[f64; 2]> = (0..64).map(|i| { let a = 2.0 * PI * i as f64 / 64.0; [r * a.cos(), r * a.sin()] }).collect();
+        let poly: Vec<[f64; 2]> = (0..64)
+            .map(|i| {
+                let a = 2.0 * PI * i as f64 / 64.0;
+                [r * a.cos(), r * a.sin()]
+            })
+            .collect();
         let (a, m2) = poly_moments(&poly);
-        let elems: Vec<V3> = (0..poly.len()).map(|i| { let (p, q) = (poly[i], poly[(i + 1) % poly.len()]); [q[1] - p[1], -(q[0] - p[0]), 0.0] }).collect();
+        let elems: Vec<V3> = (0..poly.len())
+            .map(|i| {
+                let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+                [q[1] - p[1], -(q[0] - p[0]), 0.0]
+            })
+            .collect();
         let am = estimate(&Shape::Section { a, m2, span: 1.0 }, rho, &elems);
         let ms = 750.0 * a;
         let r0 = |dt: f64| stability(&am, ms, false, false, false, rho, nu, dx, dtl, dt, 0.4).r0;
@@ -668,7 +747,8 @@ mod tests {
         // x̃ = b − K·x with K symmetric positive (added mass of 3 modes): IQN-ILS solves it in ≤ n + 1 iterations
         let k = [[2.0, 0.5, 0.0], [0.5, 4.0, 1.0], [0.0, 1.0, 8.0]];
         let b = [1.0, 2.0, 3.0];
-        let h = |x: &[f64]| -> Vec<f64> { (0..3).map(|i| b[i] - (0..3).map(|j| k[i][j] * x[j]).sum::<f64>()).collect() };
+        let h =
+            |x: &[f64]| -> Vec<f64> { (0..3).map(|i| b[i] - (0..3).map(|j| k[i][j] * x[j]).sum::<f64>()).collect() };
         let mut u = Update::new(true, 0.1);
         let mut x = vec![0.0; 3];
         let mut res = 1.0;

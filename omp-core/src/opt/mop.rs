@@ -31,15 +31,15 @@ use crate::opt::engine::uncertain_overrides;
 use crate::opt::gp::{GaussianProcess, MeanKind};
 use crate::opt::kpi::eval_objective_raw;
 use crate::opt::mc::sample_correlated;
-use crate::opt::pce::{multi_indices, Pce};
+use crate::opt::pce::{Pce, multi_indices};
 use crate::opt::schema::{McSampler, McSetup, Objective, OptGoal};
 use crate::opt::surrogate::{RbfKernel, RbfSurrogate};
-use crate::run::{run_eval_batch_map, EvalMode, EvalRequest, STOPPED};
-use rand::seq::SliceRandom;
+use crate::run::{EvalMode, EvalRequest, STOPPED, run_eval_batch_map};
 use rand::SeedableRng;
+use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -132,7 +132,12 @@ impl Default for MopSettings {
             models: MopModelKind::all(),
             filter_inputs: true,
             min_gain: 0.01,
-            selection_models: vec![MopModelKind::Linear, MopModelKind::Quadratic, MopModelKind::Mls, MopModelKind::RbfTps],
+            selection_models: vec![
+                MopModelKind::Linear,
+                MopModelKind::Quadratic,
+                MopModelKind::Mls,
+                MopModelKind::RbfTps,
+            ],
             tie_tol: 1e-6,
             max_filter_inputs: 24,
         }
@@ -306,9 +311,7 @@ enum Fitted {
 }
 
 fn poly_basis(exps: &[Vec<usize>], x: &[f64]) -> Vec<f64> {
-    exps.iter()
-        .map(|e| e.iter().zip(x.iter()).map(|(&p, &xi)| (2.0 * xi - 1.0).powi(p as i32)).product())
-        .collect()
+    exps.iter().map(|e| e.iter().zip(x.iter()).map(|(&p, &xi)| (2.0 * xi - 1.0).powi(p as i32)).product()).collect()
 }
 
 fn fit_poly(x: &[Vec<f64>], y: &[f64], degree: usize) -> Result<Fitted, String> {
@@ -454,11 +457,24 @@ fn select_cols(x: &[Vec<f64>], cols: &[usize]) -> Vec<Vec<f64>> {
 }
 
 /// Scores every model on `x` and returns the entries best first (ties within `tie_tol` keep input order).
-fn tournament(kinds: &[MopModelKind], x: &[Vec<f64>], y: &[f64], folds: &[Vec<usize>], seed: u64, tie_tol: f64) -> Vec<TournamentEntry> {
+fn tournament(
+    kinds: &[MopModelKind],
+    x: &[Vec<f64>],
+    y: &[f64],
+    folds: &[Vec<usize>],
+    seed: u64,
+    tie_tol: f64,
+) -> Vec<TournamentEntry> {
     let mut entries: Vec<TournamentEntry> = Vec::new();
     for &k in kinds {
         if let Some(s) = cv_score(k, x, y, folds, seed) {
-            entries.push(TournamentEntry { model: k, label: k.label().to_string(), cop: s.cop, q2: s.q2, rmse: s.rmse });
+            entries.push(TournamentEntry {
+                model: k,
+                label: k.label().to_string(),
+                cop: s.cop,
+                q2: s.q2,
+                rmse: s.rmse,
+            });
         }
     }
     // stable selection of the winner: earlier models win ties
@@ -559,7 +575,10 @@ impl Mop {
             return Err("Surrogate tournament needs at least 6 samples with one response value each".into());
         }
         let d = x[0].len();
-        if d == 0 || x.iter().any(|r| r.len() != d || r.iter().any(|v| !v.is_finite())) || y.iter().any(|v| !v.is_finite()) {
+        if d == 0
+            || x.iter().any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
+            || y.iter().any(|v| !v.is_finite())
+        {
             return Err("Surrogate tournament samples must be finite rows of equal length".into());
         }
         let mut warnings: Vec<String> = Vec::new();
@@ -582,7 +601,8 @@ impl Mop {
             warnings.push("the response is constant: CV R² is 0".into());
         }
         let folds = kfold_sets(n, if n < set.folds.max(2) { n } else { set.folds.max(2) }, set.seed);
-        let names: Vec<String> = (0..d).map(|j| names.get(j).cloned().unwrap_or_else(|| format!("x{}", j + 1))).collect();
+        let names: Vec<String> =
+            (0..d).map(|j| names.get(j).cloned().unwrap_or_else(|| format!("x{}", j + 1))).collect();
 
         let mut cop_all = None;
         let mut cols: Vec<usize> = varying.clone();
@@ -597,7 +617,10 @@ impl Mop {
             let ta = tournament(&set.models, &select_cols(&xu, &varying), y, &folds, set.seed, set.tie_tol);
             cop_all = ta.first().map(|e| e.cop);
             if sel.is_empty() {
-                warnings.push("no input improves the CV R²: the response looks like noise or needs more samples; all inputs kept".into());
+                warnings.push(
+                    "no input improves the CV R²: the response looks like noise or needs more samples; all inputs kept"
+                        .into(),
+                );
             } else {
                 cols = sel;
                 sel_cop = v;
@@ -627,7 +650,8 @@ impl Mop {
         if cols.len() > 1 {
             for (pos, &c) in cols.iter().enumerate() {
                 let rest: Vec<usize> = cols.iter().enumerate().filter(|(q, _)| *q != pos).map(|(_, &v)| v).collect();
-                let cop_wo = cv_score(best.model, &select_cols(&xu, &rest), y, &folds, set.seed).map(|s| s.cop).unwrap_or(0.0);
+                let cop_wo =
+                    cv_score(best.model, &select_cols(&xu, &rest), y, &folds, set.seed).map(|s| s.cop).unwrap_or(0.0);
                 importance[c] = (best.cop - cop_wo).max(0.0);
             }
         } else if let Some(&c) = cols.first() {
@@ -668,7 +692,8 @@ impl Mop {
 
     /// Meta-model response at the physical point `x` (inputs outside the sampled range extrapolate).
     pub fn predict(&self, x: &[f64]) -> f64 {
-        let u: Vec<f64> = self.cols.iter().map(|&c| (x.get(c).copied().unwrap_or(self.lo[c]) - self.lo[c]) / self.span[c]).collect();
+        let u: Vec<f64> =
+            self.cols.iter().map(|&c| (x.get(c).copied().unwrap_or(self.lo[c]) - self.lo[c]) / self.span[c]).collect();
         self.fitted.predict(&u)
     }
 }
@@ -709,12 +734,22 @@ pub fn run_mop_with_setup(
     let objs: Vec<Objective> = setup
         .outputs
         .iter()
-        .map(|o| Objective { name: o.name.clone(), expr: o.expr.clone(), goal: OptGoal::Minimize, weight: 1.0, unit: o.unit.clone() })
+        .map(|o| Objective {
+            name: o.name.clone(),
+            expr: o.expr.clone(),
+            goal: OptGoal::Minimize,
+            weight: 1.0,
+            unit: o.unit.clone(),
+        })
         .collect();
     let reqs: Vec<EvalRequest> = xs
         .iter()
         .enumerate()
-        .map(|(k, x)| EvalRequest { id: k, overrides: uncertain_overrides(project, &setup.vars, x), mode: EvalMode::KpiOnly })
+        .map(|(k, x)| EvalRequest {
+            id: k,
+            overrides: uncertain_overrides(project, &setup.vars, x),
+            mode: EvalMode::KpiOnly,
+        })
         .collect();
     let rows: Vec<Option<Vec<f64>>> = run_eval_batch_map(project, &reqs, cancel, None, |_, req, out| {
         if out.result.error.is_some() {

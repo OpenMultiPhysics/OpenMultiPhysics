@@ -61,9 +61,7 @@ impl EdgeMesh {
         match mesh.shape {
             ElemShape::Tet4 | ElemShape::Tet10 => {}
             other => {
-                return Err(format!(
-                    "EdgeMesh requires a Tet4 (or Tet10 corner) mesh, got {other:?}"
-                ));
+                return Err(format!("EdgeMesh requires a Tet4 (or Tet10 corner) mesh, got {other:?}"));
             }
         }
         if mesh.elems.is_empty() {
@@ -123,11 +121,8 @@ impl EdgeMesh {
         if !mesh.bfaces.is_empty() {
             for bf in &mesh.bfaces {
                 if bf.nodes.len() >= 3 {
-                    for &(a, b) in &[
-                        (bf.nodes[0], bf.nodes[1]),
-                        (bf.nodes[1], bf.nodes[2]),
-                        (bf.nodes[2], bf.nodes[0]),
-                    ] {
+                    for &(a, b) in &[(bf.nodes[0], bf.nodes[1]), (bf.nodes[1], bf.nodes[2]), (bf.nodes[2], bf.nodes[0])]
+                    {
                         let key = [a.min(b), a.max(b)];
                         if let Ok(idx) = unique.binary_search(&key) {
                             boundary_edges[idx] = true;
@@ -148,13 +143,7 @@ impl EdgeMesh {
             }
         }
 
-        Ok(Self {
-            n_nodes,
-            edges: unique,
-            elem_edges,
-            elem_edge_signs,
-            boundary_edges,
-        })
+        Ok(Self { n_nodes, edges: unique, elem_edges, elem_edge_signs, boundary_edges })
     }
 
     pub fn n_edges(&self) -> usize {
@@ -188,10 +177,7 @@ impl EdgeMesh {
 
     /// Discrete gradient operator $\mathbf{G}\phi$: returns $g_e = \phi_v - \phi_u$ per edge.
     pub fn discrete_gradient(&self, phi: &[f64]) -> Vec<f64> {
-        self.edges
-            .iter()
-            .map(|&[u, v]| phi[v as usize] - phi[u as usize])
-            .collect()
+        self.edges.iter().map(|&[u, v]| phi[v as usize] - phi[u as usize]).collect()
     }
 
     /// Discrete transpose gradient operator $\mathbf{G}^T \mathbf{f}_{\text{edge}}$ (weak divergence check).
@@ -354,14 +340,7 @@ pub fn build_spanning_tree_av(
     }
     let n_cotree_dofs = cotree_edges.len();
 
-    SpanningTreeGauge {
-        is_tree_edge,
-        is_dirichlet_edge: is_dir,
-        cotree_dof,
-        cotree_edges,
-        n_tree_edges,
-        n_cotree_dofs,
-    }
+    SpanningTreeGauge { is_tree_edge, is_dirichlet_edge: is_dir, cotree_dof, cotree_edges, n_tree_edges, n_cotree_dofs }
 }
 
 /// Output of the discrete solenoidal coil current solver.
@@ -402,12 +381,7 @@ impl CoilLaplaceCache {
 
     /// Solves the SPD (or general fallback) coil Laplace system, reusing cached CSC storage and
     /// symbolic factorization whenever the sparsity pattern is unchanged.
-    pub fn solve(
-        &mut self,
-        n: usize,
-        trips: &[Triplet<usize, usize, f64>],
-        rhs: &[f64],
-    ) -> Result<Vec<f64>, String> {
+    pub fn solve(&mut self, n: usize, trips: &[Triplet<usize, usize, f64>], rhs: &[f64]) -> Result<Vec<f64>, String> {
         if n == 0 {
             return Ok(Vec::new());
         }
@@ -482,8 +456,7 @@ impl CoilLaplaceCache {
         }
         if self.sym_lu.is_none() {
             self.sym_lu = Some(
-                SymbolicLu::try_new(mat.symbolic())
-                    .map_err(|e| format!("coil Laplace symbolic LU failed: {e:?}"))?,
+                SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("coil Laplace symbolic LU failed: {e:?}"))?,
             );
         }
         let lu = Lu::try_new_with_symbolic(self.sym_lu.as_ref().unwrap().clone(), mat.as_ref())
@@ -493,11 +466,7 @@ impl CoilLaplaceCache {
     }
 }
 
-fn solve_spd_sparse(
-    n: usize,
-    trips: &[Triplet<usize, usize, f64>],
-    rhs: &[f64],
-) -> Result<Vec<f64>, String> {
+fn solve_spd_sparse(n: usize, trips: &[Triplet<usize, usize, f64>], rhs: &[f64]) -> Result<Vec<f64>, String> {
     let mut cache = CoilLaplaceCache::default();
     cache.solve(n, trips, rhs)
 }
@@ -668,16 +637,9 @@ pub fn solve_solenoidal_coil_terminals(
         elem_js[ei] = scale3(grad_phi, -sigma_c);
     }
 
-    let max_div_residual =
-        compute_coil_div_residual(mesh, edge_mesh, coil_elems, &elem_js, &active, &fixed)?;
+    let max_div_residual = compute_coil_div_residual(mesh, edge_mesh, coil_elems, &elem_js, &active, &fixed)?;
 
-    Ok(SolenoidalCoilResult {
-        phi_c,
-        elem_js,
-        raw_current,
-        scale_factor,
-        max_div_residual,
-    })
+    Ok(SolenoidalCoilResult { phi_c, elem_js, raw_current, scale_factor, max_div_residual })
 }
 
 /// Compute discretely solenoidal $\mathbf{J}_s$ on a **closed-loop** coil (no terminal faces) using
@@ -686,7 +648,6 @@ pub fn solve_solenoidal_coil_terminals(
 /// Positive `target_current` [A] circulates along `+cut_normal`. Elements whose centroid lies
 /// within `cut_gate` (if provided) and across the `cut_normal` plane form a watertight conforming
 /// cut surface $\Sigma_{\text{cut}}$ where $\mathbf{G}^T \mathbf{f} = 0$ holds at every coil node.
-#[allow(clippy::too_many_arguments)]
 pub fn solve_solenoidal_coil_cut(
     mesh: &Mesh,
     edge_mesh: &EdgeMesh,
@@ -789,13 +750,8 @@ pub fn solve_solenoidal_coil_cut(
         let (g, vol) = tet4_grad_vol(xe)?;
         grads.push((ei, g, vol));
         let is_minus = elem_side.get(&ei).copied().unwrap_or(0) == -1;
-        let jump_e: [f64; 4] = std::array::from_fn(|k| {
-            if is_minus && cut_nodes[e[k] as usize] {
-                -dv_jump
-            } else {
-                0.0
-            }
-        });
+        let jump_e: [f64; 4] =
+            std::array::from_fn(|k| if is_minus && cut_nodes[e[k] as usize] { -dv_jump } else { 0.0 });
         let has_jump = jump_e.iter().any(|&v| v != 0.0);
         if has_jump {
             minus_cut_elems.push((ei, jump_e));
@@ -861,24 +817,14 @@ pub fn solve_solenoidal_coil_cut(
         let jump_e = jump_map.get(&ei).copied().unwrap_or([0.0; 4]);
         let mut grad_phi = [0.0; 3];
         for a in 0..4 {
-            grad_phi = add3(
-                grad_phi,
-                scale3(g[a], phi_c[e[a] as usize] + scale_factor * jump_e[a]),
-            );
+            grad_phi = add3(grad_phi, scale3(g[a], phi_c[e[a] as usize] + scale_factor * jump_e[a]));
         }
         elem_js[ei] = scale3(grad_phi, -sigma_c);
     }
 
     // No fixed nodes should be ignored: closed-loop discrete divergence must vanish at EVERY coil node!
     let no_ignore = vec![false; n_nodes];
-    let max_div_residual =
-        compute_coil_div_residual(mesh, edge_mesh, coil_elems, &elem_js, &active, &no_ignore)?;
+    let max_div_residual = compute_coil_div_residual(mesh, edge_mesh, coil_elems, &elem_js, &active, &no_ignore)?;
 
-    Ok(SolenoidalCoilResult {
-        phi_c,
-        elem_js,
-        raw_current,
-        scale_factor,
-        max_div_residual,
-    })
+    Ok(SolenoidalCoilResult { phi_c, elem_js, raw_current, scale_factor, max_div_residual })
 }

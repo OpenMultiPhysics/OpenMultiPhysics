@@ -2,7 +2,7 @@
 //! log marginal likelihood & gradients, multi-start L-BFGS-B MLE, prediction gradients,
 //! and exact closed-form Dubrule leave-one-out diagnostics.
 
-use crate::opt::lbfgsb::{minimize_box_split, LbfgsbConfig, LbfgsbResult};
+use crate::opt::lbfgsb::{LbfgsbConfig, LbfgsbResult, minimize_box_split};
 use crate::opt::schema::{SurrogateDiagnostics, SurrogateKind};
 use faer::linalg::solvers::Solve;
 use faer::{Mat, Side};
@@ -286,13 +286,9 @@ fn matern52_pair(a: &[f64], b: &[f64], ell: &[f64], sf2: f64) -> (f64, f64, f64)
 fn build_basis(x: &[Vec<f64>], d: usize, kind: MeanKind) -> Mat<f64> {
     let n = x.len();
     match kind {
-        MeanKind::Universal if n >= d + 4 => Mat::<f64>::from_fn(n, d + 1, |i, j| {
-            if j == 0 {
-                1.0
-            } else {
-                x[i][j - 1]
-            }
-        }),
+        MeanKind::Universal if n >= d + 4 => {
+            Mat::<f64>::from_fn(n, d + 1, |i, j| if j == 0 { 1.0 } else { x[i][j - 1] })
+        }
         _ => Mat::<f64>::from_fn(n, 1, |_, _| 1.0),
     }
 }
@@ -325,11 +321,7 @@ fn evaluate_lml(
     let sn2 = sn * sn;
 
     let mut k_base = Mat::<f64>::zeros(n, n);
-    let mut dk_dr2_packed = if compute_grad {
-        Vec::with_capacity(n * n.saturating_sub(1) / 2)
-    } else {
-        Vec::new()
-    };
+    let mut dk_dr2_packed = if compute_grad { Vec::with_capacity(n * n.saturating_sub(1) / 2) } else { Vec::new() };
     for i in 0..n {
         k_base[(i, i)] = sf2;
         for j in 0..i {
@@ -353,8 +345,7 @@ fn evaluate_lml(
             break;
         }
     }
-    let (llt, jitter) =
-        chosen.ok_or_else(|| "GP Cholesky factorization failed even at jitter 1e-4".to_string())?;
+    let (llt, jitter) = chosen.ok_or_else(|| "GP Cholesky factorization failed even at jitter 1e-4".to_string())?;
 
     let l_ref = llt.L();
     let mut l_mat = vec![0.0f64; n * n];
@@ -403,19 +394,7 @@ fn evaluate_lml(
         grad[d + 1] = sn2 * tr_w;
     }
 
-    Ok((
-        FactorCache {
-            lml,
-            beta,
-            alpha,
-            l_mat,
-            f_mat,
-            r_mat,
-            z_y,
-            jitter,
-        },
-        grad,
-    ))
+    Ok((FactorCache { lml, beta, alpha, l_mat, f_mat, r_mat, z_y, jitter }, grad))
 }
 
 impl GaussianProcess {
@@ -433,13 +412,7 @@ impl GaussianProcess {
 
     /// Fits a Matérn-5/2 ARD GP on normalized design points `x` and targets `y` using
     /// multi-start L-BFGS-B marginal likelihood optimization.
-    pub fn fit(
-        x: &[Vec<f64>],
-        y: &[f64],
-        mean_kind: MeanKind,
-        n_restarts: usize,
-        seed: u64,
-    ) -> Result<Self, String> {
+    pub fn fit(x: &[Vec<f64>], y: &[f64], mean_kind: MeanKind, n_restarts: usize, seed: u64) -> Result<Self, String> {
         Self::fit_warm(x, y, mean_kind, n_restarts, seed, None)
     }
 
@@ -461,18 +434,13 @@ impl GaussianProcess {
         if d == 0 {
             return Err("GP fit requires dimension >= 1".into());
         }
-        if x.iter().any(|row| row.len() != d || row.iter().any(|v| !v.is_finite()))
-            || y.iter().any(|v| !v.is_finite())
+        if x.iter().any(|row| row.len() != d || row.iter().any(|v| !v.is_finite())) || y.iter().any(|v| !v.is_finite())
         {
             return Err("GP fit received non-finite or mismatched input rows".into());
         }
 
         let y_mean = y.iter().sum::<f64>() / n as f64;
-        let var = if n > 1 {
-            y.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / n as f64
-        } else {
-            0.0
-        };
+        let var = if n > 1 { y.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / n as f64 } else { 0.0 };
         let y_std_raw = var.sqrt();
         let eff_kind = if matches!(mean_kind, MeanKind::Universal) && n >= d + 4 {
             MeanKind::Universal
@@ -501,9 +469,7 @@ impl GaussianProcess {
                     ky[(j, i)] = kval;
                 }
             }
-            let llt = ky
-                .llt(Side::Lower)
-                .map_err(|_| "Degenerate GP Cholesky factorization failed".to_string())?;
+            let llt = ky.llt(Side::Lower).map_err(|_| "Degenerate GP Cholesky factorization failed".to_string())?;
             let l_ref = llt.L();
             let mut l_mat = vec![0.0f64; n * n];
             let mut logdet = 0.0f64;
@@ -566,9 +532,7 @@ impl GaussianProcess {
             && wt.len() == d + 2
             && wt.iter().all(|v| v.is_finite())
         {
-            let clamped: Vec<f64> = (0..d + 2)
-                .map(|k| wt[k].clamp(lo[k], hi[k]))
-                .collect();
+            let clamped: Vec<f64> = (0..d + 2).map(|k| wt[k].clamp(lo[k], hi[k])).collect();
             starts.push(clamped);
             if total_restarts > 1 {
                 starts.push(s0);
@@ -587,13 +551,7 @@ impl GaussianProcess {
             starts.push(st);
         }
 
-        let cfg = LbfgsbConfig {
-            max_iter: 80,
-            m: 8,
-            gtol: 1e-5,
-            ftol: 1e-9,
-            max_evals: 150,
-        };
+        let cfg = LbfgsbConfig { max_iter: 80, m: 8, gtol: 1e-5, ftol: 1e-9, max_evals: 150 };
 
         let run_start = |start: &Vec<f64>| -> LbfgsbResult {
             minimize_box_split(
@@ -650,11 +608,7 @@ impl GaussianProcess {
             y_min = y_min.min(y[i]);
             y_max = y_max.max(y[i]);
         }
-        let q2_loo = if ss_tot > 0.0 {
-            1.0 - ss_err / ss_tot
-        } else {
-            1.0
-        };
+        let q2_loo = if ss_tot > 0.0 { 1.0 - ss_err / ss_tot } else { 1.0 };
         let rmse_loo = (ss_err / n as f64).sqrt();
         let span = (y_max - y_min).max(y_std_raw).max(1e-12);
         let nrmse_loo = rmse_loo / span;
@@ -820,13 +774,7 @@ impl GaussianProcess {
         y_raw.push(y_believed);
 
         let h_new = self.basis_at(x_new);
-        let h_mat = Mat::<f64>::from_fn(n_new, p, |i, c| {
-            if i < n {
-                self.h_mat[(i, c)]
-            } else {
-                h_new[c]
-            }
-        });
+        let h_mat = Mat::<f64>::from_fn(n_new, p, |i, c| if i < n { self.h_mat[(i, c)] } else { h_new[c] });
 
         let sf2 = self.sf * self.sf;
         let sn2 = self.sn * self.sn;
@@ -839,10 +787,7 @@ impl GaussianProcess {
         let diag_sq = k_nn - dot(&l_row, &l_row);
 
         if !diag_sq.is_finite() || diag_sq <= 1e-14 * k_nn {
-            let y_norm: Vec<f64> = y_raw
-                .iter()
-                .map(|&v| (v - self.y_mean) / self.y_std)
-                .collect();
+            let y_norm: Vec<f64> = y_raw.iter().map(|&v| (v - self.y_mean) / self.y_std).collect();
             let theta = self.theta();
             let (fc, _) = evaluate_lml(&x_train, &y_norm, &h_mat, &theta, false)?;
             return Ok(Self {
@@ -935,12 +880,7 @@ impl GaussianProcess {
     /// Builds [`SurrogateDiagnostics`] from the leave-one-out metrics.
     pub fn loo_diagnostics(&self, output_name: &str) -> SurrogateDiagnostics {
         let warning = if self.q2_loo < 0.95 {
-            Some(format!(
-                "GP LOO Q² = {:.3} < 0.95 for '{}' (n = {})",
-                self.q2_loo,
-                output_name,
-                self.x_train.len()
-            ))
+            Some(format!("GP LOO Q² = {:.3} < 0.95 for '{}' (n = {})", self.q2_loo, output_name, self.x_train.len()))
         } else {
             None
         };

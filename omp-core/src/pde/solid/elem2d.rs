@@ -198,10 +198,7 @@ pub fn conduction(kind: ElemKind, c: &[[f64; 2]], k: &[[f64; 2]; 2], t: f64, ord
     let mut m = vec![0.0f64; nn * nn];
     for g in gauss_points(kind, c, order) {
         for a in 0..nn {
-            let kg = [
-                k[0][0] * g.dndx[a][0] + k[0][1] * g.dndx[a][1],
-                k[1][0] * g.dndx[a][0] + k[1][1] * g.dndx[a][1],
-            ];
+            let kg = [k[0][0] * g.dndx[a][0] + k[0][1] * g.dndx[a][1], k[1][0] * g.dndx[a][0] + k[1][1] * g.dndx[a][1]];
             for b in 0..nn {
                 m[a * nn + b] += g.w * t * (kg[0] * g.dndx[b][0] + kg[1] * g.dndx[b][1]);
             }

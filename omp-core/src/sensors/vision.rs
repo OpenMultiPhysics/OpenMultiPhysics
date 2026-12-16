@@ -41,9 +41,11 @@
 //!    and $A_{\text{mm}^2} = |\mathcal{B}|\,s_{\text{mm/px}}^2$.
 
 use super::{CameraRgbaFrame, SensorRawData};
-use crate::library::{Cat, CompDef, Dim, Domain, Side, choice, int, interface, num, text};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::model::{Project, Value};
-use crate::run::{CaseResult, ChannelMeta};
+use crate::params::P;
+use crate::result::ChannelMeta;
+use crate::run::CaseResult;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -51,12 +53,7 @@ use std::collections::VecDeque;
 pub const CTL_VISION_MEASURE: &str = "ctl_vision_measure";
 
 /// Choice labels exposed on `ctl_vision_measure`.
-pub const VISION_DETECT_MODES: &[&str] = &[
-    "ThermalHotspot",
-    "LumaThreshold",
-    "RedChannel",
-    "ColorDelta",
-];
+pub const VISION_DETECT_MODES: &[&str] = &["ThermalHotspot", "LumaThreshold", "RedChannel", "ColorDelta"];
 
 /// Foreground segmentation mode applied inside the calibrated ROI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -189,10 +186,7 @@ pub struct VisionMeasureResult {
 
 /// Perform calibrated ROI thresholding, 4-connected blob labeling, continuity gap detection,
 /// and PCA-oriented length/width measurement on an RGBA8 camera frame.
-pub fn measure_camera_frame(
-    frame: &CameraRgbaFrame,
-    cfg: &VisionMeasureConfig,
-) -> VisionMeasureResult {
+pub fn measure_camera_frame(frame: &CameraRgbaFrame, cfg: &VisionMeasureConfig) -> VisionMeasureResult {
     let mm_per_px = cfg.effective_mm_per_px(frame.width);
     let empty = VisionMeasureResult {
         measured_length_mm: 0.0,
@@ -231,16 +225,12 @@ pub fn measure_camera_frame(
     }
 
     // Normalize threshold: accept either [0, 1] or 8-bit (1, 255].
-    let thresh = if cfg.threshold > 1.0 {
-        (cfg.threshold / 255.0).clamp(0.0, 1.0)
-    } else {
-        cfg.threshold.clamp(0.0, 1.0)
-    };
+    let thresh =
+        if cfg.threshold > 1.0 { (cfg.threshold / 255.0).clamp(0.0, 1.0) } else { cfg.threshold.clamp(0.0, 1.0) };
 
     // Reference RGB for ColorDelta mode (explicit or ROI border mean).
     let ref_rgb = if cfg.mode == VisionDetectMode::ColorDelta {
-        cfg.ref_rgb
-            .unwrap_or_else(|| estimate_roi_border_rgb(frame, x0, y0, x1, y1))
+        cfg.ref_rgb.unwrap_or_else(|| estimate_roi_border_rgb(frame, x0, y0, x1, y1))
     } else {
         [0, 0, 0]
     };
@@ -375,16 +365,10 @@ fn pixel_score(r: u8, g: u8, b: u8, mode: VisionDetectMode, ref_rgb: [u8; 3]) ->
         VisionDetectMode::ThermalHotspot => {
             // Warm glow dominance (red/orange/yellow in thermal ramps) plus incandescent white.
             let warm = ((r as f64) - (b as f64)).max(0.0) / 255.0;
-            let incand = if r >= 235 && g >= 215 && r >= b {
-                (0.5 * r as f64 + 0.5 * g as f64) / 255.0
-            } else {
-                0.0
-            };
+            let incand = if r >= 235 && g >= 215 && r >= b { (0.5 * r as f64 + 0.5 * g as f64) / 255.0 } else { 0.0 };
             warm.max(incand)
         }
-        VisionDetectMode::LumaThreshold => {
-            (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) / 255.0
-        }
+        VisionDetectMode::LumaThreshold => (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) / 255.0,
         VisionDetectMode::RedChannel => r as f64 / 255.0,
         VisionDetectMode::ColorDelta => {
             let dr = r as f64 - ref_rgb[0] as f64;
@@ -395,13 +379,7 @@ fn pixel_score(r: u8, g: u8, b: u8, mode: VisionDetectMode, ref_rgb: [u8; 3]) ->
     }
 }
 
-fn estimate_roi_border_rgb(
-    frame: &CameraRgbaFrame,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-) -> [u8; 3] {
+fn estimate_roi_border_rgb(frame: &CameraRgbaFrame, x0: usize, y0: usize, x1: usize, y1: usize) -> [u8; 3] {
     let w = frame.width as usize;
     let mut rs = Vec::new();
     let mut gs = Vec::new();
@@ -465,11 +443,7 @@ fn pca_oriented_extents(pixels: &[(u32, u32)]) -> (f64, f64, [f64; 2], f64) {
         cyy += dy * dy;
     }
 
-    let theta = if (cxx - cyy).abs() < 1e-12 && cxy.abs() < 1e-12 {
-        0.0
-    } else {
-        0.5 * (2.0 * cxy).atan2(cxx - cyy)
-    };
+    let theta = if (cxx - cyy).abs() < 1e-12 && cxy.abs() < 1e-12 { 0.0 } else { 0.5 * (2.0 * cxy).atan2(cxx - cyy) };
     let (s, c) = theta.sin_cos();
     let e1 = [c, s];
     let e2 = [-s, c];
@@ -509,6 +483,40 @@ fn pca_oriented_extents(pixels: &[(u32, u32)]) -> (f64, f64, [f64; 2], f64) {
 // Component Definition (`ctl_vision_measure`) & CaseResult Hook
 // =========================================================================
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_vision_measure`.
+    pub struct VisionMeasureParams {
+        camera_comp: text("Source camera component", "Source", "")
+            .help("Name of the sens_camera component (with store_raw = true) supplying RGBA8 frames. Leave blank to use the first RGBA camera capture."),
+        mode: choice("Detection mode", "Segmentation", VISION_DETECT_MODES, VISION_DETECT_MODES[0])
+            .help("ThermalHotspot isolates hot thermal-colormap regions; LumaThreshold uses Rec. 709 luminance; RedChannel uses R/255; ColorDelta measures RGB contrast against ROI border background."),
+        threshold: num("Threshold", "Segmentation", "-", 0.45)
+            .help("Foreground threshold in [0, 1] (values > 1 are interpreted on an 8-bit 0..255 scale)."),
+        min_blob_px: int("Min blob pixels", "Segmentation", 4)
+            .help("Minimum connected pixel count for a blob to be counted (filters isolated single-pixel noise)."),
+        roi_u0: num("ROI left u0", "ROI", "-", 0.0)
+            .help("Normalized left edge of the inspection region of interest in [0, 1] (0 = left image edge, 1 = right edge)."),
+        roi_v0: num("ROI top v0", "ROI", "-", 0.0)
+            .help("Normalized top edge of the inspection region of interest in [0, 1] (0 = top image edge, 1 = bottom edge)."),
+        roi_u1: num("ROI right u1", "ROI", "-", 1.0)
+            .help("Normalized right edge of the inspection region of interest in [0, 1] (must exceed roi_u0; swapped automatically if reversed)."),
+        roi_v1: num("ROI bottom v1", "ROI", "-", 1.0)
+            .help("Normalized bottom edge of the inspection region of interest in [0, 1] (must exceed roi_v0; swapped automatically if reversed)."),
+        mm_per_px: num("Scale (0 = auto pinhole)", "Calibration", "mm/px", 0.0)
+            .help("Explicit object-plane scale [mm/px]. Set 0 to compute automatically from camera_distance_m, fov_h_deg, and image width."),
+        camera_distance_m: num("Working distance", "Calibration", "m", 0.50)
+            .help("Camera-to-workpiece distance [m] used for pinhole auto-calibration when mm_per_px = 0."),
+        fov_h_deg: num("Horizontal FOV", "Calibration", "deg", 45.0)
+            .help("Camera horizontal field of view [deg] used for pinhole auto-calibration when mm_per_px = 0."),
+        min_length_mm: num("Min pass length", "Tolerance", "mm", 25.0)
+            .help("Lower tolerance bound [mm] on the largest continuous feature's principal-axis length for the pass criterion."),
+        max_length_mm: num("Max pass length", "Tolerance", "mm", 40.0)
+            .help("Upper tolerance bound [mm] on the largest continuous feature's principal-axis length for the pass criterion."),
+        max_gap_count: int("Max allowed gaps", "Tolerance", 0)
+            .help("Maximum permitted continuity splits (0 = single unbroken feature required to pass)."),
+    }
+}
+
 /// Library definition for the calibrated Camera Vision Measurement block (`ctl_vision_measure`).
 pub fn def() -> CompDef {
     CompDef {
@@ -526,71 +534,23 @@ pub fn def() -> CompDef {
             interface("gap_count", Domain::Signal, true, Side::Right),
             interface("pass", Domain::Signal, true, Side::Right),
         ],
-        params: vec![
-            text("camera_comp", "Source camera component", "Source", "")
-                .help("Name of the sens_camera component (with store_raw = true) supplying RGBA8 frames. Leave blank to use the first RGBA camera capture."),
-            choice("mode", "Detection mode", "Segmentation", VISION_DETECT_MODES, VISION_DETECT_MODES[0])
-                .help("ThermalHotspot isolates hot thermal-colormap regions; LumaThreshold uses Rec. 709 luminance; RedChannel uses R/255; ColorDelta measures RGB contrast against ROI border background."),
-            num("threshold", "Threshold", "Segmentation", "-", 0.45)
-                .help("Foreground threshold in [0, 1] (values > 1 are interpreted on an 8-bit 0..255 scale)."),
-            int("min_blob_px", "Min blob pixels", "Segmentation", 4)
-                .help("Minimum connected pixel count for a blob to be counted (filters isolated single-pixel noise)."),
-            num("roi_u0", "ROI left u0", "ROI", "-", 0.0)
-                .help("Normalized left edge of the inspection region of interest in [0, 1] (0 = left image edge, 1 = right edge)."),
-            num("roi_v0", "ROI top v0", "ROI", "-", 0.0)
-                .help("Normalized top edge of the inspection region of interest in [0, 1] (0 = top image edge, 1 = bottom edge)."),
-            num("roi_u1", "ROI right u1", "ROI", "-", 1.0)
-                .help("Normalized right edge of the inspection region of interest in [0, 1] (must exceed roi_u0; swapped automatically if reversed)."),
-            num("roi_v1", "ROI bottom v1", "ROI", "-", 1.0)
-                .help("Normalized bottom edge of the inspection region of interest in [0, 1] (must exceed roi_v0; swapped automatically if reversed)."),
-            num("mm_per_px", "Scale (0 = auto pinhole)", "Calibration", "mm/px", 0.0)
-                .help("Explicit object-plane scale [mm/px]. Set 0 to compute automatically from camera_distance_m, fov_h_deg, and image width."),
-            num("camera_distance_m", "Working distance", "Calibration", "m", 0.50)
-                .help("Camera-to-workpiece distance [m] used for pinhole auto-calibration when mm_per_px = 0."),
-            num("fov_h_deg", "Horizontal FOV", "Calibration", "deg", 45.0)
-                .help("Camera horizontal field of view [deg] used for pinhole auto-calibration when mm_per_px = 0."),
-            num("min_length_mm", "Min pass length", "Tolerance", "mm", 25.0)
-                .help("Lower tolerance bound [mm] on the largest continuous feature's principal-axis length for the pass criterion."),
-            num("max_length_mm", "Max pass length", "Tolerance", "mm", 40.0)
-                .help("Upper tolerance bound [mm] on the largest continuous feature's principal-axis length for the pass criterion."),
-            int("max_gap_count", "Max allowed gaps", "Tolerance", 0)
-                .help("Maximum permitted continuity splits (0 = single unbroken feature required to pass)."),
-        ],
+        params: VisionMeasureParams::param_defs(),
     }
 }
 
 /// Evaluate all `ctl_vision_measure` components in `project` against `res.sensor_raw` RGBA8
 /// camera captures, appending time-aligned metrology channels and final-frame scalar metrics to `res`.
 pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
-    for comp in project
-        .components
-        .iter()
-        .filter(|c| c.kind == CTL_VISION_MEASURE)
-    {
-        let p_num = |k: &str, default: f64| match comp.params.get(k) {
-            Some(Value::Num(v)) if v.is_finite() => *v,
-            Some(Value::Int(i)) => *i as f64,
-            _ => default,
-        };
-        let p_int = |k: &str, default: i64| match comp.params.get(k) {
-            Some(Value::Int(i)) => *i,
-            Some(Value::Num(v)) if v.is_finite() => v.round() as i64,
-            _ => default,
-        };
-        let p_str = |k: &str| match comp.params.get(k) {
-            Some(Value::Text(s)) | Some(Value::Choice(s)) => s.trim().to_string(),
-            _ => String::new(),
-        };
-
-        let cam_name = p_str("camera_comp");
+    for comp in project.components.iter().filter(|c| c.kind == CTL_VISION_MEASURE) {
+        let pp = P { comp, project, case: 0 };
+        let vp = VisionMeasureParams::read(&pp);
+        let cam_name = vp.camera_comp.trim().to_string();
         let capture = if !cam_name.is_empty() {
             res.sensor_raw
                 .iter()
                 .find(|c| c.comp.eq_ignore_ascii_case(&cam_name) && matches!(c.data, SensorRawData::CameraRgba(_)))
         } else {
-            res.sensor_raw
-                .iter()
-                .find(|c| matches!(c.data, SensorRawData::CameraRgba(_)))
+            res.sensor_raw.iter().find(|c| matches!(c.data, SensorRawData::CameraRgba(_)))
         };
         let Some(cap) = capture else {
             continue;
@@ -603,40 +563,30 @@ pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
         }
 
         // Fall back to source sens_camera's fov parameter if fov_h_deg was left <= 0.
-        let mut fov_h_deg = p_num("fov_h_deg", 45.0);
+        let mut fov_h_deg = vp.fov_h_deg;
         if fov_h_deg <= 0.0
-            && let Some(cam_comp) = project
-                .components
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(&cap.comp))
+            && let Some(cam_comp) = project.components.iter().find(|c| c.name.eq_ignore_ascii_case(&cap.comp))
             && let Some(Value::Num(fov)) = cam_comp.params.get("fov")
         {
             fov_h_deg = *fov;
         }
 
         let cfg = VisionMeasureConfig {
-            roi: [
-                p_num("roi_u0", 0.0),
-                p_num("roi_v0", 0.0),
-                p_num("roi_u1", 1.0),
-                p_num("roi_v1", 1.0),
-            ],
-            mm_per_px: p_num("mm_per_px", 0.0),
-            camera_distance_m: p_num("camera_distance_m", 0.50),
+            roi: [vp.roi_u0, vp.roi_v0, vp.roi_u1, vp.roi_v1],
+            mm_per_px: vp.mm_per_px,
+            camera_distance_m: vp.camera_distance_m,
             fov_h_deg,
-            mode: VisionDetectMode::parse(&p_str("mode")).unwrap_or_default(),
-            threshold: p_num("threshold", 0.45),
-            min_length_mm: p_num("min_length_mm", 25.0),
-            max_length_mm: p_num("max_length_mm", 40.0),
-            min_blob_px: p_int("min_blob_px", 4).max(1) as usize,
-            max_gap_count: p_int("max_gap_count", 0).max(0) as usize,
+            mode: VisionDetectMode::parse(vp.mode.trim()).unwrap_or_default(),
+            threshold: vp.threshold,
+            min_length_mm: vp.min_length_mm,
+            max_length_mm: vp.max_length_mm,
+            min_blob_px: vp.min_blob_px.max(1) as usize,
+            max_gap_count: vp.max_gap_count.max(0) as usize,
             ref_rgb: None,
         };
 
-        let results: Vec<(f64, VisionMeasureResult)> = frames
-            .iter()
-            .map(|f| (f.t, measure_camera_frame(f, &cfg)))
-            .collect();
+        let results: Vec<(f64, VisionMeasureResult)> =
+            frames.iter().map(|f| (f.t, measure_camera_frame(f, &cfg))).collect();
 
         if res.time.is_empty() {
             res.time = results.iter().map(|(t, _)| *t).collect();
@@ -651,9 +601,7 @@ pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
 
         // Sample-and-hold each vision measurement onto res.time so channel lengths match exactly.
         for &t in &res.time {
-            let idx = results
-                .partition_point(|(ft, _)| *ft <= t + 1e-9)
-                .saturating_sub(1);
+            let idx = results.partition_point(|(ft, _)| *ft <= t + 1e-9).saturating_sub(1);
             let r = results[idx].1;
             len_s.push(r.measured_length_mm);
             wid_s.push(r.measured_width_mm);
@@ -671,39 +619,15 @@ pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
             ("area_mm2", "mm²", area_s),
             ("pass", "-", pass_s),
         ] {
-            res.channels.push(ChannelMeta {
-                comp: comp.name.clone(),
-                name: name.into(),
-                unit: unit.into(),
-            });
+            res.channels.push(ChannelMeta { comp: comp.name.clone(), name: name.into(), unit: unit.into() });
             res.data.push(data);
         }
 
         if let Some((_, last)) = results.last() {
-            res.metrics.push((
-                comp.name.clone(),
-                "measured_length_mm".into(),
-                last.measured_length_mm,
-                "mm".into(),
-            ));
-            res.metrics.push((
-                comp.name.clone(),
-                "measured_width_mm".into(),
-                last.measured_width_mm,
-                "mm".into(),
-            ));
-            res.metrics.push((
-                comp.name.clone(),
-                "gap_count".into(),
-                last.gap_count as f64,
-                "-".into(),
-            ));
-            res.metrics.push((
-                comp.name.clone(),
-                "pass".into(),
-                if last.pass { 1.0 } else { 0.0 },
-                "-".into(),
-            ));
+            res.metrics.push((comp.name.clone(), "measured_length_mm".into(), last.measured_length_mm, "mm".into()));
+            res.metrics.push((comp.name.clone(), "measured_width_mm".into(), last.measured_width_mm, "mm".into()));
+            res.metrics.push((comp.name.clone(), "gap_count".into(), last.gap_count as f64, "-".into()));
+            res.metrics.push((comp.name.clone(), "pass".into(), if last.pass { 1.0 } else { 0.0 }, "-".into()));
         }
     }
 }
@@ -718,22 +642,10 @@ mod tests {
         for _ in 0..(width * height) {
             rgba.extend_from_slice(&bg);
         }
-        CameraRgbaFrame {
-            t,
-            width,
-            height,
-            rgba,
-        }
+        CameraRgbaFrame { t, width, height, rgba }
     }
 
-    fn paint_rect(
-        frame: &mut CameraRgbaFrame,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        col: [u8; 4],
-    ) {
+    fn paint_rect(frame: &mut CameraRgbaFrame, x0: u32, y0: u32, x1: u32, y1: u32, col: [u8; 4]) {
         let w = frame.width;
         for y in y0.min(frame.height)..y1.min(frame.height) {
             for x in x0.min(w)..x1.min(w) {
@@ -780,11 +692,7 @@ mod tests {
             "expected 31.5 mm, got {:.4}",
             r_pass.measured_length_mm
         );
-        assert!(
-            (r_pass.measured_width_mm - 3.0).abs() < 1e-6,
-            "expected 3.0 mm, got {:.4}",
-            r_pass.measured_width_mm
-        );
+        assert!((r_pass.measured_width_mm - 3.0).abs() < 1e-6, "expected 3.0 mm, got {:.4}", r_pass.measured_width_mm);
         assert!((r_pass.area_mm2 - 105.0 * 10.0 * 0.09).abs() < 1e-6);
 
         let r_fail = measure_camera_frame(&fail_frame, &cfg);
@@ -847,16 +755,10 @@ mod tests {
     fn evaluate_vision_blocks_hooks_into_case_result_sensor_raw() {
         let mut proj = Project::default();
         let id = proj.add(CTL_VISION_MEASURE, [0.0, 0.0]);
-        let comp = proj
-            .components
-            .iter_mut()
-            .find(|c| c.id == id)
-            .expect("added component should exist");
+        let comp = proj.components.iter_mut().find(|c| c.id == id).expect("added component should exist");
         comp.name = "WeldInspector".into();
-        comp.params
-            .insert("camera_comp".into(), Value::Text("WeldCam".into()));
-        comp.params
-            .insert("mode".into(), Value::Choice("ThermalHotspot".into()));
+        comp.params.insert("camera_comp".into(), Value::Text("WeldCam".into()));
+        comp.params.insert("mode".into(), Value::Choice("ThermalHotspot".into()));
         comp.params.insert("mm_per_px".into(), Value::Num(0.30));
         comp.params.insert("threshold".into(), Value::Num(0.55));
         comp.params.insert("min_length_mm".into(), Value::Num(25.0));

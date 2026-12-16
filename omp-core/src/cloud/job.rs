@@ -71,7 +71,13 @@ pub struct ExecSpec {
 impl ExecSpec {
     /// The default: the active cases of `p`, no overrides.
     pub fn active(p: &Project) -> ExecSpec {
-        ExecSpec { cases: (0..p.cases.cases.len()).filter(|i| p.cases.cases[*i].active).collect(), overrides: None, base_case: 0, mode: EvalMode::Full, remote: None }
+        ExecSpec {
+            cases: (0..p.cases.cases.len()).filter(|i| p.cases.cases[*i].active).collect(),
+            overrides: None,
+            base_case: 0,
+            mode: EvalMode::Full,
+            remote: None,
+        }
     }
 }
 
@@ -91,7 +97,9 @@ pub fn load_model_bytes(bytes: &[u8]) -> Result<Project, String> {
     let owned;
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut out = vec![];
-        flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).map_err(|e| format!("corrupt compressed model: {e}"))?;
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("corrupt compressed model: {e}"))?;
         owned = out;
         &owned[..]
     } else {
@@ -144,7 +152,13 @@ pub fn unix_secs() -> f64 {
 /// Runs `spec` on `project`; progress (`case`, fraction) and log lines (`case`, text) are reported while the cases run.
 /// With overrides the model is evaluated like one study evaluation (`CaseSetup::with_overrides`, reported as case 0);
 /// otherwise the cases run at the same time where the cores allow ([`crate::run::run_cases`]). Results come back in case order.
-pub fn execute(project: &Project, spec: &ExecSpec, cancel: &AtomicBool, progress: &(dyn Fn(usize, f32) + Sync), log: &(dyn Fn(usize, &str) + Sync)) -> Vec<CaseResult> {
+pub fn execute(
+    project: &Project,
+    spec: &ExecSpec,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, f32) + Sync),
+    log: &(dyn Fn(usize, &str) + Sync),
+) -> Vec<CaseResult> {
     if let Some(pool) = &spec.remote {
         let first = spec.cases.first().copied().unwrap_or(0);
         let remote = match &spec.overrides {
@@ -181,7 +195,11 @@ pub fn execute(project: &Project, spec: &ExecSpec, cancel: &AtomicBool, progress
                         run::run_case_with_mode(&p, 0, mode, cancel, &mut prog, &mut lg, None)
                     }))
                     .unwrap_or_else(|e| {
-                        let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+                        let what = e
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| e.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
                         let mut r = run::empty_result(&p, 0);
                         r.error = Some(format!("the run stopped on an internal error: {what}"));
                         r
@@ -346,7 +364,15 @@ impl Job {
             cancel: Arc::new(AtomicBool::new(false)),
             submitted: Instant::now(),
             submitted_unix: unix_secs(),
-            inner: Mutex::new(JobInner { state: JobState::Queued, progress: vec![], log: vec![], results: vec![], error: None, started: None, finished: None }),
+            inner: Mutex::new(JobInner {
+                state: JobState::Queued,
+                progress: vec![],
+                log: vec![],
+                results: vec![],
+                error: None,
+                started: None,
+                finished: None,
+            }),
             cv: Condvar::new(),
         }
     }
@@ -410,10 +436,13 @@ impl Job {
         } else if g.progress.is_empty() {
             0.0
         } else {
-            g.progress.iter().map(|(_, f)| *f as f64).sum::<f64>() / self.spec.cases.len().max(g.progress.len()).max(1) as f64
+            g.progress.iter().map(|(_, f)| *f as f64).sum::<f64>()
+                / self.spec.cases.len().max(g.progress.len()).max(1) as f64
         };
         let cases: Vec<Json> = if self.spec.overrides.is_some() {
-            vec![json!({"index": 0, "state": g.state.name(), "progress": g.progress.first().map(|p| p.1).unwrap_or(0.0)})]
+            vec![
+                json!({"index": 0, "state": g.state.name(), "progress": g.progress.first().map(|p| p.1).unwrap_or(0.0)}),
+            ]
         } else {
             self.spec
                 .cases
@@ -474,10 +503,21 @@ impl JobQueue {
     }
 
     /// Starts `capacity` runner threads with an optional per-job wall-clock limit `max_job_wall`.
-    pub fn start_with_timeout(capacity: usize, max_pending: usize, id_prefix: &str, max_job_wall: Option<Duration>) -> Arc<JobQueue> {
+    pub fn start_with_timeout(
+        capacity: usize,
+        max_pending: usize,
+        id_prefix: &str,
+        max_job_wall: Option<Duration>,
+    ) -> Arc<JobQueue> {
         let capacity = capacity.max(1);
         let q = Arc::new(JobQueue {
-            inner: Mutex::new(QueueInner { jobs: HashMap::new(), pending: VecDeque::new(), counter: 0, running: 0, shutdown: false }),
+            inner: Mutex::new(QueueInner {
+                jobs: HashMap::new(),
+                pending: VecDeque::new(),
+                counter: 0,
+                running: 0,
+                shutdown: false,
+            }),
             cv: Condvar::new(),
             capacity,
             max_pending: max_pending.max(1),
@@ -488,7 +528,10 @@ impl JobQueue {
         });
         for k in 0..capacity {
             let q = q.clone();
-            let _ = std::thread::Builder::new().name(format!("omp-job-runner-{k}")).stack_size(16 << 20).spawn(move || q.runner());
+            let _ = std::thread::Builder::new()
+                .name(format!("omp-job-runner-{k}"))
+                .stack_size(16 << 20)
+                .spawn(move || q.runner());
         }
         q
     }
@@ -512,7 +555,13 @@ impl JobQueue {
     }
 
     /// Queues a job; `Err` when the queue is full.
-    pub fn submit(&self, label: Option<String>, project: Arc<Project>, spec: ExecSpec, outputs: Vec<String>) -> Result<Arc<Job>, String> {
+    pub fn submit(
+        &self,
+        label: Option<String>,
+        project: Arc<Project>,
+        spec: ExecSpec,
+        outputs: Vec<String>,
+    ) -> Result<Arc<Job>, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.pending.len() >= self.max_pending {
             return Err(format!("the queue is full ({} jobs waiting)", g.pending.len()));
@@ -524,7 +573,8 @@ impl JobQueue {
         g.pending.push_back(job.clone());
         // forget the oldest finished jobs
         if g.jobs.len() > self.max_kept {
-            let mut fin: Vec<(f64, String)> = g.jobs.values().filter(|j| j.state().finished()).map(|j| (j.submitted_unix, j.id.clone())).collect();
+            let mut fin: Vec<(f64, String)> =
+                g.jobs.values().filter(|j| j.state().finished()).map(|j| (j.submitted_unix, j.id.clone())).collect();
             fin.sort_by(|a, b| a.0.total_cmp(&b.0));
             let drop_n = g.jobs.len() - self.max_kept;
             for (_, id) in fin.into_iter().take(drop_n) {
@@ -602,7 +652,8 @@ fn run_job(job: &Arc<Job>, max_job_wall: Option<Duration>) {
         let mut g = job.lock();
         if g.log.len() < MAX_LOG {
             let name = job.project.cases.cases.get(case).map(|c| c.name.as_str()).unwrap_or("");
-            let line = if job.spec.cases.len() > 1 && !name.is_empty() { format!("[{name}] {l}") } else { l.to_string() };
+            let line =
+                if job.spec.cases.len() > 1 && !name.is_empty() { format!("[{name}] {l}") } else { l.to_string() };
             g.log.push(line);
         }
     };
@@ -661,7 +712,11 @@ fn run_job(job: &Arc<Job>, max_job_wall: Option<Duration>) {
         results.iter().find_map(|r| r.error.clone())
     };
     // "light": keep channels, curves and metrics only (no animation frames)
-    g.results = if job.outputs.iter().any(|o| o == "light") { results.iter().map(super::summary::light).collect() } else { results };
+    g.results = if job.outputs.iter().any(|o| o == "light") {
+        results.iter().map(super::summary::light).collect()
+    } else {
+        results
+    };
     g.state = if cancelled {
         JobState::Cancelled
     } else if failed {

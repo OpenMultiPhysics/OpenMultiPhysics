@@ -44,13 +44,55 @@ struct Spec {
 }
 
 const SPECS: &[Spec] = &[
-    Spec { label: "R-134a (HFC-134a)", phase: "HFC-134a", t_min: 200.0, t_max: 450.0, p_max: 9e6, reference: RefState::Iir },
-    Spec { label: "R-744 (carbon dioxide)", phase: "carbon-dioxide", t_min: 218.0, t_max: 500.0, p_max: 18e6, reference: RefState::Iir },
-    Spec { label: "R-718 (water)", phase: "water", t_min: 275.0, t_max: 800.0, p_max: 4e6, reference: RefState::ZeroAt(273.16) },
-    Spec { label: "R-50 (methane)", phase: "methane", t_min: 95.0, t_max: 450.0, p_max: 12e6, reference: RefState::Nbp },
-    Spec { label: "R-728 (nitrogen)", phase: "nitrogen", t_min: 66.0, t_max: 400.0, p_max: 8e6, reference: RefState::Nbp },
+    Spec {
+        label: "R-134a (HFC-134a)",
+        phase: "HFC-134a",
+        t_min: 200.0,
+        t_max: 450.0,
+        p_max: 9e6,
+        reference: RefState::Iir,
+    },
+    Spec {
+        label: "R-744 (carbon dioxide)",
+        phase: "carbon-dioxide",
+        t_min: 218.0,
+        t_max: 500.0,
+        p_max: 18e6,
+        reference: RefState::Iir,
+    },
+    Spec {
+        label: "R-718 (water)",
+        phase: "water",
+        t_min: 275.0,
+        t_max: 800.0,
+        p_max: 4e6,
+        reference: RefState::ZeroAt(273.16),
+    },
+    Spec {
+        label: "R-50 (methane)",
+        phase: "methane",
+        t_min: 95.0,
+        t_max: 450.0,
+        p_max: 12e6,
+        reference: RefState::Nbp,
+    },
+    Spec {
+        label: "R-728 (nitrogen)",
+        phase: "nitrogen",
+        t_min: 66.0,
+        t_max: 400.0,
+        p_max: 8e6,
+        reference: RefState::Nbp,
+    },
     Spec { label: "R-732 (oxygen)", phase: "oxygen", t_min: 58.0, t_max: 400.0, p_max: 1e7, reference: RefState::Nbp },
-    Spec { label: "R-702 (hydrogen)", phase: "hydrogen", t_min: 15.0, t_max: 300.0, p_max: 4e6, reference: RefState::Nbp },
+    Spec {
+        label: "R-702 (hydrogen)",
+        phase: "hydrogen",
+        t_min: 15.0,
+        t_max: 300.0,
+        p_max: 4e6,
+        reference: RefState::Nbp,
+    },
 ];
 
 /// A refrigerant of the Helmholtz-energy library [`crate::fluids`]: its id there and the table range.
@@ -237,11 +279,7 @@ fn lerp(a: f64, b: f64, w: f64) -> f64 {
 /// Position of node k in a segment (liquid nodes cluster towards ξ = 1, vapor nodes towards ξ = 0).
 fn xi_of(k: usize, n: usize, liquid: bool) -> f64 {
     let u = k as f64 / n as f64;
-    if liquid {
-        1.0 - (1.0 - u) * (1.0 - u)
-    } else {
-        u * u
-    }
+    if liquid { 1.0 - (1.0 - u) * (1.0 - u) } else { u * u }
 }
 
 /// Value `idx` of a segment at ξ (linear between nodes, linear extrapolation beyond the ends).
@@ -320,7 +358,8 @@ impl Fluid {
         if !cantera::available() {
             return Err("refrigerant properties come from Cantera's pure fluids, but this build has no Cantera (scripts/build_cantera.sh)".into());
         }
-        let g = Gas::new(FILE, spec.phase).map_err(|e| format!("{}: cannot load the pure fluid '{}' from {FILE}: {e}", spec.label, spec.phase))?;
+        let g = Gas::new(FILE, spec.phase)
+            .map_err(|e| format!("{}: cannot load the pure fluid '{}' from {FILE}: {e}", spec.label, spec.phase))?;
         let (tc, pc, rhoc) = g.pure_crit()?;
         // reference-state offsets
         let r0 = match spec.reference {
@@ -332,7 +371,9 @@ impl Fluid {
             RefState::Iir => (200e3 - r0.h, 1000.0 - r0.s),
             _ => (-r0.h, -r0.s),
         };
-        let st = |m: &str, a: f64, b: f64| -> Option<Node> { g.pure_state(m, a, b).ok().map(|s| [s.t, 1.0 / s.rho, s.s + ds]) };
+        let st = |m: &str, a: f64, b: f64| -> Option<Node> {
+            g.pure_state(m, a, b).ok().map(|s| [s.t, 1.0 / s.rho, s.s + ds])
+        };
         // (T, p): Cantera's TP setter, else (near the critical pressure, where it fails) bisection on the
         // density along the isotherm (p increases with the density on the liquid branch and above T_c)
         let h_tp = |t: f64, p: f64| -> Result<(f64, Node), String> {
@@ -392,7 +433,8 @@ impl Fluid {
                             _ => hi = m,
                         }
                     }
-                    g.pure_state("TX", 0.5 * (lo + hi), x).map_err(|_| format!("{}: saturation at {p:.0} Pa: {e}", spec.label))
+                    g.pure_state("TX", 0.5 * (lo + hi), x)
+                        .map_err(|_| format!("{}: saturation at {p:.0} Pa: {e}", spec.label))
                 })
             };
             let (tsat, hl, hv, vl, vv, sl, sv) = if sub {
@@ -402,8 +444,10 @@ impl Fluid {
             } else {
                 (tc, hc, hc, vc, vc, sc, sc)
             };
-            let (hmin, lo) = h_tp(spec.t_min, p).map_err(|e| format!("{}: liquid at {} K, {p:.0} Pa: {e}", spec.label, spec.t_min))?;
-            let (hmax, hi) = h_tp(spec.t_max, p).map_err(|e| format!("{}: vapor at {} K, {p:.0} Pa: {e}", spec.label, spec.t_max))?;
+            let (hmin, lo) = h_tp(spec.t_min, p)
+                .map_err(|e| format!("{}: liquid at {} K, {p:.0} Pa: {e}", spec.label, spec.t_min))?;
+            let (hmax, hi) = h_tp(spec.t_max, p)
+                .map_err(|e| format!("{}: vapor at {} K, {p:.0} Pa: {e}", spec.label, spec.t_max))?;
             let hl_seg = if sub { hl } else { hc };
             let hv_seg = if sub { hv } else { hc };
             let mut liq: Vec<Option<Node>> = (0..=NL)
@@ -454,9 +498,38 @@ impl Fluid {
             };
             let liq = fill(&mut liq);
             let vap = fill(&mut vap);
-            rows.push(Row { tsat, hl: hl_seg, hv: hv_seg, vl, vv, sl, sv, hmin, hmax, liq, vap, tl: tsat, tp: Vec::new() });
+            rows.push(Row {
+                tsat,
+                hl: hl_seg,
+                hv: hv_seg,
+                vl,
+                vv,
+                sl,
+                sv,
+                hmin,
+                hmax,
+                liq,
+                vap,
+                tl: tsat,
+                tp: Vec::new(),
+            });
         }
-        Ok(Fluid { name: spec.label.to_string(), tc, pc, hc, t_min: spec.t_min, t_max: spec.t_max, p_min, p_max, glide: false, lp0, dlp, rows, eos: None, mix: None })
+        Ok(Fluid {
+            name: spec.label.to_string(),
+            tc,
+            pc,
+            hc,
+            t_min: spec.t_min,
+            t_max: spec.t_max,
+            p_min,
+            p_max,
+            glide: false,
+            lp0,
+            dlp,
+            rows,
+            eos: None,
+            mix: None,
+        })
     }
 
     /// Tabulation of a refrigerant of [`crate::fluids`] (same layout as [`Fluid::build`]): saturation at the
@@ -490,7 +563,9 @@ impl Fluid {
             let hl_seg = if sub { hl } else { hc };
             let hv_seg = if sub { hv } else { hc };
             // p–h state of a node: Newton from the previous node, else the bracketed flash
-            let flash = |h: f64, prev: &crate::fluids::Props| -> Option<crate::fluids::Props> { f.ph_near(p, h, prev.t, prev.rho).or_else(|| f.ph(p, h).ok()) };
+            let flash = |h: f64, prev: &crate::fluids::Props| -> Option<crate::fluids::Props> {
+                f.ph_near(p, h, prev.t, prev.rho).or_else(|| f.ph(p, h).ok())
+            };
             let mut liq: Vec<Option<Node>> = Vec::with_capacity(NL + 1);
             let mut prev = lo;
             for k in 0..=NL {
@@ -544,9 +619,38 @@ impl Fluid {
                 }
                 out
             };
-            rows.push(Row { tsat, hl: hl_seg, hv: hv_seg, vl, vv, sl, sv, hmin, hmax, liq: fill(&liq), vap: fill(&vap), tl: tsat, tp: Vec::new() });
+            rows.push(Row {
+                tsat,
+                hl: hl_seg,
+                hv: hv_seg,
+                vl,
+                vv,
+                sl,
+                sv,
+                hmin,
+                hmax,
+                liq: fill(&liq),
+                vap: fill(&vap),
+                tl: tsat,
+                tp: Vec::new(),
+            });
         }
-        Ok(Fluid { name: label.to_string(), tc, pc, hc, t_min: spec.t_min, t_max: spec.t_max, p_min, p_max, glide: false, lp0, dlp, rows, eos: Some(f), mix: None })
+        Ok(Fluid {
+            name: label.to_string(),
+            tc,
+            pc,
+            hc,
+            t_min: spec.t_min,
+            t_max: spec.t_max,
+            p_min,
+            p_max,
+            glide: false,
+            lp0,
+            dlp,
+            rows,
+            eos: Some(f),
+            mix: None,
+        })
     }
 
     /// Tabulation of a blend of [`crate::fluids`] at its nominal composition (same layout as
@@ -605,8 +709,12 @@ impl Fluid {
                     Err(er) => return Err(e(er)),
                 }
             }
-            let lo_liq = m.pt(p, spec.t_min, true, None).ok_or_else(|| e(format!("liquid at {} K, {p:.0} Pa", spec.t_min)))?;
-            let hi_vap = m.pt(p, spec.t_max, false, None).or_else(|| m.pt(p, spec.t_max, true, None)).ok_or_else(|| e(format!("vapor at {} K, {p:.0} Pa", spec.t_max)))?;
+            let lo_liq =
+                m.pt(p, spec.t_min, true, None).ok_or_else(|| e(format!("liquid at {} K, {p:.0} Pa", spec.t_min)))?;
+            let hi_vap = m
+                .pt(p, spec.t_max, false, None)
+                .or_else(|| m.pt(p, spec.t_max, true, None))
+                .ok_or_else(|| e(format!("vapor at {} K, {p:.0} Pa", spec.t_max)))?;
             let (hmin, hmax) = (lo_liq.h, hi_vap.h);
             let (tsat, tl, hl, hv, vl, vv, sl, sv, tp) = if let Some((b, d)) = &bd {
                 // two-phase nodes at uniform enthalpy steps: molar vapor fraction β by the secant method on
@@ -701,7 +809,22 @@ impl Fluid {
             rows.push(Row { tsat, hl, hv, vl, vv, sl, sv, hmin, hmax, liq: fill(&liq), vap: fill(&vap), tl, tp });
             prev = bd;
         }
-        Ok(Fluid { name: label.to_string(), tc, pc, hc, t_min: spec.t_min, t_max: spec.t_max, p_min, p_max, glide: true, lp0, dlp, rows, eos: None, mix: Some(m) })
+        Ok(Fluid {
+            name: label.to_string(),
+            tc,
+            pc,
+            hc,
+            t_min: spec.t_min,
+            t_max: spec.t_max,
+            p_min,
+            p_max,
+            glide: true,
+            lp0,
+            dlp,
+            rows,
+            eos: None,
+            mix: Some(m),
+        })
     }
 
     /// Dynamic viscosity [Pa·s] at T [K] and density ρ [kg/m³] from the fluid's correlation (None for the
@@ -730,7 +853,10 @@ impl Fluid {
             // blend: liquid at the bubble point and vapor at the dew point of the dew pressure of T (table)
             let s = self.sat(self.psat(t.clamp(self.t_min, 0.995 * self.tc)));
             let mz = m.molar_mass(&m.z);
-            return Some((m.viscosity(s.tl, 1.0 / (s.vl * mz), &m.z).ok()?, m.viscosity(s.t, 1.0 / (s.vv * mz), &m.z).ok()?));
+            return Some((
+                m.viscosity(s.tl, 1.0 / (s.vl * mz), &m.z).ok()?,
+                m.viscosity(s.t, 1.0 / (s.vv * mz), &m.z).ok()?,
+            ));
         }
         let f = self.eos?;
         let s = f.sat_t(t.clamp(f.t_triple.max(self.t_min), 0.995 * f.tc)).ok()?;
@@ -822,16 +948,20 @@ impl Fluid {
         let dome = (hv - hl).max(1e-9);
         // the segments interpolate T_sat linearly between the rows, the dome in 1/T: the difference (mK)
         // fades out along the segment so that T is continuous across the saturation lines
-        let jump = |liquid: bool, xi_sat: f64| if sub { (if liquid { sat.tl } else { sat.t }) - self.seg_at(j, w, liquid, xi_sat, 0) } else { 0.0 };
+        let jump = |liquid: bool, xi_sat: f64| {
+            if sub { (if liquid { sat.tl } else { sat.t }) - self.seg_at(j, w, liquid, xi_sat, 0) } else { 0.0 }
+        };
         if h < hl {
             let xi = (h - hmin) / (hl - hmin).max(1e-6);
-            let (t, v, s) = (self.seg_at(j, w, true, xi, 0), self.seg_at(j, w, true, xi, 1), self.seg_at(j, w, true, xi, 2));
+            let (t, v, s) =
+                (self.seg_at(j, w, true, xi, 0), self.seg_at(j, w, true, xi, 1), self.seg_at(j, w, true, xi, 2));
             let t = t + jump(true, 1.0) * xi.clamp(0.0, 1.0);
             let x = if sub { (h - hl) / dome } else { -1.0 };
             State { p, h, t, v: v.max(1e-9), s, x, tsat: sat.t, tsat_l: sat.tl, sub }
         } else if h > hv {
             let xi = (h - hv) / (hmax - hv).max(1e-6);
-            let (t, v, s) = (self.seg_at(j, w, false, xi, 0), self.seg_at(j, w, false, xi, 1), self.seg_at(j, w, false, xi, 2));
+            let (t, v, s) =
+                (self.seg_at(j, w, false, xi, 0), self.seg_at(j, w, false, xi, 1), self.seg_at(j, w, false, xi, 2));
             let t = t + jump(false, 0.0) * (1.0 - xi).clamp(0.0, 1.0);
             let x = if sub { 1.0 + (h - hv) / dome } else { 2.0 };
             State { p, h, t, v: v.max(1e-9), s, x, tsat: sat.t, tsat_l: sat.tl, sub }
@@ -839,10 +969,30 @@ impl Fluid {
             // blend: temperature, volume, entropy and mass quality from the two-phase nodes
             let xi = ((h - hl) / dome).clamp(0.0, 1.0);
             let x = self.tp_at(j, w, xi, 3).clamp(0.0, 1.0);
-            State { p, h, t: self.tp_t(j, w, xi, &sat), v: self.tp_at(j, w, xi, 1).max(1e-9), s: self.tp_at(j, w, xi, 2), x, tsat: sat.t, tsat_l: sat.tl, sub }
+            State {
+                p,
+                h,
+                t: self.tp_t(j, w, xi, &sat),
+                v: self.tp_at(j, w, xi, 1).max(1e-9),
+                s: self.tp_at(j, w, xi, 2),
+                x,
+                tsat: sat.t,
+                tsat_l: sat.tl,
+                sub,
+            }
         } else {
             let x = ((h - hl) / dome).clamp(0.0, 1.0);
-            State { p, h, t: sat.t, v: sat.vl + x * (sat.vv - sat.vl), s: sat.sl + x * (sat.sv - sat.sl), x, tsat: sat.t, tsat_l: sat.tl, sub }
+            State {
+                p,
+                h,
+                t: sat.t,
+                v: sat.vl + x * (sat.vv - sat.vl),
+                s: sat.sl + x * (sat.sv - sat.sl),
+                x,
+                tsat: sat.t,
+                tsat_l: sat.tl,
+                sub,
+            }
         }
     }
 
@@ -878,11 +1028,7 @@ impl Fluid {
         let (j, w) = self.locate(p);
         let (hmin, hl, hv, hmax) = self.bounds(j, w);
         let xi = root(&|xi: f64| self.seg_at(j, w, liquid, xi, idx) - target, 0.0, 1.0, 1e-10);
-        if liquid {
-            hmin + xi * (hl - hmin)
-        } else {
-            hv + xi * (hmax - hv)
-        }
+        if liquid { hmin + xi * (hl - hmin) } else { hv + xi * (hmax - hv) }
     }
 
     /// Specific enthalpy at p and T (single phase; at T = T_sat the saturated vapor).
@@ -988,7 +1134,10 @@ pub fn fluid(label: &str) -> Result<Arc<Fluid>, String> {
         return Err(format!("unknown refrigerant '{label}'"));
     }
     let slot: Slot = {
-        let mut g = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().map_err(|_| "refrigerant property cache poisoned".to_string())?;
+        let mut g = CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| "refrigerant property cache poisoned".to_string())?;
         g.entry(label.to_string()).or_default().clone()
     };
     let mut f = slot.lock().map_err(|_| "refrigerant property cache poisoned".to_string())?;

@@ -75,7 +75,15 @@ pub struct RpiParams {
 
 impl Default for RpiParams {
     fn default() -> Self {
-        RpiParams { d_ref: 0.6e-3, dt_ref: 45.0, d_max: 1.4e-3, lc_m: 210.0, lc_n: 1.805, area_k: None, wait_factor: 0.8 }
+        RpiParams {
+            d_ref: 0.6e-3,
+            dt_ref: 45.0,
+            d_max: 1.4e-3,
+            lc_m: 210.0,
+            lc_n: 1.805,
+            area_k: None,
+            wait_factor: 0.8,
+        }
     }
 }
 
@@ -180,7 +188,12 @@ pub fn jens_lottes_superheat(q_w: f64, p: f64) -> f64 {
 /// Cell sources from per-face wall values: for wall faces `faces` with evaporation mass flux
 /// `mdot[i]` [kg/(m²·s)] and liquid heat flux `q_liq[i]` = q_c + q_q [W/m²], returns per cell the
 /// vapour mass source Γ [kg/(m³·s)] and the liquid heat source [W/m³].
-pub fn wall_cell_sources(mesh: &super::mesh::Mesh, faces: &[usize], mdot: &[f64], q_liq: &[f64]) -> (Vec<f64>, Vec<f64>) {
+pub fn wall_cell_sources(
+    mesh: &super::mesh::Mesh,
+    faces: &[usize],
+    mdot: &[f64],
+    q_liq: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
     let nc = mesh.n_cells();
     let mut g = vec![0.0; nc];
     let mut q = vec![0.0; nc];

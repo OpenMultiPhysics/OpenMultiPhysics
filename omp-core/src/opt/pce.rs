@@ -3,7 +3,7 @@
 //! best-LOO `Q^2` degree selection via `faer` thin QR / augmented ridge QR, and Mara–Tarantola
 //! (2012) correlated + Sudret (2008) analytical Sobol sensitivity indices.
 
-use crate::opt::copula::{norm_inv_cdf, GaussianCopula, PreparedMarginal};
+use crate::opt::copula::{GaussianCopula, PreparedMarginal, norm_inv_cdf};
 use crate::opt::samplers::SobolSeq;
 use crate::opt::schema::{Distribution, SurrogateDiagnostics, SurrogateKind, UncertainVar};
 use faer::linalg::solvers::SolveLstsq;
@@ -41,22 +41,12 @@ enum InputMap {
 /// Builds the exact discrete orthonormal polynomial recurrence `(alpha, beta)` via the Stieltjes
 /// procedure on empirical support atoms `xs` with cumulative weights `cum`, returning
 /// `(PolyFamily::DiscreteStieltjes, InputMap::Empirical, max_valid_degree)`.
-fn build_empirical_stieltjes(
-    xs: &[f64],
-    cum: &[f64],
-    max_deg: usize,
-) -> (PolyFamily, InputMap, usize) {
+fn build_empirical_stieltjes(xs: &[f64], cum: &[f64], max_deg: usize) -> (PolyFamily, InputMap, usize) {
     let m = xs.len();
     if m == 0 {
         return (
-            PolyFamily::DiscreteStieltjes {
-                alpha: Vec::new(),
-                beta: Vec::new(),
-            },
-            InputMap::Empirical {
-                mean: 0.0,
-                std: 1.0,
-            },
+            PolyFamily::DiscreteStieltjes { alpha: Vec::new(), beta: Vec::new() },
+            InputMap::Empirical { mean: 0.0, std: 1.0 },
             0,
         );
     }
@@ -78,17 +68,10 @@ fn build_empirical_stieltjes(
     }
 
     let mean: f64 = xs.iter().zip(&ws).map(|(&x, &w)| w * x).sum();
-    let var: f64 = xs
-        .iter()
-        .zip(&ws)
-        .map(|(&x, &w)| w * (x - mean).powi(2))
-        .sum();
+    let var: f64 = xs.iter().zip(&ws).map(|(&x, &w)| w * (x - mean).powi(2)).sum();
     if m <= 1 || var <= 1e-30 {
         return (
-            PolyFamily::DiscreteStieltjes {
-                alpha: Vec::new(),
-                beta: Vec::new(),
-            },
+            PolyFamily::DiscreteStieltjes { alpha: Vec::new(), beta: Vec::new() },
             InputMap::Empirical { mean, std: 1.0 },
             0,
         );
@@ -104,12 +87,7 @@ fn build_empirical_stieltjes(
     let mut beta_prev = 0.0;
 
     for _ in 0..deg {
-        let a_k: f64 = ws
-            .iter()
-            .zip(&ts)
-            .zip(&v_cur)
-            .map(|((&w, &t), &vc)| w * t * vc * vc)
-            .sum();
+        let a_k: f64 = ws.iter().zip(&ts).zip(&v_cur).map(|((&w, &t), &vc)| w * t * vc * vc).sum();
         let mut r = Vec::with_capacity(m);
         let mut norm_sq = 0.0;
         for i in 0..m {
@@ -129,11 +107,7 @@ fn build_empirical_stieltjes(
     }
 
     let eff_deg = alpha.len();
-    (
-        PolyFamily::DiscreteStieltjes { alpha, beta },
-        InputMap::Empirical { mean, std },
-        eff_deg,
-    )
+    (PolyFamily::DiscreteStieltjes { alpha, beta }, InputMap::Empirical { mean, std }, eff_deg)
 }
 
 fn jacobi_inv_norms(alpha: f64, beta: f64, deg: usize) -> Vec<f64> {
@@ -156,12 +130,7 @@ fn jacobi_inv_norms(alpha: f64, beta: f64, deg: usize) -> Vec<f64> {
     inv
 }
 
-fn eval_1d_basis_with_norms(
-    family: &PolyFamily,
-    inv_norms: Option<&[f64]>,
-    t: f64,
-    deg: usize,
-) -> Vec<f64> {
+fn eval_1d_basis_with_norms(family: &PolyFamily, inv_norms: Option<&[f64]>, t: f64, deg: usize) -> Vec<f64> {
     let mut out = vec![0.0; deg + 1];
     out[0] = 1.0;
     if deg == 0 {
@@ -239,16 +208,7 @@ pub fn multi_indices(d: usize, p: usize, q: f64) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     let mut cur = vec![0usize; d];
 
-    fn rec(
-        idx: usize,
-        d: usize,
-        p: usize,
-        q: f64,
-        rhs: f64,
-        acc_q: f64,
-        cur: &mut [usize],
-        out: &mut Vec<Vec<usize>>,
-    ) {
+    fn rec(idx: usize, d: usize, p: usize, q: f64, rhs: f64, acc_q: f64, cur: &mut [usize], out: &mut Vec<Vec<usize>>) {
         if idx == d {
             out.push(cur.to_vec());
             return;
@@ -308,12 +268,7 @@ pub struct Pce {
 
 impl Pce {
     /// Fits a Legendre PCE directly on normalized `[0, 1]^d` inputs (mapped to `[-1, 1]^d`).
-    pub fn fit_unit(
-        x_unit: &[Vec<f64>],
-        y: &[f64],
-        max_degree: usize,
-        q_norm: f64,
-    ) -> Result<Self, String> {
+    pub fn fit_unit(x_unit: &[Vec<f64>], y: &[f64], max_degree: usize, q_norm: f64) -> Result<Self, String> {
         Self::fit(x_unit, y, None, None, max_degree, q_norm)
     }
 
@@ -336,9 +291,7 @@ impl Pce {
         if d == 0 {
             return Err("PCE fit requires dimension >= 1".into());
         }
-        if x.iter().any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
-            || y.iter().any(|v| !v.is_finite())
-        {
+        if x.iter().any(|r| r.len() != d || r.iter().any(|v| !v.is_finite())) || y.iter().any(|v| !v.is_finite()) {
             return Err("PCE fit received non-finite or mismatched rows".into());
         }
 
@@ -356,21 +309,13 @@ impl Pce {
 
         let req_deg = max_degree.max(1);
         let (basis, maps, dim_max_deg): (Vec<PolyFamily>, Vec<InputMap>, Vec<usize>) = match vars {
-            None => (
-                vec![PolyFamily::Legendre; d],
-                vec![InputMap::UnitLegendre; d],
-                vec![req_deg; d],
-            ),
+            None => (vec![PolyFamily::Legendre; d], vec![InputMap::UnitLegendre; d], vec![req_deg; d]),
             Some(vs) => {
                 if vs.len() != d {
                     return Err("PCE vars length mismatch".into());
                 }
                 if has_corr && copula.is_some() {
-                    (
-                        vec![PolyFamily::Hermite; d],
-                        vec![InputMap::CopulaNataf; d],
-                        vec![req_deg; d],
-                    )
+                    (vec![PolyFamily::Hermite; d], vec![InputMap::CopulaNataf; d], vec![req_deg; d])
                 } else {
                     let mut bs = Vec::with_capacity(d);
                     let mut ms = Vec::with_capacity(d);
@@ -379,18 +324,12 @@ impl Pce {
                         match &v.dist {
                             Distribution::Normal { mean, std } => {
                                 bs.push(PolyFamily::Hermite);
-                                ms.push(InputMap::Normal {
-                                    mean: *mean,
-                                    std: *std,
-                                });
+                                ms.push(InputMap::Normal { mean: *mean, std: *std });
                                 dm.push(req_deg);
                             }
                             Distribution::LogNormal { mu_ln, sigma_ln } => {
                                 bs.push(PolyFamily::Hermite);
-                                ms.push(InputMap::LogNormal {
-                                    mu_ln: *mu_ln,
-                                    sigma_ln: *sigma_ln,
-                                });
+                                ms.push(InputMap::LogNormal { mu_ln: *mu_ln, sigma_ln: *sigma_ln });
                                 dm.push(req_deg);
                             }
                             Distribution::Uniform { lo, hi } => {
@@ -399,18 +338,14 @@ impl Pce {
                                 dm.push(req_deg);
                             }
                             Distribution::Beta { alpha, beta, lo, hi } => {
-                                bs.push(PolyFamily::Jacobi {
-                                    alpha: *alpha,
-                                    beta: *beta,
-                                });
+                                bs.push(PolyFamily::Jacobi { alpha: *alpha, beta: *beta });
                                 ms.push(InputMap::Beta { lo: *lo, hi: *hi });
                                 dm.push(req_deg);
                             }
                             Distribution::Empirical { .. } => {
                                 let pm = PreparedMarginal::from_dist(&v.dist)?;
                                 if let PreparedMarginal::Empirical { xs, cum } = pm {
-                                    let (fam, map, eff_deg) =
-                                        build_empirical_stieltjes(&xs, &cum, req_deg);
+                                    let (fam, map, eff_deg) = build_empirical_stieltjes(&xs, &cum, req_deg);
                                     bs.push(fam);
                                     ms.push(map);
                                     dm.push(eff_deg);
@@ -422,9 +357,7 @@ impl Pce {
                             }
                             other => {
                                 bs.push(PolyFamily::Hermite);
-                                ms.push(InputMap::MarginCdfToStdNormal(
-                                    PreparedMarginal::from_dist(other)?,
-                                ));
+                                ms.push(InputMap::MarginCdfToStdNormal(PreparedMarginal::from_dist(other)?));
                                 dm.push(req_deg);
                             }
                         }
@@ -475,11 +408,8 @@ impl Pce {
             .map(|i| {
                 (0..d)
                     .map(|j| {
-                        let inv_opt = if jacobi_norms_all[j].is_empty() {
-                            None
-                        } else {
-                            Some(jacobi_norms_all[j].as_slice())
-                        };
+                        let inv_opt =
+                            if jacobi_norms_all[j].is_empty() { None } else { Some(jacobi_norms_all[j].as_slice()) };
                         eval_1d_basis_with_norms(&basis[j], inv_opt, t_coords[i][j], deg_max)
                     })
                     .collect()
@@ -556,9 +486,7 @@ impl Pce {
                     });
                     let qr_aug = a_mat.col_piv_qr();
                     if cond_ok(qr_aug.R()) || lam == 1e-2 {
-                        let y_aug = Mat::<f64>::from_fn(n + p_terms, 1, |r, _| {
-                            if r < n { y[r] } else { 0.0 }
-                        });
+                        let y_aug = Mat::<f64>::from_fn(n + p_terms, 1, |r, _| if r < n { y[r] } else { 0.0 });
                         let coeffs_col = qr_aug.solve_lstsq(&y_aug);
                         let q_aug = qr_aug.compute_thin_Q();
                         solved = Some((coeffs_col, q_aug, lam));
@@ -567,8 +495,7 @@ impl Pce {
                 }
             }
 
-            let (coeffs_col, q_thin, ridge) =
-                solved.ok_or_else(|| "PCE QR factorization failed".to_string())?;
+            let (coeffs_col, q_thin, ridge) = solved.ok_or_else(|| "PCE QR factorization failed".to_string())?;
             let coeffs: Vec<f64> = (0..p_terms).map(|m| coeffs_col[(m, 0)]).collect();
             let yhat = &psi * &coeffs_col;
 
@@ -583,30 +510,18 @@ impl Pce {
                 let e_loo = (y[i] - yhat[(i, 0)]) / denom;
                 ss_err += e_loo * e_loo;
             }
-            let q2_loo = if ss_tot > 0.0 {
-                1.0 - ss_err / ss_tot
-            } else {
-                1.0
-            };
+            let q2_loo = if ss_tot > 0.0 { 1.0 - ss_err / ss_tot } else { 1.0 };
             let rmse = (ss_err / n as f64).sqrt();
             let nrmse_loo = rmse / (y_max - y_min).max(1e-12);
 
             let take = match &best {
                 None => true,
                 Some(b) => {
-                    (!b.q2_loo.is_finite() && q2_loo.is_finite())
-                        || (q2_loo.is_finite() && q2_loo > b.q2_loo + 1e-12)
+                    (!b.q2_loo.is_finite() && q2_loo.is_finite()) || (q2_loo.is_finite() && q2_loo > b.q2_loo + 1e-12)
                 }
             };
             if take {
-                best = Some(FitCand {
-                    deg: cand_deg,
-                    indices,
-                    coeffs,
-                    q2_loo,
-                    nrmse_loo,
-                    ridge,
-                });
+                best = Some(FitCand { deg: cand_deg, indices, coeffs, q2_loo, nrmse_loo, ridge });
             }
         }
 
@@ -662,9 +577,7 @@ impl Pce {
         {
             c.to_std_normal_from_physical(x)
         } else {
-            (0..d)
-                .map(|j| map_scalar(&self.maps[j], x.get(j).copied().unwrap_or(0.0)))
-                .collect()
+            (0..d).map(|j| map_scalar(&self.maps[j], x.get(j).copied().unwrap_or(0.0))).collect()
         };
         let polys: Vec<Vec<f64>> = (0..d)
             .map(|j| {
@@ -717,16 +630,13 @@ impl Pce {
                 s_first[first_active] += c2;
             }
         }
-        (0..d)
-            .map(|j| ((s_first[j] / var).clamp(0.0, 1.0), (s_total[j] / var).clamp(0.0, 1.0)))
-            .collect()
+        (0..d).map(|j| ((s_first[j] / var).clamp(0.0, 1.0), (s_total[j] / var).clamp(0.0, 1.0))).collect()
     }
 
     fn eval_hermite_z(&self, z: &[f64]) -> f64 {
         let d = self.dim;
-        let polys: Vec<Vec<f64>> = (0..d)
-            .map(|j| eval_1d_basis_with_norms(&PolyFamily::Hermite, None, z[j], self.degree))
-            .collect();
+        let polys: Vec<Vec<f64>> =
+            (0..d).map(|j| eval_1d_basis_with_norms(&PolyFamily::Hermite, None, z[j], self.degree)).collect();
         let mut sum = 0.0;
         for (m, alpha) in self.indices.iter().enumerate() {
             let mut term = self.coeffs[m];
@@ -743,9 +653,7 @@ impl Pce {
             return Some(Mat::<f64>::from_fn(d, d, |r, c| if r == c { 1.0 } else { 0.0 }));
         }
         let perm = |r: usize| (r + k) % d;
-        let mut r_k = Mat::<f64>::from_fn(d, d, |r, c| {
-            copula.corr_matrix[(perm(r), perm(c))]
-        });
+        let mut r_k = Mat::<f64>::from_fn(d, d, |r, c| copula.corr_matrix[(perm(r), perm(c))]);
         let llt_k = match r_k.llt(Side::Lower) {
             Ok(l) => l,
             Err(_) => {
@@ -781,36 +689,18 @@ impl Pce {
             return self
                 .sudret_independent()
                 .into_iter()
-                .map(|(s1, st)| CorrelatedSobol {
-                    full_first: s1,
-                    full_total: st,
-                    ind_first: s1,
-                    ind_total: st,
-                })
+                .map(|(s1, st)| CorrelatedSobol { full_first: s1, full_total: st, ind_first: s1, ind_total: st })
                 .collect();
         }
         let var: f64 = self.coeffs.iter().skip(1).map(|&c| c * c).sum();
         if var <= 1e-30 || d == 0 || self.degree == 0 {
-            return vec![
-                CorrelatedSobol {
-                    full_first: 0.0,
-                    full_total: 0.0,
-                    ind_first: 0.0,
-                    ind_total: 0.0,
-                };
-                d
-            ];
+            return vec![CorrelatedSobol { full_first: 0.0, full_total: 0.0, ind_first: 0.0, ind_total: 0.0 }; d];
         }
         let Some(copula) = &self.copula else {
             return self
                 .sudret_independent()
                 .into_iter()
-                .map(|(s1, st)| CorrelatedSobol {
-                    full_first: s1,
-                    full_total: st,
-                    ind_first: s1,
-                    ind_total: st,
-                })
+                .map(|(s1, st)| CorrelatedSobol { full_first: s1, full_total: st, ind_first: s1, ind_total: st })
                 .collect();
         };
 
@@ -844,39 +734,28 @@ impl Pce {
                 }
             }
 
-            let record_rot = |c_rot: &[f64],
-                              k: usize,
-                              ff: &mut [f64],
-                              ft: &mut [f64],
-                              ind_f: &mut [f64],
-                              ind_t: &mut [f64]| {
-                let prev = (k + d - 1) % d;
-                for (m, alpha) in full.iter().enumerate().skip(1) {
-                    let c2 = c_rot[m] * c_rot[m];
-                    if alpha[0] > 0 {
-                        ft[k] += c2;
-                        if (1..d).all(|j| alpha[j] == 0) {
-                            ff[k] += c2;
+            let record_rot =
+                |c_rot: &[f64], k: usize, ff: &mut [f64], ft: &mut [f64], ind_f: &mut [f64], ind_t: &mut [f64]| {
+                    let prev = (k + d - 1) % d;
+                    for (m, alpha) in full.iter().enumerate().skip(1) {
+                        let c2 = c_rot[m] * c_rot[m];
+                        if alpha[0] > 0 {
+                            ft[k] += c2;
+                            if (1..d).all(|j| alpha[j] == 0) {
+                                ff[k] += c2;
+                            }
+                        }
+                        if alpha[d - 1] > 0 {
+                            ind_t[prev] += c2;
+                            if (0..(d - 1)).all(|j| alpha[j] == 0) {
+                                ind_f[prev] += c2;
+                            }
                         }
                     }
-                    if alpha[d - 1] > 0 {
-                        ind_t[prev] += c2;
-                        if (0..(d - 1)).all(|j| alpha[j] == 0) {
-                            ind_f[prev] += c2;
-                        }
-                    }
-                }
-            };
+                };
 
             // k = 0 uses c0 directly
-            record_rot(
-                &c0,
-                0,
-                &mut full_first,
-                &mut full_total,
-                &mut ind_first,
-                &mut ind_total,
-            );
+            record_rot(&c0, 0, &mut full_first, &mut full_total, &mut ind_first, &mut ind_total);
 
             let mut tmp_a = vec![0usize; d];
             let mut tmp_b = vec![0usize; d];
@@ -922,8 +801,7 @@ impl Pce {
                                 tmp_b[r] += 1;
                                 let c_col = cur_slice.binary_search(&tmp_b).unwrap();
                                 tmp_b[r] -= 1;
-                                u_cur[row * n_cur + c_col] +=
-                                    ajr * inv_sqrt * ((beta[r] + 1) as f64).sqrt() * u_val;
+                                u_cur[row * n_cur + c_col] += ajr * inv_sqrt * ((beta[r] + 1) as f64).sqrt() * u_val;
                             }
                         }
                     }
@@ -936,14 +814,7 @@ impl Pce {
                     }
                     u_prev = u_cur;
                 }
-                record_rot(
-                    &c_rot,
-                    k,
-                    &mut full_first,
-                    &mut full_total,
-                    &mut ind_first,
-                    &mut ind_total,
-                );
+                record_rot(&c_rot, k, &mut full_first, &mut full_total, &mut ind_first, &mut ind_total);
             }
 
             return (0..d)
@@ -961,14 +832,8 @@ impl Pce {
         let mean_y = self.coeffs[0];
         let mut sb = SobolSeq::new(2 * d, true, 0x5043_4553);
         let raw = sb.draw(nb);
-        let z_a: Vec<Vec<f64>> = raw
-            .iter()
-            .map(|r| r[..d].iter().map(|&u| norm_inv_cdf(u)).collect())
-            .collect();
-        let z_b: Vec<Vec<f64>> = raw
-            .iter()
-            .map(|r| r[d..].iter().map(|&u| norm_inv_cdf(u)).collect())
-            .collect();
+        let z_a: Vec<Vec<f64>> = raw.iter().map(|r| r[..d].iter().map(|&u| norm_inv_cdf(u)).collect()).collect();
+        let z_b: Vec<Vec<f64>> = raw.iter().map(|r| r[d..].iter().map(|&u| norm_inv_cdf(u)).collect()).collect();
 
         let mut z0 = vec![0.0; d];
         let mut z_ab_first = vec![0.0; d];
@@ -1033,10 +898,7 @@ impl Pce {
     /// when inputs are correlated (preserving `0 <= S_i <= S_{Ti} <= 1`).
     pub fn sobol_indices(&self) -> Vec<(f64, f64)> {
         if self.is_correlated() {
-            self.sobol_indices_correlated()
-                .into_iter()
-                .map(|s| (s.full_first, s.full_total))
-                .collect()
+            self.sobol_indices_correlated().into_iter().map(|s| (s.full_first, s.full_total)).collect()
         } else {
             self.sudret_independent()
         }
@@ -1057,11 +919,7 @@ impl Pce {
                     .to_string(),
             );
         }
-        let warning = if notes.is_empty() {
-            None
-        } else {
-            Some(notes.join("; "))
-        };
+        let warning = if notes.is_empty() { None } else { Some(notes.join("; ")) };
         SurrogateDiagnostics {
             output_name: output_name.to_string(),
             kind: SurrogateKind::Pce,
@@ -1090,9 +948,7 @@ fn map_scalar(map: &InputMap, x: f64) -> f64 {
         InputMap::UnitLegendre => 2.0 * x.clamp(0.0, 1.0) - 1.0,
         InputMap::Normal { mean, std } => (x - mean) / std.max(1e-15),
         InputMap::LogNormal { mu_ln, sigma_ln } => (x.max(1e-300).ln() - mu_ln) / sigma_ln.max(1e-15),
-        InputMap::Uniform { lo, hi } | InputMap::Beta { lo, hi } => {
-            2.0 * ((x - lo) / (hi - lo).max(1e-15)) - 1.0
-        }
+        InputMap::Uniform { lo, hi } | InputMap::Beta { lo, hi } => 2.0 * ((x - lo) / (hi - lo).max(1e-15)) - 1.0,
         InputMap::Empirical { mean, std } => (x - mean) / std.max(1e-15),
         InputMap::MarginCdfToStdNormal(pm) => {
             let u = pm.cdf_midstep(x);

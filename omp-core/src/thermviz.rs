@@ -10,7 +10,7 @@ use crate::library::{self, Domain};
 use crate::model::{FnSpec, Project};
 use crate::refrig::is_refrig;
 use crate::run::CaseResult;
-use crate::thermal_net::{is_thermal, HeatNets, K0};
+use crate::thermal_net::{HeatNets, K0, is_thermal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -236,7 +236,13 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
         lo[1] = lo[1].min(c.pos[1] - 0.5 * size[1]);
         hi[0] = hi[0].max(c.pos[0] + 0.5 * size[0]);
         hi[1] = hi[1].max(c.pos[1] + 0.5 * size[1]);
-        let ch = res.channels.iter().enumerate().filter(|(_, m)| m.comp == c.name).map(|(i, m)| (m.name.clone(), i)).collect();
+        let ch = res
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.comp == c.name)
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect();
         index.insert(c.id, ci);
         let par = match c.kind.as_str() {
             "th_flow" => vec![("p_heat".to_string(), p_heat)],
@@ -246,7 +252,16 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
             ],
             _ => vec![],
         };
-        layout.comps.push(ThermGeo { name: c.name.clone(), kind: c.kind.clone(), role: role_of(&c.kind, p_heat).into(), pos: c.pos, size, pins, ch, par });
+        layout.comps.push(ThermGeo {
+            name: c.name.clone(),
+            kind: c.kind.clone(),
+            role: role_of(&c.kind, p_heat).into(),
+            pos: c.pos,
+            size,
+            pins,
+            ch,
+            par,
+        });
     }
     if layout.comps.is_empty() {
         return None;
@@ -255,7 +270,10 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
     for (ci, con) in project.connections.iter().enumerate() {
         let ka = (con.a.comp, con.a.interface.clone());
         let kb = (con.b.comp, con.b.interface.clone());
-        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
+        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb))
+        else {
+            continue;
+        };
         let pts = if (con.auto_sides || con.ends.is_some())
             && let Some((mp, _, _)) = map_paths.get(ci).and_then(|o| o.as_ref())
             && mp.len() >= 2
@@ -303,9 +321,8 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
         .collect();
 
     // coolant loops: chain streams from outlet to inlet, starting at pumps when present
-    let flows: Vec<usize> = (0..layout.comps.len())
-        .filter(|c| matches!(layout.comps[*c].kind.as_str(), "th_flow" | "th_pump"))
-        .collect();
+    let flows: Vec<usize> =
+        (0..layout.comps.len()).filter(|c| matches!(layout.comps[*c].kind.as_str(), "th_flow" | "th_pump")).collect();
     let pin_net = |c: usize, n: &str| layout.comps[c].pins.iter().find(|p| p.name == n).and_then(|p| p.net);
     let mut used = vec![false; layout.comps.len()];
     while let Some(start) = flows

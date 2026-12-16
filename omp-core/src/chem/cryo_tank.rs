@@ -408,13 +408,7 @@ pub fn simulate_cryo_tank(
             s.u_l_j + 0.5 * dt * k2.2,
             s.u_v_j + 0.5 * dt * k2.3,
         );
-        let k4 = cryo_rhs(
-            spec,
-            s.m_l_kg + dt * k3.0,
-            s.m_v_kg + dt * k3.1,
-            s.u_l_j + dt * k3.2,
-            s.u_v_j + dt * k3.3,
-        );
+        let k4 = cryo_rhs(spec, s.m_l_kg + dt * k3.0, s.m_v_kg + dt * k3.1, s.u_l_j + dt * k3.2, s.u_v_j + dt * k3.3);
 
         s.m_l_kg += (dt / 6.0) * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
         s.m_v_kg += (dt / 6.0) * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
@@ -439,13 +433,8 @@ pub fn simulate_cryo_tank(
 
 /// First five roots $\lambda_n$ of $J_1'(\lambda_n) = 0$ for cylindrical lateral sloshing
 /// (Abramson, NASA SP-106, Table 2.1).
-pub const CYLINDRICAL_SLOSH_ROOTS: [f64; 5] = [
-    1.841_183_781_340_659,
-    5.331_442_773_525_033,
-    8.536_316_366_346_286,
-    11.706_004_902_592_06,
-    14.863_588_633_909_04,
-];
+pub const CYLINDRICAL_SLOSH_ROOTS: [f64; 5] =
+    [1.841_183_781_340_659, 5.331_442_773_525_033, 8.536_316_366_346_286, 11.706_004_902_592_06, 14.863_588_633_909_04];
 
 /// Capillary Bond-number free-surface regime classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -43,7 +43,11 @@ impl Grid3 {
         let j = (c / self.n[0]) % self.n[1];
         let k = c / (self.n[0] * self.n[1]);
         let d = self.spacing();
-        [self.lo[0] + (i as f64 + 0.5) * d[0], self.lo[1] + (j as f64 + 0.5) * d[1], self.lo[2] + (k as f64 + 0.5) * d[2]]
+        [
+            self.lo[0] + (i as f64 + 0.5) * d[0],
+            self.lo[1] + (j as f64 + 0.5) * d[1],
+            self.lo[2] + (k as f64 + 0.5) * d[2],
+        ]
     }
 
     pub fn add_field(&mut self, name: &str, v: Vec<f64>) -> Result<(), String> {
@@ -106,7 +110,11 @@ impl Grid3 {
                     } else if m == 0 {
                         if len >= 3 { (-3.0 * at(0) + 4.0 * at(1) - at(2)) / (2.0 * d) } else { (at(1) - at(0)) / d }
                     } else if m == len - 1 {
-                        if len >= 3 { (3.0 * at(m) - 4.0 * at(m - 1) + at(m - 2)) / (2.0 * d) } else { (at(m) - at(m - 1)) / d }
+                        if len >= 3 {
+                            (3.0 * at(m) - 4.0 * at(m - 1) + at(m - 2)) / (2.0 * d)
+                        } else {
+                            (at(m) - at(m - 1)) / d
+                        }
                     } else {
                         (at(m + 1) - at(m - 1)) / (2.0 * d)
                     };

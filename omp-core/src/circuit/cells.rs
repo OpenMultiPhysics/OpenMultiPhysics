@@ -103,7 +103,8 @@ impl Batt {
             let vinf = k.r * i;
             let d = k.v - vinf;
             // ∫ v(t)²/R dt of v(t) = v∞ + (v0 − v∞)·e^(−t/τ)
-            q += (vinf * vinf * h + 2.0 * vinf * d * tau * (1.0 - a) + d * d * 0.5 * tau * (1.0 - a * a)) / k.r.max(1e-30);
+            q += (vinf * vinf * h + 2.0 * vinf * d * tau * (1.0 - a) + d * d * 0.5 * tau * (1.0 - a * a))
+                / k.r.max(1e-30);
             k.v = vinf + d * a;
         }
         // reversible (entropic) heat of the cells: −i·T·dU/dT per cell
@@ -239,7 +240,8 @@ impl Pv {
         let rsh = self.rsh.max(1e-12);
         let denom = (voc / a).clamp(1e-6, 700.0).exp_m1();
         self.i0 = (isc - voc / rsh).max(1e-30) / denom;
-        let iph_ref = isc * (1.0 + self.rs.max(0.0) / rsh) + self.i0 * (isc * self.rs.max(0.0) / a).clamp(-700.0, 700.0).exp_m1();
+        let iph_ref =
+            isc * (1.0 + self.rs.max(0.0) / rsh) + self.i0 * (isc * self.rs.max(0.0) / a).clamp(-700.0, 700.0).exp_m1();
         self.iph = iph_ref * self.g / 1000.0;
     }
 

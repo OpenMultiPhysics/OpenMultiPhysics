@@ -74,7 +74,11 @@ fn min_rotation(a: V3, b: V3) -> [[f64; 3]; 3] {
         return m;
     }
     let k = 1.0 / (1.0 + c);
-    [[c + k * v[0] * v[0], k * v[0] * v[1] - v[2], k * v[0] * v[2] + v[1]], [k * v[0] * v[1] + v[2], c + k * v[1] * v[1], k * v[1] * v[2] - v[0]], [k * v[0] * v[2] - v[1], k * v[1] * v[2] + v[0], c + k * v[2] * v[2]]]
+    [
+        [c + k * v[0] * v[0], k * v[0] * v[1] - v[2], k * v[0] * v[2] + v[1]],
+        [k * v[0] * v[1] + v[2], c + k * v[1] * v[1], k * v[1] * v[2] - v[0]],
+        [k * v[0] * v[2] - v[1], k * v[1] * v[2] + v[0], c + k * v[2] * v[2]],
+    ]
 }
 
 fn mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -90,7 +94,11 @@ fn mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 fn mat_vec(a: [[f64; 3]; 3], v: V3) -> V3 {
-    [a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2], a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2], a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2]]
+    [
+        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
+        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
+        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
+    ]
 }
 
 /// Point and tangent of a polyline at the arc length `s` (tangent: linear between the vertex tangents).
@@ -176,13 +184,23 @@ fn build(base: &Mesh, levels: &[Vec<V3>]) -> Result<Mesh, String> {
         nodes.extend_from_slice(l);
     }
     let id = |n: u32, k: usize| (k * nb) as u32 + n;
-    let region: Vec<u32> = if base.elem_region.len() == base.elems.len() { base.elem_region.clone() } else { vec![0; base.elems.len()] };
+    let region: Vec<u32> =
+        if base.elem_region.len() == base.elems.len() { base.elem_region.clone() } else { vec![0; base.elems.len()] };
     let mut elems: Vec<Vec<u32>> = vec![];
     let mut reg: Vec<u32> = vec![];
     for (ei, e) in base.elems.iter().enumerate() {
         for k in 0..nl {
             if lin == ElemShape::Quad4 {
-                let mut c: Vec<u32> = vec![id(e[0], k), id(e[1], k), id(e[2], k), id(e[3], k), id(e[0], k + 1), id(e[1], k + 1), id(e[2], k + 1), id(e[3], k + 1)];
+                let mut c: Vec<u32> = vec![
+                    id(e[0], k),
+                    id(e[1], k),
+                    id(e[2], k),
+                    id(e[3], k),
+                    id(e[0], k + 1),
+                    id(e[1], k + 1),
+                    id(e[2], k + 1),
+                    id(e[3], k + 1),
+                ];
                 let q = |i: usize| nodes[c[i] as usize];
                 let det = dot(sub(q(1), q(0)), cross(sub(q(3), q(0)), sub(q(4), q(0))));
                 if det < 0.0 {
@@ -196,8 +214,14 @@ fn build(base: &Mesh, levels: &[Vec<V3>]) -> Result<Mesh, String> {
                 let (p, q, r) = (order[0], order[1], order[2]);
                 let a = |i: usize| id(e[i], k);
                 let b = |i: usize| id(e[i], k + 1);
-                for mut c in [vec![a(p), a(q), a(r), b(r)], vec![a(p), a(q), b(q), b(r)], vec![a(p), b(p), b(q), b(r)]] {
-                    let v = tet_volume(nodes[c[0] as usize], nodes[c[1] as usize], nodes[c[2] as usize], nodes[c[3] as usize]);
+                for mut c in [vec![a(p), a(q), a(r), b(r)], vec![a(p), a(q), b(q), b(r)], vec![a(p), b(p), b(q), b(r)]]
+                {
+                    let v = tet_volume(
+                        nodes[c[0] as usize],
+                        nodes[c[1] as usize],
+                        nodes[c[2] as usize],
+                        nodes[c[3] as usize],
+                    );
                     if v < 0.0 {
                         c.swap(1, 2);
                     }
@@ -241,9 +265,16 @@ pub fn sweep_between(source: &Mesh, target: &[V3], layers: usize, grading: f64) 
         return Err("a sweep needs at least one layer".into());
     }
     if target.len() != source.nodes.len() {
-        return Err(format!("the target has {} node positions, the source mesh {} nodes", target.len(), source.nodes.len()));
+        return Err(format!(
+            "the target has {} node positions, the source mesh {} nodes",
+            target.len(),
+            source.nodes.len()
+        ));
     }
     let frac = layer_fractions(layers, grading);
-    let levels: Vec<Vec<V3>> = frac.iter().map(|s| source.nodes.iter().zip(target).map(|(a, b)| add(scale(*a, 1.0 - s), scale(*b, *s))).collect()).collect();
+    let levels: Vec<Vec<V3>> = frac
+        .iter()
+        .map(|s| source.nodes.iter().zip(target).map(|(a, b)| add(scale(*a, 1.0 - s), scale(*b, *s))).collect())
+        .collect();
     build(source, &levels)
 }

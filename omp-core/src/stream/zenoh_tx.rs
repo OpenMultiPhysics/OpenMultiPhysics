@@ -13,8 +13,8 @@
 //! Written against the zenoh 1.10 sources (`zenoh::open`, `Session::put`, `declare_subscriber().callback()`,
 //! `zenoh::Wait`); the feature is not part of the default build.
 
-use super::transport::{Packet, Transport};
 use super::StreamError;
+use super::transport::{Packet, Transport};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zenoh::Wait;
@@ -54,21 +54,30 @@ pub struct ZenohTransport {
 
 impl ZenohTransport {
     pub fn connect(cfg: &ZenohConfig) -> Result<ZenohTransport, StreamError> {
-        let bad = |what: &str, e: &dyn std::fmt::Debug| StreamError::Transport(format!("Zenoh configuration '{what}': {e:?}"));
+        let bad = |what: &str, e: &dyn std::fmt::Debug| {
+            StreamError::Transport(format!("Zenoh configuration '{what}': {e:?}"))
+        };
         let mut config = zenoh::Config::default();
         if let Some(m) = &cfg.mode {
             config.insert_json5("mode", &json_string(m)).map_err(|e| bad("mode", &e))?;
         }
         if !cfg.connect.is_empty() {
-            config.insert_json5("connect/endpoints", &json_list(&cfg.connect)).map_err(|e| bad("connect/endpoints", &e))?;
+            config
+                .insert_json5("connect/endpoints", &json_list(&cfg.connect))
+                .map_err(|e| bad("connect/endpoints", &e))?;
         }
         if !cfg.listen.is_empty() {
-            config.insert_json5("listen/endpoints", &json_list(&cfg.listen)).map_err(|e| bad("listen/endpoints", &e))?;
+            config
+                .insert_json5("listen/endpoints", &json_list(&cfg.listen))
+                .map_err(|e| bad("listen/endpoints", &e))?;
         }
         if let Some(on) = cfg.multicast {
-            config.insert_json5("scouting/multicast/enabled", if on { "true" } else { "false" }).map_err(|e| bad("scouting/multicast/enabled", &e))?;
+            config
+                .insert_json5("scouting/multicast/enabled", if on { "true" } else { "false" })
+                .map_err(|e| bad("scouting/multicast/enabled", &e))?;
         }
-        let session = zenoh::open(config).wait().map_err(|e| StreamError::Transport(format!("Zenoh open failed: {e}")))?;
+        let session =
+            zenoh::open(config).wait().map_err(|e| StreamError::Transport(format!("Zenoh open failed: {e}")))?;
         let rx: Arc<Mutex<Vec<Packet>>> = Arc::new(Mutex::new(Vec::new()));
         let mut subs = Vec::new();
         for key in &cfg.subscribe {
@@ -85,11 +94,21 @@ impl ZenohTransport {
                 .map_err(|e| StreamError::Transport(format!("Zenoh subscription '{key}' failed: {e}")))?;
             subs.push(sub);
         }
-        Ok(ZenohTransport { session, subs, rx, retained: Vec::new(), last_retained: Instant::now(), label: "zenoh".into() })
+        Ok(ZenohTransport {
+            session,
+            subs,
+            rx,
+            retained: Vec::new(),
+            last_retained: Instant::now(),
+            label: "zenoh".into(),
+        })
     }
 
     fn put(&mut self, key: &str, payload: Vec<u8>) -> Result<(), StreamError> {
-        self.session.put(key.to_string(), payload).wait().map_err(|e| StreamError::Transport(format!("Zenoh put on '{key}' failed: {e}")))
+        self.session
+            .put(key.to_string(), payload)
+            .wait()
+            .map_err(|e| StreamError::Transport(format!("Zenoh put on '{key}' failed: {e}")))
     }
 }
 

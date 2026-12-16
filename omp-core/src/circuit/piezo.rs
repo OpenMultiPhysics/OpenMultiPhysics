@@ -44,10 +44,11 @@
 //! uses the linear law (h starts at 0: a virgin stack at 0 V).
 
 use super::engine::{Elem, Ind, Kind, Node, Src};
+use super::params::ElPiezoParams;
 use super::waveform::Waveform;
-use crate::assemble::P;
-use crate::library::{boolean, func, interface, num, Cat, CompDef, Dim, Domain, Side};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::model::FnSpec;
+use crate::params::P;
 
 /// Tag of the stack spring capacitor (its charge is the stroke) and of the load spring capacitor.
 pub const STACK: &str = "stack";
@@ -69,21 +70,12 @@ pub fn def() -> CompDef {
         icon: "▥",
         chrono: "Circuit engine: piezoelectric stack as an equivalent circuit (clamped capacitance, ideal transformer into a mass–damper–spring loop of the force–voltage analogy)",
         description: "Multilayer piezo stack actuator with electrical pins p, n. Linear law F = n·V − k·x with n = F_block/V_nom and k = F_block/x_free: at the nominal voltage the free stack extends by x_free and a rigidly clamped stack pushes with F_block. The terminal current is i = C₀·dV/dt + n·ẋ with the clamped capacitance C₀ = C − n²/k (C the datasheet capacitance of the free stack). The stack mass and damping give the mechanical resonance f₀ = √(k/m)/2π: the study step must resolve it (about 1/20 of the period). Load: an optional spring k_load and an external force F_ext(t) against the extension; wire 'act' to the 'act' interface of a hydraulic Injector Nozzle and the stack drives the needle, the needle force loading the stack (one-step exchange). Channels: stack stroke [µm], stack velocity [mm/s], stack elastic force k·x [N], load force [N] (with a load spring), the voltage and current of C₀. Hysteresis (optional, group Hysteresis): Bouc–Wen, F = n·V − k·(x + h) with ḣ = α·d·V̇ − β·|V̇|·h − γ·V̇·|h|, d = x_free/V_nom; the stroke then lags the voltage along a loop (soft PZT: 10–15 % of the stroke wide).",
-        interfaces: vec![interface("p", Domain::Electric, false, Side::Left), interface("n", Domain::Electric, false, Side::Right), interface("act", Domain::Signal, false, Side::Top)],
-        params: vec![
-            num("v_nom", "Nominal voltage", "Main", "V", 160.0).help("Rated operating voltage V_nom [V] at which x_free and F_block are specified; sets the electromechanical transformer ratio n = F_block / V_nom [N/V]."),
-            num("x_free", "Free stroke at the nominal voltage", "Main", "µm", 40.0).help("Unloaded (zero-force) axial extension x_free [µm] at V_nom; together with F_block it sets the stack stiffness k = F_block / x_free and coefficient d = x_free / V_nom."),
-            num("f_block", "Blocking force at the nominal voltage", "Main", "N", 3000.0).help("Force F_block [N] developed by a rigidly clamped stack (x = 0) at V_nom; sets both n = F_block / V_nom and k = F_block / x_free."),
-            num("c", "Capacitance (free stack, small signal)", "Main", "µF", 6.0).help("Datasheet capacitance. The clamped capacitance C₀ = C − n²/k must stay positive (n²/k = F_block·x_free/V_nom²)."),
-            num("m_eff", "Effective moving mass", "Dynamics", "g", 5.0).help("A third of the stack mass plus the mass the stack moves."),
-            num("zeta", "Damping ratio", "Dynamics", "-", 0.1).help("Dimensionless mechanical damping ratio ζ of the stack mode: c = 2·ζ·√(k·m_eff). Typical multilayer PZT stacks have ζ ≈ 0.02–0.15."),
-            num("k_load", "Load spring", "Load", "N/m", 0.0).help("Spring against the extension (0: none). A very stiff spring clamps the stack: its force is the blocking force."),
-            func("f_ext", "External force against the extension", "Load", "t [s]", "N", FnSpec::Const { v: 0.0 }).help("Time-varying external load force F_ext(t) [N] opposing stack extension (positive compresses the stack). Added to any load spring and coupled actuator force."),
-            boolean("hyst", "Bouc–Wen hysteresis", "Hysteresis", false).help("Rate-independent hysteresis of the stroke against the voltage: m·ẍ + c·ẋ + k·x = k·(d·V − h) − F_load with ḣ = α·d·V̇ − β·|V̇|·h − γ·V̇·|h| and d = x_free/V_nom (Low & Guo 1995, Bouc–Wen). Off: the linear law. The hysteresis force follows the stack voltage with a lag of one study step."),
-            num("bw_alpha", "Hysteresis gain α", "Hysteresis", "-", 0.3).when("hyst", &["true"]).help("Share of the piezoelectric stroke that turns hysteretic. Soft PZT stacks (150–200 V): α ≈ 0.1–0.5. The defaults (α 0.3, β = γ = 0.01 1/V) give a loop about 11 % of the stroke wide over 0 … 160 V, typical of soft PZT (10–15 %); hard PZT has a few percent."),
-            num("bw_beta", "Hysteresis shape β", "Hysteresis", "1/V", 0.01).when("hyst", &["true"]).help("Rate at which h saturates after a reversal (≈ 1/(β + γ) volts to settle); typical 0.005–0.02 1/V for 150–200 V stacks. Must be positive."),
-            num("bw_gamma", "Hysteresis shape γ", "Hysteresis", "1/V", 0.01).when("hyst", &["true"]).help("Asymmetry between the loading and unloading branches (γ = β: the branch toward zero h runs straight); |γ| ≤ β keeps the loop bounded."),
+        interfaces: vec![
+            interface("p", Domain::Electric, false, Side::Left),
+            interface("n", Domain::Electric, false, Side::Right),
+            interface("act", Domain::Signal, false, Side::Top),
         ],
+        params: ElPiezoParams::param_defs(),
     }
 }
 
@@ -112,7 +104,9 @@ pub struct BoucWen {
 impl BoucWen {
     pub fn new(alpha: f64, beta: f64, gamma: f64) -> Result<BoucWen, String> {
         if !(alpha >= 0.0 && beta > 0.0 && gamma.abs() <= beta) {
-            return Err(format!("Bouc–Wen hysteresis needs α ≥ 0, β > 0 and |γ| ≤ β (bounded loops); got α = {alpha}, β = {beta} 1/V, γ = {gamma} 1/V"));
+            return Err(format!(
+                "Bouc–Wen hysteresis needs α ≥ 0, β > 0 and |γ| ≤ β (bounded loops); got α = {alpha}, β = {beta} 1/V, γ = {gamma} 1/V"
+            ));
         }
         Ok(BoucWen { alpha, beta, gamma })
     }
@@ -130,7 +124,13 @@ impl BoucWen {
         let (mut h, mut u) = (h, dv.abs());
         for _ in 0..3 {
             // at h = 0 the drive pushes h toward sgn(dV)
-            let sh = if h > 0.0 { 1.0 } else if h < 0.0 { -1.0 } else { s };
+            let sh = if h > 0.0 {
+                1.0
+            } else if h < 0.0 {
+                -1.0
+            } else {
+                s
+            };
             let kappa = self.beta + self.gamma * s * sh;
             // h moves toward sgn(dV): it can cross zero only from the other side
             if h * s < 0.0 && src != 0.0 {
@@ -147,14 +147,26 @@ impl BoucWen {
                     continue;
                 }
             }
-            return if kappa.abs() * u < 1e-12 { h + (src - kappa * h) * u } else { src / kappa + (h - src / kappa) * (-kappa * u).exp() };
+            return if kappa.abs() * u < 1e-12 {
+                h + (src - kappa * h) * u
+            } else {
+                src / kappa + (h - src / kappa) * (-kappa * u).exp()
+            };
         }
         h
     }
 }
 
 impl Params {
-    pub fn from_data(v_nom: f64, x_free: f64, f_block: f64, c_free: f64, m: f64, zeta: f64, k_load: f64) -> Result<Params, String> {
+    pub fn from_data(
+        v_nom: f64,
+        x_free: f64,
+        f_block: f64,
+        c_free: f64,
+        m: f64,
+        zeta: f64,
+        k_load: f64,
+    ) -> Result<Params, String> {
         if v_nom <= 0.0 || x_free <= 0.0 || f_block <= 0.0 || m <= 0.0 {
             return Err("the nominal voltage, free stroke, blocking force and mass must be positive".into());
         }
@@ -162,15 +174,28 @@ impl Params {
         let k = f_block / x_free;
         let c0 = c_free - n * n / k;
         if c0 <= 0.0 {
-            return Err(format!("the capacitance {:.3} µF is below the motional capacitance n²/k = {:.3} µF of the free stack: raise C or check F_block, x_free, V_nom", c_free * 1e6, n * n / k * 1e6));
+            return Err(format!(
+                "the capacitance {:.3} µF is below the motional capacitance n²/k = {:.3} µF of the free stack: raise C or check F_block, x_free, V_nom",
+                c_free * 1e6,
+                n * n / k * 1e6
+            ));
         }
         Ok(Params { n, k, c0, m, c: 2.0 * zeta.max(0.0) * (k * m).sqrt(), k_load: k_load.max(0.0), hyst: None })
     }
 
     pub fn read(p: &P) -> Result<Params, String> {
-        let mut par = Params::from_data(p.num("v_nom")?, p.num("x_free")? * 1e-6, p.num("f_block")?, p.num("c")? * 1e-6, p.num("m_eff")? * 1e-3, p.num("zeta")?, p.num("k_load")?)?;
-        if p.boolean("hyst") {
-            par.hyst = Some(BoucWen::new(p.num("bw_alpha")?, p.num("bw_beta")?, p.num("bw_gamma")?)?);
+        let ep = ElPiezoParams::try_read(p)?;
+        let mut par = Params::from_data(
+            ep.v_nom,
+            ep.x_free * 1e-6,
+            ep.f_block,
+            ep.c * 1e-6,
+            ep.m_eff * 1e-3,
+            ep.zeta,
+            ep.k_load,
+        )?;
+        if ep.hyst {
+            par.hyst = Some(BoucWen::new(ep.bw_alpha, ep.bw_beta, ep.bw_gamma)?);
         }
         Ok(par)
     }
@@ -214,7 +239,23 @@ pub fn elements(comp: &str, par: &Params, f_ext: FnSpec, p: Node, n: Node, first
     };
     add("", cap(p, n, par.c0), true);
     add("piezo transformer", Kind::Xfmr { p1: m0, n1: 0, p2: p, n2: n, ratio: par.n }, false);
-    add("piezo mass", Kind::Ind(Ind { p: [m0, 0], n: [m1, 0], nw: 1, l: [[par.m, 0.0], [0.0, 0.0]], r: [par.c, 0.0], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [par.c, 0.0], heat: None }), false);
+    add(
+        "piezo mass",
+        Kind::Ind(Ind {
+            p: [m0, 0],
+            n: [m1, 0],
+            nw: 1,
+            l: [[par.m, 0.0], [0.0, 0.0]],
+            r: [par.c, 0.0],
+            ic: [0.0; 2],
+            i0: [0.0; 2],
+            im: [0.0; 2],
+            vl0: [0.0; 2],
+            r0: [par.c, 0.0],
+            heat: None,
+        }),
+        false,
+    );
     add(STACK, cap(m1, m2, 1.0 / par.k), true);
     let mut tail = m2;
     if par.k_load > 0.0 {

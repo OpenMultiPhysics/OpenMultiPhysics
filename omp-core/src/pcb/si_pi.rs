@@ -178,11 +178,7 @@ pub fn simulate_branin_tdr(
     for k in 0..=n_steps {
         let t = (k as f64) * dt;
         time_s.push(t);
-        let vs = if t_rise_s <= 1e-15 {
-            v_step
-        } else {
-            v_step * (t / t_rise_s).clamp(0.0, 1.0)
-        };
+        let vs = if t_rise_s <= 1e-15 { v_step } else { v_step * (t / t_rise_s).clamp(0.0, 1.0) };
 
         // Incoming wave from far end arriving at near end: `b_near = v_far(t-τ) + Z0 * i_far(t-τ)`
         // where `i_far` flows OUT of the far end into `R_load` (`v_far = R_load * i_far`), so the
@@ -214,19 +210,9 @@ pub fn simulate_branin_tdr(
     // Incident plateau before `2τ` and reflected level just after `2τ + t_rise`.
     let v_inc = v_step * z0_ohm / (rs + z0_ohm);
     let idx_after = (((2.5 * tau + t_rise_s) / dt).round() as usize).min(n_steps);
-    let reflection_coeff = if v_inc.abs() > 1e-12 {
-        (v_near[idx_after] - v_inc) / v_inc
-    } else {
-        0.0
-    };
+    let reflection_coeff = if v_inc.abs() > 1e-12 { (v_near[idx_after] - v_inc) / v_inc } else { 0.0 };
 
-    TdrResult {
-        time_s,
-        v_near,
-        v_far,
-        one_way_delay_s: tau,
-        reflection_coeff,
-    }
+    TdrResult { time_s, v_near, v_far, one_way_delay_s: tau, reflection_coeff }
 }
 
 /// Result of a lossless coupled 2-conductor Branin transient simulation (aggressor + victim).
@@ -361,7 +347,6 @@ pub struct ChannelEyeResult {
 /// Evaluates a lossy RLGC channel (optionally cascaded with a via π-model + stub) via exact 2-port
 /// ABCD chain parameters and computes PRBS-7 eye height/width by linear superposition of the
 /// causal step response.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_lossy_channel_eye(
     r_dc_ohm_per_m: f64,
     r_skin_coeff: f64,
@@ -520,8 +505,7 @@ impl PdnDecap {
 
     /// Exact partial derivative `∂Y / ∂C` [S/F] (with `count` held constant).
     pub fn dy_dc(&self, omega: f64) -> C64 {
-        let y1 = C64::new(1.0, 0.0)
-            / C64::new(self.esr_ohm, omega * self.esl_h - 1.0 / (omega * self.c_f.max(1e-15)));
+        let y1 = C64::new(1.0, 0.0) / C64::new(self.esr_ohm, omega * self.esl_h - 1.0 / (omega * self.c_f.max(1e-15)));
         // Z = R + jωL + 1/(jωC) => dZ/dC = -1/(jωC²) = j/(ωC²)
         // dY/dC = -count * Y1² * dZ/dC = count * Y1² / (jωC²) = -j * count * Y1² / (ωC²).
         let c2 = self.c_f.max(1e-15).powi(2);
@@ -530,8 +514,7 @@ impl PdnDecap {
 
     /// Exact partial derivative `∂Y / ∂L` [S/H] (where `L = esl_h`).
     pub fn dy_dl(&self, omega: f64) -> C64 {
-        let y1 = C64::new(1.0, 0.0)
-            / C64::new(self.esr_ohm, omega * self.esl_h - 1.0 / (omega * self.c_f.max(1e-15)));
+        let y1 = C64::new(1.0, 0.0) / C64::new(self.esr_ohm, omega * self.esl_h - 1.0 / (omega * self.c_f.max(1e-15)));
         // dZ/dL = jω => dY/dL = -count * jω * Y1².
         C64::new(0.0, -omega * self.count.max(0.0)) * (y1 * y1)
     }
@@ -578,10 +561,7 @@ pub struct PdnAcSweepResult {
 
 /// Solves PDN impedance `Z_load(f)` and exact AC adjoint sensitivities `∂|Z|/∂C_k`, `∂|Z|/∂L_k`
 /// across `freqs_hz` using `faer` complex dense LU on the multi-port cavity + decap network.
-pub fn solve_pdn_ac_with_adjoint(
-    prob: &PdnAcProblem,
-    freqs_hz: &[f64],
-) -> Result<PdnAcSweepResult, String> {
+pub fn solve_pdn_ac_with_adjoint(prob: &PdnAcProblem, freqs_hz: &[f64]) -> Result<PdnAcSweepResult, String> {
     // Port ordering: 0 = load, 1 = VRM, 2..2+K = decaps.
     let k_decaps = prob.decaps.len();
     let n_ports = 2 + k_decaps;
@@ -620,9 +600,7 @@ pub fn solve_pdn_ac_with_adjoint(
 
         // 3. Adjoint solve `(I + Z_cav Y_shunt)^T μ = e_0`, then `λ = Z_cav^T μ`.
         let a_t = Mat::<C64>::from_fn(n_ports, n_ports, |i, j| a_mat[(j, i)]);
-        let e0 = Mat::<C64>::from_fn(n_ports, 1, |i, _| {
-            if i == 0 { C64::new(1.0, 0.0) } else { C64::new(0.0, 0.0) }
-        });
+        let e0 = Mat::<C64>::from_fn(n_ports, 1, |i, _| if i == 0 { C64::new(1.0, 0.0) } else { C64::new(0.0, 0.0) });
         let lu_at = a_t.partial_piv_lu();
         let mu = Solve::solve(&lu_at, &e0);
 
@@ -637,11 +615,7 @@ pub fn solve_pdn_ac_with_adjoint(
 
         let z_load = v[(0, 0)];
         let z_mag = z_load.norm();
-        let unit_conj = if z_mag > 1e-18 {
-            z_load.conj() / z_mag
-        } else {
-            C64::new(1.0, 0.0)
-        };
+        let unit_conj = if z_mag > 1e-18 { z_load.conj() / z_mag } else { C64::new(1.0, 0.0) };
 
         // Exact sensitivities: `∂Z_load/∂p_k = -λ_{2+k} * (∂Y_k/∂p_k) * v_{2+k}`.
         let mut dz_dc = Vec::with_capacity(k_decaps);
@@ -659,13 +633,7 @@ pub fn solve_pdn_ac_with_adjoint(
             peak_z = z_mag;
             peak_f = f;
         }
-        points.push(PdnAcFreqPoint {
-            freq_hz: f,
-            z_load: (z_load.re, z_load.im),
-            z_mag_ohm: z_mag,
-            dz_dc,
-            dz_dl,
-        });
+        points.push(PdnAcFreqPoint { freq_hz: f, z_load: (z_load.re, z_load.im), z_mag_ohm: z_mag, dz_dc, dz_dl });
     }
 
     Ok(PdnAcSweepResult {

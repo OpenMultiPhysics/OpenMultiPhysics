@@ -44,7 +44,8 @@ pub struct LossSpec {
 }
 
 impl LossSpec {
-    pub const NONE: LossSpec = LossSpec { e_on: 0.0, e_off: 0.0, e_rr: 0.0, i_ref: 1.0, v_ref: 1.0, ke: 1.0, kv: 1.0, tc_e: 0.0, t_ref: 25.0 };
+    pub const NONE: LossSpec =
+        LossSpec { e_on: 0.0, e_off: 0.0, e_rr: 0.0, i_ref: 1.0, v_ref: 1.0, ke: 1.0, kv: 1.0, tc_e: 0.0, t_ref: 25.0 };
     pub fn scale(&self, i: f64, v: f64, tj: f64) -> f64 {
         let i = i.abs() / self.i_ref.max(1e-12);
         let v = v.abs() / self.v_ref.max(1e-12);
@@ -77,7 +78,8 @@ pub struct ThermalSpec {
 }
 
 impl ThermalSpec {
-    pub const NONE: ThermalSpec = ThermalSpec { r_jc: 0.0, tau1: 1e-3, tau2: 1e-1, frac1: 0.6, r_ca: 0.0, feedback: true };
+    pub const NONE: ThermalSpec =
+        ThermalSpec { r_jc: 0.0, tau1: 1e-3, tau2: 1e-1, frac1: 0.6, r_ca: 0.0, feedback: true };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,17 +123,51 @@ impl SwitchSpec {
         }
     }
     pub fn diode(vf: f64, rd: f64) -> SwitchSpec {
-        SwitchSpec { kind: SwitchKind::Diode, diode: Some(DiodeSpec { vf, rd, tc_vf: 0.0, tc_rd: 0.0 }), ..SwitchSpec::ideal() }
+        SwitchSpec {
+            kind: SwitchKind::Diode,
+            diode: Some(DiodeSpec { vf, rd, tc_vf: 0.0, tc_rd: 0.0 }),
+            ..SwitchSpec::ideal()
+        }
     }
 }
 
-pub const MOSFET_PRESETS: &[&str] = &["Custom", "Generic 100 V / 40 A Si MOSFET", "Generic 650 V / 30 A Si MOSFET", "Generic 1200 V / 30 A SiC MOSFET", "Generic 1200 V / 120 A SiC MOSFET module (4 × 30 A)", "Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)", "Generic 1200 V / 1200 A SiC MOSFET module (40 × 30 A)"];
-pub const IGBT_PRESETS: &[&str] = &["Custom", "Generic 600 V / 50 A IGBT", "Generic 1200 V / 75 A IGBT", "Generic 1200 V / 150 A IGBT module (2 × 75 A)"];
-pub const DIODE_PRESETS: &[&str] = &["Custom", "Ideal (0.7 V)", "Generic 40 V / 10 A Schottky", "Generic 600 V / 15 A fast recovery", "Generic 1200 V / 30 A SiC Schottky"];
+pub const MOSFET_PRESETS: &[&str] = &[
+    "Custom",
+    "Generic 100 V / 40 A Si MOSFET",
+    "Generic 650 V / 30 A Si MOSFET",
+    "Generic 1200 V / 30 A SiC MOSFET",
+    "Generic 1200 V / 120 A SiC MOSFET module (4 × 30 A)",
+    "Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)",
+    "Generic 1200 V / 1200 A SiC MOSFET module (40 × 30 A)",
+];
+pub const IGBT_PRESETS: &[&str] = &[
+    "Custom",
+    "Generic 600 V / 50 A IGBT",
+    "Generic 1200 V / 75 A IGBT",
+    "Generic 1200 V / 150 A IGBT module (2 × 75 A)",
+];
+pub const DIODE_PRESETS: &[&str] = &[
+    "Custom",
+    "Ideal (0.7 V)",
+    "Generic 40 V / 10 A Schottky",
+    "Generic 600 V / 15 A fast recovery",
+    "Generic 1200 V / 30 A SiC Schottky",
+];
 
 /// Built-in generic device data.
 pub fn preset(name: &str) -> Option<SwitchSpec> {
-    let mos = |v_max: f64, i_nom: f64, r_on: f64, tc_r: f64, vf: f64, rd: f64, e_on: f64, e_off: f64, e_rr: f64, i_ref: f64, v_ref: f64, rth: f64| SwitchSpec {
+    let mos = |v_max: f64,
+               i_nom: f64,
+               r_on: f64,
+               tc_r: f64,
+               vf: f64,
+               rd: f64,
+               e_on: f64,
+               e_off: f64,
+               e_rr: f64,
+               i_ref: f64,
+               v_ref: f64,
+               rth: f64| SwitchSpec {
         kind: SwitchKind::Mosfet,
         v_th: 4.0,
         r_on,
@@ -143,7 +179,17 @@ pub fn preset(name: &str) -> Option<SwitchSpec> {
         i_nom,
         ..SwitchSpec::ideal()
     };
-    let igbt = |v_max: f64, i_nom: f64, v_ce0: f64, r_ce: f64, vf: f64, rd: f64, e_on: f64, e_off: f64, e_rr: f64, v_ref: f64, rth: f64| SwitchSpec {
+    let igbt = |v_max: f64,
+                i_nom: f64,
+                v_ce0: f64,
+                r_ce: f64,
+                vf: f64,
+                rd: f64,
+                e_on: f64,
+                e_off: f64,
+                e_rr: f64,
+                v_ref: f64,
+                rth: f64| SwitchSpec {
         kind: SwitchKind::Igbt,
         v_th: 5.5,
         v_ce0,
@@ -158,31 +204,47 @@ pub fn preset(name: &str) -> Option<SwitchSpec> {
         ..SwitchSpec::ideal()
     };
     Some(match name {
-        "Generic 100 V / 40 A Si MOSFET" => mos(100.0, 40.0, 0.015, 0.006, 0.8, 0.01, 40e-6, 30e-6, 8e-6, 40.0, 50.0, 1.2),
-        "Generic 650 V / 30 A Si MOSFET" => mos(650.0, 30.0, 0.09, 0.008, 0.9, 0.04, 120e-6, 40e-6, 25e-6, 15.0, 400.0, 0.8),
-        "Generic 1200 V / 30 A SiC MOSFET" => mos(1200.0, 30.0, 0.08, 0.004, 3.2, 0.06, 450e-6, 150e-6, 20e-6, 20.0, 800.0, 0.7),
+        "Generic 100 V / 40 A Si MOSFET" => {
+            mos(100.0, 40.0, 0.015, 0.006, 0.8, 0.01, 40e-6, 30e-6, 8e-6, 40.0, 50.0, 1.2)
+        }
+        "Generic 650 V / 30 A Si MOSFET" => {
+            mos(650.0, 30.0, 0.09, 0.008, 0.9, 0.04, 120e-6, 40e-6, 25e-6, 15.0, 400.0, 0.8)
+        }
+        "Generic 1200 V / 30 A SiC MOSFET" => {
+            mos(1200.0, 30.0, 0.08, 0.004, 3.2, 0.06, 450e-6, 150e-6, 20e-6, 20.0, 800.0, 0.7)
+        }
         "Generic 600 V / 50 A IGBT" => igbt(600.0, 50.0, 0.9, 0.018, 1.0, 0.012, 1.2e-3, 1.5e-3, 0.6e-3, 300.0, 0.6),
         "Generic 1200 V / 75 A IGBT" => igbt(1200.0, 75.0, 1.0, 0.014, 1.1, 0.010, 5.5e-3, 6.0e-3, 3.0e-3, 600.0, 0.35),
         // n devices of the single-device data in parallel, sharing the current equally: n·i_nom, r/n, n·E at n·i_ref
         // (E = n·E_ref·((i/n)/i_ref)^ke), R_th,jc/n (every die at the same junction temperature)
-        "Generic 1200 V / 120 A SiC MOSFET module (4 × 30 A)" => mos(1200.0, 120.0, 0.02, 0.004, 3.2, 0.015, 1.8e-3, 0.6e-3, 80e-6, 80.0, 800.0, 0.175),
-        "Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)" => mos(1200.0, 360.0, 0.08 / 12.0, 0.004, 3.2, 0.06 / 12.0, 5.4e-3, 1.8e-3, 240e-6, 240.0, 800.0, 0.7 / 12.0),
-        "Generic 1200 V / 1200 A SiC MOSFET module (40 × 30 A)" => mos(1200.0, 1200.0, 0.08 / 40.0, 0.004, 3.2, 0.06 / 40.0, 18.0e-3, 6.0e-3, 800e-6, 800.0, 800.0, 0.7 / 40.0),
-        "Generic 1200 V / 150 A IGBT module (2 × 75 A)" => igbt(1200.0, 150.0, 1.0, 0.007, 1.1, 0.005, 11.0e-3, 12.0e-3, 6.0e-3, 600.0, 0.175),
+        "Generic 1200 V / 120 A SiC MOSFET module (4 × 30 A)" => {
+            mos(1200.0, 120.0, 0.02, 0.004, 3.2, 0.015, 1.8e-3, 0.6e-3, 80e-6, 80.0, 800.0, 0.175)
+        }
+        "Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)" => {
+            mos(1200.0, 360.0, 0.08 / 12.0, 0.004, 3.2, 0.06 / 12.0, 5.4e-3, 1.8e-3, 240e-6, 240.0, 800.0, 0.7 / 12.0)
+        }
+        "Generic 1200 V / 1200 A SiC MOSFET module (40 × 30 A)" => {
+            mos(1200.0, 1200.0, 0.08 / 40.0, 0.004, 3.2, 0.06 / 40.0, 18.0e-3, 6.0e-3, 800e-6, 800.0, 800.0, 0.7 / 40.0)
+        }
+        "Generic 1200 V / 150 A IGBT module (2 × 75 A)" => {
+            igbt(1200.0, 150.0, 1.0, 0.007, 1.1, 0.005, 11.0e-3, 12.0e-3, 6.0e-3, 600.0, 0.175)
+        }
         _ => return None,
     })
 }
 
 /// Diode preset (kind `Diode`).
 pub fn diode_preset(name: &str) -> Option<SwitchSpec> {
-    let d = |vf: f64, rd: f64, tc_vf: f64, e_rr: f64, i_ref: f64, v_ref: f64, v_max: f64, i_nom: f64, rth: f64| SwitchSpec {
-        kind: SwitchKind::Diode,
-        diode: Some(DiodeSpec { vf, rd, tc_vf, tc_rd: 0.003 }),
-        loss: LossSpec { e_rr, i_ref, v_ref, ke: 1.0, kv: 1.0, tc_e: 0.002, ..LossSpec::NONE },
-        thermal: ThermalSpec { r_jc: rth, tau1: 3e-3, tau2: 0.08, frac1: 0.6, r_ca: 0.0, feedback: true },
-        v_max,
-        i_nom,
-        ..SwitchSpec::ideal()
+    let d = |vf: f64, rd: f64, tc_vf: f64, e_rr: f64, i_ref: f64, v_ref: f64, v_max: f64, i_nom: f64, rth: f64| {
+        SwitchSpec {
+            kind: SwitchKind::Diode,
+            diode: Some(DiodeSpec { vf, rd, tc_vf, tc_rd: 0.003 }),
+            loss: LossSpec { e_rr, i_ref, v_ref, ke: 1.0, kv: 1.0, tc_e: 0.002, ..LossSpec::NONE },
+            thermal: ThermalSpec { r_jc: rth, tau1: 3e-3, tau2: 0.08, frac1: 0.6, r_ca: 0.0, feedback: true },
+            v_max,
+            i_nom,
+            ..SwitchSpec::ideal()
+        }
     };
     Some(match name {
         "Ideal (0.7 V)" => SwitchSpec::diode(0.7, 1e-3),
@@ -303,19 +365,9 @@ impl LogicMosSpec {
     }
 }
 
-pub const NMOS_PRESETS: &[&str] = &[
-    "Custom",
-    "Generic 180 nm NMOS",
-    "Generic 65 nm NMOS",
-    "Generic 1 µm Analog NMOS",
-];
+pub const NMOS_PRESETS: &[&str] = &["Custom", "Generic 180 nm NMOS", "Generic 65 nm NMOS", "Generic 1 µm Analog NMOS"];
 
-pub const PMOS_PRESETS: &[&str] = &[
-    "Custom",
-    "Generic 180 nm PMOS",
-    "Generic 65 nm PMOS",
-    "Generic 1 µm Analog PMOS",
-];
+pub const PMOS_PRESETS: &[&str] = &["Custom", "Generic 180 nm PMOS", "Generic 65 nm PMOS", "Generic 1 µm Analog PMOS"];
 
 /// Built-in clean-room generic logic / analog MOSFET presets (textbook order-of-magnitude
 /// parameters, not tied to any foundry PDK). Returns `None` for `"Custom"` or unknown names.
@@ -839,7 +891,11 @@ fn thermal_from_json(t: Option<&ThermalJson>, default: ThermalSpec) -> Result<Th
         }
         let taus: Vec<f64> = if let Some(tau_vec) = &t.foster_tau {
             if tau_vec.len() != r_vec.len() {
-                return Err(format!("device JSON: foster_r length {} != foster_tau length {}", r_vec.len(), tau_vec.len()));
+                return Err(format!(
+                    "device JSON: foster_r length {} != foster_tau length {}",
+                    r_vec.len(),
+                    tau_vec.len()
+                ));
             }
             tau_vec.clone()
         } else if let Some(c_vec) = &t.foster_c {
@@ -912,10 +968,8 @@ fn summarize_switching_points(
         ke
     } else if valid.len() >= 2 {
         // Estimate log-log current exponent across points near the same voltage.
-        let near_v: Vec<&SwitchingPointJson> = valid
-            .iter()
-            .filter(|p| (p.v.abs() - rep.v.abs()).abs() <= 0.25 * rep.v.abs() && p.e > 0.0)
-            .collect();
+        let near_v: Vec<&SwitchingPointJson> =
+            valid.iter().filter(|p| (p.v.abs() - rep.v.abs()).abs() <= 0.25 * rep.v.abs() && p.e > 0.0).collect();
         if near_v.len() >= 2 {
             let n = near_v.len() as f64;
             let sx: f64 = near_v.iter().map(|p| p.i.abs().ln()).sum();
@@ -923,11 +977,7 @@ fn summarize_switching_points(
             let sxx: f64 = near_v.iter().map(|p| p.i.abs().ln().powi(2)).sum();
             let sxy: f64 = near_v.iter().map(|p| p.i.abs().ln() * p.e.ln()).sum();
             let den = n * sxx - sx * sx;
-            if den.abs() > 1e-12 {
-                ((n * sxy - sx * sy) / den).clamp(0.3, 2.0)
-            } else {
-                1.0
-            }
+            if den.abs() > 1e-12 { ((n * sxy - sx * sy) / den).clamp(0.3, 2.0) } else { 1.0 }
         } else {
             1.0
         }
@@ -949,8 +999,10 @@ fn loss_from_json(l: Option<&LossesJson>, default_i_nom: f64, default_v_max: f64
     let ke_hint = l.ke;
     let kv_hint = l.kv;
 
-    let mut i_ref = i_hint.unwrap_or_else(|| if default_i_nom.is_finite() && default_i_nom > 0.0 { default_i_nom } else { 1.0 });
-    let mut v_ref = v_hint.unwrap_or_else(|| if default_v_max.is_finite() && default_v_max > 0.0 { 0.5 * default_v_max } else { 1.0 });
+    let mut i_ref =
+        i_hint.unwrap_or_else(|| if default_i_nom.is_finite() && default_i_nom > 0.0 { default_i_nom } else { 1.0 });
+    let mut v_ref = v_hint
+        .unwrap_or_else(|| if default_v_max.is_finite() && default_v_max > 0.0 { 0.5 * default_v_max } else { 1.0 });
     let mut ke = ke_hint.unwrap_or(1.0);
     let kv = kv_hint.unwrap_or(1.0);
     let mut t_ref = l.t_ref.unwrap_or(25.0);
@@ -960,10 +1012,18 @@ fn loss_from_json(l: Option<&LossesJson>, default_i_nom: f64, default_v_max: f64
         check_non_neg(v, "losses.e_on")?
     } else if let Some(pts) = &l.e_on_points {
         let (e, ir, vr, k, tj) = summarize_switching_points(pts, i_hint, v_hint, ke_hint, kv_hint)?;
-        if i_hint.is_none() { i_ref = ir; }
-        if v_hint.is_none() { v_ref = vr; }
-        if ke_hint.is_none() { ke = k; }
-        if l.t_ref.is_none() { t_ref = tj; }
+        if i_hint.is_none() {
+            i_ref = ir;
+        }
+        if v_hint.is_none() {
+            v_ref = vr;
+        }
+        if ke_hint.is_none() {
+            ke = k;
+        }
+        if l.t_ref.is_none() {
+            t_ref = tj;
+        }
         ref_from_pts = true;
         e
     } else {
@@ -979,10 +1039,18 @@ fn loss_from_json(l: Option<&LossesJson>, default_i_nom: f64, default_v_max: f64
             summarize_switching_points(pts, i_hint, v_hint, ke_hint, kv_hint)?
         };
         if !ref_from_pts {
-            if i_hint.is_none() { i_ref = ir; }
-            if v_hint.is_none() { v_ref = vr; }
-            if ke_hint.is_none() { ke = k; }
-            if l.t_ref.is_none() { t_ref = tj; }
+            if i_hint.is_none() {
+                i_ref = ir;
+            }
+            if v_hint.is_none() {
+                v_ref = vr;
+            }
+            if ke_hint.is_none() {
+                ke = k;
+            }
+            if l.t_ref.is_none() {
+                t_ref = tj;
+            }
             ref_from_pts = true;
         }
         e
@@ -999,10 +1067,18 @@ fn loss_from_json(l: Option<&LossesJson>, default_i_nom: f64, default_v_max: f64
             summarize_switching_points(pts, i_hint, v_hint, ke_hint, kv_hint)?
         };
         if !ref_from_pts {
-            if i_hint.is_none() { i_ref = ir; }
-            if v_hint.is_none() { v_ref = vr; }
-            if ke_hint.is_none() { ke = k; }
-            if l.t_ref.is_none() { t_ref = tj; }
+            if i_hint.is_none() {
+                i_ref = ir;
+            }
+            if v_hint.is_none() {
+                v_ref = vr;
+            }
+            if ke_hint.is_none() {
+                ke = k;
+            }
+            if l.t_ref.is_none() {
+                t_ref = tj;
+            }
         }
         e
     } else {
@@ -1063,7 +1139,14 @@ fn switch_from_json(kind: SwitchKind, s: &PowerSwitchJson) -> Result<SwitchSpec,
 
     let (mut v_th, mut r_on, mut tc_r, mut v_ce0, mut r_ce, mut tc_vce) = match kind {
         SwitchKind::Mosfet => (s.v_th.unwrap_or(4.0), s.r_on.unwrap_or(0.05), s.tc_r.unwrap_or(0.005), 0.0, 0.0, 0.0),
-        SwitchKind::Igbt => (s.v_th.unwrap_or(5.5), 1e-3, s.tc_r.unwrap_or(0.004), s.v_ce0.unwrap_or(0.9), s.r_ce.unwrap_or(0.02), s.tc_vce.unwrap_or(1e-3)),
+        SwitchKind::Igbt => (
+            s.v_th.unwrap_or(5.5),
+            1e-3,
+            s.tc_r.unwrap_or(0.004),
+            s.v_ce0.unwrap_or(0.9),
+            s.r_ce.unwrap_or(0.02),
+            s.tc_vce.unwrap_or(1e-3),
+        ),
         SwitchKind::Ideal => (s.v_th.unwrap_or(2.5), s.r_on.unwrap_or(1e-3), s.tc_r.unwrap_or(0.0), 0.0, 0.0, 0.0),
         SwitchKind::Diode => unreachable!(),
     };
@@ -1126,21 +1209,7 @@ fn switch_from_json(kind: SwitchKind, s: &PowerSwitchJson) -> Result<SwitchSpec,
     let loss = loss_from_json(s.losses.as_ref(), i_nom, v_max)?;
     let thermal = thermal_from_json(s.thermal.as_ref(), ThermalSpec::NONE)?;
 
-    Ok(SwitchSpec {
-        kind,
-        v_th,
-        r_on,
-        tc_r,
-        v_ce0,
-        r_ce,
-        tc_vce,
-        g_off,
-        diode,
-        loss,
-        thermal,
-        v_max,
-        i_nom,
-    })
+    Ok(SwitchSpec { kind, v_th, r_on, tc_r, v_ce0, r_ce, tc_vce, g_off, diode, loss, thermal, v_max, i_nom })
 }
 
 fn logic_mos_from_json(j: &LogicMosJson, is_pmos: bool) -> Result<LogicMosSpec, String> {
@@ -1206,9 +1275,15 @@ pub fn import_device_json(json: &str) -> Result<ImportedDevice, String> {
     }
     let name = doc.name;
     match doc.data {
-        DeviceDataJson::Mosfet(ref s) => Ok(ImportedDevice::Switch { name, spec: switch_from_json(SwitchKind::Mosfet, s)? }),
-        DeviceDataJson::Igbt(ref s) => Ok(ImportedDevice::Switch { name, spec: switch_from_json(SwitchKind::Igbt, s)? }),
-        DeviceDataJson::Ideal(ref s) => Ok(ImportedDevice::Switch { name, spec: switch_from_json(SwitchKind::Ideal, s)? }),
+        DeviceDataJson::Mosfet(ref s) => {
+            Ok(ImportedDevice::Switch { name, spec: switch_from_json(SwitchKind::Mosfet, s)? })
+        }
+        DeviceDataJson::Igbt(ref s) => {
+            Ok(ImportedDevice::Switch { name, spec: switch_from_json(SwitchKind::Igbt, s)? })
+        }
+        DeviceDataJson::Ideal(ref s) => {
+            Ok(ImportedDevice::Switch { name, spec: switch_from_json(SwitchKind::Ideal, s)? })
+        }
         DeviceDataJson::Diode(ref d) => {
             let v_max = d.v_max.unwrap_or(f64::INFINITY);
             let i_nom = d.i_nom.unwrap_or(f64::INFINITY);

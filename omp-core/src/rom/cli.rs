@@ -22,11 +22,11 @@
 use super::dmd::{Dmd, DmdOptions};
 use super::export_c::{pod_decoder_c99, reduced_system_c99};
 use super::export_onnx::{pod_decoder_onnx, reduced_system_step_onnx};
-use super::field_rom::{parse_kind, FieldRom, FieldRomOptions};
-use super::io::{read_gz_json, write_gz_json, RomFile};
-use super::opinf::{opinf_from_snapshots, OpInfOptions, ReducedSystem, TimeMode};
+use super::field_rom::{FieldRom, FieldRomOptions, parse_kind};
+use super::io::{RomFile, read_gz_json, write_gz_json};
+use super::opinf::{OpInfOptions, ReducedSystem, TimeMode, opinf_from_snapshots};
 use super::pod::{Pod, PodOptions};
-use super::snapshots::{collect, CollectOptions, FieldSource};
+use super::snapshots::{CollectOptions, FieldSource, collect};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: omp-cli rom train <saved.ompr> --field <pde:COMP | nodes | temperature:PART | stress:PART | channels:A;B> \
@@ -92,7 +92,9 @@ fn train(args: &[String]) -> Result<String, String> {
         every: num(args, "--every")?.map(|v| v.max(1.0) as usize).unwrap_or(1),
         last_only: flag(args, "--last-only"),
         time_as_param: flag(args, "--time-param"),
-        inputs: opt(args, "--inputs").map(|s| s.split(';').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()).unwrap_or_default(),
+        inputs: opt(args, "--inputs")
+            .map(|s| s.split(';').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+            .unwrap_or_default(),
         ..Default::default()
     };
     let set = collect(&project, &results, &src, &copts)?;
@@ -103,10 +105,20 @@ fn train(args: &[String]) -> Result<String, String> {
     };
     let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("rom").to_string();
     let out = opt(args, "--out").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(format!("{stem}.omprom")));
-    let mut text = format!("{} snapshots of '{}' ({} values each) from {} case(s)\n", set.len(), set.meta.name, set.n_dof, results.len());
+    let mut text = format!(
+        "{} snapshots of '{}' ({} values each) from {} case(s)\n",
+        set.len(),
+        set.meta.name,
+        set.n_dof,
+        results.len()
+    );
     match dynamic.as_deref() {
         None => {
-            let opts = FieldRomOptions { pod: pod_opts, kind: parse_kind(opt(args, "--kind").unwrap_or("gp"))?, ..Default::default() };
+            let opts = FieldRomOptions {
+                pod: pod_opts,
+                kind: parse_kind(opt(args, "--kind").unwrap_or("gp"))?,
+                ..Default::default()
+            };
             let rom = FieldRom::from_snapshots(&set, Some(set.param_bounds()), &opts)?;
             rom.save(&out)?;
             text.push_str(&field_summary(&rom));
@@ -125,7 +137,11 @@ fn train(args: &[String]) -> Result<String, String> {
             }
             let snaps: Vec<Vec<f64>> = idx.iter().map(|&j| set.snapshots[j].clone()).collect();
             let dt = (set.times[idx[idx.len() - 1]] - set.times[idx[0]]) / (idx.len() - 1) as f64;
-            let d = Dmd::fit(&snaps, dt, &DmdOptions { rank: pod_opts.max_rank, energy: pod_opts.energy, ..Default::default() })?;
+            let d = Dmd::fit(
+                &snaps,
+                dt,
+                &DmdOptions { rank: pod_opts.max_rank, energy: pod_opts.energy, ..Default::default() },
+            )?;
             let sys = d.to_reduced_system(&snaps[0]);
             write_gz_json(&out, &RomFile::System(sys.clone()))?;
             text.push_str(&system_summary(&sys));
@@ -162,7 +178,14 @@ fn system_summary(sys: &ReducedSystem) -> String {
         TimeMode::Continuous { .. } => "continuous time".to_string(),
         TimeMode::Discrete { dt } => format!("discrete time, Δt = {dt} s"),
     };
-    let mut s = format!("reduced system '{}': {} states, {} inputs, {} outputs, {mode}{}\n", sys.name, sys.r, sys.m, sys.outputs.c.rows, if sys.is_quadratic() { ", quadratic" } else { "" });
+    let mut s = format!(
+        "reduced system '{}': {} states, {} inputs, {} outputs, {mode}{}\n",
+        sys.name,
+        sys.r,
+        sys.m,
+        sys.outputs.c.rows,
+        if sys.is_quadratic() { ", quadratic" } else { "" }
+    );
     for (k, n) in sys.input_names.iter().enumerate() {
         s.push_str(&format!("  input {}: {n} [{}]\n", k + 1, sys.input_units.get(k).cloned().unwrap_or_default()));
     }
@@ -171,8 +194,12 @@ fn system_summary(sys: &ReducedSystem) -> String {
     }
     if let Ok((lam, _)) = super::linalg::eig_nonsym(&sys.a) {
         let lead = match sys.mode {
-            TimeMode::Continuous { .. } => format!("max Re λ(A) = {:.4e} 1/s", lam.iter().map(|l| l.re).fold(f64::NEG_INFINITY, f64::max)),
-            TimeMode::Discrete { .. } => format!("spectral radius of A = {:.6}", lam.iter().map(|l| l.norm()).fold(0.0, f64::max)),
+            TimeMode::Continuous { .. } => {
+                format!("max Re λ(A) = {:.4e} 1/s", lam.iter().map(|l| l.re).fold(f64::NEG_INFINITY, f64::max))
+            }
+            TimeMode::Discrete { .. } => {
+                format!("spectral radius of A = {:.6}", lam.iter().map(|l| l.norm()).fold(0.0, f64::max))
+            }
         };
         s.push_str(&format!("  {lead}\n"));
     }
@@ -210,12 +237,18 @@ fn export(args: &[String]) -> Result<String, String> {
             let dt = match (num(args, "--dt")?, sys.mode) {
                 (Some(d), _) => d,
                 (None, TimeMode::Discrete { dt }) => dt,
-                (None, TimeMode::Continuous { .. }) => return Err("--dt is required to export the step of a continuous-time ROM to ONNX".into()),
+                (None, TimeMode::Continuous { .. }) => {
+                    return Err("--dt is required to export the step of a continuous-time ROM to ONNX".into());
+                }
             };
             reduced_system_step_onnx(&sys, dt)
         }
     };
     std::fs::write(&out, &bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
-    let note = if field { " - POD decoder only (field = mean + basis * a); the parameter -> a regressor stays in the .omprom" } else { "" };
+    let note = if field {
+        " - POD decoder only (field = mean + basis * a); the parameter -> a regressor stays in the .omprom"
+    } else {
+        ""
+    };
     Ok(format!("written: {} ({} bytes){note}", out.display(), bytes.len()))
 }

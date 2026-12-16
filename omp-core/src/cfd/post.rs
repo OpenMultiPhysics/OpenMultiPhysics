@@ -12,9 +12,11 @@
 
 use super::fsi::Flex;
 use super::fwh::{FwhMedium, FwhPanel, FwhStream};
-use super::geom::{add, cross, dot, norm, scale, sub, V3};
-use super::spray::{self, Droplet, ErosionModel, Evaporation, Fate, Gas, Liquid, LocalGas, SprayConfig, Wall, WallResponse};
-use super::vof_fe::{map_pressure_to_nodes, FeSurface, MapOptions, WallSamples};
+use super::geom::{V3, add, cross, dot, norm, scale, sub};
+use super::spray::{
+    self, Droplet, ErosionModel, Evaporation, Fate, Gas, Liquid, LocalGas, SprayConfig, Wall, WallResponse,
+};
+use super::vof_fe::{FeSurface, MapOptions, WallSamples, map_pressure_to_nodes};
 
 // ------------------------------------------------------------------------------------------------
 // FW-H surface
@@ -24,7 +26,11 @@ use super::vof_fe::{map_pressure_to_nodes, FeSurface, MapOptions, WallSamples};
 pub(super) fn parse_observers(text: &str) -> Result<Vec<V3>, String> {
     let mut out = vec![];
     for (i, item) in text.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()).enumerate() {
-        let v: Vec<f64> = item.split([',', ' ', '\t']).filter(|s| !s.is_empty()).map(|s| s.parse::<f64>().map_err(|_| format!("observer {}: '{s}' is not a number", i + 1))).collect::<Result<_, _>>()?;
+        let v: Vec<f64> = item
+            .split([',', ' ', '\t'])
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<f64>().map_err(|_| format!("observer {}: '{s}' is not a number", i + 1)))
+            .collect::<Result<_, _>>()?;
         if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
             return Err(format!("observer {}: '{item}' needs three coordinates x, y, z", i + 1));
         }
@@ -60,7 +66,8 @@ pub(super) struct FwhRt {
 
 impl FwhRt {
     pub fn new(comp: &str, panels: Vec<FwhPanel>, obs: Vec<V3>, rho0: f64, c0: f64, tau: f64) -> FwhRt {
-        let r_max = obs.iter().map(|x| panels.iter().map(|p| norm(sub(*x, p.pos))).fold(0.0, f64::max)).fold(0.0, f64::max);
+        let r_max =
+            obs.iter().map(|x| panels.iter().map(|p| norm(sub(*x, p.pos))).fold(0.0, f64::max)).fold(0.0, f64::max);
         let no = obs.len();
         FwhRt {
             comp: comp.to_string(),
@@ -94,7 +101,10 @@ impl FwhRt {
         for k in 0..np {
             let s = sampled.get(self.first + k).copied().ok_or("FW-H surface: sample missing")?;
             if !s[..4].iter().all(|x| x.is_finite()) {
-                return Err(format!("{}: the lattice delivered a non-finite value on the FW-H surface (the flow diverged)", self.comp));
+                return Err(format!(
+                    "{}: the lattice delivered a non-finite value on the FW-H surface (the flow diverged)",
+                    self.comp
+                ));
             }
             p.push(s[0]);
             u.push([s[1], s[2], s[3]]);
@@ -143,7 +153,15 @@ impl FwhRt {
 // ------------------------------------------------------------------------------------------------
 
 /// Faces of the domain box in the order of `defs::FACES`: axis = f / 2, upper side = f % 2.
-fn face_wall(name: &str, f: usize, lo: V3, size: V3, response: WallResponse, erosion: ErosionModel, bins: usize) -> Wall {
+fn face_wall(
+    name: &str,
+    f: usize,
+    lo: V3,
+    size: V3,
+    response: WallResponse,
+    erosion: ErosionModel,
+    bins: usize,
+) -> Wall {
     let axis = f / 2;
     let upper = f % 2 == 1;
     let mut point = add(lo, scale(size, 0.5));
@@ -218,7 +236,8 @@ impl SprayRt {
         let mut walls = vec![];
         let mut eroding = None;
         let nd = if sp.dim3 { 3 } else { 2 };
-        let response = if sp.rest > 0.0 { WallResponse::Reflect { e_n: sp.rest, e_t: 1.0 } } else { WallResponse::Stick };
+        let response =
+            if sp.rest > 0.0 { WallResponse::Reflect { e_n: sp.rest, e_t: 1.0 } } else { WallResponse::Stick };
         const NAMES: [&str; 6] = ["x- wall", "x+ wall", "y- wall", "y+ wall", "z- wall", "z+ wall"];
         for f in 0..2 * nd {
             let is_eroding = sp.erosion.is_some_and(|e| e.0 == f);
@@ -283,7 +302,8 @@ impl SprayRt {
         if env.iter().any(|e| !e.u.iter().all(|x| x.is_finite())) {
             return Err(format!("{}: the gas velocity at the droplets is not finite (the flow diverged)", self.comp));
         }
-        let (ev, ni) = spray::advance_in_local_flow(&env, &self.cfg, dt, self.lo, self.size, &mut self.parcels, &mut self.walls);
+        let (ev, ni) =
+            spray::advance_in_local_flow(&env, &self.cfg, dt, self.lo, self.size, &mut self.parcels, &mut self.walls);
         self.evaporated += ev;
         self.impacts += ni;
         self.stats();
@@ -396,7 +416,20 @@ impl VofLoads {
             })
             .collect();
         let nt = fx.tris.len();
-        VofLoads { first: 0, off, rho, g, p_eps, sgn, cen: vec![[0.0; 3]; nt], nrm: vec![[0.0; 3]; nt], area: vec![0.0; nt], force: [0.0; 3], p_mean: 0.0, p_max: 0.0 }
+        VofLoads {
+            first: 0,
+            off,
+            rho,
+            g,
+            p_eps,
+            sgn,
+            cen: vec![[0.0; 3]; nt],
+            nrm: vec![[0.0; 3]; nt],
+            area: vec![0.0; nt],
+            force: [0.0; 3],
+            p_mean: 0.0,
+            p_max: 0.0,
+        }
     }
 
     /// Probe points: centroid of every surface triangle (at the present shape) moved `off` along its outward normal.
@@ -431,7 +464,13 @@ impl VofLoads {
             .tris
             .iter()
             .enumerate()
-            .map(|(k, (tr, _))| if self.sgn[k] >= 0.0 { vec![tr[0] as usize, tr[1] as usize, tr[2] as usize] } else { vec![tr[0] as usize, tr[2] as usize, tr[1] as usize] })
+            .map(|(k, (tr, _))| {
+                if self.sgn[k] >= 0.0 {
+                    vec![tr[0] as usize, tr[1] as usize, tr[2] as usize]
+                } else {
+                    vec![tr[0] as usize, tr[2] as usize, tr[1] as usize]
+                }
+            })
             .collect();
         let surf = FeSurface { nodes: fx.pos.clone(), facets };
         let samples = WallSamples { pos: self.cen.clone(), p, fill: Some(fill), area: Some(self.area.clone()) };

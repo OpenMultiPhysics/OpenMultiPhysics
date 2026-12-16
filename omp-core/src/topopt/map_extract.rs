@@ -43,10 +43,7 @@ pub fn is_wired_to_topopt(p: &Project, comp_id: u32) -> bool {
     visited.insert(comp_id);
     queue.push_back(comp_id);
     while let Some(cur) = queue.pop_front() {
-        if cur != comp_id
-            && p.comp(cur)
-                .is_some_and(|c| is_any_topopt_comp(&c.kind))
-        {
+        if cur != comp_id && p.comp(cur).is_some_and(|c| is_any_topopt_comp(&c.kind)) {
             return true;
         }
         for con in &p.connections {
@@ -132,15 +129,9 @@ pub fn find_wired_bcs<'a>(project: &'a Project, part_id: u32) -> Vec<WiredBc<'a>
     let Some(part) = project.comp(part_id) else {
         return Vec::new();
     };
-    let asset = part
-        .geom
-        .as_ref()
-        .and_then(|g| project.geometry(g.asset_id));
+    let asset = part.geom.as_ref().and_then(|g| project.geometry(g.asset_id));
 
-    let part_ifaces: Vec<String> = library::interfaces_of(part)
-        .into_iter()
-        .map(|i| i.name)
-        .collect();
+    let part_ifaces: Vec<String> = library::interfaces_of(part).into_iter().map(|i| i.name).collect();
     let mut seen: HashSet<(u32, String, String)> = HashSet::new();
     let mut out = Vec::new();
 
@@ -151,12 +142,7 @@ pub fn find_wired_bcs<'a>(project: &'a Project, part_id: u32) -> Vec<WiredBc<'a>
                 continue;
             }
             if seen.insert((other.id, p_if.clone(), o_if.clone())) {
-                out.push(WiredBc {
-                    comp: other,
-                    part_iface: p_if.clone(),
-                    bc_iface: o_if,
-                    geom_iface: g_if.clone(),
-                });
+                out.push(WiredBc { comp: other, part_iface: p_if.clone(), bc_iface: o_if, geom_iface: g_if.clone() });
             }
         }
     }
@@ -176,10 +162,7 @@ pub fn eval_num(project: &Project, case: usize, comp: &Component, key: &str) -> 
             return Some(v);
         }
     }
-    match library::def(&comp.kind)
-        .and_then(|d| d.param(key))
-        .map(|pd| &pd.default)
-    {
+    match library::def(&comp.kind).and_then(|d| d.param(key)).map(|pd| &pd.default) {
         Some(Value::Num(v)) if v.is_finite() => Some(*v),
         Some(Value::Int(i)) => Some(*i as f64),
         _ => None,
@@ -190,10 +173,7 @@ pub fn eval_bool(project: &Project, case: usize, comp: &Component, key: &str, de
     let _ = (project, case);
     match comp.params.get(key) {
         Some(Value::Bool(b)) => *b,
-        _ => match library::def(&comp.kind)
-            .and_then(|d| d.param(key))
-            .map(|pd| &pd.default)
-        {
+        _ => match library::def(&comp.kind).and_then(|d| d.param(key)).map(|pd| &pd.default) {
             Some(Value::Bool(b)) => *b,
             _ => default,
         },
@@ -208,10 +188,7 @@ pub fn eval_choice(project: &Project, case: usize, comp: &Component, key: &str) 
             return c;
         }
     }
-    library::def(&comp.kind)
-        .and_then(|d| d.param(key))
-        .map(|pd| pd.default.display())
-        .unwrap_or_default()
+    library::def(&comp.kind).and_then(|d| d.param(key)).map(|pd| pd.default.display()).unwrap_or_default()
 }
 
 pub fn eval_vec3(project: &Project, case: usize, comp: &Component, key: &str) -> [f64; 3] {
@@ -221,10 +198,7 @@ pub fn eval_vec3(project: &Project, case: usize, comp: &Component, key: &str) ->
     {
         return v;
     }
-    match library::def(&comp.kind)
-        .and_then(|d| d.param(key))
-        .map(|pd| &pd.default)
-    {
+    match library::def(&comp.kind).and_then(|d| d.param(key)).map(|pd| &pd.default) {
         Some(Value::Vec3(v)) => *v,
         _ => [0.0; 3],
     }
@@ -238,10 +212,7 @@ pub fn eval_func_const(project: &Project, case: usize, comp: &Component, key: &s
             return Some(v);
         }
     }
-    match library::def(&comp.kind)
-        .and_then(|d| d.param(key))
-        .map(|pd| &pd.default)
-    {
+    match library::def(&comp.kind).and_then(|d| d.param(key)).map(|pd| &pd.default) {
         Some(Value::Func(fs)) => {
             let v = fs.eval(0.0);
             v.is_finite().then_some(v)
@@ -344,8 +315,7 @@ fn point_in_geom_op_2d(op: &GeomOp, x: f64, y: f64, env: &ParamEnv) -> Option<bo
             for i in 0..poly.len() {
                 let (xi, yi) = (poly[i][0], poly[i][1]);
                 let (xj, yj) = (poly[j][0], poly[j][1]);
-                let intersects = ((yi > y) != (yj > y))
-                    && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-30) + xi);
+                let intersects = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-30) + xi);
                 if intersects {
                     inside = !inside;
                 }
@@ -389,11 +359,9 @@ pub fn geom_asset_bounds_3d(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f
                 }
             }
             GeomOp::Cylinder { a, b, radius } => {
-                if let (Ok(pa), Ok(pb), Ok(r)) = (
-                    eval_v3(a, env, "m"),
-                    eval_v3(b, env, "m"),
-                    radius.eval_unit(env, "m"),
-                ) {
+                if let (Ok(pa), Ok(pb), Ok(r)) =
+                    (eval_v3(a, env, "m"), eval_v3(b, env, "m"), radius.eval_unit(env, "m"))
+                {
                     let r = r.abs();
                     expand(
                         [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
@@ -423,11 +391,7 @@ pub fn geom_asset_bounds_3d(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f
             _ => {}
         }
     }
-    if lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1] {
-        Some((lo, hi))
-    } else {
-        None
-    }
+    if lo[0].is_finite() && hi[0] > lo[0] && hi[1] > lo[1] { Some((lo, hi)) } else { None }
 }
 
 /// Rasterizes a [`GeometryAsset`] onto a column-major `nx x ny` 2D cell grid (`ix * ny + iy`).
@@ -449,15 +413,9 @@ pub fn rasterize_geom_asset_2d(
         || asset.features.iter().any(|f| {
             f.enabled
                 && (matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Intersect)
-                    || !matches!(
-                        &f.shape,
-                        GeomOp::Box { .. }
-                            | GeomOp::Rect { .. }
-                    )
+                    || !matches!(&f.shape, GeomOp::Box { .. } | GeomOp::Rect { .. })
                     || match &f.shape {
-                        GeomOp::Rect { angle_deg, .. } => {
-                            angle_deg.eval_unit(env, "deg").unwrap_or(0.0).abs() > 1e-6
-                        }
+                        GeomOp::Rect { angle_deg, .. } => angle_deg.eval_unit(env, "deg").unwrap_or(0.0).abs() > 1e-6,
                         _ => false,
                     })
         });
@@ -603,8 +561,7 @@ pub fn select_grid_nodes_for_iface(
                 }
             }
             GeomSelector::Nearest { point } => {
-                if let Some(best) =
-                    nearest_active_node(point[0], point[1], lo, hx, hy, nx, ny, passive)
+                if let Some(best) = nearest_active_node(point[0], point[1], lo, hx, hy, nx, ny, passive)
                     && seen.insert(best)
                 {
                     nodes.push(best);
@@ -758,48 +715,34 @@ pub fn extract_solid_2d_from_map(
     let k_solid = eval_num(project, case, part_comp, "k").unwrap_or(200.0);
     let shell_t = eval_num(project, case, part_comp, "t");
 
-    let cad_assembly_name = part_comp
-        .cad_link
-        .as_ref()
-        .map(|l| l.assembly_id.clone())
-        .filter(|s| !s.is_empty());
+    let cad_assembly_name = part_comp.cad_link.as_ref().map(|l| l.assembly_id.clone()).filter(|s| !s.is_empty());
 
-    let asset = part_comp
-        .geom
-        .as_ref()
-        .and_then(|g| project.geometry(g.asset_id));
+    let asset = part_comp.geom.as_ref().and_then(|g| project.geometry(g.asset_id));
 
-    let (bounds_lo, bounds_hi, mut passive_col_major) =
-        if let Some(a) = asset
-            && let Some(r) = rasterize_geom_asset_2d(a, &env, nx, ny)
-        {
-            r
-        } else if let Some(asm_name) = &cad_assembly_name
-            && let Ok(mask) = cad_assembly_to_domain_2d(project, asm_name, nx, ny)
-        {
-            let passive_u8: Vec<u8> = mask
-                .passive
-                .iter()
-                .map(|p| match p {
-                    Some(true) => 1,
-                    Some(false) => 2,
-                    None => 0,
-                })
-                .collect();
-            (
-                [mask.bbox.0[0], mask.bbox.0[1], 0.0],
-                [mask.bbox.1[0], mask.bbox.1[1], 0.01],
-                passive_u8,
-            )
-        } else {
-            ([0.0, 0.0, 0.0], [0.30, 0.10, 0.01], vec![0u8; nx * ny])
-        };
+    let (bounds_lo, bounds_hi, mut passive_col_major) = if let Some(a) = asset
+        && let Some(r) = rasterize_geom_asset_2d(a, &env, nx, ny)
+    {
+        r
+    } else if let Some(asm_name) = &cad_assembly_name
+        && let Ok(mask) = cad_assembly_to_domain_2d(project, asm_name, nx, ny)
+    {
+        let passive_u8: Vec<u8> = mask
+            .passive
+            .iter()
+            .map(|p| match p {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            })
+            .collect();
+        ([mask.bbox.0[0], mask.bbox.0[1], 0.0], [mask.bbox.1[0], mask.bbox.1[1], 0.01], passive_u8)
+    } else {
+        ([0.0, 0.0, 0.0], [0.30, 0.10, 0.01], vec![0u8; nx * ny])
+    };
 
     let lx = (bounds_hi[0] - bounds_lo[0]).max(1e-6);
     let ly = (bounds_hi[1] - bounds_lo[1]).max(1e-6);
-    let thickness = shell_t
-        .unwrap_or_else(|| (bounds_hi[2] - bounds_lo[2]).max(1e-4))
-        .max(1e-4);
+    let thickness = shell_t.unwrap_or_else(|| (bounds_hi[2] - bounds_lo[2]).max(1e-4)).max(1e-4);
     let hx = lx / nx as f64;
     let hy = ly / ny as f64;
 
@@ -859,25 +802,14 @@ pub fn extract_solid_2d_from_map(
             "force" => {
                 let dir = eval_vec3(project, case, w.comp, "dir");
                 let fx = dir[0];
-                let fy = if dir[0].abs() <= 1e-15 && dir[1].abs() <= 1e-15 && dir[2].abs() > 0.0 {
-                    dir[2]
-                } else {
-                    dir[1]
-                };
+                let fy =
+                    if dir[0].abs() <= 1e-15 && dir[1].abs() <= 1e-15 && dir[2].abs() > 0.0 { dir[2] } else { dir[1] };
                 let fz = dir[2];
                 let mag = fx.hypot(fy);
-                let label = if mag >= 1e3 {
-                    format!("F = {:.2} kN", mag * 1e-3)
-                } else {
-                    format!("F = {:.1} N", mag)
-                };
+                let label = if mag >= 1e3 { format!("F = {:.2} kN", mag * 1e-3) } else { format!("F = {:.1} N", mag) };
                 annotations.push(TopOptAnnotation2D::ForceArrow {
                     origin: [center_xy[0] - bounds_lo[0], center_xy[1] - bounds_lo[1]],
-                    dir: if mag > 1e-12 {
-                        [fx / mag, fy / mag]
-                    } else {
-                        [0.0, -1.0]
-                    },
+                    dir: if mag > 1e-12 { [fx / mag, fy / mag] } else { [0.0, -1.0] },
                     label,
                 });
                 // Mark a tiny keep-in solid pad right next to loaded nodes if interior cutout exists
@@ -942,13 +874,7 @@ pub fn extract_solid_2d_from_map(
             }
             "tsda" => {
                 let k = eval_num(project, case, w.comp, "k").unwrap_or(1.0).max(1e-9);
-                springs.push(MapSpring2D {
-                    name: w.comp.name.clone(),
-                    part_iface: w.part_iface,
-                    k,
-                    nodes,
-                    center_xy,
-                });
+                springs.push(MapSpring2D { name: w.comp.name.clone(), part_iface: w.part_iface, k, nodes, center_xy });
             }
             "temperature_bc" => {
                 let t = eval_func_const(project, case, w.comp, "T").unwrap_or(293.15);
@@ -1049,7 +975,6 @@ fn nodes_bbox_and_center(
 }
 
 /// Builds a 2D Q4 [`TopOptProblem`] directly from an [`ExtractedSolid2D`] map graph.
-#[allow(clippy::too_many_arguments)]
 pub fn build_simp_problem_from_map(
     ext: &ExtractedSolid2D,
     vol_frac: f64,
@@ -1080,10 +1005,7 @@ pub fn build_simp_problem_from_map(
     fixed_dofs.sort_unstable();
     fixed_dofs.dedup();
     if fixed_dofs.is_empty() {
-        return Err(format!(
-            "connected part '{}' has no fixed_support boundary conditions wired to it",
-            ext.part_name
-        ));
+        return Err(format!("connected part '{}' has no fixed_support boundary conditions wired to it", ext.part_name));
     }
 
     let ndof = 2 * (nx + 1) * (ny + 1);
@@ -1106,10 +1028,7 @@ pub fn build_simp_problem_from_map(
         }
     }
     if !any_load {
-        return Err(format!(
-            "connected part '{}' has no nonzero force/pressure loads wired to it",
-            ext.part_name
-        ));
+        return Err(format!("connected part '{}' has no nonzero force/pressure loads wired to it", ext.part_name));
     }
 
     let has_passive = ext.passive_col_major.iter().any(|&v| v != 0);
@@ -1150,11 +1069,7 @@ pub fn build_simp_problem_from_map(
         fixed_dofs,
         loads,
         passive,
-        heaviside_beta_max: if heaviside_beta > 0.0 {
-            Some(heaviside_beta)
-        } else {
-            None
-        },
+        heaviside_beta_max: if heaviside_beta > 0.0 { Some(heaviside_beta) } else { None },
         heaviside_eta: 0.5,
     })
 }
@@ -1179,20 +1094,12 @@ pub struct ExtractedImplicit3D {
 
 /// Extracts 3D material properties, CAD twin link, and wired support/bearing/tip loads from
 /// a connected `fe_solid` part for `topopt_implicit_housing`.
-pub fn extract_implicit_3d_from_map(
-    project: &Project,
-    case: usize,
-    part_comp: &Component,
-) -> ExtractedImplicit3D {
+pub fn extract_implicit_3d_from_map(project: &Project, case: usize, part_comp: &Component) -> ExtractedImplicit3D {
     let env = build_param_env(project, case);
     let e_pa = eval_num(project, case, part_comp, "E").unwrap_or(71.0e9);
     let nu = eval_num(project, case, part_comp, "nu").unwrap_or(0.33);
     let rho_kg_m3 = eval_num(project, case, part_comp, "rho").unwrap_or(2680.0);
-    let cad_assembly_name = part_comp
-        .cad_link
-        .as_ref()
-        .map(|l| l.assembly_id.clone())
-        .filter(|s| !s.is_empty());
+    let cad_assembly_name = part_comp.cad_link.as_ref().map(|l| l.assembly_id.clone()).filter(|s| !s.is_empty());
     let bounds_size = part_comp
         .geom
         .as_ref()
@@ -1292,11 +1199,7 @@ pub fn extract_fluid_cht_from_map(
         .and_then(|g| project.geometry(g.asset_id))
         .and_then(|a| geom_asset_bounds_3d(a, &env))
         .map(|(lo, hi)| {
-            (
-                Some((hi[0] - lo[0]).max(1e-5)),
-                Some((hi[1] - lo[1]).max(1e-5)),
-                Some((hi[2] - lo[2]).max(1e-5)),
-            )
+            (Some((hi[0] - lo[0]).max(1e-5)), Some((hi[1] - lo[1]).max(1e-5)), Some((hi[2] - lo[2]).max(1e-5)))
         })
         .unwrap_or_else(|| (None, None, eval_num(project, case, cfd_dom, "depth").filter(|&v| v > 1e-5)));
 
@@ -1324,27 +1227,13 @@ pub fn extract_fluid_cht_from_map(
             "cfd_body" => {
                 solid_body_count += 1;
                 // Follow thermal network attached to cfd_body."heat"
-                collect_thermal_heat_w(
-                    project,
-                    case,
-                    w.comp.id,
-                    "heat",
-                    &mut seen_heat_sources,
-                    &mut total_heat_w,
-                );
+                collect_thermal_heat_w(project, case, w.comp.id, "heat", &mut seen_heat_sources, &mut total_heat_w);
             }
             _ => {}
         }
     }
     // Also follow thermal network wired directly to topopt_fluid_cht."heat"
-    collect_thermal_heat_w(
-        project,
-        case,
-        topopt_comp.id,
-        "heat",
-        &mut seen_heat_sources,
-        &mut total_heat_w,
-    );
+    collect_thermal_heat_w(project, case, topopt_comp.id, "heat", &mut seen_heat_sources, &mut total_heat_w);
 
     ExtractedFluidCht {
         domain_name: cfd_dom.name.clone(),
@@ -1449,11 +1338,7 @@ pub fn extract_ipm_motor_from_map(
             }
             "mag_magnet" => {
                 let mat = eval_choice(project, case, w.comp, "grade");
-                let mat = if mat.is_empty() {
-                    eval_choice(project, case, w.comp, "material")
-                } else {
-                    mat
-                };
+                let mat = if mat.is_empty() { eval_choice(project, case, w.comp, "material") } else { mat };
                 if !mat.is_empty() {
                     magnet_material = Some(mat);
                 }
@@ -1516,15 +1401,11 @@ pub struct ExtractedWave {
 
 /// Extracts connected RF waveguide (`rf_waveguide_2d`) and/or acoustic domain (`ac_domain` +
 /// wired `ac_source` / `ac_plane_wave` / `ac_mic`) from `topopt_wave`'s ports.
-pub fn extract_wave_from_map(
-    project: &Project,
-    case: usize,
-    topopt_comp: &Component,
-) -> ExtractedWave {
+pub fn extract_wave_from_map(project: &Project, case: usize, topopt_comp: &Component) -> ExtractedWave {
     let env = build_param_env(project, case);
 
-    let rf = find_connected_part(project, topopt_comp.id, "waveguide", &[RF_WAVEGUIDE_2D]).map(|wg| {
-        ExtractedRfWaveguide {
+    let rf =
+        find_connected_part(project, topopt_comp.id, "waveguide", &[RF_WAVEGUIDE_2D]).map(|wg| ExtractedRfWaveguide {
             name: wg.name.clone(),
             width_a: eval_num(project, case, wg, "width_a").unwrap_or(0.02286),
             length_l: eval_num(project, case, wg, "length_l").unwrap_or(0.06),
@@ -1533,8 +1414,7 @@ pub fn extract_wave_from_map(
             f_stop: eval_num(project, case, wg, "f_stop").unwrap_or(10.2e9),
             polarization: eval_choice(project, case, wg, "polarization"),
             mode: eval_num(project, case, wg, "mode").unwrap_or(1.0).max(0.0).round() as usize,
-        }
-    });
+        });
 
     let acoustic = find_connected_part(project, topopt_comp.id, "acoustic", &["ac_domain"]).map(|ac| {
         let c_air = eval_num(project, case, ac, "c").unwrap_or(343.0);
@@ -1547,31 +1427,16 @@ pub fn extract_wave_from_map(
             .map(|(lo, hi)| (Some((hi[0] - lo[0]).max(1e-3)), Some((hi[1] - lo[1]).max(1e-3))))
             .unwrap_or((None, None));
         let wired = find_wired_bcs(project, ac.id);
-        let has_source = wired
-            .iter()
-            .any(|w| matches!(w.comp.kind.as_str(), "ac_source" | "ac_plane_wave"));
+        let has_source = wired.iter().any(|w| matches!(w.comp.kind.as_str(), "ac_source" | "ac_plane_wave"));
         let has_mic = wired.iter().any(|w| w.comp.kind == "ac_mic");
-        ExtractedAcousticDomain {
-            name: ac.name.clone(),
-            c_air,
-            rho_air,
-            length,
-            height,
-            has_source,
-            has_mic,
-        }
+        ExtractedAcousticDomain { name: ac.name.clone(), c_air, rho_air, length, height, has_source, has_mic }
     });
 
     ExtractedWave { rf, acoustic }
 }
 
 /// Validates whether a component has a connected physics target of one of `allowed_kinds` on `iface`.
-pub fn has_connected_target(
-    project: &Project,
-    topopt_id: u32,
-    iface: &str,
-    allowed_kinds: &[&str],
-) -> bool {
+pub fn has_connected_target(project: &Project, topopt_id: u32, iface: &str, allowed_kinds: &[&str]) -> bool {
     find_connected_part(project, topopt_id, iface, allowed_kinds).is_some()
 }
 
@@ -1649,10 +1514,7 @@ fn geom_iface_to_zone_3d(
     lo: [f64; 3],
     hi: [f64; 3],
 ) -> (CustomSolid3DZone, [[f64; 3]; 2], Option<[f64; 3]>) {
-    let span = (hi[0] - lo[0])
-        .max(hi[1] - lo[1])
-        .max(hi[2] - lo[2])
-        .max(1e-4);
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-4);
     let default_tol = (0.04 * span).max(1e-4);
     let mut plane_normal: Option<[f64; 3]> = None;
 
@@ -1662,32 +1524,17 @@ fn geom_iface_to_zone_3d(
                 GeomSelector::Box { min, max } => {
                     let bmin = [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])];
                     let bmax = [min[0].max(max[0]), min[1].max(max[1]), min[2].max(max[2])];
-                    return (
-                        CustomSolid3DZone::Box {
-                            min: bmin,
-                            max: bmax,
-                        },
-                        [bmin, bmax],
-                        None,
-                    );
+                    return (CustomSolid3DZone::Box { min: bmin, max: bmax }, [bmin, bmax], None);
                 }
                 GeomSelector::Sphere { center, radius } => {
                     let r = radius.abs().max(default_tol);
                     let bmin = [center[0] - r, center[1] - r, center[2] - r];
                     let bmax = [center[0] + r, center[1] + r, center[2] + r];
-                    return (
-                        CustomSolid3DZone::Sphere {
-                            center: *center,
-                            radius: r,
-                        },
-                        [bmin, bmax],
-                        None,
-                    );
+                    return (CustomSolid3DZone::Sphere { center: *center, radius: r }, [bmin, bmax], None);
                 }
                 GeomSelector::Plane { point, normal, tol } => {
-                    let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
-                        .sqrt()
-                        .max(1e-12);
+                    let nlen =
+                        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-12);
                     let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
                     plane_normal = Some(n);
                     let ax = if n[0].abs() >= n[1].abs() && n[0].abs() >= n[2].abs() {
@@ -1703,11 +1550,7 @@ fn geom_iface_to_zone_3d(
                     bmin[ax] = point[ax] - eff_tol;
                     bmax[ax] = point[ax] + eff_tol;
                     return (
-                        CustomSolid3DZone::PlaneSlice {
-                            axis: ax,
-                            coord: point[ax],
-                            tol: eff_tol,
-                        },
+                        CustomSolid3DZone::PlaneSlice { axis: ax, coord: point[ax], tol: eff_tol },
                         [bmin, bmax],
                         plane_normal,
                     );
@@ -1716,14 +1559,7 @@ fn geom_iface_to_zone_3d(
                     let r = default_tol;
                     let bmin = [point[0] - r, point[1] - r, point[2] - r];
                     let bmax = [point[0] + r, point[1] + r, point[2] + r];
-                    return (
-                        CustomSolid3DZone::Sphere {
-                            center: *point,
-                            radius: r,
-                        },
-                        [bmin, bmax],
-                        None,
-                    );
+                    return (CustomSolid3DZone::Sphere { center: *point, radius: r }, [bmin, bmax], None);
                 }
                 GeomSelector::Paint { pts, radius } if !pts.is_empty() => {
                     let r = radius.abs().max(default_tol);
@@ -1735,25 +1571,14 @@ fn geom_iface_to_zone_3d(
                             bmax[k] = bmax[k].max(pt[k] + r);
                         }
                     }
-                    return (
-                        CustomSolid3DZone::Box {
-                            min: bmin,
-                            max: bmax,
-                        },
-                        [bmin, bmax],
-                        None,
-                    );
+                    return (CustomSolid3DZone::Box { min: bmin, max: bmax }, [bmin, bmax], None);
                 }
                 _ => {}
             }
         }
     }
 
-    (
-        CustomSolid3DZone::Box { min: lo, max: hi },
-        [lo, hi],
-        plane_normal,
-    )
+    (CustomSolid3DZone::Box { min: lo, max: hi }, [lo, hi], plane_normal)
 }
 
 /// Tests whether a 3D point `pt` lies inside a [`CustomSolid3DZone`] with padding `pad` [m].
@@ -1805,19 +1630,12 @@ fn geom_asset_to_fallback_sdf_3d(asset: &GeometryAsset, env: &ParamEnv) -> Optio
                 let pa = eval_v3(a, env, "m").ok()?;
                 let pb = eval_v3(b, env, "m").ok()?;
                 let r = radius.eval_unit(env, "m").ok()?.abs();
-                Some(Implicit3D::Cylinder {
-                    a: pa,
-                    b: pb,
-                    radius: r,
-                })
+                Some(Implicit3D::Cylinder { a: pa, b: pb, radius: r })
             }
             GeomOp::Sphere { center, radius } => {
                 let c = eval_v3(center, env, "m").ok()?;
                 let r = radius.eval_unit(env, "m").ok()?.abs();
-                Some(Implicit3D::Sphere {
-                    center: c,
-                    radius: r,
-                })
+                Some(Implicit3D::Sphere { center: c, radius: r })
             }
             _ => None,
         };
@@ -1869,18 +1687,13 @@ pub fn extract_solid_3d_from_map_case(
     case: usize,
     comp_id: u32,
 ) -> Result<ExtractedSolid3D, String> {
-    let target = project
-        .comp(comp_id)
-        .ok_or_else(|| format!("component id {comp_id} not found in project"))?;
+    let target = project.comp(comp_id).ok_or_else(|| format!("component id {comp_id} not found in project"))?;
 
     let part_comp = if target.kind == "fe_solid" {
         target
     } else {
         find_connected_part(project, comp_id, "part", &["fe_solid"]).ok_or_else(|| {
-            format!(
-                "component '{}' has no connected 3D FE Solid Part (fe_solid) on interface 'part'",
-                target.name
-            )
+            format!("component '{}' has no connected 3D FE Solid Part (fe_solid) on interface 'part'", target.name)
         })?
     };
 
@@ -1890,16 +1703,9 @@ pub fn extract_solid_3d_from_map_case(
     let rho = eval_num(project, case, part_comp, "rho").unwrap_or(4430.0);
     let k_solid = eval_num(project, case, part_comp, "k").unwrap_or(160.0);
 
-    let cad_assembly_name = part_comp
-        .cad_link
-        .as_ref()
-        .map(|l| l.assembly_id.clone())
-        .filter(|s| !s.is_empty());
+    let cad_assembly_name = part_comp.cad_link.as_ref().map(|l| l.assembly_id.clone()).filter(|s| !s.is_empty());
 
-    let asset = part_comp
-        .geom
-        .as_ref()
-        .and_then(|g| project.geometry(g.asset_id));
+    let asset = part_comp.geom.as_ref().and_then(|g| project.geometry(g.asset_id));
 
     // Resolve multi-region 3D CAD SDF (prefer linked AssemblyAsset, then GeometryAsset, then analytic fallback).
     let cad_sdf = if let Some(ref asm_name) = cad_assembly_name {
@@ -1937,8 +1743,7 @@ pub fn extract_solid_3d_from_map_case(
     let mut annotations_3d = Vec::new();
 
     for w in wired {
-        let (zone, bbox_3d, plane_normal) =
-            geom_iface_to_zone_3d(w.geom_iface.as_ref(), bounds_lo, bounds_hi);
+        let (zone, bbox_3d, plane_normal) = geom_iface_to_zone_3d(w.geom_iface.as_ref(), bounds_lo, bounds_hi);
         let center_3d = [
             0.5 * (bbox_3d[0][0] + bbox_3d[1][0]),
             0.5 * (bbox_3d[0][1] + bbox_3d[1][1]),
@@ -1955,9 +1760,7 @@ pub fn extract_solid_3d_from_map_case(
                 let cx = eval_bool(project, case, w.comp, "cx", true);
                 let cy = eval_bool(project, case, w.comp, "cy", true);
                 let cz = eval_bool(project, case, w.comp, "cz", true);
-                bc_spec
-                    .fixed_zones
-                    .push((zone.clone(), w.comp.name.clone()));
+                bc_spec.fixed_zones.push((zone.clone(), w.comp.name.clone()));
                 annotations_3d.push(TopOptAnnotation3D::FixedSupport {
                     center: [center_3d[0] as f32, center_3d[1] as f32, center_3d[2] as f32],
                     half_extents: [half_ext[0] as f32, half_ext[1] as f32, half_ext[2] as f32],
@@ -1986,11 +1789,7 @@ pub fn extract_solid_3d_from_map_case(
                 } else {
                     [0.0, 0.0, -1.0]
                 };
-                bc_spec.load_zones.push(CustomSolid3DLoadZone {
-                    zone: zone.clone(),
-                    force_n: f,
-                    label: label.clone(),
-                });
+                bc_spec.load_zones.push(CustomSolid3DLoadZone { zone: zone.clone(), force_n: f, label: label.clone() });
                 annotations_3d.push(TopOptAnnotation3D::ForceArrow {
                     origin: [center_3d[0] as f32, center_3d[1] as f32, center_3d[2] as f32],
                     dir: dir_u,
@@ -2036,18 +1835,10 @@ pub fn extract_solid_3d_from_map_case(
                 let force_n = [f_tot * n[0], f_tot * n[1], f_tot * n[2]];
                 let mag = f_tot.abs();
                 let label = format!("{} ({:.2} kN)", w.comp.name, mag * 1e-3);
-                bc_spec.load_zones.push(CustomSolid3DLoadZone {
-                    zone: zone.clone(),
-                    force_n,
-                    label: label.clone(),
-                });
+                bc_spec.load_zones.push(CustomSolid3DLoadZone { zone: zone.clone(), force_n, label: label.clone() });
                 annotations_3d.push(TopOptAnnotation3D::ForceArrow {
                     origin: [center_3d[0] as f32, center_3d[1] as f32, center_3d[2] as f32],
-                    dir: [
-                        (sign * n[0]) as f32,
-                        (sign * n[1]) as f32,
-                        (sign * n[2]) as f32,
-                    ],
+                    dir: [(sign * n[0]) as f32, (sign * n[1]) as f32, (sign * n[2]) as f32],
                     label,
                 });
                 forces.push(MapForce3D {
@@ -2165,24 +1956,10 @@ impl ExtractedSolid3D {
         let nz = nz.max(2);
 
         let mut prob = if let Some(ref cad) = self.cad_sdf {
-            TopOptProblem::from_cad_sdf_3d(
-                cad,
-                nx,
-                ny,
-                nz,
-                Vec::new(),
-                Vec::new(),
-                [0.0, 0.0, -1.0],
-                vol_frac,
-                r_min,
-            )?
+            TopOptProblem::from_cad_sdf_3d(cad, nx, ny, nz, Vec::new(), Vec::new(), [0.0, 0.0, -1.0], vol_frac, r_min)?
         } else {
             let mut p = TopOptProblem::cantilever_3d(nx, ny, nz, vol_frac, r_min);
-            p.h = [
-                self.lx / nx as f64,
-                self.ly / ny as f64,
-                self.lz / nz as f64,
-            ];
+            p.h = [self.lx / nx as f64, self.ly / ny as f64, self.lz / nz as f64];
             p
         };
 
@@ -2212,11 +1989,7 @@ impl ExtractedSolid3D {
         let ndof = prob.ndof();
         let nidx = |ix: usize, iy: usize, iz: usize| (ix * (ny + 1) + iy) * (nz + 1) + iz;
         let node_pos = |ix: usize, iy: usize, iz: usize| -> [f64; 3] {
-            [
-                orig[0] + ix as f64 * hx,
-                orig[1] + iy as f64 * hy,
-                orig[2] + iz as f64 * hz,
-            ]
+            [orig[0] + ix as f64 * hx, orig[1] + iy as f64 * hy, orig[2] + iz as f64 * hz]
         };
 
         // Override fixed DOFs from wired 3D supports when present.
@@ -2293,12 +2066,9 @@ impl ExtractedSolid3D {
                     }
                 }
                 if matched.is_empty() {
-                    let ix = (((frc.center_3d[0] - orig[0]) / hx).round() as isize)
-                        .clamp(0, nx as isize) as usize;
-                    let iy = (((frc.center_3d[1] - orig[1]) / hy).round() as isize)
-                        .clamp(0, ny as isize) as usize;
-                    let iz = (((frc.center_3d[2] - orig[2]) / hz).round() as isize)
-                        .clamp(0, nz as isize) as usize;
+                    let ix = (((frc.center_3d[0] - orig[0]) / hx).round() as isize).clamp(0, nx as isize) as usize;
+                    let iy = (((frc.center_3d[1] - orig[1]) / hy).round() as isize).clamp(0, ny as isize) as usize;
+                    let iz = (((frc.center_3d[2] - orig[2]) / hz).round() as isize).clamp(0, nz as isize) as usize;
                     let n = nidx(ix, iy, iz);
                     if !fixed_node[n] {
                         matched.push(n);

@@ -3,16 +3,21 @@
 //! heat flows of the heat exchangers (implicit conductance to the thermal nodes) and the compressor
 //! torques.
 
+use super::ahri;
 use super::cycle::{Arr, Compressor, Elem, EtaV, HiClosure, Hx, Ihx, Loop, Sec, VMode, Valve};
 use super::dynamic::{DynSpec, Dynamic, ElemSpec};
 use super::eev::{Charact, Eev};
 use super::frost::CoilRt;
 use super::hxgeom::Geom;
-use super::ahri;
-use super::{fluid, topology, Role};
-use crate::assemble::{Ctx, Probe, P};
+use super::{
+    RefAccumulatorParams, RefCompressorParams, RefHxGeomParams, RefIhxParams, RefReceiverParams, RefValveParams, Role,
+    fluid, topology,
+};
+use crate::assemble::{Ctx, Probe};
 use crate::model::{FnSpec, Project, StudyKind};
-use crate::run::{CaseResult, Curve, CurveDomain};
+use crate::params::P;
+use crate::result::{Curve, CurveDomain};
+use crate::run::CaseResult;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -106,7 +111,13 @@ fn ctxe(name: &str) -> impl Fn(String) -> String + '_ {
 }
 
 /// Builds the loops; None when the model has no refrigerant components.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>, thermal: &mut Option<crate::thermal_net::Runtime>) -> Result<Option<RefRt>, String> {
+pub(crate) fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    shaft_interfaces: &HashMap<(u32, String), i32>,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
+) -> Result<Option<RefRt>, String> {
     if !project.components.iter().any(|c| super::is_refrig(&c.kind)) {
         return Ok(None);
     }
@@ -115,31 +126,39 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         None => m,
     })?;
     let gs = cx.ground_shaft_id();
-    let nets = project.components.iter().any(|c| c.kind == "th_moist_coil").then(|| crate::thermal_net::HeatNets::new(project));
+    let nets = project
+        .components
+        .iter()
+        .any(|c| c.kind == "th_moist_coil")
+        .then(|| crate::thermal_net::HeatNets::new(project));
     let mut loops = vec![];
     let mut dyn_specs: Vec<Option<(DynSpec, Vec<ElemSpec>)>> = vec![];
     for t in &topo {
         let cc = project.comp(t.comp).ok_or("missing compressor")?;
         let p = P { comp: cc, project, case };
         let ce = ctxe(&cc.name);
-        let fl = fluid::fluid(&p.choice("fluid")).map_err(&ce)?;
-        let eta_v = if p.choice("eta_v_mode") == "Constant" { EtaV::Const(p.num("eta_v").map_err(&ce)?) } else { EtaV::Clearance(p.num("clearance").map_err(&ce)?, p.num("n_poly").map_err(&ce)?, p.num("eta_v_k").map_err(&ce)?) };
-        let map = if p.choice("perf") == super::PERF[1] {
-            let coeffs = |key: &str, what: &str| ahri::parse_coeffs(&p.text(key)).map_err(|m| ce(format!("{what} coefficients: {m}")));
+        let cp_p = RefCompressorParams::try_read(&p).map_err(&ce)?;
+        let fl = fluid::fluid(&cp_p.fluid).map_err(&ce)?;
+        let eta_v = if cp_p.eta_v_mode == "Constant" {
+            EtaV::Const(cp_p.eta_v)
+        } else {
+            EtaV::Clearance(cp_p.clearance, cp_p.n_poly, cp_p.eta_v_k)
+        };
+        let map = if cp_p.perf == super::PERF[1] {
             Some(ahri::Map {
-                mdot: coeffs("ahri_m", "mass flow")?,
-                power: coeffs("ahri_p", "power")?,
-                imperial: p.choice("ahri_units") == super::AHRI_UNITS[1],
-                n_rated: p.num("ahri_rpm").map_err(&ce)?.max(1.0),
-                superheat: p.num("ahri_sh").map_err(&ce)?.max(0.0),
-                correct: p.boolean("ahri_corr"),
+                mdot: ahri::parse_coeffs(&cp_p.ahri_m).map_err(|m| ce(format!("mass flow coefficients: {m}")))?,
+                power: ahri::parse_coeffs(&cp_p.ahri_p).map_err(|m| ce(format!("power coefficients: {m}")))?,
+                imperial: cp_p.ahri_units == super::AHRI_UNITS[1],
+                n_rated: cp_p.ahri_rpm.max(1.0),
+                superheat: cp_p.ahri_sh.max(0.0),
+                correct: cp_p.ahri_corr,
                 f_corr: 0.75,
-                scale: p.num("ahri_scale").map_err(&ce)?.max(1e-6),
+                scale: cp_p.ahri_scale.max(1e-6),
             })
         } else {
             None
         };
-        let disp = p.num("disp").map_err(&ce)? * 1e-6;
+        let disp = cp_p.disp * 1e-6;
         if disp <= 0.0 {
             return Err(ce("compressor displacement must be positive".into()));
         }
@@ -147,11 +166,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             comp: cc.name.clone(),
             disp,
             eta_v,
-            eta_is: p.num("eta_is").map_err(&ce)?.clamp(0.05, 1.0),
+            eta_is: cp_p.eta_is.clamp(0.05, 1.0),
             map,
             eta_is_now: 0.0,
-            f_loss: p.num("f_loss").map_err(&ce)?.clamp(0.0, 0.9),
-            eta_motor: p.num("eta_motor").map_err(&ce)?.clamp(0.05, 1.0),
+            f_loss: cp_p.f_loss.clamp(0.0, 0.9),
+            eta_motor: cp_p.eta_motor.clamp(0.05, 1.0),
             n: 0.0,
             mdot: 0.0,
             p_shaft: 0.0,
@@ -160,7 +179,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             dis: None,
             suc: None,
         };
-        let closure = if p.choice("closure") == "Refrigerant charge" { HiClosure::Charge(p.num("charge").map_err(&ce)?) } else { HiClosure::Subcool(p.num("subcool").map_err(&ce)?) };
+        let closure = if cp_p.closure == "Refrigerant charge" {
+            HiClosure::Charge(cp_p.charge)
+        } else {
+            HiClosure::Subcool(cp_p.subcool)
+        };
         let mut seq = vec![];
         let mut hxs: Vec<Hx> = vec![];
         let mut receivers = vec![];
@@ -179,20 +202,56 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             let q = P { comp: c, project, case };
             let e = ctxe(&c.name);
             let z = q.num("elevation").map_err(&e)?;
-            elems.push(if *role == Role::Valve {
-                ElemSpec { z, ..ElemSpec::default() }
-            } else {
-                let vessel = matches!(role, Role::Receiver | Role::Accum | Role::IhxHot | Role::IhxCold);
-                ElemSpec {
+            let mut ihx_eps = 0.5;
+            elems.push(match role {
+                Role::Valve => ElemSpec { z, ..ElemSpec::default() },
+                Role::Receiver => {
+                    let rp = RefReceiverParams::try_read(&q).map_err(&e)?;
+                    ElemSpec {
+                        dp: rp.dp.max(0.0),
+                        dp_mdot: rp.dp_mdot.max(0.0),
+                        dp_rho: rp.dp_rho.max(0.0),
+                        vol: rp.vol.max(1e-4) * 1e-3,
+                        cw: rp.cw.max(0.0),
+                        fill: rp.fill.clamp(0.0, 0.95),
+                        z: rp.elevation,
+                    }
+                }
+                Role::Accum => {
+                    let ap = RefAccumulatorParams::try_read(&q).map_err(&e)?;
+                    ElemSpec {
+                        dp: ap.dp.max(0.0),
+                        dp_mdot: ap.dp_mdot.max(0.0),
+                        dp_rho: ap.dp_rho.max(0.0),
+                        vol: ap.vol.max(1e-4) * 1e-3,
+                        cw: ap.cw.max(0.0),
+                        fill: 0.0,
+                        z: ap.elevation,
+                    }
+                }
+                Role::IhxHot | Role::IhxCold => {
+                    let ip = RefIhxParams::try_read(&q).map_err(&e)?;
+                    ihx_eps = ip.eps;
+                    ElemSpec {
+                        dp: ip.dp.max(0.0),
+                        dp_mdot: ip.dp_mdot.max(0.0),
+                        dp_rho: ip.dp_rho.max(0.0),
+                        vol: ip.vol.max(1e-4) * 1e-3,
+                        // the wall of an internal heat exchanger is shared by its two sides
+                        cw: ip.cw.max(0.0) * 0.5,
+                        fill: 0.0,
+                        z: ip.elevation,
+                    }
+                }
+                Role::Hx => ElemSpec {
                     dp: q.num("dp").map_err(&e)?.max(0.0),
                     dp_mdot: q.num("dp_mdot").map_err(&e)?.max(0.0),
                     dp_rho: q.num("dp_rho").map_err(&e)?.max(0.0),
-                    vol: if vessel { q.num("vol").map_err(&e)?.max(1e-4) * 1e-3 } else { 0.0 },
-                    // the wall of an internal heat exchanger is shared by its two sides
-                    cw: q.num("cw").map_err(&e)?.max(0.0) * if matches!(role, Role::IhxHot | Role::IhxCold) { 0.5 } else { 1.0 },
-                    fill: if *role == Role::Receiver { q.num("fill").map_err(&e)?.clamp(0.0, 0.95) } else { 0.0 },
+                    vol: 0.0,
+                    cw: q.num("cw").map_err(&e)?.max(0.0),
+                    fill: 0.0,
                     z,
-                }
+                },
             });
             match role {
                 Role::Hx => {
@@ -220,15 +279,16 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         None => None,
                     };
                     let t_in_fn = q.func("T_in");
-                    let geo = if q.choice("geometry") == super::GEOMETRY[1] {
+                    let gp = RefHxGeomParams::try_read(&q).map_err(&e)?;
+                    let geo = if gp.geometry == super::GEOMETRY[1] {
                         Some(Geom {
-                            circuits: f64::from(q.int("circuits").map_err(&e)?.max(1)),
-                            len: q.num("tube_len").map_err(&e)?.max(1e-3),
-                            d: q.num("tube_id").map_err(&e)?.max(0.1) * 1e-3,
-                            bend_k: q.num("bend_k").map_err(&e)?.max(0.0),
-                            bends: q.num("bends").map_err(&e)?.max(0.0),
-                            rough: q.num("rough").map_err(&e)?.max(0.0) * 1e-6,
-                            header_vol: q.num("header_vol").map_err(&e)?.max(0.0) * 1e-3,
+                            circuits: gp.circuits.max(1) as f64,
+                            len: gp.tube_len.max(1e-3),
+                            d: gp.tube_id.max(0.1) * 1e-3,
+                            bend_k: gp.bend_k.max(0.0),
+                            bends: gp.bends.max(0.0),
+                            rough: gp.rough.max(0.0) * 1e-6,
+                            header_vol: gp.header_vol.max(0.0) * 1e-3,
                         })
                     } else {
                         None
@@ -264,7 +324,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     let i = hxs.len() - 1;
                     // a Moist-Air Coil on the heat node of this evaporator adds the humidity, frost and defrost
                     if evap && let (Some(nt), Some(net)) = (&nets, nets.as_ref().and_then(|n| n.net(c.id, "heat"))) {
-                        for m in project.components.iter().filter(|m| m.kind == "th_moist_coil" && nt.net(m.id, "air") == Some(net)) {
+                        for m in project
+                            .components
+                            .iter()
+                            .filter(|m| m.kind == "th_moist_coil" && nt.net(m.id, "air") == Some(net))
+                        {
                             let cp = q.num("cp").map_err(&e)?.max(1.0);
                             coils.push(CoilRt::new(&P { comp: m, project, case }, i, hxs[i].ua, cp)?);
                         }
@@ -278,43 +342,49 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     seq.push(Elem::Hx(i));
                 }
                 Role::Valve => {
-                    let mode = match q.choice("mode").as_str() {
-                        m if m.starts_with("Fixed") => VMode::Orifice(q.num("cda").map_err(&e)?.max(0.0) * 1e-6),
+                    let vp = RefValveParams::try_read(&q).map_err(&e)?;
+                    let mode = match vp.mode.as_str() {
+                        m if m.starts_with("Fixed") => VMode::Orifice(vp.cda.max(0.0) * 1e-6),
                         m if m.starts_with("High") => {
-                            let f = q.func("p_set");
+                            let f = vp.p_set.clone();
                             p_set = Some(f.clone());
                             VMode::HighP(f)
                         }
                         m if m == super::VALVES[3] => {
-                            let f = q.func("sh_set");
+                            let f = vp.sh_set.clone();
                             let v0 = f.eval(0.0);
                             sh_fn = Some(f);
                             VMode::Txv(v0)
                         }
-                        _ => VMode::Txv(q.num("superheat").map_err(&e)?),
+                        _ => VMode::Txv(vp.superheat),
                     };
-                    let eev = if q.choice("mode") == super::VALVES[3] {
+                    let eev = if vp.mode == super::VALVES[3] {
                         Some(Eev {
-                            cda_max: q.num("cda_max").map_err(&e)?.max(1e-6) * 1e-6,
-                            steps: q.num("steps").map_err(&e)?.max(1.0),
-                            rate: q.num("step_rate").map_err(&e)?.max(1e-3),
-                            charact: if q.choice("charact") == super::EEV_CHARACT[1] { Charact::EqualPct(q.num("rangeability").map_err(&e)?.max(1.5)) } else { Charact::Linear },
-                            pos_min: q.num("pos_min").map_err(&e)?.clamp(0.0, 0.5),
-                            sh_set: q.func("sh_set"),
+                            cda_max: vp.cda_max.max(1e-6) * 1e-6,
+                            steps: vp.steps.max(1.0),
+                            rate: vp.step_rate.max(1e-3),
+                            charact: if vp.charact == super::EEV_CHARACT[1] {
+                                Charact::EqualPct(vp.rangeability.max(1.5))
+                            } else {
+                                Charact::Linear
+                            },
+                            pos_min: vp.pos_min.clamp(0.0, 0.5),
+                            sh_set: vp.sh_set,
                         })
                     } else {
                         None
                     };
                     match &mode {
-                        VMode::Txv(_) => (tau_s, kp) = (q.num("tau_s").map_err(&e)?.max(0.0), q.num("kp").map_err(&e)?.max(0.0)),
-                        VMode::HighP(_) => kp = q.num("kp_p").map_err(&e)?.max(0.0),
+                        VMode::Txv(_) => (tau_s, kp) = (vp.tau_s.max(0.0), vp.kp.max(0.0)),
+                        VMode::HighP(_) => kp = vp.kp_p.max(0.0),
                         VMode::Orifice(_) => {}
                     }
                     if !matches!(mode, VMode::Orifice(_)) {
-                        (ti, bleed) = (q.num("ti").map_err(&e)?.max(1e-3), q.num("bleed").map_err(&e)?.max(0.0) * 1e-6);
+                        (ti, bleed) = (vp.ti.max(1e-3), vp.bleed.max(0.0) * 1e-6);
                     }
                     let p0 = p_set.as_ref().map(|f| f.eval(0.0)).unwrap_or(0.0);
-                    valve = Some(Valve { comp: c.name.clone(), mode, p_set: p0, inlet: None, outlet: None, cda: 0.0, eev });
+                    valve =
+                        Some(Valve { comp: c.name.clone(), mode, p_set: p0, inlet: None, outlet: None, cda: 0.0, eev });
                     seq.push(Elem::Valve);
                 }
                 Role::Receiver => {
@@ -327,7 +397,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 }
                 Role::IhxHot | Role::IhxCold => {
                     let k = *ihx_idx.entry(c.id).or_insert_with(|| {
-                        ihx.push(Ihx { comp: c.name.clone(), eps: q.num("eps").unwrap_or(0.5).clamp(0.0, 1.0), q: 0.0, hot_in: (0.0, 0.0), cold_in: (0.0, 0.0) });
+                        ihx.push(Ihx {
+                            comp: c.name.clone(),
+                            eps: ihx_eps.clamp(0.0, 1.0),
+                            q: 0.0,
+                            hot_in: (0.0, 0.0),
+                            cold_in: (0.0, 0.0),
+                        });
                         ihx.len() - 1
                     });
                     seq.push(if *role == Role::IhxHot { Elem::IhxHot(k) } else { Elem::IhxCold(k) });
@@ -335,7 +411,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
         }
         let valve = valve.ok_or_else(|| ce("the loop has no expansion valve".into()))?;
-        let drive = match p.choice("drive").as_str() {
+        let drive = match cp_p.drive.as_str() {
             d if d.starts_with("Thermostat") => Drive::Thermostat,
             d if d.starts_with("Shaft") => Drive::Shaft,
             _ => Drive::Speed,
@@ -350,7 +426,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let shaft = match (drive, shaft_interfaces.get(&(cc.id, "shaft".to_string()))) {
             (Drive::Shaft, Some(&sid)) if Some(sid) != gs => {
                 // the reaction of the compressor torque: the ground, or the body wired to 'housing' (casing)
-                let g = cx.reaction_shaft(cc.id, "housing", p.vec3("housing_axis").map_err(&ce)?).map_err(&ce)?;
+                let g = cx.reaction_shaft(cc.id, "housing", cp_p.housing_axis).map_err(&ce)?;
                 let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
                 Some((sid, item))
             }
@@ -381,13 +457,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         };
         lp.check_closures().map_err(&ce)?;
         // gravity of the Run Setup on the refrigerant (static head between the elevations)
-        let g = if p.boolean("gravity") { project.study.gravity.iter().map(|g| g * g).sum::<f64>().sqrt() } else { 0.0 };
-        let z_comp = p.num("elevation").map_err(&ce)?;
-        let spec = if project.study.kind == StudyKind::Transient && p.choice("model") != super::MODELS[1] {
+        let g = if cp_p.gravity { project.study.gravity.iter().map(|g| g * g).sum::<f64>().sqrt() } else { 0.0 };
+        let z_comp = cp_p.elevation;
+        let spec = if project.study.kind == StudyKind::Transient && cp_p.model != super::MODELS[1] {
             Some(DynSpec {
-                start_running: p.choice("start") == super::STARTS[1],
-                leak: p.num("leak").map_err(&ce)?.max(0.0) * 1e-6,
-                h_max: p.num("max_step").map_err(&ce)?.max(1e-4),
+                start_running: cp_p.start == super::STARTS[1],
+                leak: cp_p.leak.max(0.0) * 1e-6,
+                h_max: cp_p.max_step.max(1e-4),
                 tau: tau_s,
                 kp,
                 ti,
@@ -405,13 +481,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         loops.push(LoopRt {
             lp,
             drive,
-            rpm: p.func("rpm"),
-            rpm_on: p.num("rpm_on").map_err(&ce)?,
-            rpm_static: p.num("rpm_static").map_err(&ce)?,
-            t_cut_in: p.num("T_cut_in").map_err(&ce)?,
-            t_cut_out: p.num("T_cut_out").map_err(&ce)?,
+            rpm: cp_p.rpm,
+            rpm_on: cp_p.rpm_on,
+            rpm_static: cp_p.rpm_static,
+            t_cut_in: cp_p.t_cut_in,
+            t_cut_out: cp_p.t_cut_out,
             sensor,
-            tau: p.num("tau").map_err(&ce)?.max(0.0),
+            tau: cp_p.tau.max(0.0),
             n_eff: 0.0,
             on: false,
             shaft,
@@ -428,8 +504,22 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             sh_fn,
         });
     }
-    let pure = project.components.iter().all(|c| super::is_refrig(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::control::is_control(&c.kind));
-    let mut rt = RefRt { loops, out: vec![], pure, warnings: vec![], n_warn: 0, solves: 0, saved_fn: HashMap::new(), live_locked: std::collections::HashSet::new() };
+    let pure = project.components.iter().all(|c| {
+        super::is_refrig(&c.kind)
+            || crate::thermal_net::is_thermal(&c.kind)
+            || crate::circuit::is_circuit(&c.kind)
+            || crate::control::is_control(&c.kind)
+    });
+    let mut rt = RefRt {
+        loops,
+        out: vec![],
+        pure,
+        warnings: vec![],
+        n_warn: 0,
+        solves: 0,
+        saved_fn: HashMap::new(),
+        live_locked: std::collections::HashSet::new(),
+    };
     // initial state
     let transient = project.study.kind == StudyKind::Transient;
     for l in rt.loops.iter_mut() {
@@ -437,7 +527,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             let t = thermal.as_ref().zip(l.sensor).map(|(th, i)| th.ext_temp(i)).unwrap_or(293.15);
             l.on = t > l.t_cut_out;
         }
-        l.n_eff = if l.tau > 0.0 && transient { 0.0 } else { l.command(cx_speed(&mut cx.sim, l.shaft), 0.0, !transient) };
+        l.n_eff =
+            if l.tau > 0.0 && transient { 0.0 } else { l.command(cx_speed(&mut cx.sim, l.shaft), 0.0, !transient) };
     }
     for (l, spec) in rt.loops.iter_mut().zip(dyn_specs) {
         let Some((spec, mut elems)) = spec else { continue };
@@ -471,7 +562,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
         }
         let d = Dynamic::new(&l.lp, &elems, spec)?;
-        cx.log.push(format!("{}: dynamic refrigerant loop, {} control volumes, charge {:.4} kg", l.lp.comp.comp, d.volumes(), d.charge));
+        cx.log.push(format!(
+            "{}: dynamic refrigerant loop, {} control volumes, charge {:.4} kg",
+            l.lp.comp.comp,
+            d.volumes(),
+            d.charge
+        ));
         l.dynamic = Some(Box::new(d));
     }
     rt.update(&mut cx.sim, thermal.as_mut(), 0.0, None, !transient, true)?;
@@ -487,7 +583,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             l.lp.fluid.name,
             l.lp.seq.len(),
             l.lp.hxs.len(),
-            if l.dynamic.is_some() || l.lp.running() { format!("initial state p_low = {:.3} bar, p_high = {:.3} bar", l.lp.p_low / 1e5, l.lp.p_high / 1e5) } else { "compressor stopped at t = 0".into() }
+            if l.dynamic.is_some() || l.lp.running() {
+                format!("initial state p_low = {:.3} bar, p_high = {:.3} bar", l.lp.p_low / 1e5, l.lp.p_high / 1e5)
+            } else {
+                "compressor stopped at t = 0".into()
+            }
         ));
     }
     Ok(Some(rt))
@@ -555,11 +655,7 @@ impl LoopRt {
                 }
             }
         };
-        if n > 1.0 {
-            n
-        } else {
-            3000.0
-        }
+        if n > 1.0 { n } else { 3000.0 }
     }
 
     /// p–h path of the running cycle in flow order (closed at the suction state).
@@ -632,7 +728,9 @@ impl RefRt {
             return true;
         }
         let mut ok = false;
-        for l in self.loops.iter_mut().filter(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_))) {
+        for l in
+            self.loops.iter_mut().filter(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_)))
+        {
             if let Some(d) = l.dynamic.as_mut() {
                 d.ext = Some(opening.clamp(0.0, 5.0));
                 ok = true;
@@ -645,7 +743,9 @@ impl RefRt {
     pub(crate) fn has_live_input(&self, comp: &str, key: &str) -> bool {
         match key {
             "rpm" => self.loops.iter().any(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed),
-            "opening" => self.loops.iter().any(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_)) && l.dynamic.is_some()),
+            "opening" => self.loops.iter().any(|l| {
+                l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_)) && l.dynamic.is_some()
+            }),
             "fan" => self.loops.iter().any(|l| l.lp.hxs.iter().any(|h| h.comp == comp)),
             _ => false,
         }
@@ -673,7 +773,11 @@ impl RefRt {
                 }
             }
             "opening" => {
-                for l in self.loops.iter_mut().filter(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_))) {
+                for l in self
+                    .loops
+                    .iter_mut()
+                    .filter(|l| l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_)))
+                {
                     if let Some(d) = l.dynamic.as_mut() {
                         match val {
                             Some(v) => {
@@ -715,7 +819,15 @@ impl RefRt {
     /// coupling to the thermal network and the shafts. `dt`: the step (None: initial state or a Static
     /// iteration). When `publish` is false (intermediate multi-rate substep before thermal runs), heat
     /// exchanges are accumulated in time and published once on the final substep (`publish == true`).
-    fn update(&mut self, sim: &mut crate::chrono::Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>, steady: bool, publish: bool) -> Result<(), String> {
+    fn update(
+        &mut self,
+        sim: &mut crate::chrono::Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        t: f64,
+        dt: Option<f64>,
+        steady: bool,
+        publish: bool,
+    ) -> Result<(), String> {
         for l in self.loops.iter_mut() {
             // What the thermal network took from each node since the last settlement, against what the
             // refrigerant received. Guarded on `dt_th > 0` so intermediate refrigerant substeps never
@@ -755,13 +867,19 @@ impl RefRt {
             let cmd = if held { 0.0 } else { l.command(shaft_rpm, t, steady) };
             l.n_eff = match dt {
                 // start-up lag on acceleration only: a stop is immediate
-                Some(h) if l.tau > 0.0 && l.drive != Drive::Shaft && cmd > l.n_eff && cmd > 0.0 => l.n_eff + (cmd - l.n_eff) * (1.0 - (-h / l.tau).exp()),
+                Some(h) if l.tau > 0.0 && l.drive != Drive::Shaft && cmd > l.n_eff && cmd > 0.0 => {
+                    l.n_eff + (cmd - l.n_eff) * (1.0 - (-h / l.tau).exp())
+                }
                 _ => cmd,
             };
             l.lp.comp.n = l.n_eff;
             let live = l.dynamic.is_some();
             // quasi-steady: a shaft-driven compressor spinning up between SPIN_LO and SPIN_HI pumps with a smooth ramp
-            let ramp = if l.drive == Drive::Shaft && !live { smoothstep((l.n_eff - SPIN_LO) / (SPIN_HI - SPIN_LO)) } else { f64::from(l.n_eff > 1.0) };
+            let ramp = if l.drive == Drive::Shaft && !live {
+                smoothstep((l.n_eff - SPIN_LO) / (SPIN_HI - SPIN_LO))
+            } else {
+                f64::from(l.n_eff > 1.0)
+            };
             let mut run = ramp > 0.0;
             if let Some(d) = l.dynamic.as_mut() {
                 match dt {
@@ -775,7 +893,8 @@ impl RefRt {
                 if !steady && let Some(reason) = l.lp.out_of_envelope() {
                     self.n_warn += 1;
                     if self.warnings.len() < 5 {
-                        self.warnings.push(format!("{}: compressor tripped at t = {t:.3} s ({reason})", l.lp.comp.comp));
+                        self.warnings
+                            .push(format!("{}: compressor tripped at t = {t:.3} s ({reason})", l.lp.comp.comp));
                     }
                     l.lp.idle();
                     l.lp.started = false;
@@ -791,7 +910,9 @@ impl RefRt {
                     // (p_high -> p_low, where shaft work vanishes and COP diverges): trip the compressor off
                     // for this step so energy balances close identically across the thermal coupling.
                     let no_lift = !steady && l.lp.p_high < 1.01 * l.lp.p_low;
-                    let trip = !steady && (no_lift || (bad_solve && (l.lp.energy_imbalance() > 0.02 || l.lp.p_high < 1.05 * l.lp.p_low)));
+                    let trip = !steady
+                        && (no_lift
+                            || (bad_solve && (l.lp.energy_imbalance() > 0.02 || l.lp.p_high < 1.05 * l.lp.p_low)));
                     if bad_solve || no_lift {
                         self.n_warn += 1;
                         if self.warnings.len() < 5 {
@@ -930,13 +1051,26 @@ impl RefRt {
     }
 
     /// One study step from `t0` (before the thermal network and Chrono advance).
-    pub fn step(&mut self, sim: &mut crate::chrono::Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64) -> Result<(), String> {
+    pub fn step(
+        &mut self,
+        sim: &mut crate::chrono::Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
         self.step_publish(sim, thermal, t0, dt, true)
     }
 
     /// Advances the refrigerant loops over a substep `dt` from `t0`, publishing accumulated thermal
     /// exchanges and debt settlement to the thermal network only when `publish` is true.
-    pub fn step_publish(&mut self, sim: &mut crate::chrono::Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
+    pub fn step_publish(
+        &mut self,
+        sim: &mut crate::chrono::Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+        publish: bool,
+    ) -> Result<(), String> {
         self.update(sim, thermal, t0 + dt, Some(dt), false, publish)?;
         self.outputs();
         Ok(())
@@ -944,19 +1078,28 @@ impl RefRt {
 
     /// Static study: the steady running state of every loop together with the steady state of the
     /// thermal network (fixed-point iteration).
-    pub fn steady(&mut self, sim: &mut crate::chrono::Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>) -> Result<(), String> {
+    pub fn steady(
+        &mut self,
+        sim: &mut crate::chrono::Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+    ) -> Result<(), String> {
         let mut last: Vec<f64> = vec![];
         let (mut converged, mut dev) = (true, 0.0);
         for _ in 0..200 {
             self.update(sim, thermal.as_deref_mut(), 0.0, None, true, true)?;
             let Some(th) = thermal.as_deref_mut() else { break };
             th.steady()?;
-            let now: Vec<f64> = self.loops.iter().flat_map(|l| l.lp.hxs.iter().filter_map(|h| h.ext.map(|i| th.ext_temp(i)))).collect();
+            let now: Vec<f64> =
+                self.loops.iter().flat_map(|l| l.lp.hxs.iter().filter_map(|h| h.ext.map(|i| th.ext_temp(i)))).collect();
             if now.is_empty() {
                 converged = true;
                 break;
             }
-            dev = now.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
+            dev = now
+                .iter()
+                .zip(&last)
+                .map(|(a, b)| (a - b).abs())
+                .fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
             last = now;
             converged = dev < 1e-5;
             if converged {
@@ -971,7 +1114,12 @@ impl RefRt {
         self.outputs();
         for l in &self.loops {
             if l.lp.running() && l.lp.residual > 1e-3 {
-                return Err(format!("{}: the refrigerant cycle did not converge (residual {:.2e}{}); check the heat exchanger sizes, the secondary temperatures and the closures", l.lp.comp.comp, l.lp.residual, l.lp.hint()));
+                return Err(format!(
+                    "{}: the refrigerant cycle did not converge (residual {:.2e}{}); check the heat exchanger sizes, the secondary temperatures and the closures",
+                    l.lp.comp.comp,
+                    l.lp.residual,
+                    l.lp.hint()
+                ));
             }
         }
         Ok(())
@@ -979,12 +1127,18 @@ impl RefRt {
 
     fn labels(&self) -> Vec<(String, String, String)> {
         let mut v = vec![];
-        let lab = |v: &mut Vec<(String, String, String)>, c: &str, n: &str, u: &str| v.push((c.to_string(), n.to_string(), u.to_string()));
+        let lab = |v: &mut Vec<(String, String, String)>, c: &str, n: &str, u: &str| {
+            v.push((c.to_string(), n.to_string(), u.to_string()))
+        };
         for l in &self.loops {
             let c = &l.lp.comp.comp;
             // a shaft-driven compressor knows no electrical input: its COP is per shaft power
             let p_in = if l.drive == Drive::Shaft { "power input (shaft)" } else { "electrical power" };
-            let t_cond = if matches!(l.lp.valve.mode, VMode::HighP(_)) { "condensing temperature (T_c when transcritical)" } else { "condensing temperature" };
+            let t_cond = if matches!(l.lp.valve.mode, VMode::HighP(_)) {
+                "condensing temperature (T_c when transcritical)"
+            } else {
+                "condensing temperature"
+            };
             for (n, u) in [
                 ("speed", "rpm"),
                 ("running", "-"),
@@ -1026,7 +1180,14 @@ impl RefRt {
                 }
             }
             let c = &l.lp.valve.comp;
-            for (n, u) in [("mass flow", "kg/s"), ("inlet temperature", "K"), ("inlet subcooling", "K"), ("outlet quality", "-"), ("flow area C_d·A", "mm²"), ("high-pressure setpoint", "Pa")] {
+            for (n, u) in [
+                ("mass flow", "kg/s"),
+                ("inlet temperature", "K"),
+                ("inlet subcooling", "K"),
+                ("outlet quality", "-"),
+                ("flow area C_d·A", "mm²"),
+                ("high-pressure setpoint", "Pa"),
+            ] {
                 if n == "high-pressure setpoint" && !matches!(l.lp.valve.mode, VMode::HighP(_)) {
                     continue;
                 }
@@ -1134,7 +1295,16 @@ impl RefRt {
                 o.extend([
                     if hx.evap { hx.q } else { -hx.q },
                     t_out,
-                    st.map(|s| if s.sub { s.quality() } else if s.x > 1.0 { 1.0 } else { 0.0 }).unwrap_or(0.0),
+                    st.map(|s| {
+                        if s.sub {
+                            s.quality()
+                        } else if s.x > 1.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0),
                     margin,
                     tsat,
                     hx.t_sec,
@@ -1219,7 +1389,9 @@ impl RefRt {
         };
         for l in &self.loops {
             let c = l.lp.comp.comp.clone();
-            let mut m = |n: &str, v: f64, u: &str| out.push((c.clone(), n.to_string(), if v.is_finite() { v } else { 0.0 }, u.to_string()));
+            let mut m = |n: &str, v: f64, u: &str| {
+                out.push((c.clone(), n.to_string(), if v.is_finite() { v } else { 0.0 }, u.to_string()))
+            };
             if l.t_total > 0.0 {
                 m("mean COP cooling", safe_cop(l.e_cool, l.e_in), "-");
                 m("mean COP heating", safe_cop(l.e_heat, l.e_in), "-");
@@ -1260,11 +1432,38 @@ impl RefRt {
             dt.extend(dome.iter().rev().skip(1).map(|d| d.4));
             let states: Vec<_> = l.diagram.iter().map(|(p, h)| f.state(*p, *h)).collect();
             let mut push = |name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool| {
-                res.curves.push(Curve { comp: c.clone(), name: name.into(), x_name: xn.into(), x_unit: xu.into(), unit: u.into(), x, y, log_x: false, log_y, domain: CurveDomain::Refrig });
+                res.curves.push(Curve {
+                    comp: c.clone(),
+                    name: name.into(),
+                    x_name: xn.into(),
+                    x_unit: xu.into(),
+                    unit: u.into(),
+                    x,
+                    y,
+                    log_x: false,
+                    log_y,
+                    domain: CurveDomain::Refrig,
+                });
             };
-            push("p–h cycle", "specific enthalpy", "kJ/kg", "Pa", l.diagram.iter().map(|d| d.1 / 1e3).collect(), l.diagram.iter().map(|d| d.0).collect(), true);
+            push(
+                "p–h cycle",
+                "specific enthalpy",
+                "kJ/kg",
+                "Pa",
+                l.diagram.iter().map(|d| d.1 / 1e3).collect(),
+                l.diagram.iter().map(|d| d.0).collect(),
+                true,
+            );
             push("p–h saturation dome", "specific enthalpy", "kJ/kg", "Pa", dh, dp, true);
-            push("T–s cycle", "specific entropy", "kJ/(kg·K)", "K", states.iter().map(|s| s.s / 1e3).collect(), states.iter().map(|s| s.t).collect(), false);
+            push(
+                "T–s cycle",
+                "specific entropy",
+                "kJ/(kg·K)",
+                "K",
+                states.iter().map(|s| s.s / 1e3).collect(),
+                states.iter().map(|s| s.t).collect(),
+                false,
+            );
             push("T–s saturation dome", "specific entropy", "kJ/(kg·K)", "K", ds, dt, false);
         }
     }
@@ -1273,7 +1472,10 @@ impl RefRt {
         let mut s = format!("refrigerant cycles: {} loop(s), {} cycle solve(s)", self.loops.len(), self.solves);
         for l in &self.loops {
             if let Some(d) = &l.dynamic {
-                s += &format!("\n  {}: dynamic loop, {} internal time steps, charge {:.5} kg", l.lp.comp.comp, d.substeps, d.charge);
+                s += &format!(
+                    "\n  {}: dynamic loop, {} internal time steps, charge {:.5} kg",
+                    l.lp.comp.comp, d.substeps, d.charge
+                );
             }
         }
         for l in &self.loops {
@@ -1289,12 +1491,20 @@ impl RefRt {
                 qc,
                 qh,
                 pin,
-                if pin.is_finite() && pin > 1e-9 && qc.is_finite() && qh.is_finite() { format!(", COP {:.2} (heating {:.2})", (qc / pin).max(0.0), (qh / pin).max(0.0)) } else { String::new() }
+                if pin.is_finite() && pin > 1e-9 && qc.is_finite() && qh.is_finite() {
+                    format!(", COP {:.2} (heating {:.2})", (qc / pin).max(0.0), (qh / pin).max(0.0))
+                } else {
+                    String::new()
+                }
             );
         }
         for l in &self.loops {
             if l.dynamic.as_ref().is_some_and(|d| d.floored) {
-                s += &format!("\n  warning: {}: the suction pressure came down to {:.2} bar, the lowest of the property table; the compressor flow was reduced there (check the expansion valve, charge and evaporator size)", l.lp.comp.comp, l.lp.fluid.p_min / 1e5);
+                s += &format!(
+                    "\n  warning: {}: the suction pressure came down to {:.2} bar, the lowest of the property table; the compressor flow was reduced there (check the expansion valve, charge and evaporator size)",
+                    l.lp.comp.comp,
+                    l.lp.fluid.p_min / 1e5
+                );
             }
         }
         for w in &self.warnings {
@@ -1326,8 +1536,16 @@ impl LoopRt {
 impl crate::assemble::Built {
     /// Advances the refrigerant loops over a study step (after the CFD domains, before the thermal network and Chrono).
     pub(crate) fn refrig_step_publish(&mut self, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
-        if let Some(r) = self.refrig.as_mut() {
-            r.step_publish(&mut self.sim, self.thermal.as_mut(), t0, dt, publish)?;
+        if let Some(mut r) = self.domains.take_typed::<RefRt>() {
+            let res = r.step_publish(
+                &mut self.sim,
+                self.domains.get_mut_typed::<crate::thermal_net::Runtime>(),
+                t0,
+                dt,
+                publish,
+            );
+            self.domains.put_typed(r);
+            res?;
         }
         Ok(())
     }

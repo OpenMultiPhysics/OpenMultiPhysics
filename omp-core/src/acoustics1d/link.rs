@@ -24,15 +24,19 @@
 //! fluid-loaded and in vacuo (one-way), as spectra ([`fluid_loaded_analysis`]).
 
 use super::rayleigh::{self as ry, Faces, Quad};
-use super::tmm::{EndKind, Element, Gas, Loss, Muffler, Section, Source};
+use super::tmm::{Element, EndKind, Gas, Loss, Muffler, Section, Source};
 use super::{
-    is_duct, is_rayleigh, END_ANECHOIC, END_CLOSED, END_FLANGED, END_IMPEDANCE, END_RELEASE, END_UNFLANGED, FACES_FACING, LOSS_KIRCHHOFF, LOSS_LNS, LOSS_NONE, RAD_FE, RAD_PISTON, SHAPE_RECT, SHAPE_SLIT,
-    SRC_IMPEDANCE, SRC_PRESSURE, SRC_VELOCITY, STUB_OPEN,
+    DuctChamberParams, DuctEndParams, DuctHelmholtzParams, DuctPerforatedParams, DuctPipeParams, DuctSourceParams,
+    DuctStubParams, DuctTransitionParams, END_ANECHOIC, END_CLOSED, END_FLANGED, END_IMPEDANCE, END_RELEASE,
+    END_UNFLANGED, FACES_FACING, LOSS_KIRCHHOFF, LOSS_LNS, LOSS_NONE, RAD_FE, RAD_PISTON, RaylRadiatorParams,
+    SHAPE_RECT, SHAPE_SLIT, SRC_IMPEDANCE, SRC_PRESSURE, SRC_VELOCITY, STUB_OPEN, is_duct, is_rayleigh,
 };
-use crate::assemble::P;
+use crate::exec::STOPPED;
+use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind, Value};
-use crate::run::{CaseResult, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::params::P;
+use crate::result::{Curve, CurveDomain};
+use crate::run::CaseResult;
 use crate::wbm_link::Spectrum;
 use num_complex::Complex64 as C;
 use rayon::prelude::*;
@@ -92,12 +96,19 @@ pub fn chains(p: &Project) -> Result<Vec<Chain>, String> {
                 break;
             }
             if peers.len() > 1 {
-                return Err(format!("{}: the 'out' interface is wired to more than one element: a duct chain is a single path (put branches in as side-branch elements)", name_of(p, cur)));
+                return Err(format!(
+                    "{}: the 'out' interface is wired to more than one element: a duct chain is a single path (put branches in as side-branch elements)",
+                    name_of(p, cur)
+                ));
             }
             let (id, iface) = peers[0].clone();
             let Some(c) = p.comp(id) else { break };
             if iface != "in" || !is_duct(&c.kind) {
-                return Err(format!("{} → {}: duct elements are wired 'out' to 'in' (found interface '{iface}')", name_of(p, cur), c.name));
+                return Err(format!(
+                    "{} → {}: duct elements are wired 'out' to 'in' (found interface '{iface}')",
+                    name_of(p, cur),
+                    c.name
+                ));
             }
             if c.kind == "duct_end" {
                 chain.end = Some(id);
@@ -114,8 +125,8 @@ pub fn chains(p: &Project) -> Result<Vec<Chain>, String> {
     Ok(out)
 }
 
-fn loss_of(q: &P) -> Loss {
-    match q.choice("losses").as_str() {
+fn loss_from_str(s: &str) -> Loss {
+    match s {
         LOSS_KIRCHHOFF => Loss::Kirchhoff,
         LOSS_LNS => Loss::Lns,
         _ => Loss::None,
@@ -126,46 +137,75 @@ fn loss_of(q: &P) -> Loss {
 pub fn element_of(q: &P) -> Result<Element, String> {
     Ok(match q.comp.kind.as_str() {
         "duct_pipe" => {
-            let sec = match q.choice("shape").as_str() {
-                SHAPE_RECT => Section::Rect { w: q.num("w")?, h: q.num("h")? },
-                SHAPE_SLIT => Section::Slit { w: q.num("w")?, h: q.num("h")? },
-                _ => Section::Circle { d: q.num("d")? },
+            let dp = DuctPipeParams::try_read(q)?;
+            let sec = match dp.shape.as_str() {
+                SHAPE_RECT => Section::Rect { w: dp.w, h: dp.h },
+                SHAPE_SLIT => Section::Slit { w: dp.w, h: dp.h },
+                _ => Section::Circle { d: dp.d },
             };
-            Element::Pipe { sec, len: q.num("len")?, loss: loss_of(q) }
+            Element::Pipe { sec, len: dp.len, loss: loss_from_str(&dp.losses) }
         }
-        "duct_transition" => Element::Transition { d1: q.num("d1")?, d2: q.num("d2")?, len: q.num("len")?, loss: loss_of(q) },
-        "duct_chamber" => Element::Chamber {
-            d_in: q.num("d_in")?,
-            d_c: q.num("d_c")?,
-            d_out: q.num("d_out")?,
-            len: q.num("len")?,
-            ext_in: q.num("ext_in")?,
-            ext_out: q.num("ext_out")?,
-            loss: loss_of(q),
-        },
-        "duct_helmholtz" => Element::Helmholtz { neck_d: q.num("neck_d")?, neck_len: q.num("neck_len")?, volume: q.num("volume")?, end_corr: q.num("end_corr")?, visc: q.boolean("visc") },
-        "duct_stub" => Element::Stub { d: q.num("d")?, len: q.num("len")?, end_corr: q.num("end_corr")?, open: q.choice("end") == STUB_OPEN, loss: loss_of(q) },
-        "duct_perforated" => Element::Perforated {
-            d_in: q.num("d_in")?,
-            d_out: q.num("d_out")?,
-            len: q.num("len")?,
-            hole_d: q.num("hole_d")?,
-            wall_t: q.num("wall_t")?,
-            porosity: q.num("porosity")?,
-            zeta: if q.boolean("custom_zeta") { Some(C::new(q.num("zeta_re")?, q.num("zeta_im")?)) } else { None },
-        },
+        "duct_transition" => {
+            let dp = DuctTransitionParams::try_read(q)?;
+            Element::Transition { d1: dp.d1, d2: dp.d2, len: dp.len, loss: loss_from_str(&dp.losses) }
+        }
+        "duct_chamber" => {
+            let dp = DuctChamberParams::try_read(q)?;
+            Element::Chamber {
+                d_in: dp.d_in,
+                d_c: dp.d_c,
+                d_out: dp.d_out,
+                len: dp.len,
+                ext_in: dp.ext_in,
+                ext_out: dp.ext_out,
+                loss: loss_from_str(&dp.losses),
+            }
+        }
+        "duct_helmholtz" => {
+            let dp = DuctHelmholtzParams::try_read(q)?;
+            Element::Helmholtz {
+                neck_d: dp.neck_d,
+                neck_len: dp.neck_len,
+                volume: dp.volume,
+                end_corr: dp.end_corr,
+                visc: dp.visc,
+            }
+        }
+        "duct_stub" => {
+            let dp = DuctStubParams::try_read(q)?;
+            Element::Stub {
+                d: dp.d,
+                len: dp.len,
+                end_corr: dp.end_corr,
+                open: dp.end == STUB_OPEN,
+                loss: loss_from_str(&dp.losses),
+            }
+        }
+        "duct_perforated" => {
+            let dp = DuctPerforatedParams::try_read(q)?;
+            Element::Perforated {
+                d_in: dp.d_in,
+                d_out: dp.d_out,
+                len: dp.len,
+                hole_d: dp.hole_d,
+                wall_t: dp.wall_t,
+                porosity: dp.porosity,
+                zeta: if dp.custom_zeta { Some(C::new(dp.zeta_re, dp.zeta_im)) } else { None },
+            }
+        }
         k => return Err(format!("'{k}' is not a duct element")),
     })
 }
 
 fn end_kind(q: &P) -> Result<EndKind, String> {
-    Ok(match q.choice("end").as_str() {
+    let ep = DuctEndParams::try_read(q)?;
+    Ok(match ep.end.as_str() {
         END_ANECHOIC => EndKind::Anechoic,
         END_FLANGED => EndKind::Flanged,
         END_UNFLANGED => EndKind::Unflanged,
         END_CLOSED => EndKind::Closed,
         END_RELEASE => EndKind::PressureRelease,
-        END_IMPEDANCE => EndKind::Impedance(C::new(q.num("zeta_re")?, q.num("zeta_im")?)),
+        END_IMPEDANCE => EndKind::Impedance(C::new(ep.zeta_re, ep.zeta_im)),
         other => return Err(format!("unknown termination '{other}'")),
     })
 }
@@ -174,14 +214,15 @@ fn end_kind(q: &P) -> Result<EndKind, String> {
 pub fn build_muffler(p: &Project, case: usize, ch: &Chain) -> Result<Muffler, String> {
     let src = p.comp(ch.source).ok_or("the duct source is missing")?;
     let q = P { comp: src, project: p, case };
-    let (t, p0) = (q.num("T")?, q.num("p0")?);
+    let sp = DuctSourceParams::try_read(&q)?;
+    let (t, p0) = (sp.temp, sp.p0);
     if !(t.is_finite() && t > 0.0 && p0.is_finite() && p0 > 0.0) {
         return Err(format!("{}: the temperature and the pressure must be positive", src.name));
     }
-    let source = match q.choice("source").as_str() {
+    let source = match sp.source.as_str() {
         SRC_PRESSURE => Source::ConstantPressure,
         SRC_VELOCITY => Source::ConstantVelocity,
-        SRC_IMPEDANCE => Source::Impedance(C::new(q.num("zs_re")?, q.num("zs_im")?)),
+        SRC_IMPEDANCE => Source::Impedance(C::new(sp.zs_re, sp.zs_im)),
         _ => Source::Anechoic,
     };
     let mut elems = vec![];
@@ -193,12 +234,19 @@ pub fn build_muffler(p: &Project, case: usize, ch: &Chain) -> Result<Muffler, St
         Some(c) => end_kind(&P { comp: c, project: p, case }).map_err(|e| format!("{}: {e}", c.name))?,
         None => EndKind::Anechoic,
     };
-    Ok(Muffler { gas: Gas::air(t, p0), mach_in: q.num("mach")?, elems, source, end })
+    Ok(Muffler { gas: Gas::air(t, p0), mach_in: sp.mach, elems, source, end })
 }
 
 // ------------------------------------------------------------------------------------------ duct study
 
-fn run_chain(project: &Project, case: usize, ch: &Chain, res: &mut CaseResult, cancel: &AtomicBool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+fn run_chain(
+    project: &Project,
+    case: usize,
+    ch: &Chain,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    say: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let st = &project.study;
     let name = name_of(project, ch.source);
     let m = build_muffler(project, case, ch).map_err(|e| format!("{name}: {e}"))?;
@@ -215,7 +263,7 @@ fn run_chain(project: &Project, case: usize, ch: &Chain, res: &mut CaseResult, c
     let (mut tl, mut il, mut nr, mut zin) = (vec![], vec![], vec![], vec![]);
     for f in &freqs {
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.to_string());
+            return Err(STOPPED.to_string());
         }
         let r = m.response(*f).map_err(|e| format!("{name}: {e} (at {} Hz)", crate::model::fmt_num(*f)))?;
         tl.push(r.tl);
@@ -224,14 +272,26 @@ fn run_chain(project: &Project, case: usize, ch: &Chain, res: &mut CaseResult, c
         zin.push(r.z_in.norm());
     }
     let mut push = |what: &str, unit: &str, y: Vec<f64>, log_y: bool| {
-        res.curves.push(Curve { comp: name.clone(), name: what.into(), x_name: "frequency".into(), x_unit: "Hz".into(), unit: unit.into(), x: freqs.clone(), y, log_x: st.freq_log, log_y, domain: CurveDomain::Other })
+        res.curves.push(Curve {
+            comp: name.clone(),
+            name: what.into(),
+            x_name: "frequency".into(),
+            x_unit: "Hz".into(),
+            unit: unit.into(),
+            x: freqs.clone(),
+            y,
+            log_x: st.freq_log,
+            log_y,
+            domain: CurveDomain::Other,
+        })
     };
     push("transmission loss", "dB", tl.clone(), false);
     push("insertion loss", "dB", il.clone(), false);
     push("noise reduction", "dB", nr, false);
     push("input impedance", "Pa·s/m³", zin, true);
     let n = tl.len().max(1) as f64;
-    let (i_max, tl_max) = tl.iter().copied().enumerate().fold((0, f64::NEG_INFINITY), |a, (i, v)| if v > a.1 { (i, v) } else { a });
+    let (i_max, tl_max) =
+        tl.iter().copied().enumerate().fold((0, f64::NEG_INFINITY), |a, (i, v)| if v > a.1 { (i, v) } else { a });
     let mut metric = |what: &str, v: f64, unit: &str| res.metrics.push((name.clone(), what.into(), v, unit.into()));
     metric("mean transmission loss", tl.iter().sum::<f64>() / n, "dB");
     metric("peak transmission loss", tl_max, "dB");
@@ -275,12 +335,25 @@ fn spl(p_amp: f64) -> f64 {
 }
 
 /// Spectra of a Rayleigh analysis; `piston` = (radius, velocity amplitude) adds the closed forms.
-#[allow(clippy::too_many_arguments)]
-fn spectra(comp: &str, freqs: &[f64], pts: &[Point], obs: &[[f64; 3]], piston: Option<(f64, f64)>, rho: f64, c: f64) -> Vec<Spectrum> {
+fn spectra(
+    comp: &str,
+    freqs: &[f64],
+    pts: &[Point],
+    obs: &[[f64; 3]],
+    piston: Option<(f64, f64)>,
+    rho: f64,
+    c: f64,
+) -> Vec<Spectrum> {
     let mut out = vec![];
-    let mut add = |name: String, unit: &str, data: Vec<f64>| out.push(Spectrum { comp: comp.into(), name, unit: unit.into(), freq: freqs.to_vec(), data });
+    let mut add = |name: String, unit: &str, data: Vec<f64>| {
+        out.push(Spectrum { comp: comp.into(), name, unit: unit.into(), freq: freqs.to_vec(), data })
+    };
     add("radiated power".into(), "W", pts.iter().map(|p| p.power).collect());
-    add("sound power level".into(), "dB", pts.iter().map(|p| 10.0 * (p.power.max(1.0e-30) / 1.0e-12).log10()).collect());
+    add(
+        "sound power level".into(),
+        "dB",
+        pts.iter().map(|p| 10.0 * (p.power.max(1.0e-30) / 1.0e-12).log10()).collect(),
+    );
     add("radiation efficiency".into(), "-", pts.iter().map(|p| p.sigma).collect());
     add("surface velocity (rms)".into(), "m/s", pts.iter().map(|p| p.vrms).collect());
     for (i, x) in obs.iter().enumerate() {
@@ -291,38 +364,57 @@ fn spectra(comp: &str, freqs: &[f64], pts: &[Point], obs: &[[f64; 3]], piston: O
             && x[1].abs() < 1.0e-9
             && x[2] > 0.0
         {
-            add(format!("on-axis SPL (closed form) at point {}", i + 1), "dB", freqs.iter().map(|f| spl(ry::piston_axis_pressure(rho, c, a, v0, 2.0 * PI * f / c, x[2]).norm())).collect());
+            add(
+                format!("on-axis SPL (closed form) at point {}", i + 1),
+                "dB",
+                freqs
+                    .iter()
+                    .map(|f| spl(ry::piston_axis_pressure(rho, c, a, v0, 2.0 * PI * f / c, x[2]).norm()))
+                    .collect(),
+            );
         }
     }
     if let Some((a, _)) = piston {
-        add("radiation efficiency (closed form)".into(), "-", freqs.iter().map(|f| ry::piston_efficiency(2.0 * PI * f / c, a)).collect());
+        add(
+            "radiation efficiency (closed form)".into(),
+            "-",
+            freqs.iter().map(|f| ry::piston_efficiency(2.0 * PI * f / c, a)).collect(),
+        );
     }
     out
 }
 
 /// Panels and normal velocities of an analytic Rayleigh radiator, and (radius, v0) for a piston.
-fn analytic_surface(q: &P) -> Result<(Vec<ry::Panel>, Vec<C>, Option<(f64, f64)>), String> {
-    let v0 = q.num("v0")?;
-    if q.choice("source") == RAD_PISTON {
-        let a = q.num("radius")?;
-        let (verts, tris) = ry::disc_mesh(a, q.int("rings")?.clamp(1, 200) as usize);
+fn analytic_surface(rp: &RaylRadiatorParams) -> (Vec<ry::Panel>, Vec<C>, Option<(f64, f64)>) {
+    let v0 = rp.v0;
+    if rp.source == RAD_PISTON {
+        let a = rp.radius;
+        let (verts, tris) = ry::disc_mesh(a, rp.rings.clamp(1, 200) as usize);
         let panels = ry::panels(&verts, &tris);
         let vn = vec![C::new(v0, 0.0); panels.len()];
-        Ok((panels, vn, Some((a, v0))))
+        (panels, vn, Some((a, v0)))
     } else {
-        let (lx, ly) = (q.num("lx")?, q.num("ly")?);
-        let (verts, tris) = ry::plate_mesh(lx, ly, q.int("nx")?.clamp(1, 400) as usize, q.int("ny")?.clamp(1, 400) as usize);
+        let (lx, ly) = (rp.lx, rp.ly);
+        let (verts, tris) = ry::plate_mesh(lx, ly, rp.nx.clamp(1, 400) as usize, rp.ny.clamp(1, 400) as usize);
         let panels = ry::panels(&verts, &tris);
-        let vn = ry::plate_mode_velocity(&panels, lx, ly, q.int("m")?.max(1) as usize, q.int("n")?.max(1) as usize, v0);
-        Ok((panels, vn, None))
+        let vn = ry::plate_mode_velocity(&panels, lx, ly, rp.m.max(1) as usize, rp.n.max(1) as usize, v0);
+        (panels, vn, None)
     }
 }
 
-fn run_rayleigh(project: &Project, case: usize, c: &Component, res: &mut CaseResult, cancel: &AtomicBool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+fn run_rayleigh(
+    project: &Project,
+    case: usize,
+    c: &Component,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    say: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let q = P { comp: c, project, case };
-    let (panels, vn, piston) = analytic_surface(&q).map_err(|e| format!("{}: {e}", c.name))?;
-    let (rho, cs) = (q.num("rho")?, q.num("c")?);
-    let obs = parse_points(&q.text("obs"));
+    let rp = RaylRadiatorParams::try_read(&q).map_err(|e| format!("{}: {e}", c.name))?;
+    let (panels, vn, piston) = analytic_surface(&rp);
+    let (rho, cs) = (rp.rho, rp.c);
+    let obs = parse_points(&rp.obs);
     let freqs = crate::wbm_link::analysis_freqs(project, case, c.id);
     say(format!("{}: Rayleigh integral over {} triangles at {} frequencies", c.name, panels.len(), freqs.len()));
     let pts: Result<Vec<Point>, String> = if freqs.len() >= 4 {
@@ -330,7 +422,7 @@ fn run_rayleigh(project: &Project, case: usize, c: &Component, res: &mut CaseRes
             .par_iter()
             .map(|&f| {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(crate::run::STOPPED.to_string());
+                    return Err(STOPPED.to_string());
                 }
                 Ok(evaluate(&panels, &vn, f, rho, cs, &obs))
             })
@@ -340,7 +432,7 @@ fn run_rayleigh(project: &Project, case: usize, c: &Component, res: &mut CaseRes
             .iter()
             .map(|&f| {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(crate::run::STOPPED.to_string());
+                    return Err(STOPPED.to_string());
                 }
                 Ok(evaluate(&panels, &vn, f, rho, cs, &obs))
             })
@@ -353,16 +445,25 @@ fn run_rayleigh(project: &Project, case: usize, c: &Component, res: &mut CaseRes
 
 /// Rayleigh radiation of the vibration of an FE part: `surf` holds the complex nodal velocities at the analysis
 /// frequencies (a frequency response or the Fourier transform of a transient run, see [`crate::wbm_link::FlexSurface`]).
-pub fn run_flex(project: &Project, case: usize, comp_id: u32, surf: &crate::wbm_link::FlexSurface) -> Result<Vec<Spectrum>, String> {
+pub fn run_flex(
+    project: &Project,
+    case: usize,
+    comp_id: u32,
+    surf: &crate::wbm_link::FlexSurface,
+) -> Result<Vec<Spectrum>, String> {
     let c = project.comp(comp_id).ok_or("the Rayleigh radiator is missing")?;
     let q = P { comp: c, project, case };
-    let faces = if q.choice("faces") == FACES_FACING { Faces::Facing } else { Faces::Turned };
-    let panels = ry::select(ry::panels(&surf.verts, &surf.tris), q.vec3("dir")?, faces, q.num("cos_min")?);
+    let rp = RaylRadiatorParams::try_read(&q)?;
+    let faces = if rp.faces == FACES_FACING { Faces::Facing } else { Faces::Turned };
+    let panels = ry::select(ry::panels(&surf.verts, &surf.tris), rp.dir, faces, rp.cos_min);
     if panels.is_empty() {
-        return Err(format!("{}: no triangle of '{}' faces the baffle normal: check the direction and the smallest normal alignment", c.name, surf.name));
+        return Err(format!(
+            "{}: no triangle of '{}' faces the baffle normal: check the direction and the smallest normal alignment",
+            c.name, surf.name
+        ));
     }
-    let (rho, cs) = (q.num("rho")?, q.num("c")?);
-    let obs = parse_points(&q.text("obs"));
+    let (rho, cs) = (rp.rho, rp.c);
+    let obs = parse_points(&rp.obs);
     let pts: Vec<Point> = if surf.freqs.len() >= 4 {
         surf.freqs
             .par_iter()
@@ -408,9 +509,10 @@ pub struct FluidLoadCfg {
 
 impl FluidLoadCfg {
     pub fn from_component(q: &P) -> Result<FluidLoadCfg, String> {
-        let (f0, f1) = (q.num("f_min")?.max(1e-3), q.num("f_max")?);
-        let n = (q.int("n_freq")?.max(1) as usize).min(400);
-        let log = q.choice("spacing") == "Logarithmic";
+        let rp = RaylRadiatorParams::try_read(q)?;
+        let (f0, f1) = (rp.f_min.max(1e-3), rp.f_max);
+        let n = (rp.n_freq.max(1) as usize).min(400);
+        let log = rp.spacing == "Logarithmic";
         let freqs = (0..n)
             .map(|i| {
                 let s = if n == 1 { 0.0 } else { i as f64 / (n - 1) as f64 };
@@ -419,19 +521,19 @@ impl FluidLoadCfg {
             .collect();
         Ok(FluidLoadCfg {
             name: q.comp.name.clone(),
-            dir: q.vec3("dir")?,
-            faces: if q.choice("faces") == FACES_FACING { Faces::Facing } else { Faces::Turned },
-            cos_min: q.num("cos_min")?,
-            rho: q.num("rho")?,
-            c: q.num("c")?,
-            obs: parse_points(&q.text("obs")),
-            eta: q.num("eta").unwrap_or(0.01),
-            f_rigid: q.num("f_rigid").unwrap_or(0.1),
-            force: q.num("force").unwrap_or(1.0),
-            force_point: q.vec3("force_point").unwrap_or([0.0; 3]),
-            force_dir: q.vec3("force_dir").unwrap_or([0.0, 0.0, 1.0]),
+            dir: rp.dir,
+            faces: if rp.faces == FACES_FACING { Faces::Facing } else { Faces::Turned },
+            cos_min: rp.cos_min,
+            rho: rp.rho,
+            c: rp.c,
+            obs: parse_points(&rp.obs),
+            eta: rp.eta,
+            f_rigid: rp.f_rigid,
+            force: rp.force,
+            force_point: rp.force_point,
+            force_dir: rp.force_dir,
             freqs,
-            n_wet: q.int("n_wet").unwrap_or(4).clamp(0, 20) as usize,
+            n_wet: rp.n_wet.clamp(0, 20) as usize,
         })
     }
 }
@@ -453,44 +555,72 @@ pub struct FluidLoadOutput {
 /// Two-way coupled Rayleigh radiation of the modal surface `ms`: wet natural frequencies (added mass of the
 /// modal radiation impedance, iterated to the wet frequency; radiation damping not included in the frequency)
 /// and the response to a point force with and without fluid loading.
-pub fn fluid_loaded_analysis(cfg: &FluidLoadCfg, ms: &crate::wbm_link::ModalSurface, cancel: &AtomicBool, say: &mut dyn FnMut(String)) -> Result<FluidLoadOutput, String> {
+pub fn fluid_loaded_analysis(
+    cfg: &FluidLoadCfg,
+    ms: &crate::wbm_link::ModalSurface,
+    cancel: &AtomicBool,
+    say: &mut dyn FnMut(String),
+) -> Result<FluidLoadOutput, String> {
     let name = &cfg.name;
     if !(cfg.rho > 0.0 && cfg.c > 0.0) {
         return Err(format!("{name}: the fluid density and the speed of sound must be positive"));
     }
     let nm = ms.freqs.len().min(ms.mass.len()).min(ms.shapes.len());
-    let used: Vec<usize> = (0..nm).filter(|&i| ms.freqs[i] > cfg.f_rigid.max(0.0) && ms.mass[i] > 0.0 && ms.shapes[i].len() == ms.verts.len()).collect();
+    let used: Vec<usize> = (0..nm)
+        .filter(|&i| ms.freqs[i] > cfg.f_rigid.max(0.0) && ms.mass[i] > 0.0 && ms.shapes[i].len() == ms.verts.len())
+        .collect();
     if used.is_empty() {
         return Err(format!("{name}: no elastic in-vacuo mode of '{}' with a positive modal mass", ms.name));
     }
     let panels = ry::select(ry::panels(&ms.verts, &ms.tris), cfg.dir, cfg.faces, cfg.cos_min);
     if panels.is_empty() {
-        return Err(format!("{name}: no triangle of '{}' faces the baffle normal: check the direction and the smallest normal alignment", ms.name));
+        return Err(format!(
+            "{name}: no triangle of '{}' faces the baffle normal: check the direction and the smallest normal alignment",
+            ms.name
+        ));
     }
     let ns = used.len();
     // normal displacement per panel of every mode (mean of the vertex displacements · panel normal)
     let phi: Vec<Vec<f64>> = used
         .iter()
-        .map(|&m| panels.iter().map(|p| p.v.iter().map(|&v| (0..3).map(|k| ms.shapes[m][v][k] * p.n[k]).sum::<f64>()).sum::<f64>() / 3.0).collect())
+        .map(|&m| {
+            panels
+                .iter()
+                .map(|p| {
+                    p.v.iter().map(|&v| (0..3).map(|k| ms.shapes[m][v][k] * p.n[k]).sum::<f64>()).sum::<f64>() / 3.0
+                })
+                .collect()
+        })
         .collect();
     let om: Vec<f64> = used.iter().map(|&i| 2.0 * PI * ms.freqs[i]).collect();
     let mass: Vec<f64> = used.iter().map(|&i| ms.mass[i]).collect();
-    say(format!("{name}: fluid loading of {ns} in-vacuo modes of '{}' over {} radiating triangles", ms.name, panels.len()));
-    let zphi_at = |w: f64| -> Vec<Vec<C>> { ry::modal_impedance(&ry::impedance_matrix(&ms.verts, &panels, w, cfg.rho, cfg.c), &phi) };
+    say(format!(
+        "{name}: fluid loading of {ns} in-vacuo modes of '{}' over {} radiating triangles",
+        ms.name,
+        panels.len()
+    ));
+    let zphi_at = |w: f64| -> Vec<Vec<C>> {
+        ry::modal_impedance(&ry::impedance_matrix(&ms.verts, &panels, w, cfg.rho, cfg.c), &phi)
+    };
     // wet natural frequencies: K q = ω² (M + M_a(ω)) q with M_a = Im(Z^φ)/ω, fixed point on ω per mode
-    let kmat: Vec<Vec<f64>> = (0..ns).map(|i| (0..ns).map(|j| if i == j { mass[i] * om[i] * om[i] } else { 0.0 }).collect()).collect();
+    let kmat: Vec<Vec<f64>> =
+        (0..ns).map(|i| (0..ns).map(|j| if i == j { mass[i] * om[i] * om[i] } else { 0.0 }).collect()).collect();
     let mut out = FluidLoadOutput { n_panels: panels.len(), ..Default::default() };
     let mut sorted_dry = om.clone();
     sorted_dry.sort_by(|a, b| a.total_cmp(b));
     for r in 0..cfg.n_wet.min(ns) {
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.to_string());
+            return Err(STOPPED.to_string());
         }
         let mut w = sorted_dry[r];
         let mut ratio = 0.0;
         for _ in 0..8 {
             let z = zphi_at(w);
-            let mmat: Vec<Vec<f64>> = (0..ns).map(|i| (0..ns).map(|j| 0.5 * (z[i][j].im + z[j][i].im) / w + if i == j { mass[i] } else { 0.0 }).collect()).collect();
+            let mmat: Vec<Vec<f64>> = (0..ns)
+                .map(|i| {
+                    (0..ns).map(|j| 0.5 * (z[i][j].im + z[j][i].im) / w + if i == j { mass[i] } else { 0.0 }).collect()
+                })
+                .collect();
             let (vals, _) = crate::pde::eigen::dense_gen_eig(&kmat, &mmat)?;
             let mut vals = vals;
             vals.sort_by(|a, b| a.total_cmp(b));
@@ -510,25 +640,31 @@ pub fn fluid_loaded_analysis(cfg: &FluidLoadCfg, ms: &crate::wbm_link::ModalSurf
         out.added_mass_ratio.push(ratio);
     }
     // point-force response
-    let (iv, dist) = ms.nearest_vertex(cfg.force_point).ok_or_else(|| format!("{name}: the part has no surface vertex"))?;
+    let (iv, dist) =
+        ms.nearest_vertex(cfg.force_point).ok_or_else(|| format!("{name}: the part has no surface vertex"))?;
     if dist > 0.0 {
-        say(format!("{name}: the force acts on the surface vertex {} m from the given force point", crate::model::fmt_num(dist)));
+        say(format!(
+            "{name}: the force acts on the surface vertex {} m from the given force point",
+            crate::model::fmt_num(dist)
+        ));
     }
     let dl = (cfg.force_dir.iter().map(|v| v * v).sum::<f64>()).sqrt();
     if !(dl > 0.0) {
         return Err(format!("{name}: the force direction must be non-zero"));
     }
-    let drive: Vec<f64> = used.iter().map(|&m| (0..3).map(|k| ms.shapes[m][iv][k] * cfg.force_dir[k] / dl).sum::<f64>()).collect();
+    let drive: Vec<f64> =
+        used.iter().map(|&m| (0..3).map(|k| ms.shapes[m][iv][k] * cfg.force_dir[k] / dl).sum::<f64>()).collect();
     let fvec: Vec<C> = drive.iter().map(|d| C::new(cfg.force * d, 0.0)).collect();
     let nobs = cfg.obs.len();
     let eval_freq = |&f: &f64| -> Result<(f64, f64, f64, f64, f64, f64, Vec<f64>, Vec<f64>), String> {
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.to_string());
+            return Err(STOPPED.to_string());
         }
         let w = 2.0 * PI * f;
         let z = zphi_at(w);
         let q = ry::fluid_loaded_response(&om, &mass, cfg.eta, &z, &fvec, w)?;
-        let q0: Vec<C> = (0..ns).map(|n| fvec[n] / (C::new(om[n] * om[n] - w * w, cfg.eta * om[n] * om[n]) * mass[n])).collect();
+        let q0: Vec<C> =
+            (0..ns).map(|n| fvec[n] / (C::new(om[n] * om[n] - w * w, cfg.eta * om[n] * om[n]) * mass[n])).collect();
         let jw = C::new(0.0, w);
         let rad = |q: &[C]| -> f64 {
             // ½ ω² Re(qᴴ Z^φ q)
@@ -541,7 +677,9 @@ pub fn fluid_loaded_analysis(cfg: &FluidLoadCfg, ms: &crate::wbm_link::ModalSurf
             0.5 * w * w * s.re
         };
         let drive_v = |q: &[C]| -> f64 { (jw * q.iter().zip(&drive).map(|(qi, d)| *qi * *d).sum::<C>()).norm() };
-        let panel_v = |q: &[C]| -> Vec<C> { (0..panels.len()).map(|i| jw * (0..ns).map(|n| q[n] * phi[n][i]).sum::<C>()).collect() };
+        let panel_v = |q: &[C]| -> Vec<C> {
+            (0..panels.len()).map(|i| jw * (0..ns).map(|n| q[n] * phi[n][i]).sum::<C>()).collect()
+        };
         let pw = rad(&q);
         let pin = 0.5 * fvec.iter().zip(&q).map(|(fi, qi)| (*fi * (jw * *qi).conj()).re).sum::<f64>();
         let pst = 0.5 * (0..ns).map(|n| w * cfg.eta * mass[n] * om[n] * om[n] * q[n].norm_sqr()).sum::<f64>();
@@ -582,11 +720,21 @@ pub fn fluid_loaded_analysis(cfg: &FluidLoadCfg, ms: &crate::wbm_link::ModalSurf
             spl_dry[k].push(sd[k]);
         }
     }
-    let mut add = |nm: String, unit: &str, data: Vec<f64>| out.spectra.push(Spectrum { comp: name.clone(), name: nm, unit: unit.into(), freq: cfg.freqs.clone(), data });
+    let mut add = |nm: String, unit: &str, data: Vec<f64>| {
+        out.spectra.push(Spectrum { comp: name.clone(), name: nm, unit: unit.into(), freq: cfg.freqs.clone(), data })
+    };
     add("drive-point velocity (fluid-loaded)".into(), "m/s", v_wet);
     add("drive-point velocity (in vacuo)".into(), "m/s", v_dry);
-    add("sound power level (fluid-loaded)".into(), "dB", w_wet.iter().map(|p| 10.0 * (p.max(1.0e-30) / 1.0e-12).log10()).collect());
-    add("sound power level (in vacuo, one-way)".into(), "dB", w_dry.iter().map(|p| 10.0 * (p.max(1.0e-30) / 1.0e-12).log10()).collect());
+    add(
+        "sound power level (fluid-loaded)".into(),
+        "dB",
+        w_wet.iter().map(|p| 10.0 * (p.max(1.0e-30) / 1.0e-12).log10()).collect(),
+    );
+    add(
+        "sound power level (in vacuo, one-way)".into(),
+        "dB",
+        w_dry.iter().map(|p| 10.0 * (p.max(1.0e-30) / 1.0e-12).log10()).collect(),
+    );
     add("radiated power (fluid-loaded)".into(), "W", w_wet);
     add("radiated power (in vacuo, one-way)".into(), "W", w_dry);
     add("power input (force)".into(), "W", p_in);
@@ -599,7 +747,15 @@ pub fn fluid_loaded_analysis(cfg: &FluidLoadCfg, ms: &crate::wbm_link::ModalSurf
 }
 
 /// Runs a fluid-loaded Rayleigh radiator on the modal surface of its connected part (Modal study).
-pub fn run_fluid_loaded(project: &Project, case: usize, comp_id: u32, ms: &crate::wbm_link::ModalSurface, res: &mut CaseResult, cancel: &AtomicBool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run_fluid_loaded(
+    project: &Project,
+    case: usize,
+    comp_id: u32,
+    ms: &crate::wbm_link::ModalSurface,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    say: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let c = project.comp(comp_id).ok_or("the Rayleigh radiator is missing")?;
     let q = P { comp: c, project, case };
     let cfg = FluidLoadCfg::from_component(&q).map_err(|e| format!("{}: {e}", c.name))?;
@@ -608,13 +764,26 @@ pub fn run_fluid_loaded(project: &Project, case: usize, comp_id: u32, ms: &crate
     let name = &cfg.name;
     let fmt = crate::model::fmt_num;
     for (i, ((d, w), r)) in out.f_dry.iter().zip(&out.f_wet).zip(&out.added_mass_ratio).enumerate() {
-        say(format!("  mode {}: dry {} Hz, wet {} Hz (ratio {:.4}), added mass / modal mass {:.3}", i + 1, fmt(*d), fmt(*w), w / d, r));
+        say(format!(
+            "  mode {}: dry {} Hz, wet {} Hz (ratio {:.4}), added mass / modal mass {:.3}",
+            i + 1,
+            fmt(*d),
+            fmt(*w),
+            w / d,
+            r
+        ));
         res.metrics.push((name.clone(), format!("dry f {}", i + 1), *d, "Hz".into()));
         res.metrics.push((name.clone(), format!("wet f {}", i + 1), *w, "Hz".into()));
         res.metrics.push((name.clone(), format!("added mass ratio {}", i + 1), *r, String::new()));
     }
     res.metrics.push((name.clone(), "power balance error (relative)".into(), out.balance_error, String::new()));
-    say(format!("{name}: fluid-loaded radiation done in {:.2} s ({} triangles, {} frequencies, power balance error {:.1e})", t0.elapsed().as_secs_f64(), out.n_panels, cfg.freqs.len(), out.balance_error));
+    say(format!(
+        "{name}: fluid-loaded radiation done in {:.2} s ({} triangles, {} frequencies, power balance error {:.1e})",
+        t0.elapsed().as_secs_f64(),
+        out.n_panels,
+        cfg.freqs.len(),
+        out.balance_error
+    ));
     res.spectra.extend(out.spectra);
     Ok(())
 }
@@ -623,7 +792,13 @@ pub fn run_fluid_loaded(project: &Project, case: usize, comp_id: u32, ms: &crate
 
 /// Runs all duct chains and analytic Rayleigh radiators of the model (a model that needs no Chrono system, see
 /// [`super::is_standalone`]).
-pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    say: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let cs = chains(project)?;
     if !cs.is_empty() && project.study.kind != StudyKind::Frequency {
         return Err("duct acoustics are analysed in the Steady State (frequency domain) study".into());
@@ -641,8 +816,12 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
 
 /// Model checks of the duct chains and Rayleigh radiators.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
-    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
-    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: false, comp: id, conn: None, msg: m });
+    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: true, comp: id, conn: None, msg: m })
+    };
+    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: false, comp: id, conn: None, msg: m })
+    };
     let ducts: Vec<&Component> = p.components.iter().filter(|c| is_duct(&c.kind)).collect();
     if !ducts.is_empty() {
         if p.study.kind != StudyKind::Frequency {
@@ -663,7 +842,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     used.extend(ch.elems.iter().copied());
                     used.extend(ch.end);
                     if ch.end.is_none() {
-                        warn(out, Some(ch.source), "the chain has no Duct Termination (the last 'out' is open): an anechoic end is assumed".into());
+                        warn(
+                            out,
+                            Some(ch.source),
+                            "the chain has no Duct Termination (the last 'out' is open): an anechoic end is assumed"
+                                .into(),
+                        );
                     }
                     if ch.elems.is_empty() {
                         err(out, Some(ch.source), "no duct element between the source and the termination".into());
@@ -690,11 +874,14 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             Ok((s_in, _)) => {
                                 // volume flow constant along the chain: the Mach number is highest in the narrowest duct
                                 let q_mean = (m.mach_in * s_in).abs();
-                                let s_min = m.elems.iter().flat_map(|e| [e.s_in(), e.s_out()]).flatten().fold(s_in, f64::min);
+                                let s_min =
+                                    m.elems.iter().flat_map(|e| [e.s_in(), e.s_out()]).flatten().fold(s_in, f64::min);
                                 if !m.mach_in.is_finite() || q_mean / s_min >= 0.9 {
                                     err(out, Some(ch.source), "the Mach number of the mean flow must stay below 0.9 in every duct (it is highest in the narrowest one)".into());
                                 }
-                                let lossy = ch.elems.iter().filter_map(|id| p.comp(*id)).any(|c| matches!(c.params.get("losses"), Some(Value::Choice(s)) if s != LOSS_NONE));
+                                let lossy = ch.elems.iter().filter_map(|id| p.comp(*id)).any(
+                                    |c| matches!(c.params.get("losses"), Some(Value::Choice(s)) if s != LOSS_NONE),
+                                );
                                 if lossy && m.mach_in != 0.0 {
                                     warn(out, Some(ch.source), "wall losses together with mean flow use the complex wavenumber in the convected-wave matrix: approximate".into());
                                 }
@@ -704,7 +891,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 for c in &ducts {
                     if !used.contains(&c.id) {
-                        warn(out, Some(c.id), "is not wired into a chain that starts at a Duct Source: it is ignored".into());
+                        warn(
+                            out,
+                            Some(c.id),
+                            "is not wired into a chain that starts at a Duct Source: it is ignored".into(),
+                        );
                     }
                 }
             }
@@ -717,11 +908,19 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             err(out, Some(c.id), "the fluid density and the speed of sound must be positive".into());
         }
         if parse_points(&q.text("obs")).is_empty() {
-            warn(out, Some(c.id), "no valid observation points (x y z; x y z; ...): only the radiated power is computed".into());
+            warn(
+                out,
+                Some(c.id),
+                "no valid observation points (x y z; x y z; ...): only the radiated power is computed".into(),
+            );
         }
         if rayleigh_uses_fe(c) {
             if wired(p, c.id, "body").is_empty() {
-                err(out, Some(c.id), "the 'body' interface must be wired to an FE solid or shell part whose vibration radiates".into());
+                err(
+                    out,
+                    Some(c.id),
+                    "the 'body' interface must be wired to an FE solid or shell part whose vibration radiates".into(),
+                );
             }
             if fluid_loading(c) {
                 if p.study.kind != StudyKind::Modal {
@@ -756,9 +955,23 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             let pos = |k: &str| q.num(k).unwrap_or(0.0) > 0.0;
-            let dims_ok = if q.choice("source") == RAD_PISTON { pos("radius") && q.int("rings").unwrap_or(0) >= 1 } else { pos("lx") && pos("ly") && q.int("nx").unwrap_or(0) >= 1 && q.int("ny").unwrap_or(0) >= 1 && q.int("m").unwrap_or(0) >= 1 && q.int("n").unwrap_or(0) >= 1 };
+            let dims_ok = if q.choice("source") == RAD_PISTON {
+                pos("radius") && q.int("rings").unwrap_or(0) >= 1
+            } else {
+                pos("lx")
+                    && pos("ly")
+                    && q.int("nx").unwrap_or(0) >= 1
+                    && q.int("ny").unwrap_or(0) >= 1
+                    && q.int("m").unwrap_or(0) >= 1
+                    && q.int("n").unwrap_or(0) >= 1
+            };
             if !dims_ok || !pos("v0") {
-                err(out, Some(c.id), "the dimensions, the mesh counts, the mode numbers and the velocity amplitude must be positive".into());
+                err(
+                    out,
+                    Some(c.id),
+                    "the dimensions, the mesh counts, the mode numbers and the velocity amplitude must be positive"
+                        .into(),
+                );
             }
         }
     }

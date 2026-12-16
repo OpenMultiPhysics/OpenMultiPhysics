@@ -79,11 +79,7 @@ pub enum LadderElement {
     /// Falling-edge contact `|N|` (one-scan pulse on 1 -> 0).
     NegEdgeContact { tag: String },
     /// Comparison contact `[lhs <op> rhs]`.
-    Compare {
-        lhs: String,
-        op: CompareOp,
-        rhs: f64,
-    },
+    Compare { lhs: String, op: CompareOp, rhs: f64 },
     /// Parallel OR branch containing one or more series paths.
     Branch { paths: Vec<Vec<LadderElement>> },
     /// Inline IEC 61131-3 function block (`TON`, `TOF`, `TP`, `CTU`, `CTD`, `SafetyRelay`, ...).
@@ -165,10 +161,7 @@ pub fn parse_ascii_ladder(src: &str) -> Result<LadderProgram, String> {
             continue;
         }
         let default_label = format!("Rung {}", rungs.len());
-        let (label, body) = if let Some(rest) = line
-            .strip_prefix("RUNG ")
-            .or_else(|| line.strip_prefix("rung "))
-        {
+        let (label, body) = if let Some(rest) = line.strip_prefix("RUNG ").or_else(|| line.strip_prefix("rung ")) {
             if let Some((lbl, b)) = rest.split_once(':') {
                 (lbl.trim().to_string(), b.trim())
             } else {
@@ -186,17 +179,12 @@ pub fn parse_ascii_ladder(src: &str) -> Result<LadderProgram, String> {
             if let Some(pos) = find_trailing_coil_start(body) {
                 (body[..pos].trim(), body[pos..].trim())
             } else {
-                return Err(format!(
-                    "Ladder line {}: missing '->' or output coil '(tag)'",
-                    line_no + 1
-                ));
+                return Err(format!("Ladder line {}: missing '->' or output coil '(tag)'", line_no + 1));
             }
         };
 
-        let elements = parse_elem_seq(lhs_str)
-            .map_err(|e| format!("Ladder line {}: {e}", line_no + 1))?;
-        let coils = parse_coils(rhs_str)
-            .map_err(|e| format!("Ladder line {}: {e}", line_no + 1))?;
+        let elements = parse_elem_seq(lhs_str).map_err(|e| format!("Ladder line {}: {e}", line_no + 1))?;
+        let coils = parse_coils(rhs_str).map_err(|e| format!("Ladder line {}: {e}", line_no + 1))?;
         rungs.push(LadderRung { label, elements, coils });
     }
     Ok(LadderProgram { name: "Ladder".into(), rungs })
@@ -336,11 +324,7 @@ fn parse_bracket_element(inner: &str) -> Result<LadderElement, String> {
     ] {
         if let Some((lhs, rhs)) = inner.split_once(sym) {
             if let Ok(val) = rhs.trim().parse::<f64>() {
-                return Ok(LadderElement::Compare {
-                    lhs: lhs.trim().to_string(),
-                    op,
-                    rhs: val,
-                });
+                return Ok(LadderElement::Compare { lhs: lhs.trim().to_string(), op, rhs: val });
             }
         }
     }
@@ -360,11 +344,7 @@ fn parse_bracket_element(inner: &str) -> Result<LadderElement, String> {
     // Single `=` comparison `[x = 3]`
     if let Some((lhs, rhs)) = inner.split_once('=') {
         if let Ok(val) = rhs.trim().parse::<f64>() {
-            return Ok(LadderElement::Compare {
-                lhs: lhs.trim().to_string(),
-                op: CompareOp::Eq,
-                rhs: val,
-            });
+            return Ok(LadderElement::Compare { lhs: lhs.trim().to_string(), op: CompareOp::Eq, rhs: val });
         }
     }
     Ok(LadderElement::NoContact { tag: inner.trim().to_string() })
@@ -419,10 +399,7 @@ fn parse_coils(s: &str) -> Result<Vec<LadderCoil>, String> {
                 .split_once("->")
                 .or_else(|| rest.split_once(','))
                 .ok_or_else(|| format!("MOV coil missing '->': '[{inner}]'"))?;
-            coils.push(LadderCoil::Move {
-                value_expr: expr_str.trim().to_string(),
-                tag: tag_str.trim().to_string(),
-            });
+            coils.push(LadderCoil::Move { value_expr: expr_str.trim().to_string(), tag: tag_str.trim().to_string() });
             i = end + 1;
         } else {
             return Err(format!("unexpected character '{}' in ladder coils", c as char));
@@ -450,20 +427,12 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
     let mut edge_counter = 0usize;
 
     for (r_idx, rung) in prog.rungs.iter().enumerate() {
-        let label = if rung.label.trim().is_empty() {
-            format!("Rung {r_idx}")
-        } else {
-            rung.label.clone()
-        };
+        let label = if rung.label.trim().is_empty() { format!("Rung {r_idx}") } else { rung.label.clone() };
         rung_labels.push(label.clone());
 
         let pwr_var = format!("__rung_{r_idx}_pwr");
         if declared_vars.insert(pwr_var.clone()) {
-            var_decls.push(VarDecl {
-                name: pwr_var.clone(),
-                data_type: PlcType::Bool,
-                initial: PlcValue::Bool(false),
-            });
+            var_decls.push(VarDecl { name: pwr_var.clone(), data_type: PlcType::Bool, initial: PlcValue::Bool(false) });
         }
 
         // Start from left power rail = TRUE
@@ -481,11 +450,7 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
         cur_pwr = Expr::Var(pwr_var.clone());
 
         // Emit rung power-flow marker for live Ladder Monitor visualization
-        stmts.push(Stmt::RungMark {
-            index: r_idx,
-            label,
-            power_expr: cur_pwr.clone(),
-        });
+        stmts.push(Stmt::RungMark { index: r_idx, label, power_expr: cur_pwr.clone() });
 
         // Emit output coils
         for coil in &rung.coils {
@@ -503,10 +468,7 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
                     stmts.push(Stmt::If {
                         branches: vec![(
                             cur_pwr.clone(),
-                            vec![Stmt::Assign {
-                                target: tag.clone(),
-                                expr: Expr::Lit(PlcValue::Bool(true)),
-                            }],
+                            vec![Stmt::Assign { target: tag.clone(), expr: Expr::Lit(PlcValue::Bool(true)) }],
                         )],
                         else_body: vec![],
                     });
@@ -515,10 +477,7 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
                     stmts.push(Stmt::If {
                         branches: vec![(
                             cur_pwr.clone(),
-                            vec![Stmt::Assign {
-                                target: tag.clone(),
-                                expr: Expr::Lit(PlcValue::Bool(false)),
-                            }],
+                            vec![Stmt::Assign { target: tag.clone(), expr: Expr::Lit(PlcValue::Bool(false)) }],
                         )],
                         else_body: vec![],
                     });
@@ -526,10 +485,7 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
                 LadderCoil::Move { value_expr, tag } => {
                     let expr = parse_st_expr(value_expr).map_err(|e| e.to_string())?;
                     stmts.push(Stmt::If {
-                        branches: vec![(
-                            cur_pwr.clone(),
-                            vec![Stmt::Assign { target: tag.clone(), expr }],
-                        )],
+                        branches: vec![(cur_pwr.clone(), vec![Stmt::Assign { target: tag.clone(), expr }])],
                         else_body: vec![],
                     });
                 }
@@ -537,10 +493,7 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
         }
     }
 
-    let fb_decls = fb_decls_map
-        .into_iter()
-        .map(|(instance, kind)| FbDecl { instance, kind })
-        .collect();
+    let fb_decls = fb_decls_map.into_iter().map(|(instance, kind)| FbDecl { instance, kind }).collect();
 
     Ok(ProgramIr {
         name: if prog.name.is_empty() { "Ladder".into() } else { prog.name.clone() },
@@ -552,7 +505,6 @@ pub fn compile_ladder_program(prog: &LadderProgram) -> Result<ProgramIr, String>
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_sequence(
     elems: &[LadderElement],
     in_pwr: Expr,
@@ -570,10 +522,7 @@ fn emit_sequence(
                 pwr = and_expr(pwr, tag_or_fb_expr(tag));
             }
             LadderElement::NcContact { tag } => {
-                pwr = and_expr(
-                    pwr,
-                    Expr::Unary { op: UnaryOp::Not, expr: Box::new(tag_or_fb_expr(tag)) },
-                );
+                pwr = and_expr(pwr, Expr::Unary { op: UnaryOp::Not, expr: Box::new(tag_or_fb_expr(tag)) });
             }
             LadderElement::PosEdgeContact { tag } => {
                 let inst = format!("__ld_rtrig_{}", *edge_counter);
@@ -620,24 +569,11 @@ fn emit_sequence(
                             initial: PlcValue::Bool(false),
                         });
                     }
-                    emit_sequence(
-                        path,
-                        pwr.clone(),
-                        &b_var,
-                        stmts,
-                        fb_decls,
-                        var_decls,
-                        declared_vars,
-                        edge_counter,
-                    )?;
+                    emit_sequence(path, pwr.clone(), &b_var, stmts, fb_decls, var_decls, declared_vars, edge_counter)?;
                     let v = Expr::Var(b_var);
                     branch_expr = Some(match branch_expr {
                         None => v,
-                        Some(acc) => Expr::Binary {
-                            op: BinaryOp::Or,
-                            lhs: Box::new(acc),
-                            rhs: Box::new(v),
-                        },
+                        Some(acc) => Expr::Binary { op: BinaryOp::Or, lhs: Box::new(acc), rhs: Box::new(v) },
                     });
                 }
                 if let Some(be) = branch_expr {
@@ -657,19 +593,15 @@ fn emit_sequence(
                         .or_else(|| v_str.strip_prefix("t#"))
                         .or_else(|| v_str.strip_prefix("TIME#"))
                     {
-                        let secs = parse_iec_time_literal(rest)
-                            .ok_or_else(|| format!("invalid time literal '{v_str}'"))?;
+                        let secs =
+                            parse_iec_time_literal(rest).ok_or_else(|| format!("invalid time literal '{v_str}'"))?;
                         Expr::Lit(PlcValue::Real(secs))
                     } else {
                         parse_st_expr(v_str).map_err(|e| e.to_string())?
                     };
                     inputs.push((k.clone(), expr));
                 }
-                stmts.push(Stmt::CallFb {
-                    instance: instance.clone(),
-                    kind: Some(fb_kind.clone()),
-                    inputs,
-                });
+                stmts.push(Stmt::CallFb { instance: instance.clone(), kind: Some(fb_kind.clone()), inputs });
                 pwr = Expr::FbField { instance: instance.clone(), field: out_pin };
             }
         }
@@ -680,10 +612,7 @@ fn emit_sequence(
 
 fn tag_or_fb_expr(tag: &str) -> Expr {
     if let Some((inst, field)) = tag.split_once('.') {
-        Expr::FbField {
-            instance: inst.trim().to_string(),
-            field: field.trim().to_string(),
-        }
+        Expr::FbField { instance: inst.trim().to_string(), field: field.trim().to_string() }
     } else {
         Expr::Var(tag.trim().to_string())
     }

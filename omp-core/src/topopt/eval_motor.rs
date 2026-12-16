@@ -68,20 +68,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::fe::implicit_mesh::{
-    ImplicitMesh2dOpts, SectorBoundarySets, SectorPinSpec, extract_sector_boundary_sets,
-    mesh_implicit_multiregion_2d,
+    ImplicitMesh2dOpts, SectorBoundarySets, SectorPinSpec, extract_sector_boundary_sets, mesh_implicit_multiregion_2d,
 };
 use crate::fe::{ElemShape, Mesh, MeshParams};
-use crate::geom::dfm::{
-    DfmSpec, DfmViolationKind, RadialBridgeSpec, evaluate_dfm_multi_2d, sample_radial_bridge_2d,
-};
-use crate::geom::export_implicit::{
-    Contour2D, extract_contours_2d, extrude_contours_2d_to_mesh,
-};
+use crate::geom::dfm::{DfmSpec, DfmViolationKind, RadialBridgeSpec, evaluate_dfm_multi_2d, sample_radial_bridge_2d};
+use crate::geom::export_implicit::{Contour2D, extract_contours_2d, extrude_contours_2d_to_mesh};
 use crate::geom::implicit::{
-    DomainRole, Implicit2D, ImplicitRegion2D, IpmBarrierMode, IpmMagnetSpec, IpmRotorParams,
-    MmvCapsule2D, MultiRegionImplicit2D, ipm_rotor_cooling_duct_circle,
-    ipm_rotor_engineering_cutouts_2d, ipm_rotor_sector_implicit,
+    DomainRole, Implicit2D, ImplicitRegion2D, IpmBarrierMode, IpmMagnetSpec, IpmRotorParams, MmvCapsule2D,
+    MultiRegionImplicit2D, ipm_rotor_cooling_duct_circle, ipm_rotor_engineering_cutouts_2d, ipm_rotor_sector_implicit,
 };
 use crate::mag::fem2d::{Bc2D, DofMap, Fem2dModel, RegionProp2D, Winding2D};
 use crate::mag::force::arkkio_torque_2d;
@@ -94,16 +88,15 @@ use crate::pde::solid::cyclic::CyclicSymmetry;
 use crate::pde::solid::mat::PlaneKind;
 use crate::studies::drive_cycle::{DriveCycle, DriveCycleResult, VehicleSpec, simulate_drive_cycle};
 use crate::studies::effmap::{
-    DriveLimits, EffMap, EffMapSettings, MachineKind, MappedMachine, MotorDrive, PmsmSpec,
-    compute_map,
+    DriveLimits, EffMap, EffMapSettings, MachineKind, MappedMachine, MotorDrive, PmsmSpec, compute_map,
 };
 use crate::topopt::eval_solid::{
-    MagnetLoadModel, MagnetMaterialSpec, RotorMaterialSpec, RotorStressConfig, RotorStressResult,
-    ShaftBoreBc, SolidSolverOptions, solve_rotor_centrifugal_stress,
+    MagnetLoadModel, MagnetMaterialSpec, RotorMaterialSpec, RotorStressConfig, RotorStressResult, ShaftBoreBc,
+    SolidSolverOptions, solve_rotor_centrifugal_stress,
 };
 use crate::topopt::{
-    ConstraintMargin, ContourPoly, EvalStageSpec, StageOutcome, TopOptAnnotation2D, TopOptPhysics,
-    TopologySnapshot, build_surface_mesh_preview,
+    ConstraintMargin, ContourPoly, EvalStageSpec, StageOutcome, TopOptAnnotation2D, TopOptPhysics, TopologySnapshot,
+    build_surface_mesh_preview,
 };
 
 const RPM: f64 = TAU / 60.0;
@@ -165,8 +158,7 @@ impl HairpinSpec {
     /// 1-pole winding belt effective series turns (`q * z_c / a`), matching [`Winding2D::turns`]
     /// so that 1-pole slot current density equals the physical slot ampere-turns.
     pub fn turns_per_pole_belt(&self, spec: &MotorTopOptSpec) -> f64 {
-        let q_slots_per_pole_phase =
-            (spec.n_slots as f64) / (6.0 * spec.pole_pairs.max(1) as f64);
+        let q_slots_per_pole_phase = (spec.n_slots as f64) / (6.0 * spec.pole_pairs.max(1) as f64);
         q_slots_per_pole_phase * self.conductors_per_slot / self.parallel_paths.max(1.0)
     }
 
@@ -243,11 +235,7 @@ pub enum MotorParamMode {
     MmvVShape { n_layers: usize },
     /// Mode B: parametric buried V-magnets + free-form tensor-product cubic B-spline barrier field
     /// (`IpmBarrierMode::BSplinePocket`).
-    BSplineVShape {
-        nu: usize,
-        nv: usize,
-        theta_margin_rad: f64,
-    },
+    BSplineVShape { nu: usize, nv: usize, theta_margin_rad: f64 },
 }
 
 /// Shaft bore mechanical boundary condition used in Stage 1 centrifugal stress.
@@ -406,12 +394,7 @@ impl MotorTopOptSpec {
             rotor_yield_pa: 420e6,
             sigma_allow_mpa: 280.0,
             bore_bc: BoreBcKind::Fixed,
-            limits: DriveLimits {
-                vdc: 650.0,
-                k_u: 0.95,
-                svpwm: true,
-                i_max: 210.0,
-            },
+            limits: DriveLimits { vdc: 650.0, k_u: 0.95, svpwm: true, i_max: 210.0 },
             speed_max_rpm: 13500.0,
             overspeed_rpm: 14850.0,
             target_peak_torque_nm: 112.0,
@@ -502,12 +485,7 @@ impl MotorTopOptSpec {
             rotor_yield_pa: 420e6,
             sigma_allow_mpa: 280.0,
             bore_bc: BoreBcKind::Fixed,
-            limits: DriveLimits {
-                vdc: 360.0,
-                k_u: 0.95,
-                svpwm: true,
-                i_max: 480.0,
-            },
+            limits: DriveLimits { vdc: 360.0, k_u: 0.95, svpwm: true, i_max: 480.0 },
             speed_max_rpm: 12000.0,
             overspeed_rpm: 13200.0,
             target_peak_torque_nm: 220.0,
@@ -665,11 +643,7 @@ impl MotorTopOptSpec {
                     theta.extend_from_slice(&cap);
                 }
             }
-            MotorParamMode::BSplineVShape {
-                nu,
-                nv,
-                theta_margin_rad,
-            } => {
+            MotorParamMode::BSplineVShape { nu, nv, theta_margin_rad } => {
                 push_mag(&m0, &mut theta);
                 // Reconstruct the exact baseline magnet geometry after clamping `theta[0..5]`
                 // so initial B-spline control points align precisely with both V-magnet tips.
@@ -686,11 +660,8 @@ impl MotorTopOptSpec {
 
                 // Build the exact baseline end-pocket capsules so the initial B-spline level-set
                 // starts with real flux barriers blocking magnet-tip short-circuiting.
-                let cap = self
-                    .baseline_capsule_params
-                    .first()
-                    .copied()
-                    .unwrap_or([0.0004, 0.015, 1.04, 0.0010, 0.012, 1.04]);
+                let cap =
+                    self.baseline_capsule_params.first().copied().unwrap_or([0.0004, 0.015, 1.04, 0.0010, 0.012, 1.04]);
                 let r_cap_in = (hy * cap[2].abs()).max(0.0005);
                 let anchor_in = [
                     c_mag[0] - (hx - 0.15 * r_cap_in).max(0.0) * cu_m,
@@ -727,9 +698,8 @@ impl MotorTopOptSpec {
                 let nv_eff = nv.max(2);
                 let bridge_pad = (self.dfm.blend_k / 3.0).max(0.00025);
                 let r_safe_in = self.r_rotor_in_m + (self.dfm.min_web_m + bridge_pad).max(0.0002);
-                let r_safe_out = (self.r_rotor_out_m
-                    - (self.dfm.min_outer_bridge_m + bridge_pad).max(0.0002))
-                    .max(r_safe_in + 1e-4);
+                let r_safe_out =
+                    (self.r_rotor_out_m - (self.dfm.min_outer_bridge_m + bridge_pad).max(0.0002)).max(r_safe_in + 1e-4);
                 let margin = theta_margin_rad.abs().min(0.4 * hs);
                 let t0 = margin;
                 let t1 = (hs - margin).max(t0 + 1e-4);
@@ -852,11 +822,7 @@ impl MotorTopOptSpec {
                     let r_end_in = (r_anchor_in + s[5]).max(0.002);
                     let th_end_in = th_anchor_in + s[6];
                     let end_in = [r_end_in * th_end_in.cos(), r_end_in * th_end_in.sin()];
-                    capsules.push(MmvCapsule2D {
-                        a: anchor_in,
-                        b: end_in,
-                        radius: r_cap_in,
-                    });
+                    capsules.push(MmvCapsule2D { a: anchor_in, b: end_in, radius: r_cap_in });
 
                     let r_cap_out = (hy * s[10].abs()).max(0.0005);
                     let anchor_out = [
@@ -868,11 +834,7 @@ impl MotorTopOptSpec {
                     let r_end_out = (r_anchor_out + s[8]).max(0.002);
                     let th_end_out = th_anchor_out + s[9];
                     let end_out = [r_end_out * th_end_out.cos(), r_end_out * th_end_out.sin()];
-                    capsules.push(MmvCapsule2D {
-                        a: anchor_out,
-                        b: end_out,
-                        radius: r_cap_out,
-                    });
+                    capsules.push(MmvCapsule2D { a: anchor_out, b: end_out, radius: r_cap_out });
 
                     magnets.push(m);
                 }
@@ -883,18 +845,11 @@ impl MotorTopOptSpec {
                     outer_bridge_min: 0.0002,
                     inner_bridge_min: 0.0002,
                     magnets,
-                    barrier_mode: IpmBarrierMode::MmvCapsules {
-                        capsules,
-                        blend_k: self.dfm.blend_k,
-                    },
+                    barrier_mode: IpmBarrierMode::MmvCapsules { capsules, blend_k: self.dfm.blend_k },
                     full_rotor: false,
                 })
             }
-            MotorParamMode::BSplineVShape {
-                nu,
-                nv,
-                theta_margin_rad,
-            } => {
+            MotorParamMode::BSplineVShape { nu, nv, theta_margin_rad } => {
                 let m = decode_mag(&theta[0..5]);
                 let coeffs = theta[5..].to_vec();
                 Ok(IpmRotorParams {
@@ -904,12 +859,8 @@ impl MotorTopOptSpec {
                     // Add a small blend-fillet/quantization margin (`blend_k / 3`, >= 0.25 mm)
                     // above the hard DFM limits so smooth `BSplinePocket` intersections with the
                     // safe annulus do not clip just below `min_outer_bridge_m` by a few microns.
-                    outer_bridge_min: (self.dfm.min_outer_bridge_m
-                        + (self.dfm.blend_k / 3.0).max(0.00025))
-                        .max(0.0002),
-                    inner_bridge_min: (self.dfm.min_web_m
-                        + (self.dfm.blend_k / 3.0).max(0.00025))
-                        .max(0.0002),
+                    outer_bridge_min: (self.dfm.min_outer_bridge_m + (self.dfm.blend_k / 3.0).max(0.00025)).max(0.0002),
+                    inner_bridge_min: (self.dfm.min_web_m + (self.dfm.blend_k / 3.0).max(0.00025)).max(0.0002),
                     magnets: vec![m],
                     barrier_mode: IpmBarrierMode::BSplinePocket {
                         nu: nu.max(2),
@@ -929,11 +880,7 @@ impl MotorTopOptSpec {
     /// where `params.magnets` defines the non-overlapping magnets inside the upper half-pole
     /// $[0, \pi/(2p)]$ that are mirrored across the pole $d$-axis by `DihedralFold`.
     pub fn closed_form_magnet_mass_kg(&self, params: &IpmRotorParams) -> f64 {
-        let half_pole_area: f64 = params
-            .magnets
-            .iter()
-            .map(|m| m.length.abs() * m.thickness.abs())
-            .sum();
+        let half_pole_area: f64 = params.magnets.iter().map(|m| m.length.abs() * m.thickness.abs()).sum();
         let n_poles = self.n_poles() as f64;
         n_poles * 2.0 * self.stack_length_m * self.pm_rho_kg_m3 * half_pole_area
     }
@@ -989,10 +936,7 @@ pub struct WltcRopEval {
 
 /// Extracts per-interval positive tractive samples `(omega_rad_s, t_req_nm, dt_s, shaft_energy_j)`
 /// matching `crate::studies::drive_cycle::simulate_drive_cycle` road-load mechanics identically.
-fn extract_traction_samples(
-    cycle: &DriveCycle,
-    vehicle: &VehicleSpec,
-) -> Vec<(f64, f64, f64, f64)> {
+fn extract_traction_samples(cycle: &DriveCycle, vehicle: &VehicleSpec) -> Vec<(f64, f64, f64, f64)> {
     let n = cycle.time.len();
     if n < 2 || cycle.speed_ms.len() != n {
         return Vec::new();
@@ -1001,8 +945,7 @@ fn extract_traction_samples(
     let ig = vehicle.gear_ratio.max(1e-6);
     let nm = vehicle.n_motors.max(1e-6);
     let gear_eff = vehicle.gear_eff.max(1e-6);
-    let m_eff =
-        vehicle.mass_kg + vehicle.rotating_mass_kg + nm * vehicle.motor_inertia * ig * ig / (rw * rw);
+    let m_eff = vehicle.mass_kg + vehicle.rotating_mass_kg + nm * vehicle.motor_inertia * ig * ig / (rw * rw);
 
     let mut samples = Vec::with_capacity(n);
     for k in 0..n - 1 {
@@ -1014,25 +957,13 @@ fn extract_traction_samples(
         let v1 = cycle.speed_ms[k + 1];
         let v = 0.5 * (v0 + v1);
         let a = (v1 - v0) / dt;
-        let grade = if cycle.grade.len() == n {
-            0.5 * (cycle.grade[k] + cycle.grade[k + 1])
-        } else {
-            0.0
-        };
+        let grade = if cycle.grade.len() == n { 0.5 * (cycle.grade[k] + cycle.grade[k + 1]) } else { 0.0 };
         let th = grade.atan();
         let (sin_t, cos_t) = (th.sin(), th.cos());
         let standstill = v < 0.01 && a.abs() < 1e-3;
-        let f_roll = if v > 0.01 {
-            vehicle.mass_kg * G_ACCEL * vehicle.c_rr * cos_t
-        } else {
-            0.0
-        };
+        let f_roll = if v > 0.01 { vehicle.mass_kg * G_ACCEL * vehicle.c_rr * cos_t } else { 0.0 };
         let f_aero = 0.5 * vehicle.rho_air * vehicle.cd_a_m2 * v * v;
-        let f_total = if standstill {
-            0.0
-        } else {
-            m_eff * a + f_roll + f_aero + vehicle.mass_kg * G_ACCEL * sin_t
-        };
+        let f_total = if standstill { 0.0 } else { m_eff * a + f_roll + f_aero + vehicle.mass_kg * G_ACCEL * sin_t };
         if !standstill && f_total > 0.0 {
             let omega = v * ig / rw;
             let t_req = f_total * rw / (ig * gear_eff * nm);
@@ -1053,11 +984,7 @@ fn extract_traction_samples(
 /// Each cluster stores exact cumulative shaft energy `E_c` and duration `dt_c` alongside its
 /// duration-weighted centroid `(omega_rad_s, torque_nm)` for midpoint loss integration, matching
 /// the full 1800-s [`simulate_drive_cycle`] within `< 0.1` percentage points for `k >= 20`.
-pub fn compute_wltc_rop_clusters(
-    cycle: &DriveCycle,
-    vehicle: &VehicleSpec,
-    k: usize,
-) -> Vec<WltcRopPoint> {
+pub fn compute_wltc_rop_clusters(cycle: &DriveCycle, vehicle: &VehicleSpec, k: usize) -> Vec<WltcRopPoint> {
     let samples = extract_traction_samples(cycle, vehicle);
     if samples.is_empty() || k == 0 {
         return Vec::new();
@@ -1069,10 +996,7 @@ pub fn compute_wltc_rop_clusters(
     let t_scale = samples.iter().map(|s| s.1).fold(1.0_f64, f64::max);
     let total_e: f64 = samples.iter().map(|s| s.3).sum::<f64>().max(1e-30);
 
-    let norm_pts: Vec<[f64; 2]> = samples
-        .iter()
-        .map(|s| [s.0 / w_scale, s.1 / t_scale])
-        .collect();
+    let norm_pts: Vec<[f64; 2]> = samples.iter().map(|s| [s.0 / w_scale, s.1 / t_scale]).collect();
 
     // Deterministic weighted farthest-point (K-means++ greedy analog) seed selection.
     let mut seed0 = 0usize;
@@ -1210,25 +1134,16 @@ pub fn eval_wltc_rop_from_map(rops: &[WltcRopPoint], map: &EffMap) -> WltcRopEva
         let t_sh = r.torque_nm.min(t_lim);
         if r.torque_nm > t_sh * (1.0 + 1e-9) + 1e-9 {
             limited_s += r.duration_s;
-            unmet_wh +=
-                (r.torque_nm - t_sh) * r.omega_rad_s * r.duration_s * nm * r.gear_eff / 3600.0;
+            unmet_wh += (r.torque_nm - t_sh) * r.omega_rad_s * r.duration_s * nm * r.gear_eff / 3600.0;
         }
-        let frac = if r.torque_nm > 1e-12 {
-            (t_sh / r.torque_nm).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let frac = if r.torque_nm > 1e-12 { (t_sh / r.torque_nm).clamp(0.0, 1.0) } else { 1.0 };
         let loss_w = map.loss_at(r.omega_rad_s, t_sh).unwrap_or(0.0);
         shaft_pos_j += nm * r.energy_j * frac;
         loss_pos_j += nm * loss_w * r.duration_s;
     }
 
     let tot_j = shaft_pos_j + loss_pos_j;
-    let eff_pct = if tot_j > 0.0 {
-        100.0 * shaft_pos_j / tot_j
-    } else {
-        0.0
-    };
+    let eff_pct = if tot_j > 0.0 { 100.0 * shaft_pos_j / tot_j } else { 0.0 };
     WltcRopEval {
         mean_motor_eff_pct: eff_pct,
         shaft_energy_wh: shaft_pos_j / 3600.0,
@@ -1253,23 +1168,12 @@ pub fn eval_wltc_rop_from_drive(rops: &[WltcRopPoint], drive: &MotorDrive) -> Wl
         let t_sh = r.torque_nm.min(tmax);
         if r.torque_nm > t_sh * (1.0 + 1e-9) + 1e-9 {
             limited_s += r.duration_s;
-            unmet_wh +=
-                (r.torque_nm - t_sh) * r.omega_rad_s * r.duration_s * nm * r.gear_eff / 3600.0;
+            unmet_wh += (r.torque_nm - t_sh) * r.omega_rad_s * r.duration_s * nm * r.gear_eff / 3600.0;
         }
-        let frac = if r.torque_nm > 1e-12 {
-            (t_sh / r.torque_nm).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let frac = if r.torque_nm > 1e-12 { (t_sh / r.torque_nm).clamp(0.0, 1.0) } else { 1.0 };
         let loss_w = drive
             .operating_point(t_sh, r.omega_rad_s)
-            .or_else(|| {
-                if t_sh > 0.0 {
-                    drive.operating_point(t_sh * (1.0 - 1e-5), r.omega_rad_s)
-                } else {
-                    None
-                }
-            })
+            .or_else(|| if t_sh > 0.0 { drive.operating_point(t_sh * (1.0 - 1e-5), r.omega_rad_s) } else { None })
             .map(|op| op.loss_w)
             .unwrap_or(0.0);
         shaft_pos_j += nm * r.energy_j * frac;
@@ -1277,11 +1181,7 @@ pub fn eval_wltc_rop_from_drive(rops: &[WltcRopPoint], drive: &MotorDrive) -> Wl
     }
 
     let tot_j = shaft_pos_j + loss_pos_j;
-    let eff_pct = if tot_j > 0.0 {
-        100.0 * shaft_pos_j / tot_j
-    } else {
-        0.0
-    };
+    let eff_pct = if tot_j > 0.0 { 100.0 * shaft_pos_j / tot_j } else { 0.0 };
     WltcRopEval {
         mean_motor_eff_pct: eff_pct,
         shaft_energy_wh: shaft_pos_j / 3600.0,
@@ -1423,11 +1323,8 @@ impl CachedStatorMotorHarness {
         let (stator_fem, stator_gap_edges, slot_width_m) = build_cached_stator_model(&spec, &opts)?;
         let q_slots = spec.slots_per_pole();
         let slot_pitch = spec.sector_span_rad() / q_slots as f64;
-        let stator_slot_sincos: Vec<(f64, f64)> = (0..q_slots)
-            .map(|s| ((s as f64) * slot_pitch).sin_cos())
-            .collect();
-        let stator_canonical_cells =
-            build_stator_canonical_cells(&spec, &stator_fem, &stator_slot_sincos);
+        let stator_slot_sincos: Vec<(f64, f64)> = (0..q_slots).map(|s| ((s as f64) * slot_pitch).sin_cos()).collect();
+        let stator_canonical_cells = build_stator_canonical_cells(&spec, &stator_fem, &stator_slot_sincos);
         let cycle = DriveCycle::wltp_class3();
         let wltc_rops = compute_wltc_rop_clusters(&cycle, &spec.vehicle, spec.wltc_rop_k.max(8));
 
@@ -1472,38 +1369,23 @@ impl CachedStatorMotorHarness {
         // Rotate the symmetric [-half_sector, +half_sector] IPM rotor implicit model by +half_sector
         // into the stator-aligned [0, PI/p] sector so Pole-0 d-axis sits at PI/(2p) (theta_e = PI/2).
         let unrotated = build_rotor_sdf_components(params);
-        let annulus_air = Implicit2D::Annulus {
-            center: [0.0, 0.0],
-            inner_radius: r_in * 0.99,
-            outer_radius: r_gap_mid * 1.01,
-        };
-        let iron_rot = Implicit2D::Rotate {
-            inner: Box::new(unrotated.iron_annulus),
-            angle_rad: half_sector,
-        };
-        let barriers_rot = Implicit2D::Rotate {
-            inner: Box::new(unrotated.barriers),
-            angle_rad: half_sector,
-        };
+        let annulus_air =
+            Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_in * 0.99, outer_radius: r_gap_mid * 1.01 };
+        let iron_rot = Implicit2D::Rotate { inner: Box::new(unrotated.iron_annulus), angle_rad: half_sector };
+        let barriers_rot = Implicit2D::Rotate { inner: Box::new(unrotated.barriers), angle_rad: half_sector };
 
         let eval_air = |pt: [f64; 2]| annulus_air.eval(pt);
         let eval_iron = |pt: [f64; 2]| iron_rot.eval(pt);
         let eval_barriers = |pt: [f64; 2]| barriers_rot.eval(pt);
 
-        let magnets_rot_opt = unrotated.magnets.map(|m| Implicit2D::Rotate {
-            inner: Box::new(m),
-            angle_rad: half_sector,
-        });
+        let magnets_rot_opt =
+            unrotated.magnets.map(|m| Implicit2D::Rotate { inner: Box::new(m), angle_rad: half_sector });
 
         let mut regions: Vec<(u32, &(dyn Fn([f64; 2]) -> f64 + Sync))> = Vec::with_capacity(4);
         regions.push((ROTOR_REG_AIRGAP, &eval_air));
         regions.push((ROTOR_REG_IRON, &eval_iron));
         regions.push((ROTOR_REG_BARRIER, &eval_barriers));
-        let eval_mags_closure = |pt: [f64; 2]| {
-            magnets_rot_opt
-                .as_ref()
-                .map_or(1.0, |m| m.eval(pt))
-        };
+        let eval_mags_closure = |pt: [f64; 2]| magnets_rot_opt.as_ref().map_or(1.0, |m| m.eval(pt));
         if magnets_rot_opt.is_some() {
             regions.push((ROTOR_REG_MAGNET, &eval_mags_closure));
         }
@@ -1522,12 +1404,7 @@ impl CachedStatorMotorHarness {
             thin_feature_size: Some(self.spec.dfm.min_outer_bridge_m.min(r_out - r_in)),
             sector_pin: Some(pin),
         };
-        let mesh_params = MeshParams {
-            shape,
-            size: mesh_size_m,
-            min_size: 0.25 * mesh_size_m,
-            growth: 1.3,
-        };
+        let mesh_params = MeshParams { shape, size: mesh_size_m, min_size: 0.25 * mesh_size_m, growth: 1.3 };
         let y_max = r_gap_mid * sector_span.sin();
         let x_min = (r_in * sector_span.cos()).min(r_gap_mid * sector_span.cos()).min(0.0);
         let bbox = ([x_min - 0.001, -0.001], [r_gap_mid + 0.001, y_max + 0.001]);
@@ -1536,8 +1413,7 @@ impl CachedStatorMotorHarness {
         let tol = (0.05 * self.spec.air_gap_m).clamp(1e-6, 1e-4);
         let sets = extract_sector_boundary_sets(&mesh, &pin, tol);
 
-        if sets.outer_arc_edges.is_empty() || sets.periodic_pairs.is_empty() || sets.inner_arc_nodes.is_empty()
-        {
+        if sets.outer_arc_edges.is_empty() || sets.periodic_pairs.is_empty() || sets.inner_arc_nodes.is_empty() {
             return Err(format!(
                 "rotor sector boundary extraction incomplete for {p}-pole mesh (arc_edges={}, pairs={}, bore={})",
                 sets.outer_arc_edges.len(),
@@ -1580,13 +1456,9 @@ impl CachedStatorMotorHarness {
             .ok_or_else(|| "empty rotor lamination SDF stack".to_string())?;
 
         let y_max = self.spec.r_rotor_out_m * half_sector.sin();
-        let x_min = (self.spec.r_rotor_in_m * half_sector.cos())
-            .min(self.spec.r_rotor_out_m * half_sector.cos());
+        let x_min = (self.spec.r_rotor_in_m * half_sector.cos()).min(self.spec.r_rotor_out_m * half_sector.cos());
         let pad = 0.0015;
-        let eval_bbox = [
-            [x_min - pad, -y_max - pad],
-            [self.spec.r_rotor_out_m + pad, y_max + pad],
-        ];
+        let eval_bbox = [[x_min - pad, -y_max - pad], [self.spec.r_rotor_out_m + pad, y_max + pad]];
 
         let radial_spec = RadialBridgeSpec {
             center: [0.0, 0.0],
@@ -1637,30 +1509,10 @@ impl CachedStatorMotorHarness {
         };
 
         let constraints = vec![
-            ConstraintMargin::ge(
-                "radial_bridge_m",
-                meas_bridge_m,
-                self.spec.dfm.min_outer_bridge_m,
-                "m",
-            ),
-            ConstraintMargin::ge(
-                "center_post_m",
-                geom_checks.min_center_post_m,
-                self.spec.dfm.min_center_post_m,
-                "m",
-            ),
-            ConstraintMargin::ge(
-                "q_web_m",
-                geom_checks.min_q_web_m,
-                self.spec.dfm.min_web_m,
-                "m",
-            ),
-            ConstraintMargin::ge(
-                "inner_web_m",
-                geom_checks.min_inner_clearance_m,
-                self.spec.dfm.min_web_m,
-                "m",
-            ),
+            ConstraintMargin::ge("radial_bridge_m", meas_bridge_m, self.spec.dfm.min_outer_bridge_m, "m"),
+            ConstraintMargin::ge("center_post_m", geom_checks.min_center_post_m, self.spec.dfm.min_center_post_m, "m"),
+            ConstraintMargin::ge("q_web_m", geom_checks.min_q_web_m, self.spec.dfm.min_web_m, "m"),
+            ConstraintMargin::ge("inner_web_m", geom_checks.min_inner_clearance_m, self.spec.dfm.min_web_m, "m"),
             ConstraintMargin::ge(
                 "magnet_outer_margin_m",
                 geom_checks.min_outer_pm_margin_m,
@@ -1673,12 +1525,7 @@ impl CachedStatorMotorHarness {
                 self.spec.dfm.min_magnet_clearance_m,
                 "m",
             ),
-            ConstraintMargin::ge(
-                "magnet_barrier_containment_m",
-                geom_checks.min_sdf_containment_m,
-                0.0,
-                "m",
-            ),
+            ConstraintMargin::ge("magnet_barrier_containment_m", geom_checks.min_sdf_containment_m, 0.0, "m"),
             ConstraintMargin::le("floating_islands", island_violation.max(0.0), 0.0, "m"),
             // Global minimum iron wall thickness across the lamination (includes the outer bridge,
             // which may be thinner than internal webs down to `min_outer_bridge_m`).
@@ -1700,10 +1547,7 @@ impl CachedStatorMotorHarness {
         metrics.insert("q_web_mm".into(), geom_checks.min_q_web_m * 1e3);
         metrics.insert("magnet_containment_mm".into(), geom_checks.min_sdf_containment_m * 1e3);
         metrics.insert("min_wall_mm".into(), report.min_wall_m * 1e3);
-        metrics.insert(
-            "min_curvature_mm".into(),
-            report.min_curvature_radius_m.min(1.0) * 1e3,
-        );
+        metrics.insert("min_curvature_mm".into(), report.min_curvature_radius_m.min(1.0) * 1e3);
         metrics.insert("disconnected_islands".into(), report.disconnected_islands as f64);
 
         let outcome = StageOutcome {
@@ -1726,22 +1570,17 @@ impl CachedStatorMotorHarness {
     ) -> Result<RotorStressResult, String> {
         let omega_over = self.spec.overspeed_rpm * RPM;
         let bore_bc = match self.spec.bore_bc {
-            BoreBcKind::SuppressRigidRotation => ShaftBoreBc::SuppressRigidRotation {
-                low_boundary_node: sets.inner_arc_nodes[0],
-            },
-            BoreBcKind::Fixed => ShaftBoreBc::Fixed {
-                nodes: sets.inner_arc_nodes.clone(),
-            },
+            BoreBcKind::SuppressRigidRotation => {
+                ShaftBoreBc::SuppressRigidRotation { low_boundary_node: sets.inner_arc_nodes[0] }
+            }
+            BoreBcKind::Fixed => ShaftBoreBc::Fixed { nodes: sets.inner_arc_nodes.clone() },
             BoreBcKind::ShrinkFitRadial { interference_m } => ShaftBoreBc::ShrinkFitRadial {
                 nodes: sets.inner_arc_nodes.clone(),
                 radial_interference_m: interference_m,
             },
         };
-        let cyc = CyclicSymmetry {
-            n_sectors: self.spec.n_poles(),
-            pairs: sets.periodic_pairs.clone(),
-            dofs_per_node: 2,
-        };
+        let cyc =
+            CyclicSymmetry { n_sectors: self.spec.n_poles(), pairs: sets.periodic_pairs.clone(), dofs_per_node: 2 };
         let cfg = RotorStressConfig {
             iron_regions: &[ROTOR_REG_IRON],
             magnet_regions: &[ROTOR_REG_MAGNET],
@@ -1754,11 +1593,7 @@ impl CachedStatorMotorHarness {
                 thickness_m: self.spec.stack_length_m,
                 plane: PlaneKind::Stress,
             },
-            magnet: MagnetMaterialSpec {
-                e_pa: 150e9,
-                nu: 0.25,
-                rho_kg_m3: self.spec.pm_rho_kg_m3,
-            },
+            magnet: MagnetMaterialSpec { e_pa: 150e9, nu: 0.25, rho_kg_m3: self.spec.pm_rho_kg_m3 },
             bore_bc,
             cyclic: Some(&cyc),
             load_model,
@@ -1780,13 +1615,7 @@ impl CachedStatorMotorHarness {
         steel.k_stack = self.spec.steel_k_stack;
         model.set_region(
             ROTOR_REG_IRON,
-            RegionProp2D {
-                mat: steel,
-                sigma_override: Some(0.0),
-                temp_c: 80.0,
-                pm_dir: None,
-                j_src: 0.0,
-            },
+            RegionProp2D { mat: steel, sigma_override: Some(0.0), temp_c: 80.0, pm_dir: None, j_src: 0.0 },
         );
         model.set_region(ROTOR_REG_BARRIER, RegionProp2D::default());
         model.set_region(ROTOR_REG_AIRGAP, RegionProp2D::default());
@@ -1802,13 +1631,7 @@ impl CachedStatorMotorHarness {
         };
         model.set_region(
             ROTOR_REG_MAGNET,
-            RegionProp2D {
-                mat: pm_mat,
-                sigma_override: Some(0.0),
-                temp_c: pm_temp_c,
-                pm_dir: None,
-                j_src: 0.0,
-            },
+            RegionProp2D { mat: pm_mat, sigma_override: Some(0.0), temp_c: pm_temp_c, pm_dir: None, j_src: 0.0 },
         );
 
         let dirs = compute_rotor_elem_pm_dirs(mesh, params, self.spec.half_sector_rad());
@@ -1817,17 +1640,10 @@ impl CachedStatorMotorHarness {
         // Bore flux-barrier Dirichlet A_z = 0 and radial anti-periodic symmetry across [0, PI/p].
         let bore_u32: Vec<u32> = sets.inner_arc_nodes.iter().map(|&n| n as u32).collect();
         let bore_vals = vec![0.0; bore_u32.len()];
-        model.add_bc(Bc2D::Dirichlet {
-            nodes: bore_u32,
-            values: bore_vals,
-        });
+        model.add_bc(Bc2D::Dirichlet { nodes: bore_u32, values: bore_vals });
         let master: Vec<u32> = sets.periodic_pairs.iter().map(|&(m, _)| m as u32).collect();
         let slave: Vec<u32> = sets.periodic_pairs.iter().map(|&(_, s)| s as u32).collect();
-        model.add_bc(Bc2D::Periodic {
-            master,
-            slave,
-            anti: true,
-        });
+        model.add_bc(Bc2D::Periodic { master, slave, anti: true });
         model.prepare()?;
         Ok(model)
     }
@@ -1868,11 +1684,7 @@ impl CachedStatorMotorHarness {
         let mut psi_d_vec = Vec::with_capacity(n_ang);
         let mut psi_q_vec = Vec::with_capacity(n_ang);
         let mut t_vec = Vec::with_capacity(n_ang);
-        let mut bx_r_hist: Vec<Vec<[f64; 2]>> = if compute_losses {
-            Vec::with_capacity(n_ang)
-        } else {
-            Vec::new()
-        };
+        let mut bx_r_hist: Vec<Vec<[f64; 2]>> = if compute_losses { Vec::with_capacity(n_ang) } else { Vec::new() };
         let mut last_sol: Option<(f64, SlidingSolution)> = None;
         let mut st_core_w = 0.0_f64;
         let mut min_demag_margin_pct = f64::INFINITY;
@@ -1925,12 +1737,8 @@ impl CachedStatorMotorHarness {
                 bx_r_hist.push(sol.rotor.elem_b.clone());
             }
             if check_demag {
-                let (margin_pct, area_frac) = compute_pm_demag_metrics(
-                    &model.rotor,
-                    &sol.rotor.elem_h,
-                    &self.spec.pm_spec,
-                    self.spec.pm_temp_c,
-                );
+                let (margin_pct, area_frac) =
+                    compute_pm_demag_metrics(&model.rotor, &sol.rotor.elem_h, &self.spec.pm_spec, self.spec.pm_temp_c);
                 min_demag_margin_pct = min_demag_margin_pct.min(margin_pct);
                 max_demag_area_frac = max_demag_area_frac.max(area_frac);
             } else if ang_idx + 1 == n_ang {
@@ -1941,12 +1749,7 @@ impl CachedStatorMotorHarness {
         let (stator_core_loss_w, rotor_loss_w) = if compute_losses {
             (
                 st_core_w / n_ang as f64,
-                self.estimate_rotor_slot_harmonic_loss_w(
-                    &model.rotor,
-                    &bx_r_hist,
-                    angles,
-                    omega_ref,
-                ),
+                self.estimate_rotor_slot_harmonic_loss_w(&model.rotor, &bx_r_hist, angles, omega_ref),
             )
         } else {
             (0.0, 0.0)
@@ -1980,11 +1783,8 @@ impl CachedStatorMotorHarness {
         }
         let n_wave = 2 * q_slots + 1;
         let t_period = 1.0 / fe;
-        let t_wave: Vec<f64> = (0..n_wave)
-            .map(|k| t_period * (k as f64) / (2 * q_slots) as f64)
-            .collect();
-        let sym_vol_scale =
-            self.spec.n_poles() as f64 * self.spec.steel_k_stack * self.spec.stack_length_m;
+        let t_wave: Vec<f64> = (0..n_wave).map(|k| t_period * (k as f64) / (2 * q_slots) as f64).collect();
+        let sym_vol_scale = self.spec.n_poles() as f64 * self.spec.steel_k_stack * self.spec.stack_length_m;
 
         let mut bx_wave = vec![0.0; n_wave];
         let mut by_wave = vec![0.0; n_wave];
@@ -2139,27 +1939,20 @@ impl CachedStatorMotorHarness {
         let iq_n = iq_n.max(3);
         let n_ang = n_angles.max(1);
         let slot_pitch = TAU / self.spec.n_slots.max(1) as f64;
-        let angles: Vec<f64> = (0..n_ang)
-            .map(|k| slot_pitch * (k as f64) / (n_ang as f64))
-            .collect();
+        let angles: Vec<f64> = (0..n_ang).map(|k| slot_pitch * (k as f64) / (n_ang as f64)).collect();
 
         // Adaptive id grid spanning [-I_max, +0.15*I_max] containing 0.0 near the interior.
-        let mut id_grid: Vec<f64> = (0..id_n)
-            .map(|i| -imax + (1.15 * imax) * (i as f64) / (id_n - 1) as f64)
-            .collect();
+        let mut id_grid: Vec<f64> = (0..id_n).map(|i| -imax + (1.15 * imax) * (i as f64) / (id_n - 1) as f64).collect();
         if !id_grid.iter().any(|&v| v.abs() < 1e-6 * imax) {
             id_grid.push(0.0);
             id_grid.sort_by(|a, b| a.total_cmp(b));
         }
 
-        let iq_pos: Vec<f64> = (0..iq_n)
-            .map(|j| imax * (j as f64) / (iq_n - 1) as f64)
-            .collect();
+        let iq_pos: Vec<f64> = (0..iq_n).map(|j| imax * (j as f64) / (iq_n - 1) as f64).collect();
 
         let base_sliding = self.build_sliding_model(rotor_em.clone(), rotor_sets);
-        let jobs: Vec<(usize, usize)> = (0..id_grid.len())
-            .flat_map(|ii| (0..iq_pos.len()).map(move |jj| (ii, jj)))
-            .collect();
+        let jobs: Vec<(usize, usize)> =
+            (0..id_grid.len()).flat_map(|ii| (0..iq_pos.len()).map(move |jj| (ii, jj))).collect();
 
         let solved: Vec<Result<((usize, usize), DqSolveSummary), String>> = jobs
             .par_iter()
@@ -2169,14 +1962,7 @@ impl CachedStatorMotorHarness {
                     if cancel.load(Ordering::Relaxed) {
                         return Err("cancelled during MachineLut FEA sweep".into());
                     }
-                    let summ = self.eval_dq_point_averaged(
-                        model,
-                        id_grid[ii],
-                        iq_pos[jj],
-                        &angles,
-                        true,
-                        false,
-                    )?;
+                    let summ = self.eval_dq_point_averaged(model, id_grid[ii], iq_pos[jj], &angles, true, false)?;
                     Ok(((ii, jj), summ))
                 },
             )
@@ -2200,10 +1986,7 @@ impl CachedStatorMotorHarness {
         let mut omega_ref = (self.spec.speed_max_rpm * RPM * 0.35).max(50.0);
         let r_slot_active = self.spec.hairpin.slot_active_dc_resistance_ohm(&self.spec);
         let fe_ref = self.spec.pole_pairs as f64 * omega_ref / TAU;
-        let fr_ref = self
-            .spec
-            .hairpin
-            .dowell_ac_factor(fe_ref, self.stator_slot_width_m);
+        let fr_ref = self.spec.hairpin.dowell_ac_factor(fe_ref, self.stator_slot_width_m);
 
         for item in solved {
             let ((ii, jj_pos), summ) = item?;
@@ -2262,9 +2045,7 @@ impl CachedStatorMotorHarness {
     ) -> Result<Stage2Report, String> {
         let slot_pitch = TAU / self.spec.n_slots.max(1) as f64;
         let n_ang = n_angles.max(1);
-        let angles: Vec<f64> = (0..n_ang)
-            .map(|k| slot_pitch * (k as f64) / (n_ang as f64))
-            .collect();
+        let angles: Vec<f64> = (0..n_ang).map(|k| slot_pitch * (k as f64) / (n_ang as f64)).collect();
         let imax = self.spec.limits.i_max;
         let rs = self.spec.hairpin.dc_phase_resistance_ohm(&self.spec);
         let vmax = self.spec.limits.v_max();
@@ -2295,13 +2076,8 @@ impl CachedStatorMotorHarness {
                         return Err("cancelled in Stage 2 EM check".into());
                     }
                     let is_demag = ii == usize::MAX;
-                    let (id, iq) = if is_demag {
-                        (-imax, 0.0)
-                    } else {
-                        (id_sub[ii], iq_pos_sub[jj])
-                    };
-                    let summ =
-                        self.eval_dq_point_averaged(model, id, iq, &angles, false, is_demag)?;
+                    let (id, iq) = if is_demag { (-imax, 0.0) } else { (id_sub[ii], iq_pos_sub[jj]) };
+                    let summ = self.eval_dq_point_averaged(model, id, iq, &angles, false, is_demag)?;
                     Ok(((ii, jj), summ))
                 },
             )
@@ -2346,14 +2122,7 @@ impl CachedStatorMotorHarness {
             mini_torque[ii][j_neg] = summ.torque_angles.into_iter().map(|v| -v).collect();
         }
 
-        let iq_sub = vec![
-            -iq_pos_sub[2],
-            -iq_pos_sub[1],
-            -iq_pos_sub[0],
-            iq_pos_sub[0],
-            iq_pos_sub[1],
-            iq_pos_sub[2],
-        ];
+        let iq_sub = vec![-iq_pos_sub[2], -iq_pos_sub[1], -iq_pos_sub[0], iq_pos_sub[0], iq_pos_sub[1], iq_pos_sub[2]];
         let mini_lut = MachineLut {
             domain: self.spec.name.clone(),
             pole_pairs: self.spec.pole_pairs as i32,
@@ -2389,18 +2158,11 @@ impl CachedStatorMotorHarness {
             (best_discrete_t, best_discrete_fw_t)
         };
 
-        let demag_summ =
-            demag_summary.ok_or_else(|| "missing hot demagnetization field solution".to_string())?;
+        let demag_summ = demag_summary.ok_or_else(|| "missing hot demagnetization field solution".to_string())?;
         let min_demag_margin_pct = demag_summ.min_demag_margin_pct;
         let demag_area_frac = demag_summ.max_demag_area_frac;
 
-        Ok(Stage2Report {
-            peak_torque_nm,
-            max_speed_torque_nm,
-            min_demag_margin_pct,
-            demag_area_frac,
-            peak_sol,
-        })
+        Ok(Stage2Report { peak_torque_nm, max_speed_torque_nm, min_demag_margin_pct, demag_area_frac, peak_sol })
     }
 
     /// High-fidelity post-optimization candidate verification using quadratic `Tri6` rotor elements,
@@ -2425,13 +2187,9 @@ impl CachedStatorMotorHarness {
         let stress = self.run_stage1_stress(
             &rotor_tri6,
             &rotor_sets,
-            MagnetLoadModel::ActiveSetGapContact {
-                penalty_factor: 100.0,
-                max_iters: 25,
-            },
+            MagnetLoadModel::ActiveSetGapContact { penalty_factor: 100.0, max_iters: 25 },
         )?;
-        let rotor_em =
-            self.build_rotor_em_model(&rotor_tri6, &rotor_sets, &params, self.spec.pm_temp_c)?;
+        let rotor_em = self.build_rotor_em_model(&rotor_tri6, &rotor_sets, &params, self.spec.pm_temp_c)?;
         let stg2_angles = (self.opts.n_angles + 2).clamp(5, 6);
         let stg2 = self.run_stage2_checks(&rotor_em, &rotor_sets, stg2_angles, cancel)?;
         let lut = self.build_machine_lut(
@@ -2452,14 +2210,8 @@ impl CachedStatorMotorHarness {
             b_visc: self.spec.b_visc,
         };
         let drive = MotorDrive::new(pmsm, self.spec.limits.clone());
-        let eff_map = compute_map(
-            &drive,
-            &EffMapSettings {
-                speed_max_rpm: self.spec.speed_max_rpm,
-                n_speed: 37,
-                n_torque: 31,
-            },
-        )?;
+        let eff_map =
+            compute_map(&drive, &EffMapSettings { speed_max_rpm: self.spec.speed_max_rpm, n_speed: 37, n_torque: 31 })?;
         let wltc_full = simulate_drive_cycle(&self.cached_wltc_cycle, &self.spec.vehicle, &eff_map)?;
 
         Ok(MotorHighFidelityReport {
@@ -2510,19 +2262,14 @@ impl CachedStatorMotorHarness {
         let prev_nx = snap.grid_nx;
         let prev_ny = snap.grid_ny;
         let prev_b_mag = snap.overlay_fields.get("b_mag_t").cloned();
-        let prev_vm = snap
-            .overlay_fields
-            .get("von_mises_mpa")
-            .or_else(|| snap.overlay_fields.get("rotor_stress_mpa"))
-            .cloned();
+        let prev_vm =
+            snap.overlay_fields.get("von_mises_mpa").or_else(|| snap.overlay_fields.get("rotor_stress_mpa")).cloned();
 
         // Stator slot dimensions matching `build_cached_stator_model`.
         let slot_depth = (r_st_out - r_st_in) * self.spec.hairpin.slot_depth_frac.clamp(0.25, 0.70);
         let r_yoke_in = r_st_in + slot_depth;
         let r_slot_in = r_st_in + self.spec.hairpin.slot_lip_m.clamp(0.0, 0.3 * slot_depth);
-        let slot_w =
-            (r_st_in * slot_pitch_full * self.spec.hairpin.slot_open_frac.clamp(0.25, 0.72))
-                .max(0.001);
+        let slot_w = (r_st_in * slot_pitch_full * self.spec.hairpin.slot_open_frac.clamp(0.25, 0.72)).max(0.001);
         let slot_open_w = (0.55 * slot_w).max(0.0008);
         let slot_h = (r_yoke_in - r_slot_in).max(0.002);
         let r_slot_mid = 0.5 * (r_slot_in + r_yoke_in);
@@ -2530,18 +2277,10 @@ impl CachedStatorMotorHarness {
         // Full-360° rotor implicit components rotated by `+half_sector` so Pole-0 sits on [0, PI/p].
         let unrot = build_rotor_sdf_components(&params);
         let cutouts_unrot = ipm_rotor_engineering_cutouts_2d(&params);
-        let barriers_rot = Implicit2D::Rotate {
-            inner: Box::new(unrot.barriers.clone()),
-            angle_rad: half_sector,
-        };
-        let cutouts_rot = Implicit2D::Rotate {
-            inner: Box::new(cutouts_unrot),
-            angle_rad: half_sector,
-        };
-        let magnets_rot = unrot.magnets.as_ref().map(|m| Implicit2D::Rotate {
-            inner: Box::new(m.clone()),
-            angle_rad: half_sector,
-        });
+        let barriers_rot = Implicit2D::Rotate { inner: Box::new(unrot.barriers.clone()), angle_rad: half_sector };
+        let cutouts_rot = Implicit2D::Rotate { inner: Box::new(cutouts_unrot), angle_rad: half_sector };
+        let magnets_rot =
+            unrot.magnets.as_ref().map(|m| Implicit2D::Rotate { inner: Box::new(m.clone()), angle_rad: half_sector });
 
         // Full-360° slotted stator SDF via exact n_slots PolarArray.
         let slot_box_0 = Implicit2D::OrientedRect {
@@ -2550,10 +2289,7 @@ impl CachedStatorMotorHarness {
             angle_rad: 0.0,
         };
         let stator_slots_360 = Implicit2D::Rotate {
-            inner: Box::new(Implicit2D::PolarArray {
-                inner: Box::new(slot_box_0),
-                n: n_slots,
-            }),
+            inner: Box::new(Implicit2D::PolarArray { inner: Box::new(slot_box_0), n: n_slots }),
             angle_rad: 0.5 * slot_pitch_full,
         };
         let stator_openings_360 = if self.spec.hairpin.slot_lip_m > 1e-5 {
@@ -2565,10 +2301,7 @@ impl CachedStatorMotorHarness {
                 angle_rad: 0.0,
             };
             Some(Implicit2D::Rotate {
-                inner: Box::new(Implicit2D::PolarArray {
-                    inner: Box::new(open_box_0),
-                    n: n_slots,
-                }),
+                inner: Box::new(Implicit2D::PolarArray { inner: Box::new(open_box_0), n: n_slots }),
                 angle_rad: 0.5 * slot_pitch_full,
             })
         } else {
@@ -2596,47 +2329,25 @@ impl CachedStatorMotorHarness {
         let mut stator_elem_b_mag: Option<Vec<f64>> = None;
 
         if let Some((ref rmesh, ref rsets)) = rotor_mesh_and_sets {
-            if let Ok(sres) =
-                self.run_stage1_stress(rmesh, rsets, MagnetLoadModel::NoTensionRadialTransfer)
-            {
+            if let Ok(sres) = self.run_stage1_stress(rmesh, rsets, MagnetLoadModel::NoTensionRadialTransfer) {
                 let elem_mpa: Vec<f64> = sres.elem_von_mises.iter().map(|&v| v * 1e-6).collect();
                 rotor_node_vm_mpa = Some(average_tri_scalar_to_nodes_2d(rmesh, &elem_mpa));
                 rotor_elem_vm_mpa = Some(elem_mpa);
-                snap.summary_metrics
-                    .insert("max_von_mises_mpa".into(), sres.max_von_mises_pa * 1e-6);
-                snap.summary_metrics
-                    .insert("p99_von_mises_mpa".into(), sres.p99_von_mises_pa * 1e-6);
+                snap.summary_metrics.insert("max_von_mises_mpa".into(), sres.max_von_mises_pa * 1e-6);
+                snap.summary_metrics.insert("p99_von_mises_mpa".into(), sres.p99_von_mises_pa * 1e-6);
             }
-            if let Ok(rotor_em) =
-                self.build_rotor_em_model(rmesh, rsets, &params, self.spec.pm_temp_c)
-            {
+            if let Ok(rotor_em) = self.build_rotor_em_model(rmesh, rsets, &params, self.spec.pm_temp_c) {
                 let mut sliding = self.build_sliding_model(rotor_em, rsets);
                 if let Ok(sol) = sliding.solve_static(0.0, &[0.0, 0.0, 0.0], &[]) {
-                    rotor_elem_b_mag = Some(
-                        sol.rotor
-                            .elem_b
-                            .iter()
-                            .map(|b| b[0].hypot(b[1]))
-                            .collect(),
-                    );
-                    stator_elem_b_mag = Some(
-                        sol.stator
-                            .elem_b
-                            .iter()
-                            .map(|b| b[0].hypot(b[1]))
-                            .collect(),
-                    );
+                    rotor_elem_b_mag = Some(sol.rotor.elem_b.iter().map(|b| b[0].hypot(b[1])).collect());
+                    stator_elem_b_mag = Some(sol.stator.elem_b.iter().map(|b| b[0].hypot(b[1])).collect());
                 }
             }
         }
 
         // Build compact 2D triangle spatial buckets over Pole-0 meshes for fast O(1) pixel lookup.
-        let rotor_tri_lookup = rotor_mesh_and_sets
-            .as_ref()
-            .map(|(rmesh, _)| TriMeshLookup2D::new(rmesh));
-        let stator_tri_lookup = stator_elem_b_mag
-            .as_ref()
-            .map(|_| TriMeshLookup2D::new(&self.stator_fem.mesh));
+        let rotor_tri_lookup = rotor_mesh_and_sets.as_ref().map(|(rmesh, _)| TriMeshLookup2D::new(rmesh));
+        let stator_tri_lookup = stator_elem_b_mag.as_ref().map(|_| TriMeshLookup2D::new(&self.stator_fem.mesh));
 
         // 1. Rasterize full-360° 128x128 cross-section primary_field and physics overlays.
         const NX: usize = 128;
@@ -2673,8 +2384,7 @@ impl CachedStatorMotorHarness {
             let g10 = grid[j0 * prev_nx + (i0 + 1)];
             let g01 = grid[(j0 + 1) * prev_nx + i0];
             let g11 = grid[(j0 + 1) * prev_nx + (i0 + 1)];
-            let val = (g00 * (1.0 - tx) + g10 * tx) * (1.0 - ty)
-                + (g01 * (1.0 - tx) + g11 * tx) * ty;
+            let val = (g00 * (1.0 - tx) + g10 * tx) * (1.0 - ty) + (g01 * (1.0 - tx) + g11 * tx) * ty;
             Some(val)
         };
 
@@ -2712,15 +2422,12 @@ impl CachedStatorMotorHarness {
                     }
                     // Centrifugal von Mises stress [MPa] in rotor iron
                     if !in_bar && !in_cutout && !in_mag {
-                        let vm_opt = if let (Some(lu), Some(ev)) =
-                            (rotor_tri_lookup.as_ref(), rotor_elem_vm_mpa.as_ref())
-                        {
-                            lu.locate(p_pole).and_then(|ei| ev.get(ei).copied())
-                        } else {
-                            prev_vm
-                                .as_ref()
-                                .and_then(|g| sample_prev_grid(g, p_pole))
-                        };
+                        let vm_opt =
+                            if let (Some(lu), Some(ev)) = (rotor_tri_lookup.as_ref(), rotor_elem_vm_mpa.as_ref()) {
+                                lu.locate(p_pole).and_then(|ei| ev.get(ei).copied())
+                            } else {
+                                prev_vm.as_ref().and_then(|g| sample_prev_grid(g, p_pole))
+                            };
                         if let Some(vm) = vm_opt
                             && vm.is_finite()
                             && vm > 0.0
@@ -2730,14 +2437,10 @@ impl CachedStatorMotorHarness {
                         }
                     }
                     // Rotor |B| [T]
-                    let b_opt = if let (Some(lu), Some(eb)) =
-                        (rotor_tri_lookup.as_ref(), rotor_elem_b_mag.as_ref())
-                    {
+                    let b_opt = if let (Some(lu), Some(eb)) = (rotor_tri_lookup.as_ref(), rotor_elem_b_mag.as_ref()) {
                         lu.locate(p_pole).and_then(|ei| eb.get(ei).copied())
                     } else {
-                        prev_b_mag
-                            .as_ref()
-                            .and_then(|g| sample_prev_grid(g, p_pole))
+                        prev_b_mag.as_ref().and_then(|g| sample_prev_grid(g, p_pole))
                     };
                     if let Some(bv) = b_opt
                         && bv.is_finite()
@@ -2748,16 +2451,13 @@ impl CachedStatorMotorHarness {
                     }
                 } else if r >= r_st_in && r <= r_st_out {
                     let in_slot = stator_slots_360.eval(pt) <= 0.0;
-                    let in_open = stator_openings_360
-                        .as_ref()
-                        .is_some_and(|o| o.eval(pt) <= 0.0);
+                    let in_open = stator_openings_360.as_ref().is_some_and(|o| o.eval(pt) <= 0.0);
                     if in_slot {
                         primary_field[idx] = 0.82;
                     } else if !in_open {
                         primary_field[idx] = 0.55;
                     }
-                    if let (Some(lu), Some(sb)) =
-                        (stator_tri_lookup.as_ref(), stator_elem_b_mag.as_ref())
+                    if let (Some(lu), Some(sb)) = (stator_tri_lookup.as_ref(), stator_elem_b_mag.as_ref())
                         && let Some(ei) = lu.locate(p_pole)
                         && let Some(&bv) = sb.get(ei)
                         && bv.is_finite()
@@ -2768,16 +2468,14 @@ impl CachedStatorMotorHarness {
                     }
                 } else if r > r_out && r < r_st_in {
                     // Air gap |B| [T]
-                    if let (Some(lu), Some(eb)) =
-                        (rotor_tri_lookup.as_ref(), rotor_elem_b_mag.as_ref())
+                    if let (Some(lu), Some(eb)) = (rotor_tri_lookup.as_ref(), rotor_elem_b_mag.as_ref())
                         && let Some(ei) = lu.locate(p_pole)
                         && let Some(&bv) = eb.get(ei)
                         && bv.is_finite()
                     {
                         bmag_field[idx] = bv;
                         has_bmag_vals = true;
-                    } else if let (Some(lu), Some(sb)) =
-                        (stator_tri_lookup.as_ref(), stator_elem_b_mag.as_ref())
+                    } else if let (Some(lu), Some(sb)) = (stator_tri_lookup.as_ref(), stator_elem_b_mag.as_ref())
                         && let Some(ei) = lu.locate(p_pole)
                         && let Some(&bv) = sb.get(ei)
                         && bv.is_finite()
@@ -2801,21 +2499,12 @@ impl CachedStatorMotorHarness {
                 [r_out * a.cos(), r_out * a.sin()]
             })
             .collect();
-        rotor_contours_2d.push(Contour2D {
-            points: outer_rim_pts.clone(),
-            closed: true,
-        });
-        contours.push(ContourPoly {
-            region: "rotor_iron".into(),
-            closed: true,
-            pts: outer_rim_pts,
-        });
+        rotor_contours_2d.push(Contour2D { points: outer_rim_pts.clone(), closed: true });
+        contours.push(ContourPoly { region: "rotor_iron".into(), closed: true, pts: outer_rim_pts });
 
         // 2b. Inner shaft bore with keyway notch (CW hole loop)
         let key_half_w = (0.095 * r_in).clamp(0.0018, 0.0065);
-        let key_depth = (0.065 * r_in)
-            .clamp(0.0012, 0.0042)
-            .min(0.18 * (r_out - r_in));
+        let key_depth = (0.065 * r_in).clamp(0.0012, 0.0042).min(0.18 * (r_out - r_in));
         let dth_key = (key_half_w / r_in.max(1e-4)).clamp(0.02, 0.25);
         let th_key_c = half_sector;
         let n_bore = 96usize;
@@ -2832,45 +2521,20 @@ impl CachedStatorMotorHarness {
         let (sp_lo, cp_lo) = (th_key_c - dth_key).sin_cos();
         bore_pts.push([r_key_top * cp_hi, r_key_top * sp_hi]);
         bore_pts.push([r_key_top * cp_lo, r_key_top * sp_lo]);
-        rotor_contours_2d.push(Contour2D {
-            points: bore_pts.clone(),
-            closed: true,
-        });
-        contours.push(ContourPoly {
-            region: "rotor_iron".into(),
-            closed: true,
-            pts: bore_pts,
-        });
+        rotor_contours_2d.push(Contour2D { points: bore_pts.clone(), closed: true });
+        contours.push(ContourPoly { region: "rotor_iron".into(), closed: true, pts: bore_pts });
 
         // 2c. Extract Pole-0 flux-barrier hole loops cleanly & replicate across all `2 * p` poles.
-        let r_safe_clip = (r_out - 0.45 * self.spec.dfm.min_outer_bridge_m.max(0.0005))
-            .max(r_in + 0.002);
-        let clip_disk = Implicit2D::Annulus {
-            center: [0.0, 0.0],
-            inner_radius: r_in + 0.0006,
-            outer_radius: r_safe_clip,
-        };
-        let lo_wedge = Implicit2D::HalfPlane {
-            point: [0.0, 0.0],
-            normal: [0.0, -1.0],
-        };
+        let r_safe_clip = (r_out - 0.45 * self.spec.dfm.min_outer_bridge_m.max(0.0005)).max(r_in + 0.002);
+        let clip_disk =
+            Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_in + 0.0006, outer_radius: r_safe_clip };
+        let lo_wedge = Implicit2D::HalfPlane { point: [0.0, 0.0], normal: [0.0, -1.0] };
         let (ss_sp, cs_sp) = sector_span.sin_cos();
-        let hi_wedge = Implicit2D::HalfPlane {
-            point: [0.0, 0.0],
-            normal: [-ss_sp, cs_sp],
-        };
-        let bar_pole0 = barriers_rot
-            .clone()
-            .intersect(clip_disk)
-            .intersect(lo_wedge)
-            .intersect(hi_wedge);
+        let hi_wedge = Implicit2D::HalfPlane { point: [0.0, 0.0], normal: [-ss_sp, cs_sp] };
+        let bar_pole0 = barriers_rot.clone().intersect(clip_disk).intersect(lo_wedge).intersect(hi_wedge);
         let pad_p = 0.0015;
         let p0_xmin = (r_in * cs_sp).min(r_out * cs_sp).min(0.0) - pad_p;
-        let p0_ymax = if sector_span >= 0.5 * PI {
-            r_out + pad_p
-        } else {
-            r_out * ss_sp.max(0.0) + pad_p
-        };
+        let p0_ymax = if sector_span >= 0.5 * PI { r_out + pad_p } else { r_out * ss_sp.max(0.0) + pad_p };
         let p0_bbox = [[p0_xmin, -pad_p], [r_out + pad_p, p0_ymax]];
         let raw_bar_loops = extract_contours_2d(&bar_pole0, p0_bbox, 84, 84, 0.0, 2);
         let mut bar_pole0_cw: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -2909,10 +2573,8 @@ impl CachedStatorMotorHarness {
                 [c_loc[0] - hx * cu - hy * su, c_loc[1] - hx * su + hy * cu],
             ];
             // Upper half-pole leg (+y_loc) rotated by +half_sector into Pole 0
-            let upper: Vec<[f64; 2]> = corners_loc
-                .iter()
-                .map(|p| [p[0] * ch_s - p[1] * sh_s, p[0] * sh_s + p[1] * ch_s])
-                .collect();
+            let upper: Vec<[f64; 2]> =
+                corners_loc.iter().map(|p| [p[0] * ch_s - p[1] * sh_s, p[0] * sh_s + p[1] * ch_s]).collect();
             mag_pole0_polys.push(upper);
             // Mirrored lower half-pole leg (-y_loc) rotated by +half_sector into Pole 0
             let mut lower: Vec<[f64; 2]> = corners_loc
@@ -2931,21 +2593,12 @@ impl CachedStatorMotorHarness {
             let ang = (pole as f64) * sector_span;
             let (sa, ca) = ang.sin_cos();
             let rot_pts = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
-                pts.iter()
-                    .map(|p| [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca])
-                    .collect()
+                pts.iter().map(|p| [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca]).collect()
             };
             for bar in &bar_pole0_cw {
                 let rpts = rot_pts(bar);
-                rotor_contours_2d.push(Contour2D {
-                    points: rpts.clone(),
-                    closed: true,
-                });
-                contours.push(ContourPoly {
-                    region: "rotor_iron".into(),
-                    closed: true,
-                    pts: rpts,
-                });
+                rotor_contours_2d.push(Contour2D { points: rpts.clone(), closed: true });
+                contours.push(ContourPoly { region: "rotor_iron".into(), closed: true, pts: rpts });
             }
             if let Some((r_dc, r_d)) = duct_opt {
                 let th_d = half_sector + ang;
@@ -2958,22 +2611,11 @@ impl CachedStatorMotorHarness {
                         [dc[0] + r_d * a.cos(), dc[1] + r_d * a.sin()]
                     })
                     .collect();
-                rotor_contours_2d.push(Contour2D {
-                    points: dpts.clone(),
-                    closed: true,
-                });
-                contours.push(ContourPoly {
-                    region: "rotor_iron".into(),
-                    closed: true,
-                    pts: dpts,
-                });
+                rotor_contours_2d.push(Contour2D { points: dpts.clone(), closed: true });
+                contours.push(ContourPoly { region: "rotor_iron".into(), closed: true, pts: dpts });
             }
             for mp in &mag_pole0_polys {
-                contours.push(ContourPoly {
-                    region: "magnets".into(),
-                    closed: true,
-                    pts: rot_pts(mp),
-                });
+                contours.push(ContourPoly { region: "magnets".into(), closed: true, pts: rot_pts(mp) });
             }
         }
 
@@ -2984,11 +2626,7 @@ impl CachedStatorMotorHarness {
                 [r_st_out * a.cos(), r_st_out * a.sin()]
             })
             .collect();
-        contours.push(ContourPoly {
-            region: "stator_iron".into(),
-            closed: true,
-            pts: stator_od_pts,
-        });
+        contours.push(ContourPoly { region: "stator_iron".into(), closed: true, pts: stator_od_pts });
 
         // Inner slotted stator bore (CW loop tracing every tooth tip and hairpin slot cavity).
         let dth_open = (0.5 * slot_open_w / r_st_in.max(1e-4)).min(0.40 * slot_pitch_full);
@@ -3020,11 +2658,7 @@ impl CachedStatorMotorHarness {
             }
             stator_bore_pts.push([r_st_in * a_o_lo.cos(), r_st_in * a_o_lo.sin()]);
         }
-        contours.push(ContourPoly {
-            region: "stator_iron".into(),
-            closed: true,
-            pts: stator_bore_pts,
-        });
+        contours.push(ContourPoly { region: "stator_iron".into(), closed: true, pts: stator_bore_pts });
 
         // Hairpin winding slot rectangles across all `n_slots`.
         for k in 0..n_slots {
@@ -3040,50 +2674,27 @@ impl CachedStatorMotorHarness {
                 [cx + hx * ca - hy * sa, cy + hx * sa + hy * ca],
                 [cx - hx * ca - hy * sa, cy - hx * sa + hy * ca],
             ];
-            contours.push(ContourPoly {
-                region: "stator_winding".into(),
-                closed: true,
-                pts,
-            });
+            contours.push(ContourPoly { region: "stator_winding".into(), closed: true, pts });
         }
 
         // 3. Extrude full-360° rotor iron contours to the true physical `stack_length_m` into a
         //    crisp watertight 3D rotor lamination stack with smooth normals + mapped centrifugal
         //    von Mises stress vertex coloring (so STL/3MF/OBJ/GLB, STEP, and surface area match).
         let stack_len_m = self.spec.stack_length_m.abs().max(0.004);
-        let rotor_mesh_3d =
-            extrude_contours_2d_to_mesh(&rotor_contours_2d, -0.5 * stack_len_m, 0.5 * stack_len_m);
+        let rotor_mesh_3d = extrude_contours_2d_to_mesh(&rotor_contours_2d, -0.5 * stack_len_m, 0.5 * stack_len_m);
         if !rotor_mesh_3d.tris.is_empty() {
-            let stress_scalars = if let (Some((rmesh, _)), Some(node_vm)) =
-                (rotor_mesh_and_sets.as_ref(), rotor_node_vm_mpa.as_ref())
-            {
-                let verts_vm = map_pole_nodal_stress_to_3d_verts(
-                    rmesh,
-                    node_vm,
-                    sector_span,
-                    &rotor_mesh_3d.verts,
-                );
-                (!verts_vm.is_empty()).then_some((verts_vm, "Von Mises Stress", "MPa"))
-            } else {
-                None
-            };
-            let label = format!("{} — 3D Rotor Stack", self.spec.name);
-            let preview = build_surface_mesh_preview(
-                &rotor_mesh_3d,
-                [156, 168, 184, 255],
-                label,
-                stress_scalars,
-            );
-            snap.summary_metrics
-                .insert("surface_area_m2".into(), rotor_mesh_3d.surface_area());
-            snap.summary_metrics.insert(
-                "watertight".into(),
-                if rotor_mesh_3d.is_watertight_manifold() {
-                    1.0
+            let stress_scalars =
+                if let (Some((rmesh, _)), Some(node_vm)) = (rotor_mesh_and_sets.as_ref(), rotor_node_vm_mpa.as_ref()) {
+                    let verts_vm = map_pole_nodal_stress_to_3d_verts(rmesh, node_vm, sector_span, &rotor_mesh_3d.verts);
+                    (!verts_vm.is_empty()).then_some((verts_vm, "Von Mises Stress", "MPa"))
                 } else {
-                    0.0
-                },
-            );
+                    None
+                };
+            let label = format!("{} — 3D Rotor Stack", self.spec.name);
+            let preview = build_surface_mesh_preview(&rotor_mesh_3d, [156, 168, 184, 255], label, stress_scalars);
+            snap.summary_metrics.insert("surface_area_m2".into(), rotor_mesh_3d.surface_area());
+            snap.summary_metrics
+                .insert("watertight".into(), if rotor_mesh_3d.is_watertight_manifold() { 1.0 } else { 0.0 });
             snap.mesh_3d = Some(preview);
         }
 
@@ -3117,22 +2728,13 @@ impl CachedStatorMotorHarness {
                 b: [r_st_out * half_sector.cos(), r_st_out * half_sector.sin()],
                 label: "Pole-0 d-axis".into(),
             },
-            TopOptAnnotation2D::SymmetryAxis {
-                a: [0.0, 0.0],
-                b: [r_st_out, 0.0],
-                label: "q-axis".into(),
-            },
+            TopOptAnnotation2D::SymmetryAxis { a: [0.0, 0.0], b: [r_st_out, 0.0], label: "q-axis".into() },
         ];
-        snap.summary_metrics
-            .insert("n_poles".into(), n_poles as f64);
-        snap.summary_metrics
-            .insert("n_slots".into(), n_slots as f64);
-        snap.summary_metrics
-            .insert("stack_length_m".into(), self.spec.stack_length_m);
-        snap.summary_metrics
-            .insert("r_rotor_out_m".into(), r_out);
-        snap.summary_metrics
-            .insert("r_stator_out_m".into(), r_st_out);
+        snap.summary_metrics.insert("n_poles".into(), n_poles as f64);
+        snap.summary_metrics.insert("n_slots".into(), n_slots as f64);
+        snap.summary_metrics.insert("stack_length_m".into(), self.spec.stack_length_m);
+        snap.summary_metrics.insert("r_rotor_out_m".into(), r_out);
+        snap.summary_metrics.insert("r_stator_out_m".into(), r_st_out);
     }
 }
 
@@ -3175,16 +2777,8 @@ impl TopOptPhysics for CachedStatorMotorHarness {
 
     fn stages(&self) -> Vec<EvalStageSpec> {
         vec![
-            EvalStageSpec {
-                name: "Stage 0: SDF Stamping DFM & Magnet Mass".into(),
-                nominal_ms: 0.5,
-                gate: true,
-            },
-            EvalStageSpec {
-                name: "Stage 1: Overspeed Centrifugal Cyclic Stress".into(),
-                nominal_ms: 40.0,
-                gate: true,
-            },
+            EvalStageSpec { name: "Stage 0: SDF Stamping DFM & Magnet Mass".into(), nominal_ms: 0.5, gate: true },
+            EvalStageSpec { name: "Stage 1: Overspeed Centrifugal Cyclic Stress".into(), nominal_ms: 40.0, gate: true },
             EvalStageSpec {
                 name: "Stage 2: Peak Envelope & Hot Demagnetization".into(),
                 nominal_ms: 250.0,
@@ -3199,10 +2793,7 @@ impl TopOptPhysics for CachedStatorMotorHarness {
     }
 
     fn objective_specs(&self) -> Vec<(String, bool, String)> {
-        vec![
-            ("neg_wltc_eff_pct".into(), true, "%".into()),
-            ("magnet_mass_kg".into(), true, "kg".into()),
-        ]
+        vec![("neg_wltc_eff_pct".into(), true, "%".into()), ("magnet_mass_kg".into(), true, "kg".into())]
     }
 
     fn var_bounds(&self) -> Vec<(String, f64, f64)> {
@@ -3227,15 +2818,11 @@ impl TopOptPhysics for CachedStatorMotorHarness {
         if !state.is::<CandidateEvalState>() {
             *state = Box::new(CandidateEvalState::default());
         }
-        let cache = state
-            .downcast_mut::<CandidateEvalState>()
-            .ok_or_else(|| "internal state downcast failure".to_string())?;
+        let cache =
+            state.downcast_mut::<CandidateEvalState>().ok_or_else(|| "internal state downcast failure".to_string())?;
 
         if cache.theta != theta {
-            *cache = CandidateEvalState {
-                theta: theta.to_vec(),
-                ..CandidateEvalState::default()
-            };
+            *cache = CandidateEvalState { theta: theta.to_vec(), ..CandidateEvalState::default() };
         }
 
         let ensure_stage0 = |cache: &mut CandidateEvalState| -> Result<(StageOutcome, IpmRotorParams, f64), String> {
@@ -3245,33 +2832,34 @@ impl TopOptPhysics for CachedStatorMotorHarness {
             Ok((out, params, mass))
         };
 
-        let ensure_rotor_mesh = |cache: &mut CandidateEvalState| -> Result<(IpmRotorParams, Arc<Mesh>, SectorBoundarySets), String> {
-            let params = match &cache.rotor_params {
-                Some(p) => p.clone(),
-                None => {
-                    let p = self.spec.theta_to_rotor_params(theta)?;
-                    cache.magnet_mass_kg = self.spec.closed_form_magnet_mass_kg(&p);
-                    cache.rotor_params = Some(p.clone());
-                    p
+        let ensure_rotor_mesh =
+            |cache: &mut CandidateEvalState| -> Result<(IpmRotorParams, Arc<Mesh>, SectorBoundarySets), String> {
+                let params = match &cache.rotor_params {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = self.spec.theta_to_rotor_params(theta)?;
+                        cache.magnet_mass_kg = self.spec.closed_form_magnet_mass_kg(&p);
+                        cache.rotor_params = Some(p.clone());
+                        p
+                    }
+                };
+                if let (Some(mesh), Some(sets)) = (&cache.rotor_mesh, &cache.rotor_sets) {
+                    return Ok((params, Arc::clone(mesh), sets.clone()));
                 }
+                let (mesh, sets) = self.build_rotor_mesh_and_sets(
+                    &params,
+                    ElemShape::Tri3,
+                    self.opts.rotor_mesh_size_m,
+                    self.opts.rotor_n_arc,
+                    self.opts.rotor_n_rad,
+                    self.opts.rotor_refine_passes,
+                    cancel,
+                )?;
+                let arc_mesh = Arc::new(mesh);
+                cache.rotor_mesh = Some(Arc::clone(&arc_mesh));
+                cache.rotor_sets = Some(sets.clone());
+                Ok((params, arc_mesh, sets))
             };
-            if let (Some(mesh), Some(sets)) = (&cache.rotor_mesh, &cache.rotor_sets) {
-                return Ok((params, Arc::clone(mesh), sets.clone()));
-            }
-            let (mesh, sets) = self.build_rotor_mesh_and_sets(
-                &params,
-                ElemShape::Tri3,
-                self.opts.rotor_mesh_size_m,
-                self.opts.rotor_n_arc,
-                self.opts.rotor_n_rad,
-                self.opts.rotor_refine_passes,
-                cancel,
-            )?;
-            let arc_mesh = Arc::new(mesh);
-            cache.rotor_mesh = Some(Arc::clone(&arc_mesh));
-            cache.rotor_sets = Some(sets.clone());
-            Ok((params, arc_mesh, sets))
-        };
 
         let ensure_rotor_em =
             |cache: &mut CandidateEvalState| -> Result<(Arc<Mesh>, SectorBoundarySets, Fem2dModel), String> {
@@ -3293,11 +2881,7 @@ impl TopOptPhysics for CachedStatorMotorHarness {
             1 => {
                 let t0 = Instant::now();
                 let (_, mesh, sets) = ensure_rotor_mesh(cache)?;
-                let res = self.run_stage1_stress(
-                    &mesh,
-                    &sets,
-                    MagnetLoadModel::NoTensionRadialTransfer,
-                )?;
+                let res = self.run_stage1_stress(&mesh, &sets, MagnetLoadModel::NoTensionRadialTransfer)?;
                 let max_vm_mpa = res.max_von_mises_pa * 1e-6;
                 let p99_vm_mpa = res.p99_von_mises_pa * 1e-6;
                 let ks_vm_mpa = res.ks_von_mises_pa * 1e-6;
@@ -3310,8 +2894,14 @@ impl TopOptPhysics for CachedStatorMotorHarness {
                 metrics.insert("stress_safety_factor".into(), res.safety_factor);
                 metrics.insert("radial_expansion_mm".into(), rad_exp_mm);
 
-                let mut snapshot =
-                    rasterize_mesh_scalar_snapshot(&self.spec, &mesh, &res.elem_von_mises, "von_mises_mpa", 1e-6, &self.opts);
+                let mut snapshot = rasterize_mesh_scalar_snapshot(
+                    &self.spec,
+                    &mesh,
+                    &res.elem_von_mises,
+                    "von_mises_mpa",
+                    1e-6,
+                    &self.opts,
+                );
                 snapshot.summary_metrics = metrics.clone();
 
                 let mut objectives = BTreeMap::new();
@@ -3356,16 +2946,9 @@ impl TopOptPhysics for CachedStatorMotorHarness {
                 metrics.insert("demag_area_frac".into(), stg2.demag_area_frac);
 
                 let snapshot = stg2.peak_sol.as_ref().map(|(_, sol)| {
-                    let elem_b_mag: Vec<f64> =
-                        sol.rotor.elem_b.iter().map(|b| b[0].hypot(b[1])).collect();
-                    let mut snap = rasterize_mesh_scalar_snapshot(
-                        &self.spec,
-                        &mesh,
-                        &elem_b_mag,
-                        "b_mag_t",
-                        1.0,
-                        &self.opts,
-                    );
+                    let elem_b_mag: Vec<f64> = sol.rotor.elem_b.iter().map(|b| b[0].hypot(b[1])).collect();
+                    let mut snap =
+                        rasterize_mesh_scalar_snapshot(&self.spec, &mesh, &elem_b_mag, "b_mag_t", 1.0, &self.opts);
                     snap.summary_metrics = metrics.clone();
                     snap
                 });
@@ -3428,42 +3011,26 @@ impl TopOptPhysics for CachedStatorMotorHarness {
                 let drive = MotorDrive::new(pmsm, self.spec.limits.clone());
 
                 let mut metrics = BTreeMap::new();
-                let (wltc_eff_pct, unmet_wheel_wh, limited_s, motor_loss_wh) =
-                    if self.spec.use_full_wltc_in_stage3 {
-                        let eff_map = compute_map(
-                            &drive,
-                            &EffMapSettings {
-                                speed_max_rpm: self.spec.speed_max_rpm,
-                                n_speed: self.opts.effmap_n_speed,
-                                n_torque: self.opts.effmap_n_torque,
-                            },
-                        )?;
-                        metrics.insert("map_peak_torque_nm".into(), eff_map.peak_torque);
-                        metrics.insert("map_peak_power_kw".into(), eff_map.peak_power_w * 1e-3);
-                        metrics.insert("map_peak_eff_pct".into(), eff_map.peak_efficiency * 100.0);
-                        let full = simulate_drive_cycle(
-                            &self.cached_wltc_cycle,
-                            &self.spec.vehicle,
-                            &eff_map,
-                        )?;
-                        (
-                            100.0 * full.mean_motor_efficiency,
-                            full.unmet_wheel_wh,
-                            full.limited_s,
-                            full.motor_loss_wh,
-                        )
-                    } else {
-                        let rop = eval_wltc_rop_from_drive(&self.wltc_rops, &drive);
-                        let peak_torque_0 =
-                            (drive.torque_envelope(0.0).1 - drive.friction_torque(0.0)).max(0.0);
-                        metrics.insert("map_peak_torque_nm".into(), peak_torque_0);
-                        (
-                            rop.mean_motor_eff_pct,
-                            rop.unmet_wheel_wh,
-                            rop.limited_s,
-                            rop.loss_energy_wh,
-                        )
-                    };
+                let (wltc_eff_pct, unmet_wheel_wh, limited_s, motor_loss_wh) = if self.spec.use_full_wltc_in_stage3 {
+                    let eff_map = compute_map(
+                        &drive,
+                        &EffMapSettings {
+                            speed_max_rpm: self.spec.speed_max_rpm,
+                            n_speed: self.opts.effmap_n_speed,
+                            n_torque: self.opts.effmap_n_torque,
+                        },
+                    )?;
+                    metrics.insert("map_peak_torque_nm".into(), eff_map.peak_torque);
+                    metrics.insert("map_peak_power_kw".into(), eff_map.peak_power_w * 1e-3);
+                    metrics.insert("map_peak_eff_pct".into(), eff_map.peak_efficiency * 100.0);
+                    let full = simulate_drive_cycle(&self.cached_wltc_cycle, &self.spec.vehicle, &eff_map)?;
+                    (100.0 * full.mean_motor_efficiency, full.unmet_wheel_wh, full.limited_s, full.motor_loss_wh)
+                } else {
+                    let rop = eval_wltc_rop_from_drive(&self.wltc_rops, &drive);
+                    let peak_torque_0 = (drive.torque_envelope(0.0).1 - drive.friction_torque(0.0)).max(0.0);
+                    metrics.insert("map_peak_torque_nm".into(), peak_torque_0);
+                    (rop.mean_motor_eff_pct, rop.unmet_wheel_wh, rop.limited_s, rop.loss_energy_wh)
+                };
 
                 let mut objectives = BTreeMap::new();
                 objectives.insert("neg_wltc_eff_pct".into(), -wltc_eff_pct);
@@ -3478,12 +3045,7 @@ impl TopOptPhysics for CachedStatorMotorHarness {
                 Ok(StageOutcome {
                     objectives,
                     objective_grads: BTreeMap::new(),
-                    constraints: vec![ConstraintMargin::le(
-                        "unmet_wheel_wh",
-                        unmet_wheel_wh,
-                        0.0,
-                        "Wh",
-                    )],
+                    constraints: vec![ConstraintMargin::le("unmet_wheel_wh", unmet_wheel_wh, 0.0, "Wh")],
                     constraint_grads: Vec::new(),
                     metrics,
                     snapshot: None,
@@ -3524,12 +3086,7 @@ fn build_rotor_sdf_components(params: &IpmRotorParams) -> RotorSdfParts {
     let barriers = multi.regions[1].sdf.clone();
     let magnets = multi.regions.get(2).map(|r| r.sdf.clone());
     let bbox = multi.regions[0].bbox;
-    RotorSdfParts {
-        iron_annulus,
-        barriers,
-        magnets,
-        bbox,
-    }
+    RotorSdfParts { iron_annulus, barriers, magnets, bbox }
 }
 
 struct GeomChecks {
@@ -3576,10 +3133,7 @@ fn check_magnet_containment_and_clearances(
             let sx = -1.0 + 2.0 * (ix as f64) / ((NX - 1) as f64);
             for iy in 0..NY {
                 let sy = -1.0 + 2.0 * (iy as f64) / ((NY - 1) as f64);
-                let p = [
-                    c[0] + sx * hx * u[0] + sy * hy * n[0],
-                    c[1] + sx * hx * u[1] + sy * hy * n[1],
-                ];
+                let p = [c[0] + sx * hx * u[0] + sy * hy * n[0], c[1] + sx * hx * u[1] + sy * hy * n[1]];
                 let r = p[0].hypot(p[1]);
                 min_inner_clr = min_inner_clr.min(r - r_inner);
                 min_outer_margin = min_outer_margin.min(r_outer - r);
@@ -3668,33 +3222,17 @@ fn build_stage0_snapshot(
     mag_mass_kg: f64,
 ) -> TopologySnapshot {
     let hs = spec.half_sector_rad();
-    let eff_iron = Implicit2D::Subtract {
-        a: Box::new(unrot.iron_annulus.clone()),
-        b: Box::new(unrot.barriers.clone()),
-    };
-    let iron_rot = Implicit2D::Rotate {
-        inner: Box::new(eff_iron.clone()),
-        angle_rad: hs,
-    };
+    let eff_iron =
+        Implicit2D::Subtract { a: Box::new(unrot.iron_annulus.clone()), b: Box::new(unrot.barriers.clone()) };
+    let iron_rot = Implicit2D::Rotate { inner: Box::new(eff_iron.clone()), angle_rad: hs };
     let mut contours = Vec::new();
     for c in extract_contours_2d(&iron_rot, rotate_bbox(*unrot_bbox, hs), 56, 56, 0.0, 2) {
-        contours.push(ContourPoly {
-            region: "rotor_iron".into(),
-            closed: c.closed,
-            pts: c.points,
-        });
+        contours.push(ContourPoly { region: "rotor_iron".into(), closed: c.closed, pts: c.points });
     }
     if let Some(mags) = &unrot.magnets {
-        let mags_rot = Implicit2D::Rotate {
-            inner: Box::new(mags.clone()),
-            angle_rad: hs,
-        };
+        let mags_rot = Implicit2D::Rotate { inner: Box::new(mags.clone()), angle_rad: hs };
         for c in extract_contours_2d(&mags_rot, rotate_bbox(*unrot_bbox, hs), 48, 48, 0.0, 2) {
-            contours.push(ContourPoly {
-                region: "magnets".into(),
-                closed: c.closed,
-                pts: c.points,
-            });
+            contours.push(ContourPoly { region: "magnets".into(), closed: c.closed, pts: c.points });
         }
     }
 
@@ -3732,12 +3270,7 @@ fn build_stage0_snapshot(
 
 fn rotate_bbox(bb: [[f64; 2]; 2], ang: f64) -> [[f64; 2]; 2] {
     let (s, c) = ang.sin_cos();
-    let corners = [
-        [bb[0][0], bb[0][1]],
-        [bb[1][0], bb[0][1]],
-        [bb[1][0], bb[1][1]],
-        [bb[0][0], bb[1][1]],
-    ];
+    let corners = [[bb[0][0], bb[0][1]], [bb[1][0], bb[0][1]], [bb[1][0], bb[1][1]], [bb[0][0], bb[1][1]]];
     let mut min_p = [f64::INFINITY; 2];
     let mut max_p = [f64::NEG_INFINITY; 2];
     for p in corners {
@@ -3767,12 +3300,8 @@ fn rasterize_mesh_scalar_snapshot(
     let x1 = bbox.1[0];
     let y0 = bbox.0[1];
     let y1 = bbox.1[1];
-    let xs: Vec<f64> = (0..nx)
-        .map(|i| x0 + (x1 - x0) * i as f64 / (nx - 1) as f64)
-        .collect();
-    let ys: Vec<f64> = (0..ny)
-        .map(|j| y0 + (y1 - y0) * j as f64 / (ny - 1) as f64)
-        .collect();
+    let xs: Vec<f64> = (0..nx).map(|i| x0 + (x1 - x0) * i as f64 / (nx - 1) as f64).collect();
+    let ys: Vec<f64> = (0..ny).map(|j| y0 + (y1 - y0) * j as f64 / (ny - 1) as f64).collect();
     let inv_dx = (nx - 1) as f64 / (x1 - x0).max(1e-12);
     let inv_dy = (ny - 1) as f64 / (y1 - y0).max(1e-12);
 
@@ -3882,15 +3411,7 @@ impl TriMeshLookup2D {
             tris.push((a, b, c));
         }
         if !x_min.is_finite() {
-            return Self {
-                origin: [0.0, 0.0],
-                inv_dx: 1.0,
-                inv_dy: 1.0,
-                nx: 1,
-                ny: 1,
-                cells: vec![Vec::new()],
-                tris,
-            };
+            return Self { origin: [0.0, 0.0], inv_dx: 1.0, inv_dy: 1.0, nx: 1, ny: 1, cells: vec![Vec::new()], tris };
         }
         let nx = 24usize;
         let ny = 24usize;
@@ -3914,15 +3435,7 @@ impl TriMeshLookup2D {
                 }
             }
         }
-        Self {
-            origin: [x_min, y_min],
-            inv_dx,
-            inv_dy,
-            nx,
-            ny,
-            cells,
-            tris,
-        }
+        Self { origin: [x_min, y_min], inv_dx, inv_dy, nx, ny, cells, tris }
     }
 
     fn locate(&self, p: [f64; 2]) -> Option<usize> {
@@ -3965,8 +3478,7 @@ fn average_tri_scalar_to_nodes_2d(mesh: &Mesh, elem_vals: &[f64]) -> Vec<f64> {
         let p0 = mesh.nodes[el[0] as usize];
         let p1 = mesh.nodes[el[1] as usize];
         let p2 = mesh.nodes[el[2] as usize];
-        let area =
-            0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
         let w = area.max(1e-18);
         for &nd in el.iter().take(3) {
             let ni = nd as usize;
@@ -3976,9 +3488,7 @@ fn average_tri_scalar_to_nodes_2d(mesh: &Mesh, elem_vals: &[f64]) -> Vec<f64> {
             }
         }
     }
-    (0..n_nodes)
-        .map(|ni| if wsum[ni] > 0.0 { sum[ni] / wsum[ni] } else { 0.0 })
-        .collect()
+    (0..n_nodes).map(|ni| if wsum[ni] > 0.0 { sum[ni] / wsum[ni] } else { 0.0 }).collect()
 }
 
 /// Maps 1-pole nodal von Mises stress [MPa] onto full-360° 3D extruded rotor stack vertices by
@@ -4012,10 +3522,7 @@ fn map_pole_nodal_stress_to_3d_verts(
     let cell_h = (span / 20.0).max(1e-4);
     let inv_h = 1.0 / cell_h;
     let key = |p: [f64; 2]| -> (i32, i32) {
-        (
-            ((p[0] - lo[0]) * inv_h).floor() as i32,
-            ((p[1] - lo[1]) * inv_h).floor() as i32,
-        )
+        (((p[0] - lo[0]) * inv_h).floor() as i32, ((p[1] - lo[1]) * inv_h).floor() as i32)
     };
     let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(valid.len());
     for (vi, &(p, _)) in valid.iter().enumerate() {
@@ -4076,11 +3583,7 @@ fn map_pole_nodal_stress_to_3d_verts(
     out
 }
 
-fn compute_rotor_elem_pm_dirs(
-    mesh: &Mesh,
-    params: &IpmRotorParams,
-    half_sector: f64,
-) -> Vec<Option<[f64; 2]>> {
+fn compute_rotor_elem_pm_dirs(mesh: &Mesh, params: &IpmRotorParams, half_sector: f64) -> Vec<Option<[f64; 2]>> {
     let (sh, ch) = half_sector.sin_cos();
     let mut dirs = vec![None; mesh.elems.len()];
 
@@ -4088,14 +3591,10 @@ fn compute_rotor_elem_pm_dirs(
         if mesh.elem_region_of(ei) != ROTOR_REG_MAGNET {
             continue;
         }
-        let cx = (mesh.nodes[elem[0] as usize][0]
-            + mesh.nodes[elem[1] as usize][0]
-            + mesh.nodes[elem[2] as usize][0])
-            / 3.0;
-        let cy = (mesh.nodes[elem[0] as usize][1]
-            + mesh.nodes[elem[1] as usize][1]
-            + mesh.nodes[elem[2] as usize][1])
-            / 3.0;
+        let cx =
+            (mesh.nodes[elem[0] as usize][0] + mesh.nodes[elem[1] as usize][0] + mesh.nodes[elem[2] as usize][0]) / 3.0;
+        let cy =
+            (mesh.nodes[elem[0] as usize][1] + mesh.nodes[elem[1] as usize][1] + mesh.nodes[elem[2] as usize][1]) / 3.0;
         // Rotate back into centered local frame [-half_sector, +half_sector].
         let lx = cx * ch + cy * sh;
         let ly = -cx * sh + cy * ch;
@@ -4134,12 +3633,7 @@ fn compute_rotor_elem_pm_dirs(
     dirs
 }
 
-fn compute_pm_demag_metrics(
-    rotor_model: &Fem2dModel,
-    elem_h: &[[f64; 2]],
-    pm: &PmSpec,
-    temp_c: f64,
-) -> (f64, f64) {
+fn compute_pm_demag_metrics(rotor_model: &Fem2dModel, elem_h: &[[f64; 2]], pm: &PmSpec, temp_c: f64) -> (f64, f64) {
     let mut min_margin = f64::INFINITY;
     let mut demag_area = 0.0_f64;
     let mut total_pm_area = 0.0_f64;
@@ -4154,8 +3648,7 @@ fn compute_pm_demag_metrics(
         let p0 = rotor_model.nodes[elem[0]];
         let p1 = rotor_model.nodes[elem[1]];
         let p2 = rotor_model.nodes[elem[2]];
-        let area =
-            0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
         total_pm_area += area;
 
         let h = elem_h.get(ei).copied().unwrap_or([0.0, 0.0]);
@@ -4167,11 +3660,7 @@ fn compute_pm_demag_metrics(
         }
     }
 
-    let frac = if total_pm_area > 0.0 {
-        demag_area / total_pm_area
-    } else {
-        0.0
-    };
+    let frac = if total_pm_area > 0.0 { demag_area / total_pm_area } else { 0.0 };
     let margin = if min_margin.is_finite() { min_margin } else { 100.0 };
     (margin, frac)
 }
@@ -4195,11 +3684,8 @@ fn build_cached_stator_model(
     let slot_h = (r_yoke_in - r_slot_in).max(0.002);
     let r_slot_mid = 0.5 * (r_slot_in + r_yoke_in);
 
-    let bg_air = Implicit2D::Annulus {
-        center: [0.0, 0.0],
-        inner_radius: r_gap_mid * 0.99,
-        outer_radius: r_st_out * 1.01,
-    };
+    let bg_air =
+        Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_gap_mid * 0.99, outer_radius: r_st_out * 1.01 };
 
     let mut openings = Vec::with_capacity(q_slots);
     let mut belt_a = Vec::new();
@@ -4232,34 +3718,18 @@ fn build_cached_stator_model(
         }
     }
 
-    let stator_annulus = Implicit2D::Annulus {
-        center: [0.0, 0.0],
-        inner_radius: r_st_in,
-        outer_radius: r_st_out,
-    };
+    let stator_annulus = Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_st_in, outer_radius: r_st_out };
     let stator_iron_sdf = if openings.is_empty() {
         stator_annulus
     } else {
         Implicit2D::Subtract {
             a: Box::new(stator_annulus),
-            b: Box::new(Implicit2D::SmoothUnionAll {
-                items: openings,
-                k: 0.0,
-            }),
+            b: Box::new(Implicit2D::SmoothUnionAll { items: openings, k: 0.0 }),
         }
     };
-    let phase_a_sdf = Implicit2D::SmoothUnionAll {
-        items: belt_a,
-        k: 0.0,
-    };
-    let phase_b_sdf = Implicit2D::SmoothUnionAll {
-        items: belt_b,
-        k: 0.0,
-    };
-    let phase_c_sdf = Implicit2D::SmoothUnionAll {
-        items: belt_c,
-        k: 0.0,
-    };
+    let phase_a_sdf = Implicit2D::SmoothUnionAll { items: belt_a, k: 0.0 };
+    let phase_b_sdf = Implicit2D::SmoothUnionAll { items: belt_b, k: 0.0 };
+    let phase_c_sdf = Implicit2D::SmoothUnionAll { items: belt_c, k: 0.0 };
 
     let f_air = |pt: [f64; 2]| bg_air.eval(pt);
     let f_iron = |pt: [f64; 2]| stator_iron_sdf.eval(pt);
@@ -4304,8 +3774,7 @@ fn build_cached_stator_model(
     let sets = extract_sector_boundary_sets(&stator_mesh, &pin, tol);
     let stator_gap_edges = extract_inner_arc_edges(&stator_mesh, r_gap_mid, [0.0, 0.0], tol);
 
-    if stator_gap_edges.is_empty() || sets.outer_arc_nodes.is_empty() || sets.periodic_pairs.is_empty()
-    {
+    if stator_gap_edges.is_empty() || sets.outer_arc_nodes.is_empty() || sets.periodic_pairs.is_empty() {
         return Err("cached stator sector boundary extraction incomplete".into());
     }
 
@@ -4315,13 +3784,7 @@ fn build_cached_stator_model(
     model.set_region(STATOR_REG_AIR, RegionProp2D::default());
     model.set_region(
         STATOR_REG_IRON,
-        RegionProp2D {
-            mat: steel,
-            sigma_override: Some(0.0),
-            temp_c: 90.0,
-            pm_dir: None,
-            j_src: 0.0,
-        },
+        RegionProp2D { mat: steel, sigma_override: Some(0.0), temp_c: 90.0, pm_dir: None, j_src: 0.0 },
     );
     let cu_mat = MagMaterial::air();
     for reg in [STATOR_REG_PHASE_A, STATOR_REG_PHASE_B, STATOR_REG_PHASE_C] {
@@ -4339,17 +3802,10 @@ fn build_cached_stator_model(
 
     let od_u32: Vec<u32> = sets.outer_arc_nodes.iter().map(|&n| n as u32).collect();
     let od_vals = vec![0.0; od_u32.len()];
-    model.add_bc(Bc2D::Dirichlet {
-        nodes: od_u32,
-        values: od_vals,
-    });
+    model.add_bc(Bc2D::Dirichlet { nodes: od_u32, values: od_vals });
     let master: Vec<u32> = sets.periodic_pairs.iter().map(|&(m, _)| m as u32).collect();
     let slave: Vec<u32> = sets.periodic_pairs.iter().map(|&(_, s)| s as u32).collect();
-    model.add_bc(Bc2D::Periodic {
-        master,
-        slave,
-        anti: true,
-    });
+    model.add_bc(Bc2D::Periodic { master, slave, anti: true });
 
     let turns = spec.hairpin.turns_per_pole_belt(spec);
     let r_phase = spec.hairpin.dc_phase_resistance_ohm(spec);
@@ -4467,11 +3923,7 @@ fn build_stator_canonical_cells(
             eq.push(best);
             area_sum_m2 += best_area;
         }
-        out.push(StatorCanonicalSteelCell {
-            elem_idx: ei,
-            area_sum_m2,
-            slot_equivalents: eq,
-        });
+        out.push(StatorCanonicalSteelCell { elem_idx: ei, area_sum_m2, slot_equivalents: eq });
     }
     out
 }
@@ -4520,18 +3972,11 @@ pub enum MagAdjointObjective {
     FluxLinkage { coil_vec: Vec<f64>, depth: f64 },
     /// Magnetic co-energy $J(\mathbf{a}, \bar{\rho}) = \text{depth}\sum_{e \in \Omega_{\text{obj}}} \Omega_e w'_e(B_e, \bar{\rho}_e)$ [J].
     /// `regions = None` integrates over all mesh elements.
-    MagneticCoEnergy {
-        regions: Option<Vec<u32>>,
-        depth: f64,
-    },
+    MagneticCoEnergy { regions: Option<Vec<u32>>, depth: f64 },
     /// Force projection $F = \mathbf{d} \cdot \int \mathbf{T}_{\mathrm{MST}}(\mathbf{B}) \cdot \mathbf{n}\,ds$ [N]
     /// over an air-gap element strip where each `(elem_idx, [nx * ds, ny * ds])` entry carries
     /// the unit outward normal scaled by contour strip arc-length-per-element $\Omega_e / \delta_{\text{band}}$.
-    MaxwellStressForce {
-        elem_normals: Vec<(usize, [f64; 2])>,
-        direction: [f64; 2],
-        depth: f64,
-    },
+    MaxwellStressForce { elem_normals: Vec<(usize, [f64; 2])>, direction: [f64; 2], depth: f64 },
 }
 
 /// Configuration for [`eval_nonlinear_mag_adjoint`].
@@ -4585,11 +4030,7 @@ pub fn maxwell_stress_band_normals(
         let p2 = mesh.nodes[elem[2] as usize];
         let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
         let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
-        if cx < band_box.0[0]
-            || cx > band_box.1[0]
-            || cy < band_box.0[1]
-            || cy > band_box.1[1]
-        {
+        if cx < band_box.0[0] || cx > band_box.1[0] || cy < band_box.0[1] || cy > band_box.1[1] {
             continue;
         }
         let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
@@ -4656,10 +4097,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
     cache: &mut MagAdjointCache,
 ) -> Result<MagAdjointResult, String> {
     if mesh.shape != ElemShape::Tri3 {
-        return Err(format!(
-            "eval_nonlinear_mag_adjoint currently requires Tri3 mesh (got {:?})",
-            mesh.shape
-        ));
+        return Err(format!("eval_nonlinear_mag_adjoint currently requires Tri3 mesh (got {:?})", mesh.shape));
     }
     let ne = mesh.elems.len();
     let nn = mesh.nodes.len();
@@ -4672,16 +4110,10 @@ pub fn eval_nonlinear_mag_adjoint_cached(
         return Err(format!("design_mask len {} != elem count {ne}", mask.len()));
     }
     if !cfg.j_src_elem.is_empty() && cfg.j_src_elem.len() != ne {
-        return Err(format!(
-            "j_src_elem len {} != elem count {ne}",
-            cfg.j_src_elem.len()
-        ));
+        return Err(format!("j_src_elem len {} != elem count {ne}", cfg.j_src_elem.len()));
     }
     if !cfg.rhs_nodal.is_empty() && cfg.rhs_nodal.len() != nn {
-        return Err(format!(
-            "rhs_nodal len {} != node count {nn}",
-            cfg.rhs_nodal.len()
-        ));
+        return Err(format!("rhs_nodal len {} != node count {nn}", cfg.rhs_nodal.len()));
     }
 
     let dof_map = DofMap::build(nn, cfg.dirichlet, cfg.periodic_pairs)?;
@@ -4718,12 +4150,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
                 k0[a][b] = area * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1]);
             }
         }
-        tris.push(Tri3Kinematics {
-            nodes: [n0, n1, n2],
-            area,
-            dn,
-            k0,
-        });
+        tris.push(Tri3Kinematics { nodes: [n0, n1, n2], area, dn, k0 });
     }
 
     // Density interpolation weights f_e and df_e/d(rho_e).
@@ -4736,11 +4163,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
             let r_eff = rho_bar[ei].clamp(rho_min, 1.0);
             let (f, df) = cfg.interpolation.eval_and_deriv(r_eff);
             f_rho[ei] = f;
-            df_rho[ei] = if rho_bar[ei] >= rho_min && rho_bar[ei] <= 1.0 {
-                df
-            } else {
-                0.0
-            };
+            df_rho[ei] = if rho_bar[ei] >= rho_min && rho_bar[ei] <= 1.0 { df } else { 0.0 };
         } else {
             // Passive elements carry clamped constant density (rho_bar > 0.5 => steel, else air)
             // with zero sensitivity to design variables.
@@ -4791,11 +4214,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
         let az = scatter_az(a_free);
         let mut res_full = vec![0.0_f64; nn];
         let mut energy = 0.0_f64;
-        let mut trips = if need_kt {
-            Vec::with_capacity(ne * 9)
-        } else {
-            Vec::new()
-        };
+        let mut trips = if need_kt { Vec::with_capacity(ne * 9) } else { Vec::new() };
 
         for (ei, tri) in tris.iter().enumerate() {
             let ae = [az[tri.nodes[0]], az[tri.nodes[1]], az[tri.nodes[2]]];
@@ -4950,14 +4369,10 @@ pub fn eval_nonlinear_mag_adjoint_cached(
         }
         // Fallback to sparse LU in case strong saturation tangent slightly perturbs numerical PD.
         if cache.sym_lu.is_none() {
-            cache.sym_lu = Some(
-                SymbolicLu::try_new(mat.symbolic())
-                    .map_err(|e| format!("symbolic LU failed: {e:?}"))?,
-            );
+            cache.sym_lu = Some(SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("symbolic LU failed: {e:?}"))?);
         }
         let sym_lu = cache.sym_lu.as_ref().unwrap().clone();
-        let lu = Lu::try_new_with_symbolic(sym_lu, mat.as_ref())
-            .map_err(|e| format!("sparse LU failed: {e:?}"))?;
+        let lu = Lu::try_new_with_symbolic(sym_lu, mat.as_ref()).map_err(|e| format!("sparse LU failed: {e:?}"))?;
         Ok(FactorizedKt::GenLu(lu))
     };
 
@@ -4994,11 +4409,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
         let mut alpha = 1.0_f64;
         if rel_res > 1e-6 {
             for _ in 0..24 {
-                let cand: Vec<f64> = a_free
-                    .iter()
-                    .zip(da.iter())
-                    .map(|(&a, &d)| a + alpha * d)
-                    .collect();
+                let cand: Vec<f64> = a_free.iter().zip(da.iter()).map(|(&a, &d)| a + alpha * d).collect();
                 let (pi_try, _, _) = assemble_state(&cand, false);
                 if pi_try <= pi + 1e-4 * alpha * slope {
                     break;
@@ -5007,11 +4418,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
             }
         } else {
             for _ in 0..8 {
-                let cand: Vec<f64> = a_free
-                    .iter()
-                    .zip(da.iter())
-                    .map(|(&a, &d)| a + alpha * d)
-                    .collect();
+                let cand: Vec<f64> = a_free.iter().zip(da.iter()).map(|(&a, &d)| a + alpha * d).collect();
                 let (_, r_try, _) = assemble_state(&cand, false);
                 let rn_try = r_try.iter().map(|v| v * v).sum::<f64>().sqrt();
                 if rn_try <= r_norm * (1.0 + 1e-6) {
@@ -5059,10 +4466,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
     match obj {
         MagAdjointObjective::FluxLinkage { coil_vec, depth } => {
             if coil_vec.len() != nn {
-                return Err(format!(
-                    "FluxLinkage coil_vec len {} != node count {nn}",
-                    coil_vec.len()
-                ));
+                return Err(format!("FluxLinkage coil_vec len {} != node count {nn}", coil_vec.len()));
             }
             for i in 0..nn {
                 j_val += depth * coil_vec[i] * az[i];
@@ -5070,8 +4474,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
             }
         }
         MagAdjointObjective::MagneticCoEnergy { regions, depth } => {
-            let reg_filter: Option<HashSet<u32>> =
-                regions.as_ref().map(|v| v.iter().copied().collect());
+            let reg_filter: Option<HashSet<u32>> = regions.as_ref().map(|v| v.iter().copied().collect());
             for (ei, tri) in tris.iter().enumerate() {
                 if let Some(rf) = &reg_filter
                     && !rf.contains(&mesh.elem_region_of(ei))
@@ -5102,11 +4505,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
                 }
             }
         }
-        MagAdjointObjective::MaxwellStressForce {
-            elem_normals,
-            direction,
-            depth,
-        } => {
+        MagAdjointObjective::MaxwellStressForce { elem_normals, direction, depth } => {
             let dl = direction[0].hypot(direction[1]).max(1e-18);
             let dir = [direction[0] / dl, direction[1] / dl];
             for &(ei, svec) in elem_normals {
@@ -5152,11 +4551,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
             continue;
         }
         let ae = [az[tri.nodes[0]], az[tri.nodes[1]], az[tri.nodes[2]]];
-        let le = [
-            lambda_full[tri.nodes[0]],
-            lambda_full[tri.nodes[1]],
-            lambda_full[tri.nodes[2]],
-        ];
+        let le = [lambda_full[tri.nodes[0]], lambda_full[tri.nodes[1]], lambda_full[tri.nodes[2]]];
         let b2 = elem_b[ei][0].powi(2) + elem_b[ei][1].powi(2);
         let (nu_iron, _) = cfg.iron_bh.eval_nu_dnu(b2);
         let mut lka = 0.0_f64;
@@ -5168,14 +4563,7 @@ pub fn eval_nonlinear_mag_adjoint_cached(
         d_obj_d_rho[ei] = dj_drho_explicit[ei] - dr_e;
     }
 
-    Ok(MagAdjointResult {
-        objective: j_val,
-        d_obj_d_rho,
-        az,
-        elem_b,
-        newton_iters: iters,
-        relative_residual: rel_res,
-    })
+    Ok(MagAdjointResult { objective: j_val, d_obj_d_rho, az, elem_b, newton_iters: iters, relative_residual: rel_res })
 }
 
 // =================================================================================================
@@ -5196,77 +4584,50 @@ mod tests {
         let params_prius = prius.theta_to_rotor_params(&th_prius).unwrap();
         let mass_prius = prius.closed_form_magnet_mass_kg(&params_prius);
         let expected_prius = 16.0 * 0.0508 * 7500.0 * 0.01788 * 0.00716;
-        assert!(
-            (mass_prius - expected_prius).abs() < 1e-6,
-            "Prius PM mass {mass_prius} != {expected_prius}"
-        );
+        assert!((mass_prius - expected_prius).abs() < 1e-6, "Prius PM mass {mass_prius} != {expected_prius}");
 
         // 2. Verify Mode A EV 150 kW hairpin & ORNL Prius baselines pass Stage 0 DFM cleanly
         //    and Mode B B-spline pocket maps cleanly.
         let prius_harness =
-            CachedStatorMotorHarness::new(prius.clone(), MotorHarnessOptions::default())
-                .expect("prius harness init");
+            CachedStatorMotorHarness::new(prius.clone(), MotorHarnessOptions::default()).expect("prius harness init");
         let cancel = AtomicBool::new(false);
         let mut p_state: Box<dyn Any + Send> = Box::new(());
-        let st0_prius = prius_harness
-            .eval_stage(0, &th_prius, false, &mut p_state, &cancel)
-            .expect("prius stage 0");
-        assert!(
-            st0_prius.is_feasible(),
-            "Prius baseline Stage 0 failed DFM constraints: {:?}",
-            st0_prius.constraints
-        );
+        let st0_prius = prius_harness.eval_stage(0, &th_prius, false, &mut p_state, &cancel).expect("prius stage 0");
+        assert!(st0_prius.is_feasible(), "Prius baseline Stage 0 failed DFM constraints: {:?}", st0_prius.constraints);
 
         let ev_spec = MotorTopOptSpec::ev_150kw_hairpin_ipm();
-        let harness =
-            CachedStatorMotorHarness::new(ev_spec.clone(), MotorHarnessOptions::default())
-                .expect("cached stator harness init");
+        let harness = CachedStatorMotorHarness::new(ev_spec.clone(), MotorHarnessOptions::default())
+            .expect("cached stator harness init");
         let th_base = harness.baseline().expect("baseline theta");
         let mut state: Box<dyn Any + Send> = Box::new(());
-        let st0_base = harness
-            .eval_stage(0, &th_base, false, &mut state, &cancel)
-            .expect("stage 0 baseline");
-        assert!(
-            st0_base.is_feasible(),
-            "baseline Stage 0 failed DFM constraints: {:?}",
-            st0_base.constraints
-        );
+        let st0_base = harness.eval_stage(0, &th_base, false, &mut state, &cancel).expect("stage 0 baseline");
+        assert!(st0_base.is_feasible(), "baseline Stage 0 failed DFM constraints: {:?}", st0_base.constraints);
         assert!(st0_base.metrics["magnet_mass_kg"] > 1.5);
         assert!(st0_base.snapshot.is_some());
 
         // Mode B parameter mapping sanity check + Stage 0 containment check.
-        let ev_mode_b = MotorTopOptSpec::ev_150kw_hairpin_ipm().with_mode(
-            MotorParamMode::BSplineVShape {
-                nu: 4,
-                nv: 4,
-                theta_margin_rad: 0.02,
-            },
-        );
+        let ev_mode_b = MotorTopOptSpec::ev_150kw_hairpin_ipm().with_mode(MotorParamMode::BSplineVShape {
+            nu: 4,
+            nv: 4,
+            theta_margin_rad: 0.02,
+        });
         let th_b = ev_mode_b.baseline_theta();
         assert_eq!(th_b.len(), 5 + 16);
         let p_b = ev_mode_b.theta_to_rotor_params(&th_b).unwrap();
         assert!(matches!(p_b.barrier_mode, IpmBarrierMode::BSplinePocket { .. }));
-        let b_harness =
-            CachedStatorMotorHarness::new(ev_mode_b.clone(), MotorHarnessOptions::default())
-                .expect("mode b harness init");
+        let b_harness = CachedStatorMotorHarness::new(ev_mode_b.clone(), MotorHarnessOptions::default())
+            .expect("mode b harness init");
         let mut b_state: Box<dyn Any + Send> = Box::new(());
-        let st0_b = b_harness
-            .eval_stage(0, &th_b, false, &mut b_state, &cancel)
-            .expect("mode b stage 0");
-        assert!(
-            st0_b.is_feasible(),
-            "Mode B baseline Stage 0 failed: {:?}",
-            st0_b.constraints
-        );
+        let st0_b = b_harness.eval_stage(0, &th_b, false, &mut b_state, &cancel).expect("mode b stage 0");
+        assert!(st0_b.is_feasible(), "Mode B baseline Stage 0 failed: {:?}", st0_b.constraints);
         assert!(st0_b.metrics.contains_key("magnet_containment_mm"));
 
         // Push Mode B magnet past the inner rotor bore so SDF containment + inner web catch it in Stage 0.
         let mut th_b_bad = th_b.clone();
         th_b_bad[0] = 0.02; // pm_r_frac_0 near inner bore
         th_b_bad[2] = 0.030; // long magnet crossing inner bore
-        let st0_b_bad = b_harness
-            .eval_stage(0, &th_b_bad, false, &mut b_state, &cancel)
-            .expect("mode b invalid stage 0");
+        let st0_b_bad =
+            b_harness.eval_stage(0, &th_b_bad, false, &mut b_state, &cancel).expect("mode b invalid stage 0");
         assert!(!st0_b_bad.is_feasible(), "bore-crossing magnet must fail Stage 0");
         let contain_c = st0_b_bad
             .constraints
@@ -5284,34 +4645,20 @@ mod tests {
         let mut th_bad = th_base.clone();
         // cap_out_dr_m_0 sits at index 8 -> push outward into the outer bridge zone.
         th_bad[8] = 0.0080;
-        let st0_bad = harness
-            .eval_stage(0, &th_bad, false, &mut state, &cancel)
-            .expect("stage 0 invalid");
+        let st0_bad = harness.eval_stage(0, &th_bad, false, &mut state, &cancel).expect("stage 0 invalid");
         assert!(!st0_bad.is_feasible(), "thin-bridge candidate must fail Stage 0");
-        let bridge_c = st0_bad
-            .constraints
-            .iter()
-            .find(|c| c.name == "radial_bridge_m")
-            .expect("radial_bridge_m constraint");
-        assert!(
-            bridge_c.violation > 0.0,
-            "expected positive radial_bridge_m violation, got {:?}",
-            bridge_c
-        );
+        let bridge_c =
+            st0_bad.constraints.iter().find(|c| c.name == "radial_bridge_m").expect("radial_bridge_m constraint");
+        assert!(bridge_c.violation > 0.0, "expected positive radial_bridge_m violation, got {:?}", bridge_c);
 
         // 4. Verify radial_bridge_m is decoupled from min_dfm_wall_m when bridge sits between
         //    min_outer_bridge_m (1.0 mm) and min_web_m (1.2 mm).
         let mut th_mid_bridge = th_base.clone();
         // Baseline EV outer bridge is ~4.4 mm; push outward by ~3.3 mm -> ~1.1 mm bridge.
         th_mid_bridge[8] = 0.0043;
-        let st0_mid = harness
-            .eval_stage(0, &th_mid_bridge, false, &mut state, &cancel)
-            .expect("stage 0 mid bridge");
+        let st0_mid = harness.eval_stage(0, &th_mid_bridge, false, &mut state, &cancel).expect("stage 0 mid bridge");
         let rb_mm = st0_mid.metrics["radial_bridge_mm"];
-        assert!(
-            rb_mm < 1.25 && rb_mm > 0.85,
-            "test setup expected ~1.1 mm bridge, got {rb_mm:.3} mm"
-        );
+        assert!(rb_mm < 1.25 && rb_mm > 0.85, "test setup expected ~1.1 mm bridge, got {rb_mm:.3} mm");
         let wall_mm = st0_mid.metrics["min_wall_mm"];
         // When evaluated independently on the DFM grid, min_wall_mm is not forced equal to rb_mm
         // by DfmSpec::radial_bridge overwriting it.
@@ -5328,26 +4675,15 @@ mod tests {
         let pmsm = PmsmSpec {
             pole_pairs: spec.pole_pairs as f64,
             rs: 0.011,
-            machine: MachineKind::Linear {
-                ld: 0.18e-3,
-                lq: 0.52e-3,
-                psif: 0.082,
-            },
+            machine: MachineKind::Linear { ld: 0.18e-3, lq: 0.52e-3, psif: 0.082 },
             k_hyst: 0.045,
             k_eddy: 0.00018,
             t_coulomb: spec.t_coulomb,
             b_visc: spec.b_visc,
         };
         let drive = MotorDrive::new(pmsm, spec.limits.clone());
-        let map = compute_map(
-            &drive,
-            &EffMapSettings {
-                speed_max_rpm: spec.speed_max_rpm,
-                n_speed: 37,
-                n_torque: 31,
-            },
-        )
-        .expect("compute_map");
+        let map = compute_map(&drive, &EffMapSettings { speed_max_rpm: spec.speed_max_rpm, n_speed: 37, n_torque: 31 })
+            .expect("compute_map");
 
         let cycle = DriveCycle::wltp_class3();
         let full = simulate_drive_cycle(&cycle, &spec.vehicle, &map).expect("simulate_drive_cycle");
@@ -5364,19 +4700,12 @@ mod tests {
             rop_eval.mean_motor_eff_pct,
             100.0 * full.mean_motor_efficiency
         );
-        assert!(
-            (rop_eval.unmet_wheel_wh - full.unmet_wheel_wh).abs() < 1.0,
-            "unmet wheel shortfall mismatch"
-        );
+        assert!((rop_eval.unmet_wheel_wh - full.unmet_wheel_wh).abs() < 1.0, "unmet wheel shortfall mismatch");
 
         let rop_drive = eval_wltc_rop_from_drive(&rops, &drive);
-        let err_drive_pp =
-            (rop_drive.mean_motor_eff_pct - 100.0 * full.mean_motor_efficiency).abs();
+        let err_drive_pp = (rop_drive.mean_motor_eff_pct - 100.0 * full.mean_motor_efficiency).abs();
         // Exact drive operating points vs 37x31 bilinearly interpolated map differ by ~0.12 pp.
-        assert!(
-            err_drive_pp < 0.2,
-            "WLTC drive ROP error {err_drive_pp:.4} pp >= 0.2 pp"
-        );
+        assert!(err_drive_pp < 0.2, "WLTC drive ROP error {err_drive_pp:.4} pp >= 0.2 pp");
     }
 
     #[test]
@@ -5435,13 +4764,7 @@ mod tests {
             }
         }
 
-        let mut mesh = Mesh {
-            nodes,
-            elems,
-            shape: ElemShape::Tri3,
-            elem_region,
-            ..Default::default()
-        };
+        let mut mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region, ..Default::default() };
         mesh.finalize();
 
         let mut dirichlet = Vec::new();
@@ -5466,38 +4789,22 @@ mod tests {
             }
             v
         };
-        let mst_normals = maxwell_stress_band_normals(
-            &mesh,
-            &[reg_air],
-            ([0.044, 0.012], [0.056, 0.048]),
-            [1.0, 0.0],
-            dx,
-        );
+        let mst_normals =
+            maxwell_stress_band_normals(&mesh, &[reg_air], ([0.044, 0.012], [0.056, 0.048]), [1.0, 0.0], dx);
         assert!(!mst_normals.is_empty());
 
-        let probe_elems: Vec<usize> = design_mask
-            .iter()
-            .enumerate()
-            .filter_map(|(ei, &m)| m.then_some(ei))
-            .step_by(9)
-            .take(5)
-            .collect();
+        let probe_elems: Vec<usize> =
+            design_mask.iter().enumerate().filter_map(|(ei, &m)| m.then_some(ei)).step_by(9).take(5).collect();
         assert!(!probe_elems.is_empty());
 
         for (interp, obj) in [
             (
                 ReluctivityInterpolation::Simp { penalty: 3.0 },
-                MagAdjointObjective::FluxLinkage {
-                    coil_vec: coil_vec.clone(),
-                    depth: 0.05,
-                },
+                MagAdjointObjective::FluxLinkage { coil_vec: coil_vec.clone(), depth: 0.05 },
             ),
             (
                 ReluctivityInterpolation::Ramp { q: 4.0 },
-                MagAdjointObjective::MagneticCoEnergy {
-                    regions: Some(vec![reg_air, reg_design]),
-                    depth: 0.05,
-                },
+                MagAdjointObjective::MagneticCoEnergy { regions: Some(vec![reg_air, reg_design]), depth: 0.05 },
             ),
             (
                 ReluctivityInterpolation::Simp { penalty: 2.5 },
@@ -5527,11 +4834,7 @@ mod tests {
                 "Newton failed to reach tight tolerance: rel_res={:.3e}",
                 res.relative_residual
             );
-            let max_b = res
-                .elem_b
-                .iter()
-                .map(|b| b[0].hypot(b[1]))
-                .fold(0.0_f64, f64::max);
+            let max_b = res.elem_b.iter().map(|b| b[0].hypot(b[1])).fold(0.0_f64, f64::max);
             assert!(max_b > 1.1, "C-core should saturate above 1.1 T, got {max_b:.3} T");
 
             let eps = 1e-6;
@@ -5540,12 +4843,8 @@ mod tests {
                 let mut rm = rho_bar.clone();
                 rp[ei] += eps;
                 rm[ei] -= eps;
-                let jp = eval_nonlinear_mag_adjoint(&mesh, &rp, Some(&design_mask), &cfg, &obj)
-                    .unwrap()
-                    .objective;
-                let jm = eval_nonlinear_mag_adjoint(&mesh, &rm, Some(&design_mask), &cfg, &obj)
-                    .unwrap()
-                    .objective;
+                let jp = eval_nonlinear_mag_adjoint(&mesh, &rp, Some(&design_mask), &cfg, &obj).unwrap().objective;
+                let jm = eval_nonlinear_mag_adjoint(&mesh, &rm, Some(&design_mask), &cfg, &obj).unwrap().objective;
                 let fd = (jp - jm) / (2.0 * eps);
                 let adj = res.d_obj_d_rho[ei];
                 let rel_err = (adj - fd).abs() / fd.abs().max(1e-10);
@@ -5587,13 +4886,7 @@ mod tests {
                 elem_region.push(0);
             }
         }
-        let mut slab_mesh = Mesh {
-            nodes,
-            elems,
-            shape: ElemShape::Tri3,
-            elem_region,
-            ..Default::default()
-        };
+        let mut slab_mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region, ..Default::default() };
         slab_mesh.finalize();
         let mut dirichlet = Vec::new();
         for j in 0..=ny {
@@ -5604,10 +4897,7 @@ mod tests {
         let air_bh = BhCurve::linear(1.0);
         let rho_zero = vec![0.0; ne];
         let j_src = vec![jz_val; ne];
-        let obj = MagAdjointObjective::MagneticCoEnergy {
-            regions: None,
-            depth: 1.0,
-        };
+        let obj = MagAdjointObjective::MagneticCoEnergy { regions: None, depth: 1.0 };
         let cfg = MagAdjointConfig {
             iron_bh: &air_bh,
             interpolation: ReluctivityInterpolation::Simp { penalty: 1.0 },
@@ -5620,8 +4910,7 @@ mod tests {
             newton_rtol: 1e-12,
             newton_max_iters: 30,
         };
-        let slab_res = eval_nonlinear_mag_adjoint(&slab_mesh, &rho_zero, None, &cfg, &obj)
-            .expect("slab solve");
+        let slab_res = eval_nonlinear_mag_adjoint(&slab_mesh, &rho_zero, None, &cfg, &obj).expect("slab solve");
         let az_peak_exact = (jz_val / (2.0 * NU0)) * (0.5 * lx) * (0.5 * lx);
         for (ni, pt) in slab_mesh.nodes.iter().enumerate() {
             let x = pt[0];
@@ -5665,10 +4954,9 @@ mod tests {
         let mut rho2 = Vec::new();
         for j in 0..ny2 {
             for i in 0..nx2 {
-                for tri in [
-                    [nid2(i, j), nid2(i + 1, j), nid2(i + 1, j + 1)],
-                    [nid2(i, j), nid2(i + 1, j + 1), nid2(i, j + 1)],
-                ] {
+                for tri in
+                    [[nid2(i, j), nid2(i + 1, j), nid2(i + 1, j + 1)], [nid2(i, j), nid2(i + 1, j + 1), nid2(i, j + 1)]]
+                {
                     let (rg, jz, rh) = if (i == 2 || i == 3) && (2..=5).contains(&j) {
                         (reg_coil, 2.5e7, 0.0)
                     } else if i < 2 || j >= 6 || j <= 1 {
@@ -5683,13 +4971,8 @@ mod tests {
                 }
             }
         }
-        let mut mesh2 = Mesh {
-            nodes: nodes2,
-            elems: elems2,
-            shape: ElemShape::Tri3,
-            elem_region: reg2,
-            ..Default::default()
-        };
+        let mut mesh2 =
+            Mesh { nodes: nodes2, elems: elems2, shape: ElemShape::Tri3, elem_region: reg2, ..Default::default() };
         mesh2.finalize();
         let mut dir2 = Vec::new();
         let mut dir2_nodes = Vec::new();
@@ -5721,23 +5004,14 @@ mod tests {
             &rho2,
             Some(&mask2),
             &cfg2,
-            &MagAdjointObjective::MagneticCoEnergy {
-                regions: None,
-                depth: 0.05,
-            },
+            &MagAdjointObjective::MagneticCoEnergy { regions: None, depth: 0.05 },
         )
         .expect("adjoint nonlinear c-core");
 
         let mut fem = Fem2dModel::new(mesh2.clone(), 0.05).expect("Fem2dModel");
         fem.set_region(
             reg_air,
-            RegionProp2D {
-                mat: MagMaterial::air(),
-                sigma_override: Some(0.0),
-                temp_c: 25.0,
-                pm_dir: None,
-                j_src: 0.0,
-            },
+            RegionProp2D { mat: MagMaterial::air(), sigma_override: Some(0.0), temp_c: 25.0, pm_dir: None, j_src: 0.0 },
         );
         fem.set_region(
             reg_coil,
@@ -5753,19 +5027,10 @@ mod tests {
         steel_mat.k_stack = 1.0;
         fem.set_region(
             reg_steel,
-            RegionProp2D {
-                mat: steel_mat,
-                sigma_override: Some(0.0),
-                temp_c: 25.0,
-                pm_dir: None,
-                j_src: 0.0,
-            },
+            RegionProp2D { mat: steel_mat, sigma_override: Some(0.0), temp_c: 25.0, pm_dir: None, j_src: 0.0 },
         );
         let dir2_vals = vec![0.0; dir2_nodes.len()];
-        fem.add_bc(Bc2D::Dirichlet {
-            nodes: dir2_nodes,
-            values: dir2_vals,
-        });
+        fem.add_bc(Bc2D::Dirichlet { nodes: dir2_nodes, values: dir2_vals });
         fem.prepare().expect("fem prepare");
         let fem_sol = fem.solve_static(&[]).expect("fem solve_static");
 
@@ -5777,10 +5042,7 @@ mod tests {
         }
         for (ei, (&b_adj, &b_fem)) in adj_res.elem_b.iter().zip(fem_sol.elem_b.iter()).enumerate() {
             let db = (b_adj[0] - b_fem[0]).hypot(b_adj[1] - b_fem[1]);
-            assert!(
-                db < 1e-7,
-                "elem_b mismatch vs Fem2dModel at elem {ei}: adj={b_adj:?}, fem={b_fem:?}"
-            );
+            assert!(db < 1e-7, "elem_b mismatch vs Fem2dModel at elem {ei}: adj={b_adj:?}, fem={b_fem:?}");
         }
     }
 
@@ -5803,8 +5065,7 @@ mod tests {
             snapshot_nx: 32,
             snapshot_ny: 32,
         };
-        let harness = CachedStatorMotorHarness::new(spec.clone(), fast_opts.clone())
-            .expect("harness init");
+        let harness = CachedStatorMotorHarness::new(spec.clone(), fast_opts.clone()).expect("harness init");
 
         // 1. Check stator canonical cell area_sum_m2 covers 1-pole stator iron closely.
         let mut total_iron_area = 0.0_f64;
@@ -5813,15 +5074,10 @@ mod tests {
                 let p0 = harness.stator_fem.nodes[elem[0]];
                 let p1 = harness.stator_fem.nodes[elem[1]];
                 let p2 = harness.stator_fem.nodes[elem[2]];
-                total_iron_area +=
-                    0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+                total_iron_area += 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
             }
         }
-        let canonical_area_sum: f64 = harness
-            .stator_canonical_cells
-            .iter()
-            .map(|c| c.area_sum_m2)
-            .sum();
+        let canonical_area_sum: f64 = harness.stator_canonical_cells.iter().map(|c| c.area_sum_m2).sum();
         assert!(
             (canonical_area_sum - total_iron_area).abs() / total_iron_area < 0.05,
             "canonical area sum {canonical_area_sum:.6e} differs from stator iron area {total_iron_area:.6e}"
@@ -5866,8 +5122,7 @@ mod tests {
         let kc = lamination_kc(spec.steel_sigma_s_m, spec.lamination_thickness_m);
         let p_cont = bertotti_power_density(spec.core_kh, kc, spec.core_ke, spec.core_alpha, fe, 1.2)
             + bertotti_power_density(spec.core_kh, kc, spec.core_ke, spec.core_alpha, fe, 0.4);
-        let v_eff_iron =
-            (spec.n_poles() as f64) * canonical_area_sum * spec.steel_k_stack * spec.stack_length_m;
+        let v_eff_iron = (spec.n_poles() as f64) * canonical_area_sum * spec.steel_k_stack * spec.stack_length_m;
         let p_ratio = (w0 / v_eff_iron) / p_cont;
         assert!(
             (0.88..=1.05).contains(&p_ratio),
@@ -5876,11 +5131,7 @@ mod tests {
 
         // 3. Check PM eddy loss periodic wrap interval gives phase-invariant loss for harmonic ripple.
         let mut mag_mesh = Mesh {
-            nodes: vec![
-                [0.06, 0.0, 0.0],
-                [0.07, 0.0, 0.0],
-                [0.065, 0.01, 0.0],
-            ],
+            nodes: vec![[0.06, 0.0, 0.0], [0.07, 0.0, 0.0], [0.065, 0.01, 0.0]],
             elems: vec![vec![0, 1, 2]],
             shape: ElemShape::Tri3,
             elem_region: vec![ROTOR_REG_MAGNET],
@@ -5890,14 +5141,10 @@ mod tests {
         let mut rotor_dummy = Fem2dModel::new(mag_mesh, spec.stack_length_m).unwrap();
         rotor_dummy.set_region(ROTOR_REG_MAGNET, RegionProp2D::default());
         let n_ang = 5usize;
-        let angles: Vec<f64> = (0..n_ang)
-            .map(|k| slot_pitch * (k as f64) / (n_ang as f64))
-            .collect();
+        let angles: Vec<f64> = (0..n_ang).map(|k| slot_pitch * (k as f64) / (n_ang as f64)).collect();
         let eval_pm_loss = |phase: f64| -> f64 {
-            let hist: Vec<Vec<[f64; 2]>> = angles
-                .iter()
-                .map(|&a| vec![[0.08 * (TAU * a / slot_pitch + phase).sin(), 0.0]])
-                .collect();
+            let hist: Vec<Vec<[f64; 2]>> =
+                angles.iter().map(|&a| vec![[0.08 * (TAU * a / slot_pitch + phase).sin(), 0.0]]).collect();
             harness.estimate_rotor_slot_harmonic_loss_w(&rotor_dummy, &hist, &angles, omega)
         };
         let pm0 = eval_pm_loss(0.0);
@@ -5923,11 +5170,8 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        let vals: Vec<f64> = (0..rotor_mesh.elems.len())
-            .map(|i| 10.0 + (i as f64) * 0.25)
-            .collect();
-        let snap_fast =
-            rasterize_mesh_scalar_snapshot(&spec, &rotor_mesh, &vals, "test", 2.5, &fast_opts);
+        let vals: Vec<f64> = (0..rotor_mesh.elems.len()).map(|i| 10.0 + (i as f64) * 0.25).collect();
+        let snap_fast = rasterize_mesh_scalar_snapshot(&spec, &rotor_mesh, &vals, "test", 2.5, &fast_opts);
         let nx = fast_opts.snapshot_nx;
         let ny = fast_opts.snapshot_ny;
         let bbox = snap_fast.bbox_2d;

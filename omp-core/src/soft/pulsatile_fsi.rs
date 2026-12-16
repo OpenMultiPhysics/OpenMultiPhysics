@@ -275,12 +275,10 @@ impl ArterialSegmentFsi {
         let dt = t_cyc / ns as f64;
 
         // Integrate Windkessel ODE to periodic steady state using RK4.
-        let mut p_wk = self.windkessel.p_venous_pa
-            + self.windkessel.mean_flow_m3_s * self.windkessel.r_periph_pa_s_m3;
+        let mut p_wk = self.windkessel.p_venous_pa + self.windkessel.mean_flow_m3_s * self.windkessel.r_periph_pa_s_m3;
         let dp_wk = |t: f64, p: f64| -> f64 {
             let q = self.windkessel.inflow_waveform(t);
-            (q - (p - self.windkessel.p_venous_pa) / self.windkessel.r_periph_pa_s_m3)
-                / self.windkessel.c_art_m3_pa
+            (q - (p - self.windkessel.p_venous_pa) / self.windkessel.r_periph_pa_s_m3) / self.windkessel.c_art_m3_pa
         };
 
         for cyc in 0..(n_cyc - 1) {
@@ -365,11 +363,7 @@ impl ArterialSegmentFsi {
         let sum_tau = wss_waveform.iter().sum::<f64>();
         let sum_abs_tau = wss_waveform.iter().map(|&t| t.abs()).sum::<f64>();
         let tawss = sum_abs_tau / ns as f64;
-        let osi = if sum_abs_tau > 1e-18 {
-            0.5 * (1.0 - sum_tau.abs() / sum_abs_tau)
-        } else {
-            0.0
-        };
+        let osi = if sum_abs_tau > 1e-18 { 0.5 * (1.0 - sum_tau.abs() / sum_abs_tau) } else { 0.0 };
 
         Ok(FsiCycleResult {
             time_s,

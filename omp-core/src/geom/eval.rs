@@ -4,25 +4,21 @@
 //! crease edge detection, and divergence-theorem mass/inertia fallback.
 
 use super::{
-    BoolOpOrMod, ExternalCadFormat, ExternalScriptSource, ExtrudeTarget, GeomDim, GeomFeature,
-    GeomOp, GeometryAsset, ImportSource, MeshSpec, ParamEnv, ParamNum, PreviewMesh, Sha256,
-    eval_v2, eval_v3, sha256_hex,
+    BoolOpOrMod, ExternalCadFormat, ExternalScriptSource, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset,
+    ImportSource, MeshSpec, ParamEnv, ParamNum, PreviewMesh, Sha256, eval_v2, eval_v3, sha256_hex,
 };
 use crate::chrono::cad::{CadBoolOp, CadMassProps, CadShape};
 use crate::chrono::cad_available;
 use crate::expr::Severity;
 use crate::fe::cache::KeyedOnce;
 use crate::fe::geom::{
-    Region, Solid, V3, add, cross, dist, dot, frame_z, mat_t_vec, mat_vec, matmul, norm,
-    rot_matrix, scale, sub, unit,
+    Region, Solid, V3, add, cross, dist, dot, frame_z, mat_t_vec, mat_vec, matmul, norm, rot_matrix, scale, sub, unit,
 };
 use crate::fe::io::{is_cad, read_points, read_surface_patches, read_volume_mesh};
 use crate::fe::patch::{MIN_PATCH_AREA_FRACTION, segment_triangles};
 use crate::fe::select::DEFAULT_CREASE_ANGLE;
 use crate::fe::{BoolOp as FeBoolOp, Feature as FeFeature, Shape as FeShape};
-use crate::geom2d::{
-    BoolOp as G2BoolOp, Feature as G2Feature, Geom2D, P, Seg, Shape as G2Shape, ring_area,
-};
+use crate::geom2d::{BoolOp as G2BoolOp, Feature as G2Feature, Geom2D, P, Seg, Shape as G2Shape, ring_area};
 use crate::model::CaseSetup;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -50,12 +46,8 @@ pub fn cad_scripts_allowed() -> bool {
     if ALLOW_CAD_SCRIPTS.load(Ordering::Relaxed) {
         return true;
     }
-    std::env::var("OMP_ALLOW_CAD_SCRIPTS").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    })
+    std::env::var("OMP_ALLOW_CAD_SCRIPTS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Evaluates `src.params` against `env` and either runs the external script file on disk
@@ -78,10 +70,7 @@ pub fn resolve_external_script_source(
             return Ok(None);
         };
         let bytes = crate::model::base64_decode(b64).ok_or_else(|| {
-            format!(
-                "invalid base64 payload in cached_bytes_b64 for external CAD script '{}'",
-                src.script_path
-            )
+            format!("invalid base64 payload in cached_bytes_b64 for external CAD script '{}'", src.script_path)
         })?;
         Ok(Some(bytes))
     };
@@ -119,10 +108,7 @@ pub fn resolve_external_script_source(
                 )],
             ));
         }
-        return Err(format!(
-            "external CAD script '{}' does not exist on disk",
-            script_path
-        ));
+        return Err(format!("external CAD script '{}' does not exist on disk", script_path));
     }
 
     // Resolve parameter map expressions against active CaseSetup environment.
@@ -139,8 +125,8 @@ pub fn resolve_external_script_source(
         }
     }
 
-    let params_json = serde_json::to_string(&resolved_params)
-        .map_err(|e| format!("serialize external CAD script params: {e}"))?;
+    let params_json =
+        serde_json::to_string(&resolved_params).map_err(|e| format!("serialize external CAD script params: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(script_path.as_bytes());
     hasher.update(ext.as_bytes());
@@ -164,25 +150,17 @@ pub fn resolve_external_script_source(
     }
 
     let out_str = out_path.to_string_lossy().to_string();
-    let file_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let file_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
 
     let run_cmd = |program: &str, args: &[String]| -> Result<std::process::Output, String> {
         let mut cmd = std::process::Command::new(program);
-        cmd.args(args)
-            .env("OMP_CAD_OUT", &out_str)
-            .env("OMP_CAD_FORMAT", ext)
-            .env("OMP_CAD_PARAMS_JSON", &params_json);
+        cmd.args(args).env("OMP_CAD_OUT", &out_str).env("OMP_CAD_FORMAT", ext).env("OMP_CAD_PARAMS_JSON", &params_json);
         for (k, v) in &resolved_params {
             if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 cmd.env(format!("OMP_CAD_PARAM_{k}"), v);
             }
         }
-        cmd.output()
-            .map_err(|e| format!("failed to launch '{program}' for '{script_path}': {e}"))
+        cmd.output().map_err(|e| format!("failed to launch '{program}' for '{script_path}': {e}"))
     };
 
     let output_res = match file_ext.as_str() {
@@ -206,21 +184,16 @@ pub fn resolve_external_script_source(
             run_cmd("openscad", &scad_args)
         }
         _ => {
-            let direct_args = vec![
-                "--out".to_string(),
-                out_str.clone(),
-                "--params-json".to_string(),
-                params_json.clone(),
-            ];
+            let direct_args =
+                vec!["--out".to_string(), out_str.clone(), "--params-json".to_string(), params_json.clone()];
             run_cmd(script_path, &direct_args)
         }
     };
 
     match output_res {
         Ok(out) if out.status.success() && out_path.is_file() => {
-            let bytes = std::fs::read(&out_path).map_err(|e| {
-                format!("read external CAD script output '{}': {e}", out_path.display())
-            })?;
+            let bytes = std::fs::read(&out_path)
+                .map_err(|e| format!("read external CAD script output '{}': {e}", out_path.display()))?;
             if bytes.is_empty() {
                 if let Some(cached) = decode_cache()? {
                     return Ok((
@@ -231,9 +204,7 @@ pub fn resolve_external_script_source(
                         )],
                     ));
                 }
-                return Err(format!(
-                    "external CAD script '{script_path}' produced empty output file"
-                ));
+                return Err(format!("external CAD script '{script_path}' produced empty output file"));
             }
             Ok((bytes, ext, Vec::new()))
         }
@@ -245,21 +216,13 @@ pub fn resolve_external_script_source(
                 if stderr.is_empty() { String::new() } else { format!(": {stderr}") }
             );
             if let Some(cached) = decode_cache()? {
-                return Ok((
-                    cached,
-                    ext,
-                    vec![format!("{err_msg}; falling back to cached_bytes_b64")],
-                ));
+                return Ok((cached, ext, vec![format!("{err_msg}; falling back to cached_bytes_b64")]));
             }
             Err(err_msg)
         }
         Err(err_msg) => {
             if let Some(cached) = decode_cache()? {
-                return Ok((
-                    cached,
-                    ext,
-                    vec![format!("{err_msg}; falling back to cached_bytes_b64")],
-                ));
+                return Ok((cached, ext, vec![format!("{err_msg}; falling back to cached_bytes_b64")]));
             }
             Err(err_msg)
         }
@@ -326,10 +289,7 @@ pub fn empty_env() -> ParamEnv {
 
 /// Lists every case-setup parameter identifier referenced anywhere inside `asset`
 /// (including recursively referenced `ExtrudeTarget::Profile` assets when `all_assets` is given).
-pub fn referenced_params_with_assets(
-    asset: &GeometryAsset,
-    all_assets: Option<&[GeometryAsset]>,
-) -> Vec<String> {
+pub fn referenced_params_with_assets(asset: &GeometryAsset, all_assets: Option<&[GeometryAsset]>) -> Vec<String> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     visited.insert(asset.id);
@@ -361,26 +321,19 @@ fn collect_params_in_features(
         }
         visit_op_params(&f.shape, &mut |p, _| out.extend(p.param_names()));
         match &f.shape {
-            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
-                match profile.as_ref() {
-                    ExtrudeTarget::Inline { features } => {
-                        collect_params_in_features(features, all_assets, visited, out);
-                    }
-                    ExtrudeTarget::Profile { asset_id, .. } => {
-                        if let Some(assets) = all_assets
-                            && visited.insert(*asset_id)
-                            && let Some(target_asset) = assets.iter().find(|a| a.id == *asset_id)
-                        {
-                            collect_params_in_features(
-                                &target_asset.features,
-                                all_assets,
-                                visited,
-                                out,
-                            );
-                        }
+            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                ExtrudeTarget::Inline { features } => {
+                    collect_params_in_features(features, all_assets, visited, out);
+                }
+                ExtrudeTarget::Profile { asset_id, .. } => {
+                    if let Some(assets) = all_assets
+                        && visited.insert(*asset_id)
+                        && let Some(target_asset) = assets.iter().find(|a| a.id == *asset_id)
+                    {
+                        collect_params_in_features(&target_asset.features, all_assets, visited, out);
                     }
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -401,12 +354,7 @@ fn feature_ctx(f: &GeomFeature) -> String {
     }
 }
 
-fn check_features_exprs(
-    asset_name: &str,
-    feats: &[GeomFeature],
-    env: &ParamEnv,
-    msgs: &mut Vec<String>,
-) {
+fn check_features_exprs(asset_name: &str, feats: &[GeomFeature], env: &ParamEnv, msgs: &mut Vec<String>) {
     for f in feats {
         if !f.enabled {
             continue;
@@ -598,24 +546,14 @@ pub(crate) enum EvaluatedOp {
     CompoundPartition { targets: Vec<u32> },
 }
 
-fn eval_deg(
-    ctx: &str,
-    p: &ParamNum,
-    env: &ParamEnv,
-    warnings: &mut Vec<String>,
-) -> Result<f64, String> {
+fn eval_deg(ctx: &str, p: &ParamNum, env: &ParamEnv, warnings: &mut Vec<String>) -> Result<f64, String> {
     if let Some(w) = p.inverse_trig_deg_warning("deg") {
         warnings.push(format!("{ctx}: {w}"));
     }
     p.eval_unit(env, "deg")
 }
 
-fn eval_deg_v3(
-    ctx: &str,
-    p: &[ParamNum; 3],
-    env: &ParamEnv,
-    warnings: &mut Vec<String>,
-) -> Result<V3, String> {
+fn eval_deg_v3(ctx: &str, p: &[ParamNum; 3], env: &ParamEnv, warnings: &mut Vec<String>) -> Result<V3, String> {
     Ok([
         eval_deg(ctx, &p[0], env, warnings)?,
         eval_deg(ctx, &p[1], env, warnings)?,
@@ -651,10 +589,7 @@ pub(crate) fn lower_geom_op(
     warnings: &mut Vec<String>,
 ) -> Result<EvaluatedOp, String> {
     match op {
-        GeomOp::Line { a, b } => Ok(EvaluatedOp::Line {
-            a: eval_v3(a, env, "m")?,
-            b: eval_v3(b, env, "m")?,
-        }),
+        GeomOp::Line { a, b } => Ok(EvaluatedOp::Line { a: eval_v3(a, env, "m")?, b: eval_v3(b, env, "m")? }),
         GeomOp::Arc { center, start, axis, angle_deg } => {
             let c = eval_v3(center, env, "m")?;
             let s = eval_v3(start, env, "m")?;
@@ -763,11 +698,9 @@ pub(crate) fn lower_geom_op(
                 n_pts: (*n_pts).max(16),
             })
         }
-        GeomOp::Sketch { start, segs, closed } => Ok(EvaluatedOp::Sketch {
-            start: eval_v2(start, env, "m")?,
-            segs: segs.clone(),
-            closed: *closed,
-        }),
+        GeomOp::Sketch { start, segs, closed } => {
+            Ok(EvaluatedOp::Sketch { start: eval_v2(start, env, "m")?, segs: segs.clone(), closed: *closed })
+        }
         GeomOp::ShellMeshImport { src } => {
             check_pos(ctx, "import scale", src.scale)?;
             Ok(EvaluatedOp::ShellMeshImport { src: src.clone() })
@@ -882,9 +815,9 @@ pub(crate) fn lower_geom_op(
             Ok(EvaluatedOp::Chamfer { edge_ids: edge_ids.clone(), dist: d })
         }
         GeomOp::CompoundPartition { targets } => Ok(EvaluatedOp::CompoundPartition { targets: targets.clone() }),
-        GeomOp::Unknown => Err(format!(
-            "{ctx}: unknown geometry operation (file may have been saved by a newer version)"
-        )),
+        GeomOp::Unknown => {
+            Err(format!("{ctx}: unknown geometry operation (file may have been saved by a newer version)"))
+        }
     }
 }
 
@@ -932,21 +865,19 @@ fn collect_import_file_stamps(
             | GeomOp::ShellMeshImport { src }
             | GeomOp::SurfaceImport { src }
             | GeomOp::VolumeImport { src } => stamp(src, out),
-            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
-                match profile.as_ref() {
-                    ExtrudeTarget::Inline { features } => {
-                        collect_import_file_stamps(features, all_assets, visited, out);
-                    }
-                    ExtrudeTarget::Profile { asset_id, .. } => {
-                        if let Some(assets) = all_assets
-                            && visited.insert(*asset_id)
-                            && let Some(target) = assets.iter().find(|a| a.id == *asset_id)
-                        {
-                            collect_import_file_stamps(&target.features, all_assets, visited, out);
-                        }
+            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                ExtrudeTarget::Inline { features } => {
+                    collect_import_file_stamps(features, all_assets, visited, out);
+                }
+                ExtrudeTarget::Profile { asset_id, .. } => {
+                    if let Some(assets) = all_assets
+                        && visited.insert(*asset_id)
+                        && let Some(target) = assets.iter().find(|a| a.id == *asset_id)
+                    {
+                        collect_import_file_stamps(&target.features, all_assets, visited, out);
                     }
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -964,21 +895,19 @@ fn collect_profile_assets<'a>(
             continue;
         }
         match &f.shape {
-            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
-                match profile.as_ref() {
-                    ExtrudeTarget::Inline { features } => {
-                        collect_profile_assets(features, all_assets, visited, out);
-                    }
-                    ExtrudeTarget::Profile { asset_id, .. } => {
-                        if visited.insert(*asset_id)
-                            && let Some(target) = assets.iter().find(|a| a.id == *asset_id)
-                        {
-                            out.push((*asset_id, target));
-                            collect_profile_assets(&target.features, all_assets, visited, out);
-                        }
+            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                ExtrudeTarget::Inline { features } => {
+                    collect_profile_assets(features, all_assets, visited, out);
+                }
+                ExtrudeTarget::Profile { asset_id, .. } => {
+                    if visited.insert(*asset_id)
+                        && let Some(target) = assets.iter().find(|a| a.id == *asset_id)
+                    {
+                        out.push((*asset_id, target));
+                        collect_profile_assets(&target.features, all_assets, visited, out);
                     }
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -1002,10 +931,8 @@ pub(crate) fn asset_eval_fingerprint(
     visited_profiles.insert(asset.id);
     let mut prof_assets = Vec::new();
     collect_profile_assets(&asset.features, all_assets, &mut visited_profiles, &mut prof_assets);
-    let prof_payload: Vec<_> = prof_assets
-        .into_iter()
-        .map(|(id, a)| (id, a.dim, a.plane, &a.features, &a.regions))
-        .collect();
+    let prof_payload: Vec<_> =
+        prof_assets.into_iter().map(|(id, a)| (id, a.dim, a.plane, &a.features, &a.regions)).collect();
 
     let mut visited_stamps = HashSet::new();
     visited_stamps.insert(asset.id);
@@ -1013,17 +940,15 @@ pub(crate) fn asset_eval_fingerprint(
     collect_import_file_stamps(&asset.features, all_assets, &mut visited_stamps, &mut file_stamps);
 
     let ext_script_stamp = asset.external_script.as_ref().map(|es| {
-        let mtime = std::fs::metadata(&es.script_path)
-            .ok()
-            .and_then(|m| {
-                let (s, ns) = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs(), d.subsec_nanos()))
-                    .unwrap_or((0, 0));
-                Some((m.len(), s, ns))
-            });
+        let mtime = std::fs::metadata(&es.script_path).ok().and_then(|m| {
+            let (s, ns) = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            Some((m.len(), s, ns))
+        });
         (es, cad_scripts_allowed(), mtime)
     });
 
@@ -1051,9 +976,8 @@ pub fn eval_preview(
     if let Some(outcome) = eval_outcome_cache().peek(&key) {
         return Ok(outcome.preview.clone());
     }
-    let arc = preview_cache().try_get(&key, || {
-        eval_asset_mode(asset, env, all_assets, false).map(|o| Arc::new(o.preview))
-    })?;
+    let arc = preview_cache()
+        .try_get(&key, || eval_asset_mode(asset, env, all_assets, false).map(|o| Arc::new(o.preview)))?;
     Ok((*arc).clone())
 }
 
@@ -1063,26 +987,18 @@ pub fn eval_asset_cached(
     all_assets: Option<&[GeometryAsset]>,
 ) -> Result<Arc<EvalOutcome>, String> {
     let key = asset_eval_fingerprint(asset, env, all_assets, asset.mesh_spec.as_ref())?;
-    let arc = eval_outcome_cache().try_get(&key, || {
-        eval_asset_mode(asset, env, all_assets, true).map(Arc::new)
-    })?;
+    let arc = eval_outcome_cache().try_get(&key, || eval_asset_mode(asset, env, all_assets, true).map(Arc::new))?;
     if let Some(ref obj_path) = arc.brep_obj_path
         && !std::path::Path::new(obj_path).exists()
     {
         if !arc.preview.tris.is_empty() {
-            let regenerated = write_cached_obj(
-                &arc.preview.verts,
-                &arc.preview.tris,
-                &arc.preview.face_ids,
-            )?;
+            let regenerated = write_cached_obj(&arc.preview.verts, &arc.preview.tris, &arc.preview.face_ids)?;
             if regenerated == *obj_path {
                 return Ok(arc);
             }
         }
         eval_outcome_cache().remove(&key);
-        return eval_outcome_cache().try_get(&key, || {
-            eval_asset_mode(asset, env, all_assets, true).map(Arc::new)
-        });
+        return eval_outcome_cache().try_get(&key, || eval_asset_mode(asset, env, all_assets, true).map(Arc::new));
     }
     Ok(arc)
 }
@@ -1114,21 +1030,12 @@ fn eval_asset_mode(
                     step_src
                 } else {
                     // Fallback through SolidCraft STEP reader when OCCT is not available.
-                    let asm = crate::geom::solidcraft_bridge::import_step_to_assembly(
-                        &step_path,
-                        &asset.name,
-                        None,
-                    )?;
+                    let asm = crate::geom::solidcraft_bridge::import_step_to_assembly(&step_path, &asset.name, None)?;
                     let first_part = asm.parts.first().ok_or_else(|| {
-                        format!(
-                            "external STEP script '{}' produced no solid bodies",
-                            ext_src.script_path
-                        )
+                        format!("external STEP script '{}' produced no solid bodies", ext_src.script_path)
                     })?;
                     let solid = omp_cad::evaluate_part(first_part, &BTreeMap::new())?;
-                    let ga = crate::geom::cad_bridge::solid_to_geometry_asset(
-                        first_part, &solid, None,
-                    );
+                    let ga = crate::geom::cad_bridge::solid_to_geometry_asset(first_part, &solid, None);
                     match ga.features.into_iter().next().map(|f| f.shape) {
                         Some(GeomOp::SurfaceImport { src }) => src,
                         _ => step_src,
@@ -1156,17 +1063,11 @@ fn eval_asset_mode(
             }
             ExternalCadFormat::Usda => {
                 let usda_text = std::str::from_utf8(&bytes).map_err(|e| {
-                    format!(
-                        "external USDA script '{}' output is not valid UTF-8: {e}",
-                        ext_src.script_path
-                    )
+                    format!("external USDA script '{}' output is not valid UTF-8: {e}", ext_src.script_path)
                 })?;
                 let usd_proj = crate::usd_import::import_usd_physics_str(usda_text)?;
                 let mut usd_asset = usd_proj.geometries.into_iter().next().ok_or_else(|| {
-                    format!(
-                        "external USDA script '{}' produced no geometry assets",
-                        ext_src.script_path
-                    )
+                    format!("external USDA script '{}' produced no geometry assets", ext_src.script_path)
                 })?;
                 usd_asset.external_script = None;
                 // Preserve any user-authored modifiers/regions/interfaces on the host asset.
@@ -1202,24 +1103,14 @@ impl GeometryAsset {
         let first_ctx = feature_ctx(enabled[0]);
         let first = lower_geom_op(&first_ctx, &enabled[0].shape, env, &mut warnings)?;
         let mut prim = match first {
-            EvaluatedOp::Box { center, size, rot_deg } => {
-                EvaluatedPrimitive::Box { center, size, rot_deg }
-            }
-            EvaluatedOp::Sphere { center, radius } => {
-                EvaluatedPrimitive::Sphere { center, radius }
-            }
-            EvaluatedOp::Cylinder { a, b, radius } => {
-                EvaluatedPrimitive::Cylinder { a, b, radius }
-            }
+            EvaluatedOp::Box { center, size, rot_deg } => EvaluatedPrimitive::Box { center, size, rot_deg },
+            EvaluatedOp::Sphere { center, radius } => EvaluatedPrimitive::Sphere { center, radius },
+            EvaluatedOp::Cylinder { a, b, radius } => EvaluatedPrimitive::Cylinder { a, b, radius },
             EvaluatedOp::Ellipsoid { center, semi } => {
                 EvaluatedPrimitive::Ellipsoid { center, semi, rot_deg: [0.0; 3] }
             }
-            EvaluatedOp::Rect { center, size, angle_deg } => {
-                EvaluatedPrimitive::Rect { center, size, angle_deg }
-            }
-            EvaluatedOp::Circle { center, radius } => {
-                EvaluatedPrimitive::Circle { center, radius }
-            }
+            EvaluatedOp::Rect { center, size, angle_deg } => EvaluatedPrimitive::Rect { center, size, angle_deg },
+            EvaluatedOp::Circle { center, radius } => EvaluatedPrimitive::Circle { center, radius },
             EvaluatedOp::PointsCsv { src } => {
                 if enabled.len() > 1 || (src.scale - 1.0).abs() > 1e-12 || norm(src.offset) > 1e-12 {
                     return Ok(None);
@@ -1348,11 +1239,7 @@ fn sample_catmull_rom_3d(ctrl: &[V3], closed: bool, samples: usize) -> Result<Ve
     let segs = if closed { n } else { n - 1 };
     let per_seg = (samples / segs).max(4);
     let get = |idx: isize| -> V3 {
-        if closed {
-            ctrl[(idx.rem_euclid(n as isize)) as usize]
-        } else {
-            ctrl[idx.clamp(0, (n - 1) as isize) as usize]
-        }
+        if closed { ctrl[(idx.rem_euclid(n as isize)) as usize] } else { ctrl[idx.clamp(0, (n - 1) as isize) as usize] }
     };
     for s in 0..segs {
         let p0 = get(s as isize - 1);
@@ -1464,21 +1351,8 @@ fn eval_1d(asset: &GeometryAsset, env: &ParamEnv) -> Result<EvalOutcome, String>
         }
         open_profiles.insert(format!("curve_{ci}"), pts.to_vec());
     }
-    let preview = PreviewMesh {
-        edge_pts,
-        edge_segs,
-        edge_ids,
-        vertices,
-        open_profiles,
-        ..Default::default()
-    };
-    Ok(EvalOutcome {
-        preview,
-        warnings,
-        curves_1d: curves,
-        curve_regions_1d: curve_regs,
-        ..Default::default()
-    })
+    let preview = PreviewMesh { edge_pts, edge_segs, edge_ids, vertices, open_profiles, ..Default::default() };
+    Ok(EvalOutcome { preview, warnings, curves_1d: curves, curve_regions_1d: curve_regs, ..Default::default() })
 }
 
 // ------------------------------------------------------------------ 2D profile & shell evaluation
@@ -1607,10 +1481,7 @@ fn sketch_auto_tol(start: P, segs: &[Seg]) -> f64 {
 /// Evaluates a sequence of 2D [`GeomFeature`]s into a [`Geom2D`] (preserving named open profiles),
 /// per-region `Vec<(u32, Region)>` in ascending region ID order, optional `ShellMeshImport`, and
 /// evaluation warnings.
-pub(crate) fn eval_2d_features(
-    asset: &GeometryAsset,
-    env: &ParamEnv,
-) -> Result<Eval2dResult, String> {
+pub(crate) fn eval_2d_features(asset: &GeometryAsset, env: &ParamEnv) -> Result<Eval2dResult, String> {
     let mut g2_feats: Vec<G2Feature> = Vec::new();
     let mut reg_map: BTreeMap<u32, Vec<FeFeature>> = BTreeMap::new();
     let mut shell_import: Option<ImportSource> = None;
@@ -1637,10 +1508,7 @@ pub(crate) fn eval_2d_features(
             _ => false,
         };
         let eff_op = if is_first_closed && matches!(feat.op, BoolOpOrMod::Subtract | BoolOpOrMod::Intersect) {
-            warnings.push(format!(
-                "{ctx}: first feature in region starts with {}; treating as Union",
-                feat.op.name()
-            ));
+            warnings.push(format!("{ctx}: first feature in region starts with {}; treating as Union", feat.op.name()));
             BoolOpOrMod::Union
         } else {
             feat.op
@@ -1664,10 +1532,10 @@ pub(crate) fn eval_2d_features(
                     op: gop,
                     shape: G2Shape::Rect { center, size, angle_deg },
                 });
-                reg_map.entry(reg_id).or_default().push(FeFeature {
-                    op: fe_op,
-                    shape: FeShape::Rect { center, size, angle: angle_deg },
-                });
+                reg_map
+                    .entry(reg_id)
+                    .or_default()
+                    .push(FeFeature { op: fe_op, shape: FeShape::Rect { center, size, angle: angle_deg } });
             }
             EvaluatedOp::Circle { center, radius } => {
                 g2_feats.push(G2Feature {
@@ -1676,10 +1544,10 @@ pub(crate) fn eval_2d_features(
                     op: gop,
                     shape: G2Shape::Circle { center, radius },
                 });
-                reg_map.entry(reg_id).or_default().push(FeFeature {
-                    op: fe_op,
-                    shape: FeShape::Circle { center, r: radius },
-                });
+                reg_map
+                    .entry(reg_id)
+                    .or_default()
+                    .push(FeFeature { op: fe_op, shape: FeShape::Circle { center, r: radius } });
             }
             EvaluatedOp::Ellipse { center, semi, angle_deg } => {
                 let poly = sample_ellipse_pts(center, semi, angle_deg, 64);
@@ -1689,10 +1557,10 @@ pub(crate) fn eval_2d_features(
                     op: gop,
                     shape: G2Shape::Polygon { pts: poly },
                 });
-                reg_map.entry(reg_id).or_default().push(FeFeature {
-                    op: fe_op,
-                    shape: FeShape::Ellipse { center, semi, angle: angle_deg },
-                });
+                reg_map
+                    .entry(reg_id)
+                    .or_default()
+                    .push(FeFeature { op: fe_op, shape: FeShape::Ellipse { center, semi, angle: angle_deg } });
             }
             EvaluatedOp::Polygon { pts } => {
                 g2_feats.push(G2Feature {
@@ -1701,20 +1569,14 @@ pub(crate) fn eval_2d_features(
                     op: gop,
                     shape: G2Shape::Polygon { pts: pts.clone() },
                 });
-                reg_map.entry(reg_id).or_default().push(FeFeature {
-                    op: fe_op,
-                    shape: FeShape::Polygon { pts },
-                });
+                reg_map.entry(reg_id).or_default().push(FeFeature { op: fe_op, shape: FeShape::Polygon { pts } });
             }
             EvaluatedOp::RegularPolygon { center, radius, sides, angle_deg } => {
                 let g2s = G2Shape::RegularPolygon { center, radius, sides, angle_deg };
                 let sampled = g2s.sample(radius * 1e-3);
                 let poly = sampled.into_iter().next().map(|(pts, _)| pts).unwrap_or_default();
                 g2_feats.push(G2Feature { name: feat.name.clone(), enabled: true, op: gop, shape: g2s });
-                reg_map.entry(reg_id).or_default().push(FeFeature {
-                    op: fe_op,
-                    shape: FeShape::Polygon { pts: poly },
-                });
+                reg_map.entry(reg_id).or_default().push(FeFeature { op: fe_op, shape: FeShape::Polygon { pts: poly } });
             }
             EvaluatedOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => {
                 let pts_raw = crate::cfd::geom::naca4(&code, chord, n_pts)?;
@@ -1725,10 +1587,7 @@ pub(crate) fn eval_2d_features(
                     op: gop,
                     shape: G2Shape::Polygon { pts: pts.clone() },
                 });
-                reg_map.entry(reg_id).or_default().push(FeFeature {
-                    op: fe_op,
-                    shape: FeShape::Polygon { pts },
-                });
+                reg_map.entry(reg_id).or_default().push(FeFeature { op: fe_op, shape: FeShape::Polygon { pts } });
             }
             EvaluatedOp::Sketch { start, segs, closed } => {
                 let tol = sketch_auto_tol(start, &segs);
@@ -1739,10 +1598,7 @@ pub(crate) fn eval_2d_features(
                     && let Some((pts, _)) = sampled.into_iter().next()
                     && pts.len() >= 3
                 {
-                    reg_map.entry(reg_id).or_default().push(FeFeature {
-                        op: fe_op,
-                        shape: FeShape::Polygon { pts },
-                    });
+                    reg_map.entry(reg_id).or_default().push(FeFeature { op: fe_op, shape: FeShape::Polygon { pts } });
                 }
             }
             EvaluatedOp::Polyline { pts, closed } => {
@@ -1757,10 +1613,10 @@ pub(crate) fn eval_2d_features(
                     shape: G2Shape::Polyline { pts: p2.clone(), closed },
                 });
                 if closed && p2.len() >= 3 {
-                    reg_map.entry(reg_id).or_default().push(FeFeature {
-                        op: fe_op,
-                        shape: FeShape::Polygon { pts: p2 },
-                    });
+                    reg_map
+                        .entry(reg_id)
+                        .or_default()
+                        .push(FeFeature { op: fe_op, shape: FeShape::Polygon { pts: p2 } });
                 }
             }
             EvaluatedOp::ShellMeshImport { src } => {
@@ -1863,12 +1719,7 @@ fn eval_2d(asset: &GeometryAsset, env: &ParamEnv) -> Result<EvalOutcome, String>
     // Triangulate closed 2D region for preview & area/centroid
     let (lo, hi) = g2.bounds();
     let diag = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
-    let h = asset
-        .mesh_spec
-        .as_ref()
-        .map(|m| m.size)
-        .filter(|&s| s > 0.0)
-        .unwrap_or_else(|| (diag / 16.0).max(1e-6));
+    let h = asset.mesh_spec.as_ref().map(|m| m.size).filter(|&s| s > 0.0).unwrap_or_else(|| (diag / 16.0).max(1e-6));
     let (pts2, tris2) = g2.triangulate(h);
     let verts3: Vec<V3> = pts2.iter().map(|&p| asset.plane.to_world(p)).collect();
     let tris_u32: Vec<[u32; 3]> = tris2.iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
@@ -1909,12 +1760,7 @@ fn eval_2d(asset: &GeometryAsset, env: &ParamEnv) -> Result<EvalOutcome, String>
     preview.verts = verts3;
     preview.face_ids = vec![0; tris_u32.len()];
     preview.tris = tris_u32;
-    preview.props = CadMassProps {
-        volume: 0.0,
-        area,
-        centroid: [cx, cy, cz],
-        inertia: [0.0; 6],
-    };
+    preview.props = CadMassProps { volume: 0.0, area, centroid: [cx, cy, cz], inertia: [0.0; 6] };
     Ok(EvalOutcome {
         preview,
         warnings,
@@ -1957,7 +1803,8 @@ fn resolve_extrude_g2(
             Ok(g2)
         }
         ExtrudeTarget::Profile { asset_id, profile } => {
-            let assets = all_assets.ok_or_else(|| format!("profile asset #{asset_id} referenced without asset list"))?;
+            let assets =
+                all_assets.ok_or_else(|| format!("profile asset #{asset_id} referenced without asset list"))?;
             let found = assets
                 .iter()
                 .find(|a| a.id == *asset_id)
@@ -1965,11 +1812,7 @@ fn resolve_extrude_g2(
             let (g2, _, _, _) = eval_2d_features(found, env)?;
             if let Some(pname) = profile {
                 if let Some(pts) = g2.profile(pname) {
-                    let ring = if ring_area(&pts) < 0.0 {
-                        pts.into_iter().rev().collect()
-                    } else {
-                        pts
-                    };
+                    let ring = if ring_area(&pts) < 0.0 { pts.into_iter().rev().collect() } else { pts };
                     return Ok(Geom2D {
                         features: vec![G2Feature {
                             name: pname.clone(),
@@ -2013,11 +1856,7 @@ fn resolve_extrude_mesh(
     let (lo, hi) = g2.bounds();
     let h = ((hi[0] - lo[0]).hypot(hi[1] - lo[1]) / 16.0).max(1e-6);
     let (v, t) = g2.triangulate(h);
-    Ok((
-        rings,
-        v,
-        t.into_iter().map(|x| [x[0] as u32, x[1] as u32, x[2] as u32]).collect(),
-    ))
+    Ok((rings, v, t.into_iter().map(|x| [x[0] as u32, x[1] as u32, x[2] as u32]).collect()))
 }
 
 fn point_in_ring(p: P, r: &[P]) -> bool {
@@ -2029,9 +1868,7 @@ fn point_in_ring(p: P, r: &[P]) -> bool {
     let mut j = n - 1;
     for i in 0..n {
         let (a, b) = (r[i], r[j]);
-        if (a[1] > p[1]) != (b[1] > p[1])
-            && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
             inside = !inside;
         }
         j = i;
@@ -2044,10 +1881,7 @@ fn ring_test_point(r: &[P]) -> P {
     if n < 3 {
         return r.first().copied().unwrap_or([0.0, 0.0]);
     }
-    let cen = [
-        r.iter().map(|p| p[0]).sum::<f64>() / n as f64,
-        r.iter().map(|p| p[1]).sum::<f64>() / n as f64,
-    ];
+    let cen = [r.iter().map(|p| p[0]).sum::<f64>() / n as f64, r.iter().map(|p| p[1]).sum::<f64>() / n as f64];
     if point_in_ring(cen, r) {
         return cen;
     }
@@ -2096,10 +1930,7 @@ fn build_cad_from_profile(
         }
         depth_rings.push((depth, *ai, std::mem::take(&mut ccw_rings[i].2)));
     }
-    depth_rings.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
+    depth_rings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
 
     if depth_rings[0].0 != 0 {
         return Err(format!("{op_name} profile has no outer boundary ring"));
@@ -2108,11 +1939,7 @@ fn build_cad_from_profile(
     for (depth, _, ring) in depth_rings.into_iter().skip(1) {
         let is_cut = !depth.is_multiple_of(2);
         let s = make_ring(&ring, is_cut)?;
-        let bop = if is_cut {
-            CadBoolOp::Cut
-        } else {
-            CadBoolOp::Fuse
-        };
+        let bop = if is_cut { CadBoolOp::Cut } else { CadBoolOp::Fuse };
         shape = shape.boolean(&s, bop)?;
     }
     Ok(shape)
@@ -2131,16 +1958,8 @@ fn build_cad_extrude(
             // Over-extrude cutting prisms slightly past both caps to avoid coplanar OCCT Boolean
             // face degeneracies that leave non-manifold seam edges on thin hollow frames.
             let pad = 0.05;
-            let cut_origin = [
-                origin[0] - pad * dir[0],
-                origin[1] - pad * dir[1],
-                origin[2] - pad * dir[2],
-            ];
-            let cut_dir = [
-                (1.0 + 2.0 * pad) * dir[0],
-                (1.0 + 2.0 * pad) * dir[1],
-                (1.0 + 2.0 * pad) * dir[2],
-            ];
+            let cut_origin = [origin[0] - pad * dir[0], origin[1] - pad * dir[1], origin[2] - pad * dir[2]];
+            let cut_dir = [(1.0 + 2.0 * pad) * dir[0], (1.0 + 2.0 * pad) * dir[1], (1.0 + 2.0 * pad) * dir[2]];
             CadShape::make_prism(ring, cut_origin, rot_deg, cut_dir)
         } else {
             CadShape::make_prism(ring, origin, rot_deg, dir)
@@ -2155,14 +1974,7 @@ fn build_cad_revol(
     all_assets: Option<&[GeometryAsset]>,
 ) -> Result<CadShape, String> {
     build_cad_from_profile(target, env, all_assets, "Revolve2D", |ring, _is_cut| {
-        CadShape::make_revol(
-            ring,
-            spec.origin,
-            spec.rot_deg,
-            spec.axis_origin,
-            spec.axis_dir,
-            spec.angle_deg,
-        )
+        CadShape::make_revol(ring, spec.origin, spec.rot_deg, spec.axis_origin, spec.axis_dir, spec.angle_deg)
     })
 }
 
@@ -2262,11 +2074,7 @@ fn fallback_revol_mesh(
     };
     let full = (angle_deg.abs() - 360.0).abs() < 1e-4;
     let steps = ((angle_deg.abs() / 10.0).ceil() as usize).clamp(8, 72);
-    let total_rad = if full {
-        angle_deg.signum() * 2.0 * std::f64::consts::PI
-    } else {
-        angle_deg.to_radians()
-    };
+    let total_rad = if full { angle_deg.signum() * 2.0 * std::f64::consts::PI } else { angle_deg.to_radians() };
     let mut verts = Vec::new();
     let mut tris = Vec::new();
     let mut face_ids = Vec::new();
@@ -2337,26 +2145,22 @@ fn eval_3d_shape_occt(
         EvaluatedOp::Sphere { center, radius } => CadShape::make_sphere(*center, *radius),
         EvaluatedOp::Cylinder { a, b, radius } => CadShape::make_cylinder(*a, *b, *radius),
         EvaluatedOp::Cone { a, b, ra, rb } => CadShape::make_cone(*a, *b, *ra, *rb),
-        EvaluatedOp::Torus { center, axis, major, minor } => {
-            CadShape::make_torus(*center, *axis, *major, *minor)
-        }
+        EvaluatedOp::Torus { center, axis, major, minor } => CadShape::make_torus(*center, *axis, *major, *minor),
         EvaluatedOp::Extrude2D { profile, origin, rot_deg, dir } => {
             build_cad_extrude(profile, *origin, *rot_deg, *dir, env, all_assets)
         }
-        EvaluatedOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => {
-            build_cad_revol(
-                profile,
-                RevolveSpec {
-                    origin: *origin,
-                    rot_deg: *rot_deg,
-                    axis_origin: *axis_origin,
-                    axis_dir: *axis_dir,
-                    angle_deg: *angle_deg,
-                },
-                env,
-                all_assets,
-            )
-        }
+        EvaluatedOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => build_cad_revol(
+            profile,
+            RevolveSpec {
+                origin: *origin,
+                rot_deg: *rot_deg,
+                axis_origin: *axis_origin,
+                axis_dir: *axis_dir,
+                angle_deg: *angle_deg,
+            },
+            env,
+            all_assets,
+        ),
         EvaluatedOp::SurfaceImport { src } => {
             if src.embedded_b64.is_some() {
                 let path_lower = src.path.to_lowercase();
@@ -2391,52 +2195,21 @@ fn eval_3d_shape_occt(
     }
 }
 
-fn eval_3d_fe_shape(
-    op: &EvaluatedOp,
-    env: &ParamEnv,
-    all_assets: Option<&[GeometryAsset]>,
-) -> Result<FeShape, String> {
+fn eval_3d_fe_shape(op: &EvaluatedOp, env: &ParamEnv, all_assets: Option<&[GeometryAsset]>) -> Result<FeShape, String> {
     match op {
-        EvaluatedOp::Box { center, size, rot_deg } => Ok(FeShape::Box {
-            center: *center,
-            size: *size,
-            rot: *rot_deg,
-        }),
-        EvaluatedOp::Sphere { center, radius } => Ok(FeShape::Sphere {
-            center: *center,
-            r: *radius,
-        }),
-        EvaluatedOp::Cylinder { a, b, radius } => Ok(FeShape::Cylinder {
-            a: *a,
-            b: *b,
-            r: *radius,
-        }),
-        EvaluatedOp::Cone { a, b, ra, rb } => Ok(FeShape::Cone {
-            a: *a,
-            b: *b,
-            ra: *ra,
-            rb: *rb,
-        }),
-        EvaluatedOp::Torus { center, axis, major, minor } => Ok(FeShape::Torus {
-            center: *center,
-            axis: *axis,
-            major: *major,
-            minor: *minor,
-        }),
-        EvaluatedOp::Ellipsoid { center, semi } => Ok(FeShape::Ellipsoid {
-            center: *center,
-            semi: *semi,
-        }),
+        EvaluatedOp::Box { center, size, rot_deg } => Ok(FeShape::Box { center: *center, size: *size, rot: *rot_deg }),
+        EvaluatedOp::Sphere { center, radius } => Ok(FeShape::Sphere { center: *center, r: *radius }),
+        EvaluatedOp::Cylinder { a, b, radius } => Ok(FeShape::Cylinder { a: *a, b: *b, r: *radius }),
+        EvaluatedOp::Cone { a, b, ra, rb } => Ok(FeShape::Cone { a: *a, b: *b, ra: *ra, rb: *rb }),
+        EvaluatedOp::Torus { center, axis, major, minor } => {
+            Ok(FeShape::Torus { center: *center, axis: *axis, major: *major, minor: *minor })
+        }
+        EvaluatedOp::Ellipsoid { center, semi } => Ok(FeShape::Ellipsoid { center: *center, semi: *semi }),
         EvaluatedOp::Extrude2D { profile, origin, rot_deg, dir } => {
             let (_, pts2, tris2) = resolve_extrude_mesh(profile, env, all_assets)?;
             let (v, t, fids) = fallback_extrude_mesh(&pts2, &tris2, *origin, *rot_deg, *dir)?;
             let obj = write_cached_obj(&v, &t, &fids)?;
-            Ok(FeShape::SurfaceMesh {
-                path: obj,
-                scale: 1.0,
-                offset: [0.0; 3],
-                crease: DEFAULT_CREASE_ANGLE,
-            })
+            Ok(FeShape::SurfaceMesh { path: obj, scale: 1.0, offset: [0.0; 3], crease: DEFAULT_CREASE_ANGLE })
         }
         EvaluatedOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => {
             let (rings, pts2, tris2) = resolve_extrude_mesh(profile, env, all_assets)?;
@@ -2453,41 +2226,22 @@ fn eval_3d_fe_shape(
                 },
             )?;
             let obj = write_cached_obj(&v, &t, &fids)?;
-            Ok(FeShape::SurfaceMesh {
-                path: obj,
-                scale: 1.0,
-                offset: [0.0; 3],
-                crease: DEFAULT_CREASE_ANGLE,
-            })
+            Ok(FeShape::SurfaceMesh { path: obj, scale: 1.0, offset: [0.0; 3], crease: DEFAULT_CREASE_ANGLE })
         }
         EvaluatedOp::PointsCsv { src } => {
             let pts = read_points_source(src)?;
             let (v, t) = convex_hull_3d(&pts)?;
             let fids = vec![0u32; t.len()];
             let obj = write_cached_obj(&v, &t, &fids)?;
-            Ok(FeShape::SurfaceMesh {
-                path: obj,
-                scale: 1.0,
-                offset: [0.0; 3],
-                crease: src.crease,
-            })
+            Ok(FeShape::SurfaceMesh { path: obj, scale: 1.0, offset: [0.0; 3], crease: src.crease })
         }
         EvaluatedOp::SurfaceImport { src } => {
             let path = materialize_import_file(src)?;
-            Ok(FeShape::SurfaceMesh {
-                path,
-                scale: src.scale,
-                offset: src.offset,
-                crease: src.crease,
-            })
+            Ok(FeShape::SurfaceMesh { path, scale: src.scale, offset: src.offset, crease: src.crease })
         }
         EvaluatedOp::VolumeImport { src } => {
             let path = materialize_import_file(src)?;
-            Ok(FeShape::VolumeMesh {
-                path,
-                scale: src.scale,
-                offset: src.offset,
-            })
+            Ok(FeShape::VolumeMesh { path, scale: src.scale, offset: src.offset })
         }
         _ => Err("unsupported operation for pure-Rust solid".into()),
     }
@@ -2526,9 +2280,7 @@ fn convex_hull_3d(pts: &[V3]) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
     let eps = 1e-11 * diag;
 
     let i0 = 0usize;
-    let i1 = (1..pts.len())
-        .max_by(|&a, &b| dist(pts[i0], pts[a]).total_cmp(&dist(pts[i0], pts[b])))
-        .unwrap();
+    let i1 = (1..pts.len()).max_by(|&a, &b| dist(pts[i0], pts[a]).total_cmp(&dist(pts[i0], pts[b]))).unwrap();
     if dist(pts[i0], pts[i1]) <= eps {
         return Err("3D convex hull points are coincident".into());
     }
@@ -2561,18 +2313,10 @@ fn convex_hull_3d(pts: &[V3]) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
     let cen = scale(add(add(pts[i0], pts[i1]), add(pts[i2], pts[i3])), 0.25);
     let orient = |a: usize, b: usize, c: usize| -> [usize; 3] {
         let n = cross(sub(pts[b], pts[a]), sub(pts[c], pts[a]));
-        if dot(n, sub(pts[a], cen)) >= 0.0 {
-            [a, b, c]
-        } else {
-            [a, c, b]
-        }
+        if dot(n, sub(pts[a], cen)) >= 0.0 { [a, b, c] } else { [a, c, b] }
     };
-    let mut faces: Vec<[usize; 3]> = vec![
-        orient(i0, i1, i2),
-        orient(i0, i1, i3),
-        orient(i1, i2, i3),
-        orient(i2, i0, i3),
-    ];
+    let mut faces: Vec<[usize; 3]> =
+        vec![orient(i0, i1, i2), orient(i0, i1, i3), orient(i1, i2, i3), orient(i2, i0, i3)];
 
     for pi in 0..pts.len() {
         if pi == i0 || pi == i1 || pi == i2 || pi == i3 {
@@ -2662,9 +2406,7 @@ fn axis_inertia_tensor(i_perp: f64, i_axis: f64, dir: V3) -> [f64; 6] {
     ]
 }
 
-fn single_3d_primitive_mass_props(
-    feats: &[(u32, String, u32, BoolOpOrMod, EvaluatedOp)],
-) -> Option<CadMassProps> {
+fn single_3d_primitive_mass_props(feats: &[(u32, String, u32, BoolOpOrMod, EvaluatedOp)]) -> Option<CadMassProps> {
     use std::f64::consts::PI;
     if feats.is_empty() {
         return None;
@@ -2678,37 +2420,16 @@ fn single_3d_primitive_mass_props(
         Ellipsoid { center: V3, semi: V3, rot_deg: V3 },
     }
     let mut prim = match &feats[0].4 {
-        EvaluatedOp::Box { center, size, rot_deg } => PrimMass::Box {
-            center: *center,
-            size: *size,
-            rot_deg: *rot_deg,
-        },
-        EvaluatedOp::Sphere { center, radius } => PrimMass::Sphere {
-            center: *center,
-            radius: *radius,
-        },
-        EvaluatedOp::Cylinder { a, b, radius } => PrimMass::Cylinder {
-            a: *a,
-            b: *b,
-            radius: *radius,
-        },
-        EvaluatedOp::Cone { a, b, ra, rb } => PrimMass::Cone {
-            a: *a,
-            b: *b,
-            ra: *ra,
-            rb: *rb,
-        },
-        EvaluatedOp::Torus { center, axis, major, minor } => PrimMass::Torus {
-            center: *center,
-            axis: *axis,
-            major: *major,
-            minor: *minor,
-        },
-        EvaluatedOp::Ellipsoid { center, semi } => PrimMass::Ellipsoid {
-            center: *center,
-            semi: *semi,
-            rot_deg: [0.0; 3],
-        },
+        EvaluatedOp::Box { center, size, rot_deg } => PrimMass::Box { center: *center, size: *size, rot_deg: *rot_deg },
+        EvaluatedOp::Sphere { center, radius } => PrimMass::Sphere { center: *center, radius: *radius },
+        EvaluatedOp::Cylinder { a, b, radius } => PrimMass::Cylinder { a: *a, b: *b, radius: *radius },
+        EvaluatedOp::Cone { a, b, ra, rb } => PrimMass::Cone { a: *a, b: *b, ra: *ra, rb: *rb },
+        EvaluatedOp::Torus { center, axis, major, minor } => {
+            PrimMass::Torus { center: *center, axis: *axis, major: *major, minor: *minor }
+        }
+        EvaluatedOp::Ellipsoid { center, semi } => {
+            PrimMass::Ellipsoid { center: *center, semi: *semi, rot_deg: [0.0; 3] }
+        }
         _ => return None,
     };
     for (_, _, _, _, op) in feats.iter().skip(1) {
@@ -2756,11 +2477,8 @@ fn single_3d_primitive_mass_props(
         PrimMass::Box { center, size: [sx, sy, sz], rot_deg } => {
             let v = sx * sy * sz;
             let area = 2.0 * (sx * sy + sy * sz + sz * sx);
-            let i_loc = [
-                v / 12.0 * (sy * sy + sz * sz),
-                v / 12.0 * (sx * sx + sz * sz),
-                v / 12.0 * (sx * sx + sy * sy),
-            ];
+            let i_loc =
+                [v / 12.0 * (sy * sy + sz * sz), v / 12.0 * (sx * sx + sz * sz), v / 12.0 * (sx * sx + sy * sy)];
             CadMassProps {
                 volume: v,
                 area,
@@ -2772,12 +2490,7 @@ fn single_3d_primitive_mass_props(
             let v = (4.0 / 3.0) * PI * r * r * r;
             let area = 4.0 * PI * r * r;
             let i = 0.4 * v * r * r;
-            CadMassProps {
-                volume: v,
-                area,
-                centroid: center,
-                inertia: [i, i, i, 0.0, 0.0, 0.0],
-            }
+            CadMassProps { volume: v, area, centroid: center, inertia: [i, i, i, 0.0, 0.0, 0.0] }
         }
         PrimMass::Cylinder { a, b, radius: r } => {
             let d = sub(b, a);
@@ -2802,10 +2515,9 @@ fn single_3d_primitive_mass_props(
             let slant = l.hypot(ra - rb);
             let area = PI * (ra * ra + rb * rb + (ra + rb) * slant);
             let zc = l * (ra * ra + 2.0 * ra * rb + 3.0 * rb * rb) / (4.0 * r2);
-            let i_axis = (PI * l / 10.0)
-                * (ra.powi(4) + ra.powi(3) * rb + ra * ra * rb * rb + ra * rb.powi(3) + rb.powi(4));
-            let i_perp_a = 0.5 * i_axis
-                + PI * l.powi(3) * (ra * ra / 30.0 + ra * rb / 10.0 + rb * rb / 5.0);
+            let i_axis =
+                (PI * l / 10.0) * (ra.powi(4) + ra.powi(3) * rb + ra * ra * rb * rb + ra * rb.powi(3) + rb.powi(4));
+            let i_perp_a = 0.5 * i_axis + PI * l.powi(3) * (ra * ra / 30.0 + ra * rb / 10.0 + rb * rb / 5.0);
             let i_perp = i_perp_a - v * zc * zc;
             CadMassProps {
                 volume: v,
@@ -2822,22 +2534,15 @@ fn single_3d_primitive_mass_props(
             let area = 4.0 * PI * PI * major * minor;
             let i_axis = v * (major * major + 0.75 * minor * minor);
             let i_perp = v * (0.5 * major * major + 0.625 * minor * minor);
-            CadMassProps {
-                volume: v,
-                area,
-                centroid: center,
-                inertia: axis_inertia_tensor(i_perp, i_axis, axis),
-            }
+            CadMassProps { volume: v, area, centroid: center, inertia: axis_inertia_tensor(i_perp, i_axis, axis) }
         }
         PrimMass::Ellipsoid { center, semi: [a, b, c], rot_deg } => {
             let v = (4.0 / 3.0) * PI * a * b * c;
             let p = 1.6075;
-            let area = 4.0 * PI * (((a.powf(p) * b.powf(p) + b.powf(p) * c.powf(p) + c.powf(p) * a.powf(p)) / 3.0).powf(1.0 / p));
-            let i_loc = [
-                0.2 * v * (b * b + c * c),
-                0.2 * v * (a * a + c * c),
-                0.2 * v * (a * a + b * b),
-            ];
+            let area = 4.0
+                * PI
+                * (((a.powf(p) * b.powf(p) + b.powf(p) * c.powf(p) + c.powf(p) * a.powf(p)) / 3.0).powf(1.0 / p));
+            let i_loc = [0.2 * v * (b * b + c * c), 0.2 * v * (a * a + c * c), 0.2 * v * (a * a + b * b)];
             CadMassProps {
                 volume: v,
                 area,
@@ -2895,11 +2600,7 @@ pub(crate) fn apply_transform_3d_fe_features(
             FeShape::SurfaceMesh { path, scale: s0, offset, crease } => {
                 if rot_deg.iter().any(|&a| a.abs() > 1e-8) {
                     let surf = read_surface_patches(path, *crease)?;
-                    let verts: Vec<V3> = surf
-                        .verts
-                        .iter()
-                        .map(|&v| xform_pt(add(scale(v, *s0), *offset)))
-                        .collect();
+                    let verts: Vec<V3> = surf.verts.iter().map(|&v| xform_pt(add(scale(v, *s0), *offset))).collect();
                     *path = write_cached_obj(&verts, &surf.tris, &surf.patch_of)?;
                     *s0 = 1.0;
                     *offset = [0.0; 3];
@@ -2938,17 +2639,14 @@ fn build_rust_3d_regions(
                     apply_transform_3d_fe_features(feats, *translate, *rot_deg, *s)?;
                 }
             }
-            EvaluatedOp::Fillet { .. }
-            | EvaluatedOp::Chamfer { .. }
-            | EvaluatedOp::CompoundPartition { .. } => {}
+            EvaluatedOp::Fillet { .. } | EvaluatedOp::Chamfer { .. } | EvaluatedOp::CompoundPartition { .. } => {}
             other => {
                 let op = match eff_op {
                     BoolOpOrMod::Subtract => FeBoolOp::Subtract,
                     BoolOpOrMod::Intersect => FeBoolOp::Intersect,
                     _ => FeBoolOp::Union,
                 };
-                let shape = eval_3d_fe_shape(other, env, all_assets)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let shape = eval_3d_fe_shape(other, env, all_assets).map_err(|e| format!("{ctx}: {e}"))?;
                 reg_map.entry(*rid).or_default().push(FeFeature { op, shape });
             }
         }
@@ -2988,8 +2686,7 @@ fn eval_3d(
         return Err(format!("3D GeometryAsset '{}' has no enabled features", asset.name));
     }
 
-    let mut lowered_feats: Vec<(u32, String, u32, BoolOpOrMod, EvaluatedOp)> =
-        Vec::with_capacity(enabled.len());
+    let mut lowered_feats: Vec<(u32, String, u32, BoolOpOrMod, EvaluatedOp)> = Vec::with_capacity(enabled.len());
     let mut seen_solid_in_reg: HashSet<u32> = HashSet::new();
     let mut distinct_rids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for feat in &enabled {
@@ -3006,10 +2703,8 @@ fn eval_3d(
         let eff_op = if is_solid_op && seen_solid_in_reg.insert(rid) {
             distinct_rids.insert(rid);
             if matches!(feat.op, BoolOpOrMod::Subtract | BoolOpOrMod::Intersect) {
-                warnings.push(format!(
-                    "{ctx}: first feature in region starts with {}; treating as Union",
-                    feat.op.name()
-                ));
+                warnings
+                    .push(format!("{ctx}: first feature in region starts with {}; treating as Union", feat.op.name()));
                 BoolOpOrMod::Union
             } else {
                 feat.op
@@ -3040,18 +2735,11 @@ fn eval_3d(
             preview.face_ids = vec![0; preview.tris.len()];
             preview.props = mass_props_from_tris(&preview.verts, &preview.tris);
         }
-        return Ok(EvalOutcome {
-            preview,
-            warnings,
-            imported_volume_mesh: Some(src.clone()),
-            ..Default::default()
-        });
+        return Ok(EvalOutcome { preview, warnings, imported_volume_mesh: Some(src.clone()), ..Default::default() });
     }
 
     let is_multi_reg = distinct_rids.len() > 1;
-    let has_compound = lowered_feats
-        .iter()
-        .any(|(_, _, _, _, op)| matches!(op, EvaluatedOp::CompoundPartition { .. }));
+    let has_compound = lowered_feats.iter().any(|(_, _, _, _, op)| matches!(op, EvaluatedOp::CompoundPartition { .. }));
     let has_topo_mod = lowered_feats
         .iter()
         .any(|(_, _, _, _, op)| matches!(op, EvaluatedOp::Fillet { .. } | EvaluatedOp::Chamfer { .. }));
@@ -3132,11 +2820,9 @@ fn eval_3d(
                         }
                     }
                     other => {
-                        let s = eval_3d_shape_occt(other, env, all_assets)
-                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        let s = eval_3d_shape_occt(other, env, all_assets).map_err(|e| format!("{ctx}: {e}"))?;
                         if has_compound {
-                            let pr = eval_3d_shape_occt(other, env, all_assets)
-                                .map_err(|e| format!("{ctx}: {e}"))?;
+                            let pr = eval_3d_shape_occt(other, env, all_assets).map_err(|e| format!("{ctx}: {e}"))?;
                             shapes_by_id.insert(*fid, pr);
                         }
                         if is_multi_reg && !has_compound && acc.is_none() {
@@ -3193,18 +2879,14 @@ fn eval_3d(
                 let mut regions_3d = Vec::new();
                 let mut brep_obj_path = None;
                 if is_multi_reg || need_solids {
-                    let (mut built_regs, reg_feats_saved) = match build_rust_3d_regions(
-                        &lowered_feats,
-                        env,
-                        all_assets,
-                        &mut warnings,
-                    ) {
-                        Ok((r, saved, _)) => (r, saved),
-                        Err(e) => {
-                            warnings.push(e);
-                            (Vec::new(), Vec::new())
-                        }
-                    };
+                    let (mut built_regs, reg_feats_saved) =
+                        match build_rust_3d_regions(&lowered_feats, env, all_assets, &mut warnings) {
+                            Ok((r, saved, _)) => (r, saved),
+                            Err(e) => {
+                                warnings.push(e);
+                                (Vec::new(), Vec::new())
+                            }
+                        };
                     if built_regs.is_empty() || has_topo_mod {
                         let obj_path = write_cached_obj(&tess.verts, &tess.tris, &tess.face_ids)?;
                         let occt_feat = FeFeature {
@@ -3284,10 +2966,7 @@ fn eval_3d(
             .cloned()
             .unwrap_or_else(|| format!("failed to evaluate 3D GeometryAsset '{}'", asset.name)));
     }
-    let crease = asset
-        .mesh_spec
-        .as_ref()
-        .map_or(DEFAULT_CREASE_ANGLE, |m| m.crease_angle);
+    let crease = asset.mesh_spec.as_ref().map_or(DEFAULT_CREASE_ANGLE, |m| m.crease_angle);
 
     let mut is_imported_surf = false;
     let (verts, tris, face_ids) = if all_feats.len() == 1
@@ -3327,14 +3006,7 @@ fn eval_3d(
         props,
         used_occt: false,
     };
-    Ok(EvalOutcome {
-        preview,
-        warnings,
-        used_occt: false,
-        brep_obj_path: None,
-        regions_3d,
-        ..Default::default()
-    })
+    Ok(EvalOutcome { preview, warnings, used_occt: false, brep_obj_path: None, regions_3d, ..Default::default() })
 }
 
 // ------------------------------------------------------------------ Marching-tetrahedra preview & mass properties
@@ -3414,7 +3086,10 @@ fn marching_tets_preview(solid: &Solid, crease_deg: f64) -> Result<IndexedSurfac
                             let c0 = marching_cut(solid, &gpos, &gsdf, &mut verts, &mut edge_map, u, outs[0]);
                             let c1 = marching_cut(solid, &gpos, &gsdf, &mut verts, &mut edge_map, u, outs[1]);
                             let c2 = marching_cut(solid, &gpos, &gsdf, &mut verts, &mut edge_map, u, outs[2]);
-                            let out_ref = scale(add(add(gpos[outs[0] as usize], gpos[outs[1] as usize]), gpos[outs[2] as usize]), 1.0 / 3.0);
+                            let out_ref = scale(
+                                add(add(gpos[outs[0] as usize], gpos[outs[1] as usize]), gpos[outs[2] as usize]),
+                                1.0 / 3.0,
+                            );
                             emit_oriented(c0, c1, c2, out_ref, &verts, &mut tris);
                         }
                         (3, 1) => {
@@ -3473,7 +3148,11 @@ fn marching_cut(
     id
 }
 
-fn extract_crease_edges(verts: &[V3], tris: &[[u32; 3]], crease_deg: f64) -> (Vec<V3>, Vec<[u32; 2]>, Vec<u32>, Vec<V3>) {
+fn extract_crease_edges(
+    verts: &[V3],
+    tris: &[[u32; 3]],
+    crease_deg: f64,
+) -> (Vec<V3>, Vec<[u32; 2]>, Vec<u32>, Vec<V3>) {
     let cos_thr = crease_deg.clamp(1.0, 179.0).to_radians().cos();
     let normals: Vec<V3> = tris
         .iter()
@@ -3522,11 +3201,7 @@ fn extract_crease_edges(verts: &[V3], tris: &[[u32; 3]], crease_deg: f64) -> (Ve
     edge_ids.resize(raw_segs.len(), 0);
     let mut visited_seg = vec![false; raw_segs.len()];
     let mut next_eid = 0u32;
-    let corners: Vec<u32> = adj
-        .iter()
-        .filter(|(_, nbrs)| nbrs.len() != 2)
-        .map(|(&v, _)| v)
-        .collect();
+    let corners: Vec<u32> = adj.iter().filter(|(_, nbrs)| nbrs.len() != 2).map(|(&v, _)| v).collect();
 
     for &start_v in &corners {
         let Some(nbrs) = adj.get(&start_v) else { continue };
@@ -3544,7 +3219,9 @@ fn extract_crease_edges(verts: &[V3], tris: &[[u32; 3]], crease_deg: f64) -> (Ve
                 if cur_nbrs.len() != 2 {
                     break;
                 }
-                let next = cur_nbrs.iter().find(|&&(nv, si)| !visited_seg[si] && nv != prev_v)
+                let next = cur_nbrs
+                    .iter()
+                    .find(|&&(nv, si)| !visited_seg[si] && nv != prev_v)
                     .or_else(|| cur_nbrs.iter().find(|&&(_, si)| !visited_seg[si]));
                 match next {
                     Some(&(nv, nsi)) => {
@@ -3570,7 +3247,9 @@ fn extract_crease_edges(verts: &[V3], tris: &[[u32; 3]], crease_deg: f64) -> (Ve
             visited_seg[seg_i] = true;
             edge_ids[seg_i] = eid;
             let Some(cur_nbrs) = adj.get(&cur_v) else { break };
-            let next = cur_nbrs.iter().find(|&&(nv, si)| !visited_seg[si] && nv != prev_v)
+            let next = cur_nbrs
+                .iter()
+                .find(|&&(nv, si)| !visited_seg[si] && nv != prev_v)
                 .or_else(|| cur_nbrs.iter().find(|&&(_, si)| !visited_seg[si]));
             match next {
                 Some(&(nv, nsi)) => {
@@ -3657,13 +3336,9 @@ pub fn mass_props_from_tris(verts: &[V3], tris: &[[u32; 3]]) -> CadMassProps {
 // ------------------------------------------------------------------ temp file materialization
 
 fn cache_user_tag() -> String {
-    let raw = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "default".into());
-    let clean: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let raw = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "default".into());
+    let clean: String =
+        raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     if clean.is_empty() { "default".into() } else { clean }
 }
 
@@ -3680,14 +3355,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = path.parent().ok_or_else(|| "cache path missing parent dir".to_string())?;
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cache");
-    let tid = format!("{:?}", std::thread::current().id())
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("cache");
+    let tid =
+        format!("{:?}", std::thread::current().id()).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
     let tmp = dir.join(format!("{fname}.tmp.{}.{tid}.{seq}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("failed to write temp cache file: {e}"))?;
     match std::fs::rename(&tmp, path) {
@@ -3796,11 +3466,7 @@ pub fn write_cached_obj(verts: &[V3], tris: &[[u32; 3]], face_ids: &[u32]) -> Re
 /// Returns a readable filesystem path for an [`ImportSource`] (materializing embedded base64 payload if set).
 pub fn materialize_import_file(src: &ImportSource) -> Result<String, String> {
     if src.embedded_b64.is_some() {
-        let ext = Path::new(&src.path)
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("bin");
+        let ext = Path::new(&src.path).extension().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("bin");
         if let Some(ref expected) = src.sha256
             && expected.len() >= 24
         {
@@ -3853,10 +3519,7 @@ mod tests {
             let r = rot_matrix(deg);
             let e = euler_from_matrix(r);
             let r2 = rot_matrix(e);
-            assert!(
-                max_mat_diff(r, r2) < 1e-12,
-                "round-trip failed for {deg:?} -> {e:?}"
-            );
+            assert!(max_mat_diff(r, r2) < 1e-12, "round-trip failed for {deg:?} -> {e:?}");
         }
         // 50 deterministic random angle triples
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -3872,10 +3535,7 @@ mod tests {
             let r = rot_matrix(deg);
             let e = euler_from_matrix(r);
             let r2 = rot_matrix(e);
-            assert!(
-                max_mat_diff(r, r2) < 1e-12,
-                "random round-trip failed for {deg:?} -> {e:?}"
-            );
+            assert!(max_mat_diff(r, r2) < 1e-12, "random round-trip failed for {deg:?} -> {e:?}");
         }
     }
 }

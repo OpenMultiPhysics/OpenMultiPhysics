@@ -14,15 +14,15 @@
 
 use super::amg::{Amg, AmgOptions};
 use super::direct::{Csr, DirectSolver, Reduction};
+use super::eigen::{EigenResult, sym_eigs};
 use super::gpu::{self, Device, GpuKrylov};
-use super::krylov::{bicgstab, cg, gmres, Preconditioner, SolverOptions};
-use super::precond::Jacobi;
-use super::rsamg::RsOptions;
-use super::sparse::CsrMatrix;
-use super::eigen::{sym_eigs, EigenResult};
+use super::krylov::{Preconditioner, SolverOptions, bicgstab, cg, gmres};
 use super::mesh::SimplexMesh;
+use super::precond::Jacobi;
 use super::quad::{self, QuadRule};
-use super::space::{lagrange_ref, Space};
+use super::rsamg::RsOptions;
+use super::space::{Space, lagrange_ref};
+use super::sparse::CsrMatrix;
 use super::weakform::{At, Bc, FeScalar, ScalarPde};
 use crate::opt::ad::Dual64;
 use rayon::prelude::*;
@@ -79,7 +79,8 @@ pub(crate) fn facet_ref_point(mesh: &SimplexMesh, k: usize, s: [f64; 3]) -> ([f6
     let v0 = rv[lv[0]];
     let e1 = [rv[lv[1]][0] - v0[0], rv[lv[1]][1] - v0[1], rv[lv[1]][2] - v0[2]];
     let e2 = if lv.len() > 2 { [rv[lv[2]][0] - v0[0], rv[lv[2]][1] - v0[1], rv[lv[2]][2] - v0[2]] } else { [0.0; 3] };
-    let xi = [v0[0] + s[0] * e1[0] + s[1] * e2[0], v0[1] + s[0] * e1[1] + s[1] * e2[1], v0[2] + s[0] * e1[2] + s[1] * e2[2]];
+    let xi =
+        [v0[0] + s[0] * e1[0] + s[1] * e2[0], v0[1] + s[0] * e1[1] + s[1] * e2[1], v0[2] + s[0] * e1[2] + s[1] * e2[2]];
     (xi, e1, e2)
 }
 
@@ -103,16 +104,18 @@ pub fn facet_rule(mesh: &SimplexMesh, deg: usize) -> QuadRule {
 /// Position of local Lagrange DOF k of cell c.
 pub fn local_dof_point(mesh: &SimplexMesh, c: usize, k: usize) -> [f64; 3] {
     let nv = mesh.nv();
-    if k < nv {
-        mesh.nodes[mesh.cells[c][k] as usize]
-    } else {
-        mesh.edge_mid[mesh.cell_edges[c][k - nv] as usize]
-    }
+    if k < nv { mesh.nodes[mesh.cells[c][k] as usize] } else { mesh.edge_mid[mesh.cell_edges[c][k - nv] as usize] }
 }
 
 /// Assembles a scalar coefficient-form PDE at time `t`; `mass`: also the d_a mass matrix
 /// (transient and eigenvalue problems).
-pub fn assemble_scalar<T: FeScalar>(mesh: &SimplexMesh, space: &Space, pde: &ScalarPde<T>, t: f64, mass: bool) -> Result<ScalarSystem<T>, String> {
+pub fn assemble_scalar<T: FeScalar>(
+    mesh: &SimplexMesh,
+    space: &Space,
+    pde: &ScalarPde<T>,
+    t: f64,
+    mass: bool,
+) -> Result<ScalarSystem<T>, String> {
     check_lagrange(space)?;
     if space.dim != mesh.dim {
         return Err("the space belongs to a mesh of another dimension".into());
@@ -147,7 +150,10 @@ pub fn assemble_scalar<T: FeScalar>(mesh: &SimplexMesh, space: &Space, pde: &Sca
                     let w = T::from(wq * map.det);
                     let cc = pde.c.at(&at) * w;
                     let aa = if skip_a { zero } else { pde.a.at(&at) * w };
-                    let beta: Option<[T; 3]> = pde.beta.as_ref().map(|b| [b[0].at(&at) * w, b[1].at(&at) * w, if dim == 3 { b[2].at(&at) * w } else { zero }]);
+                    let beta: Option<[T; 3]> = pde
+                        .beta
+                        .as_ref()
+                        .map(|b| [b[0].at(&at) * w, b[1].at(&at) * w, if dim == 3 { b[2].at(&at) * w } else { zero }]);
                     if !skip_f {
                         let ff = pde.f.at(&at) * w;
                         for i in 0..nl {
@@ -164,7 +170,8 @@ pub fn assemble_scalar<T: FeScalar>(mesh: &SimplexMesh, space: &Space, pde: &Sca
                                 v += aa * T::from(nn);
                             }
                             if let Some(b) = beta {
-                                v += (b[0] * T::from(g[j][0]) + b[1] * T::from(g[j][1]) + b[2] * T::from(g[j][2])) * T::from(nb[i]);
+                                v += (b[0] * T::from(g[j][0]) + b[1] * T::from(g[j][1]) + b[2] * T::from(g[j][2]))
+                                    * T::from(nb[i]);
                             }
                             ke[i][j] += v;
                             if mass {
@@ -329,16 +336,29 @@ impl PreparedSolver {
             ScalarSolver::Amg { rs, rtol } => {
                 let trips: Vec<(usize, usize, f64)> = t.iter().map(|&(i, j, v)| (i as usize, j as usize, v)).collect();
                 let a: CsrMatrix<f64> = CsrMatrix::from_triplets(n, n, &trips)?;
-                let o: AmgOptions = if rs { AmgOptions::ruge_stuben(RsOptions::default()) } else { AmgOptions::default() };
+                let o: AmgOptions =
+                    if rs { AmgOptions::ruge_stuben(RsOptions::default()) } else { AmgOptions::default() };
                 let p: Amg<f64> = Amg::new(&a, &o)?;
-                let opts = SolverOptions { rtol, atol: 0.0, max_iter: if symmetric { 500 } else { 2000 }, restart: 50, history: false };
+                let opts = SolverOptions {
+                    rtol,
+                    atol: 0.0,
+                    max_iter: if symmetric { 500 } else { 2000 },
+                    restart: 50,
+                    history: false,
+                };
                 Ok(Self { kind: Prepared::Krylov { a, p: Box::new(p), symmetric, opts, gpu: false } })
             }
             ScalarSolver::Jacobi { rtol } => {
                 let trips: Vec<(usize, usize, f64)> = t.iter().map(|&(i, j, v)| (i as usize, j as usize, v)).collect();
                 let a: CsrMatrix<f64> = CsrMatrix::from_triplets(n, n, &trips)?;
                 let p: Jacobi<f64> = Jacobi::new(&a)?;
-                let opts = SolverOptions { rtol, atol: 0.0, max_iter: (20 * n).clamp(1000, 200_000), restart: 50, history: false };
+                let opts = SolverOptions {
+                    rtol,
+                    atol: 0.0,
+                    max_iter: (20 * n).clamp(1000, 200_000),
+                    restart: 50,
+                    history: false,
+                };
                 Ok(Self { kind: Prepared::Krylov { a, p: Box::new(p), symmetric, opts, gpu: true } })
             }
         }
@@ -426,7 +446,10 @@ impl ScalarSystem<f64> {
         let s = PreparedSolver::new(red.n_free(), &a, self.symmetric, solver)?;
         let (x, its) = s.solve(&rhs, None)?;
         if x.iter().any(|v| !v.is_finite()) {
-            return Err("the linear system is singular (a pure-Neumann problem needs a Dirichlet or Robin boundary, or a ≠ 0)".into());
+            return Err(
+                "the linear system is singular (a pure-Neumann problem needs a Dirichlet or Robin boundary, or a ≠ 0)"
+                    .into(),
+            );
         }
         red.scatter(&x, &mut u);
         Ok((u, its, s.label()))
@@ -454,7 +477,9 @@ impl ScalarSystem<f64> {
 /// Stationary solve and forward sensitivities: K(p) u = F(p) with coefficients carrying N
 /// derivative lanes. Returns u and du/dp_l for every lane (one factorization; every lane costs one
 /// back substitution): K du = dF − dK u, du = dr on Dirichlet DOFs.
-pub fn solve_with_sensitivity<const N: usize>(sys: &ScalarSystem<Dual64<N>>) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+pub fn solve_with_sensitivity<const N: usize>(
+    sys: &ScalarSystem<Dual64<N>>,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
     let n = sys.n;
     let all_k: Vec<Trip<Dual64<N>>> = sys.k.iter().chain(&sys.kb).copied().collect();
     let k0: Vec<Trip<f64>> = all_k.iter().map(|&(i, j, v)| (i, j, v.val)).collect();
@@ -523,7 +548,6 @@ pub fn transient_bdf2(
 /// [`transient_bdf2`] with the linear solver of the steps. The iterative solvers start every step
 /// from the previous solution and keep the AMG hierarchy while the operator is constant. Returns
 /// the final u and the total number of Krylov iterations.
-#[allow(clippy::too_many_arguments)]
 pub fn transient_bdf2_with(
     mesh: &SimplexMesh,
     space: &Space,
@@ -551,7 +575,13 @@ pub fn transient_bdf2_with(
         let t = t0 + h * step as f64;
         if step > 1 {
             sys = if operator_constant {
-                let mut s = assemble_scalar(mesh, space, &ScalarPde { c: super::weakform::Coef::zero(), ..pde.clone() }, t, false)?;
+                let mut s = assemble_scalar(
+                    mesh,
+                    space,
+                    &ScalarPde { c: super::weakform::Coef::zero(), ..pde.clone() },
+                    t,
+                    false,
+                )?;
                 // only the loads and the Dirichlet values change
                 s.k = std::mem::take(&mut sys.k);
                 s.kb = std::mem::take(&mut sys.kb);
@@ -596,7 +626,13 @@ pub fn interpolate(mesh: &SimplexMesh, space: &Space, f: impl Fn([f64; 3]) -> f6
 }
 
 /// Value and gradient of a Lagrange field in cell c at reference point xi (with the cell map).
-pub fn eval_in_cell(mesh: &SimplexMesh, space: &Space, u: &[f64], c: usize, xi: [f64; 3]) -> (f64, [f64; 3], super::mesh::CellMap) {
+pub fn eval_in_cell(
+    mesh: &SimplexMesh,
+    space: &Space,
+    u: &[f64],
+    c: usize,
+    xi: [f64; 3],
+) -> (f64, [f64; 3], super::mesh::CellMap) {
     let map = mesh.map(c, xi);
     let (nb, dnb) = lagrange_ref(mesh.dim, space.kind.order(), xi);
     let dofs = space.cell_dofs(c);
@@ -614,7 +650,14 @@ pub fn eval_in_cell(mesh: &SimplexMesh, space: &Space, u: &[f64], c: usize, xi: 
 }
 
 /// L² error ‖u_h − u‖ and H¹ seminorm error ‖∇u_h − ∇u‖ (when `grad` is given) with a rule of degree `deg`.
-pub fn errors(mesh: &SimplexMesh, space: &Space, u: &[f64], exact: &dyn Fn([f64; 3]) -> f64, grad: Option<&dyn Fn([f64; 3]) -> [f64; 3]>, deg: usize) -> (f64, f64) {
+pub fn errors(
+    mesh: &SimplexMesh,
+    space: &Space,
+    u: &[f64],
+    exact: &dyn Fn([f64; 3]) -> f64,
+    grad: Option<&dyn Fn([f64; 3]) -> [f64; 3]>,
+    deg: usize,
+) -> (f64, f64) {
     let rule = quad::simplex(mesh.dim, deg);
     let (mut e0, mut e1) = (0.0, 0.0);
     for c in 0..mesh.n_cells() {
@@ -684,7 +727,13 @@ pub fn cell_gradients(mesh: &SimplexMesh, space: &Space, u: &[f64]) -> Vec<[f64;
 /// R = K_vol u − F_vol (+ M u̇) vanishes at interior DOFs and equals the consistent boundary flux at
 /// boundary DOFs; each DOF is shared equally between the boundary facets touching it. The fluxes of
 /// all tags sum exactly to ∫(a u − f + d_a u̇) (discrete conservation).
-pub fn boundary_inflow(mesh: &SimplexMesh, space: &Space, sys: &ScalarSystem<f64>, u: &[f64], udot: Option<&[f64]>) -> Vec<f64> {
+pub fn boundary_inflow(
+    mesh: &SimplexMesh,
+    space: &Space,
+    sys: &ScalarSystem<f64>,
+    u: &[f64],
+    udot: Option<&[f64]>,
+) -> Vec<f64> {
     let r = sys.volume_residual(u, udot);
     let ntag = mesh.bnd.iter().map(|b| b.tag as usize + 1).max().unwrap_or(0).max(mesh.tag_names.len());
     let mut share = vec![0u32; space.ndof];

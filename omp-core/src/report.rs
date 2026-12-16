@@ -206,7 +206,9 @@ fn parse_opts(s: &str) -> BTreeMap<String, String> {
 fn parse_pointer(inner: &str) -> Pointer {
     let t = inner.trim();
     let (kind, rest) = match t.find(':') {
-        Some(i) if t[..i].chars().all(|c| c.is_alphanumeric() || c == '_') && !t[..i].is_empty() => (t[..i].to_lowercase(), t[i + 1..].trim().to_string()),
+        Some(i) if t[..i].chars().all(|c| c.is_alphanumeric() || c == '_') && !t[..i].is_empty() => {
+            (t[..i].to_lowercase(), t[i + 1..].trim().to_string())
+        }
         _ => match t.find('|') {
             Some(i) => (t[..i].trim().to_lowercase(), t[i..].to_string()),
             None => (t.to_lowercase(), String::new()),
@@ -251,16 +253,9 @@ fn matches_quantity_filter(filters: &[String], comp: &str, name: &str) -> bool {
     })
 }
 
-fn pointer_filters<'a>(
-    ptr_opts: &BTreeMap<String, String>,
-    global: &'a Option<Vec<String>>,
-) -> Vec<String> {
+fn pointer_filters<'a>(ptr_opts: &BTreeMap<String, String>, global: &'a Option<Vec<String>>) -> Vec<String> {
     if let Some(raw) = ptr_opts.get("filter").or_else(|| ptr_opts.get("quantities")) {
-        let list: Vec<String> = raw
-            .split([',', ';'])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let list: Vec<String> = raw.split([',', ';']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         if !list.is_empty() {
             return list;
         }
@@ -280,7 +275,13 @@ struct Renderer<'a, 'b> {
 impl<'a, 'b> Renderer<'a, 'b> {
     fn pick(&self, opts: &BTreeMap<String, String>) -> Result<&'a CaseResult, String> {
         if let Some(name) = opts.get("case") {
-            return self.ctx.named.iter().find(|(n, _)| n == name).map(|(_, r)| *r).ok_or_else(|| format!("no result named '{name}'"));
+            return self
+                .ctx
+                .named
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, r)| *r)
+                .ok_or_else(|| format!("no result named '{name}'"));
         }
         self.ctx.result.ok_or_else(|| "the report has no result".to_string())
     }
@@ -316,7 +317,12 @@ impl<'a, 'b> Renderer<'a, 'b> {
             }
             "param" => {
                 let proj = self.ctx.project.ok_or_else(|| "the report has no project".to_string())?;
-                let cp = proj.cases.params.iter().find(|c| c.name == p.body).ok_or_else(|| format!("no case parameter '{}'", p.body))?;
+                let cp = proj
+                    .cases
+                    .params
+                    .iter()
+                    .find(|c| c.name == p.body)
+                    .ok_or_else(|| format!("no case parameter '{}'", p.body))?;
                 let v = *cp.values.first().ok_or_else(|| format!("case parameter '{}' has no value", p.body))?;
                 let mut o = p.opts.clone();
                 if !o.contains_key("unit") && !cp.unit.is_empty() {
@@ -325,7 +331,13 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 Ok(self.fmt_num(v, &o))
             }
             "value" => {
-                let v = *self.ctx.scalars.get(&p.body).ok_or_else(|| format!("no scalar '{}' (available: {})", p.body, self.ctx.scalars.keys().cloned().collect::<Vec<_>>().join(", ")))?;
+                let v = *self.ctx.scalars.get(&p.body).ok_or_else(|| {
+                    format!(
+                        "no scalar '{}' (available: {})",
+                        p.body,
+                        self.ctx.scalars.keys().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                })?;
                 Ok(self.fmt_num(v, &p.opts))
             }
             "info" => {
@@ -335,7 +347,9 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     "description" => Ok(self.ctx.project.map(|p| p.description.clone()).unwrap_or_default()),
                     "case" => Ok(res.map(|r| r.case_name.clone()).unwrap_or_default()),
                     "kind" => Ok(res.map(|r| format!("{:?}", r.kind)).unwrap_or_default()),
-                    "t_end" => Ok(res.and_then(|r| r.time.last().copied()).map(|t| format_value(t, ".4g")).unwrap_or_default()),
+                    "t_end" => {
+                        Ok(res.and_then(|r| r.time.last().copied()).map(|t| format_value(t, ".4g")).unwrap_or_default())
+                    }
                     "samples" => Ok(res.map(|r| r.time.len().to_string()).unwrap_or_default()),
                     "version" => Ok(crate::VERSION.to_string()),
                     other => Err(format!("unknown info '{other}'")),
@@ -357,8 +371,17 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     if fin.is_empty() {
                         continue;
                     }
-                    let (mn, mx) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| (a.0.min(v), a.1.max(v)));
-                    s.push_str(&format!("| {}.{} | {} | {} | {} | {} |\n", c.comp, c.name, c.unit, format_value(mn, ".4g"), format_value(mx, ".4g"), format_value(*fin.last().unwrap_or(&f64::NAN), ".4g")));
+                    let (mn, mx) =
+                        fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| (a.0.min(v), a.1.max(v)));
+                    s.push_str(&format!(
+                        "| {}.{} | {} | {} | {} | {} |\n",
+                        c.comp,
+                        c.name,
+                        c.unit,
+                        format_value(mn, ".4g"),
+                        format_value(mx, ".4g"),
+                        format_value(*fin.last().unwrap_or(&f64::NAN), ".4g")
+                    ));
                 }
                 Ok(s)
             }
@@ -392,7 +415,16 @@ impl<'a, 'b> Renderer<'a, 'b> {
             } else if !quoted {
                 let two: String = b[i..(i + 2).min(b.len())].iter().collect();
                 if two == "<=" || two == ">=" || two == "==" {
-                    found = Some((i, if two == "<=" { "<=" } else if two == ">=" { ">=" } else { "==" }));
+                    found = Some((
+                        i,
+                        if two == "<=" {
+                            "<="
+                        } else if two == ">=" {
+                            ">="
+                        } else {
+                            "=="
+                        },
+                    ));
                     break;
                 }
                 if b[i] == '<' {
@@ -421,7 +453,12 @@ impl<'a, 'b> Renderer<'a, 'b> {
         let label = p.opts.get("label").cloned().unwrap_or_else(|| body.clone());
         self.out.checks.push((label.clone(), ok));
         let fmt = p.opts.get("fmt").map(|s| s.as_str()).unwrap_or(".4g");
-        Ok(format!("**{}** {label}: {} {op} {}", if ok { "PASS" } else { "FAIL" }, format_value(l, fmt), format_value(r, fmt)))
+        Ok(format!(
+            "**{}** {label}: {} {op} {}",
+            if ok { "PASS" } else { "FAIL" },
+            format_value(l, fmt),
+            format_value(r, fmt)
+        ))
     }
 
     fn series_list(body: &str) -> Vec<String> {
@@ -674,7 +711,9 @@ pub fn markdown_to_html(md: &str, plots: &[PlotArtifact]) -> String {
         } else if t.starts_with("- ") || t.starts_with("* ") {
             flush(&mut para, &mut body);
             body.push_str("<ul>\n");
-            while i < lines.len() && (lines[i].trim_start().starts_with("- ") || lines[i].trim_start().starts_with("* ")) {
+            while i < lines.len()
+                && (lines[i].trim_start().starts_with("- ") || lines[i].trim_start().starts_with("* "))
+            {
                 body.push_str(&format!("<li>{}</li>\n", inline(lines[i].trim_start()[2..].trim())));
                 i += 1;
             }
@@ -711,7 +750,8 @@ pub struct PlotSpec {
     pub height: u32,
 }
 
-const PALETTE: [(u8, u8, u8); 6] = [(31, 119, 180), (214, 39, 40), (44, 160, 44), (255, 127, 14), (148, 103, 189), (140, 86, 75)];
+const PALETTE: [(u8, u8, u8); 6] =
+    [(31, 119, 180), (214, 39, 40), (44, 160, 44), (255, 127, 14), (148, 103, 189), (140, 86, 75)];
 
 /// Round tick positions covering `[lo, hi]` (about 5 intervals).
 fn nice_ticks(lo: f64, hi: f64) -> Vec<f64> {
@@ -780,9 +820,15 @@ pub fn render_plot_svg(spec: &PlotSpec) -> String {
     let f = frame_of(spec);
     let px = |x: f64| ml + (x - f.xr.0) / (f.xr.1 - f.xr.0) * (w - ml - mr);
     let py = |y: f64| h - mb - (y - f.yr.0) / (f.yr.1 - f.yr.0) * (h - mt - mb);
-    let mut s = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"sans-serif\" font-size=\"11\">\n<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n");
+    let mut s = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"sans-serif\" font-size=\"11\">\n<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n"
+    );
     if !spec.title.is_empty() {
-        s.push_str(&format!("<text x=\"{}\" y=\"18\" text-anchor=\"middle\" font-size=\"14\">{}</text>\n", w / 2.0, esc(&spec.title)));
+        s.push_str(&format!(
+            "<text x=\"{}\" y=\"18\" text-anchor=\"middle\" font-size=\"14\">{}</text>\n",
+            w / 2.0,
+            esc(&spec.title)
+        ));
     }
     for t in &f.xt {
         let x = px(*t);
@@ -792,16 +838,36 @@ pub fn render_plot_svg(spec: &PlotSpec) -> String {
         let y = py(*t);
         s.push_str(&format!("<line x1=\"{ml}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\" stroke=\"#e0e0e0\"/><text x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>\n", w - mr, ml - 5.0, y + 4.0, esc(&format_value(*t, ".4g"))));
     }
-    s.push_str(&format!("<rect x=\"{ml}\" y=\"{mt}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#444\"/>\n", w - ml - mr, h - mt - mb));
+    s.push_str(&format!(
+        "<rect x=\"{ml}\" y=\"{mt}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#444\"/>\n",
+        w - ml - mr,
+        h - mt - mb
+    ));
     for (k, ser) in spec.series.iter().enumerate() {
         let c = PALETTE[k % PALETTE.len()];
-        let pts: Vec<String> = thin(&ser.x, &ser.y, 800).iter().map(|(x, y)| format!("{:.1},{:.1}", px(*x), py(*y))).collect();
-        s.push_str(&format!("<polyline fill=\"none\" stroke=\"rgb({},{},{})\" stroke-width=\"1.6\" points=\"{}\"/>\n", c.0, c.1, c.2, pts.join(" ")));
+        let pts: Vec<String> =
+            thin(&ser.x, &ser.y, 800).iter().map(|(x, y)| format!("{:.1},{:.1}", px(*x), py(*y))).collect();
+        s.push_str(&format!(
+            "<polyline fill=\"none\" stroke=\"rgb({},{},{})\" stroke-width=\"1.6\" points=\"{}\"/>\n",
+            c.0,
+            c.1,
+            c.2,
+            pts.join(" ")
+        ));
         let ly = mt + 14.0 + 14.0 * k as f64;
         s.push_str(&format!("<line x1=\"{}\" y1=\"{ly}\" x2=\"{}\" y2=\"{ly}\" stroke=\"rgb({},{},{})\" stroke-width=\"2\"/><text x=\"{}\" y=\"{}\">{}</text>\n", ml + 8.0, ml + 26.0, c.0, c.1, c.2, ml + 30.0, ly + 4.0, esc(&ser.label)));
     }
-    s.push_str(&format!("<text x=\"{}\" y=\"{}\" text-anchor=\"middle\">{}</text>\n", ml + (w - ml - mr) / 2.0, h - 8.0, esc(&spec.xlabel)));
-    s.push_str(&format!("<text transform=\"translate(14,{}) rotate(-90)\" text-anchor=\"middle\">{}</text>\n", mt + (h - mt - mb) / 2.0, esc(&spec.ylabel)));
+    s.push_str(&format!(
+        "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\">{}</text>\n",
+        ml + (w - ml - mr) / 2.0,
+        h - 8.0,
+        esc(&spec.xlabel)
+    ));
+    s.push_str(&format!(
+        "<text transform=\"translate(14,{}) rotate(-90)\" text-anchor=\"middle\">{}</text>\n",
+        mt + (h - mt - mb) / 2.0,
+        esc(&spec.ylabel)
+    ));
     s.push_str("</svg>\n");
     s
 }
@@ -963,12 +1029,19 @@ pub fn render_plot_png(spec: &PlotSpec) -> Result<Vec<u8>, String> {
         cv.line(ml + 8.0, ly, ml + 26.0, ly, c);
         cv.text(ml as i64 + 30, ly as i64 - 3, &ser.label, ink);
     }
-    cv.text(ml as i64 + ((wf - ml - mr) as i64 - Canvas::text_width(&spec.xlabel)) / 2, h as i64 - 14, &spec.xlabel, ink);
+    cv.text(
+        ml as i64 + ((wf - ml - mr) as i64 - Canvas::text_width(&spec.xlabel)) / 2,
+        h as i64 - 14,
+        &spec.xlabel,
+        ink,
+    );
     cv.text(4, 4, &spec.ylabel, ink);
     if !spec.title.is_empty() {
         cv.text((wf as i64 - Canvas::text_width(&spec.title)) / 2, 10, &spec.title, (0, 0, 0));
     }
     let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png).write_image(&cv.px, w as u32, h as u32, ExtendedColorType::Rgb8).map_err(|e| format!("cannot encode the plot: {e}"))?;
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&cv.px, w as u32, h as u32, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("cannot encode the plot: {e}"))?;
     Ok(png)
 }

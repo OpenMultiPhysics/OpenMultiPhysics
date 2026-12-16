@@ -269,7 +269,12 @@ impl FmuSpec {
         }
         let mut vrs = BTreeSet::new();
         let mut names = BTreeSet::new();
-        let all = self.inputs.iter().map(|i| (&i.name, i.vr)).chain(self.outputs.iter().map(|o| (&o.name, o.vr))).chain(self.params.iter().map(|p| (&p.name, p.vr)));
+        let all = self
+            .inputs
+            .iter()
+            .map(|i| (&i.name, i.vr))
+            .chain(self.outputs.iter().map(|o| (&o.name, o.vr)))
+            .chain(self.params.iter().map(|p| (&p.name, p.vr)));
         for (n, vr) in all {
             if !vrs.insert(vr) {
                 return Err(format!("value reference {vr} is used twice"));
@@ -307,7 +312,18 @@ pub struct FmuOptions {
 
 impl Default for FmuOptions {
     fn default() -> Self {
-        FmuOptions { version: FmiVersion::V2, case: 0, model_identifier: None, inputs: None, outputs: None, params: None, binary: None, require_binary: false, bundle: vec![], author: String::new() }
+        FmuOptions {
+            version: FmiVersion::V2,
+            case: 0,
+            model_identifier: None,
+            inputs: None,
+            outputs: None,
+            params: None,
+            binary: None,
+            require_binary: false,
+            bundle: vec![],
+            author: String::new(),
+        }
     }
 }
 
@@ -352,10 +368,17 @@ impl FmuSpec {
                     .iter()
                     .map(|w| {
                         let t = w.trim();
-                        have.iter().position(|h| h == t).or_else(|| have.iter().position(|h| h.eq_ignore_ascii_case(t))).ok_or_else(|| {
-                            let shown: Vec<&str> = have.iter().take(12).map(|s| s.as_str()).collect();
-                            format!("no {what} '{t}'; the model has: {}{}", shown.join(", "), if have.len() > 12 { ", ..." } else { "" })
-                        })
+                        have.iter()
+                            .position(|h| h == t)
+                            .or_else(|| have.iter().position(|h| h.eq_ignore_ascii_case(t)))
+                            .ok_or_else(|| {
+                                let shown: Vec<&str> = have.iter().take(12).map(|s| s.as_str()).collect();
+                                format!(
+                                    "no {what} '{t}'; the model has: {}{}",
+                                    shown.join(", "),
+                                    if have.len() > 12 { ", ..." } else { "" }
+                                )
+                            })
                     })
                     .collect(),
             }
@@ -385,7 +408,13 @@ impl FmuSpec {
             .into_iter()
             .map(|k| {
                 let o = &sim.outputs()[k];
-                FmuOutput { name: o.name.clone(), channel: o.name.clone(), unit: o.unit.clone(), vr: 0, description: format!("{} of {}", o.channel, o.comp) }
+                FmuOutput {
+                    name: o.name.clone(),
+                    channel: o.name.clone(),
+                    unit: o.unit.clone(),
+                    vr: 0,
+                    description: format!("{} of {}", o.channel, o.comp),
+                }
             })
             .collect();
         let mut params: Vec<FmuParam> = vec![];
@@ -415,15 +444,34 @@ impl FmuSpec {
                 start_str: v,
                 options: p.options.clone(),
                 vr: 0,
-                description: if p.options.is_empty() { p.description.clone() } else { format!("{} (one of: {})", p.description, p.options.join(", ")) },
+                description: if p.options.is_empty() {
+                    p.description.clone()
+                } else {
+                    format!("{} (one of: {})", p.description, p.options.join(", "))
+                },
             });
         }
         if let Some(list) = &opts.params
             && let Some(bad) = list.iter().find(|w| !project.cases.has_param(w.trim()))
         {
-            return Err(format!("no case parameter '{}' (case parameters: {})", bad.trim(), project.cases.params.iter().map(|p| p.name.as_str()).chain(project.cases.choice_params.iter().map(|p| p.name.as_str())).collect::<Vec<_>>().join(", ")));
+            return Err(format!(
+                "no case parameter '{}' (case parameters: {})",
+                bad.trim(),
+                project
+                    .cases
+                    .params
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .chain(project.cases.choice_params.iter().map(|p| p.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
-        let model_identifier = opts.model_identifier.clone().map(|s| sanitize_identifier(&s)).unwrap_or_else(|| sanitize_identifier(&project.name));
+        let model_identifier = opts
+            .model_identifier
+            .clone()
+            .map(|s| sanitize_identifier(&s))
+            .unwrap_or_else(|| sanitize_identifier(&project.name));
         let mut spec = FmuSpec {
             format: SPEC_FORMAT,
             model_name: project.name.clone(),
@@ -486,7 +534,13 @@ pub fn model_description_xml(spec: &FmuSpec, version: FmiVersion, guid: &str, au
     let e = xml_escape;
     let tool = format!("OpenMultiPhysics {}", crate::VERSION);
     let mut units: BTreeSet<String> = BTreeSet::new();
-    for u in spec.inputs.iter().map(|i| i.unit.as_str()).chain(spec.outputs.iter().map(|o| o.unit.as_str())).chain(spec.params.iter().map(|p| p.unit.as_str())) {
+    for u in spec
+        .inputs
+        .iter()
+        .map(|i| i.unit.as_str())
+        .chain(spec.outputs.iter().map(|o| o.unit.as_str()))
+        .chain(spec.params.iter().map(|p| p.unit.as_str()))
+    {
         if let Some(u) = unit_attr(u) {
             units.insert(u.to_string());
         }
@@ -497,7 +551,10 @@ pub fn model_description_xml(spec: &FmuSpec, version: FmiVersion, guid: &str, au
     let unit_defs = if units.is_empty() {
         String::new()
     } else {
-        format!("  <UnitDefinitions>\n{}  </UnitDefinitions>\n", units.iter().map(|u| format!("    <Unit name=\"{}\"/>\n", e(u))).collect::<String>())
+        format!(
+            "  <UnitDefinitions>\n{}  </UnitDefinitions>\n",
+            units.iter().map(|u| format!("    <Unit name=\"{}\"/>\n", e(u))).collect::<String>()
+        )
     };
     match version {
         FmiVersion::V2 => {
@@ -539,7 +596,11 @@ pub fn model_description_xml(spec: &FmuSpec, version: FmiVersion, guid: &str, au
             }
             for p in &spec.params {
                 let ty = match p.kind {
-                    FmuParamKind::Real => format!("<Real{} start=\"{}\"/>", unit_attr(&p.unit).map(|u| format!(" unit=\"{}\"", e(u))).unwrap_or_default(), p.start_real),
+                    FmuParamKind::Real => format!(
+                        "<Real{} start=\"{}\"/>",
+                        unit_attr(&p.unit).map(|u| format!(" unit=\"{}\"", e(u))).unwrap_or_default(),
+                        p.start_real
+                    ),
                     FmuParamKind::String => format!("<String start=\"{}\"/>", e(&p.start_str)),
                 };
                 x += &format!(
@@ -658,7 +719,8 @@ pub fn guid_of(data: &[u8]) -> String {
 
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn iso_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
     let z = days + 719468;
@@ -714,7 +776,14 @@ fn documentation_html(spec: &FmuSpec, version: FmiVersion, licenses: bool) -> St
     for p in &spec.params {
         match p.kind {
             FmuParamKind::Real => h += &format!("<li>{} [{}] = {}</li>\n", e(&p.name), e(&p.unit), p.start_real),
-            FmuParamKind::String => h += &format!("<li>{} = \"{}\" (one of: {})</li>\n", e(&p.name), e(&p.start_str), e(&p.options.join(", "))),
+            FmuParamKind::String => {
+                h += &format!(
+                    "<li>{} = \"{}\" (one of: {})</li>\n",
+                    e(&p.name),
+                    e(&p.start_str),
+                    e(&p.options.join(", "))
+                )
+            }
         }
     }
     h += "</ul>\n";
@@ -740,7 +809,12 @@ fn find_license_root(binary: &Path) -> Option<PathBuf> {
             return Some(dir);
         }
         if let Ok(rd) = std::fs::read_dir(&dir) {
-            let mut infos: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.extension().is_some_and(|x| x == "dist-info")).map(|p| p.join("licenses")).collect();
+            let mut infos: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.extension().is_some_and(|x| x == "dist-info"))
+                .map(|p| p.join("licenses"))
+                .collect();
             infos.sort();
             if let Some(found) = infos.into_iter().find(|p| is_root(p)) {
                 return Some(found);
@@ -787,7 +861,11 @@ fn is_shared_library_name(name: &str) -> bool {
 /// The shared libraries in `dir` (not recursive), sorted by name. Symbolic links count as the files they point to.
 fn libraries_in(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(is_shared_library_name)).collect(),
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(is_shared_library_name))
+            .collect(),
         Err(_) => vec![],
     };
     v.sort();
@@ -825,22 +903,32 @@ fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, St
             return Err(format!("bundle library {} does not exist", e.display()));
         }
     }
-    let disabled = std::env::var("OMP_FMU_NO_BUNDLE").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"));
+    let disabled = std::env::var("OMP_FMU_NO_BUNDLE")
+        .is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"));
     if !disabled && let Some(dir) = binary.parent() {
-        let in_package = dir.file_name().is_some_and(|n| n == "fmu") && dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "lib");
+        let in_package = dir.file_name().is_some_and(|n| n == "fmu")
+            && dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "lib");
         if in_package && let Some(lib) = dir.parent() {
-            let mut groups: Vec<PathBuf> = std::fs::read_dir(lib).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+            let mut groups: Vec<PathBuf> = std::fs::read_dir(lib)
+                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+                .unwrap_or_default();
             groups.sort();
             for g in groups {
-                // lib/lbm and lib/ffmpeg hold helper executables, lib/fmu the FMU library
-                if matches!(g.file_name().and_then(|n| n.to_str()), Some("fmu" | "lbm" | "ffmpeg")) {
+                // lib/{lbm,mpm,vbd,gpu,ffmpeg} hold helper executables, lib/oidn is optional denoising, lib/fmu the FMU library
+                if matches!(
+                    g.file_name().and_then(|n| n.to_str()),
+                    Some("fmu" | "lbm" | "mpm" | "vbd" | "gpu" | "ffmpeg" | "oidn")
+                ) {
                     continue;
                 }
                 for p in libraries_in(&g) {
                     add(p, &mut out);
                 }
             }
-        } else if libraries_in(dir).iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("omp_chrono"))) {
+        } else if libraries_in(dir)
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("omp_chrono")))
+        {
             for p in libraries_in(dir) {
                 add(p, &mut out);
             }
@@ -850,7 +938,12 @@ fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, St
 }
 
 /// Packs a ready [`FmuSpec`] and the model into an FMU archive. `binary` is the shared library to include.
-pub fn package_fmu(project: &Project, spec: &FmuSpec, opts: &FmuOptions, binary: Option<&Path>) -> Result<FmuExport, String> {
+pub fn package_fmu(
+    project: &Project,
+    spec: &FmuSpec,
+    opts: &FmuOptions,
+    binary: Option<&Path>,
+) -> Result<FmuExport, String> {
     spec.check()?;
     let p = project.rooted();
     let p: &Project = &p;
@@ -873,11 +966,18 @@ pub fn package_fmu(project: &Project, spec: &FmuSpec, opts: &FmuOptions, binary:
         has_binary = true;
         let libs = bundle_libraries(bin, &opts.bundle)?;
         if !libs.is_empty() {
-            let mb: f64 = libs.iter().filter_map(|l| std::fs::metadata(l).ok()).map(|m| m.len() as f64).sum::<f64>() / 1.0e6;
-            notes.push(format!("{} shared libraries ({mb:.0} MB) packed next to the FMU library: the FMU runs without the application", libs.len()));
+            let mb: f64 =
+                libs.iter().filter_map(|l| std::fs::metadata(l).ok()).map(|m| m.len() as f64).sum::<f64>() / 1.0e6;
+            notes.push(format!(
+                "{} shared libraries ({mb:.0} MB) packed next to the FMU library: the FMU runs without the application",
+                libs.len()
+            ));
         }
         for lib in &libs {
-            let name = lib.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("bad library path {}", lib.display()))?;
+            let name = lib
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("bad library path {}", lib.display()))?;
             let data = std::fs::read(lib).map_err(|e| format!("cannot read {}: {e}", lib.display()))?;
             z.add(&format!("binaries/{platform}/{name}"), &data, 0o755)?;
         }
@@ -914,7 +1014,9 @@ pub fn export_fmu(project: &Project, opts: &FmuOptions) -> Result<FmuExport, Str
         None => locate_fmu_library(),
     };
     if binary.is_none() && opts.require_binary {
-        return Err("the omp-fmu shared library was not found (cargo build --release -p omp-fmu, or set OMP_FMU_LIB)".into());
+        return Err(
+            "the omp-fmu shared library was not found (cargo build --release -p omp-fmu, or set OMP_FMU_LIB)".into()
+        );
     }
     package_fmu(project, &spec, opts, binary.as_deref())
 }
@@ -966,7 +1068,8 @@ pub struct FmuRuntime {
 impl FmuRuntime {
     /// From the contents of `resources/model.json` and `resources/omp_fmu.json`.
     pub fn new(model_json: &[u8], spec_json: &[u8]) -> Result<FmuRuntime, String> {
-        let mut project: Project = serde_json::from_slice(model_json).map_err(|e| format!("resources/model.json: {e}"))?;
+        let mut project: Project =
+            serde_json::from_slice(model_json).map_err(|e| format!("resources/model.json: {e}"))?;
         crate::migrate::migrate(&mut project);
         let spec: FmuSpec = serde_json::from_slice(spec_json).map_err(|e| format!("resources/omp_fmu.json: {e}"))?;
         spec.check()?;
@@ -989,13 +1092,27 @@ impl FmuRuntime {
         let param_real = spec.params.iter().map(|p| p.start_real).collect();
         let param_str = spec.params.iter().map(|p| p.start_str.clone()).collect();
         let y = vec![0.0; spec.outputs.len()];
-        FmuRuntime { project, spec, slots, in_vals, param_real, param_str, sim: None, in_map: vec![], out_map: vec![], y, time: 0.0 }
+        FmuRuntime {
+            project,
+            spec,
+            slots,
+            in_vals,
+            param_real,
+            param_str,
+            sim: None,
+            in_map: vec![],
+            out_map: vec![],
+            y,
+            time: 0.0,
+        }
     }
 
     /// From the `resources` directory of an unpacked FMU.
     pub fn from_resources_dir(dir: &Path) -> Result<FmuRuntime, String> {
-        let m = std::fs::read(dir.join("model.json")).map_err(|e| format!("cannot read {}: {e}", dir.join("model.json").display()))?;
-        let s = std::fs::read(dir.join("omp_fmu.json")).map_err(|e| format!("cannot read {}: {e}", dir.join("omp_fmu.json").display()))?;
+        let m = std::fs::read(dir.join("model.json"))
+            .map_err(|e| format!("cannot read {}: {e}", dir.join("model.json").display()))?;
+        let s = std::fs::read(dir.join("omp_fmu.json"))
+            .map_err(|e| format!("cannot read {}: {e}", dir.join("omp_fmu.json").display()))?;
         FmuRuntime::new(&m, &s)
     }
 
@@ -1047,27 +1164,45 @@ impl FmuRuntime {
             return Ok(());
         }
         for (k, fp) in self.spec.params.iter().enumerate() {
-            if fp.kind == FmuParamKind::String && !fp.options.is_empty() && !fp.options.iter().any(|o| o == &self.param_str[k]) {
-                return Err(format!("parameter '{}': '{}' is not one of {}", fp.name, self.param_str[k], fp.options.join(", ")));
+            if fp.kind == FmuParamKind::String
+                && !fp.options.is_empty()
+                && !fp.options.iter().any(|o| o == &self.param_str[k])
+            {
+                return Err(format!(
+                    "parameter '{}': '{}' is not one of {}",
+                    fp.name,
+                    self.param_str[k],
+                    fp.options.join(", ")
+                ));
             }
         }
         let p = self.parameterized();
         let mut sim = CoSim::open(&p, 0)?;
         if (sim.dt() - self.spec.dt).abs() > 1e-9 * self.spec.dt.max(1e-12) {
             // a parameter that changes the study step changes the grid the importer was told
-            return Err(format!("the model's study step is {} s with these parameters, the FMU interface promises {} s", sim.dt(), self.spec.dt));
+            return Err(format!(
+                "the model's study step is {} s with these parameters, the FMU interface promises {} s",
+                sim.dt(),
+                self.spec.dt
+            ));
         }
         self.in_map = self
             .spec
             .inputs
             .iter()
-            .map(|i| sim.input_index(&i.name).ok_or_else(|| format!("the model has no input '{}' with these parameters", i.name)))
+            .map(|i| {
+                sim.input_index(&i.name)
+                    .ok_or_else(|| format!("the model has no input '{}' with these parameters", i.name))
+            })
             .collect::<Result<_, _>>()?;
         self.out_map = self
             .spec
             .outputs
             .iter()
-            .map(|o| sim.output_index(&o.channel).ok_or_else(|| format!("the model has no output '{}' with these parameters", o.channel)))
+            .map(|o| {
+                sim.output_index(&o.channel)
+                    .ok_or_else(|| format!("the model has no output '{}' with these parameters", o.channel))
+            })
             .collect::<Result<_, _>>()?;
         for (k, v) in self.in_vals.iter().enumerate() {
             sim.set_input(self.in_map[k], *v)?;
@@ -1096,7 +1231,10 @@ impl FmuRuntime {
             }
             Some(VarSlot::ParamReal(k)) => {
                 if self.sim.is_some() {
-                    return Err(format!("parameter '{}' is fixed: it can only be set before the initialization mode is left", self.spec.params[k].name));
+                    return Err(format!(
+                        "parameter '{}' is fixed: it can only be set before the initialization mode is left",
+                        self.spec.params[k].name
+                    ));
                 }
                 self.param_real[k] = v;
                 Ok(())
@@ -1124,7 +1262,10 @@ impl FmuRuntime {
         match self.slots.get(&vr).copied() {
             Some(VarSlot::ParamStr(k)) => {
                 if self.sim.is_some() {
-                    return Err(format!("parameter '{}' is fixed: it can only be set before the initialization mode is left", self.spec.params[k].name));
+                    return Err(format!(
+                        "parameter '{}' is fixed: it can only be set before the initialization mode is left",
+                        self.spec.params[k].name
+                    ));
                 }
                 self.param_str[k] = v.to_string();
                 Ok(())
@@ -1159,13 +1300,20 @@ impl FmuRuntime {
 /// Reads the model and interface out of the `.fmu` archive `bytes` (what the `omp-fmu` library finds in `resources/`).
 pub fn runtime_from_fmu_bytes(bytes: &[u8]) -> Result<FmuRuntime, String> {
     let entries = zipio::read_zip(bytes)?;
-    let find = |n: &str| entries.iter().find(|e| e.name == n).map(|e| e.data.as_slice()).ok_or_else(|| format!("the FMU has no {n}"));
+    let find = |n: &str| {
+        entries.iter().find(|e| e.name == n).map(|e| e.data.as_slice()).ok_or_else(|| format!("the FMU has no {n}"))
+    };
     FmuRuntime::new(find("resources/model.json")?, find("resources/omp_fmu.json")?)
 }
 
 /// Variable names of the interface by value reference (for diagnostics).
 pub fn variable_names(spec: &FmuSpec) -> BTreeMap<u32, String> {
-    spec.inputs.iter().map(|i| (i.vr, i.name.clone())).chain(spec.outputs.iter().map(|o| (o.vr, o.name.clone()))).chain(spec.params.iter().map(|p| (p.vr, p.name.clone()))).collect()
+    spec.inputs
+        .iter()
+        .map(|i| (i.vr, i.name.clone()))
+        .chain(spec.outputs.iter().map(|o| (o.vr, o.name.clone())))
+        .chain(spec.params.iter().map(|p| (p.vr, p.name.clone())))
+        .collect()
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -1217,7 +1365,9 @@ pub mod zipio {
         b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or_else(|| "truncated zip archive".to_string())
     }
     fn get32(b: &[u8], o: usize) -> Result<u32, String> {
-        b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| "truncated zip archive".to_string())
+        b.get(o..o + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            .ok_or_else(|| "truncated zip archive".to_string())
     }
 
     /// CRC-32 (IEEE) of `data`.
@@ -1243,7 +1393,8 @@ pub mod zipio {
             }
             let crc = crc32(data);
             // the bundled libraries are tens to hundreds of MB: the fast level keeps the export in seconds
-            let level = if data.len() > (8 << 20) { flate2::Compression::fast() } else { flate2::Compression::default() };
+            let level =
+                if data.len() > (8 << 20) { flate2::Compression::fast() } else { flate2::Compression::default() };
             let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), level);
             enc.write_all(data).map_err(|e| format!("deflate: {e}"))?;
             let comp = enc.finish().map_err(|e| format!("deflate: {e}"))?;
@@ -1263,7 +1414,15 @@ pub mod zipio {
             put16(b, 0);
             b.extend_from_slice(name.as_bytes());
             b.extend_from_slice(payload);
-            self.central.push(Central { name: name.to_string(), crc, csize: payload.len() as u32, size: data.len() as u32, offset, method, mode });
+            self.central.push(Central {
+                name: name.to_string(),
+                crc,
+                csize: payload.len() as u32,
+                size: data.len() as u32,
+                offset,
+                method,
+                mode,
+            });
             Ok(())
         }
 
@@ -1315,7 +1474,10 @@ pub mod zipio {
             return Err("not a zip archive (too short)".into());
         }
         let lo = bytes.len().saturating_sub(22 + 65535);
-        let eocd = (lo..=bytes.len() - 22).rev().find(|&i| bytes[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]).ok_or("not a zip archive (no end-of-central-directory record)")?;
+        let eocd = (lo..=bytes.len() - 22)
+            .rev()
+            .find(|&i| bytes[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+            .ok_or("not a zip archive (no end-of-central-directory record)")?;
         let n = get16(bytes, eocd + 10)? as usize;
         let mut p = get32(bytes, eocd + 16)? as usize;
         let mut out = Vec::with_capacity(n);
@@ -1328,7 +1490,8 @@ pub mod zipio {
             let crc = get32(bytes, p + 16)?;
             let csize = get32(bytes, p + 20)? as usize;
             let size = get32(bytes, p + 24)? as usize;
-            let (nl, el, cl) = (get16(bytes, p + 28)? as usize, get16(bytes, p + 30)? as usize, get16(bytes, p + 32)? as usize);
+            let (nl, el, cl) =
+                (get16(bytes, p + 28)? as usize, get16(bytes, p + 30)? as usize, get16(bytes, p + 32)? as usize);
             let attr = get32(bytes, p + 38)?;
             let local = get32(bytes, p + 42)? as usize;
             let name_bytes = bytes.get(p + 46..p + 46 + nl).ok_or("truncated zip archive")?;
@@ -1349,7 +1512,9 @@ pub mod zipio {
                 0 => raw.to_vec(),
                 8 => {
                     let mut o = Vec::with_capacity(size);
-                    flate2::read::DeflateDecoder::new(raw).read_to_end(&mut o).map_err(|e| format!("zip entry '{name}': {e}"))?;
+                    flate2::read::DeflateDecoder::new(raw)
+                        .read_to_end(&mut o)
+                        .map_err(|e| format!("zip entry '{name}': {e}"))?;
                     o
                 }
                 m => return Err(format!("zip entry '{name}' uses the unsupported compression method {m}")),

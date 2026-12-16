@@ -17,25 +17,16 @@ pub fn erfc(x: f64) -> f64 {
     let ax = x.abs();
     if ax < 0.46875 {
         let y = ax * ax;
-        let num = (((0.185_777_706_184_603_15 * y + 3.161_123_743_870_565_6) * y
-            + 113.864_154_151_050_16)
-            * y
+        let num = (((0.185_777_706_184_603_15 * y + 3.161_123_743_870_565_6) * y + 113.864_154_151_050_16) * y
             + 377.485_237_685_302_02)
             * y
             + 3_209.377_589_138_469_5;
-        let den = (((y + 23.601_290_952_344_12) * y + 244.024_637_934_444_17) * y
-            + 1_282.616_526_077_372_3)
-            * y
+        let den = (((y + 23.601_290_952_344_12) * y + 244.024_637_934_444_17) * y + 1_282.616_526_077_372_3) * y
             + 2_844.236_833_439_170_6;
         let erf_val = ax * (num / den);
-        if x >= 0.0 {
-            1.0 - erf_val
-        } else {
-            1.0 + erf_val
-        }
+        if x >= 0.0 { 1.0 - erf_val } else { 1.0 + erf_val }
     } else if ax <= 4.0 {
-        let num = (((((((2.153_115_354_744_038_5e-8 * ax + 0.564_188_496_988_670_1) * ax
-            + 8.883_149_794_388_376)
+        let num = (((((((2.153_115_354_744_038_5e-8 * ax + 0.564_188_496_988_670_1) * ax + 8.883_149_794_388_376)
             * ax
             + 66.119_190_637_141_63)
             * ax
@@ -48,8 +39,7 @@ pub fn erfc(x: f64) -> f64 {
             + 2_051.078_377_826_071_5)
             * ax
             + 1_230.339_354_797_997_3;
-        let den = (((((((ax + 15.744_926_110_709_835) * ax + 117.693_950_891_312_5) * ax
-            + 537.181_101_862_009_9)
+        let den = (((((((ax + 15.744_926_110_709_835) * ax + 117.693_950_891_312_5) * ax + 537.181_101_862_009_9)
             * ax
             + 1_621.389_574_566_690_2)
             * ax
@@ -61,17 +51,9 @@ pub fn erfc(x: f64) -> f64 {
             * ax
             + 1_230.339_354_803_749_4;
         let res = (-ax * ax).exp() * (num / den);
-        if x >= 0.0 {
-            res
-        } else {
-            2.0 - res
-        }
+        if x >= 0.0 { res } else { 2.0 - res }
     } else if ax > 27.0 {
-        if x >= 0.0 {
-            0.0
-        } else {
-            2.0
-        }
+        if x >= 0.0 { 0.0 } else { 2.0 }
     } else {
         // Modified Lentz continued fraction for erfc(ax) in ax > 4
         let tiny = 1e-300;
@@ -96,11 +78,7 @@ pub fn erfc(x: f64) -> f64 {
             }
         }
         let res = (-ax * ax).exp() / (PI.sqrt() * f);
-        if x >= 0.0 {
-            res
-        } else {
-            2.0 - res
-        }
+        if x >= 0.0 { res } else { 2.0 - res }
     }
 }
 
@@ -128,12 +106,7 @@ pub fn log_norm_cdf(z: f64) -> f64 {
         norm_cdf(z).max(1e-300).ln()
     } else {
         let inv_z2 = 1.0 / (z * z);
-        let series = 1.0
-            + inv_z2
-                * (-1.0
-                    + inv_z2
-                        * (3.0
-                            + inv_z2 * (-15.0 + inv_z2 * (105.0 - 945.0 * inv_z2))));
+        let series = 1.0 + inv_z2 * (-1.0 + inv_z2 * (3.0 + inv_z2 * (-15.0 + inv_z2 * (105.0 - 945.0 * inv_z2))));
         -0.5 * z * z - LOG_SQRT_2PI - (-z).ln() + series.max(1e-16).ln()
     }
 }
@@ -211,12 +184,8 @@ pub fn norm_inv_cdf(p: f64) -> f64 {
         4.374_664_141_464_968,
         2.938_163_982_698_783,
     ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996,
-        3.754_408_661_907_416,
-    ];
+    const D: [f64; 4] =
+        [7.784_695_709_041_462e-3, 3.224_671_290_700_398e-1, 2.445_134_137_142_996, 3.754_408_661_907_416];
 
     let plow = 0.02425;
     let mut x = if p < plow {
@@ -235,11 +204,7 @@ pub fn norm_inv_cdf(p: f64) -> f64 {
     };
 
     // One Halley refinement step
-    let err = if p < 0.5 {
-        0.5 * erfc(-x / SQRT_2) - p
-    } else {
-        (1.0 - p) - 0.5 * erfc(x / SQRT_2)
-    };
+    let err = if p < 0.5 { 0.5 * erfc(-x / SQRT_2) - p } else { (1.0 - p) - 0.5 * erfc(x / SQRT_2) };
     let u = err * TAU.sqrt() * (0.5 * x * x).exp();
     x -= u / (1.0 + 0.5 * x * u);
     x
@@ -328,11 +293,7 @@ pub fn beta_inc(a: f64, b: f64, x: f64) -> f64 {
     }
     let ln_b = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
     let bt = (-ln_b + a * x.ln() + b * (1.0 - x).ln()).exp();
-    if x < (a + 1.0) / (a + b + 2.0) {
-        bt * betacf(a, b, x) / a
-    } else {
-        1.0 - bt * betacf(b, a, 1.0 - x) / b
-    }
+    if x < (a + 1.0) / (a + b + 2.0) { bt * betacf(a, b, x) / a } else { 1.0 - bt * betacf(b, a, 1.0 - x) / b }
 }
 
 /// Inverse regularized incomplete beta function `I_x^{-1}(a, b) = p` via bracketed
@@ -366,20 +327,10 @@ pub fn inv_beta_inc(a: f64, b: f64, p: f64) -> f64 {
         } else {
             hi = x;
         }
-        let log_pdf = (a - 1.0) * x.max(1e-300).ln()
-            + (b - 1.0) * (1.0 - x).max(1e-300).ln()
-            - ln_beta;
+        let log_pdf = (a - 1.0) * x.max(1e-300).ln() + (b - 1.0) * (1.0 - x).max(1e-300).ln() - ln_beta;
         let pdf = log_pdf.exp();
-        let next = if pdf > 1e-30 {
-            x - fx / pdf
-        } else {
-            0.5 * (lo + hi)
-        };
-        x = if next > lo && next < hi {
-            next
-        } else {
-            0.5 * (lo + hi)
-        };
+        let next = if pdf > 1e-30 { x - fx / pdf } else { 0.5 * (lo + hi) };
+        x = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
     }
     x
 }
@@ -399,11 +350,7 @@ fn prepare_empirical(values: &[f64], weights: &[f64]) -> Result<(Vec<f64>, Vec<f
         if sum <= 0.0 || !sum.is_finite() {
             return Err("Empirical distribution weights must sum to a positive finite number".into());
         }
-        values
-            .iter()
-            .zip(weights.iter())
-            .map(|(&v, &w)| (v, w.max(0.0) / sum))
-            .collect()
+        values.iter().zip(weights.iter()).map(|(&v, &w)| (v, w.max(0.0) / sum)).collect()
     };
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -458,46 +405,29 @@ pub fn mean(dist: &Distribution) -> f64 {
         Distribution::Normal { mean, .. } => *mean,
         Distribution::TruncatedNormal { mean, std, lo, hi } => {
             if *std <= 0.0 || *lo >= *hi {
-                return if lo.is_finite() && hi.is_finite() {
-                    0.5 * (*lo + *hi)
-                } else {
-                    *mean
-                };
+                return if lo.is_finite() && hi.is_finite() { 0.5 * (*lo + *hi) } else { *mean };
             }
             let mut a = (*lo - mean) / std;
             let mut b = (*hi - mean) / std;
             if a.is_infinite() && a < 0.0 && b.is_infinite() && b > 0.0 {
                 return *mean;
             }
-            let reflect = (b.is_infinite() && b > 0.0)
-                || (!a.is_infinite() && !b.is_infinite() && a + b > 0.0);
+            let reflect = (b.is_infinite() && b > 0.0) || (!a.is_infinite() && !b.is_infinite() && a + b > 0.0);
             if reflect {
                 std::mem::swap(&mut a, &mut b);
                 a = -a;
                 b = -b;
             }
             let delta = if b <= 0.0 {
-                let la = if a.is_infinite() {
-                    f64::NEG_INFINITY
-                } else {
-                    log_norm_cdf(a)
-                };
+                let la = if a.is_infinite() { f64::NEG_INFINITY } else { log_norm_cdf(a) };
                 let lb = log_norm_cdf(b);
                 if !a.is_infinite() && la >= lb {
                     0.5 * (a + b)
                 } else {
                     let log_z = lb + log1mexp(la - lb);
-                    let lphi_a = if a.is_infinite() {
-                        f64::NEG_INFINITY
-                    } else {
-                        -0.5 * a * a - LOG_SQRT_2PI
-                    };
+                    let lphi_a = if a.is_infinite() { f64::NEG_INFINITY } else { -0.5 * a * a - LOG_SQRT_2PI };
                     let lphi_b = -0.5 * b * b - LOG_SQRT_2PI;
-                    let diff_factor = if lphi_a == f64::NEG_INFINITY {
-                        1.0
-                    } else {
-                        -(lphi_a - lphi_b).exp_m1()
-                    };
+                    let diff_factor = if lphi_a == f64::NEG_INFINITY { 1.0 } else { -(lphi_a - lphi_b).exp_m1() };
                     -((lphi_b - log_z).exp() * diff_factor)
                 }
             } else {
@@ -520,9 +450,7 @@ pub fn mean(dist: &Distribution) -> f64 {
         Distribution::Uniform { lo, hi } => 0.5 * (*lo + *hi),
         Distribution::Triangular { lo, mode, hi } => (*lo + *mode + *hi) / 3.0,
         Distribution::Weibull { shape, scale } => scale * ln_gamma(1.0 + 1.0 / shape).exp(),
-        Distribution::Beta { alpha, beta, lo, hi } => {
-            lo + (hi - lo) * (*alpha / (*alpha + *beta))
-        }
+        Distribution::Beta { alpha, beta, lo, hi } => lo + (hi - lo) * (*alpha / (*alpha + *beta)),
         Distribution::Empirical { values, weights } => {
             if values.is_empty() {
                 return 0.0;
@@ -534,12 +462,7 @@ pub fn mean(dist: &Distribution) -> f64 {
                 if w_sum <= 0.0 || !w_sum.is_finite() {
                     0.0
                 } else {
-                    values
-                        .iter()
-                        .zip(weights.iter())
-                        .map(|(&v, &w)| v * w.max(0.0))
-                        .sum::<f64>()
-                        / w_sum
+                    values.iter().zip(weights.iter()).map(|(&v, &w)| v * w.max(0.0)).sum::<f64>() / w_sum
                 }
             } else {
                 0.0
@@ -568,8 +491,7 @@ pub fn cdf(dist: &Distribution, x: f64) -> f64 {
             if a.is_infinite() && a < 0.0 && b.is_infinite() && b > 0.0 {
                 return norm_cdf(z);
             }
-            let reflect = (b.is_infinite() && b > 0.0)
-                || (!a.is_infinite() && !b.is_infinite() && a + b > 0.0);
+            let reflect = (b.is_infinite() && b > 0.0) || (!a.is_infinite() && !b.is_infinite() && a + b > 0.0);
             if reflect {
                 std::mem::swap(&mut a, &mut b);
                 a = -a;
@@ -577,11 +499,7 @@ pub fn cdf(dist: &Distribution, x: f64) -> f64 {
                 z = -z;
             }
             let val = if b <= 0.0 {
-                let la = if a.is_infinite() {
-                    f64::NEG_INFINITY
-                } else {
-                    log_norm_cdf(a)
-                };
+                let la = if a.is_infinite() { f64::NEG_INFINITY } else { log_norm_cdf(a) };
                 let lb = log_norm_cdf(b);
                 if !a.is_infinite() && la >= lb {
                     ((z - a) / (b - a)).clamp(0.0, 1.0)
@@ -601,11 +519,7 @@ pub fn cdf(dist: &Distribution, x: f64) -> f64 {
                     ((norm_cdf(z) - pa) / denom).clamp(0.0, 1.0)
                 }
             };
-            if reflect {
-                (1.0 - val).clamp(0.0, 1.0)
-            } else {
-                val
-            }
+            if reflect { (1.0 - val).clamp(0.0, 1.0) } else { val }
         }
         Distribution::LogNormal { mu_ln, sigma_ln } => {
             if x <= 0.0 {
@@ -622,18 +536,10 @@ pub fn cdf(dist: &Distribution, x: f64) -> f64 {
                 1.0
             } else if x <= *mode {
                 let denom = (*hi - *lo) * (*mode - *lo);
-                if denom <= 0.0 {
-                    0.0
-                } else {
-                    ((x - *lo).powi(2) / denom).clamp(0.0, 1.0)
-                }
+                if denom <= 0.0 { 0.0 } else { ((x - *lo).powi(2) / denom).clamp(0.0, 1.0) }
             } else {
                 let denom = (*hi - *lo) * (*hi - *mode);
-                if denom <= 0.0 {
-                    1.0
-                } else {
-                    (1.0 - (*hi - x).powi(2) / denom).clamp(0.0, 1.0)
-                }
+                if denom <= 0.0 { 1.0 } else { (1.0 - (*hi - x).powi(2) / denom).clamp(0.0, 1.0) }
             }
         }
         Distribution::Weibull { shape, scale } => {
@@ -652,11 +558,7 @@ pub fn cdf(dist: &Distribution, x: f64) -> f64 {
                 return 0.0;
             };
             let idx = xs.partition_point(|&v| v <= x);
-            if idx == 0 {
-                0.0
-            } else {
-                cum[idx - 1]
-            }
+            if idx == 0 { 0.0 } else { cum[idx - 1] }
         }
     }
 }
@@ -686,32 +588,19 @@ pub fn inv_cdf(dist: &Distribution, p: f64) -> f64 {
             if a.is_infinite() && a < 0.0 && b.is_infinite() && b > 0.0 {
                 return mean + std * norm_inv_cdf(p_tn);
             }
-            let reflect = (b.is_infinite() && b > 0.0)
-                || (!a.is_infinite() && !b.is_infinite() && a + b > 0.0);
+            let reflect = (b.is_infinite() && b > 0.0) || (!a.is_infinite() && !b.is_infinite() && a + b > 0.0);
             let (p_eff, log_p_eff, log_1mp_eff) = if reflect {
                 std::mem::swap(&mut a, &mut b);
                 a = -a;
                 b = -b;
-                let lp = if p_tn < 0.5 {
-                    (-p_tn).ln_1p()
-                } else {
-                    (1.0 - p_tn).max(1e-300).ln()
-                };
+                let lp = if p_tn < 0.5 { (-p_tn).ln_1p() } else { (1.0 - p_tn).max(1e-300).ln() };
                 ((1.0 - p_tn).clamp(1e-300, 1.0 - 0.5 * f64::EPSILON), lp, p_tn.ln())
             } else {
-                let l1mp = if p_tn < 0.5 {
-                    (-p_tn).ln_1p()
-                } else {
-                    (1.0 - p_tn).max(1e-300).ln()
-                };
+                let l1mp = if p_tn < 0.5 { (-p_tn).ln_1p() } else { (1.0 - p_tn).max(1e-300).ln() };
                 (p_tn, p_tn.ln(), l1mp)
             };
             let z = if b <= 0.0 {
-                let la = if a.is_infinite() {
-                    f64::NEG_INFINITY
-                } else {
-                    log_norm_cdf(a)
-                };
+                let la = if a.is_infinite() { f64::NEG_INFINITY } else { log_norm_cdf(a) };
                 let lb = log_norm_cdf(b);
                 if !a.is_infinite() && la >= lb {
                     a + p_eff * (b - a)
@@ -736,11 +625,7 @@ pub fn inv_cdf(dist: &Distribution, p: f64) -> f64 {
                     let z_raw = if u >= 1e-15 {
                         norm_inv_cdf(u)
                     } else {
-                        let la = if a.is_infinite() {
-                            f64::NEG_INFINITY
-                        } else {
-                            log_norm_cdf(a)
-                        };
+                        let la = if a.is_infinite() { f64::NEG_INFINITY } else { log_norm_cdf(a) };
                         inv_log_norm_cdf(log_sum_exp(la, log_p_eff + denom.ln()))
                     };
                     z_raw.clamp(a, b)
@@ -759,9 +644,7 @@ pub fn inv_cdf(dist: &Distribution, p: f64) -> f64 {
             let z_final = if reflect { -z } else { z };
             (mean + std * z_final).clamp(*lo, *hi)
         }
-        Distribution::LogNormal { mu_ln, sigma_ln } => {
-            (mu_ln + sigma_ln * norm_inv_cdf(p_clamp)).exp()
-        }
+        Distribution::LogNormal { mu_ln, sigma_ln } => (mu_ln + sigma_ln * norm_inv_cdf(p_clamp)).exp(),
         Distribution::Uniform { lo, hi } => lo + p.clamp(0.0, 1.0) * (hi - lo),
         Distribution::Triangular { lo, mode, hi } => {
             let p0 = p.clamp(0.0, 1.0);
@@ -820,11 +703,7 @@ impl PreparedMarginal {
             Self::Direct(d) => cdf(d, x),
             Self::Empirical { xs, cum } => {
                 let idx = xs.partition_point(|&v| v <= x);
-                if idx == 0 {
-                    0.0
-                } else {
-                    cum[idx - 1]
-                }
+                if idx == 0 { 0.0 } else { cum[idx - 1] }
             }
         }
     }
@@ -867,9 +746,7 @@ fn gauss_hermite_20() -> &'static (Vec<f64>, Vec<f64>) {
             jacobi[(k, k + 1)] = off;
             jacobi[(k + 1, k)] = off;
         }
-        let evd = jacobi
-            .self_adjoint_eigen(Side::Lower)
-            .expect("20x20 Hermite Jacobi eigendecomposition");
+        let evd = jacobi.self_adjoint_eigen(Side::Lower).expect("20x20 Hermite Jacobi eigendecomposition");
         let evals = evd.S().column_vector();
         let u = evd.U();
         let mut nodes = Vec::with_capacity(M);
@@ -1018,11 +895,7 @@ impl GaussianCopula {
                 return Err(format!("self-correlation specified for '{}'", a.trim()));
             }
             if !rho.is_finite() || rho.abs() > 1.0 {
-                return Err(format!(
-                    "correlation ({}, {}) = {rho} must satisfy |rho| <= 1",
-                    a.trim(),
-                    b.trim()
-                ));
+                return Err(format!("correlation ({}, {}) = {rho} must satisfy |rho| <= 1", a.trim(), b.trim()));
             }
             pairs.push((ia, ib, *rho));
         }
@@ -1068,9 +941,7 @@ impl GaussianCopula {
                         repaired[(j, i)] = acc;
                     }
                 }
-                let diag_sqrt: Vec<f64> = (0..d)
-                    .map(|i| repaired[(i, i)].max(1e-12).sqrt())
-                    .collect();
+                let diag_sqrt: Vec<f64> = (0..d).map(|i| repaired[(i, i)].max(1e-12).sqrt()).collect();
                 for i in 0..d {
                     for j in 0..d {
                         repaired[(i, j)] /= diag_sqrt[i] * diag_sqrt[j];
@@ -1078,9 +949,9 @@ impl GaussianCopula {
                     repaired[(i, i)] = 1.0;
                 }
                 corr = repaired;
-                let llt = corr.llt(Side::Lower).map_err(|_| {
-                    "repaired correlation matrix Cholesky factorization failed".to_string()
-                })?;
+                let llt = corr
+                    .llt(Side::Lower)
+                    .map_err(|_| "repaired correlation matrix Cholesky factorization failed".to_string())?;
                 warning = Some(format!(
                     "correlation matrix was not positive definite (min eigenvalue = {min_eig:.3e}); repaired via eigenvalue clipping and diagonal renormalization"
                 ));
@@ -1089,15 +960,7 @@ impl GaussianCopula {
             }
         };
 
-        Ok((
-            Self {
-                var_names,
-                marginals,
-                corr_matrix: corr,
-                l_chol,
-            },
-            warning,
-        ))
+        Ok((Self { var_names, marginals, corr_matrix: corr, l_chol }, warning))
     }
 
     /// Constructs a Gaussian Copula treating `spec.pairs` directly as normal-score (latent
@@ -1119,10 +982,7 @@ impl GaussianCopula {
     /// Gauss–Hermite quadrature with Brent root-finding for general marginals, clamping infeasible
     /// pairs to their marginal Fréchet–Hoeffding bounds (emitting a warning) and repairing any
     /// resulting non-PSD latent correlation matrix.
-    pub fn new_nataf(
-        vars: &[UncertainVar],
-        spec: &CorrelationSpec,
-    ) -> Result<(Self, Option<String>), String> {
+    pub fn new_nataf(vars: &[UncertainVar], spec: &CorrelationSpec) -> Result<(Self, Option<String>), String> {
         let (var_names, marginals, pairs) = Self::validate_inputs(vars, spec)?;
         let d = var_names.len();
         let mut corr = Mat::<f64>::from_fn(d, d, |i, j| if i == j { 1.0 } else { 0.0 });
@@ -1135,16 +995,9 @@ impl GaussianCopula {
                 marginals
                     .iter()
                     .map(|m| {
-                        let vals: Vec<f64> = gh_nodes
-                            .iter()
-                            .map(|&z| m.inv_cdf(norm_cdf(z)))
-                            .collect();
+                        let vals: Vec<f64> = gh_nodes.iter().map(|&z| m.inv_cdf(norm_cdf(z))).collect();
                         let mu: f64 = gh_weights.iter().zip(&vals).map(|(w, v)| w * v).sum();
-                        let var: f64 = gh_weights
-                            .iter()
-                            .zip(&vals)
-                            .map(|(w, v)| w * (v - mu) * (v - mu))
-                            .sum();
+                        let var: f64 = gh_weights.iter().zip(&vals).map(|(w, v)| w * (v - mu) * (v - mu)).sum();
                         let std = var.max(0.0).sqrt();
                         let std_vals: Vec<f64> = if std > 1e-15 {
                             vals.iter().map(|&v| (v - mu) / std).collect()
@@ -1163,9 +1016,7 @@ impl GaussianCopula {
             } else {
                 match (&vars[ia].dist, &vars[ib].dist) {
                     (Distribution::Normal { .. }, Distribution::Normal { .. }) => rho,
-                    (Distribution::Uniform { .. }, Distribution::Uniform { .. }) => {
-                        2.0 * (PI * rho / 6.0).sin()
-                    }
+                    (Distribution::Uniform { .. }, Distribution::Uniform { .. }) => 2.0 * (PI * rho / 6.0).sin(),
                     (Distribution::Normal { .. }, Distribution::Uniform { .. })
                     | (Distribution::Uniform { .. }, Distribution::Normal { .. }) => {
                         let max_rho = (3.0 / PI).sqrt();
@@ -1237,21 +1088,9 @@ impl GaussianCopula {
                                 }
                                 -1.0
                             } else if rho > 0.0 {
-                                brent_root(
-                                    |r| eval_corr(r) - rho,
-                                    0.0,
-                                    1.0,
-                                    -rho,
-                                    rho_max - rho,
-                                )
+                                brent_root(|r| eval_corr(r) - rho, 0.0, 1.0, -rho, rho_max - rho)
                             } else {
-                                brent_root(
-                                    |r| eval_corr(r) - rho,
-                                    -1.0,
-                                    0.0,
-                                    rho_min - rho,
-                                    -rho,
-                                )
+                                brent_root(|r| eval_corr(r) - rho, -1.0, 0.0, rho_min - rho, -rho)
                             }
                         }
                     }
@@ -1265,11 +1104,7 @@ impl GaussianCopula {
         if let Some(w) = psd_warn {
             notes.push(w);
         }
-        let warning = if notes.is_empty() {
-            None
-        } else {
-            Some(notes.join("; "))
-        };
+        let warning = if notes.is_empty() { None } else { Some(notes.join("; ")) };
         Ok((cop, warning))
     }
 

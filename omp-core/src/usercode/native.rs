@@ -59,7 +59,10 @@ impl NativeBackend {
                 msg: format!("{total} values exceed the limit of {} per call", self.max_io),
             });
         }
-        let f = *self.funcs.get(&entry).ok_or_else(|| UserCodeError::Missing { module: self.name.clone(), entry: entry.symbol() })?;
+        let f = *self
+            .funcs
+            .get(&entry)
+            .ok_or_else(|| UserCodeError::Missing { module: self.name.clone(), entry: entry.symbol() })?;
         let mut out = vec![0.0f64; n_out];
         // SAFETY: the buffers are valid for the lengths passed; the plugin is trusted (see the module documentation).
         let status = unsafe { f(input.as_ptr(), input.len() as i32, out.as_mut_ptr(), n_out as i32) };

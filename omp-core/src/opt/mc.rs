@@ -2,13 +2,13 @@
 //! Clopper–Pearson reliability intervals, streaming `PercentileBand` envelopes, surrogate
 //! wrappers, and RDO composite metrics.
 
-use crate::opt::copula::{inv_beta_inc, norm_inv_cdf, GaussianCopula};
+use crate::opt::copula::{GaussianCopula, inv_beta_inc, norm_inv_cdf};
 use crate::opt::gp::{GaussianProcess, MeanKind};
 use crate::opt::pce::Pce;
-use crate::opt::samplers::{random_lhs, SobolSeq};
+use crate::opt::samplers::{SobolSeq, random_lhs};
 use crate::opt::schema::{
-    KpiStats, McOutputSpec, McSampler, PercentileBand, SurrogateDiagnostics, SurrogateKind,
-    UncertainVar, VarSensitivity,
+    KpiStats, McOutputSpec, McSampler, PercentileBand, SurrogateDiagnostics, SurrogateKind, UncertainVar,
+    VarSensitivity,
 };
 use crate::run::CaseResult;
 use faer::linalg::solvers::Solve;
@@ -26,13 +26,7 @@ pub fn sample_unit(sampler: McSampler, n: usize, d: usize, seed: u64) -> Vec<Vec
     match sampler {
         McSampler::Plain => {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            (0..n)
-                .map(|_| {
-                    (0..d)
-                        .map(|_| rng.random::<f64>().clamp(1e-12, 1.0 - 1e-12))
-                        .collect()
-                })
-                .collect()
+            (0..n).map(|_| (0..d).map(|_| rng.random::<f64>().clamp(1e-12, 1.0 - 1e-12)).collect()).collect()
         }
         McSampler::Lhs => {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -49,16 +43,9 @@ pub fn sample_unit(sampler: McSampler, n: usize, d: usize, seed: u64) -> Vec<Vec
 }
 
 /// Generates `n` correlated physical samples through `copula`.
-pub fn sample_correlated(
-    copula: &GaussianCopula,
-    sampler: McSampler,
-    n: usize,
-    seed: u64,
-) -> Vec<Vec<f64>> {
+pub fn sample_correlated(copula: &GaussianCopula, sampler: McSampler, n: usize, seed: u64) -> Vec<Vec<f64>> {
     let unit = sample_unit(sampler, n, copula.dim(), seed);
-    unit.iter()
-        .map(|u| copula.to_physical_from_unit(u))
-        .collect()
+    unit.iter().map(|u| copula.to_physical_from_unit(u)).collect()
 }
 
 /// Builds Saltelli `(d + 2) * nb` unit sample blocks `[A, B, AB_0, ..., AB_{d-1}]` from a
@@ -108,12 +95,7 @@ pub fn saltelli_sobol_indices(d: usize, nb: usize, y: &[f64]) -> Vec<(f64, f64)>
         return vec![(0.0, 0.0); d];
     }
     let mean = sum / count as f64;
-    let var = ya
-        .iter()
-        .chain(yb.iter())
-        .filter(|v| v.is_finite())
-        .map(|&v| (v - mean).powi(2))
-        .sum::<f64>()
+    let var = ya.iter().chain(yb.iter()).filter(|v| v.is_finite()).map(|&v| (v - mean).powi(2)).sum::<f64>()
         / (count - 1) as f64;
     if var <= 1e-30 {
         return vec![(0.0, 0.0); d];
@@ -163,11 +145,7 @@ pub fn pearson_r(x: &[f64], y: &[f64]) -> f64 {
         sy += dy * dy;
     }
     let denom = (sx * sy).sqrt();
-    if denom <= 1e-30 {
-        0.0
-    } else {
-        (num / denom).clamp(-1.0, 1.0)
-    }
+    if denom <= 1e-30 { 0.0 } else { (num / denom).clamp(-1.0, 1.0) }
 }
 
 /// Average fractional ranks (1-based) handling ties accurately.
@@ -204,18 +182,12 @@ pub fn spearman_rho(x: &[f64], y: &[f64]) -> f64 {
 
 /// Builds the `(d + 1) x (d + 1)` rank correlation matrix once from precomputed column ranks
 /// `ranked_cols[0..=d]` and returns `(spearman_rho, prcc)`.
-fn spearman_and_prcc_from_ranks(
-    ranked_cols: &[Vec<f64>],
-    d: usize,
-    n: usize,
-) -> (Vec<f64>, Vec<f64>) {
+fn spearman_and_prcc_from_ranks(ranked_cols: &[Vec<f64>], d: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
     if d == 0 || n < 2 {
         return (vec![0.0; d], vec![0.0; d]);
     }
     if n < 3 {
-        let sp = (0..d)
-            .map(|j| pearson_r(&ranked_cols[j], &ranked_cols[d]))
-            .collect();
+        let sp = (0..d).map(|j| pearson_r(&ranked_cols[j], &ranked_cols[d])).collect();
         return (sp, vec![0.0; d]);
     }
 
@@ -311,11 +283,7 @@ pub fn build_histogram(sorted: &[f64]) -> (Vec<f64>, Vec<usize>) {
     let sturges = (1.0 + (n as f64).log2()).ceil() as usize;
     let mut bins = if iqr > 1e-14 {
         let h = 2.0 * iqr * (n as f64).powf(-1.0 / 3.0);
-        if h > 0.0 {
-            ((vmax - vmin) / h).ceil() as usize
-        } else {
-            sturges
-        }
+        if h > 0.0 { ((vmax - vmin) / h).ceil() as usize } else { sturges }
     } else {
         sturges
     };
@@ -493,16 +461,8 @@ pub fn reliability_stats(n_fail: usize, n_total: usize) -> (f64, [f64; 2], f64) 
     let kf = n_fail as f64;
     let nf = n_total as f64;
     let pf = (kf / nf).clamp(0.0, 1.0);
-    let ci_lo = if n_fail == 0 {
-        0.0
-    } else {
-        inv_beta_inc(kf, nf - kf + 1.0, 0.025)
-    };
-    let ci_hi = if n_fail >= n_total {
-        1.0
-    } else {
-        inv_beta_inc(kf + 1.0, nf - kf, 0.975)
-    };
+    let ci_lo = if n_fail == 0 { 0.0 } else { inv_beta_inc(kf, nf - kf + 1.0, 0.025) };
+    let ci_hi = if n_fail >= n_total { 1.0 } else { inv_beta_inc(kf + 1.0, nf - kf, 0.975) };
     let beta = if pf <= 0.0 {
         -norm_inv_cdf(0.5 / (nf + 1.0))
     } else if pf >= 1.0 {
@@ -535,8 +495,7 @@ pub fn cvar(samples: &[f64], alpha: f64) -> f64 {
         return f64::INFINITY;
     }
     valid.sort_by(|a, b| a.total_cmp(b));
-    let start = ((alpha.clamp(0.0, 0.9999) * valid.len() as f64).floor() as usize)
-        .min(valid.len() - 1);
+    let start = ((alpha.clamp(0.0, 0.9999) * valid.len() as f64).floor() as usize).min(valid.len() - 1);
     let tail = &valid[start..];
     tail.iter().sum::<f64>() / tail.len() as f64
 }
@@ -651,8 +610,7 @@ impl TDigest {
             if wlast <= 1.0 {
                 return self.max_val;
             }
-            return mlast
-                + (self.max_val - mlast) * ((index - (n - 0.5 * wlast)) / (0.5 * wlast));
+            return mlast + (self.max_val - mlast) * ((index - (n - 0.5 * wlast)) / (0.5 * wlast));
         }
         let mut weight_so_far = 0.0;
         for i in 0..(m - 1) {
@@ -718,13 +676,9 @@ impl QuantileSketch {
                     quantile_sorted(buf, ps[4]),
                 ]
             }
-            Self::Digest(td) => [
-                td.quantile(ps[0]),
-                td.quantile(ps[1]),
-                td.quantile(ps[2]),
-                td.quantile(ps[3]),
-                td.quantile(ps[4]),
-            ],
+            Self::Digest(td) => {
+                [td.quantile(ps[0]), td.quantile(ps[1]), td.quantile(ps[2]), td.quantile(ps[3]), td.quantile(ps[4])]
+            }
         }
     }
 }
@@ -745,12 +699,7 @@ pub struct PercentileBandAccumulator {
 
 impl PercentileBandAccumulator {
     pub fn new(query: String) -> Self {
-        Self {
-            query,
-            unit: String::new(),
-            grid: Vec::new(),
-            columns: Vec::new(),
-        }
+        Self { query, unit: String::new(), grid: Vec::new(), columns: Vec::new() }
     }
 
     pub fn push(&mut self, res: &CaseResult) {
@@ -818,16 +767,7 @@ impl PercentileBandAccumulator {
             p75[i] = vals[3];
             p95[i] = vals[4];
         }
-        Some(PercentileBand {
-            channel: self.query,
-            unit: self.unit,
-            grid: self.grid,
-            p5,
-            p25,
-            p50,
-            p75,
-            p95,
-        })
+        Some(PercentileBand { channel: self.query, unit: self.unit, grid: self.grid, p5, p25, p50, p75, p95 })
     }
 }
 
@@ -837,10 +777,7 @@ fn find_series<'a>(res: &'a CaseResult, query: &str) -> Option<(&'a [f64], Strin
     for (idx, ch) in res.channels.iter().enumerate() {
         let dot = format!("{}.{}", ch.comp, ch.name);
         let slash = format!("{} / {}", ch.comp, ch.name);
-        if dot.eq_ignore_ascii_case(q)
-            || slash.eq_ignore_ascii_case(q)
-            || ch.name.eq_ignore_ascii_case(q)
-        {
+        if dot.eq_ignore_ascii_case(q) || slash.eq_ignore_ascii_case(q) || ch.name.eq_ignore_ascii_case(q) {
             if let Some(data) = res.data.get(idx) {
                 let n = res.time.len().min(data.len());
                 return Some((&res.time[..n], ch.unit.clone(), &data[..n]));
@@ -851,10 +788,7 @@ fn find_series<'a>(res: &'a CaseResult, query: &str) -> Option<(&'a [f64], Strin
     for sp in &res.spectra {
         let dot = format!("{}.{}", sp.comp, sp.name);
         let slash = format!("{} / {}", sp.comp, sp.name);
-        if dot.eq_ignore_ascii_case(q)
-            || slash.eq_ignore_ascii_case(q)
-            || sp.name.eq_ignore_ascii_case(q)
-        {
+        if dot.eq_ignore_ascii_case(q) || slash.eq_ignore_ascii_case(q) || sp.name.eq_ignore_ascii_case(q) {
             let n = sp.freq.len().min(sp.data.len());
             return Some((&sp.freq[..n], sp.unit.clone(), &sp.data[..n]));
         }
@@ -882,27 +816,15 @@ fn interp_series(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     let y0 = ys[hi - 1];
     let y1 = ys[hi];
     let dx = x1 - x0;
-    if dx <= 0.0 {
-        y0
-    } else {
-        y0 + (y1 - y0) * ((x - x0) / dx)
-    }
+    if dx <= 0.0 { y0 } else { y0 + (y1 - y0) * ((x - x0) / dx) }
 }
 
 /// Unified surrogate wrapper for surrogate-accelerated Monte Carlo UQ.
 #[derive(Clone, Debug)]
 pub enum McSurrogate {
     Pce(Pce),
-    Gp {
-        gp: GaussianProcess,
-        lo: Vec<f64>,
-        hi: Vec<f64>,
-    },
-    Unified {
-        model: crate::opt::surrogate::SurrogateModel,
-        lo: Vec<f64>,
-        hi: Vec<f64>,
-    },
+    Gp { gp: GaussianProcess, lo: Vec<f64>, hi: Vec<f64> },
+    Unified { model: crate::opt::surrogate::SurrogateModel, lo: Vec<f64>, hi: Vec<f64> },
 }
 
 fn fit_norm_bounds(x_phys: &[Vec<f64>], d: usize) -> (Vec<f64>, Vec<f64>) {
@@ -978,15 +900,11 @@ impl McSurrogate {
         match self {
             Self::Pce(pce) => pce.predict(x_phys),
             Self::Gp { gp, lo, hi } => {
-                let x_norm: Vec<f64> = (0..gp.dim)
-                    .map(|j| (x_phys[j] - lo[j]) / (hi[j] - lo[j]))
-                    .collect();
+                let x_norm: Vec<f64> = (0..gp.dim).map(|j| (x_phys[j] - lo[j]) / (hi[j] - lo[j])).collect();
                 gp.predict(&x_norm).0
             }
             Self::Unified { model, lo, hi } => {
-                let x_norm: Vec<f64> = (0..lo.len())
-                    .map(|j| (x_phys[j] - lo[j]) / (hi[j] - lo[j]))
-                    .collect();
+                let x_norm: Vec<f64> = (0..lo.len()).map(|j| (x_phys[j] - lo[j]) / (hi[j] - lo[j])).collect();
                 model.predict(&x_norm).0
             }
         }

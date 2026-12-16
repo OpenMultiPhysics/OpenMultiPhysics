@@ -52,11 +52,7 @@ pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -73,11 +69,7 @@ fn hypot2(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn unit3(a: [f64; 3]) -> [f64; 3] {
     let n = norm3(a);
-    if n > 1e-15 {
-        scale3(a, 1.0 / n)
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if n > 1e-15 { scale3(a, 1.0 / n) } else { [0.0, 0.0, 1.0] }
 }
 
 #[inline]
@@ -105,11 +97,7 @@ pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 #[inline]
 pub fn qnorm(q: [f64; 4]) -> [f64; 4] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if n > 1e-15 {
-        [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
-    } else {
-        [1.0, 0.0, 0.0, 0.0]
-    }
+    if n > 1e-15 { [q[0] / n, q[1] / n, q[2] / n, q[3] / n] } else { [1.0, 0.0, 0.0, 0.0] }
 }
 
 /// Alias requested by phase specification.
@@ -181,16 +169,8 @@ impl TriBvh {
             let va = verts[t[0] as usize];
             let vb = verts[t[1] as usize];
             let vc = verts[t[2] as usize];
-            let lo = [
-                va[0].min(vb[0]).min(vc[0]),
-                va[1].min(vb[1]).min(vc[1]),
-                va[2].min(vb[2]).min(vc[2]),
-            ];
-            let hi = [
-                va[0].max(vb[0]).max(vc[0]),
-                va[1].max(vb[1]).max(vc[1]),
-                va[2].max(vb[2]).max(vc[2]),
-            ];
+            let lo = [va[0].min(vb[0]).min(vc[0]), va[1].min(vb[1]).min(vc[1]), va[2].min(vb[2]).min(vc[2])];
+            let hi = [va[0].max(vb[0]).max(vc[0]), va[1].max(vb[1]).max(vc[1]), va[2].max(vb[2]).max(vc[2])];
             let nv = scale3(cross3(sub3(vb, va), sub3(vc, va)), 0.5);
             let ar = norm3(nv);
             let cen = scale3(add3(add3(va, vb), vc), 1.0 / 3.0);
@@ -231,11 +211,7 @@ impl TriBvh {
             cen_num = add3(cen_num, scale3(m.2, m.4));
             area_tot += m.4;
         }
-        let cen = if area_tot > 1e-18 {
-            scale3(cen_num, 1.0 / area_tot)
-        } else {
-            scale3(add3(lo, hi), 0.5)
-        };
+        let cen = if area_tot > 1e-18 { scale3(cen_num, 1.0 / area_tot) } else { scale3(add3(lo, hi), 0.5) };
         let mut rad2 = 0.0f64;
         for &ti in order.iter() {
             let t = tris[ti as usize];
@@ -246,15 +222,7 @@ impl TriBvh {
         }
         let radius = rad2.sqrt();
 
-        nodes.push(BvhNode {
-            lo,
-            hi,
-            a: offset as u32,
-            n: order.len() as u32,
-            area_vec,
-            cen,
-            radius,
-        });
+        nodes.push(BvhNode { lo, hi, a: offset as u32, n: order.len() as u32, area_vec, cen, radius });
         if order.len() <= BVH_LEAF {
             return id;
         }
@@ -298,12 +266,7 @@ impl TriBvh {
             if nd.n > 0 {
                 for k in 0..nd.n {
                     let t = tris[self.order[(nd.a + k) as usize] as usize];
-                    let q = closest_on_tri(
-                        p,
-                        verts[t[0] as usize],
-                        verts[t[1] as usize],
-                        verts[t[2] as usize],
-                    );
+                    let q = closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
                     let d = sub3(p, q);
                     let d2 = dot3(d, d);
                     if d2 < best2 {
@@ -347,12 +310,7 @@ impl TriBvh {
                 for k in 0..nd.n {
                     let ti = self.order[(nd.a + k) as usize];
                     let t = tris[ti as usize];
-                    let q = closest_on_tri(
-                        p,
-                        verts[t[0] as usize],
-                        verts[t[1] as usize],
-                        verts[t[2] as usize],
-                    );
+                    let q = closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
                     let d = sub3(p, q);
                     let d2 = dot3(d, d);
                     if d2 < best2 {
@@ -396,12 +354,7 @@ impl TriBvh {
             if nd.n > 0 {
                 for k in 0..nd.n {
                     let t = tris[self.order[(nd.a + k) as usize] as usize];
-                    wn += triangle_solid_angle_wn(
-                        p,
-                        verts[t[0] as usize],
-                        verts[t[1] as usize],
-                        verts[t[2] as usize],
-                    );
+                    wn += triangle_solid_angle_wn(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
                 }
             } else {
                 let d = sub3(nd.cen, p);
@@ -457,16 +410,8 @@ pub struct SparseVoxelSdf {
 
 impl SparseVoxelSdf {
     /// Builds a `SparseVoxelSdf` from a `TriSurf` mesh.
-    pub fn from_tri_surf(
-        surf: &TriSurf,
-        resolution: usize,
-        band_width: Option<f64>,
-    ) -> Result<Self, String> {
-        let verts: Vec<[f64; 3]> = surf
-            .verts
-            .iter()
-            .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
-            .collect();
+    pub fn from_tri_surf(surf: &TriSurf, resolution: usize, band_width: Option<f64>) -> Result<Self, String> {
+        let verts: Vec<[f64; 3]> = surf.verts.iter().map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect();
         Self::from_tri_mesh(&verts, &surf.tris, resolution, band_width)
     }
 
@@ -536,11 +481,7 @@ impl SparseVoxelSdf {
             });
         }
 
-        let origin = [
-            lo[0] - (pad_cells as f64) * h,
-            lo[1] - (pad_cells as f64) * h,
-            lo[2] - (pad_cells as f64) * h,
-        ];
+        let origin = [lo[0] - (pad_cells as f64) * h, lo[1] - (pad_cells as f64) * h, lo[2] - (pad_cells as f64) * h];
 
         let mut nb = [1usize; 3];
         let mut dims = [0usize; 3];
@@ -593,8 +534,7 @@ impl SparseVoxelSdf {
                             let p = [gx, gy, gz];
                             let d = bvh.closest_dist(verts, tris, p);
                             let inside = bvh.winding_number(verts, tris, p) >= 0.5;
-                            arr[(li * BRICK_STRIDE + lj) * BRICK_STRIDE + lk] =
-                                if inside { -d } else { d };
+                            arr[(li * BRICK_STRIDE + lj) * BRICK_STRIDE + lk] = if inside { -d } else { d };
                         }
                     }
                 }
@@ -698,11 +638,7 @@ impl SparseVoxelSdf {
                         }
                     }
                 }
-                if dn > 1e-12 {
-                    if val > 0.0 { hypot2(val, dn) } else { val + dn }
-                } else {
-                    val
-                }
+                if dn > 1e-12 { if val > 0.0 { hypot2(val, dn) } else { val + dn } } else { val }
             }
         }
     }
@@ -711,8 +647,8 @@ impl SparseVoxelSdf {
     pub fn eval_grad(&self, p: [f64; 3]) -> (f64, [f64; 3]) {
         if self.exact_bvh {
             let (d, q, tri_n) = self.bvh.closest_point(&self.verts, &self.tris, p);
-            let inside = box_dist2(self.lo, self.hi, p) == 0.0
-                && self.bvh.winding_number(&self.verts, &self.tris, p) >= 0.5;
+            let inside =
+                box_dist2(self.lo, self.hi, p) == 0.0 && self.bvh.winding_number(&self.verts, &self.tris, p) >= 0.5;
             if inside {
                 let g = if d > 1e-15 { scale3(sub3(q, p), 1.0 / d) } else { tri_n };
                 return (-d, g);
@@ -731,11 +667,7 @@ impl SparseVoxelSdf {
         match self.dir[didx] {
             BrickDirEntry::Exterior(lb) => {
                 let lb = lb as f64;
-                if dn > 1e-12 {
-                    (hypot2(lb, dn), scale3(diff, 1.0 / dn))
-                } else {
-                    (lb, [0.0, 0.0, 1.0])
-                }
+                if dn > 1e-12 { (hypot2(lb, dn), scale3(diff, 1.0 / dn)) } else { (lb, [0.0, 0.0, 1.0]) }
             }
             BrickDirEntry::Interior => {
                 let (d, q, tri_n) = self.bvh.closest_point(&self.verts, &self.tris, p);
@@ -842,21 +774,11 @@ pub enum HydroSdf {
     /// Half-space `{x : x · normal <= offset}` with outward unit normal and offset [m].
     Plane { normal: [f64; 3], offset: f64 },
     /// Analytical helical ISO-metric 60° thread along local Z axis (`is_internal` = nut bore).
-    ThreadedScrew {
-        major_r: f64,
-        minor_r: f64,
-        pitch: f64,
-        length: f64,
-        is_internal: bool,
-    },
+    ThreadedScrew { major_r: f64, minor_r: f64, pitch: f64, length: f64, is_internal: bool },
     /// Narrow-band brick-sparse voxelized SDF built from any closed triangle mesh.
     VoxelGrid(Arc<SparseVoxelSdf>),
     /// Rigidly transformed child SDF (local offset `pos` and unit quaternion `quat`).
-    Transformed {
-        inner: Arc<HydroSdf>,
-        pos: [f64; 3],
-        quat: [f64; 4],
-    },
+    Transformed { inner: Arc<HydroSdf>, pos: [f64; 3], quat: [f64; 4] },
 }
 
 #[inline]
@@ -871,11 +793,7 @@ fn closest_point_seg2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> 
     let wx = px - ax;
     let wy = py - ay;
     let l2 = vx * vx + vy * vy;
-    let t = if l2 > 1e-30 {
-        ((wx * vx + wy * vy) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if l2 > 1e-30 { ((wx * vx + wy * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
     let dx = px - (ax + t * vx);
     let dy = py - (ay + t * vy);
     (hypot2(dx, dy), dx, dy)
@@ -931,11 +849,7 @@ pub(crate) fn eval_threaded_screw_grad(
         let val = eval_threaded_screw_sdf(p, major_r, minor_r, pitch, length, is_internal);
         let phi_z = z.abs() - 0.5 * length;
         let phi_rad = if !is_internal { -minor_r } else { minor_r };
-        let g = if phi_z >= phi_rad {
-            [0.0, 0.0, if z >= 0.0 { 1.0 } else { -1.0 }]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
+        let g = if phi_z >= phi_rad { [0.0, 0.0, if z >= 0.0 { 1.0 } else { -1.0 }] } else { [1.0, 0.0, 0.0] };
         return (val, g);
     }
 
@@ -969,11 +883,7 @@ pub(crate) fn eval_threaded_screw_grad(
     let s_r = w_r * cos_lam;
     let s_p = half_p * cos_lam;
 
-    let segs = [
-        (0.0, major_r, s_c, major_r),
-        (s_c, major_r, s_r, minor_r),
-        (s_r, minor_r, s_p, minor_r),
-    ];
+    let segs = [(0.0, major_r, s_c, major_r), (s_c, major_r, s_r, minor_r), (s_r, minor_r, s_p, minor_r)];
     let mut best_k = 0usize;
     let mut d_unsigned = f64::INFINITY;
     let mut best_ds = 0.0;
@@ -1006,19 +916,11 @@ pub(crate) fn eval_threaded_screw_grad(
     };
 
     let (phi_rad, g_u, g_r) = if !is_internal {
-        let sign_rad = if d_unsigned > 1e-15 {
-            if r >= r_env { 1.0 } else { -1.0 }
-        } else {
-            1.0
-        };
+        let sign_rad = if d_unsigned > 1e-15 { if r >= r_env { 1.0 } else { -1.0 } } else { 1.0 };
         (sign_rad * d_unsigned, sign_rad * sigma_u * d_du, sign_rad * d_dr)
     } else {
         let r_outer = major_r + (0.5 * major_r).max(2.0 * h);
-        let sign_inner = if d_unsigned > 1e-15 {
-            if r >= r_env { -1.0 } else { 1.0 }
-        } else {
-            -1.0
-        };
+        let sign_inner = if d_unsigned > 1e-15 { if r >= r_env { -1.0 } else { 1.0 } } else { -1.0 };
         let phi_inner = sign_inner * d_unsigned;
         let phi_outer = r - r_outer;
         if phi_outer > phi_inner {
@@ -1029,11 +931,7 @@ pub(crate) fn eval_threaded_screw_grad(
     };
 
     let coeff_theta = -g_u * (pitch * inv_r / TAU);
-    let grad_rad = [
-        g_r * er[0] + coeff_theta * etheta[0],
-        g_r * er[1] + coeff_theta * etheta[1],
-        g_u,
-    ];
+    let grad_rad = [g_r * er[0] + coeff_theta * etheta[0], g_r * er[1] + coeff_theta * etheta[1], g_u];
 
     let phi_z = z.abs() - 0.5 * length;
     let sz = if z >= 0.0 { 1.0 } else { -1.0 };
@@ -1051,14 +949,7 @@ pub(crate) fn eval_threaded_screw_grad(
     };
     (phi, unit3(grad))
 }
-fn eval_threaded_screw_sdf(
-    p: [f64; 3],
-    major_r: f64,
-    minor_r: f64,
-    pitch: f64,
-    length: f64,
-    is_internal: bool,
-) -> f64 {
+fn eval_threaded_screw_sdf(p: [f64; 3], major_r: f64, minor_r: f64, pitch: f64, length: f64, is_internal: bool) -> f64 {
     let [x, y, z] = p;
     let r = hypot2(x, y);
     let theta = y.atan2(x);
@@ -1103,11 +994,7 @@ impl HydroSdf {
     pub fn eval(&self, p: [f64; 3]) -> f64 {
         match self {
             HydroSdf::Box { half } => {
-                let q = [
-                    p[0].abs() - half[0],
-                    p[1].abs() - half[1],
-                    p[2].abs() - half[2],
-                ];
+                let q = [p[0].abs() - half[0], p[1].abs() - half[1], p[2].abs() - half[2]];
                 let out = [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)];
                 norm3(out) + q[0].max(q[1]).max(q[2]).min(0.0)
             }
@@ -1122,13 +1009,9 @@ impl HydroSdf {
                 norm3([p[0], p[1], p[2] - zc]) - *r
             }
             HydroSdf::Plane { normal, offset } => dot3(p, unit3(*normal)) - *offset,
-            HydroSdf::ThreadedScrew {
-                major_r,
-                minor_r,
-                pitch,
-                length,
-                is_internal,
-            } => eval_threaded_screw_sdf(p, *major_r, *minor_r, *pitch, *length, *is_internal),
+            HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length, is_internal } => {
+                eval_threaded_screw_sdf(p, *major_r, *minor_r, *pitch, *length, *is_internal)
+            }
             HydroSdf::VoxelGrid(grid) => grid.eval(p),
             HydroSdf::Transformed { inner, pos, quat } => {
                 let pl = qrot(qconj(*quat), sub3(p, *pos));
@@ -1142,11 +1025,7 @@ impl HydroSdf {
     pub fn eval_grad(&self, p: [f64; 3]) -> (f64, [f64; 3]) {
         match self {
             HydroSdf::Box { half } => {
-                let q = [
-                    p[0].abs() - half[0],
-                    p[1].abs() - half[1],
-                    p[2].abs() - half[2],
-                ];
+                let q = [p[0].abs() - half[0], p[1].abs() - half[1], p[2].abs() - half[2]];
                 let out = [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)];
                 let on = norm3(out);
                 let phi = on + q[0].max(q[1]).max(q[2]).min(0.0);
@@ -1172,11 +1051,7 @@ impl HydroSdf {
             }
             HydroSdf::Sphere { r } => {
                 let n = norm3(p);
-                if n > 1e-15 {
-                    (n - *r, scale3(p, 1.0 / n))
-                } else {
-                    (-*r, [0.0, 0.0, 1.0])
-                }
+                if n > 1e-15 { (n - *r, scale3(p, 1.0 / n)) } else { (-*r, [0.0, 0.0, 1.0]) }
             }
             HydroSdf::Cylinder { r, half_h } => {
                 let pr = hypot2(p[0], p[1]);
@@ -1201,23 +1076,15 @@ impl HydroSdf {
                 let zc = p[2].clamp(-*half_h, *half_h);
                 let d = [p[0], p[1], p[2] - zc];
                 let n = norm3(d);
-                if n > 1e-15 {
-                    (n - *r, scale3(d, 1.0 / n))
-                } else {
-                    (-*r, [1.0, 0.0, 0.0])
-                }
+                if n > 1e-15 { (n - *r, scale3(d, 1.0 / n)) } else { (-*r, [1.0, 0.0, 0.0]) }
             }
             HydroSdf::Plane { normal, offset } => {
                 let n = unit3(*normal);
                 (dot3(p, n) - *offset, n)
             }
-            HydroSdf::ThreadedScrew {
-                major_r,
-                minor_r,
-                pitch,
-                length,
-                is_internal,
-            } => eval_threaded_screw_grad(p, *major_r, *minor_r, *pitch, *length, *is_internal),
+            HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length, is_internal } => {
+                eval_threaded_screw_grad(p, *major_r, *minor_r, *pitch, *length, *is_internal)
+            }
             HydroSdf::VoxelGrid(grid) => grid.eval_grad(p),
             HydroSdf::Transformed { inner, pos, quat } => {
                 let pl = qrot(qconj(*quat), sub3(p, *pos));
@@ -1231,11 +1098,7 @@ impl HydroSdf {
     #[inline]
     pub fn pressure(&self, p: [f64; 3], hydro_modulus: f64, d_ref: f64) -> f64 {
         let phi = self.eval(p);
-        if phi >= 0.0 || d_ref <= 0.0 || hydro_modulus <= 0.0 {
-            0.0
-        } else {
-            hydro_modulus * (-phi) / d_ref
-        }
+        if phi >= 0.0 || d_ref <= 0.0 || hydro_modulus <= 0.0 { 0.0 } else { hydro_modulus * (-phi) / d_ref }
     }
 
     /// Returns true if this SDF is an infinite half-space (`Plane`).
@@ -1259,13 +1122,7 @@ impl HydroSdf {
                 Some(([-*r, -*r, -hz], [*r, *r, hz]))
             }
             HydroSdf::Plane { .. } => None,
-            HydroSdf::ThreadedScrew {
-                major_r,
-                minor_r,
-                length,
-                is_internal,
-                ..
-            } => {
+            HydroSdf::ThreadedScrew { major_r, minor_r, length, is_internal, .. } => {
                 let r_max = if *is_internal {
                     let h = (*major_r - *minor_r).max(1e-9);
                     *major_r + (0.5 * *major_r).max(2.0 * h)
@@ -1329,13 +1186,7 @@ impl HydroSdf {
                 }
                 None
             }
-            HydroSdf::ThreadedScrew {
-                major_r,
-                minor_r,
-                pitch,
-                length,
-                ..
-            } => {
+            HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length, .. } => {
                 if p[2].abs() < 0.5 * *length - 1e-9 {
                     let r = hypot2(p[0], p[1]);
                     if r > 0.5 * (*minor_r).max(1e-6) {
@@ -1350,9 +1201,7 @@ impl HydroSdf {
             }
             HydroSdf::Transformed { inner, pos, quat } => {
                 let pl = qrot(qconj(*quat), sub3(p, *pos));
-                inner
-                    .project_surface_local(pl)
-                    .map(|q| add3(*pos, qrot(*quat, q)))
+                inner.project_surface_local(pl).map(|q| add3(*pos, qrot(*quat, q)))
             }
             _ => None,
         }
@@ -1388,13 +1237,7 @@ impl SurfaceQuadMesh {
     /// coarse culling and work-stealing parallel quadrature.
     pub fn new(verts: Vec<[f64; 3]>, mut tris: Vec<[u32; 3]>) -> Self {
         if tris.is_empty() || verts.is_empty() {
-            return Self {
-                verts,
-                tris,
-                cen: [0.0; 3],
-                rad: 0.0,
-                blocks: Vec::new(),
-            };
+            return Self { verts, tris, cen: [0.0; 3], rad: 0.0, blocks: Vec::new() };
         }
 
         let mut g_lo = [f64::INFINITY; 3];
@@ -1458,13 +1301,7 @@ impl SurfaceQuadMesh {
                         rad2 = rad2.max(dot3(d, d));
                     }
                 }
-                blocks.push(MeshBlock {
-                    start: offset as u32,
-                    len: order.len() as u32,
-                    cen,
-                    half,
-                    rad: rad2.sqrt(),
-                });
+                blocks.push(MeshBlock { start: offset as u32, len: order.len() as u32, cen, half, rad: rad2.sqrt() });
                 return;
             }
             let mut clo = [f64::INFINITY; 3];
@@ -1500,23 +1337,14 @@ impl SurfaceQuadMesh {
         let reordered: Vec<[u32; 3]> = order.iter().map(|&ti| tris[ti as usize]).collect();
         tris = reordered;
 
-        Self {
-            verts,
-            tris,
-            cen: g_cen,
-            rad: g_rad,
-            blocks,
-        }
+        Self { verts, tris, cen: g_cen, rad: g_rad, blocks }
     }
 }
 
 /// Clips triangle `(a, b, c)` against scalar values `(pa, pb, pc)` keeping the $\le 0$ side
 /// on the stack (0, 1, or 2 triangles) with zero heap allocation.
 #[inline]
-pub(crate) fn clip_tri_halfspace(
-    pts: [[f64; 3]; 3],
-    phis: [f64; 3],
-) -> ([[[f64; 3]; 3]; 2], usize) {
+pub(crate) fn clip_tri_halfspace(pts: [[f64; 3]; 3], phis: [f64; 3]) -> ([[[f64; 3]; 3]; 2], usize) {
     let mut neg = [0usize; 3];
     let mut pos = [0usize; 3];
     let mut n_neg = 0usize;
@@ -1538,11 +1366,7 @@ pub(crate) fn clip_tri_halfspace(
     }
     let interp = |i: usize, j: usize| -> [f64; 3] {
         let denom = phis[i] - phis[j];
-        let t = if denom.abs() > 1e-15 {
-            (phis[i] / denom).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
+        let t = if denom.abs() > 1e-15 { (phis[i] / denom).clamp(0.0, 1.0) } else { 0.5 };
         add3(pts[i], scale3(sub3(pts[j], pts[i]), t))
     };
     if n_neg == 1 {
@@ -1827,14 +1651,8 @@ pub fn build_screw_surface_mesh(
     let nt = n_theta.max(16);
     let (w_c, w_r, half_p) = screw_profile_params(major_r, minor_r, pitch);
 
-    let prof = [
-        (-half_p, minor_r),
-        (-w_r, minor_r),
-        (-w_c, major_r),
-        (w_c, major_r),
-        (w_r, minor_r),
-        (half_p, minor_r),
-    ];
+    let prof =
+        [(-half_p, minor_r), (-w_r, minor_r), (-w_c, major_r), (w_c, major_r), (w_r, minor_r), (half_p, minor_r)];
 
     let half_l = 0.5 * length;
     // Anchor helix turns to integer pitch multiples so mesh crests match eval_threaded_screw_sdf
@@ -1884,10 +1702,7 @@ pub fn build_screw_surface_mesh(
                             continue;
                         }
                         if zmin >= -half_l && zmax <= half_l {
-                            let cr = cross3(
-                                sub3(tri_pts[1], tri_pts[0]),
-                                sub3(tri_pts[2], tri_pts[0]),
-                            );
+                            let cr = cross3(sub3(tri_pts[1], tri_pts[0]), sub3(tri_pts[2], tri_pts[0]));
                             if norm3(cr) > 1e-18 {
                                 let base = verts.len() as u32;
                                 verts.extend_from_slice(&tri_pts);
@@ -1898,26 +1713,15 @@ pub fn build_screw_surface_mesh(
                         // Linearly clip against z >= -half_l (phi = -half_l - z <= 0) then z <= +half_l
                         let (clipped_low, n_low) = clip_tri_halfspace(
                             tri_pts,
-                            [
-                                -half_l - tri_pts[0][2],
-                                -half_l - tri_pts[1][2],
-                                -half_l - tri_pts[2][2],
-                            ],
+                            [-half_l - tri_pts[0][2], -half_l - tri_pts[1][2], -half_l - tri_pts[2][2]],
                         );
                         for &sub_t in &clipped_low[..n_low] {
                             let (clipped_hi, n_hi) = clip_tri_halfspace(
                                 sub_t,
-                                [
-                                    sub_t[0][2] - half_l,
-                                    sub_t[1][2] - half_l,
-                                    sub_t[2][2] - half_l,
-                                ],
+                                [sub_t[0][2] - half_l, sub_t[1][2] - half_l, sub_t[2][2] - half_l],
                             );
                             for &final_t in &clipped_hi[..n_hi] {
-                                let cr = cross3(
-                                    sub3(final_t[1], final_t[0]),
-                                    sub3(final_t[2], final_t[0]),
-                                );
+                                let cr = cross3(sub3(final_t[1], final_t[0]), sub3(final_t[2], final_t[0]));
                                 if norm3(cr) > 1e-18 {
                                     let base = verts.len() as u32;
                                     verts.extend_from_slice(&final_t);
@@ -1980,13 +1784,7 @@ impl HydroSdf {
                 Some(build_capsule_surface_mesh(*r, *half_h, s.max(12), (s / 3).clamp(3, 12)))
             }
             HydroSdf::Plane { .. } => None,
-            HydroSdf::ThreadedScrew {
-                major_r,
-                minor_r,
-                pitch,
-                length,
-                is_internal,
-            } => Some(build_screw_surface_mesh(
+            HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length, is_internal } => Some(build_screw_surface_mesh(
                 *major_r,
                 *minor_r,
                 *pitch,

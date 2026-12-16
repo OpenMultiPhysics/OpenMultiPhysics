@@ -21,7 +21,8 @@ pub enum Modulation {
 }
 
 impl Modulation {
-    pub const NAMES: &'static [&'static str] = &["SVPWM (min-max injection)", "SPWM (sinusoidal)", "DPWM (clamped, fewer switchings)"];
+    pub const NAMES: &'static [&'static str] =
+        &["SVPWM (min-max injection)", "SPWM (sinusoidal)", "DPWM (clamped, fewer switchings)"];
     pub fn from_name(s: &str) -> Modulation {
         match s {
             "SPWM (sinusoidal)" => Modulation::Spwm,
@@ -84,7 +85,23 @@ pub struct Leg {
 
 impl Leg {
     pub fn new(fsw: f64, carrier: Carrier, phase: f64, dead: f64, duty0: f64, duty_fn: Option<FnSpec>) -> Leg {
-        Leg { duty: duty0, duty_fn, mirror: None, fsw, carrier, phase, phase_cmd: phase, phase_off: 0.0, phase_fn: None, dead, gate_hi: false, gate_lo: false, cmd_prev: false, t_change: f64::NEG_INFINITY, started: false }
+        Leg {
+            duty: duty0,
+            duty_fn,
+            mirror: None,
+            fsw,
+            carrier,
+            phase,
+            phase_cmd: phase,
+            phase_off: 0.0,
+            phase_fn: None,
+            dead,
+            gate_hi: false,
+            gate_lo: false,
+            cmd_prev: false,
+            t_change: f64::NEG_INFINITY,
+            started: false,
+        }
     }
 
     /// Takes a requested carrier phase over at a safe instant (see `phase_cmd`).
@@ -299,8 +316,24 @@ pub struct Foc {
 }
 
 impl Foc {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(pp: f64, rs: f64, ld: f64, lq: f64, psif: f64, j: f64, alpha_c: f64, alpha_s: f64, i_max: f64, mtpa: bool, fw: bool, k_u: f64, torque_mode: bool, speed_ref: FnSpec, id_ref: f64, vdc_nom: f64) -> Foc {
+    pub fn new(
+        pp: f64,
+        rs: f64,
+        ld: f64,
+        lq: f64,
+        psif: f64,
+        j: f64,
+        alpha_c: f64,
+        alpha_s: f64,
+        i_max: f64,
+        mtpa: bool,
+        fw: bool,
+        k_u: f64,
+        torque_mode: bool,
+        speed_ref: FnSpec,
+        id_ref: f64,
+        vdc_nom: f64,
+    ) -> Foc {
         Foc {
             pp,
             rs,
@@ -550,7 +583,9 @@ impl Foc {
         if fw && (id_ff < id_b - tol_i || self.id_trim < 0.0) {
             let ml = mag.min(vmax);
             let w_b = v_fw / self.psif.max(1e-12);
-            let kv = ((self.rs * vd_l + we * self.ld * vq_l) / ml.max(1e-9)).max(0.25 * self.ld * we.abs()).max(self.ld * w_b);
+            let kv = ((self.rs * vd_l + we * self.ld * vq_l) / ml.max(1e-9))
+                .max(0.25 * self.ld * we.abs())
+                .max(self.ld * w_b);
             self.id_trim = (self.id_trim + ts * FW_TRIM_BW * self.alpha_c / kv * (v_fw - ml)).clamp(-imax, 0.0);
         }
         // limitation record: modulation index, unlimited voltage per limit (MTPV operation counts as limited), current limit
@@ -597,7 +632,20 @@ pub struct Vhz {
 
 impl Vhz {
     pub fn new(v_rated: f64, f_rated: f64, v_boost: f64, f_ref: FnSpec, ramp: f64, vdc_nom: f64) -> Vhz {
-        Vhz { v_rated, f_rated, v_boost, f_ref, ramp, vdc_nom, v_lim: 1.0 / SQ3, enable: None, f: 0.0, theta: 0.0, vpk: 0.0, lim: Limits::default() }
+        Vhz {
+            v_rated,
+            f_rated,
+            v_boost,
+            f_ref,
+            ramp,
+            vdc_nom,
+            v_lim: 1.0 / SQ3,
+            enable: None,
+            f: 0.0,
+            theta: 0.0,
+            vpk: 0.0,
+            lim: Limits::default(),
+        }
     }
 
     pub fn sample(&mut self, t: f64, ts: f64, m: &Meas) -> [f64; 3] {
@@ -610,7 +658,8 @@ impl Vhz {
             return [0.0; 3];
         }
         let target = self.f_ref.eval(t);
-        let df = if self.ramp > 0.0 { (target - self.f).clamp(-self.ramp * ts, self.ramp * ts) } else { target - self.f };
+        let df =
+            if self.ramp > 0.0 { (target - self.f).clamp(-self.ramp * ts, self.ramp * ts) } else { target - self.f };
         self.f += df;
         let v_n = self.v_rated * (2.0f64 / 3.0).sqrt();
         let fa = self.f.abs();
@@ -655,15 +704,43 @@ pub struct DcDrive {
 }
 
 impl DcDrive {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(ra: f64, la: f64, k: f64, j: f64, alpha_c: f64, alpha_s: f64, i_max: f64, speed_ref: FnSpec, vdc_nom: f64) -> DcDrive {
-        DcDrive { ra, la, k, j, alpha_c, alpha_s, i_max, speed_ref, vdc_nom, enable: None, ref_scale: 1.0, int_w: 0.0, int_i: 0.0, w_ref: 0.0, i_ref: 0.0, u: 0.0, lim: Limits::default() }
+    pub fn new(
+        ra: f64,
+        la: f64,
+        k: f64,
+        j: f64,
+        alpha_c: f64,
+        alpha_s: f64,
+        i_max: f64,
+        speed_ref: FnSpec,
+        vdc_nom: f64,
+    ) -> DcDrive {
+        DcDrive {
+            ra,
+            la,
+            k,
+            j,
+            alpha_c,
+            alpha_s,
+            i_max,
+            speed_ref,
+            vdc_nom,
+            enable: None,
+            ref_scale: 1.0,
+            int_w: 0.0,
+            int_i: 0.0,
+            w_ref: 0.0,
+            i_ref: 0.0,
+            u: 0.0,
+            lim: Limits::default(),
+        }
     }
 
     /// Returns the armature voltage reference.
     pub fn sample(&mut self, t: f64, ts: f64, m: &Meas) -> f64 {
         self.w_ref = self.speed_ref.eval(t) * self.ref_scale;
-        let (kp, ki) = (2.0 * self.alpha_s * self.j / self.k.max(1e-9), self.alpha_s * self.alpha_s * self.j / self.k.max(1e-9));
+        let (kp, ki) =
+            (2.0 * self.alpha_s * self.j / self.k.max(1e-9), self.alpha_s * self.alpha_s * self.j / self.k.max(1e-9));
         let e = self.w_ref - m.omega_m;
         let on = self.enable.as_ref().map(|f| f.eval(t) >= 0.5).unwrap_or(true);
         let unsat = if on { kp * e + self.int_w } else { 0.0 };
@@ -814,9 +891,49 @@ pub struct Afe {
 }
 
 impl Afe {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(l: f64, r: f64, c_dc: f64, alpha_c: f64, alpha_v: f64, i_max: f64, vdc_ref: FnSpec, iq_set: f64, f_grid: f64, pll_bw: f64, k_u: f64, vdc_nom: f64) -> Afe {
-        Afe { l, r, c_dc, alpha_c, alpha_v, i_max, vdc_ref, iq_set, f_grid, pll_bw, k_u, vdc_nom, theta: 0.0, w_int: 0.0, int_v: 0.0, int_d: 0.0, int_q: 0.0, started: false, vdc_r: 0.0, idq_ref: [0.0; 2], idq: [0.0; 2], vdq: [0.0; 2], edq: [0.0; 2], f_pll: 0.0, p: 0.0, q: 0.0, lim: Limits::default() }
+    pub fn new(
+        l: f64,
+        r: f64,
+        c_dc: f64,
+        alpha_c: f64,
+        alpha_v: f64,
+        i_max: f64,
+        vdc_ref: FnSpec,
+        iq_set: f64,
+        f_grid: f64,
+        pll_bw: f64,
+        k_u: f64,
+        vdc_nom: f64,
+    ) -> Afe {
+        Afe {
+            l,
+            r,
+            c_dc,
+            alpha_c,
+            alpha_v,
+            i_max,
+            vdc_ref,
+            iq_set,
+            f_grid,
+            pll_bw,
+            k_u,
+            vdc_nom,
+            theta: 0.0,
+            w_int: 0.0,
+            int_v: 0.0,
+            int_d: 0.0,
+            int_q: 0.0,
+            started: false,
+            vdc_r: 0.0,
+            idq_ref: [0.0; 2],
+            idq: [0.0; 2],
+            vdq: [0.0; 2],
+            edq: [0.0; 2],
+            f_pll: 0.0,
+            p: 0.0,
+            q: 0.0,
+            lim: Limits::default(),
+        }
     }
 
     /// One sampling instant: phase voltage references (relative to the grid neutral) for the next period.
@@ -864,7 +981,8 @@ impl Afe {
         let id_ref = unsat.clamp(-i_lim, i_lim);
         let iq_lim = (i_lim * i_lim - id_ref * id_ref).max(0.0).sqrt();
         let iq_ref = self.iq_set.clamp(-i_lim, i_lim).clamp(-iq_lim, iq_lim);
-        let c_lim = (unsat - id_ref).abs() > 1e-9 * (1.0 + unsat.abs()) || (iq_ref - self.iq_set).abs() > 1e-9 * (1.0 + self.iq_set.abs());
+        let c_lim = (unsat - id_ref).abs() > 1e-9 * (1.0 + unsat.abs())
+            || (iq_ref - self.iq_set).abs() > 1e-9 * (1.0 + self.iq_set.abs());
         self.idq_ref = [id_ref, iq_ref];
         // current loops: L di/dt = e − R i ± ωL i − v
         let (kpc, kic) = (self.alpha_c * self.l, 0.25 * self.alpha_c * self.alpha_c * self.l);
@@ -925,9 +1043,25 @@ pub struct Dab {
 }
 
 impl Dab {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(lk: f64, n: f64, fsw: f64, c_out: f64, alpha_v: f64, i_max: f64, d_max: f64, vref: FnSpec) -> Dab {
-        Dab { lk, n, fsw, c_out, alpha_v, i_max, d_max, vref, int_v: 0.0, d_prev: 0.0, v_r: 0.0, i_cmd: 0.0, d: 0.0, v1: 0.0, v2: 0.0, lim: Limits::default() }
+        Dab {
+            lk,
+            n,
+            fsw,
+            c_out,
+            alpha_v,
+            i_max,
+            d_max,
+            vref,
+            int_v: 0.0,
+            d_prev: 0.0,
+            v_r: 0.0,
+            i_cmd: 0.0,
+            d: 0.0,
+            v1: 0.0,
+            v2: 0.0,
+            lim: Limits::default(),
+        }
     }
 
     /// Phase shift D (fraction of a half period; positive: the secondary bridge lags, power flows to the output).

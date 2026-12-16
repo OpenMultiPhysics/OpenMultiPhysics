@@ -25,12 +25,14 @@
 //! each element between species is computed from the net rates of the reactions by Cantera's ReactionPathDiagram
 //! and stored as [`PathGraph`]s for the Pathways panel of the chemistry view.
 
-use super::study::{grid, metric, mixture, species, Ctx, Mixture};
+use super::study::{Ctx, Mixture, grid, metric, mixture, species};
 use super::*;
-use crate::assemble::{self, Built, EvalCache, P};
+use crate::assemble::{self, Built};
 use crate::gas::cantera::Gas;
 use crate::model::StudyKind;
-use crate::run::{CaseResult, ChannelMeta};
+use crate::params::P;
+use crate::result::ChannelMeta;
+use crate::run::CaseResult;
 use std::collections::HashMap;
 
 /// Largest number of edges kept per reaction-path graph.
@@ -42,7 +44,10 @@ const PATH_ELEMENTS: [&str; 4] = ["C", "H", "O", "N"];
 
 /// Whether the 'heat' interface of component `id` is wired.
 pub(super) fn heat_wired(project: &Project, id: u32) -> bool {
-    project.connections.iter().any(|k| (k.a.comp == id && k.a.interface == "heat") || (k.b.comp == id && k.b.interface == "heat"))
+    project
+        .connections
+        .iter()
+        .any(|k| (k.a.comp == id && k.a.interface == "heat") || (k.b.comp == id && k.b.interface == "heat"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,8 +163,17 @@ struct WallReactor<'a> {
 }
 
 impl<'a> WallReactor<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(gas: &'a mut Gas, constant_p: bool, t: f64, p: f64, y: Vec<f64>, volume: f64, ua: f64, rtol: f64, atol: f64) -> Result<Self, String> {
+    fn new(
+        gas: &'a mut Gas,
+        constant_p: bool,
+        t: f64,
+        p: f64,
+        y: Vec<f64>,
+        volume: f64,
+        ua: f64,
+        rtol: f64,
+        atol: f64,
+    ) -> Result<Self, String> {
         let rho = gas.props(t, p, &y)?.rho;
         Ok(WallReactor { gas, constant_p, t, p, rho, y, mass: rho * volume, ua, rtol, atol })
     }
@@ -169,7 +183,17 @@ impl<'a> WallReactor<'a> {
         // Cantera's reactor is 1 m³ at the start of the step: h·A per m³ of the gas now (V = m / ρ)
         let ua_per_volume = self.ua * self.rho / self.mass;
         let second = if self.constant_p { self.p } else { self.rho };
-        let o = self.gas.reactor_step(self.constant_p, self.t, second, &mut self.y, dt, ua_per_volume, t_wall, self.rtol, self.atol)?;
+        let o = self.gas.reactor_step(
+            self.constant_p,
+            self.t,
+            second,
+            &mut self.y,
+            dt,
+            ua_per_volume,
+            t_wall,
+            self.rtol,
+            self.atol,
+        )?;
         self.t = o.t;
         self.p = o.p;
         self.rho = o.rho;
@@ -227,7 +251,9 @@ impl Reactor {
             None
         };
         let ua_wired = h * a;
-        let ua_fixed = if matches!(mode, ReactorKind::ConstantVolume | ReactorKind::ConstantPressure) && p.choice("wall") == WALLS[1] {
+        let ua_fixed = if matches!(mode, ReactorKind::ConstantVolume | ReactorKind::ConstantPressure)
+            && p.choice("wall") == WALLS[1]
+        {
             ua_wired
         } else {
             0.0
@@ -265,12 +291,26 @@ impl Reactor {
         let y0 = self.m.y(self.m.phi)?;
         let times = grid(0.0, self.t_end, self.n, false);
         let h = if self.ua_fixed > 0.0 {
-            cx.say(format!("{name}: integrating the {} reactor with a wall at {} K (h·A = {} W/K) to {} s ({} output points) …", self.kind(), self.t_wall, self.ua_fixed, self.t_end, self.n));
+            cx.say(format!(
+                "{name}: integrating the {} reactor with a wall at {} K (h·A = {} W/K) to {} s ({} output points) …",
+                self.kind(),
+                self.t_wall,
+                self.ua_fixed,
+                self.t_end,
+                self.n
+            ));
             self.fixed_wall_history(&mut g, &y0, &times, cx)?
         } else {
-            cx.say(format!("{name}: integrating {} reactor to {} s ({} output points) …", self.kind(), self.t_end, self.n));
+            cx.say(format!(
+                "{name}: integrating {} reactor to {} s ({} output points) …",
+                self.kind(),
+                self.t_end,
+                self.n
+            ));
             let second = if constant_p { self.m.p } else { g.props(self.m.t, self.m.p, &y0)?.rho };
-            let r = g.reactor(constant_p, self.m.t, second, &y0, &times, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
+            let r = g
+                .reactor(constant_p, self.m.t, second, &y0, &times, cx.set.rtol, cx.set.atol)
+                .map_err(|e| format!("{name}: {e}"))?;
             History { time: times, t: r.t, p: r.p, rho: r.rho, y: r.y, mass: 0.0, q: vec![], t_wall: vec![] }
         };
         (cx.prog)(0.85);
@@ -341,9 +381,7 @@ impl Reactor {
             "{name}: integrating reflected-shock tube (T5 = {:.1} K, p5 = {:.0} Pa) to {} s ({} output points) …",
             self.m.t, self.m.p, self.t_end, self.n
         ));
-        let st = kg
-            .shock_tube(self.m.t, self.m.p, &y0, self.t_end, &times)
-            .map_err(|e| format!("{name}: {e}"))?;
+        let st = kg.shock_tube(self.m.t, self.m.p, &y0, self.t_end, &times).map_err(|e| format!("{name}: {e}"))?;
         let rho0 = g.props(self.m.t, self.m.p, &y0)?.rho;
         let h = History {
             time: st.t.clone(),
@@ -401,9 +439,7 @@ impl Reactor {
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(i, _)| i)
                 .unwrap_or(h.t.len() - 1);
-            let rop = kg
-                .rop(h.t[idx], h.p[idx], &h.y[idx])
-                .map_err(|e| format!("{}: ROP failed: {e}", self.name))?;
+            let rop = kg.rop(h.t[idx], h.p[idx], &h.y[idx]).map_err(|e| format!("{}: ROP failed: {e}", self.name))?;
             emit_rop_metrics(&self.name, &rop, 5, cx, res);
         }
         if self.compute_sensitivity && self.mode != ReactorKind::PsrSteady {
@@ -412,17 +448,12 @@ impl Reactor {
             } else {
                 ReactorMode::ConstantVolume
             };
-            let p_or_rho = if rmode == ReactorMode::ConstantPressure {
-                self.m.p
-            } else {
-                kg.props(self.m.t, self.m.p, y0)?.rho
-            };
-            let t_eval = tau_override
-                .filter(|t| *t > 0.0 && *t <= self.t_end)
-                .unwrap_or_else(|| {
-                    let (ti, rise) = ignition_time(&h.time, &h.t, self.m.t);
-                    if rise > 200.0 && ti.is_finite() && ti > 0.0 { ti } else { self.t_end }
-                });
+            let p_or_rho =
+                if rmode == ReactorMode::ConstantPressure { self.m.p } else { kg.props(self.m.t, self.m.p, y0)?.rho };
+            let t_eval = tau_override.filter(|t| *t > 0.0 && *t <= self.t_end).unwrap_or_else(|| {
+                let (ti, rise) = ignition_time(&h.time, &h.t, self.m.t);
+                if rise > 200.0 && ti.is_finite() && ti > 0.0 { ti } else { self.t_end }
+            });
             let sens = kg
                 .sensitivity(rmode, self.m.t, p_or_rho, y0, t_eval, self.sens_species.as_ref().map(|s| s.1))
                 .map_err(|e| format!("{}: sensitivity failed: {e}", self.name))?;
@@ -435,7 +466,18 @@ impl Reactor {
     fn fixed_wall_history(&self, g: &mut Gas, y0: &[f64], times: &[f64], cx: &mut Ctx) -> Result<History, String> {
         let name = &self.name;
         let constant_p = self.mode == ReactorKind::ConstantPressure;
-        let mut wr = WallReactor::new(g, constant_p, self.m.t, self.m.p, y0.to_vec(), self.volume, self.ua_fixed, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
+        let mut wr = WallReactor::new(
+            g,
+            constant_p,
+            self.m.t,
+            self.m.p,
+            y0.to_vec(),
+            self.volume,
+            self.ua_fixed,
+            cx.set.rtol,
+            cx.set.atol,
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
         let mut h = History::new(wr.mass);
         h.push(times[0], &wr, 0.0, self.t_wall);
         for i in 1..times.len() {
@@ -452,25 +494,40 @@ impl Reactor {
 
     /// Run with the 'heat' interface wired to a node of the lumped thermal network (Transient study): the reactor
     /// and the network are stepped together with the study step; see the module description for the coupling.
-    pub(super) fn run_coupled(self, project: &Project, case: usize, id: u32, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+    pub(super) fn run_coupled(
+        self,
+        project: &Project,
+        case: usize,
+        id: u32,
+        cx: &mut Ctx,
+        res: &mut CaseResult,
+    ) -> Result<(), String> {
         let name = self.name.clone();
         if !self.is_closed() {
-            return Err(format!("{name}: the 'heat' interface only couples closed constant-volume or constant-pressure reactors to a thermal network"));
+            return Err(format!(
+                "{name}: the 'heat' interface only couples closed constant-volume or constant-pressure reactors to a thermal network"
+            ));
         }
         let constant_p = self.mode == ReactorKind::ConstantPressure;
         let st = &project.study;
         if st.kind != StudyKind::Transient {
-            return Err(format!("{name}: a reactor whose 'heat' interface is wired runs in the Transient study (the reactor is stepped together with the thermal network)"));
+            return Err(format!(
+                "{name}: a reactor whose 'heat' interface is wired runs in the Transient study (the reactor is stepped together with the thermal network)"
+            ));
         }
         let mut g = self.m.gas()?;
         self.m.cantera_species(&g)?;
         let y0 = self.m.y(self.m.phi)?;
-        cx.say(format!("{name}: coupling the {} reactor to the thermal network through its 'heat' interface (h·A = {} W/K) …", self.kind(), self.ua_wired));
+        cx.say(format!(
+            "{name}: coupling the {} reactor to the thermal network through its 'heat' interface (h·A = {} W/K) …",
+            self.kind(),
+            self.ua_wired
+        ));
         let mut b = assemble::assemble(project, case)?;
         for l in std::mem::take(&mut b.log) {
             cx.say(l);
         }
-        let ext = match b.thermal.as_mut() {
+        let ext = match b.thermal_mut() {
             Some(th) => th.ext_attach(id, "heat").map_err(|e| format!("{name}: {e}"))?,
             None => None,
         };
@@ -488,16 +545,34 @@ impl Reactor {
             // the network has no Chrono parts: a shaft keeps the Chrono clock running
             b.sim.shaft_add(1.0, 0.0, 0.0, false)?;
             b.sim.initialize()?;
-            let metas: Vec<ChannelMeta> = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
+            let metas: Vec<ChannelMeta> = b
+                .channels
+                .iter()
+                .map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() })
+                .collect();
             let mut th_data: Vec<Vec<f64>> = vec![vec![]; metas.len()];
 
             let dt = st.dt.max(1e-9);
             let nsteps = (st.t_end / dt).ceil().max(1.0) as usize;
             let every = ((st.out_dt / dt).round() as usize).max(1);
-            cx.say(format!("{name}: time stepping dt = {} s, {nsteps} steps, a result every {every} step(s)", crate::model::fmt_num(dt)));
-            let mut wr = WallReactor::new(&mut g, constant_p, self.m.t, self.m.p, y0.clone(), self.volume, self.ua_wired, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
+            cx.say(format!(
+                "{name}: time stepping dt = {} s, {nsteps} steps, a result every {every} step(s)",
+                crate::model::fmt_num(dt)
+            ));
+            let mut wr = WallReactor::new(
+                &mut g,
+                constant_p,
+                self.m.t,
+                self.m.p,
+                y0.clone(),
+                self.volume,
+                self.ua_wired,
+                cx.set.rtol,
+                cx.set.atol,
+            )
+            .map_err(|e| format!("{name}: {e}"))?;
             let mut h = History::new(wr.mass);
-            let ext_temp = |b: &Built| b.thermal.as_ref().map(|t| t.ext_temp(ext)).unwrap_or(293.15);
+            let ext_temp = |b: &Built| b.thermal().map(|t| t.ext_temp(ext)).unwrap_or(293.15);
             sample(&mut b, &mut th_data);
             h.push(0.0, &wr, 0.0, ext_temp(&b));
             // what the node still owes the gas [J], the heat the gas received in the last step [W] and its length [s]
@@ -507,7 +582,7 @@ impl Reactor {
                 cx.stop()?;
                 // what the network took from the node in the step it just finished against what the gas received
                 let tw = {
-                    let th = b.thermal.as_ref().ok_or("the thermal network is gone")?;
+                    let th = b.thermal().ok_or("the thermal network is gone")?;
                     debt += (q_gas - th.ext_heat(ext)) * dt_gas;
                     th.ext_temp(ext)
                 };
@@ -517,7 +592,7 @@ impl Reactor {
                     // temperature, exactly q when the node is at the wall temperature the gas saw. Keep `debt` intact
                     // across the step: the next iteration adds (q_gas - ext_heat)*dt, which cancels what the node paid
                     // and leaves only the new step's implicit lag (cumulative energy balance D_k = E_gas - E_node).
-                    let th = b.thermal.as_mut().ok_or("the thermal network is gone")?;
+                    let th = b.thermal_mut().ok_or("the thermal network is gone")?;
                     let extra = debt / dt;
                     if wr.ua > 1e-12 {
                         th.ext_set(ext, wr.ua, tw - q / wr.ua, extra);
@@ -545,7 +620,7 @@ impl Reactor {
             res.size = b.size;
             let hrr = self.emit(res, &g, &h)?;
             cx.say(self.summary(&h));
-            if let Some(th) = &b.thermal {
+            if let Some(th) = b.thermal() {
                 th.metrics(&mut res.metrics);
                 cx.say(th.summary());
             }
@@ -615,7 +690,13 @@ impl Reactor {
     fn summary(&self, h: &History) -> String {
         let (t, p) = (h.t.last().copied().unwrap_or(f64::NAN), h.p.last().copied().unwrap_or(f64::NAN));
         let (t_ign, rise) = ignition_time(&h.time, &h.t, self.m.t);
-        format!("{}: final T = {:.1} K, p = {:.0} Pa{}", self.name, t, p, if rise > 200.0 { format!(", ignition at {t_ign:.3e} s") } else { String::new() })
+        format!(
+            "{}: final T = {:.1} K, p = {:.0} Pa{}",
+            self.name,
+            t,
+            p,
+            if rise > 200.0 { format!(", ignition at {t_ign:.3e} s") } else { String::new() }
+        )
     }
 
     /// Reaction-path graphs of the elements at the ignition, the peak of the heat release and the end of the run (and
@@ -627,7 +708,8 @@ impl Reactor {
             return out;
         }
         let have = self.m.mech.elements(y0);
-        let elements: Vec<&str> = PATH_ELEMENTS.iter().copied().filter(|e| have.get(*e).is_some_and(|v| *v > 0.0)).collect();
+        let elements: Vec<&str> =
+            PATH_ELEMENTS.iter().copied().filter(|e| have.get(*e).is_some_and(|v| *v > 0.0)).collect();
         let picks = snapshot_indices(&h.time, &h.t, hrr, self.m.t);
         for (idx, label) in picks {
             let (t, p, y) = (h.t[idx], h.p[idx], &h.y[idx]);
@@ -661,7 +743,17 @@ impl Reactor {
                     let (a, b) = (node(edges.from[i], &mut nodes), node(edges.to[i], &mut nodes));
                     list.push(PathEdge { from: a, to: b, flux: edges.flux[i] });
                 }
-                out.push(PathGraph { comp: self.name.clone(), element: el.to_string(), label: label.clone(), time: h.time[idx], temperature: t, pressure: p, nodes, edges: list, n_edges_total: edges.total });
+                out.push(PathGraph {
+                    comp: self.name.clone(),
+                    element: el.to_string(),
+                    label: label.clone(),
+                    time: h.time[idx],
+                    temperature: t,
+                    pressure: p,
+                    nodes,
+                    edges: list,
+                    n_edges_total: edges.total,
+                });
             }
         }
         out
@@ -684,11 +776,8 @@ fn ignition_time(time: &[f64], temp: &[f64], t0: f64) -> (f64, f64) {
 
 /// Records the channels of the assembled model (the thermal network) at the current state.
 fn sample(b: &mut Built, data: &mut [Vec<f64>]) {
-    let Built { sim, channels, thermal, .. } = b;
-    let mut cache = EvalCache {
-        thermal: thermal.as_ref().map_or(&[], |t| t.out.as_slice()),
-        ..EvalCache::default()
-    };
+    let Built { sim, channels, domains, .. } = b;
+    let mut cache = domains.eval_cache(Default::default());
     for (i, ch) in channels.iter().enumerate() {
         data[i].push(assemble::eval_probe(sim, &mut cache, &ch.probe));
     }
@@ -725,7 +814,13 @@ fn snapshot_indices(time: &[f64], temp: &[f64], hrr: &[f64], t0: f64) -> Vec<(us
             add(i, "ignition");
         }
     }
-    if let Some((i, v)) = hrr.iter().copied().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)) {
+    if let Some((i, v)) = hrr
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    {
         if v > 0.0 {
             add(i, "peak heat release");
         }

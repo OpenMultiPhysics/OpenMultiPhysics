@@ -66,7 +66,14 @@ pub struct Item {
 }
 
 /// One criterion row of a check report.
-pub fn item(name: impl Into<String>, status: Status, value: Option<f64>, unit: &str, limit: impl Into<String>, note: impl Into<String>) -> Item {
+pub fn item(
+    name: impl Into<String>,
+    status: Status,
+    value: Option<f64>,
+    unit: &str,
+    limit: impl Into<String>,
+    note: impl Into<String>,
+) -> Item {
     Item { name: name.into(), status, value, unit: unit.into(), limit: limit.into(), note: note.into() }
 }
 
@@ -87,7 +94,16 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub fn new(id: &str, title: &str, standard: &str) -> CheckReport {
-        CheckReport { id: id.into(), title: title.into(), standard: standard.into(), status: Status::NotApplicable, summary: String::new(), items: vec![], assumptions: vec![], attachments: vec![] }
+        CheckReport {
+            id: id.into(),
+            title: title.into(),
+            standard: standard.into(),
+            status: Status::NotApplicable,
+            summary: String::new(),
+            items: vec![],
+            assumptions: vec![],
+            attachments: vec![],
+        }
     }
 
     /// Sets `status` from the items: any item outside its criterion makes the check outside, else any met criterion makes
@@ -133,7 +149,11 @@ impl CheckOpts {
 
     pub fn from_json(v: &Json) -> Result<CheckOpts, String> {
         let o = v.as_object().ok_or("the options file must be a JSON object")?;
-        Ok(CheckOpts(o.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect()))
+        Ok(CheckOpts(
+            o.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+                .collect(),
+        ))
     }
 }
 
@@ -194,7 +214,8 @@ pub fn register_check_set(id: &str, standard: &str, title: &str, run: CheckFn) -
 
 /// (id, standard, title) of every check set: the built-in ones, then the registered ones.
 pub fn check_sets() -> Vec<(String, String, String)> {
-    let mut v: Vec<(String, String, String)> = CHECKS.iter().map(|c| (c.0.to_string(), c.1.to_string(), c.2.to_string())).collect();
+    let mut v: Vec<(String, String, String)> =
+        CHECKS.iter().map(|c| (c.0.to_string(), c.1.to_string(), c.2.to_string())).collect();
     let r = registry().lock().unwrap_or_else(|e| e.into_inner());
     v.extend(r.iter().map(|c| (c.id.clone(), c.standard.clone(), c.title.clone())));
     v
@@ -209,10 +230,14 @@ pub fn run_check(id: &str, inp: &CheckInput) -> Result<CheckReport, String> {
         "en14825" => en14825(inp),
         "ieee1547" => ieee1547(inp),
         other => {
-            let run = registry().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.id == other).map(|c| c.run);
+            let run =
+                registry().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.id == other).map(|c| c.run);
             match run {
                 Some(f) => f(inp),
-                None => Err(format!("unknown check set '{other}' (known: {})", check_sets().iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", "))),
+                None => Err(format!(
+                    "unknown check set '{other}' (known: {})",
+                    check_sets().iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ")
+                )),
             }
         }
     }
@@ -232,7 +257,10 @@ pub fn cases<'a>(inp: &'a CheckInput) -> Result<Vec<&'a CaseResult>, String> {
 
 /// The samples of the channel `spec` ('Component|name') of a case.
 pub fn channel<'a>(r: &'a CaseResult, spec: &str) -> Result<&'a [f64], String> {
-    crate::cloud::summary::find_channel(r, spec).and_then(|i| r.data.get(i)).map(|d| d.as_slice()).ok_or_else(|| format!("case '{}' has no channel '{spec}' (use 'Component|name')", r.case_name))
+    crate::cloud::summary::find_channel(r, spec)
+        .and_then(|i| r.data.get(i))
+        .map(|d| d.as_slice())
+        .ok_or_else(|| format!("case '{}' has no channel '{spec}' (use 'Component|name')", r.case_name))
 }
 
 fn finite_max(d: &[f64]) -> f64 {
@@ -321,10 +349,31 @@ fn ul9540a(inp: &CheckInput) -> Result<CheckReport, String> {
     let mut any_tr = false;
     for r in cases(inp)? {
         let tag = format!("case {} '{}'", r.case, r.case_name);
-        let temps: Vec<(usize, &crate::run::ChannelMeta)> = r.channels.iter().enumerate().filter(|(i, c)| c.name.to_lowercase().contains("temperature") && matches!(c.unit.as_str(), "K" | "°C" | "degC" | "C") && r.data.get(*i).is_some_and(|d| !d.is_empty()) && c.comp.to_lowercase().contains(&pattern)).map(|(i, c)| (i, c)).collect();
-        let cells: Vec<_> = temps.iter().filter(|(_, c)| encl.as_ref().is_none_or(|e| !c.comp.to_lowercase().contains(e.as_str()))).collect();
+        let temps: Vec<(usize, &crate::run::ChannelMeta)> = r
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                c.name.to_lowercase().contains("temperature")
+                    && matches!(c.unit.as_str(), "K" | "°C" | "degC" | "C")
+                    && r.data.get(*i).is_some_and(|d| !d.is_empty())
+                    && c.comp.to_lowercase().contains(&pattern)
+            })
+            .map(|(i, c)| (i, c))
+            .collect();
+        let cells: Vec<_> = temps
+            .iter()
+            .filter(|(_, c)| encl.as_ref().is_none_or(|e| !c.comp.to_lowercase().contains(e.as_str())))
+            .collect();
         if cells.is_empty() {
-            rep.items.push(item(format!("{tag}: cell temperature channels"), Status::NotApplicable, None, "", "", "no 'temperature' channel matches cell_pattern: the model has no thermal cells to evaluate"));
+            rep.items.push(item(
+                format!("{tag}: cell temperature channels"),
+                Status::NotApplicable,
+                None,
+                "",
+                "",
+                "no 'temperature' channel matches cell_pattern: the model has no thermal cells to evaluate",
+            ));
             continue;
         }
         // (comp, peak °C, t_tr, in runaway)
@@ -337,40 +386,106 @@ fn ul9540a(inp: &CheckInput) -> Result<CheckReport, String> {
             let t_cross = first_crossing(&r.time, &dc, tr_t);
             let tr = peak >= tr_t && rate >= tr_rate;
             rows.push((c.comp.clone(), peak, if tr { t_cross } else { None }, tr));
-            rep.items.push(item(format!("{tag}: {} peak temperature", c.comp), Status::Info, Some(peak), "°C", format!("runaway if >= {tr_t} °C and >= {tr_rate} K/s"), format!("peak self-heating {rate:.3} K/s{}", if tr { ", in thermal runaway" } else { "" })));
+            rep.items.push(item(
+                format!("{tag}: {} peak temperature", c.comp),
+                Status::Info,
+                Some(peak),
+                "°C",
+                format!("runaway if >= {tr_t} °C and >= {tr_rate} K/s"),
+                format!("peak self-heating {rate:.3} K/s{}", if tr { ", in thermal runaway" } else { "" }),
+            ));
         }
         let in_tr: Vec<&(String, f64, Option<f64>, bool)> = rows.iter().filter(|x| x.3).collect();
         if in_tr.is_empty() {
-            rep.items.push(item(format!("{tag}: thermal runaway initiated"), Status::Info, None, "", "", "no cell reached runaway: the initiating event of the test did not trigger"));
+            rep.items.push(item(
+                format!("{tag}: thermal runaway initiated"),
+                Status::Info,
+                None,
+                "",
+                "",
+                "no cell reached runaway: the initiating event of the test did not trigger",
+            ));
         } else {
             any_tr = true;
             let init = match &initiator {
                 Some(s) => rows.iter().find(|x| x.0.to_lowercase().contains(s.as_str())).map(|x| x.0.clone()),
-                None => in_tr.iter().min_by(|a, b| a.2.unwrap_or(f64::INFINITY).total_cmp(&b.2.unwrap_or(f64::INFINITY))).map(|x| x.0.clone()),
+                None => in_tr
+                    .iter()
+                    .min_by(|a, b| a.2.unwrap_or(f64::INFINITY).total_cmp(&b.2.unwrap_or(f64::INFINITY)))
+                    .map(|x| x.0.clone()),
             };
             let init = init.ok_or("the initiator matches no cell")?;
             let t0 = rows.iter().find(|x| x.0 == init).and_then(|x| x.2);
             let prop: Vec<&&(String, f64, Option<f64>, bool)> = in_tr.iter().filter(|x| x.0 != init).collect();
-            let delays: Vec<String> = prop.iter().map(|x| format!("{} (+{:.1} s)", x.0, x.2.zip(t0).map(|(a, b)| a - b).unwrap_or(f64::NAN))).collect();
-            rep.items.push(item(format!("{tag}: cells propagating beyond the initiating cell '{init}'"), if prop.is_empty() { Status::Meets } else { Status::Outside }, Some(prop.len() as f64), "cells", "0", if prop.is_empty() { "the runaway stayed in the initiating cell".to_string() } else { format!("propagated to: {}", delays.join(", ")) }));
+            let delays: Vec<String> = prop
+                .iter()
+                .map(|x| format!("{} (+{:.1} s)", x.0, x.2.zip(t0).map(|(a, b)| a - b).unwrap_or(f64::NAN)))
+                .collect();
+            rep.items.push(item(
+                format!("{tag}: cells propagating beyond the initiating cell '{init}'"),
+                if prop.is_empty() { Status::Meets } else { Status::Outside },
+                Some(prop.len() as f64),
+                "cells",
+                "0",
+                if prop.is_empty() {
+                    "the runaway stayed in the initiating cell".to_string()
+                } else {
+                    format!("propagated to: {}", delays.join(", "))
+                },
+            ));
             if let Some(lim) = neighbour_lim {
                 let worst = rows.iter().filter(|x| x.0 != init).map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
-                rep.items.push(item(format!("{tag}: hottest non-initiating cell"), if worst <= lim { Status::Meets } else { Status::Outside }, Some(worst), "°C", format!("<= {lim} °C"), ""));
+                rep.items.push(item(
+                    format!("{tag}: hottest non-initiating cell"),
+                    if worst <= lim { Status::Meets } else { Status::Outside },
+                    Some(worst),
+                    "°C",
+                    format!("<= {lim} °C"),
+                    "",
+                ));
             }
         }
         if let (Some(p), Some(lim)) = (&encl, encl_lim) {
-            let hot = temps.iter().filter(|(_, c)| c.comp.to_lowercase().contains(p.as_str())).map(|(i, c)| finite_max(&r.data[*i].iter().map(|v| to_celsius(*v, &c.unit)).collect::<Vec<_>>())).fold(f64::NEG_INFINITY, f64::max);
-            rep.items.push(item(format!("{tag}: enclosure surface temperature"), if hot.is_finite() && hot <= lim { Status::Meets } else if hot.is_finite() { Status::Outside } else { Status::NotApplicable }, hot.is_finite().then_some(hot), "°C", format!("<= {lim} °C"), ""));
+            let hot = temps
+                .iter()
+                .filter(|(_, c)| c.comp.to_lowercase().contains(p.as_str()))
+                .map(|(i, c)| finite_max(&r.data[*i].iter().map(|v| to_celsius(*v, &c.unit)).collect::<Vec<_>>()))
+                .fold(f64::NEG_INFINITY, f64::max);
+            rep.items.push(item(
+                format!("{tag}: enclosure surface temperature"),
+                if hot.is_finite() && hot <= lim {
+                    Status::Meets
+                } else if hot.is_finite() {
+                    Status::Outside
+                } else {
+                    Status::NotApplicable
+                },
+                hot.is_finite().then_some(hot),
+                "°C",
+                format!("<= {lim} °C"),
+                "",
+            ));
         }
     }
-    rep.items.push(item("gas venting, flaming and explosion hazard", Status::Info, None, "", "", "not modelled: attach the unit-level test report (gas composition, LFL, flame ejection) as evidence"));
+    rep.items.push(item(
+        "gas venting, flaming and explosion hazard",
+        Status::Info,
+        None,
+        "",
+        "",
+        "not modelled: attach the unit-level test report (gas composition, LFL, flame ejection) as evidence",
+    ));
     rep.assumptions = vec![
         format!("thermal runaway: T >= {tr_t} °C and peak dT/dt >= {tr_rate} K/s (options tr_temp_c, tr_rate_k_s); runaway time = first crossing of {tr_t} °C"),
         "UL 9540A defines a test method, not limits: 'no propagation beyond the initiating cell' is the design criterion evaluated here".into(),
         "cells are the components with a 'temperature' channel (option cell_pattern filters by component name)".into(),
         "the simulation does not replace the physical test: cell abuse, venting and flame behaviour need test evidence".into(),
     ];
-    let msg = if any_tr { "thermal runaway propagation evaluated from the cell temperatures" } else { "no cell went into thermal runaway in the results" };
+    let msg = if any_tr {
+        "thermal runaway propagation evaluated from the cell temperatures"
+    } else {
+        "no cell went into thermal runaway in the results"
+    };
     Ok(rep.finish(msg))
 }
 
@@ -406,10 +521,20 @@ fn ipc2152(inp: &CheckInput) -> Result<CheckReport, String> {
     let dt_max = inp.opts.f64_or("dt_max_k", 10.0)?;
     let amb = inp.opts.f64_or("ambient_c", 25.0)?;
     let i_allow = ipc_ampacity(w, t_um, external, dt_max);
-    rep.items.push(item("allowed current at the temperature-rise limit", Status::Info, Some(i_allow), "A", format!("dT = {dt_max} K, {w} mm x {t_um:.1} µm, {}", if external { "external" } else { "internal" }), "IPC-2221 fit; IPC-2152 charts give higher currents for traces with planes or thick boards"));
+    rep.items.push(item(
+        "allowed current at the temperature-rise limit",
+        Status::Info,
+        Some(i_allow),
+        "A",
+        format!("dT = {dt_max} K, {w} mm x {t_um:.1} µm, {}", if external { "external" } else { "internal" }),
+        "IPC-2221 fit; IPC-2152 charts give higher currents for traces with planes or thick boards",
+    ));
     // (label, peak current, peak rise) per case
     let mut any = false;
-    if inp.opts.str("current_channel").is_some() || inp.opts.str("current_a").is_some() || inp.opts.str("temp_channel").is_some() {
+    if inp.opts.str("current_channel").is_some()
+        || inp.opts.str("current_a").is_some()
+        || inp.opts.str("temp_channel").is_some()
+    {
         for r in cases(inp)? {
             let tag = format!("case {} '{}'", r.case, r.case_name);
             let i_pk = match (inp.opts.str("current_channel"), inp.opts.f64("current_a")?) {
@@ -423,7 +548,14 @@ fn ipc2152(inp: &CheckInput) -> Result<CheckReport, String> {
             if let Some(i) = i_pk {
                 any = true;
                 let rise = ipc_rise(w, t_um, external, i);
-                rep.items.push(item(format!("{tag}: predicted rise at the peak current {i:.3} A"), if rise <= dt_max { Status::Meets } else { Status::Outside }, Some(rise), "K", format!("<= {dt_max} K"), "from the IPC-2221 fit"));
+                rep.items.push(item(
+                    format!("{tag}: predicted rise at the peak current {i:.3} A"),
+                    if rise <= dt_max { Status::Meets } else { Status::Outside },
+                    Some(rise),
+                    "K",
+                    format!("<= {dt_max} K"),
+                    "from the IPC-2221 fit",
+                ));
             }
             if let Some(tc) = inp.opts.str("temp_channel") {
                 any = true;
@@ -431,7 +563,14 @@ fn ipc2152(inp: &CheckInput) -> Result<CheckReport, String> {
                 let unit = r.channels[idx].unit.clone();
                 let peak = to_celsius(finite_max(&r.data[idx]), &unit);
                 let rise = peak - amb;
-                rep.items.push(item(format!("{tag}: simulated temperature rise ('{tc}')"), if rise <= dt_max { Status::Meets } else { Status::Outside }, Some(rise), "K", format!("<= {dt_max} K above {amb} °C ambient"), ""));
+                rep.items.push(item(
+                    format!("{tag}: simulated temperature rise ('{tc}')"),
+                    if rise <= dt_max { Status::Meets } else { Status::Outside },
+                    Some(rise),
+                    "K",
+                    format!("<= {dt_max} K above {amb} °C ambient"),
+                    "",
+                ));
             }
         }
     }
@@ -440,7 +579,11 @@ fn ipc2152(inp: &CheckInput) -> Result<CheckReport, String> {
         "the current is the peak of the current channel (or the fixed current_a); the thermal limit is the allowed rise dt_max_k above ambient".into(),
         "copper thickness: 1 oz = 34.8 µm".into(),
     ];
-    let msg = if any { "trace heating evaluated against the temperature-rise limit" } else { "ampacity table only: give current_channel / current_a / temp_channel to evaluate a model" };
+    let msg = if any {
+        "trace heating evaluated against the temperature-rise limit"
+    } else {
+        "ampacity table only: give current_channel / current_a / temp_channel to evaluate a model"
+    };
     Ok(rep.finish(msg))
 }
 
@@ -450,8 +593,32 @@ fn ipc2152(inp: &CheckInput) -> Result<CheckReport, String> {
 /// hours per season), total 4910 h: Commission Regulation (EU) No 813/2013, Annex III, Table 5 (bins 21 to 46; the bins
 /// below -10 °C have no hours). Public EU legal text. Other climates and bin sets: `bins_file`.
 pub const BINS_AVERAGE: [(f64, f64); 26] = [
-    (-10.0, 1.0), (-9.0, 25.0), (-8.0, 23.0), (-7.0, 24.0), (-6.0, 27.0), (-5.0, 68.0), (-4.0, 91.0), (-3.0, 89.0), (-2.0, 165.0), (-1.0, 173.0), (0.0, 240.0), (1.0, 280.0), (2.0, 320.0),
-    (3.0, 357.0), (4.0, 356.0), (5.0, 303.0), (6.0, 330.0), (7.0, 326.0), (8.0, 348.0), (9.0, 335.0), (10.0, 315.0), (11.0, 215.0), (12.0, 169.0), (13.0, 151.0), (14.0, 105.0), (15.0, 74.0),
+    (-10.0, 1.0),
+    (-9.0, 25.0),
+    (-8.0, 23.0),
+    (-7.0, 24.0),
+    (-6.0, 27.0),
+    (-5.0, 68.0),
+    (-4.0, 91.0),
+    (-3.0, 89.0),
+    (-2.0, 165.0),
+    (-1.0, 173.0),
+    (0.0, 240.0),
+    (1.0, 280.0),
+    (2.0, 320.0),
+    (3.0, 357.0),
+    (4.0, 356.0),
+    (5.0, 303.0),
+    (6.0, 330.0),
+    (7.0, 326.0),
+    (8.0, 348.0),
+    (9.0, 335.0),
+    (10.0, 315.0),
+    (11.0, 215.0),
+    (12.0, 169.0),
+    (13.0, 151.0),
+    (14.0, 105.0),
+    (15.0, 74.0),
 ];
 
 /// Result of the bin method.
@@ -499,16 +666,27 @@ fn en14825(inp: &CheckInput) -> Result<CheckReport, String> {
     let pdh = inp.opts.f64("pdesignh_kw")?.ok_or("en14825 needs pdesignh_kw (design heating load in kW)")?;
     let tdh = inp.opts.f64_or("tdesignh_c", -10.0)?;
     let cd = inp.opts.f64_or("cd", 0.0)?;
-    let pname = inp.opts.str("t_out_param").ok_or("en14825 needs t_out_param (the case parameter with the outdoor temperature)")?;
+    let pname = inp
+        .opts
+        .str("t_out_param")
+        .ok_or("en14825 needs t_out_param (the case parameter with the outdoor temperature)")?;
     let cop_ch = inp.opts.str("cop_channel").ok_or("en14825 needs cop_channel ('Component|name' of the COP result)")?;
     let bins: Vec<(f64, f64)> = match inp.opts.str("bins_file") {
         Some(f) => {
-            let v: Vec<Vec<f64>> = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
+            let v: Vec<Vec<f64>> = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?)
+                .map_err(|e| format!("{f}: {e}"))?;
             v.iter().filter(|b| b.len() == 2).map(|b| (b[0], b[1])).collect()
         }
         None => BINS_AVERAGE.to_vec(),
     };
-    let unit = inp.project.cases.params.iter().find(|p| p.name == pname).map(|p| p.unit.clone()).ok_or_else(|| format!("the model has no case parameter '{pname}'"))?;
+    let unit = inp
+        .project
+        .cases
+        .params
+        .iter()
+        .find(|p| p.name == pname)
+        .map(|p| p.unit.clone())
+        .ok_or_else(|| format!("the model has no case parameter '{pname}'"))?;
     let kelvin = unit.trim() == "K";
     let mut samples: Vec<(f64, f64, f64)> = vec![];
     for r in inp.results.iter().filter(|r| r.error.is_none()) {
@@ -525,20 +703,57 @@ fn en14825(inp: &CheckInput) -> Result<CheckReport, String> {
     }
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
     if samples.len() < 2 {
-        return Err(format!("en14825 needs at least two cases with a COP (found {}): sweep the outdoor temperature with the case parameter '{pname}'", samples.len()));
+        return Err(format!(
+            "en14825 needs at least two cases with a COP (found {}): sweep the outdoor temperature with the case parameter '{pname}'",
+            samples.len()
+        ));
     }
     let r = scop_on(&bins, pdh, tdh, &samples, cd);
     let t_lo = samples[0].0;
     let t_hi = samples[samples.len() - 1].0;
-    rep.items.push(item("SCOP_on (net, active mode)", match inp.opts.f64("min_scop")? { Some(m) if r.scop_on >= m => Status::Meets, Some(_) => Status::Outside, None => Status::Info }, Some(r.scop_on), "-", inp.opts.f64("min_scop")?.map(|m| format!(">= {m}")).unwrap_or_default(), format!("heat {:.0} kWh, electricity {:.0} kWh", r.q_h_kwh, r.q_e_kwh)));
+    rep.items.push(item(
+        "SCOP_on (net, active mode)",
+        match inp.opts.f64("min_scop")? {
+            Some(m) if r.scop_on >= m => Status::Meets,
+            Some(_) => Status::Outside,
+            None => Status::Info,
+        },
+        Some(r.scop_on),
+        "-",
+        inp.opts.f64("min_scop")?.map(|m| format!(">= {m}")).unwrap_or_default(),
+        format!("heat {:.0} kWh, electricity {:.0} kWh", r.q_h_kwh, r.q_e_kwh),
+    ));
     // full SCOP with the other modes
-    let aux = |p: &str, h: &str| -> Result<f64, String> { Ok(inp.opts.f64_or(p, 0.0)? * inp.opts.f64_or(h, 0.0)? / 1000.0) };
+    let aux =
+        |p: &str, h: &str| -> Result<f64, String> { Ok(inp.opts.f64_or(p, 0.0)? * inp.opts.f64_or(h, 0.0)? / 1000.0) };
     let e_aux = aux("p_off_w", "h_off")? + aux("p_sb_w", "h_sb")? + aux("p_to_w", "h_to")? + aux("p_ck_w", "h_ck")?;
     if e_aux > 0.0 {
         let scop = r.q_h_kwh / (r.q_e_kwh + e_aux);
-        rep.items.push(item("SCOP (with off, standby, thermostat-off and crankcase heater energy)", match inp.opts.f64("min_scop")? { Some(m) if scop >= m => Status::Meets, Some(_) => Status::Outside, None => Status::Info }, Some(scop), "-", "", format!("auxiliary {e_aux:.1} kWh")));
+        rep.items.push(item(
+            "SCOP (with off, standby, thermostat-off and crankcase heater energy)",
+            match inp.opts.f64("min_scop")? {
+                Some(m) if scop >= m => Status::Meets,
+                Some(_) => Status::Outside,
+                None => Status::Info,
+            },
+            Some(scop),
+            "-",
+            "",
+            format!("auxiliary {e_aux:.1} kWh"),
+        ));
     }
-    rep.items.push(item("outdoor temperature range of the sweep", if t_lo <= bins[0].0 + 0.5 && t_hi >= bins[bins.len() - 1].0 - 0.5 { Status::Info } else { Status::Info }, Some(t_hi - t_lo), "K", format!("{t_lo:.1} to {t_hi:.1} °C"), if t_lo > bins[0].0 || t_hi < bins[bins.len() - 1].0 { "the bins outside the swept range use the nearest simulated point (constant extrapolation)" } else { "covers all bins" }));
+    rep.items.push(item(
+        "outdoor temperature range of the sweep",
+        if t_lo <= bins[0].0 + 0.5 && t_hi >= bins[bins.len() - 1].0 - 0.5 { Status::Info } else { Status::Info },
+        Some(t_hi - t_lo),
+        "K",
+        format!("{t_lo:.1} to {t_hi:.1} °C"),
+        if t_lo > bins[0].0 || t_hi < bins[bins.len() - 1].0 {
+            "the bins outside the swept range use the nearest simulated point (constant extrapolation)"
+        } else {
+            "covers all bins"
+        },
+    ));
     let mut csv = String::from("Tj_C,hours,load_kW,capacity_kW,COP_part_load,backup_kW\n");
     for b in &r.bins {
         csv.push_str(&format!("{},{},{:.4},{:.4},{:.4},{:.4}\n", b.0, b.1, b.2, b.3, b.4, b.5));
@@ -587,7 +802,13 @@ fn inf_t() -> f64 {
 
 /// Evaluates a signal against ride-through `regions`: returns (violations, seconds spent outside the continuous
 /// region, cumulative seconds per region). `ceased[i]` tells that the unit has stopped injecting at sample `i`.
-pub fn ride_through(t: &[f64], x: &[f64], ceased: &[bool], regions: &[RtRegion], restore_s: f64) -> (Vec<String>, f64, Vec<f64>) {
+pub fn ride_through(
+    t: &[f64],
+    x: &[f64],
+    ceased: &[bool],
+    regions: &[RtRegion],
+    restore_s: f64,
+) -> (Vec<String>, f64, Vec<f64>) {
     let mut acc = vec![0.0; regions.len()];
     let mut viol: Vec<String> = vec![];
     let mut flagged = vec![false; regions.len()];
@@ -633,7 +854,8 @@ pub fn ride_through(t: &[f64], x: &[f64], ceased: &[bool], regions: &[RtRegion],
 fn ieee1547(inp: &CheckInput) -> Result<CheckReport, String> {
     let mut rep = CheckReport::new("ieee1547", "Voltage and frequency ride-through", "IEEE Std 1547-2018");
     let f = inp.opts.str("envelope").ok_or("ieee1547 needs envelope=<file.json>: the ride-through regions are not built in, supply those of your grid code or interconnection category as {\"voltage\": [{\"lo\": .., \"hi\": .., \"t_s\": .., \"mode\": \"continuous|mandatory|momentary|trip\"}, ...], \"frequency\": [...]} (voltage in p.u., frequency as deviation from nominal in Hz)")?;
-    let env: Json = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?;
+    let env: Json = serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?)
+        .map_err(|e| format!("{f}: {e}"))?;
     let regions = |key: &str| -> Result<Vec<RtRegion>, String> {
         match env.get(key) {
             Some(a) => serde_json::from_value(a.clone()).map_err(|e| format!("envelope {key}: {e}")),
@@ -669,9 +891,28 @@ fn ieee1547(inp: &CheckInput) -> Result<CheckReport, String> {
             let (viol, outside, acc) = ride_through(&res.time, &x, &ceased, regions, restore);
             let (mn, mx) = (finite_min(&x), finite_max(&x));
             rep.items.push(item(format!("{tag}: {label} range"), Status::Info, Some(mx - mn), unit, "", format!("{mn:.4} .. {mx:.4} {unit}; {outside:.3} s outside the continuous region; cumulative time per region: {}", regions.iter().zip(&acc).filter(|(_, a)| **a > 0.0).map(|(g, a)| format!("({}, {}]: {a:.3} s", g.lo, g.hi)).collect::<Vec<_>>().join(", "))));
-            let st = if outside <= 0.0 { Status::Info } else if viol.is_empty() { Status::Meets } else { Status::Outside };
-            let note = if outside <= 0.0 { "the signal never left the continuous region: the test does not exercise ride-through".to_string() } else if viol.is_empty() { "stayed connected and injecting wherever ride-through is required".to_string() } else { viol.join("; ") };
-            rep.items.push(item(format!("{tag}: {label} ride-through"), st, Some(viol.len() as f64), "violations", "0", note));
+            let st = if outside <= 0.0 {
+                Status::Info
+            } else if viol.is_empty() {
+                Status::Meets
+            } else {
+                Status::Outside
+            };
+            let note = if outside <= 0.0 {
+                "the signal never left the continuous region: the test does not exercise ride-through".to_string()
+            } else if viol.is_empty() {
+                "stayed connected and injecting wherever ride-through is required".to_string()
+            } else {
+                viol.join("; ")
+            };
+            rep.items.push(item(
+                format!("{tag}: {label} ride-through"),
+                st,
+                Some(viol.len() as f64),
+                "violations",
+                "0",
+                note,
+            ));
         };
         if let Some(c) = inp.opts.str("voltage_channel") {
             let v = channel(res, c)?;
@@ -682,7 +923,11 @@ fn ieee1547(inp: &CheckInput) -> Result<CheckReport, String> {
                     v[..n0].iter().sum::<f64>() / n0 as f64
                 }
             };
-            let pu: Vec<f64> = if inp.opts.f64("v_base")?.is_some() || base.abs() > 5.0 { v.iter().map(|x| x / base).collect() } else { v.to_vec() };
+            let pu: Vec<f64> = if inp.opts.f64("v_base")?.is_some() || base.abs() > 5.0 {
+                v.iter().map(|x| x / base).collect()
+            } else {
+                v.to_vec()
+            };
             do_signal("voltage", pu, &vr, "p.u.");
         }
         if let Some(c) = inp.opts.str("frequency_channel") {
@@ -696,7 +941,9 @@ fn ieee1547(inp: &CheckInput) -> Result<CheckReport, String> {
         "momentary cessation is allowed in its regions provided output is restored within restore_s of the signal returning to the continuous region".into(),
         "cessation: |power or current| below trip_frac of its pre-event value (first 5 % of the samples), or the connected channel < 0.5".into(),
     ];
-    Ok(rep.finish("ride-through of the voltage / frequency waveform of the results evaluated against the supplied regions"))
+    Ok(rep.finish(
+        "ride-through of the voltage / frequency waveform of the results evaluated against the supplied regions",
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------- basic
@@ -706,18 +953,63 @@ fn ieee1547(inp: &CheckInput) -> Result<CheckReport, String> {
 /// model to show determinism (option `repro_tol`, default 1e-9, relative to the channel's peak magnitude) and the SHA-256
 /// of the evidence files the user attached. There is no external standard behind it: it documents what was run.
 fn basic(inp: &CheckInput) -> Result<CheckReport, String> {
-    let mut rep = CheckReport::new("basic", "Tool identification, physics audit and reproducibility of the run", "OpenMultiPhysics");
+    let mut rep = CheckReport::new(
+        "basic",
+        "Tool identification, physics audit and reproducibility of the run",
+        "OpenMultiPhysics",
+    );
     // identification
     let versions = crate::versions::lines().join("\n");
     let exe = std::env::current_exe().ok();
     let exe_hash = exe.as_ref().and_then(|p| crate::hash::sha256_file(p).ok());
-    rep.items.push(item("tool identification", Status::Info, None, "", "", format!("OpenMultiPhysics {} on {}-{}; executable SHA-256 {}", crate::VERSION, std::env::consts::OS, std::env::consts::ARCH, exe_hash.clone().unwrap_or_else(|| "n/a".into()))));
-    rep.attachments.push(("tool_identification.txt".into(), format!("{versions}\nos: {}\narch: {}\nexecutable: {}\nexecutable sha256: {}\n", std::env::consts::OS, std::env::consts::ARCH, exe.map(|p| p.display().to_string()).unwrap_or_default(), exe_hash.unwrap_or_default()).into_bytes()));
+    rep.items.push(item(
+        "tool identification",
+        Status::Info,
+        None,
+        "",
+        "",
+        format!(
+            "OpenMultiPhysics {} on {}-{}; executable SHA-256 {}",
+            crate::VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            exe_hash.clone().unwrap_or_else(|| "n/a".into())
+        ),
+    ));
+    rep.attachments.push((
+        "tool_identification.txt".into(),
+        format!(
+            "{versions}\nos: {}\narch: {}\nexecutable: {}\nexecutable sha256: {}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            exe.map(|p| p.display().to_string()).unwrap_or_default(),
+            exe_hash.unwrap_or_default()
+        )
+        .into_bytes(),
+    ));
     // physics audit
     for r in inp.results {
         match &r.audit {
-            Some(a) => rep.items.push(item(format!("case {} '{}': physics audit (conservation, bounds, integrity)", r.case, r.case_name), match a.status.label() { "PASS" => Status::Meets, "WARN" => Status::Info, _ => Status::Outside }, None, "", "", a.summary.clone())),
-            None => rep.items.push(item(format!("case {} '{}': physics audit", r.case, r.case_name), if r.error.is_some() { Status::Outside } else { Status::Info }, None, "", "", r.error.clone().unwrap_or_else(|| "no audit in the results".into()))),
+            Some(a) => rep.items.push(item(
+                format!("case {} '{}': physics audit (conservation, bounds, integrity)", r.case, r.case_name),
+                match a.status.label() {
+                    "PASS" => Status::Meets,
+                    "WARN" => Status::Info,
+                    _ => Status::Outside,
+                },
+                None,
+                "",
+                "",
+                a.summary.clone(),
+            )),
+            None => rep.items.push(item(
+                format!("case {} '{}': physics audit", r.case, r.case_name),
+                if r.error.is_some() { Status::Outside } else { Status::Info },
+                None,
+                "",
+                "",
+                r.error.clone().unwrap_or_else(|| "no audit in the results".into()),
+            )),
         }
     }
     // reproducibility
@@ -731,7 +1023,8 @@ fn basic(inp: &CheckInput) -> Result<CheckReport, String> {
                 break;
             }
             for (da, db) in a.data.iter().zip(&b.data) {
-                let scale = da.iter().chain(db).filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs())).max(1e-300);
+                let scale =
+                    da.iter().chain(db).filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs())).max(1e-300);
                 for (x, y) in da.iter().zip(db) {
                     if x.is_finite() && y.is_finite() {
                         worst = worst.max((x - y).abs() / scale);
@@ -742,9 +1035,23 @@ fn basic(inp: &CheckInput) -> Result<CheckReport, String> {
             }
         }
         let tol = inp.opts.f64_or("repro_tol", 1e-9)?;
-        rep.items.push(item("reproducibility: repeat run of the same model", if same_shape && worst <= tol { Status::Meets } else { Status::Outside }, Some(worst), "relative", format!("<= {tol:e}"), "largest channel difference between two runs, relative to the channel's peak magnitude"));
+        rep.items.push(item(
+            "reproducibility: repeat run of the same model",
+            if same_shape && worst <= tol { Status::Meets } else { Status::Outside },
+            Some(worst),
+            "relative",
+            format!("<= {tol:e}"),
+            "largest channel difference between two runs, relative to the channel's peak magnitude",
+        ));
     } else {
-        rep.items.push(item("reproducibility: repeat run of the same model", Status::NotApplicable, None, "", "", "results came from a file: run without --no-run to repeat the model"));
+        rep.items.push(item(
+            "reproducibility: repeat run of the same model",
+            Status::NotApplicable,
+            None,
+            "",
+            "",
+            "results came from a file: run without --no-run to repeat the model",
+        ));
     }
     // user evidence
     for (name, sha) in inp.evidence {

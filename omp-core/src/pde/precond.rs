@@ -45,14 +45,13 @@ impl<T: Scalar> Preconditioner<T> for Jacobi<T> {
                 *zi = *ri * *di;
             }
         } else {
-            z.par_chunks_mut(VEC_CHUNK)
-                .zip(r.par_chunks(VEC_CHUNK))
-                .zip(self.inv_diag.par_chunks(VEC_CHUNK))
-                .for_each(|((zc, rc), dc)| {
+            z.par_chunks_mut(VEC_CHUNK).zip(r.par_chunks(VEC_CHUNK)).zip(self.inv_diag.par_chunks(VEC_CHUNK)).for_each(
+                |((zc, rc), dc)| {
                     for ((zi, ri), di) in zc.iter_mut().zip(rc).zip(dc) {
                         *zi = *ri * *di;
                     }
-                });
+                },
+            );
         }
     }
     fn name(&self) -> String {
@@ -250,16 +249,17 @@ fn symbolic_iluk<T: Scalar>(a: &CsrMatrix<T>, fill: usize) -> (Vec<usize>, Vec<u
         let (ac, _) = a.row(i);
         let mut head = END;
         let mut tail = END;
-        let push_back = |j: usize, lev_w: &mut Vec<usize>, next: &mut Vec<usize>, head: &mut usize, tail: &mut usize| {
-            lev_w[j] = 0;
-            next[j] = END;
-            if *tail == END {
-                *head = j;
-            } else {
-                next[*tail] = j;
-            }
-            *tail = j;
-        };
+        let push_back =
+            |j: usize, lev_w: &mut Vec<usize>, next: &mut Vec<usize>, head: &mut usize, tail: &mut usize| {
+                lev_w[j] = 0;
+                next[j] = END;
+                if *tail == END {
+                    *head = j;
+                } else {
+                    next[*tail] = j;
+                }
+                *tail = j;
+            };
         let mut diag_done = false;
         for &j in ac {
             if !diag_done && j > i {

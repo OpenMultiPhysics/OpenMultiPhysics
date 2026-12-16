@@ -300,7 +300,10 @@ impl UserFriction {
         for re in PROBE_RE {
             let f = hook.f(re, rr).map_err(|e| e.to_string())?;
             if f <= 0.0 {
-                return Err(format!("user code '{}' returned the friction factor {f} at Re = {re:.0e}: omp_friction must return f > 0", spec.trim()));
+                return Err(format!(
+                    "user code '{}' returned the friction factor {f} at Re = {re:.0e}: omp_friction must return f > 0",
+                    spec.trim()
+                ));
             }
         }
         Ok(UserFriction { hook, err })
@@ -314,7 +317,10 @@ impl UserFriction {
         match self.hook.f(re.max(1e-9), rr) {
             Ok(f) if f > 0.0 => f,
             Ok(f) => {
-                record(&self.err, format!("user code friction factor {f} at Re = {re:.4e}: omp_friction must return f > 0"));
+                record(
+                    &self.err,
+                    format!("user code friction factor {f} at Re = {re:.4e}: omp_friction must return f > 0"),
+                );
                 darcy(Corr::Colebrook, re, rr)
             }
             Err(e) => {
@@ -356,7 +362,10 @@ impl UserHtc {
             for pr in [1.0, 7.0] {
                 let h = hook.h(re, pr, 0.6, d, l_over_d, 1.0).map_err(|e| e.to_string())?;
                 if h < 0.0 {
-                    return Err(format!("user code '{}' returned the heat transfer coefficient {h} at Re = {re:.0e}, Pr = {pr}: omp_htc must return h >= 0", spec.trim()));
+                    return Err(format!(
+                        "user code '{}' returned the heat transfer coefficient {h} at Re = {re:.0e}, Pr = {pr}: omp_htc must return h >= 0",
+                        spec.trim()
+                    ));
                 }
             }
         }
@@ -374,7 +383,10 @@ impl UserHtc {
         match self.hook.h(re.max(1e-9), pr, k, d, l_over_d, mu_ratio) {
             Ok(h) if h >= 0.0 => h,
             Ok(h) => {
-                record(&self.err, format!("user code heat transfer coefficient {h} at Re = {re:.4e}: omp_htc must return h >= 0"));
+                record(
+                    &self.err,
+                    format!("user code heat transfer coefficient {h} at Re = {re:.4e}: omp_htc must return h >= 0"),
+                );
                 builtin
             }
             Err(e) => {

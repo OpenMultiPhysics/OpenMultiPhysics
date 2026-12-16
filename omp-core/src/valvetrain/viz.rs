@@ -319,7 +319,6 @@ impl Viz {
     }
 
     /// A follower element standing on `z0` at x, `h` high.
-    #[allow(clippy::too_many_arguments)]
     fn part(&self, d: &mut Draw, o: [f64; 3], p: &Part, x: f64, z0: f64, h: f64, u: f64) {
         let w = |x: f64, z: f64| [o[0] + x, o[1], o[2] + z];
         match p.kind {
@@ -495,7 +494,8 @@ impl Viz {
             d.lines.push((Tone::Edge, edge));
             d.tubes.push((Tone::Shaft, w(x_col, -half - u, z_c), w(x_col, half + u, z_c), 0.28 * r_b));
             // marker of the nose on the front face
-            let i_max = cam.lift.iter().enumerate().fold((0, f32::MIN), |b, (i, &h)| if h > b.1 { (i, h) } else { b }).0;
+            let i_max =
+                cam.lift.iter().enumerate().fold((0, f32::MIN), |b, (i, &h)| if h > b.1 { (i, h) } else { b }).0;
             if let Some(q) = outline.get(i_max) {
                 let tip = rot(*q);
                 d.lines.push((Tone::Mark, vec![w(x_col, half + 6e-4, z_c), w(tip[0], half + 6e-4, tip[1])]));
@@ -518,7 +518,8 @@ impl Viz {
         let mut hi = [f64::NEG_INFINITY; 3];
         let n = self.n_values.max(N_BASE);
         let rest = vec![0.0; n];
-        let full: Vec<f64> = (0..n).map(|k| stroke.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).max(0.0)).collect();
+        let full: Vec<f64> =
+            (0..n).map(|k| stroke.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0).max(0.0)).collect();
         for vals in [rest, full] {
             for i in 0..24 {
                 let a = 15.0 * i as f64;
@@ -554,7 +555,18 @@ mod tests {
 
     fn viz(cam: Option<CamViz>, parts: Vec<Part>) -> Viz {
         let n_values = N_BASE + parts.iter().filter(|p| p.lift.is_some()).count();
-        Viz { slot: 0, n_values, origin: [0.0; 3], quat: identity_quat(), head_d: 0.036, springs: 1, cam, parts, lo: [0.0; 3], hi: [0.0; 3] }
+        Viz {
+            slot: 0,
+            n_values,
+            origin: [0.0; 3],
+            quat: identity_quat(),
+            head_d: 0.036,
+            springs: 1,
+            cam,
+            parts,
+            lo: [0.0; 3],
+            hi: [0.0; 3],
+        }
     }
 
     fn tappet(k: usize) -> Part {
@@ -593,7 +605,10 @@ mod tests {
             let psi = -PI / 2.0 - TAU * i as f64 / n as f64;
             let p = 0.016 + cam.lift[i] as f64;
             for q in &o {
-                assert!(q[0] * psi.cos() + q[1] * psi.sin() <= p + 1e-6, "point {q:?} beyond the face line of sample {i}");
+                assert!(
+                    q[0] * psi.cos() + q[1] * psi.sin() <= p + 1e-6,
+                    "point {q:?} beyond the face line of sample {i}"
+                );
             }
             // and the contact point of the sample lies on its line
             let q = o[i];
@@ -611,8 +626,12 @@ mod tests {
             let psi = -PI / 2.0 - TAU * i as f64 / n as f64;
             let big = 0.016 + r + cam.lift[i] as f64;
             let c = [big * psi.cos(), big * psi.sin()];
-            let dmin = o.iter().map(|q| ((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
-            assert!((dmin - r).abs() < 2e-5, "sample {i}: closest cam point {dmin} m from the roller centre vs r = {r}");
+            let dmin =
+                o.iter().map(|q| ((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+            assert!(
+                (dmin - r).abs() < 2e-5,
+                "sample {i}: closest cam point {dmin} m from the roller centre vs r = {r}"
+            );
         }
     }
 
@@ -639,7 +658,13 @@ mod tests {
         let open = v.draw(&[0.0, 0.0, 7.0, 0.0]);
         assert!((stem_top(&rest) - stem_top(&open) - 0.007).abs() < 1e-12, "stem moves down by the lift");
         assert!((spring_z_span(&rest) - spring_z_span(&open) - 0.007).abs() < 1e-12, "spring compresses by the lift");
-        let head = |d: &Draw| d.tris.iter().filter(|t| t.0 == Tone::Valve).flat_map(|t| t.1.iter().map(|p| p[2])).fold(f64::INFINITY, f64::min);
+        let head = |d: &Draw| {
+            d.tris
+                .iter()
+                .filter(|t| t.0 == Tone::Valve)
+                .flat_map(|t| t.1.iter().map(|p| p[2]))
+                .fold(f64::INFINITY, f64::min)
+        };
         assert!((head(&rest) - head(&open) - 0.007).abs() < 1e-12, "head moves down by the lift");
         // the head face is on the seat plane at rest
         assert!(head(&rest).abs() < 1e-12);
@@ -650,7 +675,13 @@ mod tests {
         let mut cam = lobe_cam(Face::Roller, 0.016, 0.009, 180.0);
         cam.face_r = 0.009;
         let v = viz(Some(cam), vec![tappet(3)]);
-        let roller_z = |d: &Draw| d.tubes.iter().find(|t| t.0 == Tone::Follower && (t.1[1] - t.2[1]).abs() > 1e-6 && t.1[1] < 0.0).map(|t| t.1[2]).expect("roller");
+        let roller_z = |d: &Draw| {
+            d.tubes
+                .iter()
+                .find(|t| t.0 == Tone::Follower && (t.1[1] - t.2[1]).abs() > 1e-6 && t.1[1] < 0.0)
+                .map(|t| t.1[2])
+                .expect("roller")
+        };
         let (a, b) = (v.draw(&[0.0, 0.0, 0.0, 0.0]), v.draw(&[0.0, 4.0, 0.0, 4.0]));
         assert!((roller_z(&a) - roller_z(&b) - 0.004).abs() < 1e-12, "roller follows the tappet lift");
     }
@@ -717,7 +748,11 @@ mod tests {
             let want = [a[0] / l, a[1] / l, a[2] / l];
             for roll in [0.0, 37.0] {
                 let q = placement_quat(a, roll);
-                assert!(near(qrot(q, [0.0, 0.0, 1.0]), want), "axis {a:?} roll {roll}: z -> {:?}", qrot(q, [0.0, 0.0, 1.0]));
+                assert!(
+                    near(qrot(q, [0.0, 0.0, 1.0]), want),
+                    "axis {a:?} roll {roll}: z -> {:?}",
+                    qrot(q, [0.0, 0.0, 1.0])
+                );
             }
         }
         // a roll of 90 deg about +z turns y to -x
@@ -729,12 +764,17 @@ mod tests {
         let mut v = viz(Some(lobe_cam(Face::Flat, 0.016, 0.006, 180.0)), vec![tappet(3)]);
         let vals = [30.0, 2.0, 3.0, 2.0];
         let base = v.draw(&vals);
-        assert!(near(tube_dir(&base, Tone::Valve), [0.0, 0.0, 1.0]) && near(tube_dir(&base, Tone::Shaft), [0.0, 1.0, 0.0]));
+        assert!(
+            near(tube_dir(&base, Tone::Valve), [0.0, 0.0, 1.0]) && near(tube_dir(&base, Tone::Shaft), [0.0, 1.0, 0.0])
+        );
         v.origin = [1.0, 2.0, 3.0];
         let moved = v.draw(&vals);
         for (a, b) in base.tris.iter().zip(&moved.tris) {
             for k in 0..3 {
-                assert!(near([b.1[k][0] - 1.0, b.1[k][1] - 2.0, b.1[k][2] - 3.0], a.1[k]), "triangle point not shifted by the origin");
+                assert!(
+                    near([b.1[k][0] - 1.0, b.1[k][1] - 2.0, b.1[k][2] - 3.0], a.1[k]),
+                    "triangle point not shifted by the origin"
+                );
             }
         }
         // stem along +x
@@ -744,7 +784,11 @@ mod tests {
         // roll 90 deg about the stem axis (+z) swings the camshaft from y to -x; the seat ring stays centred on the origin
         v.quat = placement_quat([0.0, 0.0, 1.0], 90.0);
         let d = v.draw(&vals);
-        assert!(near(tube_dir(&d, Tone::Shaft), [-1.0, 0.0, 0.0]), "camshaft direction {:?}", tube_dir(&d, Tone::Shaft));
+        assert!(
+            near(tube_dir(&d, Tone::Shaft), [-1.0, 0.0, 0.0]),
+            "camshaft direction {:?}",
+            tube_dir(&d, Tone::Shaft)
+        );
         let seat = &d.lines.iter().find(|l| l.0 == Tone::Fixed).unwrap().1;
         let mid = |k: usize| {
             let (lo, hi) = seat.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p[k]), a.1.max(p[k])));
@@ -766,7 +810,14 @@ mod tests {
                 let d = v.draw(&vals);
                 let (lo, hi) = d.bounds();
                 for k in 0..3 {
-                    assert!(lo[k] >= v.lo[k] - 1e-9 && hi[k] <= v.hi[k] + 1e-9, "angle {angle}, {vals:?}: axis {k} {} .. {} outside {} .. {}", lo[k], hi[k], v.lo[k], v.hi[k]);
+                    assert!(
+                        lo[k] >= v.lo[k] - 1e-9 && hi[k] <= v.hi[k] + 1e-9,
+                        "angle {angle}, {vals:?}: axis {k} {} .. {} outside {} .. {}",
+                        lo[k],
+                        hi[k],
+                        v.lo[k],
+                        v.hi[k]
+                    );
                 }
             }
         }

@@ -54,11 +54,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -158,20 +154,8 @@ impl WeldMaterial {
             t_boil: 3134.0,
             latent_heat_j_kg: 2.70e5,
             emissivity: 0.75,
-            k_table: vec![
-                (293.15, 50.0),
-                (673.15, 42.0),
-                (1073.15, 28.0),
-                (1473.15, 31.0),
-                (1800.15, 35.0),
-            ],
-            cp_table: vec![
-                (293.15, 465.0),
-                (673.15, 580.0),
-                (1023.15, 820.0),
-                (1273.15, 650.0),
-                (1800.15, 720.0),
-            ],
+            k_table: vec![(293.15, 50.0), (673.15, 42.0), (1073.15, 28.0), (1473.15, 31.0), (1800.15, 35.0)],
+            cp_table: vec![(293.15, 465.0), (673.15, 580.0), (1023.15, 820.0), (1273.15, 650.0), (1800.15, 720.0)],
             young_table: vec![
                 (293.15, 205.0e9),
                 (673.15, 175.0e9),
@@ -186,12 +170,7 @@ impl WeldMaterial {
                 (1273.15, 25.0e6),
                 (1713.15, 10.0e6),
             ],
-            alpha_table: vec![
-                (293.15, 1.18e-5),
-                (673.15, 1.38e-5),
-                (1073.15, 1.45e-5),
-                (1713.15, 1.50e-5),
-            ],
+            alpha_table: vec![(293.15, 1.18e-5), (673.15, 1.38e-5), (1073.15, 1.45e-5), (1713.15, 1.50e-5)],
         }
     }
 
@@ -207,20 +186,8 @@ impl WeldMaterial {
             t_boil: 3090.0,
             latent_heat_j_kg: 2.60e5,
             emissivity: 0.65,
-            k_table: vec![
-                (293.15, 14.2),
-                (673.15, 19.8),
-                (1073.15, 25.4),
-                (1473.15, 30.2),
-                (1700.15, 32.0),
-            ],
-            cp_table: vec![
-                (293.15, 490.0),
-                (673.15, 560.0),
-                (1073.15, 620.0),
-                (1473.15, 670.0),
-                (1700.15, 720.0),
-            ],
+            k_table: vec![(293.15, 14.2), (673.15, 19.8), (1073.15, 25.4), (1473.15, 30.2), (1700.15, 32.0)],
+            cp_table: vec![(293.15, 490.0), (673.15, 560.0), (1073.15, 620.0), (1473.15, 670.0), (1700.15, 720.0)],
             young_table: vec![
                 (293.15, 193.0e9),
                 (673.15, 166.0e9),
@@ -235,12 +202,7 @@ impl WeldMaterial {
                 (1273.15, 55.0e6),
                 (1648.15, 10.0e6),
             ],
-            alpha_table: vec![
-                (293.15, 1.58e-5),
-                (673.15, 1.78e-5),
-                (1073.15, 1.92e-5),
-                (1648.15, 2.00e-5),
-            ],
+            alpha_table: vec![(293.15, 1.58e-5), (673.15, 1.78e-5), (1073.15, 1.92e-5), (1648.15, 2.00e-5)],
         }
     }
 
@@ -256,20 +218,8 @@ impl WeldMaterial {
             t_boil: 3560.0,
             latent_heat_j_kg: 2.86e5,
             emissivity: 0.55,
-            k_table: vec![
-                (293.15, 6.7),
-                (673.15, 10.6),
-                (1073.15, 16.5),
-                (1473.15, 22.0),
-                (1950.15, 28.0),
-            ],
-            cp_table: vec![
-                (293.15, 526.0),
-                (673.15, 584.0),
-                (1073.15, 670.0),
-                (1473.15, 760.0),
-                (1950.15, 830.0),
-            ],
+            k_table: vec![(293.15, 6.7), (673.15, 10.6), (1073.15, 16.5), (1473.15, 22.0), (1950.15, 28.0)],
+            cp_table: vec![(293.15, 526.0), (673.15, 584.0), (1073.15, 670.0), (1473.15, 760.0), (1950.15, 830.0)],
             young_table: vec![
                 (293.15, 114.0e9),
                 (673.15, 92.0e9),
@@ -284,12 +234,7 @@ impl WeldMaterial {
                 (1273.15, 35.0e6),
                 (1878.15, 10.0e6),
             ],
-            alpha_table: vec![
-                (293.15, 8.8e-6),
-                (673.15, 9.6e-6),
-                (1073.15, 1.05e-5),
-                (1878.15, 1.12e-5),
-            ],
+            alpha_table: vec![(293.15, 8.8e-6), (673.15, 9.6e-6), (1073.15, 1.05e-5), (1878.15, 1.12e-5)],
         }
     }
 
@@ -305,18 +250,8 @@ impl WeldMaterial {
             t_boil: 3180.0,
             latent_heat_j_kg: 2.10e5,
             emissivity: 0.70,
-            k_table: vec![
-                (293.15, 11.4),
-                (673.15, 17.8),
-                (1073.15, 24.4),
-                (1473.15, 29.6),
-            ],
-            cp_table: vec![
-                (293.15, 435.0),
-                (673.15, 495.0),
-                (1073.15, 580.0),
-                (1473.15, 660.0),
-            ],
+            k_table: vec![(293.15, 11.4), (673.15, 17.8), (1073.15, 24.4), (1473.15, 29.6)],
+            cp_table: vec![(293.15, 435.0), (673.15, 495.0), (1073.15, 580.0), (1473.15, 660.0)],
             young_table: vec![
                 (293.15, 200.0e9),
                 (673.15, 178.0e9),
@@ -331,12 +266,7 @@ impl WeldMaterial {
                 (1273.15, 180.0e6),
                 (1533.15, 15.0e6),
             ],
-            alpha_table: vec![
-                (293.15, 1.28e-5),
-                (673.15, 1.44e-5),
-                (1073.15, 1.58e-5),
-                (1533.15, 1.65e-5),
-            ],
+            alpha_table: vec![(293.15, 1.28e-5), (673.15, 1.44e-5), (1073.15, 1.58e-5), (1533.15, 1.65e-5)],
         }
     }
 
@@ -461,12 +391,7 @@ pub struct WeldMesh3d {
 impl WeldMesh3d {
     pub fn new(nodes: Vec<[f64; 3]>, elems: WeldElems) -> Self {
         let ne = elems.len();
-        Self {
-            nodes,
-            elems,
-            elem_birth_time: vec![0.0; ne],
-            elem_region: vec![0; ne],
-        }
+        Self { nodes, elems, elem_birth_time: vec![0.0; ne], elem_region: vec![0; ne] }
     }
 
     /// Converts a `crate::fe::Mesh` (`Tet4` or `Hex8`) into a `WeldMesh3d`.
@@ -565,7 +490,6 @@ impl WeldMesh3d {
 
     /// Structured 3D `Hex8` plate with an explicit raised filler-bead layer along `y in [-bead_w/2, bead_w/2]`,
     /// `z in [0, bead_h]` whose birth times are ready for torch-arrival activation.
-    #[allow(clippy::too_many_arguments)]
     pub fn structured_hex8_plate_with_bead(
         lx: f64,
         ly: f64,
@@ -730,12 +654,8 @@ impl WeldMesh3d {
     /// Extracts boundary faces matching `pred(centroid)`.
     pub fn boundary_faces_where(&self, pred: impl Fn([f64; 3]) -> bool) -> Vec<ContactFace3d> {
         match &self.elems {
-            WeldElems::Tet4(tets) => {
-                crate::pde::solid::contact3d::extract_tet4_surface_faces(&self.nodes, tets, pred)
-            }
-            WeldElems::Hex8(hexs) => {
-                crate::pde::solid::contact3d::extract_hex8_surface_faces(&self.nodes, hexs, pred)
-            }
+            WeldElems::Tet4(tets) => crate::pde::solid::contact3d::extract_tet4_surface_faces(&self.nodes, tets, pred),
+            WeldElems::Hex8(hexs) => crate::pde::solid::contact3d::extract_hex8_surface_faces(&self.nodes, hexs, pred),
         }
     }
 }
@@ -819,13 +739,7 @@ impl WeldHeatSource {
         let dist = len3(sub3(end_m, start_m));
         let duration = (dist / speed_m_s.max(1e-6)).max(1e-3);
         Self {
-            kind: WeldHeatSourceKind::GoldakDoubleEllipsoid {
-                a_front_m,
-                a_rear_m,
-                b_half_m,
-                c_depth_m,
-                f_front: None,
-            },
+            kind: WeldHeatSourceKind::GoldakDoubleEllipsoid { a_front_m, a_rear_m, b_half_m, c_depth_m, f_front: None },
             efficiency,
             waypoints: vec![
                 WeldWaypoint::new(0.0, start_m, up, power_w),
@@ -856,11 +770,8 @@ impl WeldHeatSource {
         }
         if self.waypoints.len() == 1 {
             let up = norm_or(first.up, [0.0, 0.0, 1.0]);
-            let fwd = if up[0].abs() < 0.9 {
-                norm_or(cross3([0.0, 1.0, 0.0], up), [1.0, 0.0, 0.0])
-            } else {
-                [1.0, 0.0, 0.0]
-            };
+            let fwd =
+                if up[0].abs() < 0.9 { norm_or(cross3([0.0, 1.0, 0.0], up), [1.0, 0.0, 0.0]) } else { [1.0, 0.0, 0.0] };
             let lat = norm_or(cross3(up, fwd), [0.0, 1.0, 0.0]);
             let q = (self.efficiency * first.power_w).max(0.0);
             return TorchState {
@@ -912,14 +823,7 @@ impl WeldHeatSource {
         e_fwd = norm_or(e_fwd, [1.0, 0.0, 0.0]);
         let e_lat = norm_or(cross3(e_up, e_fwd), [0.0, 1.0, 0.0]);
 
-        TorchState {
-            active: power_eff_w > 0.0,
-            pos_m: pos,
-            e_fwd,
-            e_lat,
-            e_up,
-            power_eff_w,
-        }
+        TorchState { active: power_eff_w > 0.0, pos_m: pos, e_fwd, e_lat, e_up, power_eff_w }
     }
 
     /// Evaluates Goldak volumetric heat density [W/m³] at world point `x`.
@@ -927,13 +831,7 @@ impl WeldHeatSource {
         if !torch.active || torch.power_eff_w <= 0.0 {
             return 0.0;
         }
-        let WeldHeatSourceKind::GoldakDoubleEllipsoid {
-            a_front_m,
-            a_rear_m,
-            b_half_m,
-            c_depth_m,
-            f_front,
-        } = self.kind
+        let WeldHeatSourceKind::GoldakDoubleEllipsoid { a_front_m, a_rear_m, b_half_m, c_depth_m, f_front } = self.kind
         else {
             return 0.0;
         };
@@ -1178,14 +1076,7 @@ pub fn j2_radial_return(
     }
 
     if f_tr <= 0.0 || vm_tr <= 1e-30 {
-        let sig = [
-            s_tr[0] + p_mean,
-            s_tr[1] + p_mean,
-            s_tr[2] + p_mean,
-            s_tr[3],
-            s_tr[4],
-            s_tr[5],
-        ];
+        let sig = [s_tr[0] + p_mean, s_tr[1] + p_mean, s_tr[2] + p_mean, s_tr[3], s_tr[4], s_tr[5]];
         return (sig, eps_p_n, pbar_n, c_el);
     }
 
@@ -1211,14 +1102,8 @@ pub fn j2_radial_return(
     ];
     let pbar_new = pbar_n + dlam;
 
-    let n_vec = [
-        s_tr[0] / s_norm,
-        s_tr[1] / s_norm,
-        s_tr[2] / s_norm,
-        s_tr[3] / s_norm,
-        s_tr[4] / s_norm,
-        s_tr[5] / s_norm,
-    ];
+    let n_vec =
+        [s_tr[0] / s_norm, s_tr[1] / s_norm, s_tr[2] / s_norm, s_tr[3] / s_norm, s_tr[4] / s_norm, s_tr[5] / s_norm];
     let gamma_bar = beta - hard_h / (3.0 * g_shear + hard_h);
 
     let mut c_alg = [[0.0_f64; 6]; 6];
@@ -1240,11 +1125,10 @@ pub fn j2_radial_return(
 
 #[inline]
 fn von_mises_stress(s: &[f64; 6]) -> f64 {
-    (0.5
-        * ((s[0] - s[1]).powi(2)
-            + (s[1] - s[2]).powi(2)
-            + (s[2] - s[0]).powi(2)
-            + 6.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])))
+    (0.5 * ((s[0] - s[1]).powi(2)
+        + (s[1] - s[2]).powi(2)
+        + (s[2] - s[0]).powi(2)
+        + 6.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])))
         .max(0.0)
         .sqrt()
 }
@@ -1304,11 +1188,7 @@ fn build_elem_geom(mesh: &WeldMesh3d) -> Result<Vec<ElemGeom>, String> {
                     ]);
                 }
                 let cen = scale3(add3(add3(c[0], c[1]), add3(c[2], c[3])), 0.25);
-                out.push(ElemGeom {
-                    nodes: t.to_vec(),
-                    gps: vec![(cen, vec![0.25; 4], dndx, vol)],
-                    vol,
-                });
+                out.push(ElemGeom { nodes: t.to_vec(), gps: vec![(cen, vec![0.25; 4], dndx, vol)], vol });
             }
         }
         WeldElems::Hex8(hexs) => {
@@ -1388,11 +1268,7 @@ fn build_elem_geom(mesh: &WeldMesh3d) -> Result<Vec<ElemGeom>, String> {
                         }
                     }
                 }
-                out.push(ElemGeom {
-                    nodes: h.to_vec(),
-                    gps,
-                    vol,
-                });
+                out.push(ElemGeom { nodes: h.to_vec(), gps, vol });
             }
         }
     }
@@ -1429,14 +1305,8 @@ fn build_mesh_faces(mesh: &WeldMesh3d) -> Vec<MeshFace> {
             }
         }
         WeldElems::Hex8(hexs) => {
-            const FACES: [[usize; 4]; 6] = [
-                [0, 3, 2, 1],
-                [4, 5, 6, 7],
-                [0, 1, 5, 4],
-                [1, 2, 6, 5],
-                [2, 3, 7, 6],
-                [3, 0, 4, 7],
-            ];
+            const FACES: [[usize; 4]; 6] =
+                [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
             for (ei, el) in hexs.iter().enumerate() {
                 for f in FACES {
                     let fnodes = vec![el[f[0]], el[f[1]], el[f[2]], el[f[3]]];
@@ -1464,15 +1334,7 @@ fn build_mesh_faces(mesh: &WeldMesh3d) -> Vec<MeshFace> {
                 continue;
             }
             let is_bottom = fnodes.iter().all(|&n| (mesh.nodes[n][2] - z_min).abs() < 1e-6);
-            faces.push(MeshFace {
-                elem,
-                neighbor,
-                nodes: fnodes.clone(),
-                area,
-                centroid,
-                normal,
-                is_bottom,
-            });
+            faces.push(MeshFace { elem, neighbor, nodes: fnodes.clone(), area, centroid, normal, is_bottom });
         }
     }
     faces
@@ -1507,13 +1369,7 @@ pub struct WeldBirthSolver {
 
 impl WeldBirthSolver {
     pub fn new(mesh: WeldMesh3d, mat: WeldMaterial, source: WeldHeatSource, cfg: WeldProcessConfig) -> Self {
-        Self {
-            mesh,
-            mat,
-            source,
-            cfg,
-            contacts: Vec::new(),
-        }
+        Self { mesh, mat, source, cfg, contacts: Vec::new() }
     }
 
     pub fn with_contacts(mut self, contacts: Vec<WeldBondedInterface>) -> Self {
@@ -1717,10 +1573,8 @@ impl WeldBirthSolver {
             // 3. Implicit enthalpy-conserving thermal solve with Armijo backtracking line search
             //    (breaks limit cycles across the [T_solidus, T_liquidus] latent-heat jump).
             let t_prev = t_curr.clone();
-            let h_prev: Vec<f64> = t_prev
-                .iter()
-                .map(|&tk| self.mat.volumetric_enthalpy(tk, self.cfg.t_init_k))
-                .collect();
+            let h_prev: Vec<f64> =
+                t_prev.iter().map(|&tk| self.mat.volumetric_enthalpy(tk, self.cfg.t_init_k)).collect();
             let mut t_iter = t_prev.clone();
 
             for it in 0..24 {
@@ -1759,11 +1613,7 @@ impl WeldBirthSolver {
                 let mut accepted = false;
                 for _ in 0..12 {
                     for i in 0..n_nodes {
-                        cand[i] = if fixed_t[i] {
-                            t_iter[i]
-                        } else {
-                            (t_iter[i] + alpha * dt_full[i]).max(50.0)
-                        };
+                        cand[i] = if fixed_t[i] { t_iter[i] } else { (t_iter[i] + alpha * dt_full[i]).max(50.0) };
                     }
                     let (rc_full, _) = self.eval_thermal_system(
                         &cand,
@@ -1803,9 +1653,7 @@ impl WeldBirthSolver {
             // Boundary heat loss audit over active free faces (+ fixed-temp boundary sink if any)
             for f in &active_faces {
                 let (h_c, t_inf) = if f.is_bottom {
-                    self.cfg
-                        .bottom_fixture_conv
-                        .unwrap_or((self.cfg.h_conv_w_m2k, self.cfg.t_ambient_k))
+                    self.cfg.bottom_fixture_conv.unwrap_or((self.cfg.h_conv_w_m2k, self.cfg.t_ambient_k))
                 } else {
                     (self.cfg.h_conv_w_m2k, self.cfg.t_ambient_k)
                 };
@@ -1882,11 +1730,8 @@ impl WeldBirthSolver {
                 }
             }
 
-            let mut n_sub = if max_dt_elem > 150.0 {
-                ((max_dt_elem / 150.0).ceil() as usize).clamp(1, 8)
-            } else {
-                1usize
-            };
+            let mut n_sub =
+                if max_dt_elem > 150.0 { ((max_dt_elem / 150.0).ceil() as usize).clamp(1, 8) } else { 1usize };
 
             let mut sub_committed = false;
             while n_sub <= 32 {
@@ -1976,11 +1821,7 @@ impl WeldBirthSolver {
                         red_m.scatter(&du_free, &mut du_full);
 
                         let du_inf = du_free.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                        let mut alpha = if du_inf > 0.05 * l_char {
-                            (0.05 * l_char / du_inf).min(1.0)
-                        } else {
-                            1.0
-                        };
+                        let mut alpha = if du_inf > 0.05 * l_char { (0.05 * l_char / du_inf).min(1.0) } else { 1.0 };
                         let mut accepted = false;
                         let mut cand = vec![0.0; ndof_m];
                         for _ in 0..12 {
@@ -2119,15 +1960,8 @@ impl WeldBirthSolver {
                         eps_tot[4] - eps_birth[e][gi][4] - eps_th[e][gi][4] - eps_p[e][gi][4],
                         eps_tot[5] - eps_birth[e][gi][5] - eps_th[e][gi][5] - eps_p[e][gi][5],
                     ];
-                    let (sig, _, _, _) = j2_radial_return(
-                        eps_el,
-                        eps_p[e][gi],
-                        pbar[e][gi],
-                        e_mod,
-                        self.mat.poisson,
-                        1e30,
-                        0.0,
-                    );
+                    let (sig, _, _, _) =
+                        j2_radial_return(eps_el, eps_p[e][gi], pbar[e][gi], e_mod, self.mat.poisson, 1e30, 0.0);
                     vm_sum += w * von_mises_stress(&sig);
                 }
                 vm_elem[e] = vm_sum / g.vol.max(1e-24);
@@ -2204,10 +2038,8 @@ impl WeldBirthSolver {
 
         let vm_stress_node_pa = avg_elem_to_nodes(n_nodes, &geoms, &vm_elem, &elem_active);
         let max_vm_stress_pa = vm_elem.iter().copied().fold(0.0_f64, f64::max);
-        let max_distortion_m = u_curr
-            .chunks_exact(3)
-            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-            .fold(0.0_f64, f64::max);
+        let max_distortion_m =
+            u_curr.chunks_exact(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()).fold(0.0_f64, f64::max);
 
         let mut pbar_elem = vec![0.0_f64; ne];
         for (e, g) in geoms.iter().enumerate() {
@@ -2232,8 +2064,8 @@ impl WeldBirthSolver {
             .map(|(&v, &tk)| v * self.mat.volumetric_enthalpy(tk, self.cfg.t_init_k))
             .sum();
         let energy_stored_j = h_end_total - h_init_total - energy_birth_added_j;
-        let energy_balance_rel_err = (energy_input_j - energy_loss_j - energy_stored_j).abs()
-            / energy_input_j.abs().max(1.0);
+        let energy_balance_rel_err =
+            (energy_input_j - energy_loss_j - energy_stored_j).abs() / energy_input_j.abs().max(1.0);
 
         Ok(WeldProcessResult {
             times_s,
@@ -2264,7 +2096,6 @@ impl WeldBirthSolver {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_thermal_system(
         &self,
         t_iter: &[f64],
@@ -2281,11 +2112,7 @@ impl WeldBirthSolver {
         let n_nodes = t_iter.len();
         let ne = geoms.len();
         let mut res = vec![0.0_f64; n_nodes];
-        let mut trips = if build_jac {
-            Vec::with_capacity(ne * 32 + contact_t_trips.len())
-        } else {
-            Vec::new()
-        };
+        let mut trips = if build_jac { Vec::with_capacity(ne * 32 + contact_t_trips.len()) } else { Vec::new() };
 
         for i in 0..n_nodes {
             let h_c = self.mat.volumetric_enthalpy(t_iter[i], self.cfg.t_init_k);
@@ -2320,9 +2147,7 @@ impl WeldBirthSolver {
 
         for f in active_faces {
             let (h_c, t_inf) = if f.is_bottom {
-                self.cfg
-                    .bottom_fixture_conv
-                    .unwrap_or((self.cfg.h_conv_w_m2k, self.cfg.t_ambient_k))
+                self.cfg.bottom_fixture_conv.unwrap_or((self.cfg.h_conv_w_m2k, self.cfg.t_ambient_k))
             } else {
                 (self.cfg.h_conv_w_m2k, self.cfg.t_ambient_k)
             };
@@ -2331,8 +2156,8 @@ impl WeldBirthSolver {
                 let ts = t_iter[nid].max(1.0);
                 let ta = self.cfg.t_ambient_k;
                 let g_conv = share_a * h_c;
-                res[nid] += g_conv * (ts - t_inf)
-                    + share_a * self.mat.emissivity * SIGMA_SB * (ts.powi(4) - ta.powi(4));
+                res[nid] +=
+                    g_conv * (ts - t_inf) + share_a * self.mat.emissivity * SIGMA_SB * (ts.powi(4) - ta.powi(4));
                 if build_jac {
                     let dh_rad = 4.0 * self.mat.emissivity * SIGMA_SB * ts.powi(3);
                     trips.push((nid as u32, nid as u32, g_conv + share_a * dh_rad));
@@ -2350,7 +2175,6 @@ impl WeldBirthSolver {
         (res, trips)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_mech_system(
         &self,
         u_vec: &[f64],
@@ -2369,11 +2193,7 @@ impl WeldBirthSolver {
         let ndof_m = u_vec.len();
         let ne = geoms.len();
         let mut f_int = vec![0.0_f64; ndof_m];
-        let mut trips = if build_jac {
-            Vec::with_capacity(ne * 64 + contact_m_trips.len())
-        } else {
-            Vec::new()
-        };
+        let mut trips = if build_jac { Vec::with_capacity(ne * 64 + contact_m_trips.len()) } else { Vec::new() };
 
         for (e, g) in geoms.iter().enumerate() {
             let is_act = elem_active[e];
@@ -2413,15 +2233,7 @@ impl WeldBirthSolver {
                         eps_tot[4] - eps_birth[e][gi][4] - eps_th[e][gi][4] - eps_p[e][gi][4],
                         eps_tot[5] - eps_birth[e][gi][5] - eps_th[e][gi][5] - eps_p[e][gi][5],
                     ];
-                    j2_radial_return(
-                        eps_e_tr,
-                        eps_p[e][gi],
-                        pbar[e][gi],
-                        e_mod,
-                        self.mat.poisson,
-                        sig_y,
-                        hard_h,
-                    )
+                    j2_radial_return(eps_e_tr, eps_p[e][gi], pbar[e][gi], e_mod, self.mat.poisson, sig_y, hard_h)
                 };
 
                 let m = g.nodes.len();
@@ -2613,11 +2425,9 @@ fn compute_fusion_diagnostics(
         }
         WeldElems::Hex8(hexs) => {
             for h in hexs {
-                for (a, b) in [
-                    (0, 1), (1, 2), (2, 3), (3, 0),
-                    (4, 5), (5, 6), (6, 7), (7, 4),
-                    (0, 4), (1, 5), (2, 6), (3, 7),
-                ] {
+                for (a, b) in
+                    [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+                {
                     check_edge(h[a], h[b]);
                 }
             }
@@ -2686,7 +2496,6 @@ pub fn rosenthal_3d_t85(power_eff_w: f64, speed_m_s: f64, k_w_mk: f64, t0_k: f64
 }
 
 /// Eagar–Tsai (1983) / Nguyen (1999) steady-state 3D semi-infinite Gaussian beam temperature [K].
-#[allow(clippy::too_many_arguments)]
 pub fn eagar_tsai_3d_temperature(
     x_rel_m: f64,
     y_m: f64,
@@ -2890,11 +2699,7 @@ pub fn process_window_map(
 
 /// Converts a [`WeldMesh3d`] outer boundary into triangles `(verts_f32, tris_u32, lines_f32)` for [`FieldResult`].
 pub(crate) fn weld_mesh_surface(mesh: &WeldMesh3d) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<[[f32; 3]; 2]>) {
-    let verts: Vec<[f32; 3]> = mesh
-        .nodes
-        .iter()
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-        .collect();
+    let verts: Vec<[f32; 3]> = mesh.nodes.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
     let mut tris = Vec::new();
     let mut lines = Vec::new();
     let mut edge_set: HashSet<(u32, u32)> = HashSet::new();

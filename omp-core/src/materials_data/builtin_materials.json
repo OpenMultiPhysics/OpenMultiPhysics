@@ -1,0 +1,4166 @@
+[
+  {
+    "id": "steel_s355",
+    "name": "Structural Steel S355",
+    "category": "StructuralAlloy",
+    "description": "S355-class structural carbon steel (355 MPa yield) with temperature-dependent modulus and yield strength from the Lie (1992) fire-engineering equations and Johnson-Cook plasticity.",
+    "color": [
+      148,
+      156,
+      166,
+      255
+    ],
+    "rho": {
+      "Const": 7850.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            210000000000.0
+          ],
+          [
+            373.15,
+            206135555739.38235
+          ],
+          [
+            473.15,
+            198175997805.42984
+          ],
+          [
+            573.15,
+            186220558361.0761
+          ],
+          [
+            673.15,
+            168903135835.68008
+          ],
+          [
+            773.15,
+            143773056205.08936
+          ],
+          [
+            873.15,
+            106328230228.25021
+          ],
+          [
+            973.15,
+            67407188712.082466
+          ],
+          [
+            1073.15,
+            38918283101.01478
+          ],
+          [
+            1173.15,
+            17160365230.305687
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "yield_stress": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            355000000.0
+          ],
+          [
+            373.15,
+            342923029.0277244
+          ],
+          [
+            473.15,
+            320221181.66579646
+          ],
+          [
+            573.15,
+            289339863.78535485
+          ],
+          [
+            673.15,
+            249336818.47005874
+          ],
+          [
+            773.15,
+            198556948.1852326
+          ],
+          [
+            873.15,
+            134576196.49997893
+          ],
+          [
+            973.15,
+            79110538.43596606
+          ],
+          [
+            1073.15,
+            43322437.71493378
+          ],
+          [
+            1173.15,
+            18379216.000274938
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "hardening_modulus": {
+      "Const": 1500000000.0
+    },
+    "constitutive": {
+      "JohnsonCook": {
+        "a": 355000000.0,
+        "b": 510000000.0,
+        "n": 0.26,
+        "c": 0.014,
+        "m": 1.03,
+        "t_ref": 293.15,
+        "t_melt": 1793.15,
+        "eps0_dot": 1.0
+      }
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            53.3
+          ],
+          [
+            473.15,
+            47.3
+          ],
+          [
+            673.15,
+            40.7
+          ],
+          [
+            873.15,
+            34.0
+          ],
+          [
+            1073.15,
+            27.3
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            440.0
+          ],
+          [
+            473.15,
+            530.0
+          ],
+          [
+            673.15,
+            606.0
+          ],
+          [
+            873.15,
+            760.0
+          ],
+          [
+            1073.15,
+            803.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 1.2e-05
+    },
+    "emissivity": {
+      "Const": 0.7
+    },
+    "sigma_el": {
+      "Const": 5880000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 200.0
+    },
+    "curie_temp": 1043.15
+  },
+  {
+    "id": "steel_aisi304",
+    "name": "Stainless Steel AISI 304",
+    "category": "StructuralAlloy",
+    "description": "Austenitic 18Cr-8Ni stainless steel (non-magnetic, corrosion-resistant, temperature-dependent E, k, cp).",
+    "color": [
+      188,
+      194,
+      200,
+      255
+    ],
+    "rho": {
+      "Const": 8000.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            193000000000.0
+          ],
+          [
+            473.15,
+            183000000000.0
+          ],
+          [
+            673.15,
+            168000000000.0
+          ],
+          [
+            873.15,
+            150000000000.0
+          ],
+          [
+            1073.15,
+            128000000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.29
+    },
+    "yield_stress": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            215000000.0
+          ],
+          [
+            473.15,
+            165000000.0
+          ],
+          [
+            673.15,
+            140000000.0
+          ],
+          [
+            873.15,
+            122000000.0
+          ],
+          [
+            1073.15,
+            95000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "hardening_modulus": {
+      "Const": 2100000000.0
+    },
+    "constitutive": {
+      "JohnsonCook": {
+        "a": 310000000.0,
+        "b": 1000000000.0,
+        "n": 0.65,
+        "c": 0.07,
+        "m": 1.0,
+        "t_ref": 293.15,
+        "t_melt": 1673.15,
+        "eps0_dot": 1.0
+      }
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            14.9
+          ],
+          [
+            473.15,
+            17.5
+          ],
+          [
+            673.15,
+            20.4
+          ],
+          [
+            873.15,
+            23.2
+          ],
+          [
+            1073.15,
+            25.9
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            500.0
+          ],
+          [
+            473.15,
+            530.0
+          ],
+          [
+            673.15,
+            560.0
+          ],
+          [
+            873.15,
+            590.0
+          ],
+          [
+            1073.15,
+            620.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 1.72e-05
+    },
+    "emissivity": {
+      "Const": 0.35
+    },
+    "sigma_el": {
+      "Const": 1390000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.02
+    }
+  },
+  {
+    "id": "al_6061_t6",
+    "name": "Aluminum 6061-T6",
+    "category": "StructuralAlloy",
+    "description": "Precipitation-hardened Al-Mg-Si structural alloy with temperature-dependent stiffness and Johnson-Cook flow stress.",
+    "color": [
+      204,
+      210,
+      218,
+      255
+    ],
+    "rho": {
+      "Const": 2700.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            68900000000.0
+          ],
+          [
+            373.15,
+            66200000000.0
+          ],
+          [
+            473.15,
+            60500000000.0
+          ],
+          [
+            573.15,
+            49000000000.0
+          ],
+          [
+            673.15,
+            31000000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.33
+    },
+    "yield_stress": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            276000000.0
+          ],
+          [
+            373.15,
+            262000000.0
+          ],
+          [
+            473.15,
+            215000000.0
+          ],
+          [
+            533.15,
+            110000000.0
+          ],
+          [
+            644.15,
+            18000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "hardening_modulus": {
+      "Const": 680000000.0
+    },
+    "constitutive": {
+      "JohnsonCook": {
+        "a": 324000000.0,
+        "b": 114000000.0,
+        "n": 0.42,
+        "c": 0.002,
+        "m": 1.34,
+        "t_ref": 293.15,
+        "t_melt": 925.15,
+        "eps0_dot": 1.0
+      }
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            167.0
+          ],
+          [
+            373.15,
+            177.0
+          ],
+          [
+            473.15,
+            192.0
+          ],
+          [
+            573.15,
+            207.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            896.0
+          ],
+          [
+            373.15,
+            938.0
+          ],
+          [
+            473.15,
+            985.0
+          ],
+          [
+            573.15,
+            1030.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 2.36e-05
+    },
+    "emissivity": {
+      "Const": 0.15
+    },
+    "sigma_el": {
+      "Const": 25000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "ti_6al_4v",
+    "name": "Titanium Ti-6Al-4V (Grade 5)",
+    "category": "StructuralAlloy",
+    "description": "Aerospace alpha-beta titanium alloy with high strength-to-weight ratio, low thermal conductivity, and Johnson-Cook parameters.",
+    "color": [
+      168,
+      166,
+      162,
+      255
+    ],
+    "rho": {
+      "Const": 4430.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            113800000000.0
+          ],
+          [
+            473.15,
+            104000000000.0
+          ],
+          [
+            673.15,
+            91000000000.0
+          ],
+          [
+            873.15,
+            75000000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.342
+    },
+    "yield_stress": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            880000000.0
+          ],
+          [
+            473.15,
+            710000000.0
+          ],
+          [
+            673.15,
+            580000000.0
+          ],
+          [
+            873.15,
+            380000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "hardening_modulus": {
+      "Const": 1250000000.0
+    },
+    "constitutive": {
+      "JohnsonCook": {
+        "a": 862000000.0,
+        "b": 331000000.0,
+        "n": 0.34,
+        "c": 0.012,
+        "m": 0.8,
+        "t_ref": 293.15,
+        "t_melt": 1933.15,
+        "eps0_dot": 1.0
+      }
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            6.7
+          ],
+          [
+            473.15,
+            8.6
+          ],
+          [
+            673.15,
+            11.4
+          ],
+          [
+            873.15,
+            14.3
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            526.0
+          ],
+          [
+            473.15,
+            584.0
+          ],
+          [
+            673.15,
+            651.0
+          ],
+          [
+            873.15,
+            730.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 8.6e-06
+    },
+    "emissivity": {
+      "Const": 0.45
+    },
+    "sigma_el": {
+      "Const": 562000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.00005
+    }
+  },
+  {
+    "id": "cu_c11000",
+    "name": "Copper C11000 (ETP)",
+    "category": "StructuralAlloy",
+    "description": "Electrolytic tough-pitch copper (100% IACS) with temperature-dependent electrical and thermal conductivity.",
+    "color": [
+      198,
+      118,
+      76,
+      255
+    ],
+    "rho": {
+      "Const": 8940.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            117000000000.0
+          ],
+          [
+            473.15,
+            110000000000.0
+          ],
+          [
+            673.15,
+            98000000000.0
+          ],
+          [
+            873.15,
+            82000000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.34
+    },
+    "yield_stress": {
+      "Const": 70000000.0
+    },
+    "hardening_modulus": {
+      "Const": 900000000.0
+    },
+    "constitutive": {
+      "JohnsonCook": {
+        "a": 90000000.0,
+        "b": 292000000.0,
+        "n": 0.31,
+        "c": 0.025,
+        "m": 1.09,
+        "t_ref": 293.15,
+        "t_melt": 1356.15,
+        "eps0_dot": 1.0
+      }
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            398.0
+          ],
+          [
+            373.15,
+            393.0
+          ],
+          [
+            573.15,
+            381.0
+          ],
+          [
+            773.15,
+            368.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            385.0
+          ],
+          [
+            473.15,
+            402.0
+          ],
+          [
+            673.15,
+            419.0
+          ],
+          [
+            873.15,
+            437.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 1.65e-05
+    },
+    "emissivity": {
+      "Const": 0.1
+    },
+    "sigma_el": {
+      "Expr": {
+        "expr": "5.80e7 / (1 + 0.00393 * (T - 293.15))",
+        "unit": ""
+      }
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 0.99999
+    }
+  },
+  {
+    "id": "inconel_718",
+    "name": "Precipitation-hardened Ni-Cr superalloy (718-type)",
+    "category": "StructuralAlloy",
+    "description": "Precipitation-hardened Ni-Cr superalloy (718-type) retaining strength to 973 K for turbines, rockets, and high-temp fasteners. Rounded class-typical handbook values.",
+    "color": [
+      142,
+      146,
+      152,
+      255
+    ],
+    "rho": {
+      "Const": 8190.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            200000000000.0
+          ],
+          [
+            473.15,
+            190000000000.0
+          ],
+          [
+            673.15,
+            179000000000.0
+          ],
+          [
+            873.15,
+            167000000000.0
+          ],
+          [
+            1073.15,
+            154000000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.29
+    },
+    "yield_stress": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            1035000000.0
+          ],
+          [
+            573.15,
+            960000000.0
+          ],
+          [
+            873.15,
+            895000000.0
+          ],
+          [
+            973.15,
+            760000000.0
+          ],
+          [
+            1073.15,
+            490000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "hardening_modulus": {
+      "Const": 2400000000.0
+    },
+    "constitutive": {
+      "JohnsonCook": {
+        "a": 1241000000.0,
+        "b": 622000000.0,
+        "n": 0.6522,
+        "c": 0.0134,
+        "m": 1.3,
+        "t_ref": 293.15,
+        "t_melt": 1570.15,
+        "eps0_dot": 1.0
+      }
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            11.4
+          ],
+          [
+            473.15,
+            14.2
+          ],
+          [
+            673.15,
+            17.3
+          ],
+          [
+            873.15,
+            20.2
+          ],
+          [
+            1073.15,
+            23.1
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            435.0
+          ],
+          [
+            573.15,
+            492.0
+          ],
+          [
+            873.15,
+            560.0
+          ],
+          [
+            1073.15,
+            620.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 1.3e-05
+    },
+    "emissivity": {
+      "Const": 0.65
+    },
+    "sigma_el": {
+      "Const": 800000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.001
+    }
+  },
+  {
+    "id": "brass_c360",
+    "name": "Brass C36000 (Free-Cutting)",
+    "category": "StructuralAlloy",
+    "description": "Machinable Cu-35Zn-3Pb brass alloy for fittings, bushings, valves, and electrical connectors.",
+    "color": [
+      214,
+      184,
+      96,
+      255
+    ],
+    "rho": {
+      "Const": 8500.0
+    },
+    "youngs": {
+      "Const": 97000000000.0
+    },
+    "poisson": {
+      "Const": 0.31
+    },
+    "yield_stress": {
+      "Const": 310000000.0
+    },
+    "hardening_modulus": {
+      "Const": 800000000.0
+    },
+    "k_th": {
+      "Const": 115.0
+    },
+    "cp": {
+      "Const": 380.0
+    },
+    "alpha_cte": {
+      "Const": 2.05e-05
+    },
+    "emissivity": {
+      "Const": 0.22
+    },
+    "sigma_el": {
+      "Const": 15000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "peek",
+    "name": "PEEK (Unfilled)",
+    "category": "Polymer",
+    "description": "High-performance semi-crystalline thermoplastic (Tg = 143 °C, continuous use to 250 °C).",
+    "color": [
+      186,
+      168,
+      138,
+      255
+    ],
+    "rho": {
+      "Const": 1320.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            3600000000.0
+          ],
+          [
+            373.15,
+            3300000000.0
+          ],
+          [
+            416.15,
+            2400000000.0
+          ],
+          [
+            473.15,
+            550000000.0
+          ],
+          [
+            523.15,
+            350000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.4
+    },
+    "yield_stress": {
+      "Const": 100000000.0
+    },
+    "hardening_modulus": {
+      "Const": 150000000.0
+    },
+    "k_th": {
+      "Const": 0.25
+    },
+    "cp": {
+      "Const": 1340.0
+    },
+    "alpha_cte": {
+      "Const": 4.7e-05
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 3.3
+    },
+    "tan_delta": {
+      "Const": 0.003
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "abs",
+    "name": "ABS Thermoplastic",
+    "category": "Polymer",
+    "description": "Acrylonitrile butadiene styrene general-purpose engineering polymer (Tg ≈ 105 °C).",
+    "color": [
+      224,
+      224,
+      218,
+      255
+    ],
+    "rho": {
+      "Const": 1050.0
+    },
+    "youngs": {
+      "Const": 2300000000.0
+    },
+    "poisson": {
+      "Const": 0.35
+    },
+    "yield_stress": {
+      "Const": 42000000.0
+    },
+    "hardening_modulus": {
+      "Const": 100000000.0
+    },
+    "k_th": {
+      "Const": 0.19
+    },
+    "cp": {
+      "Const": 1400.0
+    },
+    "alpha_cte": {
+      "Const": 7.4e-05
+    },
+    "emissivity": {
+      "Const": 0.92
+    },
+    "sigma_el": {
+      "Const": 1e-13
+    },
+    "eps_r": {
+      "Const": 2.9
+    },
+    "tan_delta": {
+      "Const": 0.008
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "nylon_66",
+    "name": "Nylon 6/6 (PA66, Dry)",
+    "category": "Polymer",
+    "description": "Polyamide 6/6 structural thermoplastic for gears, bearings, housings, and clips.",
+    "color": [
+      232,
+      226,
+      210,
+      255
+    ],
+    "rho": {
+      "Const": 1140.0
+    },
+    "youngs": {
+      "Const": 2900000000.0
+    },
+    "poisson": {
+      "Const": 0.39
+    },
+    "yield_stress": {
+      "Const": 75000000.0
+    },
+    "hardening_modulus": {
+      "Const": 120000000.0
+    },
+    "k_th": {
+      "Const": 0.25
+    },
+    "cp": {
+      "Const": 1700.0
+    },
+    "alpha_cte": {
+      "Const": 8e-05
+    },
+    "emissivity": {
+      "Const": 0.92
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 3.6
+    },
+    "tan_delta": {
+      "Const": 0.02
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "silicone_elastomer",
+    "name": "Silicone Elastomer (Shore 50A)",
+    "category": "Polymer",
+    "description": "Hyperelastic polydimethylsiloxane elastomer (Mooney-Rivlin) for soft robotics, seals, and damping pads.",
+    "color": [
+      210,
+      96,
+      86,
+      255
+    ],
+    "rho": {
+      "Const": 1150.0
+    },
+    "youngs": {
+      "Const": 2400000.0
+    },
+    "poisson": {
+      "Const": 0.49
+    },
+    "constitutive": {
+      "MooneyRivlin": {
+        "c10": 320000.0,
+        "c01": 80000.0,
+        "d1": 2.5e-08
+      }
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 1300.0
+    },
+    "alpha_cte": {
+      "Const": 0.00025
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 3.1
+    },
+    "tan_delta": {
+      "Const": 0.002
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "fr4_tg170",
+    "name": "FR-4 High-Tg (170 °C) PCB Laminate",
+    "category": "PcbPackaging",
+    "description": "Woven E-glass/epoxy PCB substrate with orthotropic conductivity (k_xy = 0.8, k_z = 0.3 W/(m·K)), ε_r = 4.2, tan δ = 0.018.",
+    "color": [
+      44,
+      118,
+      68,
+      255
+    ],
+    "rho": {
+      "Const": 1850.0
+    },
+    "youngs": {
+      "Const": 22000000000.0
+    },
+    "poisson": {
+      "Const": 0.14
+    },
+    "orthotropic": {
+      "e1": {
+        "Const": 22000000000.0
+      },
+      "e2": {
+        "Const": 20000000000.0
+      },
+      "e3": {
+        "Const": 10000000000.0
+      },
+      "g12": {
+        "Const": 4500000000.0
+      },
+      "g23": {
+        "Const": 3500000000.0
+      },
+      "g13": {
+        "Const": 3500000000.0
+      },
+      "nu12": {
+        "Const": 0.14
+      },
+      "nu23": {
+        "Const": 0.38
+      },
+      "nu13": {
+        "Const": 0.38
+      }
+    },
+    "k_th": {
+      "Const": 0.55
+    },
+    "k_th_ortho": [
+      {
+        "Const": 0.8
+      },
+      {
+        "Const": 0.8
+      },
+      {
+        "Const": 0.3
+      }
+    ],
+    "cp": {
+      "Const": 1100.0
+    },
+    "alpha_cte": {
+      "Const": 1.4e-05
+    },
+    "emissivity": {
+      "Const": 0.88
+    },
+    "sigma_el": {
+      "Const": 1e-13
+    },
+    "eps_r": {
+      "Const": 4.2
+    },
+    "tan_delta": {
+      "Const": 0.018
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "rogers_ro4350b",
+    "name": "High-Frequency Hydrocarbon/Ceramic PCB Laminate",
+    "category": "PcbPackaging",
+    "description": "Hydrocarbon ceramic-filled woven-glass high-frequency PCB laminate (class-typical ε_r = 3.5, tan δ = 0.004 at 10 GHz).",
+    "color": [
+      226,
+      222,
+      206,
+      255
+    ],
+    "rho": {
+      "Const": 1850.0
+    },
+    "youngs": {
+      "Const": 17000000000.0
+    },
+    "poisson": {
+      "Const": 0.19
+    },
+    "k_th": {
+      "Const": 0.7
+    },
+    "k_th_ortho": [
+      {
+        "Const": 0.7
+      },
+      {
+        "Const": 0.7
+      },
+      {
+        "Const": 0.7
+      }
+    ],
+    "cp": {
+      "Const": 900.0
+    },
+    "alpha_cte": {
+      "Const": 1e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 3.5
+    },
+    "tan_delta": {
+      "Const": 0.004
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "pcb_cu_ed",
+    "name": "PCB Copper (Electrodeposited)",
+    "category": "PcbPackaging",
+    "description": "Electrodeposited PCB foil/trace copper with temperature-dependent resistivity (α_R = 0.00393/K).",
+    "color": [
+      208,
+      126,
+      78,
+      255
+    ],
+    "rho": {
+      "Const": 8960.0
+    },
+    "youngs": {
+      "Const": 115000000000.0
+    },
+    "poisson": {
+      "Const": 0.34
+    },
+    "yield_stress": {
+      "Const": 200000000.0
+    },
+    "hardening_modulus": {
+      "Const": 1000000000.0
+    },
+    "k_th": {
+      "Const": 385.0
+    },
+    "cp": {
+      "Const": 385.0
+    },
+    "alpha_cte": {
+      "Const": 1.68e-05
+    },
+    "emissivity": {
+      "Const": 0.15
+    },
+    "sigma_el": {
+      "Expr": {
+        "expr": "5.80e7 / (1 + 0.00393 * (T - 293.15))",
+        "unit": ""
+      }
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "solder_sac305",
+    "name": "Solder SAC305 (Sn96.5Ag3.0Cu0.5)",
+    "category": "PcbPackaging",
+    "description": "Lead-free BGA/SMT solder alloy (solidus 217 °C) with temperature-dependent stiffness and yield stress.",
+    "color": [
+      176,
+      180,
+      186,
+      255
+    ],
+    "rho": {
+      "Const": 7380.0
+    },
+    "youngs": {
+      "Inline1D": {
+        "pts": [
+          [
+            233.15,
+            56000000000.0
+          ],
+          [
+            293.15,
+            51000000000.0
+          ],
+          [
+            348.15,
+            43000000000.0
+          ],
+          [
+            398.15,
+            35000000000.0
+          ],
+          [
+            448.15,
+            26000000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "poisson": {
+      "Const": 0.36
+    },
+    "yield_stress": {
+      "Inline1D": {
+        "pts": [
+          [
+            233.15,
+            54000000.0
+          ],
+          [
+            293.15,
+            38000000.0
+          ],
+          [
+            348.15,
+            24000000.0
+          ],
+          [
+            398.15,
+            16000000.0
+          ],
+          [
+            448.15,
+            9000000.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "hardening_modulus": {
+      "Const": 250000000.0
+    },
+    "k_th": {
+      "Const": 58.7
+    },
+    "cp": {
+      "Const": 232.0
+    },
+    "alpha_cte": {
+      "Const": 2.16e-05
+    },
+    "emissivity": {
+      "Const": 0.25
+    },
+    "sigma_el": {
+      "Const": 7600000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "tim_silicone_5w",
+    "name": "Thermal Interface Pad (Silicone 5 W/m·K)",
+    "category": "PcbPackaging",
+    "description": "Compliant ceramic-filled silicone gap filler / TIM pad with k = 5.0 W/(m·K).",
+    "color": [
+      110,
+      162,
+      198,
+      255
+    ],
+    "rho": {
+      "Const": 3100.0
+    },
+    "youngs": {
+      "Const": 1500000.0
+    },
+    "poisson": {
+      "Const": 0.48
+    },
+    "k_th": {
+      "Const": 5.0
+    },
+    "cp": {
+      "Const": 1000.0
+    },
+    "alpha_cte": {
+      "Const": 0.00018
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 5.5
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "aln_ceramic",
+    "name": "Aluminum Nitride (AlN) Ceramic",
+    "category": "PcbPackaging",
+    "description": "High-conductivity electrically insulating power-module DBC substrate ceramic (k = 180 W/(m·K) at 293 K).",
+    "color": [
+      214,
+      212,
+      206,
+      255
+    ],
+    "rho": {
+      "Const": 3260.0
+    },
+    "youngs": {
+      "Const": 330000000000.0
+    },
+    "poisson": {
+      "Const": 0.24
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            180.0
+          ],
+          [
+            373.15,
+            145.0
+          ],
+          [
+            473.15,
+            110.0
+          ],
+          [
+            673.15,
+            72.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Const": 740.0
+    },
+    "alpha_cte": {
+      "Const": 4.5e-06
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 8.9
+    },
+    "tan_delta": {
+      "Const": 0.0005
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "silicon",
+    "name": "Silicon (Single-Crystal Die)",
+    "category": "Semiconductor",
+    "description": "Monocrystalline silicon IC/chiplet die with temperature-dependent thermal conductivity k(T).",
+    "color": [
+      96,
+      104,
+      120,
+      255
+    ],
+    "rho": {
+      "Const": 2329.0
+    },
+    "youngs": {
+      "Const": 165000000000.0
+    },
+    "poisson": {
+      "Const": 0.22
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            250.0,
+            191.0
+          ],
+          [
+            293.15,
+            148.0
+          ],
+          [
+            373.15,
+            105.0
+          ],
+          [
+            473.15,
+            80.0
+          ],
+          [
+            673.15,
+            51.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            250.0,
+            650.0
+          ],
+          [
+            293.15,
+            712.0
+          ],
+          [
+            373.15,
+            765.0
+          ],
+          [
+            473.15,
+            815.0
+          ],
+          [
+            673.15,
+            868.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 2.6e-06
+    },
+    "emissivity": {
+      "Const": 0.65
+    },
+    "sigma_el": {
+      "Const": 0.001
+    },
+    "eps_r": {
+      "Const": 11.7
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 3.48
+    },
+    "dn_dt": 0.000186
+  },
+  {
+    "id": "sic_4h",
+    "name": "Silicon Carbide (4H-SiC)",
+    "category": "Semiconductor",
+    "description": "Wide-bandgap 4H-SiC power semiconductor die with high thermal conductivity k(T) = 370 W/(m·K) at 293 K.",
+    "color": [
+      86,
+      114,
+      108,
+      255
+    ],
+    "rho": {
+      "Const": 3210.0
+    },
+    "youngs": {
+      "Const": 450000000000.0
+    },
+    "poisson": {
+      "Const": 0.19
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            370.0
+          ],
+          [
+            373.15,
+            270.0
+          ],
+          [
+            473.15,
+            195.0
+          ],
+          [
+            673.15,
+            120.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            690.0
+          ],
+          [
+            373.15,
+            820.0
+          ],
+          [
+            473.15,
+            930.0
+          ],
+          [
+            673.15,
+            1050.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 4e-06
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 100.0
+    },
+    "eps_r": {
+      "Const": 9.7
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 2.65
+    },
+    "dn_dt": 4e-05
+  },
+  {
+    "id": "nbk7",
+    "name": "Borosilicate Crown Glass (BK7-type)",
+    "category": "OpticalGlass",
+    "description": "Standard borosilicate crown glass (BK7-type) with 3-term Sellmeier dispersion (n_d = 1.5168 at 587.56 nm, coefficients from refractiveindex.info, CC0) and dn/dT.",
+    "color": [
+      188,
+      224,
+      240,
+      140
+    ],
+    "rho": {
+      "Const": 2510.0
+    },
+    "youngs": {
+      "Const": 82000000000.0
+    },
+    "poisson": {
+      "Const": 0.206
+    },
+    "k_th": {
+      "Const": 1.114
+    },
+    "cp": {
+      "Const": 858.0
+    },
+    "alpha_cte": {
+      "Const": 7.1e-06
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-13
+    },
+    "eps_r": {
+      "Const": 6.7
+    },
+    "tan_delta": {
+      "Const": 0.004
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.5168
+    },
+    "sellmeier": [
+      1.03961212,
+      0.231792344,
+      1.01046945,
+      0.00600069867,
+      0.0200179144,
+      103.560653
+    ],
+    "dn_dt": 3e-06
+  },
+  {
+    "id": "fused_silica",
+    "name": "Fused Silica (UV-Grade SiO2)",
+    "category": "OpticalGlass",
+    "description": "Synthetic amorphous silica with ultra-low CTE (0.55 ppm/K) and exact Malitson (1965) Sellmeier dispersion (n_d = 1.45846).",
+    "color": [
+      212,
+      236,
+      248,
+      128
+    ],
+    "rho": {
+      "Const": 2203.0
+    },
+    "youngs": {
+      "Const": 72700000000.0
+    },
+    "poisson": {
+      "Const": 0.165
+    },
+    "k_th": {
+      "Const": 1.38
+    },
+    "cp": {
+      "Const": 740.0
+    },
+    "alpha_cte": {
+      "Const": 5.5e-07
+    },
+    "emissivity": {
+      "Const": 0.88
+    },
+    "sigma_el": {
+      "Const": 1e-16
+    },
+    "eps_r": {
+      "Const": 3.8
+    },
+    "tan_delta": {
+      "Const": 0.0001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.45846
+    },
+    "sellmeier": [
+      0.6961663,
+      0.4079426,
+      0.8974794,
+      0.00467914826,
+      0.0135120631,
+      97.9340025
+    ],
+    "dn_dt": 1e-05
+  },
+  {
+    "id": "caf2",
+    "name": "Calcium Fluoride (CaF2)",
+    "category": "OpticalGlass",
+    "description": "UV-to-IR low-dispersion crystal with Malitson (1963) Sellmeier (n_d = 1.43385) and negative dn/dT for optical athermalization.",
+    "color": [
+      218,
+      232,
+      250,
+      140
+    ],
+    "rho": {
+      "Const": 3180.0
+    },
+    "youngs": {
+      "Const": 75800000000.0
+    },
+    "poisson": {
+      "Const": 0.26
+    },
+    "k_th": {
+      "Const": 9.71
+    },
+    "cp": {
+      "Const": 854.0
+    },
+    "alpha_cte": {
+      "Const": 1.89e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 6.76
+    },
+    "tan_delta": {
+      "Const": 0.0002
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.43385
+    },
+    "sellmeier": [
+      0.5675888,
+      0.4710914,
+      3.8484723,
+      0.00252643,
+      0.0100783328,
+      1200.55597
+    ],
+    "dn_dt": -1.06e-05
+  },
+  {
+    "id": "water_liquid",
+    "name": "Liquid Water (1 atm)",
+    "category": "CoolantFluid",
+    "description": "Pure liquid water (273-373 K) with temperature-dependent density, thermal conductivity, and specific heat.",
+    "color": [
+      66,
+      152,
+      224,
+      180
+    ],
+    "rho": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            999.84
+          ],
+          [
+            293.15,
+            998.21
+          ],
+          [
+            313.15,
+            992.22
+          ],
+          [
+            333.15,
+            983.2
+          ],
+          [
+            353.15,
+            971.8
+          ],
+          [
+            373.15,
+            958.37
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "youngs": {
+      "Const": 2150000000.0
+    },
+    "poisson": {
+      "Const": 0.499
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            0.561
+          ],
+          [
+            293.15,
+            0.598
+          ],
+          [
+            313.15,
+            0.631
+          ],
+          [
+            333.15,
+            0.654
+          ],
+          [
+            353.15,
+            0.67
+          ],
+          [
+            373.15,
+            0.679
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            4217.0
+          ],
+          [
+            293.15,
+            4184.0
+          ],
+          [
+            313.15,
+            4179.0
+          ],
+          [
+            333.15,
+            4185.0
+          ],
+          [
+            353.15,
+            4196.0
+          ],
+          [
+            373.15,
+            4216.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 0.000207
+    },
+    "emissivity": {
+      "Const": 0.95
+    },
+    "sigma_el": {
+      "Const": 5.5e-06
+    },
+    "eps_r": {
+      "Const": 80.1
+    },
+    "tan_delta": {
+      "Const": 0.05
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.333
+    },
+    "dn_dt": -9e-05
+  },
+  {
+    "id": "eg_50_50",
+    "name": "50/50 Ethylene Glycol-Water",
+    "category": "CoolantFluid",
+    "description": "Automotive / EV battery 50 vol% ethylene glycol-water antifreeze coolant (-37 °C freeze point).",
+    "color": [
+      56,
+      186,
+      134,
+      190
+    ],
+    "rho": {
+      "Inline1D": {
+        "pts": [
+          [
+            253.15,
+            1094.0
+          ],
+          [
+            273.15,
+            1084.0
+          ],
+          [
+            293.15,
+            1072.0
+          ],
+          [
+            333.15,
+            1046.0
+          ],
+          [
+            373.15,
+            1015.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "youngs": {
+      "Const": 2200000000.0
+    },
+    "poisson": {
+      "Const": 0.499
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            253.15,
+            0.365
+          ],
+          [
+            293.15,
+            0.382
+          ],
+          [
+            333.15,
+            0.405
+          ],
+          [
+            373.15,
+            0.42
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            253.15,
+            3100.0
+          ],
+          [
+            293.15,
+            3280.0
+          ],
+          [
+            333.15,
+            3470.0
+          ],
+          [
+            373.15,
+            3640.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 0.00055
+    },
+    "emissivity": {
+      "Const": 0.95
+    },
+    "sigma_el": {
+      "Const": 0.0001
+    },
+    "eps_r": {
+      "Const": 60.0
+    },
+    "tan_delta": {
+      "Const": 0.08
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.385
+    }
+  },
+  {
+    "id": "pg_30",
+    "name": "30% Propylene Glycol-Water",
+    "category": "CoolantFluid",
+    "description": "30 vol% propylene glycol-water heat-transfer coolant for liquid cooling loops.",
+    "color": [
+      108,
+      178,
+      228,
+      190
+    ],
+    "rho": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            1034.0
+          ],
+          [
+            293.15,
+            1028.0
+          ],
+          [
+            313.15,
+            1018.0
+          ],
+          [
+            333.15,
+            1005.0
+          ],
+          [
+            353.15,
+            991.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "youngs": {
+      "Const": 2100000000.0
+    },
+    "poisson": {
+      "Const": 0.499
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            0.425
+          ],
+          [
+            293.15,
+            0.44
+          ],
+          [
+            313.15,
+            0.46
+          ],
+          [
+            333.15,
+            0.478
+          ],
+          [
+            353.15,
+            0.49
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            3780.0
+          ],
+          [
+            293.15,
+            3850.0
+          ],
+          [
+            313.15,
+            3915.0
+          ],
+          [
+            333.15,
+            3970.0
+          ],
+          [
+            353.15,
+            4020.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 0.00045
+    },
+    "emissivity": {
+      "Const": 0.95
+    },
+    "sigma_el": {
+      "Const": 2e-05
+    },
+    "eps_r": {
+      "Const": 68.0
+    },
+    "tan_delta": {
+      "Const": 0.06
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.366
+    }
+  },
+  {
+    "id": "paraffin_rt42",
+    "name": "Paraffin PCM (~42 °C melt)",
+    "category": "PhaseChange",
+    "description": "Organic paraffin phase-change thermal storage wax (T_m = 315.15 K, ΔT = 4 K, L_f = 165 kJ/kg); generic class values.",
+    "color": [
+      240,
+      224,
+      172,
+      220
+    ],
+    "rho": {
+      "Inline1D": {
+        "pts": [
+          [
+            293.15,
+            880.0
+          ],
+          [
+            313.15,
+            870.0
+          ],
+          [
+            317.15,
+            765.0
+          ],
+          [
+            353.15,
+            750.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "youngs": {
+      "Const": 150000000.0
+    },
+    "poisson": {
+      "Const": 0.42
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 2000.0
+    },
+    "alpha_cte": {
+      "Const": 0.00015
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "pcm": {
+      "t_melt": 315.15,
+      "dt_mushy": 4.0,
+      "latent_heat": 165000.0,
+      "k_liquid": 0.2,
+      "cp_liquid": 2000.0
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 2.2
+    },
+    "tan_delta": {
+      "Const": 0.0005
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "pao_dielectric",
+    "name": "PAO Synthetic Dielectric Coolant",
+    "category": "CoolantFluid",
+    "description": "Polyalphaolefin single-phase dielectric immersion fluid for AI servers, power electronics, and e-motor oil cooling.",
+    "color": [
+      232,
+      206,
+      128,
+      175
+    ],
+    "rho": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            824.0
+          ],
+          [
+            293.15,
+            810.0
+          ],
+          [
+            333.15,
+            784.0
+          ],
+          [
+            373.15,
+            758.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "youngs": {
+      "Const": 1400000000.0
+    },
+    "poisson": {
+      "Const": 0.499
+    },
+    "k_th": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            0.149
+          ],
+          [
+            293.15,
+            0.145
+          ],
+          [
+            333.15,
+            0.139
+          ],
+          [
+            373.15,
+            0.133
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "cp": {
+      "Inline1D": {
+        "pts": [
+          [
+            273.15,
+            2070.0
+          ],
+          [
+            293.15,
+            2150.0
+          ],
+          [
+            333.15,
+            2310.0
+          ],
+          [
+            373.15,
+            2470.0
+          ]
+        ],
+        "interp": "MonotonicCubic"
+      }
+    },
+    "alpha_cte": {
+      "Const": 0.00078
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 2.1
+    },
+    "tan_delta": {
+      "Const": 0.0002
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.456
+    }
+  },
+  {
+    "id": "m19_silicon_steel",
+    "name": "Non-Oriented Electrical Steel (0.35 mm)",
+    "category": "Magnetic",
+    "description": "Non-oriented 3% Si electrical lamination steel (M19-class, 0.35 mm) with class-typical nonlinear B-H curve, Steinmetz core loss, and Curie transition at 1013 K.",
+    "color": [
+      118,
+      126,
+      138,
+      255
+    ],
+    "rho": {
+      "Const": 7650.0
+    },
+    "youngs": {
+      "Const": 185000000000.0
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "yield_stress": {
+      "Const": 350000000.0
+    },
+    "hardening_modulus": {
+      "Const": 1200000000.0
+    },
+    "k_th": {
+      "Const": 28.0
+    },
+    "k_th_ortho": [
+      {
+        "Const": 28.0
+      },
+      {
+        "Const": 28.0
+      },
+      {
+        "Const": 2.5
+      }
+    ],
+    "cp": {
+      "Const": 460.0
+    },
+    "alpha_cte": {
+      "Const": 1.2e-05
+    },
+    "emissivity": {
+      "Const": 0.55
+    },
+    "sigma_el": {
+      "Const": 2000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 4000.0
+    },
+    "curie_temp": 1013.15,
+    "steinmetz": [
+      12.0,
+      1.6,
+      2.0
+    ]
+  },
+  {
+    "id": "ndfeb_n42sh",
+    "name": "Sintered NdFeB Magnet (N42-class)",
+    "category": "Magnetic",
+    "description": "Sintered NdFeB magnet of the N42 grade class (B_r = 1.30 T at 25 °C, α_Br = -0.12%/K, T_C = 310 °C), e.g. for IPM traction motors; class-typical values.",
+    "color": [
+      98,
+      112,
+      134,
+      255
+    ],
+    "rho": {
+      "Const": 7500.0
+    },
+    "youngs": {
+      "Const": 160000000000.0
+    },
+    "poisson": {
+      "Const": 0.24
+    },
+    "k_th": {
+      "Const": 9.0
+    },
+    "cp": {
+      "Const": 440.0
+    },
+    "alpha_cte": {
+      "Const": 5e-06
+    },
+    "emissivity": {
+      "Const": 0.3
+    },
+    "sigma_el": {
+      "Const": 690000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.05
+    },
+    "curie_temp": 583.15,
+    "br_remanence": {
+      "Poly": {
+        "coeffs": [
+          1.3,
+          -0.00156
+        ],
+        "t_ref": 298.15
+      }
+    }
+  },
+  {
+    "id": "ferrite_n87",
+    "name": "MnZn Power Ferrite",
+    "category": "Magnetic",
+    "description": "MnZn soft ferrite for power transformers and inductors (25-500 kHz, class-typical nonlinear B-H, Steinmetz loss, T_C = 210 °C).",
+    "color": [
+      72,
+      74,
+      80,
+      255
+    ],
+    "rho": {
+      "Const": 4850.0
+    },
+    "youngs": {
+      "Const": 150000000000.0
+    },
+    "poisson": {
+      "Const": 0.25
+    },
+    "k_th": {
+      "Const": 4.0
+    },
+    "cp": {
+      "Const": 750.0
+    },
+    "alpha_cte": {
+      "Const": 1e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 0.1
+    },
+    "eps_r": {
+      "Const": 12.0
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 2200.0
+    },
+    "curie_temp": 483.15,
+    "steinmetz": [
+      9.5,
+      1.25,
+      2.35
+    ]
+  },
+  {
+    "id": "cfrp_t300_epoxy",
+    "name": "Carbon/Epoxy UD Laminate (standard-modulus fiber)",
+    "category": "Composite",
+    "description": "Unidirectional standard-modulus carbon-fiber/epoxy composite (E1 = 135 GPa, E2 = 10 GPa, G12 = 5 GPa, ν12 = 0.30, orthotropic thermal conductivity); class-typical values.",
+    "color": [
+      56,
+      58,
+      64,
+      255
+    ],
+    "rho": {
+      "Const": 1580.0
+    },
+    "youngs": {
+      "Const": 135000000000.0
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "orthotropic": {
+      "e1": {
+        "Const": 135000000000.0
+      },
+      "e2": {
+        "Const": 10000000000.0
+      },
+      "e3": {
+        "Const": 10000000000.0
+      },
+      "g12": {
+        "Const": 5000000000.0
+      },
+      "g23": {
+        "Const": 3500000000.0
+      },
+      "g13": {
+        "Const": 5000000000.0
+      },
+      "nu12": {
+        "Const": 0.3
+      },
+      "nu23": {
+        "Const": 0.4
+      },
+      "nu13": {
+        "Const": 0.3
+      }
+    },
+    "k_th": {
+      "Const": 7.0
+    },
+    "k_th_ortho": [
+      {
+        "Const": 7.0
+      },
+      {
+        "Const": 0.7
+      },
+      {
+        "Const": 0.7
+      }
+    ],
+    "cp": {
+      "Const": 900.0
+    },
+    "alpha_cte": {
+      "Const": 5e-07
+    },
+    "emissivity": {
+      "Const": 0.88
+    },
+    "sigma_el": {
+      "Const": 20000.0
+    },
+    "eps_r": {
+      "Const": 4.5
+    },
+    "tan_delta": {
+      "Const": 0.02
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "nitinol_superelastic",
+    "name": "Nitinol (Superelastic NiTi)",
+    "category": "StructuralAlloy",
+    "description": "Biomedical / compliant-mechanism superelastic Ni-55.8wt%Ti shape-memory alloy (body-temp T0 = 37 °C).",
+    "color": [
+      164,
+      174,
+      184,
+      255
+    ],
+    "rho": {
+      "Const": 6450.0
+    },
+    "youngs": {
+      "Const": 75000000000.0
+    },
+    "poisson": {
+      "Const": 0.33
+    },
+    "yield_stress": {
+      "Const": 400000000.0
+    },
+    "constitutive": {
+      "NitinolSuperelastic": {
+        "e_a": 75000000000.0,
+        "e_m": 35000000000.0,
+        "sigma_ms": 400000000.0,
+        "sigma_mf": 480000000.0,
+        "sigma_as": 220000000.0,
+        "sigma_af": 150000000.0,
+        "eps_l": 0.06,
+        "c_m": 6500000.0,
+        "t0": 310.15
+      }
+    },
+    "k_th": {
+      "Const": 18.0
+    },
+    "cp": {
+      "Const": 837.0
+    },
+    "alpha_cte": {
+      "Const": 1.1e-05
+    },
+    "emissivity": {
+      "Const": 0.4
+    },
+    "sigma_el": {
+      "Const": 1220000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0002
+    }
+  },
+  {
+    "id": "natural_rubber_mr",
+    "name": "Natural Rubber (Mooney-Rivlin)",
+    "category": "Polymer",
+    "description": "Vulcanised natural rubber, two-parameter Mooney-Rivlin with initial shear modulus 0.4 MPa (C10 + C01 = 0.2 MPa) and C01/C10 = 0.2, the range of the Rivlin and Saunders (1951) fits to the Treloar (1944) data; nearly incompressible (K = 200 MPa).",
+    "color": [
+      58,
+      52,
+      48,
+      255
+    ],
+    "rho": {
+      "Const": 930.0
+    },
+    "youngs": {
+      "Const": 1267000.0
+    },
+    "poisson": {
+      "Const": 0.4995
+    },
+    "constitutive": {
+      "MooneyRivlin": {
+        "c10": 166700.0,
+        "c01": 33300.0,
+        "d1": 1e-08
+      }
+    },
+    "k_th": {
+      "Const": 0.13
+    },
+    "cp": {
+      "Const": 1900.0
+    },
+    "alpha_cte": {
+      "Const": 0.00022
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 2.5
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "natural_rubber_ogden",
+    "name": "Natural Rubber (Ogden, Treloar)",
+    "category": "Polymer",
+    "description": "Vulcanised natural rubber, three-term Ogden fit to the Treloar (1944) uniaxial, equibiaxial and pure shear data with the coefficients of Ogden (1972, Proc. R. Soc. Lond. A 326): mu = 0.63, 0.0012, -0.01 MPa and alpha = 1.3, 5.0, -2.0 (initial shear modulus 0.42 MPa); nearly incompressible (K = 200 MPa).",
+    "color": [
+      74,
+      60,
+      54,
+      255
+    ],
+    "rho": {
+      "Const": 930.0
+    },
+    "youngs": {
+      "Const": 1267000.0
+    },
+    "poisson": {
+      "Const": 0.4995
+    },
+    "constitutive": {
+      "Ogden": {
+        "mu": [
+          630000.0,
+          1200.0,
+          -10000.0
+        ],
+        "alpha": [
+          1.3,
+          5.0,
+          -2.0
+        ],
+        "k_bulk": 200000000.0
+      }
+    },
+    "k_th": {
+      "Const": 0.13
+    },
+    "cp": {
+      "Const": 1900.0
+    },
+    "alpha_cte": {
+      "Const": 0.00022
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-14
+    },
+    "eps_r": {
+      "Const": 2.5
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "polycarbonate",
+    "name": "Polycarbonate (PC) Safety Glazing",
+    "category": "OpticalGlass",
+    "description": "Impact-resistant bisphenol-A polycarbonate glazing (n_d = 1.585, Callister & Rethwisch).",
+    "color": [
+      173,
+      214,
+      240,
+      82
+    ],
+    "appearance": {
+      "color": [
+        173,
+        214,
+        240,
+        82
+      ],
+      "metallic": 0.0,
+      "roughness": 0.06,
+      "opacity": 0.32,
+      "transmission": 0.88,
+      "ior": 1.585
+    },
+    "rho": {
+      "Const": 1200.0
+    },
+    "youngs": {
+      "Const": 2300000000.0
+    },
+    "poisson": {
+      "Const": 0.37
+    },
+    "yield_stress": {
+      "Const": 62000000.0
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 1200.0
+    },
+    "alpha_cte": {
+      "Const": 6.8e-05
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-15
+    },
+    "eps_r": {
+      "Const": 3.0
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.585
+    }
+  },
+  {
+    "id": "pmma_acrylic",
+    "name": "PMMA Acrylic Sheet",
+    "category": "OpticalGlass",
+    "description": "Optical-grade poly(methyl methacrylate) acrylic (n_d = 1.490, Callister & Rethwisch).",
+    "color": [
+      226,
+      238,
+      244,
+      82
+    ],
+    "appearance": {
+      "color": [
+        226,
+        238,
+        244,
+        82
+      ],
+      "metallic": 0.0,
+      "roughness": 0.05,
+      "opacity": 0.32,
+      "transmission": 0.9,
+      "ior": 1.49
+    },
+    "rho": {
+      "Const": 1180.0
+    },
+    "youngs": {
+      "Const": 3100000000.0
+    },
+    "poisson": {
+      "Const": 0.37
+    },
+    "yield_stress": {
+      "Const": 65000000.0
+    },
+    "k_th": {
+      "Const": 0.19
+    },
+    "cp": {
+      "Const": 1470.0
+    },
+    "alpha_cte": {
+      "Const": 7e-05
+    },
+    "emissivity": {
+      "Const": 0.92
+    },
+    "sigma_el": {
+      "Const": 1e-15
+    },
+    "eps_r": {
+      "Const": 3.2
+    },
+    "tan_delta": {
+      "Const": 0.02
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.49
+    }
+  },
+  {
+    "id": "soda_lime_glass",
+    "name": "Soda-Lime Window Glass",
+    "category": "OpticalGlass",
+    "description": "Standard soda-lime silicate float glass (n_d = 1.52, E = 70 GPa, Incropera & DeWitt).",
+    "color": [
+      202,
+      234,
+      246,
+      77
+    ],
+    "appearance": {
+      "color": [
+        202,
+        234,
+        246,
+        77
+      ],
+      "metallic": 0.02,
+      "roughness": 0.03,
+      "opacity": 0.3,
+      "transmission": 0.92,
+      "ior": 1.52
+    },
+    "rho": {
+      "Const": 2500.0
+    },
+    "youngs": {
+      "Const": 70000000000.0
+    },
+    "poisson": {
+      "Const": 0.23
+    },
+    "k_th": {
+      "Const": 1.05
+    },
+    "cp": {
+      "Const": 840.0
+    },
+    "alpha_cte": {
+      "Const": 8.6e-06
+    },
+    "emissivity": {
+      "Const": 0.92
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 7.0
+    },
+    "tan_delta": {
+      "Const": 0.005
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.52
+    }
+  },
+  {
+    "id": "glass",
+    "name": "Window Glass",
+    "category": "OpticalGlass",
+    "description": "General clear window glass (soda-lime silicate, n_d = 1.52).",
+    "color": [
+      202,
+      234,
+      246,
+      77
+    ],
+    "appearance": {
+      "color": [
+        202,
+        234,
+        246,
+        77
+      ],
+      "metallic": 0.02,
+      "roughness": 0.03,
+      "opacity": 0.3,
+      "transmission": 0.92,
+      "ior": 1.52
+    },
+    "rho": {
+      "Const": 2500.0
+    },
+    "youngs": {
+      "Const": 70000000000.0
+    },
+    "poisson": {
+      "Const": 0.23
+    },
+    "k_th": {
+      "Const": 1.05
+    },
+    "cp": {
+      "Const": 840.0
+    },
+    "alpha_cte": {
+      "Const": 8.6e-06
+    },
+    "emissivity": {
+      "Const": 0.92
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 7.0
+    },
+    "tan_delta": {
+      "Const": 0.005
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.52
+    }
+  },
+  {
+    "id": "safety_mesh",
+    "name": "Safety Guard Wire Mesh",
+    "category": "StructuralAlloy",
+    "description": "Perforated industrial perimeter-guard steel wire mesh (effective bulk density 620 kg/m³, translucent visual screen).",
+    "color": [
+      219,
+      173,
+      31,
+      107
+    ],
+    "appearance": {
+      "color": [
+        219,
+        173,
+        31,
+        107
+      ],
+      "metallic": 0.25,
+      "roughness": 0.45,
+      "opacity": 0.42,
+      "transmission": 0.55,
+      "ior": 1.0
+    },
+    "rho": {
+      "Const": 620.0
+    },
+    "youngs": {
+      "Const": 40000000000.0
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "yield_stress": {
+      "Const": 250000000.0
+    },
+    "k_th": {
+      "Const": 15.0
+    },
+    "cp": {
+      "Const": 460.0
+    },
+    "alpha_cte": {
+      "Const": 1.2e-05
+    },
+    "emissivity": {
+      "Const": 0.65
+    },
+    "sigma_el": {
+      "Const": 1000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 10.0
+    }
+  },
+  {
+    "id": "cast_iron",
+    "name": "Gray Cast Iron (EN-GJL-250)",
+    "category": "StructuralAlloy",
+    "description": "Machine-tool grade gray cast iron for damped bases, beds, and columns (E = 110 GPa, rho = 7200 kg/m³).",
+    "color": [
+      56,
+      61,
+      69,
+      255
+    ],
+    "appearance": {
+      "color": [
+        56,
+        61,
+        69,
+        255
+      ],
+      "metallic": 0.72,
+      "roughness": 0.52,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 7200.0
+    },
+    "youngs": {
+      "Const": 110000000000.0
+    },
+    "poisson": {
+      "Const": 0.26
+    },
+    "yield_stress": {
+      "Const": 250000000.0
+    },
+    "k_th": {
+      "Const": 48.0
+    },
+    "cp": {
+      "Const": 460.0
+    },
+    "alpha_cte": {
+      "Const": 1.05e-05
+    },
+    "emissivity": {
+      "Const": 0.75
+    },
+    "sigma_el": {
+      "Const": 1500000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 120.0
+    }
+  },
+  {
+    "id": "al_extrusion",
+    "name": "Aluminum T-Slot Extrusion (6063-T5)",
+    "category": "StructuralAlloy",
+    "description": "Anodized hollow aluminum structural framing profile (effective bulk density 1150 kg/m³).",
+    "color": [
+      204,
+      209,
+      217,
+      255
+    ],
+    "appearance": {
+      "color": [
+        204,
+        209,
+        217,
+        255
+      ],
+      "metallic": 0.88,
+      "roughness": 0.3,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 1150.0
+    },
+    "youngs": {
+      "Const": 69000000000.0
+    },
+    "poisson": {
+      "Const": 0.33
+    },
+    "yield_stress": {
+      "Const": 145000000.0
+    },
+    "k_th": {
+      "Const": 200.0
+    },
+    "cp": {
+      "Const": 900.0
+    },
+    "alpha_cte": {
+      "Const": 2.34e-05
+    },
+    "emissivity": {
+      "Const": 0.25
+    },
+    "sigma_el": {
+      "Const": 30000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "sheet_metal_enclosure",
+    "name": "Powder-Coated Steel Enclosure",
+    "category": "StructuralAlloy",
+    "description": "Light-gray powder-coated folded steel cabinet paneling (effective bulk density 1180 kg/m³).",
+    "color": [
+      222,
+      227,
+      232,
+      255
+    ],
+    "appearance": {
+      "color": [
+        222,
+        227,
+        232,
+        255
+      ],
+      "metallic": 0.2,
+      "roughness": 0.42,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 1180.0
+    },
+    "youngs": {
+      "Const": 200000000000.0
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "yield_stress": {
+      "Const": 250000000.0
+    },
+    "k_th": {
+      "Const": 45.0
+    },
+    "cp": {
+      "Const": 470.0
+    },
+    "alpha_cte": {
+      "Const": 1.2e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 5000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 100.0
+    }
+  },
+  {
+    "id": "sheet_metal_guard",
+    "name": "Powder-Coated Safety Guard Steel",
+    "category": "StructuralAlloy",
+    "description": "Industrial blue-slate powder-coated machine guard sheet metal (effective bulk density 950 kg/m³).",
+    "color": [
+      51,
+      87,
+      122,
+      255
+    ],
+    "appearance": {
+      "color": [
+        51,
+        87,
+        122,
+        255
+      ],
+      "metallic": 0.22,
+      "roughness": 0.4,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 950.0
+    },
+    "youngs": {
+      "Const": 200000000000.0
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "yield_stress": {
+      "Const": 250000000.0
+    },
+    "k_th": {
+      "Const": 45.0
+    },
+    "cp": {
+      "Const": 470.0
+    },
+    "alpha_cte": {
+      "Const": 1.2e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 5000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 100.0
+    }
+  },
+  {
+    "id": "motor_housing",
+    "name": "Cast Industrial Motor Housing",
+    "category": "StructuralAlloy",
+    "description": "Dark charcoal painted cast motor/actuator housing (effective bulk density 4200 kg/m³).",
+    "color": [
+      46,
+      56,
+      71,
+      255
+    ],
+    "appearance": {
+      "color": [
+        46,
+        56,
+        71,
+        255
+      ],
+      "metallic": 0.55,
+      "roughness": 0.44,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 4200.0
+    },
+    "youngs": {
+      "Const": 110000000000.0
+    },
+    "poisson": {
+      "Const": 0.28
+    },
+    "yield_stress": {
+      "Const": 220000000.0
+    },
+    "k_th": {
+      "Const": 45.0
+    },
+    "cp": {
+      "Const": 480.0
+    },
+    "alpha_cte": {
+      "Const": 1.2e-05
+    },
+    "emissivity": {
+      "Const": 0.82
+    },
+    "sigma_el": {
+      "Const": 2000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 50.0
+    }
+  },
+  {
+    "id": "electronics_bay",
+    "name": "Anodized Electronics Housing",
+    "category": "PcbPackaging",
+    "description": "Packaged industrial PLC/drive/sensor electronics module housing (effective bulk density 1450 kg/m³).",
+    "color": [
+      71,
+      84,
+      97,
+      255
+    ],
+    "appearance": {
+      "color": [
+        71,
+        84,
+        97,
+        255
+      ],
+      "metallic": 0.35,
+      "roughness": 0.42,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 1450.0
+    },
+    "youngs": {
+      "Const": 68000000000.0
+    },
+    "poisson": {
+      "Const": 0.33
+    },
+    "k_th": {
+      "Const": 35.0
+    },
+    "cp": {
+      "Const": 850.0
+    },
+    "alpha_cte": {
+      "Const": 1.8e-05
+    },
+    "emissivity": {
+      "Const": 0.84
+    },
+    "sigma_el": {
+      "Const": 100000.0
+    },
+    "eps_r": {
+      "Const": 3.5
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "granite",
+    "name": "Metrology Surface-Plate Granite",
+    "category": "Custom",
+    "description": "Black diabase metrology granite for CMM surface plates (rho = 2950 kg/m³, E = 60 GPa).",
+    "color": [
+      41,
+      43,
+      48,
+      255
+    ],
+    "appearance": {
+      "color": [
+        41,
+        43,
+        48,
+        255
+      ],
+      "metallic": 0.0,
+      "roughness": 0.32,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 2950.0
+    },
+    "youngs": {
+      "Const": 60000000000.0
+    },
+    "poisson": {
+      "Const": 0.25
+    },
+    "k_th": {
+      "Const": 2.9
+    },
+    "cp": {
+      "Const": 790.0
+    },
+    "alpha_cte": {
+      "Const": 6.5e-06
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-12
+    },
+    "eps_r": {
+      "Const": 6.0
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "belt_pvc",
+    "name": "PVC Conveyor Belting",
+    "category": "Polymer",
+    "description": "Matte industrial dark-green PVC conveyor belting (rho = 1150 kg/m³).",
+    "color": [
+      38,
+      82,
+      66,
+      255
+    ],
+    "appearance": {
+      "color": [
+        38,
+        82,
+        66,
+        255
+      ],
+      "metallic": 0.0,
+      "roughness": 0.72,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 1150.0
+    },
+    "youngs": {
+      "Const": 1200000000.0
+    },
+    "poisson": {
+      "Const": 0.42
+    },
+    "k_th": {
+      "Const": 0.18
+    },
+    "cp": {
+      "Const": 1050.0
+    },
+    "alpha_cte": {
+      "Const": 7e-05
+    },
+    "emissivity": {
+      "Const": 0.92
+    },
+    "sigma_el": {
+      "Const": 1e-13
+    },
+    "eps_r": {
+      "Const": 3.2
+    },
+    "tan_delta": {
+      "Const": 0.02
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "safety_yellow",
+    "name": "Safety Yellow Powder Coat",
+    "category": "StructuralAlloy",
+    "description": "High-visibility safety yellow powder-coated structural aluminum/steel (ISO 3864).",
+    "color": [
+      240,
+      194,
+      26,
+      255
+    ],
+    "appearance": {
+      "color": [
+        240,
+        194,
+        26,
+        255
+      ],
+      "metallic": 0.12,
+      "roughness": 0.38,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 2700.0
+    },
+    "youngs": {
+      "Const": 69000000000.0
+    },
+    "poisson": {
+      "Const": 0.33
+    },
+    "yield_stress": {
+      "Const": 240000000.0
+    },
+    "k_th": {
+      "Const": 160.0
+    },
+    "cp": {
+      "Const": 896.0
+    },
+    "alpha_cte": {
+      "Const": 2.3e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 25000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "safety_orange",
+    "name": "Safety Orange Powder Coat",
+    "category": "StructuralAlloy",
+    "description": "High-visibility safety orange powder-coated industrial robot/guard finish.",
+    "color": [
+      235,
+      107,
+      31,
+      255
+    ],
+    "appearance": {
+      "color": [
+        235,
+        107,
+        31,
+        255
+      ],
+      "metallic": 0.12,
+      "roughness": 0.38,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 2700.0
+    },
+    "youngs": {
+      "Const": 69000000000.0
+    },
+    "poisson": {
+      "Const": 0.33
+    },
+    "yield_stress": {
+      "Const": 240000000.0
+    },
+    "k_th": {
+      "Const": 160.0
+    },
+    "cp": {
+      "Const": 896.0
+    },
+    "alpha_cte": {
+      "Const": 2.3e-05
+    },
+    "emissivity": {
+      "Const": 0.85
+    },
+    "sigma_el": {
+      "Const": 25000000.0
+    },
+    "eps_r": {
+      "Const": 1.0
+    },
+    "tan_delta": {
+      "Const": 0.0
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "battery_cell_nmc",
+    "name": "NMC Lithium-Ion Cell Pack",
+    "category": "Custom",
+    "description": "Prismatic aluminum-cased NMC lithium-ion battery module (homogenized bulk properties).",
+    "color": [
+      56,
+      122,
+      173,
+      255
+    ],
+    "appearance": {
+      "color": [
+        56,
+        122,
+        173,
+        255
+      ],
+      "metallic": 0.45,
+      "roughness": 0.34,
+      "opacity": 1.0
+    },
+    "rho": {
+      "Const": 2150.0
+    },
+    "youngs": {
+      "Const": 15000000000.0
+    },
+    "poisson": {
+      "Const": 0.3
+    },
+    "k_th": {
+      "Const": 18.0
+    },
+    "cp": {
+      "Const": 1050.0
+    },
+    "alpha_cte": {
+      "Const": 2e-05
+    },
+    "emissivity": {
+      "Const": 0.7
+    },
+    "sigma_el": {
+      "Const": 10000.0
+    },
+    "eps_r": {
+      "Const": 4.0
+    },
+    "tan_delta": {
+      "Const": 0.01
+    },
+    "mu_r": {
+      "Const": 1.0
+    }
+  },
+  {
+    "id": "led_red",
+    "name": "Andon LED Beacon (Red)",
+    "category": "OpticalGlass",
+    "description": "Translucent emissive polycarbonate red industrial status beacon lens.",
+    "color": [
+      235,
+      36,
+      36,
+      166
+    ],
+    "appearance": {
+      "color": [
+        235,
+        36,
+        36,
+        166
+      ],
+      "metallic": 0.0,
+      "roughness": 0.14,
+      "opacity": 0.65,
+      "transmission": 0.45,
+      "emissive": [
+        235,
+        36,
+        36
+      ],
+      "emissive_strength": 1.8
+    },
+    "rho": {
+      "Const": 1200.0
+    },
+    "youngs": {
+      "Const": 2300000000.0
+    },
+    "poisson": {
+      "Const": 0.37
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 1200.0
+    },
+    "alpha_cte": {
+      "Const": 6.8e-05
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-15
+    },
+    "eps_r": {
+      "Const": 3.0
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.5
+    }
+  },
+  {
+    "id": "led_amber",
+    "name": "Andon LED Beacon (Amber)",
+    "category": "OpticalGlass",
+    "description": "Translucent emissive polycarbonate amber industrial status beacon lens.",
+    "color": [
+      245,
+      173,
+      26,
+      166
+    ],
+    "appearance": {
+      "color": [
+        245,
+        173,
+        26,
+        166
+      ],
+      "metallic": 0.0,
+      "roughness": 0.14,
+      "opacity": 0.65,
+      "transmission": 0.45,
+      "emissive": [
+        245,
+        173,
+        26
+      ],
+      "emissive_strength": 1.8
+    },
+    "rho": {
+      "Const": 1200.0
+    },
+    "youngs": {
+      "Const": 2300000000.0
+    },
+    "poisson": {
+      "Const": 0.37
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 1200.0
+    },
+    "alpha_cte": {
+      "Const": 6.8e-05
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-15
+    },
+    "eps_r": {
+      "Const": 3.0
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.5
+    }
+  },
+  {
+    "id": "led_green",
+    "name": "Andon LED Beacon (Green)",
+    "category": "OpticalGlass",
+    "description": "Translucent emissive polycarbonate green industrial status beacon lens.",
+    "color": [
+      36,
+      209,
+      71,
+      166
+    ],
+    "appearance": {
+      "color": [
+        36,
+        209,
+        71,
+        166
+      ],
+      "metallic": 0.0,
+      "roughness": 0.14,
+      "opacity": 0.65,
+      "transmission": 0.45,
+      "emissive": [
+        36,
+        209,
+        71
+      ],
+      "emissive_strength": 1.8
+    },
+    "rho": {
+      "Const": 1200.0
+    },
+    "youngs": {
+      "Const": 2300000000.0
+    },
+    "poisson": {
+      "Const": 0.37
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 1200.0
+    },
+    "alpha_cte": {
+      "Const": 6.8e-05
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-15
+    },
+    "eps_r": {
+      "Const": 3.0
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.5
+    }
+  },
+  {
+    "id": "led_blue",
+    "name": "Andon LED Beacon (Blue)",
+    "category": "OpticalGlass",
+    "description": "Translucent emissive polycarbonate blue industrial status beacon lens.",
+    "color": [
+      41,
+      122,
+      240,
+      166
+    ],
+    "appearance": {
+      "color": [
+        41,
+        122,
+        240,
+        166
+      ],
+      "metallic": 0.0,
+      "roughness": 0.14,
+      "opacity": 0.65,
+      "transmission": 0.45,
+      "emissive": [
+        41,
+        122,
+        240
+      ],
+      "emissive_strength": 1.8
+    },
+    "rho": {
+      "Const": 1200.0
+    },
+    "youngs": {
+      "Const": 2300000000.0
+    },
+    "poisson": {
+      "Const": 0.37
+    },
+    "k_th": {
+      "Const": 0.2
+    },
+    "cp": {
+      "Const": 1200.0
+    },
+    "alpha_cte": {
+      "Const": 6.8e-05
+    },
+    "emissivity": {
+      "Const": 0.9
+    },
+    "sigma_el": {
+      "Const": 1e-15
+    },
+    "eps_r": {
+      "Const": 3.0
+    },
+    "tan_delta": {
+      "Const": 0.001
+    },
+    "mu_r": {
+      "Const": 1.0
+    },
+    "n_refractive": {
+      "Const": 1.5
+    }
+  }
+]

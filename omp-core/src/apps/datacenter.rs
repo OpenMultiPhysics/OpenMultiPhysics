@@ -106,9 +106,7 @@ pub fn workload_to_fnspec(trace: &[WorkloadPoint]) -> FnSpec {
     if trace.is_empty() {
         return FnSpec::Const { v: 0.0 };
     }
-    FnSpec::Table {
-        pts: trace.iter().map(|p| [p.time_s, p.power_w]).collect(),
-    }
+    FnSpec::Table { pts: trace.iter().map(|p| [p.time_s, p.power_w]).collect() }
 }
 
 /// Parses a two-column workload CSV (`time_s,power_w`) with optional header line and `#` comments.
@@ -120,10 +118,8 @@ pub fn parse_workload_csv(csv: &str) -> Result<Vec<WorkloadPoint>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = line
-            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let cols: Vec<&str> =
+            line.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
         if cols.len() < 2 {
             return Err(format!("line {}: expected at least 2 columns (time_s, power_w)", line_no + 1));
         }
@@ -315,14 +311,7 @@ pub struct CduPumpSpec {
 impl CduPumpSpec {
     /// Typical 600 kW-class CDU centrifugal pump (18 m shut-off head, 420 L/min free delivery).
     pub fn cdu_600kw_default() -> Self {
-        Self {
-            h0_m: 18.0,
-            q_max_lpm: 420.0,
-            q_bep_lpm: 220.0,
-            eta_peak: 0.72,
-            eta_motor: 0.92,
-            heat_frac: 1.0,
-        }
+        Self { h0_m: 18.0, q_max_lpm: 420.0, q_bep_lpm: 220.0, eta_peak: 0.72, eta_motor: 0.92, heat_frac: 1.0 }
     }
 
     /// Flow rate $q$ [m³/s] delivered by one pump at speed ratio `speed_frac` against differential
@@ -462,8 +451,8 @@ impl Default for FacilityPlantSpec {
     fn default() -> Self {
         Self {
             w_class: AshraeWClass::W4,
-            t_supply_k: 308.15,        // 35 °C warm-water supply (W4)
-            t_ambient_k: 298.15,       // 25 °C outdoor ambient
+            t_supply_k: 308.15,  // 35 °C warm-water supply (W4)
+            t_ambient_k: 298.15, // 25 °C outdoor ambient
             dry_cooler_fan_frac: 0.025,
             air_cooling_cop: 4.0,
             heat_reuse_frac: 0.50,
@@ -586,10 +575,7 @@ pub struct PodSteadySolution {
 /// Solves the exact parallel hydraulic operating point for arbitrary per-pump speed ratios
 /// `pump_speeds` (length = total pumps installed; stopped pumps have speed 0).
 /// Returns `(pump_dp_pa, manifold_dp_pa, rack_flows_m3s, pump_flows_m3s)`.
-pub fn solve_pod_hydraulics(
-    spec: &PodNetworkSpec,
-    pump_speeds: &[f64],
-) -> (f64, f64, Vec<f64>, Vec<f64>) {
+pub fn solve_pod_hydraulics(spec: &PodNetworkSpec, pump_speeds: &[f64]) -> (f64, f64, Vec<f64>, Vec<f64>) {
     let s_max = pump_speeds.iter().copied().fold(0.0_f64, f64::max);
     let dp_shutoff_max = spec.rho_coolant * G_ACCEL * spec.pump.h0_m * s_max * s_max;
     if dp_shutoff_max <= 1e-6 || spec.racks.is_empty() {
@@ -620,10 +606,7 @@ pub fn solve_pod_hydraulics(
     let (mut lo, mut hi) = (0.0, dp_shutoff_max);
     for _ in 0..72 {
         let mid = 0.5 * (lo + hi);
-        let q_p: f64 = pump_speeds
-            .iter()
-            .map(|&s| spec.pump.flow_m3s_at_dp(s, mid, spec.rho_coolant))
-            .sum();
+        let q_p: f64 = pump_speeds.iter().map(|&s| spec.pump.flow_m3s_at_dp(s, mid, spec.rho_coolant)).sum();
         let (q_n, _, _) = eval_net(mid);
         if q_p > q_n {
             lo = mid;
@@ -633,10 +616,8 @@ pub fn solve_pod_hydraulics(
     }
     let dp_pump = 0.5 * (lo + hi);
     let (_, dp_br, q_racks) = eval_net(dp_pump);
-    let q_pumps: Vec<f64> = pump_speeds
-        .iter()
-        .map(|&s| spec.pump.flow_m3s_at_dp(s, dp_pump, spec.rho_coolant))
-        .collect();
+    let q_pumps: Vec<f64> =
+        pump_speeds.iter().map(|&s| spec.pump.flow_m3s_at_dp(s, dp_pump, spec.rho_coolant)).collect();
     (dp_pump, dp_br, q_racks, q_pumps)
 }
 
@@ -728,29 +709,17 @@ pub fn solve_pod_steady_with_speeds(spec: &PodNetworkSpec, pump_speeds: &[f64]) 
     let cop_carnot = t_dh / (t_dh - t_evap_hp).max(5.0);
     let eta_c = spec.plant.hp_carnot_eff.clamp(0.05, 1.0);
     let cop_hp = (eta_c * cop_carnot).min(cop_carnot).max(1.05_f64.min(cop_carnot));
-    let q_dh = if f_reuse > 0.0 {
-        q_reuse_evap * cop_hp / (cop_hp - 1.0).max(1e-6)
-    } else {
-        0.0
-    };
+    let q_dh = if f_reuse > 0.0 { q_reuse_evap * cop_hp / (cop_hp - 1.0).max(1e-6) } else { 0.0 };
     let p_hp_el = (q_dh - q_reuse_evap).max(0.0);
 
     let t0 = spec.plant.t_ambient_k;
     let ex_dh = q_dh * (1.0 - t0 / t_dh).max(0.0);
     let ex_evap = q_reuse_evap * (1.0 - t0 / t_ret.max(t0)).max(0.0);
-    let ex_eff = if p_hp_el + ex_evap > 1e-6 {
-        ex_dh / (p_hp_el + ex_evap)
-    } else {
-        0.0
-    };
+    let ex_eff = if p_hp_el + ex_evap > 1e-6 { ex_dh / (p_hp_el + ex_evap) } else { 0.0 };
 
     let p_cool_el = p_pump_el + p_dc_fan + p_air_el;
     let pue = if p_it_tot > 0.0 { (p_it_tot + p_cool_el) / p_it_tot } else { 1.0 };
-    let ere = if p_it_tot > 0.0 {
-        (p_it_tot + p_cool_el + p_hp_el - q_dh) / p_it_tot
-    } else {
-        1.0
-    };
+    let ere = if p_it_tot > 0.0 { (p_it_tot + p_cool_el + p_hp_el - q_dh) / p_it_tot } else { 1.0 };
 
     PodSteadySolution {
         total_flow_lpm: q_tot_m3s * 60_000.0,
@@ -854,11 +823,7 @@ pub fn simulate_cdu_pump_failover(
                 let ua = r.ua_at_flow(q_racks[i]);
                 let c_flow = spec.rho_coolant * spec.cp_coolant * q_racks[i];
                 // Effective conductance from cold-plate wall to supply fluid: 1/(1/UA + 1/(2*m_dot*cp))
-                let g_eff = if c_flow > 1e-6 {
-                    1.0 / (1.0 / ua.max(1e-6) + 1.0 / (2.0 * c_flow))
-                } else {
-                    0.0
-                };
+                let g_eff = if c_flow > 1e-6 { 1.0 / (1.0 / ua.max(1e-6) + 1.0 / (2.0 * c_flow)) } else { 0.0 };
                 let g_jc_rack = (r.n_gpus.max(1) as f64) / r.r_gpu_jc_tim_k_per_w.max(1e-6);
 
                 // Implicit 2x2 backward Euler step for (t_j[i], t_cp[i])

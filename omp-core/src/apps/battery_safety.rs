@@ -57,8 +57,8 @@
 //! energy depletion.
 
 use crate::attest::{
-    checks::{item, CheckReport, Status},
     DISCLAIMER,
+    checks::{CheckReport, Status, item},
 };
 use serde::{Deserialize, Serialize};
 
@@ -276,18 +276,10 @@ pub fn kinetics_rates(p: &KineticsParams, s: &KineticsState) -> ([f64; 4], Stage
     let t = s.temp_k.max(1.0);
     let arr = |a: f64, ea: f64| -> f64 {
         let arg = -ea / (R_UNIV * t);
-        if arg < -700.0 {
-            0.0
-        } else {
-            a * arg.exp()
-        }
+        if arg < -700.0 { 0.0 } else { a * arg.exp() }
     };
 
-    let r_sei = if s.c_sei > 1e-12 {
-        arr(p.a_sei, p.ea_sei) * s.c_sei.powf(p.m_sei)
-    } else {
-        0.0
-    };
+    let r_sei = if s.c_sei > 1e-12 { arr(p.a_sei, p.ea_sei) * s.c_sei.powf(p.m_sei) } else { 0.0 };
     let r_ne = if s.c_ne > 1e-12 {
         let film = (-s.t_sei / p.t_sei_ref.max(1e-9)).clamp(-700.0, 0.0).exp();
         arr(p.a_ne, p.ea_ne) * film * s.c_ne
@@ -299,11 +291,7 @@ pub fn kinetics_rates(p: &KineticsParams, s: &KineticsState) -> ([f64; 4], Stage
     } else {
         0.0
     };
-    let r_e = if s.c_e > 1e-12 {
-        arr(p.a_e, p.ea_e) * s.c_e.powf(p.m_e)
-    } else {
-        0.0
-    };
+    let r_e = if s.c_e > 1e-12 { arr(p.a_e, p.ea_e) * s.c_e.powf(p.m_e) } else { 0.0 };
 
     let q = StageHeatRates {
         q_sei_w: p.h_sei * p.w_anode_kg * r_sei,
@@ -440,10 +428,8 @@ pub fn step_kinetics_detailed(
         let t_new = t_new.max(1.0);
         let de_cool = h_a_w_per_k * (0.5 * (t_old + t_new) - t_amb_k) * h;
 
-        peak_chem_rate_k_per_s = peak_chem_rate_k_per_s
-            .max(q0.total_w() / cap)
-            .max(qm.total_w() / cap)
-            .max((de_chem / h) / cap);
+        peak_chem_rate_k_per_s =
+            peak_chem_rate_k_per_s.max(q0.total_w() / cap).max(qm.total_w() / cap).max((de_chem / h) / cap);
         state.temp_k = t_new;
         peak_temp_k = peak_temp_k.max(t_new);
         e_chem_step += de_chem;
@@ -484,13 +470,7 @@ pub struct ArcResult {
 
 /// Simulates an adiabatic ARC test starting at `t0_k` [K] for `t_end_s` [s] with output step `dt_s` [s].
 /// Standard ARC onset detection criterion is `onset_rate_k_per_min = 0.02` K/min.
-pub fn simulate_arc(
-    p: &KineticsParams,
-    t0_k: f64,
-    dt_s: f64,
-    t_end_s: f64,
-    onset_rate_k_per_min: f64,
-) -> ArcResult {
+pub fn simulate_arc(p: &KineticsParams, t0_k: f64, dt_s: f64, t_end_s: f64, onset_rate_k_per_min: f64) -> ArcResult {
     let mut state = KineticsState::initial(p, t0_k);
     let n_steps = ((t_end_s / dt_s).ceil().max(1.0)) as usize;
     let onset_k_per_s = onset_rate_k_per_min / 60.0;
@@ -516,9 +496,7 @@ pub fn simulate_arc(
         let h = t_now - time_s[i - 1];
         let step = step_kinetics_detailed(p, &mut state, h, 0.0, 0.0, t0_k);
         let (_, q_inst) = kinetics_rates(p, &state);
-        let rate_inst = (q_inst.total_w() / cap)
-            .max(step.q_chem_mean_w / cap)
-            .max(step.peak_chem_rate_k_per_s);
+        let rate_inst = (q_inst.total_w() / cap).max(step.q_chem_mean_w / cap).max(step.peak_chem_rate_k_per_s);
         time_s.push(t_now);
         temp_k.push(state.temp_k);
         dtdt_k_per_s.push(rate_inst);
@@ -619,20 +597,13 @@ impl VentGasComposition {
     pub fn lfl_vol_pct(&self) -> f64 {
         let x = self.normalized();
         let denom = x[1] / 12.5 + x[2] / 4.0 + x[3] / 5.0 + x[4] / 2.7;
-        if denom <= 1e-12 {
-            100.0
-        } else {
-            (1.0 / denom).min(100.0)
-        }
+        if denom <= 1e-12 { 100.0 } else { (1.0 / denom).min(100.0) }
     }
 
     /// Cantera-compatible mole-fraction specification string for `gas_combustor` / `gas_volume`.
     pub fn cantera_mole_string(&self) -> String {
         let x = self.normalized();
-        format!(
-            "CO2:{:.4}, CO:{:.4}, H2:{:.4}, CH4:{:.4}, C2H4:{:.4}",
-            x[0], x[1], x[2], x[3], x[4]
-        )
+        format!("CO2:{:.4}, CO:{:.4}, H2:{:.4}, CH4:{:.4}, C2H4:{:.4}", x[0], x[1], x[2], x[3], x[4])
     }
 }
 
@@ -738,11 +709,7 @@ impl VentEnclosureSpec {
         let dp = dp_pa.max(0.0);
         let ratio = self.lid_span_m / self.lid_thickness_m.max(1e-6);
         let sigma_max = self.lid_plate_beta * dp * ratio * ratio;
-        let margin = if sigma_max > 1.0 {
-            self.lid_ult_strength_pa / sigma_max
-        } else {
-            f64::INFINITY
-        };
+        let margin = if sigma_max > 1.0 { self.lid_ult_strength_pa / sigma_max } else { f64::INFINITY };
         (sigma_max, margin)
     }
 }
@@ -909,11 +876,7 @@ impl CrushTriggerSpec {
 
     /// Crush contact force $F(\delta) = C_{\text{crush}} \delta^{n_c}$ [N].
     pub fn crush_force_n(&self, indentation_m: f64) -> f64 {
-        if indentation_m <= 0.0 {
-            0.0
-        } else {
-            self.crush_stiffness * indentation_m.powf(self.crush_exponent)
-        }
+        if indentation_m <= 0.0 { 0.0 } else { self.crush_stiffness * indentation_m.powf(self.crush_exponent) }
     }
 
     /// Critical crush force at onset of internal short [N].
@@ -1104,13 +1067,10 @@ pub struct ModulePropagationResult {
 /// Simulates thermal runaway propagation along an N-cell row with Hatchard/Kim/Feng kinetics,
 /// cell-to-cell conduction, cold-plate cooling, burst-disc venting, ejecta heating, and pack
 /// enclosure overpressure.
-pub fn simulate_module_propagation(
-    spec: &ModulePropagationSpec,
-    dt_s: f64,
-    t_end_s: f64,
-) -> ModulePropagationResult {
+pub fn simulate_module_propagation(spec: &ModulePropagationSpec, dt_s: f64, t_end_s: f64) -> ModulePropagationResult {
     let n = spec.n_cells.max(1);
-    let mut states: Vec<KineticsState> = (0..n).map(|_| KineticsState::initial(&spec.kinetics, spec.t_coolant_k)).collect();
+    let mut states: Vec<KineticsState> =
+        (0..n).map(|_| KineticsState::initial(&spec.kinetics, spec.t_coolant_k)).collect();
     let mut vented = vec![false; n];
     let mut vent_rem_mass = vec![spec.vent.vent_mass_per_cell_kg; n];
     let mut vent_time: Vec<Option<f64>> = vec![None; n];
@@ -1143,16 +1103,20 @@ pub fn simulate_module_propagation(
         // Vent mass flows for each cell
         let mut mdot_cell = vec![0.0_f64; n];
         for i in 0..n {
-            let prog = 1.0 - states[i].energy_remaining_j(&spec.kinetics) / spec.kinetics.total_chemical_energy_j().max(1.0);
+            let prog =
+                1.0 - states[i].energy_remaining_j(&spec.kinetics) / spec.kinetics.total_chemical_energy_j().max(1.0);
             let p_cell = spec.vent.cell_internal_pressure_pa(temps_prev[i], prog);
             if !vented[i] && (temps_prev[i] >= spec.vent.t_vent_k || p_cell >= spec.vent.p_burst_pa) {
                 vented[i] = true;
                 vent_time[i] = Some(t);
             }
             if vented[i] && vent_rem_mass[i] > 1e-9 {
-                let p_drive = (vol.pressure_pa + 3.0e5 * (vent_rem_mass[i] / spec.vent.vent_mass_per_cell_kg.max(1e-9))).max(p_cell);
+                let p_drive = (vol.pressure_pa
+                    + 3.0e5 * (vent_rem_mass[i] / spec.vent.vent_mass_per_cell_kg.max(1e-9)))
+                .max(p_cell);
                 let t_gas = temps_prev[i].max(spec.vent.t_gas_vent_k);
-                let mdot = orifice_mass_flow(spec.vent.cell_vent_cda_m2, p_drive, t_gas, vol.pressure_pa, r_vent, gamma_vent);
+                let mdot =
+                    orifice_mass_flow(spec.vent.cell_vent_cda_m2, p_drive, t_gas, vol.pressure_pa, r_vent, gamma_vent);
                 let dm = (mdot * h).min(vent_rem_mass[i]);
                 vent_rem_mass[i] -= dm;
                 mdot_cell[i] = dm / h;
@@ -1182,10 +1146,16 @@ pub fn simulate_module_propagation(
                 );
             }
             let t_before = states[i].temp_k;
-            let step = step_kinetics_detailed(&spec.kinetics, &mut states[i], h, q_ext, spec.cold_plate_ha_w_per_k, spec.t_coolant_k);
-            let rate = ((states[i].temp_k - t_before) / h)
-                .max(step.q_chem_mean_w / cap)
-                .max(step.peak_chem_rate_k_per_s);
+            let step = step_kinetics_detailed(
+                &spec.kinetics,
+                &mut states[i],
+                h,
+                q_ext,
+                spec.cold_plate_ha_w_per_k,
+                spec.t_coolant_k,
+            );
+            let rate =
+                ((states[i].temp_k - t_before) / h).max(step.q_chem_mean_w / cap).max(step.peak_chem_rate_k_per_s);
             if step.peak_temp_k > peak_t[i] {
                 peak_t[i] = step.peak_temp_k;
             }
@@ -1200,11 +1170,7 @@ pub fn simulate_module_propagation(
         // Advance 0D pack enclosure volume
         let mdot_tot: f64 = mdot_cell.iter().sum();
         let t_in_weighted = if mdot_tot > 1e-12 {
-            mdot_cell
-                .iter()
-                .enumerate()
-                .map(|(i, &m)| m * temps_prev[i].max(spec.vent.t_gas_vent_k))
-                .sum::<f64>()
+            mdot_cell.iter().enumerate().map(|(i, &m)| m * temps_prev[i].max(spec.vent.t_gas_vent_k)).sum::<f64>()
                 / mdot_tot
         } else {
             spec.vent.t_gas_vent_k
@@ -1227,7 +1193,8 @@ pub fn simulate_module_propagation(
         })
         .collect();
     let propagating_cells = cells.iter().skip(1).filter(|c| c.runaway_time_s.is_some()).count();
-    let delay_1_to_2_s = tr_time.first().copied().flatten().zip(tr_time.get(1).copied().flatten()).map(|(t1, t2)| (t2 - t1).max(0.0));
+    let delay_1_to_2_s =
+        tr_time.first().copied().flatten().zip(tr_time.get(1).copied().flatten()).map(|(t1, t2)| (t2 - t1).max(0.0));
     let (peak_lid_stress_pa, shell_rupture_margin) = spec.vent.shell_stress_and_margin(peak_dp_pa);
 
     ModulePropagationResult {
@@ -1306,7 +1273,8 @@ pub fn ul9540a_evidence_report(
 
     rep.assumptions = vec![
         "Four-stage Arrhenius runaway kinetics (Hatchard et al. 2001; Kim et al. 2007; Feng et al. 2015).".into(),
-        "0D pack enclosure overpressure with compressible PRV discharge and Timoshenko clamped-plate bending stress.".into(),
+        "0D pack enclosure overpressure with compressible PRV discharge and Timoshenko clamped-plate bending stress."
+            .into(),
         DISCLAIMER.to_string(),
     ];
 

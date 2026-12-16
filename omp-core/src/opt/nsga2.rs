@@ -2,7 +2,7 @@
 //! domination, Simulated Binary Crossover (SBX), polynomial mutation, and exact 2D/3D + QMC
 //! hypervolume calculation.
 
-use crate::opt::samplers::{maximin_lhs, SobolSeq};
+use crate::opt::samplers::{SobolSeq, maximin_lhs};
 use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -21,14 +21,7 @@ pub struct Individual {
 impl Individual {
     pub fn new(x: Vec<f64>, obj: Vec<f64>, con: Vec<f64>) -> Self {
         let violation = con.iter().map(|&g| g.max(0.0)).sum();
-        Self {
-            x,
-            obj,
-            con,
-            violation,
-            rank: 0,
-            crowding: 0.0,
-        }
+        Self { x, obj, con, violation, rank: 0, crowding: 0.0 }
     }
 
     pub fn is_feasible(&self) -> bool {
@@ -139,8 +132,7 @@ pub fn assign_crowding_distance(pop: &mut [Individual], front: &[usize]) {
         }
         for i in 1..(k_len - 1) {
             if pop[order[i]].crowding.is_finite() {
-                pop[order[i]].crowding +=
-                    (pop[order[i + 1]].obj[m] - pop[order[i - 1]].obj[m]) / span;
+                pop[order[i]].crowding += (pop[order[i + 1]].obj[m] - pop[order[i - 1]].obj[m]) / span;
             }
         }
     }
@@ -174,11 +166,7 @@ fn sbx_crossover(p1: &[f64], p2: &[f64], eta_c: f64, rng: &mut impl Rng) -> (Vec
         if rng.random::<f64>() > 0.5 {
             continue;
         }
-        let (y1, y2) = if p1[i] <= p2[i] {
-            (p1[i], p2[i])
-        } else {
-            (p2[i], p1[i])
-        };
+        let (y1, y2) = if p1[i] <= p2[i] { (p1[i], p2[i]) } else { (p2[i], p1[i]) };
         if (y2 - y1).abs() < 1e-14 {
             continue;
         }
@@ -244,13 +232,7 @@ fn coords_close(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= 1e-15)
 }
 
-fn force_mutate_if_duplicate(
-    child: &mut [f64],
-    p1: &[f64],
-    p2: &[f64],
-    eta_m: f64,
-    rng: &mut impl Rng,
-) {
+fn force_mutate_if_duplicate(child: &mut [f64], p1: &[f64], p2: &[f64], eta_m: f64, rng: &mut impl Rng) {
     let d = child.len();
     if d == 0 || (!coords_close(child, p1) && !coords_close(child, p2)) {
         return;
@@ -279,11 +261,7 @@ fn force_mutate_if_duplicate(
 
 /// Exact 2D hypervolume for minimization points relative to `ref_pt`.
 pub fn hypervolume_2d(pts: &[(f64, f64)], ref_pt: (f64, f64)) -> f64 {
-    let mut filt: Vec<(f64, f64)> = pts
-        .iter()
-        .copied()
-        .filter(|&(x, y)| x < ref_pt.0 && y < ref_pt.1)
-        .collect();
+    let mut filt: Vec<(f64, f64)> = pts.iter().copied().filter(|&(x, y)| x < ref_pt.0 && y < ref_pt.1).collect();
     filt.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut hv = 0.0;
     let mut cur_y = ref_pt.1;
@@ -298,11 +276,8 @@ pub fn hypervolume_2d(pts: &[(f64, f64)], ref_pt: (f64, f64)) -> f64 {
 
 /// Exact 3D hypervolume via ascending z-slice 2D skyline integration.
 pub fn hypervolume_3d(pts: &[(f64, f64, f64)], ref_pt: (f64, f64, f64)) -> f64 {
-    let mut filt: Vec<(f64, f64, f64)> = pts
-        .iter()
-        .copied()
-        .filter(|&(x, y, z)| x < ref_pt.0 && y < ref_pt.1 && z < ref_pt.2)
-        .collect();
+    let mut filt: Vec<(f64, f64, f64)> =
+        pts.iter().copied().filter(|&(x, y, z)| x < ref_pt.0 && y < ref_pt.1 && z < ref_pt.2).collect();
     if filt.is_empty() {
         return 0.0;
     }
@@ -312,11 +287,7 @@ pub fn hypervolume_3d(pts: &[(f64, f64, f64)], ref_pt: (f64, f64, f64)) -> f64 {
     for i in 0..filt.len() {
         let (x, y, z) = filt[i];
         active_2d.push((x, y));
-        let z_next = if i + 1 < filt.len() {
-            filt[i + 1].2
-        } else {
-            ref_pt.2
-        };
+        let z_next = if i + 1 < filt.len() { filt[i + 1].2 } else { ref_pt.2 };
         let dz = z_next - z;
         if dz > 0.0 {
             hv += dz * hypervolume_2d(&active_2d, (ref_pt.0, ref_pt.1));
@@ -333,16 +304,8 @@ pub fn hypervolume(pts: &[Vec<f64>], ref_pt: &[f64]) -> f64 {
         return 0.0;
     }
     if k == 1 {
-        let best = pts
-            .iter()
-            .filter(|p| p[0] < ref_pt[0])
-            .map(|p| p[0])
-            .fold(f64::INFINITY, f64::min);
-        return if best < ref_pt[0] {
-            ref_pt[0] - best
-        } else {
-            0.0
-        };
+        let best = pts.iter().filter(|p| p[0] < ref_pt[0]).map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        return if best < ref_pt[0] { ref_pt[0] - best } else { 0.0 };
     }
     if k == 2 {
         let p2: Vec<(f64, f64)> = pts.iter().map(|p| (p[0], p[1])).collect();
@@ -354,10 +317,7 @@ pub fn hypervolume(pts: &[Vec<f64>], ref_pt: &[f64]) -> f64 {
     }
 
     // K >= 4: deterministic Sobol QMC over [min_pts, ref_pt]
-    let valid: Vec<&Vec<f64>> = pts
-        .iter()
-        .filter(|p| (0..k).all(|j| p[j] < ref_pt[j]))
-        .collect();
+    let valid: Vec<&Vec<f64>> = pts.iter().filter(|p| (0..k).all(|j| p[j] < ref_pt[j])).collect();
     if valid.is_empty() {
         return 0.0;
     }
@@ -382,10 +342,7 @@ pub fn hypervolume(pts: &[Vec<f64>], ref_pt: &[f64]) -> f64 {
     for _ in 0..n_qmc {
         let u = sobol.next_point();
         let sample: Vec<f64> = (0..k).map(|j| lo[j] + u[j] * (ref_pt[j] - lo[j])).collect();
-        if valid
-            .iter()
-            .any(|p| (0..k).all(|j| p[j] <= sample[j]))
-        {
+        if valid.iter().any(|p| (0..k).all(|j| p[j] <= sample[j])) {
             hits += 1;
         }
     }
@@ -404,9 +361,7 @@ pub fn hypervolume_improvement(pareto_pts: &[Vec<f64>], y: &[f64], ref_pt: &[f64
             return 0.0;
         }
     }
-    if pareto_pts.iter().any(|p| {
-        p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] <= y[j])
-    }) {
+    if pareto_pts.iter().any(|p| p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] <= y[j])) {
         return 0.0;
     }
     let box_vol: f64 = (0..k).map(|j| ref_pt[j] - y[j]).product();
@@ -417,11 +372,7 @@ pub fn hypervolume_improvement(pareto_pts: &[Vec<f64>], y: &[f64], ref_pt: &[f64
     if k <= 3 {
         let clipped: Vec<Vec<f64>> = pareto_pts
             .iter()
-            .filter(|p| {
-                p.len() >= k
-                    && p[..k].iter().all(|v| v.is_finite())
-                    && (0..k).all(|j| p[j] < ref_pt[j])
-            })
+            .filter(|p| p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] < ref_pt[j]))
             .map(|p| (0..k).map(|j| p[j].max(y[j])).collect())
             .collect();
         if clipped.is_empty() {
@@ -430,9 +381,9 @@ pub fn hypervolume_improvement(pareto_pts: &[Vec<f64>], y: &[f64], ref_pt: &[f64
         return (box_vol - hypervolume(&clipped, ref_pt)).max(0.0);
     }
 
-    let has_valid = pareto_pts.iter().any(|p| {
-        p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] < ref_pt[j])
-    });
+    let has_valid = pareto_pts
+        .iter()
+        .any(|p| p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] < ref_pt[j]));
     if !has_valid {
         return box_vol;
     }
@@ -463,9 +414,7 @@ pub fn hypervolume_improvement_with_qmc(
             return 0.0;
         }
     }
-    if pareto_pts.iter().any(|p| {
-        p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] <= y[j])
-    }) {
+    if pareto_pts.iter().any(|p| p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] <= y[j])) {
         return 0.0;
     }
     let box_vol: f64 = (0..k).map(|j| ref_pt[j] - y[j]).product();
@@ -475,9 +424,7 @@ pub fn hypervolume_improvement_with_qmc(
 
     let valid: Vec<&Vec<f64>> = pareto_pts
         .iter()
-        .filter(|p| {
-            p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] < ref_pt[j])
-        })
+        .filter(|p| p.len() >= k && p[..k].iter().all(|v| v.is_finite()) && (0..k).all(|j| p[j] < ref_pt[j]))
         .collect();
     if valid.is_empty() {
         return box_vol;
@@ -494,9 +441,7 @@ pub fn hypervolume_improvement_with_qmc(
             continue;
         }
         used += 1;
-        let is_dom = valid
-            .iter()
-            .any(|p| (0..k).all(|j| p[j] <= y[j] + u[j] * span[j]));
+        let is_dom = valid.iter().any(|p| (0..k).all(|j| p[j] <= y[j] + u[j] * span[j]));
         if !is_dom {
             undominated += 1;
         }
@@ -537,13 +482,8 @@ impl Nsga2Solver {
     }
 
     pub fn tell(&mut self, objs: Vec<Vec<f64>>, cons: Vec<Vec<f64>>) {
-        let mut batch: Vec<Individual> = self
-            .offspring_x
-            .iter()
-            .zip(objs)
-            .zip(cons)
-            .map(|((x, o), c)| Individual::new(x.clone(), o, c))
-            .collect();
+        let mut batch: Vec<Individual> =
+            self.offspring_x.iter().zip(objs).zip(cons).map(|((x, o), c)| Individual::new(x.clone(), o, c)).collect();
 
         if !self.initialized {
             self.population = batch;
@@ -562,11 +502,7 @@ impl Nsga2Solver {
                 }
             } else {
                 let mut sorted_front = front;
-                sorted_front.sort_by(|&a, &b| {
-                    self.population[b]
-                        .crowding
-                        .total_cmp(&self.population[a].crowding)
-                });
+                sorted_front.sort_by(|&a, &b| self.population[b].crowding.total_cmp(&self.population[a].crowding));
                 let rem = self.pop_size - next_pop.len();
                 for idx in sorted_front.into_iter().take(rem) {
                     next_pop.push(self.population[idx].clone());

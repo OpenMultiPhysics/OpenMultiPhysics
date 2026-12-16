@@ -109,7 +109,7 @@
 //! with the new fluxes and the realised Γ.
 
 use super::linalg::{LduMatrix, LinearSolver, PBiCgStab, Pcg, SolverControl};
-use super::mesh::{add, dot, scale, sub, Mesh, V3};
+use super::mesh::{Mesh, V3, add, dot, scale, sub};
 use super::ops::{self, Bc, ConvScheme, GradScheme, Transport};
 use super::wall_boiling::{self, BoilingFluid, Partition, RpiParams};
 
@@ -395,11 +395,19 @@ fn phase_props(set: &TwoFluidSettings, k: usize) -> Phase {
 impl TwoFluid {
     /// Sets up the solver with uniform initial fractions and velocities, hydrostatic pressure is
     /// built up by the first steps.
-    pub fn new(mesh: Mesh, set: TwoFluidSettings, bc: Vec<TfBc>, alpha_d0: f64, u_c0: V3, u_d0: V3) -> Result<Self, String> {
+    pub fn new(
+        mesh: Mesh,
+        set: TwoFluidSettings,
+        bc: Vec<TfBc>,
+        alpha_d0: f64,
+        u_c0: V3,
+        u_d0: V3,
+    ) -> Result<Self, String> {
         if bc.len() != mesh.patches.len() {
             return Err(format!("two-fluid: {} boundary conditions for {} patches", bc.len(), mesh.patches.len()));
         }
-        if set.cont.rho <= 0.0 || set.disp.rho <= 0.0 || set.cont.mu <= 0.0 || set.disp.mu <= 0.0 || set.diameter <= 0.0 {
+        if set.cont.rho <= 0.0 || set.disp.rho <= 0.0 || set.cont.mu <= 0.0 || set.disp.mu <= 0.0 || set.diameter <= 0.0
+        {
             return Err("two-fluid: densities, viscosities and the diameter must be positive".into());
         }
         if !(0.0..=1.0).contains(&alpha_d0) {
@@ -516,7 +524,9 @@ impl TwoFluid {
 
     /// Mixture density α_c ρ_c + α_d ρ_d per cell [kg/m³].
     pub fn mixture_density(&self) -> Vec<f64> {
-        (0..self.mesh.n_cells()).map(|c| self.alpha[0][c] * self.set.cont.rho + self.alpha[1][c] * self.set.disp.rho).collect()
+        (0..self.mesh.n_cells())
+            .map(|c| self.alpha[0][c] * self.set.cont.rho + self.alpha[1][c] * self.set.disp.rho)
+            .collect()
     }
 
     fn pressure_bcs(&self) -> Vec<Bc> {
@@ -595,7 +605,11 @@ impl TwoFluid {
                 } else {
                     match self.bc[self.face_patch[f - ni]] {
                         TfBc::Inlet { alpha_d, .. } => {
-                            if k == 1 { alpha_d } else { 1.0 - alpha_d }
+                            if k == 1 {
+                                alpha_d
+                            } else {
+                                1.0 - alpha_d
+                            }
                         }
                         TfBc::Outlet { alpha_d_backflow, .. } => {
                             if fl >= 0.0 {
@@ -621,7 +635,12 @@ impl TwoFluid {
                 self.boiling = Some(b);
                 r
             }
-            None => PhaseChangeTerms { gx: self.mass_transfer.clone(), lam: vec![0.0; nc], q_liq: vec![0.0; nc], gw: vec![0.0; nc] },
+            None => PhaseChangeTerms {
+                gx: self.mass_transfer.clone(),
+                lam: vec![0.0; nc],
+                q_liq: vec![0.0; nc],
+                gw: vec![0.0; nc],
+            },
         };
         let e0 = self.stored_enthalpy();
         let mut hbya = [[vec![0.0; nc], vec![0.0; nc], vec![0.0; nc]], [vec![0.0; nc], vec![0.0; nc], vec![0.0; nc]]];
@@ -634,7 +653,13 @@ impl TwoFluid {
             let mut kx = vec![0.0; nc];
             for c in 0..nc {
                 let ur = [0, 1, 2].map(|i| self.u[1][i][c] - self.u[0][i][c]);
-                let sl = drag_slope(dot(ur, ur).sqrt(), self.set.cont.rho, self.set.cont.mu, self.d_bubble[c], self.set.drag);
+                let sl = drag_slope(
+                    dot(ur, ur).sqrt(),
+                    self.set.cont.rho,
+                    self.set.cont.mu,
+                    self.d_bubble[c],
+                    self.set.drag,
+                );
                 kd[c] = kd0[c] * (1.0 + sl);
                 kx[c] = kd0[c] * sl;
             }
@@ -665,14 +690,22 @@ impl TwoFluid {
                     };
                     gam[f] = al.max(ar) * (ph.mu + ph.rho * nt);
                 }
-                let grads: Vec<Vec<V3>> = (0..dim).map(|c| ops::grad_and_bvals(mesh, &self.u[k][c], &ubc[c], GradScheme::LeastSquares).1).collect();
+                let grads: Vec<Vec<V3>> = (0..dim)
+                    .map(|c| ops::grad_and_bvals(mesh, &self.u[k][c], &ubc[c], GradScheme::LeastSquares).1)
+                    .collect();
                 let mut a = LduMatrix::zeros(nc, ni);
                 let mut b = vec![vec![0.0; nc]; dim];
                 {
                     let fields: Vec<&[f64]> = (0..dim).map(|c| self.u[k][c].as_slice()).collect();
                     let gr: Vec<&[V3]> = (0..dim).map(|c| grads[c].as_slice()).collect();
                     let bcs: Vec<&[Bc]> = (0..dim).map(|c| ubc[c].as_slice()).collect();
-                    let t = Transport { flux: Some(&mf), gamma: Some(&gam), scheme: self.set.scheme, bounded: true, nonorth: true };
+                    let t = Transport {
+                        flux: Some(&mf),
+                        gamma: Some(&gam),
+                        scheme: self.set.scheme,
+                        bounded: true,
+                        nonorth: true,
+                    };
                     ops::assemble_transport(mesh, &t, &fields, &gr, &bcs, &mut a, &mut b);
                 }
                 for c in 0..nc {
@@ -761,7 +794,8 @@ impl TwoFluid {
             let mut rhs = vec![0.0; nc];
             for c in 0..nc {
                 let v = mesh.cell_volume[c];
-                rhs[c] += v * ((alpha_o[0][c] + beta[c] * alpha_o[1][c] - 1.0) / dt + pc.gx[c] * (beta[c] / rd - 1.0 / rc));
+                rhs[c] +=
+                    v * ((alpha_o[0][c] + beta[c] * alpha_o[1][c] - 1.0) / dt + pc.gx[c] * (beta[c] / rd - 1.0 / rc));
             }
             for f in 0..nf {
                 let o = mesh.owner[f];
@@ -867,7 +901,14 @@ impl TwoFluid {
         if !close(fl.rho_l, self.set.cont.rho) || !close(fl.rho_v, self.set.disp.rho) {
             return Err("two-fluid boiling: the liquid / vapour densities must equal the continuous / dispersed phase densities".into());
         }
-        if !(fl.t_sat > 0.0 && fl.h_lv > 0.0 && fl.cp_l > 0.0 && fl.k_l > 0.0 && t0 > 0.0 && b.t_inlet > 0.0 && b.pr_t > 0.0) {
+        if !(fl.t_sat > 0.0
+            && fl.h_lv > 0.0
+            && fl.cp_l > 0.0
+            && fl.k_l > 0.0
+            && t0 > 0.0
+            && b.t_inlet > 0.0
+            && b.pr_t > 0.0)
+        {
             return Err("two-fluid boiling: temperatures, latent heat, c_p, k_l and Pr_t must be positive".into());
         }
         if let BubbleSize::Subcooling { d_min, d_max, dt_max } = b.bubble
@@ -884,10 +925,18 @@ impl TwoFluid {
             match w.region {
                 HeatedRegion::Patch(pi) => {
                     let Some(p) = m.patches.get(pi) else {
-                        return Err(format!("two-fluid boiling: wall {wi} names patch {pi}, the mesh has {}", m.patches.len()));
+                        return Err(format!(
+                            "two-fluid boiling: wall {wi} names patch {pi}, the mesh has {}",
+                            m.patches.len()
+                        ));
                     };
                     for f in p.faces() {
-                        sites.push(WallSite { cell: m.owner[f], area: m.mag_sf[f], wall: wi, part: Partition::default() });
+                        sites.push(WallSite {
+                            cell: m.owner[f],
+                            area: m.mag_sf[f],
+                            wall: wi,
+                            part: Partition::default(),
+                        });
                     }
                 }
                 HeatedRegion::Channel { perimeter_over_area } => {
@@ -895,7 +944,12 @@ impl TwoFluid {
                         return Err(format!("two-fluid boiling: wall {wi} needs a positive perimeter / area"));
                     }
                     for c in 0..m.n_cells() {
-                        sites.push(WallSite { cell: c, area: m.cell_volume[c] * perimeter_over_area, wall: wi, part: Partition::default() });
+                        sites.push(WallSite {
+                            cell: c,
+                            area: m.cell_volume[c] * perimeter_over_area,
+                            wall: wi,
+                            part: Partition::default(),
+                        });
                     }
                 }
             }
@@ -910,7 +964,9 @@ impl TwoFluid {
     fn bubble_size(b: &BoilingSettings, d_fixed: f64, t: f64) -> f64 {
         match b.bubble {
             BubbleSize::Fixed => d_fixed,
-            BubbleSize::Subcooling { d_min, d_max, dt_max } => wall_boiling::bubble_diameter_subcooling(b.fluid.t_sat - t, d_min, d_max, dt_max),
+            BubbleSize::Subcooling { d_min, d_max, dt_max } => {
+                wall_boiling::bubble_diameter_subcooling(b.fluid.t_sat - t, d_min, d_max, dt_max)
+            }
         }
     }
 
@@ -927,14 +983,21 @@ impl TwoFluid {
         let fl = b.set.fluid;
         (0..self.mesh.n_cells())
             .map(|c| {
-                (self.alpha[0][c] * self.set.cont.rho * fl.cp_l * (self.t_l[c] - fl.t_sat) + self.alpha[1][c] * self.set.disp.rho * fl.h_lv)
+                (self.alpha[0][c] * self.set.cont.rho * fl.cp_l * (self.t_l[c] - fl.t_sat)
+                    + self.alpha[1][c] * self.set.disp.rho * fl.h_lv)
                     * self.mesh.cell_volume[c]
             })
             .sum()
     }
 
     /// Wall partition, bubble diameter and interphase mass transfer from the old state.
-    fn phase_change_closures(&mut self, b: &mut Boiling, dt: f64, alpha_o: &[Vec<f64>; 2], t_o: &[f64]) -> PhaseChangeTerms {
+    fn phase_change_closures(
+        &mut self,
+        b: &mut Boiling,
+        dt: f64,
+        alpha_o: &[Vec<f64>; 2],
+        t_o: &[f64],
+    ) -> PhaseChangeTerms {
         let m = &self.mesh;
         let nc = m.n_cells();
         let fl = b.set.fluid;
@@ -978,8 +1041,16 @@ impl TwoFluid {
 
     /// Implicit liquid energy equation with the fluxes and the realised mass transfer `gam` of the
     /// step, and the energy audit.
-    #[allow(clippy::too_many_arguments)]
-    fn energy_step(&mut self, dt: f64, af: &[Vec<f64>; 2], alpha_o: &[Vec<f64>; 2], t_o: &[f64], pc: &PhaseChangeTerms, gam: &[f64], e0: f64) -> Result<(), String> {
+    fn energy_step(
+        &mut self,
+        dt: f64,
+        af: &[Vec<f64>; 2],
+        alpha_o: &[Vec<f64>; 2],
+        t_o: &[f64],
+        pc: &PhaseChangeTerms,
+        gam: &[f64],
+        e0: f64,
+    ) -> Result<(), String> {
         let Some(bo) = self.boiling.as_ref() else {
             return Ok(());
         };
@@ -1016,7 +1087,13 @@ impl TwoFluid {
         let mut a = LduMatrix::zeros(nc, ni);
         let mut b = vec![vec![0.0; nc]];
         {
-            let t = Transport { flux: Some(&mf), gamma: Some(&gface), scheme: self.set.scheme, bounded: true, nonorth: true };
+            let t = Transport {
+                flux: Some(&mf),
+                gamma: Some(&gface),
+                scheme: self.set.scheme,
+                bounded: true,
+                nonorth: true,
+            };
             ops::assemble_transport(mesh, &t, &[t_o], &[gt.as_slice()], &[tbc.as_slice()], &mut a, &mut b);
         }
         for c in 0..nc {
@@ -1081,10 +1158,18 @@ impl TwoFluid {
                 let fl = self.phi[k][f];
                 let a = match self.bc[self.face_patch[f - ni]] {
                     TfBc::Inlet { alpha_d, .. } => {
-                        if k == 1 { alpha_d } else { 1.0 - alpha_d }
+                        if k == 1 {
+                            alpha_d
+                        } else {
+                            1.0 - alpha_d
+                        }
                     }
                     TfBc::Outlet { alpha_d_backflow, .. } if fl < 0.0 => {
-                        if k == 1 { alpha_d_backflow } else { 1.0 - alpha_d_backflow }
+                        if k == 1 {
+                            alpha_d_backflow
+                        } else {
+                            1.0 - alpha_d_backflow
+                        }
                     }
                     _ => self.alpha[k][m.owner[f]],
                 };

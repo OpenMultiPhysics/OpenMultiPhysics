@@ -242,7 +242,8 @@ pub fn rs_prolongator(a: &CsrMatrix<f64>, opts: &RsOptions) -> Result<(CsrMatrix
         }
         let si = &s_col[s_ptr[i]..s_ptr[i + 1]];
         let has_c = si.iter().any(|&j| state[j] == C)
-            || (standard && si.iter().any(|&j| state[j] == F && s_col[s_ptr[j]..s_ptr[j + 1]].iter().any(|&k| state[k] == C)));
+            || (standard
+                && si.iter().any(|&j| state[j] == F && s_col[s_ptr[j]..s_ptr[j + 1]].iter().any(|&k| state[k] == C)));
         if !has_c {
             state[i] = C;
         }

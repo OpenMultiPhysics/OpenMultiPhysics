@@ -32,39 +32,21 @@ pub mod contact;
 pub mod link;
 pub mod sdf;
 
-use crate::assemble::P;
-use crate::library::{
-    Cat, CompDef, Dim, Domain, InterfaceDef, Side, choice, int, interface, num, text, vec3,
-};
+use crate::issue::Issue;
+use crate::library::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, interface};
 use crate::model::{Project, StudyKind};
-use crate::validate::Issue;
+use crate::params::P;
 use sdf::norm3;
 
 /// Component kind identifier for hydroelastic pressure-patch contact.
 pub const HYDROELASTIC: &str = "hydroelastic_contact";
 
 /// Available geometry choices for `shape_a` and `shape_b`.
-pub const SHAPES: &[&str] = &[
-    "FromGeom",
-    "Box",
-    "Sphere",
-    "Cylinder",
-    "Capsule",
-    "Plane",
-    "ThreadedBolt",
-    "ThreadedNut",
-];
+pub const SHAPES: &[&str] =
+    &["FromGeom", "Box", "Sphere", "Cylinder", "Capsule", "Plane", "ThreadedBolt", "ThreadedNut"];
 
 /// Shapes requiring explicit `dims_*` vector input (all except `FromGeom`).
-const EXPLICIT_SHAPES: &[&str] = &[
-    "Box",
-    "Sphere",
-    "Cylinder",
-    "Capsule",
-    "Plane",
-    "ThreadedBolt",
-    "ThreadedNut",
-];
+const EXPLICIT_SHAPES: &[&str] = &["Box", "Sphere", "Cylinder", "Capsule", "Plane", "ThreadedBolt", "ThreadedNut"];
 
 /// Result channels emitted by `hydroelastic_contact`: `(name, unit)`.
 pub const CHANNELS: &[(&str, &str)] = &[
@@ -100,34 +82,81 @@ pub fn is_hydroelastic(kind: &str) -> bool {
 
 /// Result channels `(name, unit)` for a component kind in this module.
 pub fn channel_names(kind: &str) -> &'static [(&'static str, &'static str)] {
-    if kind == HYDROELASTIC {
-        CHANNELS
-    } else {
-        &[]
-    }
+    if kind == HYDROELASTIC { CHANNELS } else { &[] }
 }
 
 /// Control-signal output mappings `(interface_name, result_channel_name)`.
 pub fn signal_outputs(kind: &str) -> &'static [(&'static str, &'static str)] {
-    if kind == HYDROELASTIC {
-        SIGNALS
-    } else {
-        &[]
-    }
+    if kind == HYDROELASTIC { SIGNALS } else { &[] }
 }
 
 /// Resolves a `Domain::Signal` output interface on `hydroelastic_contact` to its result channel name.
 pub fn signal_channel(kind: &str, iface: &str) -> Option<&'static str> {
-    signal_outputs(kind)
-        .iter()
-        .find(|(i, _)| *i == iface)
-        .map(|(_, c)| *c)
+    signal_outputs(kind).iter().find(|(i, _)| *i == iface).map(|(_, c)| *c)
 }
 
 /// Returns `true` when `name` refers to world ground.
 pub fn is_ground_name(name: &str) -> bool {
     let t = name.trim();
     t.is_empty() || t.eq_ignore_ascii_case("ground")
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `hydroelastic_contact`.
+    pub struct HydroelasticContactParams {
+        body_a: text("Body A component name", "Bodies", "")
+            .help("Exact component name of rigid body A (or 'ground'). Net contact force/torque channels fx..tz report the wrench acting on body A (with equal and opposite reaction on body B)."),
+        body_b: text("Body B component name", "Bodies", "ground")
+            .help("Exact component name of rigid body B (or 'ground')."),
+        shape_a: choice("Shape A", "Geometry A", SHAPES, "FromGeom")
+            .help("SDF geometry of body A. 'FromGeom' extracts the primitive or builds a SparseVoxelSdf from body A's visual/CAD mesh."),
+        dims_a: vec3("Dimensions A", "Geometry A", "m", [0.1, 0.1, 0.1])
+            .when("shape_a", EXPLICIT_SHAPES)
+            .help("Box: half-extents [hx, hy, hz]. Sphere: [r, 0, 0]. Cylinder / Capsule: [r, half_h, 0]. Plane: outward normal [nx, ny, nz]. ThreadedBolt / ThreadedNut: [major_r, minor_r, length]."),
+        plane_offset_a: num("Plane offset A", "Geometry A", "m", 0.0)
+            .when("shape_a", &["Plane"])
+            .help("Signed plane offset d in x·n <= d (local body A frame)."),
+        shape_b: choice("Shape B", "Geometry B", SHAPES, "Plane")
+            .help("SDF geometry of body B. 'FromGeom' extracts the primitive or builds a SparseVoxelSdf from body B's visual/CAD mesh."),
+        dims_b: vec3("Dimensions B", "Geometry B", "m", [0.0, 0.0, 1.0])
+            .when("shape_b", EXPLICIT_SHAPES)
+            .help("Box: half-extents [hx, hy, hz]. Sphere: [r, 0, 0]. Cylinder / Capsule: [r, half_h, 0]. Plane: outward normal [nx, ny, nz]. ThreadedBolt / ThreadedNut: [major_r, minor_r, length]."),
+        plane_offset_b: num("Plane offset B", "Geometry B", "m", 0.0)
+            .when("shape_b", &["Plane"])
+            .help("Signed plane offset d in x·n <= d (local body B frame)."),
+        hydro_modulus: num("Hydroelastic modulus E_h", "Contact", "Pa", 1.0e6)
+            .help("Elastic contact modulus E_h [Pa] in p(x) = E_h·max(0, −φ(x)) / d_ref."),
+        d_ref: num("Reference thickness d_ref (0 = auto)", "Contact", "m", 0.0)
+            .help("Compliant layer reference thickness d_ref [m]. Values <= 0 automatically adopt the smaller finite body half-thickness."),
+        dissipation: num("Hunt–Crossley dissipation d", "Contact", "s/m", 0.2)
+            .help("Hunt–Crossley nonlinear damping factor d [s/m] in p_eff = p·max(0, 1 + d·v_approach)."),
+        friction: num("Coulomb friction μ", "Contact", "-", 0.3)
+            .help("Tangential Coulomb sliding friction coefficient μ >= 0 [-]."),
+        v_eps: num("Friction regularization v_eps", "Contact", "m/s", 1.0e-3)
+            .help("Velocity transition scale v_eps > 0 [m/s] of tanh(||v_t|| / v_eps) tangential friction."),
+        pitch: num("Thread pitch P", "Threads", "m", 0.003)
+            .help("Helical lead / pitch P [m] used when shape_a or shape_b is ThreadedBolt or ThreadedNut."),
+        samples: int("Quadrature density", "Numericals", 16)
+            .help("Surface quadrature mesh density (higher values increase patch resolution on curved surfaces and threads)."),
+    }
+}
+
+/// Per-attribute help overrides for the hydroelastic domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `hydroelastic_contact`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    if kind == HYDROELASTIC {
+        Some(
+            "Compliant hydroelastic surface-patch contact between two rigid bodies ('body_a' and 'body_b', or 'ground') using analytical 3D Signed Distance Fields (Box, Sphere, Cylinder, Capsule, Plane, analytical helical ISO-metric ThreadedBolt / ThreadedNut) or narrow-band voxelized SDFs constructed from bound CAD/STL triangle meshes ('FromGeom').\n\n\
+- Pressure & dissipation: static pressure p = E_h·max(0, −φ)/d_ref modulated by Hunt–Crossley nonlinear normal dissipation p_eff = p·max(0, 1 + d·v_approach) and smooth tanh-regularized Coulomb friction μ·p_eff·tanh(||v_t||/v_eps).\n\
+- Conservation & channels: integrates forces and moments over adaptive clipped surface patches with exact equal-and-opposite action–reaction closure between body A and body B. Records fn [N], ft [N], net wrench on body A (fx, fy, fz [N]; tx, ty, tz [N·m]), patch_area [m²], peak_pressure [Pa], and max_penetration [m], and exposes scalar outputs as Domain::Signal ports.",
+        )
+    } else {
+        None
+    }
 }
 
 /// Library definitions for `hydroelastic_contact`.
@@ -146,69 +175,13 @@ pub fn defs() -> Vec<CompDef> {
         chrono: "Pure-Rust hydroelastic SDF + surface-patch quadrature (Chrono body accumulators)",
         description: "Models compliant surface-patch contact between two rigid bodies (or ground) using analytical 3D Signed Distance Fields (Box, Sphere, Cylinder, Capsule, Plane, analytical helical ISO-metric ThreadedBolt / ThreadedNut) or narrow-band voxelized SDFs built from bound CAD/STL triangle meshes ('FromGeom'). Integrates hydroelastic pressure p = E_h·max(0, −φ)/d_ref with Hunt–Crossley normal dissipation and tanh-regularized Coulomb friction over adaptive clipped contact triangles, closing linear and angular momentum balances identically across body A and body B.",
         interfaces,
-        params: vec![
-            text("body_a", "Body A component name", "Bodies", "")
-                .help("Exact component name of rigid body A (or 'ground'). Net contact force/torque channels fx..tz report the wrench acting on body A (with equal and opposite reaction on body B)."),
-            text("body_b", "Body B component name", "Bodies", "ground")
-                .help("Exact component name of rigid body B (or 'ground')."),
-            choice("shape_a", "Shape A", "Geometry A", SHAPES, "FromGeom")
-                .help("SDF geometry of body A. 'FromGeom' extracts the primitive or builds a SparseVoxelSdf from body A's visual/CAD mesh."),
-            vec3("dims_a", "Dimensions A", "Geometry A", "m", [0.1, 0.1, 0.1])
-                .when("shape_a", EXPLICIT_SHAPES)
-                .help("Box: half-extents [hx, hy, hz]. Sphere: [r, 0, 0]. Cylinder / Capsule: [r, half_h, 0]. Plane: outward normal [nx, ny, nz]. ThreadedBolt / ThreadedNut: [major_r, minor_r, length]."),
-            num("plane_offset_a", "Plane offset A", "Geometry A", "m", 0.0)
-                .when("shape_a", &["Plane"])
-                .help("Signed plane offset d in x·n <= d (local body A frame)."),
-            choice("shape_b", "Shape B", "Geometry B", SHAPES, "Plane")
-                .help("SDF geometry of body B. 'FromGeom' extracts the primitive or builds a SparseVoxelSdf from body B's visual/CAD mesh."),
-            vec3("dims_b", "Dimensions B", "Geometry B", "m", [0.0, 0.0, 1.0])
-                .when("shape_b", EXPLICIT_SHAPES)
-                .help("Box: half-extents [hx, hy, hz]. Sphere: [r, 0, 0]. Cylinder / Capsule: [r, half_h, 0]. Plane: outward normal [nx, ny, nz]. ThreadedBolt / ThreadedNut: [major_r, minor_r, length]."),
-            num("plane_offset_b", "Plane offset B", "Geometry B", "m", 0.0)
-                .when("shape_b", &["Plane"])
-                .help("Signed plane offset d in x·n <= d (local body B frame)."),
-            num("hydro_modulus", "Hydroelastic modulus E_h", "Contact", "Pa", 1.0e6)
-                .help("Elastic contact modulus E_h [Pa] in p(x) = E_h·max(0, −φ(x)) / d_ref."),
-            num("d_ref", "Reference thickness d_ref (0 = auto)", "Contact", "m", 0.0)
-                .help("Compliant layer reference thickness d_ref [m]. Values <= 0 automatically adopt the smaller finite body half-thickness."),
-            num("dissipation", "Hunt–Crossley dissipation d", "Contact", "s/m", 0.2)
-                .help("Hunt–Crossley nonlinear damping factor d [s/m] in p_eff = p·max(0, 1 + d·v_approach)."),
-            num("friction", "Coulomb friction μ", "Contact", "-", 0.3)
-                .help("Tangential Coulomb sliding friction coefficient μ >= 0 [-]."),
-            num("v_eps", "Friction regularization v_eps", "Contact", "m/s", 1.0e-3)
-                .help("Velocity transition scale v_eps > 0 [m/s] of tanh(||v_t|| / v_eps) tangential friction."),
-            num("pitch", "Thread pitch P", "Threads", "m", 0.003)
-                .help("Helical lead / pitch P [m] used when shape_a or shape_b is ThreadedBolt or ThreadedNut."),
-            int("samples", "Quadrature density", "Numericals", 16)
-                .help("Surface quadrature mesh density (higher values increase patch resolution on curved surfaces and threads)."),
-        ],
+        params: HydroelasticContactParams::param_defs(),
     }]
 }
 
-fn validate_shape(
-    shape: &str,
-    dims: [f64; 3],
-    pitch: f64,
-    side_label: &str,
-    out: &mut Vec<Issue>,
-    c_id: u32,
-) {
-    let err = |out: &mut Vec<Issue>, msg: String| {
-        out.push(Issue {
-            error: true,
-            comp: Some(c_id),
-            conn: None,
-            msg,
-        })
-    };
-    let warn = |out: &mut Vec<Issue>, msg: String| {
-        out.push(Issue {
-            error: false,
-            comp: Some(c_id),
-            conn: None,
-            msg,
-        })
-    };
+fn validate_shape(shape: &str, dims: [f64; 3], pitch: f64, side_label: &str, out: &mut Vec<Issue>, c_id: u32) {
+    let err = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c_id), conn: None, msg });
+    let warn = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c_id), conn: None, msg });
     match shape {
         "FromGeom" => {}
         "Box" => {
@@ -223,26 +196,17 @@ fn validate_shape(
         }
         "Cylinder" => {
             if dims[0] <= 0.0 || dims[1] <= 0.0 {
-                err(
-                    out,
-                    format!("{side_label}: Cylinder radius dims[0] and half-height dims[1] must be > 0 m"),
-                );
+                err(out, format!("{side_label}: Cylinder radius dims[0] and half-height dims[1] must be > 0 m"));
             }
         }
         "Capsule" => {
             if dims[0] <= 0.0 || dims[1] < 0.0 {
-                err(
-                    out,
-                    format!("{side_label}: Capsule radius dims[0] must be > 0 m and half-height dims[1] >= 0 m"),
-                );
+                err(out, format!("{side_label}: Capsule radius dims[0] must be > 0 m and half-height dims[1] >= 0 m"));
             }
         }
         "Plane" => {
             if norm3(dims) < 1e-12 {
-                warn(
-                    out,
-                    format!("{side_label}: Plane normal dims is zero (defaults to [0, 0, 1])"),
-                );
+                warn(out, format!("{side_label}: Plane normal dims is zero (defaults to [0, 0, 1])"));
             }
         }
         "ThreadedBolt" | "ThreadedNut" => {
@@ -266,32 +230,19 @@ fn validate_shape(
 /// Validates all `hydroelastic_contact` components in `p`.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in p.components.iter().filter(|c| is_hydroelastic(&c.kind)) {
-        let pp = P {
-            comp: c,
-            project: p,
-            case: 0,
-        };
-        let err = |out: &mut Vec<Issue>, msg: String| {
-            out.push(Issue {
-                error: true,
-                comp: Some(c.id),
-                conn: None,
-                msg,
-            })
-        };
-        let warn = |out: &mut Vec<Issue>, msg: String| {
-            out.push(Issue {
-                error: false,
-                comp: Some(c.id),
-                conn: None,
-                msg,
-            })
-        };
+        let pp = P { comp: c, project: p, case: 0 };
+        let err =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
+        let warn =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
 
         if p.study.kind != StudyKind::Transient {
             warn(
                 out,
-                format!("only active in Transient studies (ignored in {:?}): switch to a Transient study to include hydroelastic contact", p.study.kind),
+                format!(
+                    "only active in Transient studies (ignored in {:?}): switch to a Transient study to include hydroelastic contact",
+                    p.study.kind
+                ),
             );
         }
 
@@ -307,10 +258,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             err(out, format!("body_b '{bb}' was not found in the model"));
         }
         if is_ground_name(ba) && is_ground_name(bb) {
-            warn(
-                out,
-                "both body_a and body_b are ground: contact exerts no load on any moving body".into(),
-            );
+            warn(out, "both body_a and body_b are ground: contact exerts no load on any moving body".into());
         } else if !is_ground_name(ba) && ba == bb {
             err(out, format!("body_a and body_b cannot be the same body '{ba}'"));
         }
@@ -325,10 +273,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             validate_shape(&sb, db, pitch, "shape_b", out, c.id);
         }
         if sa == "Plane" && sb == "Plane" {
-            warn(
-                out,
-                "both shape_a and shape_b are infinite Planes: contact pair produces zero force".into(),
-            );
+            warn(out, "both shape_a and shape_b are infinite Planes: contact pair produces zero force".into());
         }
 
         if let Ok(eh) = pp.num("hydro_modulus")
@@ -354,13 +299,19 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         if let Ok(ve) = pp.num("v_eps")
             && ve <= 0.0
         {
-            err(out, "v_eps must be > 0 m/s: set a small positive friction regularization velocity (e.g. 1e-3 m/s)".into());
+            err(
+                out,
+                "v_eps must be > 0 m/s: set a small positive friction regularization velocity (e.g. 1e-3 m/s)".into(),
+            );
         }
         if let Ok(n) = pp.int("samples") {
             if n < 4 {
                 err(out, "samples must be >= 4: increase quadrature density to at least 4 (recommended 12–24)".into());
             } else if n < 6 {
-                warn(out, "samples < 6 may under-resolve curved contact patches: increase quadrature density to >= 6".into());
+                warn(
+                    out,
+                    "samples < 6 may under-resolve curved contact patches: increase quadrature density to >= 6".into(),
+                );
             }
         }
     }
@@ -372,8 +323,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
 mod tests {
     use super::contact::{BodyKin, HydroContactParams, eval_hydroelastic_pair};
     use super::sdf::{
-        HydroSdf, SparseVoxelSdf, add3, build_box_surface_mesh, build_icosphere_surface_mesh,
-        cross3, norm3, qnorm,
+        HydroSdf, SparseVoxelSdf, add3, build_box_surface_mesh, build_icosphere_surface_mesh, cross3, norm3, qnorm,
     };
     use crate::assemble::TriSurf;
     use std::f64::consts::{PI, TAU};
@@ -381,14 +331,9 @@ mod tests {
 
     #[test]
     fn action_reaction_force_and_moment_conservation() {
-        let box_sdf = HydroSdf::Box {
-            half: [0.20, 0.15, 0.10],
-        };
+        let box_sdf = HydroSdf::Box { half: [0.20, 0.15, 0.10] };
         let sph_sdf = HydroSdf::Sphere { r: 0.18 };
-        let cyl_sdf = HydroSdf::Cylinder {
-            r: 0.12,
-            half_h: 0.16,
-        };
+        let cyl_sdf = HydroSdf::Cylinder { r: 0.12, half_h: 0.16 };
         let bolt_sdf = HydroSdf::ThreadedScrew {
             major_r: 0.010,
             minor_r: 0.008376,
@@ -406,18 +351,8 @@ mod tests {
 
         let qa = qnorm([0.2f64.cos(), 0.1, 0.2, 0.3]);
         let qb = qnorm([0.35f64.cos(), -0.2, 0.1, -0.15]);
-        let kin_a = BodyKin {
-            pos: [0.30, -0.20, 0.40],
-            quat: qa,
-            vel: [0.2, -0.1, -0.5],
-            angvel: [1.0, -0.5, 2.0],
-        };
-        let kin_b = BodyKin {
-            pos: [0.35, -0.18, 0.62],
-            quat: qb,
-            vel: [-0.3, 0.4, 0.2],
-            angvel: [-0.5, 1.2, -0.8],
-        };
+        let kin_a = BodyKin { pos: [0.30, -0.20, 0.40], quat: qa, vel: [0.2, -0.1, -0.5], angvel: [1.0, -0.5, 2.0] };
+        let kin_b = BodyKin { pos: [0.35, -0.18, 0.62], quat: qb, vel: [-0.3, 0.4, 0.2], angvel: [-0.5, 1.2, -0.8] };
         let params = HydroContactParams {
             hydro_modulus: 1.5e6,
             d_ref: 0.0,
@@ -449,29 +384,11 @@ mod tests {
         assert!(norm3(m_sum2) < 1e-12, "Cylinder-Box M_A + M_B = {:?}", m_sum2);
 
         // Pair 3: ThreadedBolt vs ThreadedNut with axial & angular velocity
-        let kin_bolt = BodyKin {
-            pos: [0.1, -0.05, 0.2],
-            quat: qa,
-            vel: [0.0, 0.0, 0.0],
-            angvel: [0.0, 0.0, 0.0],
-        };
+        let kin_bolt = BodyKin { pos: [0.1, -0.05, 0.2], quat: qa, vel: [0.0, 0.0, 0.0], angvel: [0.0, 0.0, 0.0] };
         let offset_z = super::sdf::qrot(qa, [0.0, 0.0, -0.0001]);
-        let kin_nut = BodyKin {
-            pos: add3(kin_bolt.pos, offset_z),
-            quat: qa,
-            vel: [0.01, -0.02, 0.005],
-            angvel: [0.0, 0.0, 1.5],
-        };
-        let ev3 = eval_hydroelastic_pair(
-            &bolt_sdf,
-            None,
-            &kin_bolt,
-            &nut_sdf,
-            None,
-            &kin_nut,
-            &params,
-            24,
-        );
+        let kin_nut =
+            BodyKin { pos: add3(kin_bolt.pos, offset_z), quat: qa, vel: [0.01, -0.02, 0.005], angvel: [0.0, 0.0, 1.5] };
+        let ev3 = eval_hydroelastic_pair(&bolt_sdf, None, &kin_bolt, &nut_sdf, None, &kin_nut, &params, 24);
         assert!(ev3.fn_sum > 1.0, "expected active contact on Bolt-Nut");
         let f_sum3 = add3(ev3.force_a, ev3.force_b);
         let m_sum3 = add3(
@@ -493,26 +410,12 @@ mod tests {
         let d_ref = hz;
         let fn_theory = eh * (delta / d_ref) * area_exact;
 
-        let plane_sdf = HydroSdf::Plane {
-            normal: [0.0, 0.0, 1.0],
-            offset: 0.0,
-        };
-        let box_sdf = HydroSdf::Box {
-            half: [hx, hy, hz],
-        };
+        let plane_sdf = HydroSdf::Plane { normal: [0.0, 0.0, 1.0], offset: 0.0 };
+        let box_sdf = HydroSdf::Box { half: [hx, hy, hz] };
         let kin_plane = BodyKin::default();
-        let kin_box = BodyKin {
-            pos: [0.0, 0.0, hz - delta],
-            ..Default::default()
-        };
-        let params = HydroContactParams {
-            hydro_modulus: eh,
-            d_ref,
-            dissipation: 0.5,
-            friction: 0.3,
-            v_eps: 1e-3,
-            max_adapt: 2,
-        };
+        let kin_box = BodyKin { pos: [0.0, 0.0, hz - delta], ..Default::default() };
+        let params =
+            HydroContactParams { hydro_modulus: eh, d_ref, dissipation: 0.5, friction: 0.3, v_eps: 1e-3, max_adapt: 2 };
 
         // Static contact: exact F_n, exact patch_area, zero tilt torque
         let ev = eval_hydroelastic_pair(&box_sdf, None, &kin_box, &plane_sdf, None, &kin_plane, &params, 12);
@@ -531,8 +434,7 @@ mod tests {
         assert!(norm3(ev.torque_a) < 1e-11, "unexpected tilt torque {:?}", ev.torque_a);
 
         // Symmetry check when Plane is A and Box is B
-        let ev_swapped =
-            eval_hydroelastic_pair(&plane_sdf, None, &kin_plane, &box_sdf, None, &kin_box, &params, 12);
+        let ev_swapped = eval_hydroelastic_pair(&plane_sdf, None, &kin_plane, &box_sdf, None, &kin_box, &params, 12);
         assert!(
             (ev_swapped.force_b[2] - fn_theory).abs() / fn_theory < 1e-12,
             "swapped Box F_z = {}, expected {}",
@@ -541,20 +443,8 @@ mod tests {
         );
 
         // Hunt-Crossley dissipation check: approaching increases force, fast separation clamps to 0
-        let kin_approach = BodyKin {
-            vel: [0.0, 0.0, -1.0],
-            ..kin_box
-        };
-        let ev_app = eval_hydroelastic_pair(
-            &box_sdf,
-            None,
-            &kin_approach,
-            &plane_sdf,
-            None,
-            &kin_plane,
-            &params,
-            12,
-        );
+        let kin_approach = BodyKin { vel: [0.0, 0.0, -1.0], ..kin_box };
+        let ev_app = eval_hydroelastic_pair(&box_sdf, None, &kin_approach, &plane_sdf, None, &kin_plane, &params, 12);
         assert!(
             (ev_app.force_a[2] - 1.5 * fn_theory).abs() / (1.5 * fn_theory) < 1e-12,
             "approach F_z = {}, expected {}",
@@ -566,16 +456,8 @@ mod tests {
             vel: [0.0, 0.0, 3.0], // 1 + 0.5 * (-3.0) = -0.5 -> clamped to 0
             ..kin_box
         };
-        let ev_sep = eval_hydroelastic_pair(
-            &box_sdf,
-            None,
-            &kin_rebound_fast,
-            &plane_sdf,
-            None,
-            &kin_plane,
-            &params,
-            12,
-        );
+        let ev_sep =
+            eval_hydroelastic_pair(&box_sdf, None, &kin_rebound_fast, &plane_sdf, None, &kin_plane, &params, 12);
         assert!(
             ev_sep.force_a[2].abs() < 1e-12 && ev_sep.force_a[2] >= 0.0,
             "unilateral tension should clamp to 0, got {}",
@@ -584,20 +466,8 @@ mod tests {
 
         // Lateral sliding friction check: F_x = -mu * F_n * tanh(v_x / v_eps)
         let vx = 0.002;
-        let kin_slide = BodyKin {
-            vel: [vx, 0.0, 0.0],
-            ..kin_box
-        };
-        let ev_slide = eval_hydroelastic_pair(
-            &box_sdf,
-            None,
-            &kin_slide,
-            &plane_sdf,
-            None,
-            &kin_plane,
-            &params,
-            12,
-        );
+        let kin_slide = BodyKin { vel: [vx, 0.0, 0.0], ..kin_box };
+        let ev_slide = eval_hydroelastic_pair(&box_sdf, None, &kin_slide, &plane_sdf, None, &kin_plane, &params, 12);
         let fx_expected = -params.friction * fn_theory * (vx / params.v_eps).tanh();
         assert!(
             (ev_slide.force_a[0] - fx_expected).abs() < 1e-9,
@@ -618,10 +488,7 @@ mod tests {
     fn sphere_on_plane_circular_patch_and_monotonic_pressure() {
         let r = 0.5;
         let eh = 2.0e6;
-        let plane_sdf = HydroSdf::Plane {
-            normal: [0.0, 0.0, 1.0],
-            offset: 0.0,
-        };
+        let plane_sdf = HydroSdf::Plane { normal: [0.0, 0.0, 1.0], offset: 0.0 };
         let sph_sdf = HydroSdf::Sphere { r };
         let kin_plane = BodyKin::default();
         let params = HydroContactParams {
@@ -636,20 +503,8 @@ mod tests {
         let mut prev_area = 0.0;
         let mut prev_pmax = 0.0;
         for &delta in &[0.005, 0.010, 0.020] {
-            let kin_sph = BodyKin {
-                pos: [0.0, 0.0, r - delta],
-                ..Default::default()
-            };
-            let ev = eval_hydroelastic_pair(
-                &sph_sdf,
-                None,
-                &kin_sph,
-                &plane_sdf,
-                None,
-                &kin_plane,
-                &params,
-                16,
-            );
+            let kin_sph = BodyKin { pos: [0.0, 0.0, r - delta], ..Default::default() };
+            let ev = eval_hydroelastic_pair(&sph_sdf, None, &kin_sph, &plane_sdf, None, &kin_plane, &params, 16);
             let area_cap = TAU * r * delta;
             let area_proj = PI * (2.0 * r * delta - delta * delta);
             let err_cap = (ev.patch_area - area_cap).abs() / area_cap;
@@ -694,20 +549,8 @@ mod tests {
         let tan_lam = pitch / (TAU * rm);
         let lam = tan_lam.atan();
 
-        let bolt_sdf = HydroSdf::ThreadedScrew {
-            major_r,
-            minor_r,
-            pitch,
-            length: bolt_len,
-            is_internal: false,
-        };
-        let nut_sdf = HydroSdf::ThreadedScrew {
-            major_r,
-            minor_r,
-            pitch,
-            length: nut_len,
-            is_internal: true,
-        };
+        let bolt_sdf = HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length: bolt_len, is_internal: false };
+        let nut_sdf = HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length: nut_len, is_internal: true };
 
         let dz = 0.0001;
         let kin_bolt = BodyKin::default();
@@ -722,21 +565,8 @@ mod tests {
                 v_eps: 1e-4,
                 max_adapt: 1,
             };
-            let kin_nut = BodyKin {
-                pos: [0.0, 0.0, -dz],
-                angvel: [0.0, 0.0, 1.0],
-                ..Default::default()
-            };
-            let ev = eval_hydroelastic_pair(
-                &bolt_sdf,
-                None,
-                &kin_bolt,
-                &nut_sdf,
-                None,
-                &kin_nut,
-                &params,
-                24,
-            );
+            let kin_nut = BodyKin { pos: [0.0, 0.0, -dz], angvel: [0.0, 0.0, 1.0], ..Default::default() };
+            let ev = eval_hydroelastic_pair(&bolt_sdf, None, &kin_bolt, &nut_sdf, None, &kin_nut, &params, 24);
             let fz = ev.force_b[2];
             let tau_drive = -ev.torque_b[2];
             assert!(fz > 50.0, "expected strong axial thread load, got {fz}");
@@ -759,13 +589,7 @@ mod tests {
 
         // Odd-pitch-count nut regression test (length = 3 * pitch = 0.009 m):
         // ensures surface mesh turn phase matches eval_threaded_screw_sdf regardless of length.
-        let nut_odd_sdf = HydroSdf::ThreadedScrew {
-            major_r,
-            minor_r,
-            pitch,
-            length: 0.009,
-            is_internal: true,
-        };
+        let nut_odd_sdf = HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length: 0.009, is_internal: true };
         let params_odd = HydroContactParams {
             hydro_modulus: 4.0e6,
             d_ref: 0.0,
@@ -780,16 +604,8 @@ mod tests {
             angvel: [0.0, 0.0, 2.0 * TAU],
             ..Default::default()
         };
-        let ev_odd = eval_hydroelastic_pair(
-            &nut_odd_sdf,
-            None,
-            &kin_nut_odd,
-            &bolt_sdf,
-            None,
-            &kin_bolt,
-            &params_odd,
-            16,
-        );
+        let ev_odd =
+            eval_hydroelastic_pair(&nut_odd_sdf, None, &kin_nut_odd, &bolt_sdf, None, &kin_bolt, &params_odd, 16);
         assert!(
             ev_odd.max_penetration < 0.00015,
             "odd-pitch nut mesh must stay phase-aligned with bolt SDF (pen={})",
@@ -827,16 +643,7 @@ mod tests {
                 angvel: [0.0, 0.0, 1.0],
                 vel: [0.0, 0.0, pitch / TAU],
             };
-            let ev = eval_hydroelastic_pair(
-                &bolt_sdf,
-                None,
-                &kin_bolt,
-                &nut_sdf,
-                None,
-                &kin_nut,
-                &params_smooth,
-                24,
-            );
+            let ev = eval_hydroelastic_pair(&bolt_sdf, None, &kin_bolt, &nut_sdf, None, &kin_nut, &params_smooth, 24);
             fz_vals.push(ev.force_b[2]);
         }
         let f_min = fz_vals.iter().copied().fold(f64::INFINITY, f64::min);
@@ -854,38 +661,22 @@ mod tests {
         let half = [0.5, 0.5, 0.5];
         let cube_mesh = build_box_surface_mesh(half, 1);
         let cube_surf = TriSurf {
-            verts: cube_mesh
-                .verts
-                .iter()
-                .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-                .collect(),
+            verts: cube_mesh.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect(),
             tris: cube_mesh.tris,
         };
         let vg_cube = SparseVoxelSdf::from_tri_surf(&cube_surf, 24, None).unwrap();
         let box_sdf = HydroSdf::Box { half };
-        for p in [
-            [0.1, -0.1, 0.2],
-            [0.4, 0.0, 0.0],
-            [0.49, 0.2, -0.3],
-            [0.52, -0.1, 0.05],
-        ] {
+        for p in [[0.1, -0.1, 0.2], [0.4, 0.0, 0.0], [0.49, 0.2, -0.3], [0.52, -0.1, 0.05]] {
             let v_phi = vg_cube.eval(p);
             let e_phi = box_sdf.eval(p);
-            assert!(
-                (v_phi - e_phi).abs() / 0.5 < 0.01,
-                "cube p={p:?}: voxel={v_phi}, exact={e_phi}"
-            );
+            assert!((v_phi - e_phi).abs() / 0.5 < 0.01, "cube p={p:?}: voxel={v_phi}, exact={e_phi}");
         }
 
         // 2. Triangulated Sphere via TriSurf (narrow-band sparse bricks)
         let r = 0.5;
         let sph_mesh = build_icosphere_surface_mesh(r, 3);
         let sph_surf = TriSurf {
-            verts: sph_mesh
-                .verts
-                .iter()
-                .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-                .collect(),
+            verts: sph_mesh.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect(),
             tris: sph_mesh.tris,
         };
         let vg_sph = SparseVoxelSdf::from_tri_surf(&sph_surf, 36, Some(0.2)).unwrap();
@@ -895,29 +686,17 @@ mod tests {
             "narrow-band sparse grid should skip far bricks ({alloc_bricks}/{total_bricks})"
         );
         let sph_sdf = HydroSdf::Sphere { r };
-        for p in [
-            [0.48, 0.0, 0.0],
-            [0.35, -0.25, 0.10],
-            [-0.42, 0.15, 0.12],
-            [0.54, 0.0, 0.0],
-        ] {
+        for p in [[0.48, 0.0, 0.0], [0.35, -0.25, 0.10], [-0.42, 0.15, 0.12], [0.54, 0.0, 0.0]] {
             let (v_phi, v_grad) = vg_sph.eval_grad(p);
             let (e_phi, e_grad) = sph_sdf.eval_grad(p);
             let rel_err = (v_phi - e_phi).abs() / r;
-            assert!(
-                rel_err < 0.01,
-                "sphere p={p:?}: voxel={v_phi}, exact={e_phi}, rel_err={:.3}%",
-                rel_err * 100.0
-            );
+            assert!(rel_err < 0.01, "sphere p={p:?}: voxel={v_phi}, exact={e_phi}, rel_err={:.3}%", rel_err * 100.0);
             let grad_dot = super::sdf::dot3(v_grad, e_grad);
             assert!(
                 grad_dot > 0.98,
                 "sphere gradient alignment at {p:?}: dot={grad_dot}, vg={v_grad:?}, ex={e_grad:?}"
             );
-            assert!(
-                (vg_sph.eval_val(p) - v_phi).abs() < 1e-14,
-                "eval_val mismatch at {p:?}"
-            );
+            assert!((vg_sph.eval_val(p) - v_phi).abs() < 1e-14, "eval_val mismatch at {p:?}");
         }
 
         // Deep interior point in an Interior brick (band=0.08 < 0.5): must return exact BVH
@@ -926,14 +705,8 @@ mod tests {
         let p_deep = [0.15, -0.10, 0.05];
         let (d_val, d_grad) = vg_thin_band.eval_grad(p_deep);
         let (e_val, e_grad) = sph_sdf.eval_grad(p_deep);
-        assert!(
-            (d_val - e_val).abs() / r < 0.01,
-            "deep interior distance: got {d_val} vs exact {e_val}"
-        );
-        assert!(
-            super::sdf::dot3(d_grad, e_grad) > 0.99,
-            "deep interior normal: got {d_grad:?} vs exact {e_grad:?}"
-        );
+        assert!((d_val - e_val).abs() / r < 0.01, "deep interior distance: got {d_val} vs exact {e_val}");
+        assert!(super::sdf::dot3(d_grad, e_grad) > 0.99, "deep interior normal: got {d_grad:?} vs exact {e_grad:?}");
         assert!((vg_thin_band.eval_val(p_deep) - d_val).abs() < 1e-14);
 
         // Far exterior point in an Exterior(lb) brick: must preserve conservative 1-Lipschitz lower bound
@@ -950,13 +723,8 @@ mod tests {
     #[test]
     fn analytical_screw_grad_matches_finite_difference() {
         for &is_internal in &[false, true] {
-            let sdf = HydroSdf::ThreadedScrew {
-                major_r: 0.010,
-                minor_r: 0.008376,
-                pitch: 0.003,
-                length: 0.012,
-                is_internal,
-            };
+            let sdf =
+                HydroSdf::ThreadedScrew { major_r: 0.010, minor_r: 0.008376, pitch: 0.003, length: 0.012, is_internal };
             let pts = [
                 [0.0092, 0.0005, 0.0004],
                 [0.0086, -0.0021, -0.0011],
@@ -974,10 +742,7 @@ mod tests {
                 let g_fd = super::sdf::unit3([gx, gy, gz]);
                 assert!((v - sdf.eval(p)).abs() < 1e-14);
                 let align = super::sdf::dot3(g, g_fd);
-                assert!(
-                    align > 0.9999,
-                    "internal={is_internal} p={p:?}: analytic={g:?}, fd={g_fd:?}, dot={align}"
-                );
+                assert!(align > 0.9999, "internal={is_internal} p={p:?}: analytic={g:?}, fd={g_fd:?}, dot={align}");
             }
         }
     }
@@ -989,10 +754,7 @@ mod tests {
         let plate_mesh = build_box_surface_mesh(half, 1);
         let vg_plate = SparseVoxelSdf::from_tri_mesh(&plate_mesh.verts, &plate_mesh.tris, 16, None).unwrap();
         let phi_center = vg_plate.eval_val([0.0, 0.0, 0.0]);
-        assert!(
-            (phi_center - (-0.002)).abs() < 1e-5,
-            "thin plate center phi={phi_center}, expected -0.002"
-        );
+        assert!((phi_center - (-0.002)).abs() < 1e-5, "thin plate center phi={phi_center}, expected -0.002");
         let plate_sdf = HydroSdf::VoxelGrid(Arc::new(vg_plate));
 
         // 2. Small sphere poking into the interior centroid of a large triangle (max_adapt=0,
@@ -1036,10 +798,7 @@ mod tests {
             &BodyKin::default(),
             &tiny_sph,
             None,
-            &BodyKin {
-                pos: [0.0, 0.0, 0.049],
-                ..Default::default()
-            },
+            &BodyKin { pos: [0.0, 0.0, 0.049], ..Default::default() },
             &HydroContactParams::default(),
             16,
         );

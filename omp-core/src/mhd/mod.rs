@@ -13,17 +13,17 @@
 //!
 //! All quantities use SI units (m, s, K, Pa, kg, T, S/m, W, J).
 
+pub mod comps;
 pub mod hartmann;
 pub mod point_kinetics;
-pub mod comps;
+pub use comps::{channel_notes, defs, specific_help, validate};
 
 pub use hartmann::{
     MhdBlanketDuct, MhdBlanketResult, MhdDuct2dResult, MhdDuctSolver2d, MhdFluid, MhdFluidProps,
-    hartmann_channel_exact, hartmann_number, hunt_1965_series_dpdx, magnetic_reynolds,
-    mhd_nusselt_parallel_plates, shercliff_series_dpdx, stuart_number,
+    hartmann_channel_exact, hartmann_number, hunt_1965_series_dpdx, magnetic_reynolds, mhd_nusselt_parallel_plates,
+    shercliff_series_dpdx, stuart_number,
 };
 pub use point_kinetics::{
-    DecayHeatCurve, DelayedGroup, KEEPIN_U235_6GROUP, PointKineticsParams, PointKineticsSolver,
-    PointKineticsStep, ThermosyphonConfig, ThermosyphonLoop, ThermosyphonStep, inhour_omega,
-    prompt_jump_ratio,
+    DecayHeatCurve, DelayedGroup, KEEPIN_U235_6GROUP, PointKineticsParams, PointKineticsSolver, PointKineticsStep,
+    ThermosyphonConfig, ThermosyphonLoop, ThermosyphonStep, inhour_omega, prompt_jump_ratio,
 };

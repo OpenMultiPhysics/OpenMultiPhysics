@@ -40,7 +40,7 @@ pub mod vortex;
 pub mod vtu;
 pub mod workflow;
 
-pub use crate::fe::geom::{add, cross, dot, norm, scale, sub, V3};
+pub use crate::fe::geom::{V3, add, cross, dot, norm, scale, sub};
 
 use std::collections::HashMap;
 
@@ -114,7 +114,8 @@ impl TetMesh {
             if t.iter().any(|i| *i >= n) {
                 return Err(format!("tetrahedron {e} references a node beyond the {n} nodes"));
             }
-            let v = signed_volume(nodes[t[0] as usize], nodes[t[1] as usize], nodes[t[2] as usize], nodes[t[3] as usize]);
+            let v =
+                signed_volume(nodes[t[0] as usize], nodes[t[1] as usize], nodes[t[2] as usize], nodes[t[3] as usize]);
             if v < 0.0 {
                 t.swap(2, 3);
             }
@@ -137,7 +138,8 @@ impl TetMesh {
                 }
             }
             ElemShape::Hex8 | ElemShape::Hex20 => {
-                const SPLIT: [[usize; 4]; 6] = [[0, 1, 2, 6], [0, 2, 3, 6], [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6], [0, 5, 1, 6]];
+                const SPLIT: [[usize; 4]; 6] =
+                    [[0, 1, 2, 6], [0, 2, 3, 6], [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6], [0, 5, 1, 6]];
                 for e in &mesh.elems {
                     if e.len() < 8 {
                         return Err("hexahedron with fewer than 8 nodes".into());

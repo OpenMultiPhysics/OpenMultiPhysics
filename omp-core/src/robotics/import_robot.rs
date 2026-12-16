@@ -44,12 +44,10 @@ use crate::model::{FnSpec, Note, Project, Value};
 use crate::robotics::MAX_DOF;
 use crate::tendon::{WaypointKind, WaypointSpec};
 use crate::usd_import::{
-    UsdStage, UsdValue, import_usd_from_zip_entries, import_usd_physics_file,
-    import_usd_physics_str, is_zip_bytes,
+    UsdStage, UsdValue, import_usd_from_zip_entries, import_usd_physics_file, import_usd_physics_str, is_zip_bytes,
 };
 use omp_cad::mjcf::{
-    MjcfBody, MjcfGeomType, MjcfModel, MjcfTendon, MjcfTendonWaypoint, import_mjcf_str,
-    is_mjcf_xml, mjcf_to_assembly,
+    MjcfBody, MjcfGeomType, MjcfModel, MjcfTendon, MjcfTendonWaypoint, import_mjcf_str, is_mjcf_xml, mjcf_to_assembly,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -88,12 +86,8 @@ impl RobotFormat {
             "" | "auto" => Ok(RobotFormat::Auto),
             "mjcf" | "xml" | "mujoco" => Ok(RobotFormat::Mjcf),
             "urdf" => Ok(RobotFormat::Urdf),
-            "usda" | "usdc" | "usdz" | "usd" | "usd_physics" | "usdphysics" => {
-                Ok(RobotFormat::UsdPhysics)
-            }
-            other => Err(format!(
-                "unknown robot format '{other}' (expected auto, mjcf, urdf, usda, usdc, or usdz)"
-            )),
+            "usda" | "usdc" | "usdz" | "usd" | "usd_physics" | "usdphysics" => Ok(RobotFormat::UsdPhysics),
+            other => Err(format!("unknown robot format '{other}' (expected auto, mjcf, urdf, usda, usdc, or usdz)")),
         }
     }
 }
@@ -129,9 +123,7 @@ impl RobotControllerKind {
             "" | "none" => Ok(RobotControllerKind::None),
             "ik" => Ok(RobotControllerKind::Ik),
             "onnx" | "mlp" | "policy" => Ok(RobotControllerKind::Onnx),
-            other => Err(format!(
-                "unknown controller kind '{other}' (expected none, ik, or onnx)"
-            )),
+            other => Err(format!("unknown controller kind '{other}' (expected none, ik, or onnx)")),
         }
     }
 }
@@ -183,11 +175,7 @@ pub fn detect_robot_format_bytes(path: Option<&Path>, bytes: &[u8]) -> Result<Ro
     if crate::usd_crate::is_usdc_bytes(bytes) {
         return Ok(RobotFormat::UsdPhysics);
     }
-    if let Some(ext) = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-    {
+    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) {
         if matches!(ext.as_str(), "usda" | "usdc" | "usdz") {
             return Ok(RobotFormat::UsdPhysics);
         }
@@ -206,11 +194,7 @@ pub fn detect_robot_format_bytes(path: Option<&Path>, bytes: &[u8]) -> Result<Ro
 /// Detects the robot description format from an optional file path extension and document text.
 pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFormat, String> {
     let trimmed = content.trim_start();
-    if let Some(ext) = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-    {
+    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) {
         match ext.as_str() {
             "usda" | "usdc" | "usdz" => return Ok(RobotFormat::UsdPhysics),
             "usd" if trimmed.starts_with("#usda") => return Ok(RobotFormat::UsdPhysics),
@@ -223,9 +207,7 @@ pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFo
                 if trimmed.contains("<robot") {
                     return Ok(RobotFormat::Urdf);
                 }
-                return Err(
-                    "XML file is neither MJCF (<mujoco>) nor URDF (<robot>)".to_string(),
-                );
+                return Err("XML file is neither MJCF (<mujoco>) nor URDF (<robot>)".to_string());
             }
             _ => {}
         }
@@ -240,20 +222,14 @@ pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFo
     if trimmed.contains("<robot") {
         return Ok(RobotFormat::Urdf);
     }
-    Err(
-        "could not detect robot format (supported: MJCF .xml, URDF .urdf, OpenUSD UsdPhysics .usda/.usdc/.usdz)"
-            .to_string(),
-    )
+    Err("could not detect robot format (supported: MJCF .xml, URDF .urdf, OpenUSD UsdPhysics .usda/.usdc/.usdz)"
+        .to_string())
 }
 
 /// Reads a robot file (`.xml` MJCF, `.urdf` URDF, or `.usda`/`.usdc`/`.usdz` OpenUSD) from disk
 /// and builds a turnkey validated OMP [`Project`].
-pub fn import_robot_from_path(
-    path: &Path,
-    opts: &RobotImportOptions,
-) -> Result<(Project, RobotImportReport), String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?;
+pub fn import_robot_from_path(path: &Path, opts: &RobotImportOptions) -> Result<(Project, RobotImportReport), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?;
     let format = detect_robot_format_bytes(Some(path), &bytes)?;
     let mut eff_opts = opts.clone();
     if eff_opts.model_name.is_none() {
@@ -268,17 +244,13 @@ pub fn import_robot_from_path(
         let proj = import_usd_physics_file(path)?;
         return finalize_imported_robot(proj, format, 0, Vec::new(), &eff_opts);
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("robot file {} is not valid UTF-8", path.display()))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("robot file {} is not valid UTF-8", path.display()))?;
     import_robot_from_str(&text, format, &eff_opts)
 }
 
 /// Convenience alias for [`import_robot_from_path`] supporting `.xml`, `.urdf`, `.usda`, `.usdc`,
 /// and `.usdz` robot models.
-pub fn import_robot_file(
-    path: &Path,
-    opts: &RobotImportOptions,
-) -> Result<(Project, RobotImportReport), String> {
+pub fn import_robot_file(path: &Path, opts: &RobotImportOptions) -> Result<(Project, RobotImportReport), String> {
     import_robot_from_path(path, opts)
 }
 
@@ -351,16 +323,8 @@ fn finalize_imported_robot(
     let validation_warnings = issues.iter().filter(|i| !i.error).count();
 
     let bodies = proj.components.iter().filter(|c| c.kind == "body").count();
-    let joints = proj
-        .components
-        .iter()
-        .filter(|c| is_kinematic_joint(&c.kind))
-        .count();
-    let motors = proj
-        .components
-        .iter()
-        .filter(|c| matches!(c.kind.as_str(), "motor_rot" | "motor_lin"))
-        .count();
+    let joints = proj.components.iter().filter(|c| is_kinematic_joint(&c.kind)).count();
+    let motors = proj.components.iter().filter(|c| matches!(c.kind.as_str(), "motor_rot" | "motor_lin")).count();
 
     let report = RobotImportReport {
         format: resolved.as_str().to_string(),
@@ -386,16 +350,12 @@ fn finalize_imported_robot(
 
 fn format_usd_metadata_value(v: &UsdValue) -> Option<String> {
     match v {
-        UsdValue::Str(s) | UsdValue::Asset(s) | UsdValue::Path(s) if !s.trim().is_empty() => {
-            Some(s.trim().to_string())
-        }
+        UsdValue::Str(s) | UsdValue::Asset(s) | UsdValue::Path(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
         UsdValue::Num(n) if n.is_finite() => Some(format!("{n}")),
         UsdValue::Bool(b) => Some(b.to_string()),
         UsdValue::Dict(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .filter_map(|(k, val)| format_usd_metadata_value(val).map(|s| format!("{k}: {s}")))
-                .collect();
+            let parts: Vec<String> =
+                map.iter().filter_map(|(k, val)| format_usd_metadata_value(val).map(|s| format!("{k}: {s}"))).collect();
             (!parts.is_empty()).then(|| parts.join("; "))
         }
         UsdValue::Array(items) => {
@@ -460,9 +420,7 @@ fn collect_pack_metadata_notes(
             || lc.starts_with("readme")
             || lc == "metadata.json"
             || lc == "manifest.json";
-        if is_meta_file
-            && let Ok(text) = std::str::from_utf8(&e.data)
-        {
+        if is_meta_file && let Ok(text) = std::str::from_utf8(&e.data) {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 let snippet: String = trimmed.chars().take(600).collect();
@@ -549,8 +507,8 @@ pub fn import_usd_pack_bytes(bytes: &[u8], archive_name: Option<&str>) -> Result
 /// PBR materials, joints, and masses, and preserves root-prim metadata and citations in the
 /// resulting [`Project`].
 pub fn import_usd_pack_archive(zip_path: &Path) -> Result<Project, String> {
-    let bytes = std::fs::read(zip_path)
-        .map_err(|e| format!("cannot read USD pack archive {}: {e}", zip_path.display()))?;
+    let bytes =
+        std::fs::read(zip_path).map_err(|e| format!("cannot read USD pack archive {}: {e}", zip_path.display()))?;
     let label = zip_path.file_name().and_then(|s| s.to_str());
     import_usd_pack_bytes(&bytes, label)
 }
@@ -559,12 +517,7 @@ pub fn import_usd_pack_archive(zip_path: &Path) -> Result<Project, String> {
 // MJCF post-processing (options, collisions, world planes, tendons)
 // =========================================================================
 
-fn apply_mjcf_extras(
-    mjcf: &MjcfModel,
-    proj: &mut Project,
-    tendons_created: &mut usize,
-    notes: &mut Vec<String>,
-) {
+fn apply_mjcf_extras(mjcf: &MjcfModel, proj: &mut Project, tendons_created: &mut usize, notes: &mut Vec<String>) {
     // 1. Transfer <option> gravity and timestep.
     if mjcf.option.gravity.iter().all(|v| v.is_finite()) {
         proj.study.gravity = mjcf.option.gravity;
@@ -663,10 +616,7 @@ fn apply_mjcf_extras(
             }
         }
         if let Some(&(mass, com, inertia, inertia_xy)) = body_inertial.get(&c.name) {
-            c.params.insert(
-                "mass_mode".into(),
-                Value::Choice("Given mass, COM and inertia".into()),
-            );
+            c.params.insert("mass_mode".into(), Value::Choice("Given mass, COM and inertia".into()));
             c.params.insert("mass".into(), Value::Num(mass));
             c.params.insert("com".into(), Value::Vec3(com));
             c.params.insert("inertia".into(), Value::Vec3(inertia));
@@ -676,45 +626,19 @@ fn apply_mjcf_extras(
 
     // 3. Convert <worldbody><geom type="plane"/> to an OMP `floor` when none exists yet.
     if !has_floor {
-        if let Some(plane) = mjcf
-            .world_geoms
-            .iter()
-            .find(|g| g.geom_type == MjcfGeomType::Plane)
-        {
+        if let Some(plane) = mjcf.world_geoms.iter().find(|g| g.geom_type == MjcfGeomType::Plane) {
             let fid = proj.add("floor", [-180.0, 0.0]);
             let fname = alloc_unique_name(&mut used_names, plane.name.as_deref().unwrap_or("Floor"));
             proj.rename(fid, &fname);
-            let mu = if plane.friction[0].is_finite() && plane.friction[0] > 0.0 {
-                plane.friction[0]
-            } else {
-                0.5
-            };
+            let mu = if plane.friction[0].is_finite() && plane.friction[0] > 0.0 { plane.friction[0] } else { 0.5 };
             proj.set(fid, "friction", Value::Num(mu));
-            let hx = plane
-                .size
-                .first()
-                .copied()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(5.0);
-            let hy = plane
-                .size
-                .get(1)
-                .copied()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(hx);
+            let hx = plane.size.first().copied().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(5.0);
+            let hy = plane.size.get(1).copied().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(hx);
             let normal = unit3(qrot_local(plane.quat, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
-            let center = [
-                plane.pos[0] - 0.025 * normal[0],
-                plane.pos[1] - 0.025 * normal[1],
-                plane.pos[2] - 0.025 * normal[2],
-            ];
-            let rot_deg = crate::assemble::quat_euler(plane.quat);
-            let asset = box3d(
-                fname,
-                center,
-                [2.0 * hx, 2.0 * hy, 0.05],
-                rot_deg,
-            );
+            let center =
+                [plane.pos[0] - 0.025 * normal[0], plane.pos[1] - 0.025 * normal[1], plane.pos[2] - 0.025 * normal[2]];
+            let rot_deg = crate::math::quat_euler(plane.quat);
+            let asset = box3d(fname, center, [2.0 * hx, 2.0 * hy, 0.05], rot_deg);
             let old_gid = proj.comp(fid).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
             let aid = proj.add_geometry(asset);
             proj.bind_geometry(fid, aid, None, None);
@@ -729,14 +653,7 @@ fn apply_mjcf_extras(
     let mut tendon_col = 0usize;
     for tendon in &mjcf.tendons {
         match tendon {
-            MjcfTendon::Spatial {
-                name,
-                waypoints,
-                stiffness,
-                damping,
-                springlength,
-                ..
-            } => {
+            MjcfTendon::Spatial { name, waypoints, stiffness, damping, springlength, .. } => {
                 let mut specs: Vec<WaypointSpec> = Vec::new();
                 for wp in waypoints {
                     match wp {
@@ -747,9 +664,7 @@ fn apply_mjcf_extras(
                                 } else {
                                     body_name_map.get(host).cloned().unwrap_or_else(|| host.clone())
                                 };
-                                if omp_body != "ground"
-                                    && !comp_kinds_by_name.contains_key(&omp_body)
-                                {
+                                if omp_body != "ground" && !comp_kinds_by_name.contains_key(&omp_body) {
                                     continue;
                                 }
                                 specs.push(WaypointSpec {
@@ -772,9 +687,7 @@ fn apply_mjcf_extras(
                                 } else {
                                     body_name_map.get(host).cloned().unwrap_or_else(|| host.clone())
                                 };
-                                if omp_body != "ground"
-                                    && !comp_kinds_by_name.contains_key(&omp_body)
-                                {
+                                if omp_body != "ground" && !comp_kinds_by_name.contains_key(&omp_body) {
                                     continue;
                                 }
                                 specs.push(WaypointSpec {
@@ -803,38 +716,23 @@ fn apply_mjcf_extras(
                         let tname = alloc_unique_name(&mut used_names, name);
                         proj.rename(tid, &tname);
                         proj.set(tid, "path_json", Value::Text(path_json));
-                        let k = if stiffness.is_finite() && *stiffness > 0.0 {
-                            *stiffness
-                        } else {
-                            1.0e4
-                        };
-                        let c = if damping.is_finite() && *damping >= 0.0 {
-                            *damping
-                        } else {
-                            50.0
-                        };
-                        let l_rest = springlength
-                            .map(|s| s[0])
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .unwrap_or(0.0);
+                        let k = if stiffness.is_finite() && *stiffness > 0.0 { *stiffness } else { 1.0e4 };
+                        let c = if damping.is_finite() && *damping >= 0.0 { *damping } else { 50.0 };
+                        let l_rest = springlength.map(|s| s[0]).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
                         proj.set(tid, "stiffness", Value::Num(k));
                         proj.set(tid, "damping", Value::Num(c));
                         proj.set(tid, "rest_length", Value::Num(l_rest));
                         *tendons_created += 1;
                     }
                 } else {
-                    notes.push(format!(
-                        "Skipped MJCF spatial tendon '{name}': fewer than 2 resolvable waypoints."
-                    ));
+                    notes.push(format!("Skipped MJCF spatial tendon '{name}': fewer than 2 resolvable waypoints."));
                 }
             }
             MjcfTendon::Fixed { name, joints, .. } => {
                 if joints.len() == 2 && joints[1].coef.abs() > 1e-12 {
                     let j0 = &joints[0].joint;
                     let j1 = &joints[1].joint;
-                    let valid_kind = |k: &str| {
-                        matches!(k, "revolute" | "prismatic" | "motor_rot" | "motor_lin")
-                    };
+                    let valid_kind = |k: &str| matches!(k, "revolute" | "prismatic" | "motor_rot" | "motor_lin");
                     let has0 = comp_kinds_by_name.get(j0).is_some_and(|k| valid_kind(k));
                     let has1 = comp_kinds_by_name.get(j1).is_some_and(|k| valid_kind(k));
                     if has0 && has1 {
@@ -909,17 +807,10 @@ impl<'a> MechIndex<'a> {
         for c in &proj.components {
             comp_by_id.insert(c.id, c);
         }
-        let mut conns_by_comp: HashMap<u32, Vec<(&'a str, u32)>> =
-            HashMap::with_capacity(proj.components.len());
+        let mut conns_by_comp: HashMap<u32, Vec<(&'a str, u32)>> = HashMap::with_capacity(proj.components.len());
         for k in &proj.connections {
-            conns_by_comp
-                .entry(k.a.comp)
-                .or_default()
-                .push((k.a.interface.as_str(), k.b.comp));
-            conns_by_comp
-                .entry(k.b.comp)
-                .or_default()
-                .push((k.b.interface.as_str(), k.a.comp));
+            conns_by_comp.entry(k.a.comp).or_default().push((k.a.interface.as_str(), k.b.comp));
+            conns_by_comp.entry(k.b.comp).or_default().push((k.b.interface.as_str(), k.a.comp));
         }
         Self { comp_by_id, conns_by_comp }
     }
@@ -978,43 +869,31 @@ impl<'a> MechIndex<'a> {
             bid.and_then(|id| self.comp_by_id.get(&id))
                 .map(|c| {
                     let p = param_vec3(c, "pos", [0.0; 3]);
-                    let q = crate::assemble::euler_quat(param_vec3(c, "rot", [0.0; 3]));
+                    let q = crate::math::euler_quat(param_vec3(c, "rot", [0.0; 3]));
                     (p, q)
                 })
                 .unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]))
         };
         let (pa, qa) = body_pose(moving_body);
         let (pb, qb) = body_pose(fixed_body);
-        let default_mode = if comp.params.contains_key("pos") {
-            "Absolute"
-        } else {
-            "Auto (between parts)"
-        };
+        let default_mode = if comp.params.contains_key("pos") { "Absolute" } else { "Auto (between parts)" };
         let loc_mode = param_choice(comp, "loc_mode", default_mode);
         let pos = match loc_mode {
             "Absolute" => param_vec3(comp, "pos", pa),
-            "Relative to A" => add3(pa, crate::assemble::qrot(qa, param_vec3(comp, "offset", [0.0; 3]))),
-            "Relative to B" => add3(pb, crate::assemble::qrot(qb, param_vec3(comp, "offset", [0.0; 3]))),
+            "Relative to A" => add3(pa, crate::math::qrot(qa, param_vec3(comp, "offset", [0.0; 3]))),
+            "Relative to B" => add3(pb, crate::math::qrot(qb, param_vec3(comp, "offset", [0.0; 3]))),
             _ => match (moving_body, fixed_body) {
-                (Some(_), Some(_)) => [
-                    0.5 * (pa[0] + pb[0]),
-                    0.5 * (pa[1] + pb[1]),
-                    0.5 * (pa[2] + pb[2]),
-                ],
+                (Some(_), Some(_)) => [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])],
                 (Some(_), None) => pa,
                 (None, Some(_)) => pb,
                 (None, None) => param_vec3(comp, "pos", [0.0; 3]),
             },
         };
-        let def_ax = if comp.kind == "motor_lin" {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
+        let def_ax = if comp.kind == "motor_lin" { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
         let raw_axis = param_vec3(comp, "axis", def_ax);
         let world_axis = match param_choice(comp, "axis_mode", "Absolute") {
-            "In A frame" => crate::assemble::qrot(qa, raw_axis),
-            "In B frame" => crate::assemble::qrot(qb, raw_axis),
+            "In A frame" => crate::math::qrot(qa, raw_axis),
+            "In B frame" => crate::math::qrot(qb, raw_axis),
             _ => raw_axis,
         };
         (pos, unit3(world_axis, def_ax))
@@ -1029,12 +908,8 @@ fn attach_leaf_contact_sensors(proj: &mut Project, notes: &mut Vec<String>) -> V
         let idx = MechIndex::build(proj);
         // Build undirected neighbor set between rigid bodies (including virtual ground node 0).
         let mut neighbors: HashMap<u32, HashSet<u32>> = HashMap::new();
-        let dynamic_bodies: Vec<u32> = proj
-            .components
-            .iter()
-            .filter(|c| c.kind == "body" && !param_bool(c, "fixed"))
-            .map(|c| c.id)
-            .collect();
+        let dynamic_bodies: Vec<u32> =
+            proj.components.iter().filter(|c| c.kind == "body" && !param_bool(c, "fixed")).map(|c| c.id).collect();
         for &bid in &dynamic_bodies {
             neighbors.insert(bid, HashSet::new());
         }
@@ -1057,11 +932,8 @@ fn attach_leaf_contact_sensors(proj: &mut Project, notes: &mut Vec<String>) -> V
         }
 
         // Leaf dynamic bodies have degree <= 1 in the body-to-body mechanical graph.
-        let mut leaves: Vec<u32> = dynamic_bodies
-            .iter()
-            .copied()
-            .filter(|bid| neighbors.get(bid).map_or(0, HashSet::len) <= 1)
-            .collect();
+        let mut leaves: Vec<u32> =
+            dynamic_bodies.iter().copied().filter(|bid| neighbors.get(bid).map_or(0, HashSet::len) <= 1).collect();
         if leaves.is_empty() {
             // Closed-loop mechanism without open leaves: pick dynamic colliding bodies.
             leaves = dynamic_bodies
@@ -1090,11 +962,7 @@ fn attach_leaf_contact_sensors(proj: &mut Project, notes: &mut Vec<String>) -> V
         };
         targets = chosen
             .into_iter()
-            .filter_map(|bid| {
-                idx.comp_by_id
-                    .get(&bid)
-                    .map(|c| (bid, c.name.clone(), c.pos[0]))
-            })
+            .filter_map(|bid| idx.comp_by_id.get(&bid).map(|c| (bid, c.name.clone(), c.pos[0])))
             .collect();
     }
 
@@ -1187,8 +1055,7 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
     }
 
     // Build adjacency list over Option<u32> nodes (`None` = world ground, `Some(id)` = rigid body).
-    let mut adj: HashMap<Option<u32>, Vec<(Option<u32>, (Option<u32>, Option<u32>))>> =
-        HashMap::new();
+    let mut adj: HashMap<Option<u32>, Vec<(Option<u32>, (Option<u32>, Option<u32>))>> = HashMap::new();
     for &(u, v) in edges.keys() {
         adj.entry(u).or_default().push((v, (u, v)));
         adj.entry(v).or_default().push((u, (u, v)));
@@ -1286,11 +1153,7 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
             if lo.is_finite() && hi.is_finite() && lo < hi {
                 let j_ax = joint_eval.map(|x| x.1).unwrap_or(axis);
                 // Flip limits when the kinematic joint's positive sense is opposite to the motor's.
-                if dot3(j_ax, axis) < 0.0 {
-                    [-hi, -lo]
-                } else {
-                    [lo, hi]
-                }
+                if dot3(j_ax, axis) < 0.0 { [-hi, -lo] } else { [lo, hi] }
             } else {
                 default_lim
             }
@@ -1320,11 +1183,7 @@ fn ensure_chain_motors(
     use_speed_mode: bool,
 ) -> Vec<(u32, String, bool)> {
     let mut used_names: HashSet<String> = proj.components.iter().map(|c| c.name.clone()).collect();
-    let ground_id = proj
-        .components
-        .iter()
-        .find(|c| matches!(c.kind.as_str(), "ground" | "floor"))
-        .map(|c| c.id);
+    let ground_id = proj.components.iter().find(|c| matches!(c.kind.as_str(), "ground" | "floor")).map(|c| c.id);
     let motor_row_y = max_canvas_y(proj) + 120.0;
     let mut motors = Vec::with_capacity(chain.len());
 
@@ -1343,10 +1202,7 @@ fn ensure_chain_motors(
             existing_mid
         } else {
             let mkind = if j.is_revolute { "motor_rot" } else { "motor_lin" };
-            let mx = proj
-                .comp(j.child)
-                .map(|c| c.pos[0])
-                .unwrap_or((idx as f32) * 160.0);
+            let mx = proj.comp(j.child).map(|c| c.pos[0]).unwrap_or((idx as f32) * 160.0);
             let cid = proj.add(mkind, [mx, motor_row_y]);
             let mname = alloc_unique_name(&mut used_names, &format!("{}_Drive", j.name));
             proj.rename(cid, &mname);
@@ -1358,11 +1214,7 @@ fn ensure_chain_motors(
             proj.set(cid, "axis_mode", Value::Choice("Absolute".into()));
             proj.set(cid, "axis", Value::Vec3(j.axis));
 
-            let (moving_iface, fixed_iface) = if j.is_revolute {
-                ("rotor", "stator")
-            } else {
-                ("slider", "guide")
-            };
+            let (moving_iface, fixed_iface) = if j.is_revolute { ("rotor", "stator") } else { ("slider", "guide") };
             proj.connect_auto((cid, moving_iface), (j.child, "frame"));
             if let Some(pid) = j.parent {
                 proj.connect_auto((cid, fixed_iface), (pid, "frame"));
@@ -1372,10 +1224,7 @@ fn ensure_chain_motors(
             cid
         };
 
-        let mname = proj
-            .comp(mid)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| format!("Motor_{}", idx + 1));
+        let mname = proj.comp(mid).map(|c| c.name.clone()).unwrap_or_else(|| format!("Motor_{}", idx + 1));
         motors.push((mid, mname, j.is_revolute));
     }
 
@@ -1386,10 +1235,7 @@ fn ensure_chain_motors(
 fn attach_ik_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<String> {
     let chain = discover_serial_chain(proj);
     if chain.is_empty() {
-        notes.push(
-            "Skipped IK controller: no 1-DOF revolute or prismatic kinematic chain discovered."
-                .into(),
-        );
+        notes.push("Skipped IK controller: no 1-DOF revolute or prismatic kinematic chain discovered.".into());
         return Vec::new();
     }
 
@@ -1400,25 +1246,17 @@ fn attach_ik_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<Stri
     // Telescoping FK at q = 0 equals the terminal child body position `tcp_world`.
     let mut json_joints = Vec::with_capacity(n_dof);
     for (k, j) in chain.iter().enumerate() {
-        let rel_pos = if k == 0 {
-            j.pos
-        } else {
-            sub3(j.pos, chain[k - 1].pos)
-        };
+        let rel_pos = if k == 0 { j.pos } else { sub3(j.pos, chain[k - 1].pos) };
         let (mass, world_com, inertia) = proj
             .comp(j.child)
             .map(|c| {
                 let m = param_num(c, "mass", 1.0).max(1e-4);
                 let bp = param_vec3(c, "pos", j.pos);
-                let body_q = crate::assemble::euler_quat(param_vec3(c, "rot", [0.0; 3]));
+                let body_q = crate::math::euler_quat(param_vec3(c, "rot", [0.0; 3]));
                 let body_com = param_vec3(c, "com", [0.0; 3]);
-                let wc = add3(bp, crate::assemble::qrot(body_q, body_com));
+                let wc = add3(bp, crate::math::qrot(body_q, body_com));
                 let inn = param_vec3(c, "inertia", [0.01, 0.01, 0.01]);
-                (
-                    m,
-                    wc,
-                    [inn[0].max(1e-6), inn[1].max(1e-6), inn[2].max(1e-6)],
-                )
+                (m, wc, [inn[0].max(1e-6), inn[1].max(1e-6), inn[2].max(1e-6)])
             })
             .unwrap_or((1.0, j.pos, [0.01, 0.01, 0.01]));
         let com = sub3(world_com, j.pos);
@@ -1436,10 +1274,7 @@ fn attach_ik_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<Stri
     }
 
     let last = &chain[n_dof - 1];
-    let last_body_pos = proj
-        .comp(last.child)
-        .map(|c| param_vec3(c, "pos", last.pos))
-        .unwrap_or(last.pos);
+    let last_body_pos = proj.comp(last.child).map(|c| param_vec3(c, "pos", last.pos)).unwrap_or(last.pos);
     let tcp_pos = sub3(last_body_pos, last.pos);
     let tcp_world = last_body_pos;
 
@@ -1546,10 +1381,7 @@ fn attach_ik_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<Stri
 fn attach_onnx_controller(proj: &mut Project, notes: &mut Vec<String>) -> Vec<String> {
     let chain = discover_serial_chain(proj);
     if chain.is_empty() {
-        notes.push(
-            "Skipped ONNX policy controller: no 1-DOF revolute or prismatic joints discovered."
-                .into(),
-        );
+        notes.push("Skipped ONNX policy controller: no 1-DOF revolute or prismatic joints discovered.".into());
         return Vec::new();
     }
 
@@ -1663,11 +1495,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn unit3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if n > 1e-12 && n.is_finite() {
-        [v[0] / n, v[1] / n, v[2] / n]
-    } else {
-        fallback
-    }
+    if n > 1e-12 && n.is_finite() { [v[0] / n, v[1] / n, v[2] / n] } else { fallback }
 }
 
 fn qrot_local(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
@@ -1675,33 +1503,19 @@ fn qrot_local(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let tx = 2.0 * (y * v[2] - z * v[1]);
     let ty = 2.0 * (z * v[0] - x * v[2]);
     let tz = 2.0 * (x * v[1] - y * v[0]);
-    [
-        v[0] + w * tx + (y * tz - z * ty),
-        v[1] + w * ty + (z * tx - x * tz),
-        v[2] + w * tz + (x * ty - y * tx),
-    ]
+    [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)]
 }
 
 fn min_canvas_y(proj: &Project) -> f32 {
-    proj.components
-        .iter()
-        .map(|c| c.pos[1])
-        .fold(0.0_f32, f32::min)
+    proj.components.iter().map(|c| c.pos[1]).fold(0.0_f32, f32::min)
 }
 
 fn max_canvas_y(proj: &Project) -> f32 {
-    proj.components
-        .iter()
-        .map(|c| c.pos[1])
-        .fold(0.0_f32, f32::max)
+    proj.components.iter().map(|c| c.pos[1]).fold(0.0_f32, f32::max)
 }
 
 fn alloc_unique_name(used: &mut HashSet<String>, base: &str) -> String {
-    let stem = if base.trim().is_empty() {
-        "Comp"
-    } else {
-        base.trim()
-    };
+    let stem = if base.trim().is_empty() { "Comp" } else { base.trim() };
     if used.insert(stem.to_string()) {
         return stem.to_string();
     }
@@ -1716,11 +1530,7 @@ fn alloc_unique_name(used: &mut HashSet<String>, base: &str) -> String {
 }
 
 fn unique_name(proj: &Project, base: &str) -> String {
-    let stem = if base.trim().is_empty() {
-        "Comp"
-    } else {
-        base.trim()
-    };
+    let stem = if base.trim().is_empty() { "Comp" } else { base.trim() };
     if !proj.components.iter().any(|c| c.name == stem) {
         return stem.to_string();
     }
@@ -1900,20 +1710,13 @@ def Xform "World"
         let path = dir.join("two_link_arm.xml");
         std::fs::write(&path, SAMPLE_MJCF_ARM).expect("write temp mjcf");
 
-        let opts = RobotImportOptions {
-            controller: RobotControllerKind::Ik,
-            add_contact_sensors: true,
-            model_name: None,
-        };
+        let opts =
+            RobotImportOptions { controller: RobotControllerKind::Ik, add_contact_sensors: true, model_name: None };
         let (proj, rep) = import_robot_from_path(&path, &opts).expect("import mjcf robot");
         let _ = std::fs::remove_dir_all(&dir);
 
         let issues = crate::validate::validate(&proj);
-        let errors: Vec<String> = issues
-            .iter()
-            .filter(|i| i.error)
-            .map(|i| i.text(&proj))
-            .collect();
+        let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&proj)).collect();
         assert!(errors.is_empty(), "MJCF turnkey import had validation errors: {errors:?}");
         assert_eq!(rep.format, "mjcf");
         assert_eq!(rep.validation_errors, 0);
@@ -1944,11 +1747,7 @@ def Xform "World"
         let _ = std::fs::remove_dir_all(&dir);
 
         let issues = crate::validate::validate(&proj);
-        let errors: Vec<String> = issues
-            .iter()
-            .filter(|i| i.error)
-            .map(|i| i.text(&proj))
-            .collect();
+        let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&proj)).collect();
         assert!(errors.is_empty(), "UsdPhysics turnkey import had validation errors: {errors:?}");
         assert_eq!(rep.format, "usd_physics");
         assert_eq!(rep.model_name, "USDA Arm");
@@ -1962,20 +1761,12 @@ def Xform "World"
 
     #[test]
     fn urdf_turnkey_import_with_onnx_policy_validates_zero_errors() {
-        let opts = RobotImportOptions {
-            controller: RobotControllerKind::Onnx,
-            add_contact_sensors: true,
-            model_name: None,
-        };
-        let (proj, rep) = import_robot_from_str(SAMPLE_URDF_ARM, RobotFormat::Urdf, &opts)
-            .expect("import urdf robot");
+        let opts =
+            RobotImportOptions { controller: RobotControllerKind::Onnx, add_contact_sensors: true, model_name: None };
+        let (proj, rep) = import_robot_from_str(SAMPLE_URDF_ARM, RobotFormat::Urdf, &opts).expect("import urdf robot");
 
         let issues = crate::validate::validate(&proj);
-        let errors: Vec<String> = issues
-            .iter()
-            .filter(|i| i.error)
-            .map(|i| i.text(&proj))
-            .collect();
+        let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&proj)).collect();
         assert!(errors.is_empty(), "URDF ONNX turnkey import had validation errors: {errors:?}");
         assert_eq!(rep.format, "urdf");
         assert_eq!(rep.validation_errors, 0);
@@ -2029,12 +1820,7 @@ def Xform "World"
     fn usd_pack_archive_and_usdz_robot_file_import_preserve_metadata_and_physics() {
         let mut zw = zipio::ZipWriter::new();
         zw.add("pack/physics.usda", SAMPLE_USDA_ARM.as_bytes(), 0o644).unwrap();
-        zw.add(
-            "pack/ATTRIBUTION.txt",
-            b"CC-BY-4.0 Robot Pack Author: Open Hardware Lab",
-            0o644,
-        )
-        .unwrap();
+        zw.add("pack/ATTRIBUTION.txt", b"CC-BY-4.0 Robot Pack Author: Open Hardware Lab", 0o644).unwrap();
         let zip_bytes = zw.finish().unwrap();
 
         let dir = std::env::temp_dir().join(format!("omp_usd_pack_test_{}", std::process::id()));
@@ -2050,9 +1836,10 @@ def Xform "World"
             "expected attribution preserved in project.notes"
         );
 
-        // Also verify .usdz transparent loading via `import_robot_file`
+        // Also verify .usdz transparent loading via `import_robot_file` (pure-Rust USDZ archive)
         let usdz_path = dir.join("fab_arm.usdz");
-        let (usdz_bytes, _) = crate::export::export_usdz_bytes(&proj, None).expect("build usdz");
+        let usdz_bytes =
+            crate::export::write_usdz_zip(&[("scene.usda", SAMPLE_USDA_ARM.as_bytes())]).expect("build usdz");
         std::fs::write(&usdz_path, &usdz_bytes).expect("write usdz");
         let (rproj, rep) = import_robot_file(&usdz_path, &RobotImportOptions::default()).expect("import usdz robot");
         let _ = std::fs::remove_dir_all(&dir);

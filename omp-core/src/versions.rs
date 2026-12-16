@@ -17,18 +17,56 @@ pub fn lines_with_gpu(active_gpu: Option<String>) -> Vec<String> {
         crate::chrono::chrono_version(),
         crate::chrono::chrono_library_version()
     ));
+    out.push(match crate::chrono::sensor_available() {
+        2 => "Chrono::Sensor: available (IMU/GPS + ray-traced Camera/LiDAR/Radar)".to_string(),
+        1 => "Chrono::Sensor: dynamic only (IMU/GPS; no ray-tracing backend)".to_string(),
+        _ => "Chrono::Sensor: not in this build".to_string(),
+    });
     out.push(line("Cantera", Some(crate::gas::cantera::version()).filter(|v| !v.is_empty()), "not in this build"));
-    let lbm = crate::cfd::helper::locate_lbm().is_some();
+    let gpu_helper = crate::cfd::helper::locate_gpu().is_some();
+    let lbm_standalone = crate::cfd::helper::locate_lbm_standalone().is_some();
+    let mpm_standalone = crate::mpm::link::locate_mpm_standalone().is_some();
+    let vbd_standalone = crate::vbd::link::locate_vbd_standalone().is_some();
     let cubecl = option_env!("OMP_CUBECL_VERSION").filter(|v| !v.is_empty());
-    out.push(if !lbm {
+    let c = cubecl.unwrap_or("0.11");
+    out.push(if gpu_helper {
+        let v = option_env!("OMP_GPU_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-gpu {v} (CubeCL {c}; lbm, mpm, vbd)")
+    } else {
+        match cubecl {
+            Some(c) => format!("omp-gpu: unified GPU helper not installed (CubeCL {c})"),
+            None => "omp-gpu: unified GPU helper not installed".to_string(),
+        }
+    });
+    out.push(if lbm_standalone {
+        let v = option_env!("OMP_LBM_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-lbm {v} (CubeCL {c})")
+    } else if gpu_helper {
+        let v = option_env!("OMP_LBM_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-lbm {v} (via omp-gpu, CubeCL {c})")
+    } else {
         match cubecl {
             Some(c) => format!("omp-lbm: CFD helper not installed (CubeCL {c})"),
             None => "omp-lbm: CFD helper not installed".to_string(),
         }
+    });
+    out.push(if mpm_standalone {
+        let v = option_env!("OMP_MPM_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-mpm {v} (CubeCL {c})")
+    } else if gpu_helper {
+        let v = option_env!("OMP_MPM_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-mpm {v} (via omp-gpu, CubeCL {c})")
     } else {
-        let v = option_env!("OMP_LBM_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
-        let c = cubecl.unwrap_or("0.11");
-        format!("omp-lbm {v} (CubeCL {c})")
+        "omp-mpm: helper not installed (CPU fallback)".to_string()
+    });
+    out.push(if vbd_standalone {
+        let v = option_env!("OMP_VBD_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-vbd {v} (CubeCL {c})")
+    } else if gpu_helper {
+        let v = option_env!("OMP_VBD_VERSION").filter(|v| !v.is_empty()).unwrap_or(crate::VERSION);
+        format!("omp-vbd {v} (via omp-gpu, CubeCL {c})")
+    } else {
+        "omp-vbd: helper not installed (CPU fallback)".to_string()
     });
     if let Some(w) = option_env!("OMP_WGPU_VERSION").filter(|v| !v.is_empty()) {
         out.push(format!("wgpu {w}"));
@@ -37,9 +75,17 @@ pub fn lines_with_gpu(active_gpu: Option<String>) -> Vec<String> {
     if let Some(gpu) = active_gpu.filter(|s| !s.is_empty()) {
         out.push(format!("GPU: {gpu}"));
     }
-    out.push(line("Intel oneMKL", option_env!("OMP_MKL_VERSION").filter(|v| !v.is_empty()).map(str::to_string), "not in this build"));
+    out.push(line(
+        "Intel oneMKL",
+        option_env!("OMP_MKL_VERSION").filter(|v| !v.is_empty()).map(str::to_string),
+        "not in this build",
+    ));
     out.push(line("Apple Accelerate", accelerate_version(), "not in this build"));
-    out.push(line("OpenCASCADE", option_env!("OMP_OCCT_VERSION").filter(|v| !v.is_empty()).map(str::to_string), "not in this build"));
+    out.push(line(
+        "OpenCASCADE",
+        option_env!("OMP_OCCT_VERSION").filter(|v| !v.is_empty()).map(str::to_string),
+        "not in this build",
+    ));
     out.push(line("ffmpeg", ffmpeg_version().map(|v| format!("{v} (MP4 export)")), "not found (MP4 export needs it)"));
     out
 }
@@ -295,7 +341,14 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&p));
     }
-    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"] {
+    for d in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/opt/local/bin",
+        "/usr/bin",
+        "/snap/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+    ] {
         dirs.push(PathBuf::from(d));
     }
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())

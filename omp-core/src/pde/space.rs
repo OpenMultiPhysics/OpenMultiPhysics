@@ -184,8 +184,12 @@ impl Space {
         match self.kind {
             SpaceKind::P1 => mesh.nodes.clone(),
             SpaceKind::P2 => mesh.nodes.iter().copied().chain(mesh.edge_mid.iter().copied()).collect(),
-            SpaceKind::Nedelec1 => mesh.edges.iter().map(|e| centroid(&[mesh.nodes[e[0] as usize], mesh.nodes[e[1] as usize]])).collect(),
-            SpaceKind::Rt0 => (0..mesh.n_facets()).map(|f| centroid(&mesh.facet_vertices(f).iter().map(|&v| mesh.nodes[v as usize]).collect::<Vec<_>>())).collect(),
+            SpaceKind::Nedelec1 => {
+                mesh.edges.iter().map(|e| centroid(&[mesh.nodes[e[0] as usize], mesh.nodes[e[1] as usize]])).collect()
+            }
+            SpaceKind::Rt0 => (0..mesh.n_facets())
+                .map(|f| centroid(&mesh.facet_vertices(f).iter().map(|&v| mesh.nodes[v as usize]).collect::<Vec<_>>()))
+                .collect(),
         }
     }
 

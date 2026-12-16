@@ -119,11 +119,7 @@ pub struct PointKineticsSolver {
 
 impl PointKineticsSolver {
     pub fn new(params: PointKineticsParams, n0: f64) -> Self {
-        let precursors = params
-            .groups
-            .iter()
-            .map(|g| n0 * g.beta / (params.lambda_gen_s * g.lambda))
-            .collect();
+        let precursors = params.groups.iter().map(|g| n0 * g.beta / (params.lambda_gen_s * g.lambda)).collect();
         let t_fuel_k = params.t_fuel_ref_k;
         Self { params, n: n0, precursors, t_fuel_k, time_s: 0.0 }
     }
@@ -191,13 +187,8 @@ impl PointKineticsSolver {
         let eval_rhs = |n_v: f64, c_v: &[f64]| -> (f64, Vec<f64>) {
             let sum_lc: f64 = self.params.groups.iter().zip(c_v).map(|(g, &c)| g.lambda * c).sum();
             let fn_v = ((rho - beta) / lam_gen) * n_v + sum_lc;
-            let fc_v: Vec<f64> = self
-                .params
-                .groups
-                .iter()
-                .zip(c_v)
-                .map(|(g, &c)| (g.beta / lam_gen) * n_v - g.lambda * c)
-                .collect();
+            let fc_v: Vec<f64> =
+                self.params.groups.iter().zip(c_v).map(|(g, &c)| (g.beta / lam_gen) * n_v - g.lambda * c).collect();
             (fn_v, fc_v)
         };
 
@@ -223,7 +214,8 @@ impl PointKineticsSolver {
         // => k2 = f0 + (1 - g) h J f0 => 0.5*(k1 + k2) = f0 + 0.5*h*J*f0 (EXACT 2nd order!!).
         // And check L-stability as z = h*J -> -inf: k1 -> 0, k2 -> (I - g z)^-1 (f0 + h*J*0 - 2*(0 - f0)) -> 0 => R(inf) = 0!!
         let rhs2_n = f1_n - 2.0 * (k1_n - f0_n);
-        let rhs2_c: Vec<f64> = f1_c.iter().zip(&k1_c).zip(&f0_c).map(|((&f1, &k1), &f0)| f1 - 2.0 * (k1 - f0)).collect();
+        let rhs2_c: Vec<f64> =
+            f1_c.iter().zip(&k1_c).zip(&f0_c).map(|((&f1, &k1), &f0)| f1 - 2.0 * (k1 - f0)).collect();
         let (k2_n, k2_c) = self.solve_linear_pk(rho, gamma * dt, rhs2_n, &rhs2_c);
 
         self.n = (self.n + 0.5 * dt * (k1_n + k2_n)).max(0.0);
@@ -324,7 +316,13 @@ impl ThermosyphonConfig {
     /// $\dot{m}_{\text{ss}} = \left(\frac{2 g \rho_0^2 \beta_{\text{th}} \dot{Q} \Delta z A_{\text{ref}}^2}{c_p K_{\text{tot}}}\right)^{1/3}$.
     pub fn steady_state_flow_kg_s(&self, q_w: f64) -> f64 {
         const G: f64 = 9.806_65;
-        let num = 2.0 * G * self.rho0_kg_m3.powi(2) * self.beta_th_1_k * q_w.max(0.0) * self.delta_z_m * self.flow_area_m2.powi(2);
+        let num = 2.0
+            * G
+            * self.rho0_kg_m3.powi(2)
+            * self.beta_th_1_k
+            * q_w.max(0.0)
+            * self.delta_z_m
+            * self.flow_area_m2.powi(2);
         let den = (self.cp_j_kg_k * self.k_loss_total).max(1e-12);
         (num / den).cbrt()
     }
@@ -353,13 +351,7 @@ pub struct ThermosyphonLoop {
 
 impl ThermosyphonLoop {
     pub fn new(cfg: ThermosyphonConfig, mdot_init_kg_s: f64, t_init_k: f64) -> Self {
-        Self {
-            cfg,
-            mdot_kg_s: mdot_init_kg_s.max(0.0),
-            t_hot_k: t_init_k,
-            t_cold_k: t_init_k,
-            time_s: 0.0,
-        }
+        Self { cfg, mdot_kg_s: mdot_init_kg_s.max(0.0), t_hot_k: t_init_k, t_cold_k: t_init_k, time_s: 0.0 }
     }
 
     /// Advances the passive thermosyphon loop by `dt` seconds under heat input `q_source_w`.
@@ -405,7 +397,11 @@ impl ThermosyphonLoop {
             mdot_kg_s: m_new,
             t_hot_k: th_new,
             t_cold_k: tc_new,
-            dp_buoyancy_pa: G * self.cfg.rho0_kg_m3 * self.cfg.beta_th_1_k * (th_new - tc_new).max(0.0) * self.cfg.delta_z_m,
+            dp_buoyancy_pa: G
+                * self.cfg.rho0_kg_m3
+                * self.cfg.beta_th_1_k
+                * (th_new - tc_new).max(0.0)
+                * self.cfg.delta_z_m,
             dp_friction_pa: dp_fric,
             heat_rejected_w: q_rej,
         }

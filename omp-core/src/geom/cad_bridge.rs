@@ -24,8 +24,8 @@
 //!   $$M = 6\,N_{\text{moving}} - \sum_{j=1}^{J} c_j.$$
 
 use super::{
-    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector,
-    GeometryAsset, ImportSource, MeshSpec, PreviewMesh, RegionTag, v3_num,
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset,
+    ImportSource, MeshSpec, PreviewMesh, RegionTag, v3_num,
 };
 use crate::chrono::cad::CadMassProps;
 use crate::fe::ElemShape;
@@ -54,15 +54,8 @@ pub fn solid_to_geometry_asset(
     solid: &omp_cad::EvaluatedSolid,
     material_id: Option<&str>,
 ) -> GeometryAsset {
-    let asset_name = if part.name.trim().is_empty() {
-        part.id.clone()
-    } else {
-        part.name.clone()
-    };
-    let effective_mat = material_id
-        .or(part.material_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let asset_name = if part.name.trim().is_empty() { part.id.clone() } else { part.name.clone() };
+    let effective_mat = material_id.or(part.material_id.as_deref()).map(str::trim).filter(|s| !s.is_empty());
 
     let mut regions = Vec::new();
     let region_name = effective_mat.map(|mid| {
@@ -106,24 +99,15 @@ pub fn solid_to_geometry_asset(
     // Reserve built-in mechanical component interface names so projected CAD interfaces never clash.
     let mut used_names: HashSet<String> = HashSet::new();
     used_names.insert("frame".to_string());
-    let mut interfaces = Vec::with_capacity(
-        solid.faces.len() + solid.edges.len() + solid.vertices.len(),
-    );
+    let mut interfaces = Vec::with_capacity(solid.faces.len() + solid.edges.len() + solid.vertices.len());
 
     for (face_idx, face) in solid.faces.iter().enumerate() {
-        let base = format!(
-            "cad_face_{}_{}",
-            face.id.feature_id,
-            sanitize_ident(&face.id.tag)
-        );
+        let base = format!("cad_face_{}_{}", face.id.feature_id, sanitize_ident(&face.id.tag));
         let name = unique_iface_name(&mut used_names, &base);
         interfaces.push(GeomInterfaceDef {
             name,
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::CadFace {
-                feature: face.id.feature_id,
-                face: face_idx as u32,
-            }],
+            selectors: vec![GeomSelector::CadFace { feature: face.id.feature_id, face: face_idx as u32 }],
             surface_only: true,
             frame_axis: Some(face.normal),
             default_domain: None,
@@ -131,19 +115,12 @@ pub fn solid_to_geometry_asset(
     }
 
     for (edge_idx, edge) in solid.edges.iter().enumerate() {
-        let base = format!(
-            "cad_edge_{}_{}",
-            edge.id.feature_id,
-            sanitize_ident(&edge.id.tag)
-        );
+        let base = format!("cad_edge_{}_{}", edge.id.feature_id, sanitize_ident(&edge.id.tag));
         let name = unique_iface_name(&mut used_names, &base);
         interfaces.push(GeomInterfaceDef {
             name,
             entity_kind: GeomEntityKind::Line,
-            selectors: vec![GeomSelector::CadEdge {
-                feature: edge.id.feature_id,
-                edge: edge_idx as u32,
-            }],
+            selectors: vec![GeomSelector::CadEdge { feature: edge.id.feature_id, edge: edge_idx as u32 }],
             surface_only: true,
             frame_axis: None,
             default_domain: None,
@@ -151,19 +128,12 @@ pub fn solid_to_geometry_asset(
     }
 
     for (v_idx, v) in solid.vertices.iter().enumerate() {
-        let base = format!(
-            "cad_vertex_{}_{}",
-            v.id.feature_id,
-            sanitize_ident(&v.id.tag)
-        );
+        let base = format!("cad_vertex_{}_{}", v.id.feature_id, sanitize_ident(&v.id.tag));
         let name = unique_iface_name(&mut used_names, &base);
         interfaces.push(GeomInterfaceDef {
             name,
             entity_kind: GeomEntityKind::Point,
-            selectors: vec![GeomSelector::CadVertex {
-                feature: v.id.feature_id,
-                vertex: v_idx as u32,
-            }],
+            selectors: vec![GeomSelector::CadVertex { feature: v.id.feature_id, vertex: v_idx as u32 }],
             surface_only: true,
             frame_axis: None,
             default_domain: None,
@@ -250,16 +220,9 @@ pub fn midsurface_to_geometry_asset(
     mid: &omp_cad::MidsurfaceResult,
     material_id: Option<&str>,
 ) -> GeometryAsset {
-    let base_name = if part.name.trim().is_empty() {
-        part.id.clone()
-    } else {
-        part.name.clone()
-    };
+    let base_name = if part.name.trim().is_empty() { part.id.clone() } else { part.name.clone() };
     let asset_name = format!("{base_name} Midsurface");
-    let effective_mat = material_id
-        .or(part.material_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let effective_mat = material_id.or(part.material_id.as_deref()).map(str::trim).filter(|s| !s.is_empty());
 
     let mut regions = Vec::new();
     let region_name = effective_mat.map(|mid_id| {
@@ -377,13 +340,7 @@ pub fn evaluate_assembly_for_case(
 
     for ep in &asm.exposed_params {
         let val = resolve_case_param(&lk, &ep.name, &ep.unit)
-            .or_else(|| {
-                if ep.param_name != ep.name {
-                    resolve_case_param(&lk, &ep.param_name, &ep.unit)
-                } else {
-                    None
-                }
-            })
+            .or_else(|| if ep.param_name != ep.name { resolve_case_param(&lk, &ep.param_name, &ep.unit) } else { None })
             .unwrap_or(ep.value);
         if !val.is_finite() {
             return Err(format!(
@@ -392,10 +349,7 @@ pub fn evaluate_assembly_for_case(
             ));
         }
         active_params.insert(ep.name.clone(), val);
-        part_overrides
-            .entry(ep.part_id.clone())
-            .or_default()
-            .insert(ep.param_name.clone(), val);
+        part_overrides.entry(ep.part_id.clone()).or_default().insert(ep.param_name.clone(), val);
     }
 
     // Also pick up any part-level `exposed_to_omp` parameters present in `CaseSetup` even if not
@@ -405,23 +359,18 @@ pub fn evaluate_assembly_for_case(
             if !pdef.exposed_to_omp {
                 continue;
             }
-            let already_set = part_overrides
-                .get(&part.id)
-                .is_some_and(|m| m.contains_key(pname));
+            let already_set = part_overrides.get(&part.id).is_some_and(|m| m.contains_key(pname));
             if already_set {
                 continue;
             }
             let scoped = format!("{}_{}", part.id, pname);
-            let found = resolve_case_param(&lk, &scoped, &pdef.unit)
-                .or_else(|| resolve_case_param(&lk, pname, &pdef.unit));
+            let found =
+                resolve_case_param(&lk, &scoped, &pdef.unit).or_else(|| resolve_case_param(&lk, pname, &pdef.unit));
             if let Some(val) = found
                 && val.is_finite()
             {
                 active_params.entry(pname.clone()).or_insert(val);
-                part_overrides
-                    .entry(part.id.clone())
-                    .or_default()
-                    .insert(pname.clone(), val);
+                part_overrides.entry(part.id.clone()).or_default().insert(pname.clone(), val);
             }
         }
     }
@@ -432,14 +381,10 @@ pub fn evaluate_assembly_for_case(
     let empty_overrides = BTreeMap::new();
     if asm.solidcraft_json.is_some()
         && !active_params.is_empty()
-        && let Ok(sc) =
-            crate::geom::solidcraft_bridge::evaluate_solidcraft_assembly_for_case(asm, &active_params)
+        && let Ok(sc) = crate::geom::solidcraft_bridge::evaluate_solidcraft_assembly_for_case(asm, &active_params)
     {
         for part in &asm.parts {
-            if let Some(pm) = sc
-                .instances
-                .get(&part.id)
-                .or_else(|| sc.instances.get(&part.name))
+            if let Some(pm) = sc.instances.get(&part.id).or_else(|| sc.instances.get(&part.name))
                 && !pm.verts.is_empty()
                 && !pm.tris.is_empty()
             {
@@ -464,22 +409,13 @@ pub fn evaluate_assembly_for_case(
 
     for inst in &asm.instances {
         let part = asm.part(&inst.part_id).ok_or_else(|| {
-            format!(
-                "assembly '{}': instance '{}' references unknown part_id '{}'",
-                asm.name, inst.id, inst.part_id
-            )
+            format!("assembly '{}': instance '{}' references unknown part_id '{}'", asm.name, inst.id, inst.part_id)
         })?;
         let solid = solids.get(&inst.part_id).ok_or_else(|| {
-            format!(
-                "assembly '{}': missing evaluated solid for part_id '{}'",
-                asm.name, inst.part_id
-            )
+            format!("assembly '{}': missing evaluated solid for part_id '{}'", asm.name, inst.part_id)
         })?;
 
-        let material_id = inst
-            .material_override
-            .clone()
-            .or_else(|| part.material_id.clone());
+        let material_id = inst.material_override.clone().or_else(|| part.material_id.clone());
         let density = resolve_density(materials, material_id.as_deref(), &ref_state);
 
         let local_mass_props = omp_cad::compute_mass_props(solid, density);
@@ -518,11 +454,7 @@ pub fn evaluate_assembly_for_case(
     }
 
     let total_com = if total_mass > 1e-30 {
-        [
-            weighted_com[0] / total_mass,
-            weighted_com[1] / total_mass,
-            weighted_com[2] / total_mass,
-        ]
+        [weighted_com[0] / total_mass, weighted_com[1] / total_mass, weighted_com[2] / total_mass]
     } else {
         [0.0; 3]
     };
@@ -570,19 +502,16 @@ pub fn assign_material_to_assembly_part(
     part_or_instance_id: &str,
     material_id_or_name: &str,
 ) -> Result<MaterialAssignReport, String> {
-    let mat = materials::find_material(&project.materials, material_id_or_name).ok_or_else(|| {
-        format!("material '{material_id_or_name}' not found in project or built-in library")
-    })?;
+    let mat = materials::find_material(&project.materials, material_id_or_name)
+        .ok_or_else(|| format!("material '{material_id_or_name}' not found in project or built-in library"))?;
 
-    let imported_to_project =
-        materials::adopt_library_material(&mut project.materials, &mut project.tables, &mat);
+    let imported_to_project = materials::adopt_library_material(&mut project.materials, &mut project.tables, &mat);
 
     let n_asm = project.assemblies.len();
-    let asm = project.assemblies.get_mut(assembly_index).ok_or_else(|| {
-        format!(
-            "assembly index {assembly_index} out of range (project has {n_asm} assemblies)",
-        )
-    })?;
+    let asm = project
+        .assemblies
+        .get_mut(assembly_index)
+        .ok_or_else(|| format!("assembly index {assembly_index} out of range (project has {n_asm} assemblies)",))?;
 
     let mut parts_updated = 0usize;
     let mut instances_updated = 0usize;
@@ -611,24 +540,15 @@ pub fn assign_material_to_assembly_part(
     }
 
     if parts_updated == 0 && instances_updated == 0 {
-        return Err(format!(
-            "no part or instance '{part_or_instance_id}' found in assembly '{}'",
-            asm.name
-        ));
+        return Err(format!("no part or instance '{part_or_instance_id}' found in assembly '{}'", asm.name));
     }
 
     // Re-evaluate affected mass properties so linked `body` and `th_mass` components get exact
     // updated mass and inertia tensors for the new material density.
     let asm_snapshot = project.assemblies[assembly_index].clone();
     let mut eval_cache = omp_cad::PartEvalCache::new();
-    let eval_opt = evaluate_assembly_for_case(
-        &asm_snapshot,
-        &project.cases,
-        0,
-        &project.materials,
-        &mut eval_cache,
-    )
-    .ok();
+    let eval_opt =
+        evaluate_assembly_for_case(&asm_snapshot, &project.cases, 0, &project.materials, &mut eval_cache).ok();
 
     let ref_state = MaterialState::default();
     let tables_snapshot = project.tables.clone();
@@ -639,13 +559,9 @@ pub fn assign_material_to_assembly_part(
         let linked_inst_id = parse_cad_note_field(&comp.note, "instance");
         let linked_part_id = parse_cad_note_field(&comp.note, "part");
 
-        let is_linked = linked_inst_id
-            .as_deref()
-            .is_some_and(|id| affected_instance_ids.contains(id))
+        let is_linked = linked_inst_id.as_deref().is_some_and(|id| affected_instance_ids.contains(id))
             || (linked_inst_id.is_none()
-                && linked_part_id
-                    .as_deref()
-                    .is_some_and(|pid| affected_part_ids.contains(pid)))
+                && linked_part_id.as_deref().is_some_and(|pid| affected_part_ids.contains(pid)))
             || affected_instance_ids.contains(&comp.name)
             || affected_instance_names.contains(&comp.name);
 
@@ -653,56 +569,36 @@ pub fn assign_material_to_assembly_part(
             continue;
         }
 
-        materials::apply_material_to_component_params(
-            &mat,
-            &ref_state,
-            &tables_snapshot,
-            &comp.kind,
-            &mut comp.params,
-        );
+        materials::apply_material_to_component_params(&mat, &ref_state, &tables_snapshot, &comp.kind, &mut comp.params);
 
         let matched_eval = eval_opt.as_ref().and_then(|ev| {
             linked_inst_id
                 .as_deref()
                 .and_then(|id| ev.instance(id))
-                .or_else(|| {
-                    ev.instances
-                        .iter()
-                        .find(|i| i.instance_id == comp.name || i.name == comp.name)
-                })
+                .or_else(|| ev.instances.iter().find(|i| i.instance_id == comp.name || i.name == comp.name))
         });
 
         if let Some(ev_inst) = matched_eval {
             let mp = &ev_inst.local_mass_props;
             match comp.kind.as_str() {
                 "body" => {
-                    comp.params
-                        .insert("density".into(), Value::Num(ev_inst.density));
+                    comp.params.insert("density".into(), Value::Num(ev_inst.density));
                     if mp.mass > 0.0 && mp.mass.is_finite() {
                         comp.params.insert("mass".into(), Value::Num(mp.mass));
                         comp.params.insert("com".into(), Value::Vec3(mp.centroid));
                         comp.params.insert(
                             "inertia".into(),
-                            Value::Vec3([
-                                mp.inertia_com[0][0],
-                                mp.inertia_com[1][1],
-                                mp.inertia_com[2][2],
-                            ]),
+                            Value::Vec3([mp.inertia_com[0][0], mp.inertia_com[1][1], mp.inertia_com[2][2]]),
                         );
                         comp.params.insert(
                             "inertia_xy".into(),
-                            Value::Vec3([
-                                mp.inertia_com[0][1],
-                                mp.inertia_com[0][2],
-                                mp.inertia_com[1][2],
-                            ]),
+                            Value::Vec3([mp.inertia_com[0][1], mp.inertia_com[0][2], mp.inertia_com[1][2]]),
                         );
                     }
                 }
                 "th_mass" => {
                     if mp.mass > 0.0 && mp.mass.is_finite() {
-                        comp.params
-                            .insert("mode".into(), Value::Choice("Mass × specific heat".into()));
+                        comp.params.insert("mode".into(), Value::Choice("Mass × specific heat".into()));
                         comp.params.insert("m".into(), Value::Num(mp.mass));
                     }
                 }
@@ -812,11 +708,7 @@ pub fn convert_assembly_to_project(
     opts: &ConvertOptions,
 ) -> Result<ConvertModelReport, String> {
     let mut project = Project::default();
-    project.name = if asm.name.trim().is_empty() {
-        "CAD Assembly".into()
-    } else {
-        asm.name.clone()
-    };
+    project.name = if asm.name.trim().is_empty() { "CAD Assembly".into() } else { asm.name.clone() };
     project.description = format!(
         "Generated from parametric CAD assembly '{}' ({} parts, {} instances, {} joints).",
         asm.name,
@@ -859,11 +751,8 @@ pub fn convert_assembly_to_project(
             }
         }
         // Also expose any `CadParam` flagged `exposed_to_omp` that was not listed in `exposed_params`.
-        let covered: HashSet<(&str, &str)> = asm
-            .exposed_params
-            .iter()
-            .map(|e| (e.part_id.as_str(), e.param_name.as_str()))
-            .collect();
+        let covered: HashSet<(&str, &str)> =
+            asm.exposed_params.iter().map(|e| (e.part_id.as_str(), e.param_name.as_str())).collect();
         for part in &asm.parts {
             for (pname, pdef) in &part.parameters {
                 if !pdef.exposed_to_omp || covered.contains(&(part.id.as_str(), pname.as_str())) {
@@ -890,8 +779,7 @@ pub fn convert_assembly_to_project(
 
     // 3. Evaluate all parts via parameter-hash cache, measure interference, and migrate joints.
     let mut cache = omp_cad::PartEvalCache::new();
-    let eval_asm =
-        evaluate_assembly_for_case(asm, &project.cases, 0, &project.materials, &mut cache)?;
+    let eval_asm = evaluate_assembly_for_case(asm, &project.cases, 0, &project.materials, &mut cache)?;
     let interference = omp_cad::measure_interference(asm, &eval_asm.solids);
     let migration = omp_cad::migrate_joints(asm);
 
@@ -936,22 +824,18 @@ pub fn convert_assembly_to_project(
             notes.push(format!("Skipped instance '{}' (PhysicsRole::Ignore).", inst.id));
             continue;
         }
-        let part = asm.part(&inst.part_id).ok_or_else(|| {
-            format!("instance '{}' references missing part '{}'", inst.id, inst.part_id)
-        })?;
-        let solid = eval_asm.solids.get(&inst.part_id).ok_or_else(|| {
-            format!("missing evaluated solid for part '{}'", inst.part_id)
-        })?;
+        let part = asm
+            .part(&inst.part_id)
+            .ok_or_else(|| format!("instance '{}' references missing part '{}'", inst.id, inst.part_id))?;
+        let solid = eval_asm
+            .solids
+            .get(&inst.part_id)
+            .ok_or_else(|| format!("missing evaluated solid for part '{}'", inst.part_id))?;
 
-        let mat_def = ev
-            .material_id
-            .as_deref()
-            .and_then(|mid| materials::find_material(&project.materials, mid));
+        let mat_def = ev.material_id.as_deref().and_then(|mid| materials::find_material(&project.materials, mid));
 
         let eff_role = match inst.physics_role {
-            omp_cad::PhysicsRole::FeSolid | omp_cad::PhysicsRole::FeShell
-                if !opts.use_fe_for_tagged =>
-            {
+            omp_cad::PhysicsRole::FeSolid | omp_cad::PhysicsRole::FeShell if !opts.use_fe_for_tagged => {
                 omp_cad::PhysicsRole::RigidBody
             }
             other => other,
@@ -961,14 +845,8 @@ pub fn convert_assembly_to_project(
         let pos_2d = [x_pos, 0.0];
         col_idx += 1;
 
-        let comp_name = unique_component_name(
-            &project,
-            if inst.name.trim().is_empty() {
-                &inst.id
-            } else {
-                &inst.name
-            },
-        );
+        let comp_name =
+            unique_component_name(&project, if inst.name.trim().is_empty() { &inst.id } else { &inst.name });
         let note_tag = format_cad_note(&inst.part_id, &inst.id, ev.material_id.as_deref());
         let inst_link = crate::model::CadLink {
             assembly_id: asm.name.clone(),
@@ -991,10 +869,7 @@ pub fn convert_assembly_to_project(
                 if let Some(comp) = project.comp_mut(cid) {
                     comp.note = note_tag;
                     comp.cad_link = Some(inst_link);
-                    comp.material = mat_def
-                        .as_ref()
-                        .map(|m| m.id.clone())
-                        .or_else(|| ev.material_id.clone());
+                    comp.material = mat_def.as_ref().map(|m| m.id.clone()).or_else(|| ev.material_id.clone());
                     if let Some(mat) = &mat_def {
                         materials::apply_material_to_component_params(
                             mat,
@@ -1004,55 +879,39 @@ pub fn convert_assembly_to_project(
                             &mut comp.params,
                         );
                     }
-                    comp.params
-                        .insert("density".into(), Value::Num(ev.density));
+                    comp.params.insert("density".into(), Value::Num(ev.density));
 
                     let mp = &ev.local_mass_props;
-                    let (mass, com, inertia_diag, inertia_xy) =
-                        if mp.mass > 0.0 && mp.mass.is_finite() {
-                            (
-                                mp.mass,
-                                mp.centroid,
-                                [
-                                    mp.inertia_com[0][0].max(1e-12),
-                                    mp.inertia_com[1][1].max(1e-12),
-                                    mp.inertia_com[2][2].max(1e-12),
-                                ],
-                                [
-                                    mp.inertia_com[0][1],
-                                    mp.inertia_com[0][2],
-                                    mp.inertia_com[1][2],
-                                ],
-                            )
-                        } else {
-                            notes.push(format!(
-                                "Instance '{}' had zero/degenerate volume; applied minimal fallback mass (1e-3 kg).",
-                                inst.id
-                            ));
-                            (1e-3, [0.0; 3], [1e-6, 1e-6, 1e-6], [0.0; 3])
-                        };
+                    let (mass, com, inertia_diag, inertia_xy) = if mp.mass > 0.0 && mp.mass.is_finite() {
+                        (
+                            mp.mass,
+                            mp.centroid,
+                            [
+                                mp.inertia_com[0][0].max(1e-12),
+                                mp.inertia_com[1][1].max(1e-12),
+                                mp.inertia_com[2][2].max(1e-12),
+                            ],
+                            [mp.inertia_com[0][1], mp.inertia_com[0][2], mp.inertia_com[1][2]],
+                        )
+                    } else {
+                        notes.push(format!(
+                            "Instance '{}' had zero/degenerate volume; applied minimal fallback mass (1e-3 kg).",
+                            inst.id
+                        ));
+                        (1e-3, [0.0; 3], [1e-6, 1e-6, 1e-6], [0.0; 3])
+                    };
 
-                    comp.params.insert(
-                        "mass_mode".into(),
-                        Value::Choice("Given mass, COM and inertia".into()),
-                    );
+                    comp.params.insert("mass_mode".into(), Value::Choice("Given mass, COM and inertia".into()));
                     comp.params.insert("mass".into(), Value::Num(mass));
                     comp.params.insert("com".into(), Value::Vec3(com));
-                    comp.params
-                        .insert("inertia".into(), Value::Vec3(inertia_diag));
-                    comp.params
-                        .insert("inertia_xy".into(), Value::Vec3(inertia_xy));
-                    comp.params
-                        .insert("pos".into(), Value::Vec3(inst.transform.pos));
+                    comp.params.insert("inertia".into(), Value::Vec3(inertia_diag));
+                    comp.params.insert("inertia_xy".into(), Value::Vec3(inertia_xy));
+                    comp.params.insert("pos".into(), Value::Vec3(inst.transform.pos));
 
                     let rpy = inst.transform.to_rpy();
                     comp.params.insert(
                         "rot".into(),
-                        Value::Vec3([
-                            rpy[0].to_degrees(),
-                            rpy[1].to_degrees(),
-                            rpy[2].to_degrees(),
-                        ]),
+                        Value::Vec3([rpy[0].to_degrees(), rpy[1].to_degrees(), rpy[2].to_degrees()]),
                     );
                     comp.params.insert("fixed".into(), Value::Bool(inst.fixed));
                 }
@@ -1075,36 +934,27 @@ pub fn convert_assembly_to_project(
 
                 // FE solids carry world coordinates directly inside their bound GeometryAsset.
                 let world_solid = transform_evaluated_solid(solid, &inst.transform);
-                let mut asset =
-                    solid_to_geometry_asset(part, &world_solid, ev.material_id.as_deref());
+                let mut asset = solid_to_geometry_asset(part, &world_solid, ev.material_id.as_deref());
                 asset.cad_link = Some(inst_link.clone());
                 let face_anchors: Vec<(String, [f64; 3])> = asset
                     .interfaces
                     .iter()
                     .filter_map(|iface| {
                         iface.selectors.iter().find_map(|s| match s {
-                            GeomSelector::CadFace { face, .. } => world_solid
-                                .faces
-                                .get(*face as usize)
-                                .map(|f| (iface.name.clone(), f.centroid)),
+                            GeomSelector::CadFace { face, .. } => {
+                                world_solid.faces.get(*face as usize).map(|f| (iface.name.clone(), f.centroid))
+                            }
                             _ => None,
                         })
                     })
                     .collect();
-                let first_iface = asset
-                    .interfaces
-                    .first()
-                    .map(|i| i.name.clone())
-                    .unwrap_or_default();
+                let first_iface = asset.interfaces.first().map(|i| i.name.clone()).unwrap_or_default();
                 replace_component_geometry(&mut project, cid, asset);
 
                 if let Some(comp) = project.comp_mut(cid) {
                     comp.note = note_tag;
                     comp.cad_link = Some(inst_link);
-                    comp.material = mat_def
-                        .as_ref()
-                        .map(|m| m.id.clone())
-                        .or_else(|| ev.material_id.clone());
+                    comp.material = mat_def.as_ref().map(|m| m.id.clone()).or_else(|| ev.material_id.clone());
                     if let Some(mat) = &mat_def {
                         materials::apply_material_to_component_params(
                             mat,
@@ -1150,10 +1000,7 @@ pub fn convert_assembly_to_project(
                             inst.id, mid.pair_count, mid.mean_thickness
                         ));
                         let t = mid.mean_thickness.max(1e-4);
-                        (
-                            midsurface_to_geometry_asset(part, &mid, ev.material_id.as_deref()),
-                            t,
-                        )
+                        (midsurface_to_geometry_asset(part, &mid, ev.material_id.as_deref()), t)
                     }
                     Err(err) => {
                         notes.push(format!(
@@ -1168,37 +1015,20 @@ pub fn convert_assembly_to_project(
                             mean_thickness: 0.005,
                             pair_count: 0,
                         };
-                        (
-                            midsurface_to_geometry_asset(
-                                part,
-                                &fallback_mid,
-                                ev.material_id.as_deref(),
-                            ),
-                            0.005,
-                        )
+                        (midsurface_to_geometry_asset(part, &fallback_mid, ev.material_id.as_deref()), 0.005)
                     }
                 };
 
-                let first_iface = asset
-                    .interfaces
-                    .first()
-                    .map(|i| i.name.clone())
-                    .unwrap_or_default();
+                let first_iface = asset.interfaces.first().map(|i| i.name.clone()).unwrap_or_default();
                 asset.cad_link = Some(inst_link.clone());
                 replace_component_geometry(&mut project, cid, asset);
 
                 if let Some(comp) = project.comp_mut(cid) {
                     comp.note = note_tag;
                     comp.cad_link = Some(inst_link);
-                    comp.material = mat_def
-                        .as_ref()
-                        .map(|m| m.id.clone())
-                        .or_else(|| ev.material_id.clone());
+                    comp.material = mat_def.as_ref().map(|m| m.id.clone()).or_else(|| ev.material_id.clone());
                     // Match triangle midsurface mesh with triangular shell element.
-                    comp.params.insert(
-                        "element".into(),
-                        Value::Choice("BST thin shell (triangle)".into()),
-                    );
+                    comp.params.insert("element".into(), Value::Choice("BST thin shell (triangle)".into()));
                     comp.params.insert("t".into(), Value::Num(shell_t));
                     if let Some(mat) = &mat_def {
                         materials::apply_material_to_component_params(
@@ -1232,14 +1062,9 @@ pub fn convert_assembly_to_project(
                 if let Some(comp) = project.comp_mut(cid) {
                     comp.note = note_tag;
                     comp.cad_link = Some(inst_link);
-                    comp.material = mat_def
-                        .as_ref()
-                        .map(|m| m.id.clone())
-                        .or_else(|| ev.material_id.clone());
-                    comp.params
-                        .insert("mode".into(), Value::Choice("Mass × specific heat".into()));
-                    comp.params
-                        .insert("m".into(), Value::Num(ev.local_mass_props.mass.max(1e-6)));
+                    comp.material = mat_def.as_ref().map(|m| m.id.clone()).or_else(|| ev.material_id.clone());
+                    comp.params.insert("mode".into(), Value::Choice("Mass × specific heat".into()));
+                    comp.params.insert("m".into(), Value::Num(ev.local_mass_props.mass.max(1e-6)));
                     if let Some(mat) = &mat_def {
                         materials::apply_material_to_component_params(
                             mat,
@@ -1268,20 +1093,15 @@ pub fn convert_assembly_to_project(
                 project.rename(cid, &comp_name);
 
                 let world_solid = transform_evaluated_solid(solid, &inst.transform);
-                let mut asset =
-                    solid_to_geometry_asset(part, &world_solid, ev.material_id.as_deref());
+                let mut asset = solid_to_geometry_asset(part, &world_solid, ev.material_id.as_deref());
                 asset.cad_link = Some(inst_link.clone());
                 replace_component_geometry(&mut project, cid, asset);
 
                 if let Some(comp) = project.comp_mut(cid) {
                     comp.note = note_tag;
                     comp.cad_link = Some(inst_link);
-                    comp.material = mat_def
-                        .as_ref()
-                        .map(|m| m.id.clone())
-                        .or_else(|| ev.material_id.clone());
-                    comp.params
-                        .insert("source".into(), Value::Choice("Geometry asset".into()));
+                    comp.material = mat_def.as_ref().map(|m| m.id.clone()).or_else(|| ev.material_id.clone());
+                    comp.params.insert("source".into(), Value::Choice("Geometry asset".into()));
                 }
 
                 cfd_body_ids.push((cid, x_pos, world_solid.bbox));
@@ -1318,16 +1138,8 @@ pub fn convert_assembly_to_project(
         let dom_id = project.add("cfd_domain", [dom_x, -spacing_y]);
         project.rename(dom_id, "CFD-Domain");
 
-        let center = [
-            0.5 * (lo[0] + hi[0]),
-            0.5 * (lo[1] + hi[1]),
-            0.5 * (lo[2] + hi[2]),
-        ];
-        let span = [
-            (hi[0] - lo[0]).max(0.1),
-            (hi[1] - lo[1]).max(0.1),
-            (hi[2] - lo[2]).max(0.1),
-        ];
+        let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+        let span = [(hi[0] - lo[0]).max(0.1), (hi[1] - lo[1]).max(0.1), (hi[2] - lo[2]).max(0.1)];
         let dom_size = [span[0] * 3.0, span[1] * 3.0, span[2] * 3.0];
         let dom_asset = GeometryAsset {
             id: 1,
@@ -1340,11 +1152,7 @@ pub fn convert_assembly_to_project(
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: None,
-                shape: GeomOp::Box {
-                    center: v3_num(center),
-                    size: v3_num(dom_size),
-                    rot_deg: v3_num([0.0; 3]),
-                },
+                shape: GeomOp::Box { center: v3_num(center), size: v3_num(dom_size), rot_deg: v3_num([0.0; 3]) },
             }],
             regions: Vec::new(),
             interfaces: Vec::new(),
@@ -1366,17 +1174,9 @@ pub fn convert_assembly_to_project(
     let mut motors_created = 0usize;
     let mut occupied_joint_x: Vec<f32> = Vec::new();
 
-    for (j_idx, (joint, mapping)) in asm
-        .joints
-        .iter()
-        .zip(migration.mappings.iter())
-        .enumerate()
-    {
+    for (j_idx, (joint, mapping)) in asm.joints.iter().zip(migration.mappings.iter()).enumerate() {
         let Some(target_b) = inst_map.get(&joint.part_b) else {
-            notes.push(format!(
-                "Skipped joint '{}': target part_b '{}' was not emitted.",
-                joint.name, joint.part_b
-            ));
+            notes.push(format!("Skipped joint '{}': target part_b '{}' was not emitted.", joint.name, joint.part_b));
             continue;
         };
         if !target_b.is_mech {
@@ -1395,12 +1195,8 @@ pub fn convert_assembly_to_project(
                 .face_anchors
                 .iter()
                 .min_by(|a, b| {
-                    let da = (a.1[0] - pt[0]).powi(2)
-                        + (a.1[1] - pt[1]).powi(2)
-                        + (a.1[2] - pt[2]).powi(2);
-                    let db = (b.1[0] - pt[0]).powi(2)
-                        + (b.1[1] - pt[1]).powi(2)
-                        + (b.1[2] - pt[2]).powi(2);
+                    let da = (a.1[0] - pt[0]).powi(2) + (a.1[1] - pt[1]).powi(2) + (a.1[2] - pt[2]).powi(2);
+                    let db = (b.1[0] - pt[0]).powi(2) + (b.1[1] - pt[1]).powi(2) + (b.1[2] - pt[2]).powi(2);
                     da.total_cmp(&db)
                 })
                 .map(|(name, _)| name.clone())
@@ -1410,17 +1206,11 @@ pub fn convert_assembly_to_project(
         let target_a: Option<(u32, String, f32)> = match &joint.part_a {
             Some(pa_id) => {
                 if pa_id == &joint.part_b {
-                    notes.push(format!(
-                        "Skipped joint '{}': self-connection on '{}'.",
-                        joint.name, pa_id
-                    ));
+                    notes.push(format!("Skipped joint '{}': self-connection on '{}'.", joint.name, pa_id));
                     continue;
                 }
                 let Some(ea) = inst_map.get(pa_id) else {
-                    notes.push(format!(
-                        "Skipped joint '{}': target part_a '{}' was not emitted.",
-                        joint.name, pa_id
-                    ));
+                    notes.push(format!("Skipped joint '{}': target part_a '{}' was not emitted.", joint.name, pa_id));
                     continue;
                 };
                 if !ea.is_mech {
@@ -1444,14 +1234,8 @@ pub fn convert_assembly_to_project(
 
         let j_pos = [jx, spacing_y];
         let j_cid = project.add(mapping.omp_kind, j_pos);
-        let j_name = unique_component_name(
-            &project,
-            if joint.name.trim().is_empty() {
-                &joint.id
-            } else {
-                &joint.name
-            },
-        );
+        let j_name =
+            unique_component_name(&project, if joint.name.trim().is_empty() { &joint.id } else { &joint.name });
         project.rename(j_cid, &j_name);
 
         let joint_link = crate::model::CadLink {
@@ -1476,9 +1260,7 @@ pub fn convert_assembly_to_project(
         joints_created += 1;
 
         // Optional paired motor (`motor_rot` / `motor_lin` with guide = "Free").
-        if let (Some(motor_kind), Some(motor_params)) =
-            (mapping.extra_motor_kind, &mapping.motor_params)
-        {
+        if let (Some(motor_kind), Some(motor_params)) = (mapping.extra_motor_kind, &mapping.motor_params) {
             let m_pos = [jx, 2.0 * spacing_y];
             let m_cid = project.add(motor_kind, m_pos);
             let m_base = if joint.name.trim().is_empty() {
@@ -1511,15 +1293,7 @@ pub fn convert_assembly_to_project(
         notes.extend(migration.warnings.iter().cloned());
     }
 
-    Ok(ConvertModelReport {
-        project,
-        migration,
-        interference,
-        bodies_created,
-        joints_created,
-        motors_created,
-        notes,
-    })
+    Ok(ConvertModelReport { project, migration, interference, bodies_created, joints_created, motors_created, notes })
 }
 
 // =========================================================================
@@ -1569,10 +1343,7 @@ struct BoundedAssemblyCache {
 
 impl BoundedAssemblyCache {
     fn new() -> Self {
-        Self {
-            order: VecDeque::with_capacity(MAX_ASM_SYNC_CACHE),
-            map: HashMap::with_capacity(MAX_ASM_SYNC_CACHE),
-        }
+        Self { order: VecDeque::with_capacity(MAX_ASM_SYNC_CACHE), map: HashMap::with_capacity(MAX_ASM_SYNC_CACHE) }
     }
 
     fn get(&self, key: u64) -> Option<CachedAssemblyEval> {
@@ -1595,15 +1366,11 @@ impl BoundedAssemblyCache {
 }
 
 fn assembly_sync_cache() -> &'static std::sync::Mutex<BoundedAssemblyCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<BoundedAssemblyCache>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BoundedAssemblyCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(BoundedAssemblyCache::new()))
 }
 
-fn hash_assembly_sync_key(
-    asm: &omp_cad::AssemblyAsset,
-    overrides_si: &BTreeMap<String, f64>,
-) -> u64 {
+fn hash_assembly_sync_key(asm: &omp_cad::AssemblyAsset, overrides_si: &BTreeMap<String, f64>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -1697,10 +1464,7 @@ fn transform_preview_mesh(mesh: &PreviewMesh, tf: &omp_cad::Transform3D) -> Prev
 
 fn preview_mesh_to_evaluated_solid(mesh: &PreviewMesh) -> omp_cad::EvaluatedSolid {
     let face_tags: Vec<omp_cad::CadEntityId> = if mesh.face_ids.len() == mesh.tris.len() {
-        mesh.face_ids
-            .iter()
-            .map(|&f| omp_cad::CadEntityId::face(1, format!("sc_face_{f:04}")))
-            .collect()
+        mesh.face_ids.iter().map(|&f| omp_cad::CadEntityId::face(1, format!("sc_face_{f:04}"))).collect()
     } else {
         vec![omp_cad::CadEntityId::face(1, "sc_face_0000"); mesh.tris.len()]
     };
@@ -1781,19 +1545,14 @@ pub fn sync_assemblies_for_case(
         }
 
         let cache_key = hash_assembly_sync_key(asm, &asm_overrides);
-        let cached = assembly_sync_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(cache_key);
+        let cached = assembly_sync_cache().lock().unwrap_or_else(|e| e.into_inner()).get(cache_key);
 
         let eval_entry = match cached {
             Some(hit) => hit,
             None => {
                 let computed = if asm.solidcraft_json.is_some() {
-                    let sc = crate::geom::solidcraft_bridge::evaluate_solidcraft_assembly_for_case(
-                        asm,
-                        &asm_overrides,
-                    )?;
+                    let sc =
+                        crate::geom::solidcraft_bridge::evaluate_solidcraft_assembly_for_case(asm, &asm_overrides)?;
                     let joints: Vec<SyncedJointFrame> = sc
                         .joints
                         .iter()
@@ -1833,12 +1592,7 @@ pub fn sync_assemblies_for_case(
                         }
                     }
 
-                    CachedAssemblyEval::SolidCraft {
-                        instances: sc.instances,
-                        joints,
-                        interference_count,
-                        warnings,
-                    }
+                    CachedAssemblyEval::SolidCraft { instances: sc.instances, joints, interference_count, warnings }
                 } else {
                     let mut part_cache = omp_cad::PartEvalCache::new();
                     let ev = evaluate_assembly_for_case(
@@ -1870,33 +1624,17 @@ pub fn sync_assemblies_for_case(
                             axis: j.axis,
                         })
                         .collect();
-                    CachedAssemblyEval::OmpCad {
-                        eval: ev,
-                        joints,
-                        interference_count,
-                        warnings,
-                    }
+                    CachedAssemblyEval::OmpCad { eval: ev, joints, interference_count, warnings }
                 };
-                assembly_sync_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, computed.clone());
+                assembly_sync_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, computed.clone());
                 computed
             }
         };
 
         report.assemblies_synced += 1;
         match &eval_entry {
-            CachedAssemblyEval::SolidCraft {
-                interference_count,
-                warnings,
-                ..
-            }
-            | CachedAssemblyEval::OmpCad {
-                interference_count,
-                warnings,
-                ..
-            } => {
+            CachedAssemblyEval::SolidCraft { interference_count, warnings, .. }
+            | CachedAssemblyEval::OmpCad { interference_count, warnings, .. } => {
                 report.interference_count += *interference_count;
                 report.warnings.extend(warnings.iter().cloned());
             }
@@ -1914,10 +1652,7 @@ pub fn sync_assemblies_for_case(
                 continue;
             };
             let is_world = world_space_geom_ids.contains(&asset.id);
-            let inst_tf = asm
-                .instance(inst_id)
-                .map(|i| i.transform)
-                .unwrap_or_else(omp_cad::Transform3D::identity);
+            let inst_tf = asm.instance(inst_id).map(|i| i.transform).unwrap_or_else(omp_cad::Transform3D::identity);
 
             match &eval_entry {
                 CachedAssemblyEval::SolidCraft { instances, .. } => {
@@ -1930,11 +1665,7 @@ pub fn sync_assemblies_for_case(
                         && !pm.verts.is_empty()
                         && !pm.tris.is_empty()
                     {
-                        let mesh = if is_world {
-                            transform_preview_mesh(pm, &inst_tf)
-                        } else {
-                            pm.clone()
-                        };
+                        let mesh = if is_world { transform_preview_mesh(pm, &inst_tf) } else { pm.clone() };
                         let obj = format_preview_mesh_obj_with_face_groups(&mesh);
                         let hint = format!("{}.obj", sanitize_ident(inst_id));
                         if update_asset_surface_obj(asset, &hint, &obj) {
@@ -1948,11 +1679,8 @@ pub fn sync_assemblies_for_case(
                         && !solid.verts.is_empty()
                         && !solid.tris.is_empty()
                     {
-                        let effective = if is_world {
-                            transform_evaluated_solid(solid, &ev_inst.transform)
-                        } else {
-                            solid.clone()
-                        };
+                        let effective =
+                            if is_world { transform_evaluated_solid(solid, &ev_inst.transform) } else { solid.clone() };
                         let obj = format_solid_obj_with_face_groups(&effective);
                         let hint = format!("{}.obj", sanitize_ident(&ev_inst.part_id));
                         if update_asset_surface_obj(asset, &hint, &obj) {
@@ -1965,8 +1693,9 @@ pub fn sync_assemblies_for_case(
 
         // 2. Surgically update linked Components (mass/com/inertia when sync_mass, joint frames when sync_frames).
         let joints_ref: &[SyncedJointFrame] = match &eval_entry {
-            CachedAssemblyEval::SolidCraft { joints, .. }
-            | CachedAssemblyEval::OmpCad { joints, .. } => joints.as_slice(),
+            CachedAssemblyEval::SolidCraft { joints, .. } | CachedAssemblyEval::OmpCad { joints, .. } => {
+                joints.as_slice()
+            }
         };
 
         for comp in &mut project.components {
@@ -1983,10 +1712,9 @@ pub fn sync_assemblies_for_case(
             {
                 let comp_density = match comp.params.get("density") {
                     Some(Value::Num(d)) if d.is_finite() && *d > 0.0 => Some(*d),
-                    _ => comp
-                        .material
-                        .as_deref()
-                        .map(|mid| resolve_density(&materials_snapshot, Some(mid), &ref_state)),
+                    _ => {
+                        comp.material.as_deref().map(|mid| resolve_density(&materials_snapshot, Some(mid), &ref_state))
+                    }
                 };
 
                 let mass_bundle: Option<(f64, [f64; 3], [f64; 3], [f64; 3])> = match &eval_entry {
@@ -2001,13 +1729,9 @@ pub fn sync_assemblies_for_case(
                                 return None;
                             }
                             let rho = comp_density.unwrap_or_else(|| {
-                                let mat_id = inst_opt
-                                    .and_then(|i| i.material_override.as_deref())
-                                    .or_else(|| {
-                                        inst_opt
-                                            .and_then(|i| asm.part(&i.part_id))
-                                            .and_then(|p| p.material_id.as_deref())
-                                    });
+                                let mat_id = inst_opt.and_then(|i| i.material_override.as_deref()).or_else(|| {
+                                    inst_opt.and_then(|i| asm.part(&i.part_id)).and_then(|p| p.material_id.as_deref())
+                                });
                                 resolve_density(&materials_snapshot, mat_id, &ref_state)
                             });
                             let mass = rho * pm.props.volume;
@@ -2016,37 +1740,29 @@ pub fn sync_assemblies_for_case(
                                 (rho * pm.props.inertia[1]).max(1e-12),
                                 (rho * pm.props.inertia[2]).max(1e-12),
                             ];
-                            let off = [
-                                rho * pm.props.inertia[3],
-                                rho * pm.props.inertia[4],
-                                rho * pm.props.inertia[5],
-                            ];
+                            let off = [rho * pm.props.inertia[3], rho * pm.props.inertia[4], rho * pm.props.inertia[5]];
                             Some((mass, pm.props.centroid, diag, off))
                         })
                     }
-                    CachedAssemblyEval::OmpCad { eval, .. } => {
-                        eval.instance(inst_id).and_then(|ev_inst| {
-                            let mp = &ev_inst.local_mass_props;
-                            if !(mp.volume.is_finite() && mp.volume > 0.0) {
-                                return None;
-                            }
-                            let scale_rho = comp_density
-                                .map(|d| d / ev_inst.density.max(1e-12))
-                                .unwrap_or(1.0);
-                            let mass = mp.mass * scale_rho;
-                            let diag = [
-                                (mp.inertia_com[0][0] * scale_rho).max(1e-12),
-                                (mp.inertia_com[1][1] * scale_rho).max(1e-12),
-                                (mp.inertia_com[2][2] * scale_rho).max(1e-12),
-                            ];
-                            let off = [
-                                mp.inertia_com[0][1] * scale_rho,
-                                mp.inertia_com[0][2] * scale_rho,
-                                mp.inertia_com[1][2] * scale_rho,
-                            ];
-                            Some((mass, mp.centroid, diag, off))
-                        })
-                    }
+                    CachedAssemblyEval::OmpCad { eval, .. } => eval.instance(inst_id).and_then(|ev_inst| {
+                        let mp = &ev_inst.local_mass_props;
+                        if !(mp.volume.is_finite() && mp.volume > 0.0) {
+                            return None;
+                        }
+                        let scale_rho = comp_density.map(|d| d / ev_inst.density.max(1e-12)).unwrap_or(1.0);
+                        let mass = mp.mass * scale_rho;
+                        let diag = [
+                            (mp.inertia_com[0][0] * scale_rho).max(1e-12),
+                            (mp.inertia_com[1][1] * scale_rho).max(1e-12),
+                            (mp.inertia_com[2][2] * scale_rho).max(1e-12),
+                        ];
+                        let off = [
+                            mp.inertia_com[0][1] * scale_rho,
+                            mp.inertia_com[0][2] * scale_rho,
+                            mp.inertia_com[1][2] * scale_rho,
+                        ];
+                        Some((mass, mp.centroid, diag, off))
+                    }),
                 };
 
                 if let Some((mass, com, inertia_diag, inertia_xy)) = mass_bundle {
@@ -2054,10 +1770,8 @@ pub fn sync_assemblies_for_case(
                         "body" => {
                             comp.params.insert("mass".into(), Value::Num(mass));
                             comp.params.insert("com".into(), Value::Vec3(com));
-                            comp.params
-                                .insert("inertia".into(), Value::Vec3(inertia_diag));
-                            comp.params
-                                .insert("inertia_xy".into(), Value::Vec3(inertia_xy));
+                            comp.params.insert("inertia".into(), Value::Vec3(inertia_diag));
+                            comp.params.insert("inertia_xy".into(), Value::Vec3(inertia_xy));
                             report.components_updated += 1;
                         }
                         "th_mass" => {
@@ -2074,10 +1788,7 @@ pub fn sync_assemblies_for_case(
                 && let Some(ref jid) = link.joint_id
                 && let Some(jf) = joints_ref.iter().find(|j| &j.id == jid || &j.name == jid)
             {
-                let ax_len = (jf.axis[0] * jf.axis[0]
-                    + jf.axis[1] * jf.axis[1]
-                    + jf.axis[2] * jf.axis[2])
-                    .sqrt();
+                let ax_len = (jf.axis[0] * jf.axis[0] + jf.axis[1] * jf.axis[1] + jf.axis[2] * jf.axis[2]).sqrt();
                 let unit_ax = if ax_len > 1e-12 {
                     [jf.axis[0] / ax_len, jf.axis[1] / ax_len, jf.axis[2] / ax_len]
                 } else {
@@ -2085,10 +1796,8 @@ pub fn sync_assemblies_for_case(
                 };
                 match comp.kind.as_str() {
                     "rack_pinion" => {
-                        comp.params
-                            .insert("pinion_pos".into(), Value::Vec3(jf.origin_m));
-                        comp.params
-                            .insert("pinion_axis".into(), Value::Vec3(unit_ax));
+                        comp.params.insert("pinion_pos".into(), Value::Vec3(jf.origin_m));
+                        comp.params.insert("pinion_axis".into(), Value::Vec3(unit_ax));
                         report.components_updated += 1;
                     }
                     "gear_3d" => {
@@ -2119,25 +1828,13 @@ pub fn sync_assemblies_for_case(
 // =========================================================================
 
 fn sanitize_ident(raw: &str) -> String {
-    let mut s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let mut s: String =
+        raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     while s.contains("__") {
         s = s.replace("__", "_");
     }
     let trimmed = s.trim_matches('_').to_string();
-    if trimmed.is_empty() {
-        "entity".into()
-    } else {
-        trimmed
-    }
+    if trimmed.is_empty() { "entity".into() } else { trimmed }
 }
 
 fn unique_iface_name(used: &mut HashSet<String>, base: &str) -> String {
@@ -2190,13 +1887,7 @@ fn format_solid_obj_with_face_groups(solid: &omp_cad::EvaluatedSolid) -> String 
         if face.tri_indices.is_empty() {
             continue;
         }
-        let _ = writeln!(
-            &mut obj,
-            "g cad_face_{}_{}_{}",
-            face.id.feature_id,
-            sanitize_ident(&face.id.tag),
-            fi
-        );
+        let _ = writeln!(&mut obj, "g cad_face_{}_{}_{}", face.id.feature_id, sanitize_ident(&face.id.tag), fi);
         for &ti in &face.tri_indices {
             if let Some(&[a, b, c]) = solid.tris.get(ti) {
                 emitted[ti] = true;
@@ -2248,18 +1939,9 @@ fn mesh_spec_for_bbox(dim: GeomDim, bbox: ([f64; 3], [f64; 3]), shape: ElemShape
     let dy = (bbox.1[1] - bbox.0[1]).abs();
     let dz = (bbox.1[2] - bbox.0[2]).abs();
     let diag = (dx * dx + dy * dy + dz * dz).sqrt();
-    let size = if diag.is_finite() && diag > 1e-6 {
-        (diag / 10.0).clamp(1e-4, 0.2)
-    } else {
-        0.05
-    };
+    let size = if diag.is_finite() && diag > 1e-6 { (diag / 10.0).clamp(1e-4, 0.2) } else { 0.05 };
     let min_size = (size * 0.4).max(1e-5).min(size);
-    MeshSpec {
-        shape,
-        size,
-        min_size,
-        ..MeshSpec::default_for(dim)
-    }
+    MeshSpec { shape, size, min_size, ..MeshSpec::default_for(dim) }
 }
 
 fn resolve_case_param<F>(lk: &F, name: &str, target_unit: &str) -> Option<f64>
@@ -2291,27 +1973,12 @@ fn resolve_density(materials: &[MaterialDef], mat_id: Option<&str>, state: &Mate
 /// Converts unit quaternion `[w, x, y, z]` to a 3x3 proper rotation matrix $\mathbf{R}$.
 fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
     let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    let [w, x, y, z] = if len > 1e-15 {
-        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
-    } else {
-        [1.0, 0.0, 0.0, 0.0]
-    };
+    let [w, x, y, z] =
+        if len > 1e-15 { [q[0] / len, q[1] / len, q[2] / len, q[3] / len] } else { [1.0, 0.0, 0.0, 0.0] };
     [
-        [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y - w * z),
-            2.0 * (x * z + w * y),
-        ],
-        [
-            2.0 * (x * y + w * z),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - w * x),
-        ],
-        [
-            2.0 * (x * z - w * y),
-            2.0 * (y * z + w * x),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
     ]
 }
 
@@ -2321,8 +1988,7 @@ fn rotate_inertia_tensor(r: [[f64; 3]; 3], inertia: [[f64; 3]; 3]) -> [[f64; 3];
     let mut tmp = [[0.0_f64; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
-            tmp[i][j] =
-                r[i][0] * inertia[0][j] + r[i][1] * inertia[1][j] + r[i][2] * inertia[2][j];
+            tmp[i][j] = r[i][0] * inertia[0][j] + r[i][1] * inertia[1][j] + r[i][2] * inertia[2][j];
         }
     }
     // out = tmp * R^T
@@ -2336,15 +2002,8 @@ fn rotate_inertia_tensor(r: [[f64; 3]; 3], inertia: [[f64; 3]; 3]) -> [[f64; 3];
 }
 
 /// Applies a rigid 3D transform to an [`omp_cad::EvaluatedSolid`] (used for world-space FE / CFD assets).
-fn transform_evaluated_solid(
-    solid: &omp_cad::EvaluatedSolid,
-    tf: &omp_cad::Transform3D,
-) -> omp_cad::EvaluatedSolid {
-    let verts: Vec<[f64; 3]> = solid
-        .verts
-        .iter()
-        .map(|&v| tf.transform_point(v))
-        .collect();
+fn transform_evaluated_solid(solid: &omp_cad::EvaluatedSolid, tf: &omp_cad::Transform3D) -> omp_cad::EvaluatedSolid {
+    let verts: Vec<[f64; 3]> = solid.verts.iter().map(|&v| tf.transform_point(v)).collect();
     let normals: Vec<[f64; 3]> = solid.normals.iter().map(|&n| tf.rotate_dir(n)).collect();
     let bbox = compute_verts_bbox(&verts);
 
@@ -2396,10 +2055,7 @@ fn transform_evaluated_solid(
     let vertices = solid
         .vertices
         .iter()
-        .map(|v| omp_cad::CadVertex {
-            id: v.id.clone(),
-            pos: tf.transform_point(v.pos),
-        })
+        .map(|v| omp_cad::CadVertex { id: v.id.clone(), pos: tf.transform_point(v.pos) })
         .collect();
 
     omp_cad::EvaluatedSolid {
@@ -2415,18 +2071,13 @@ fn transform_evaluated_solid(
 }
 
 fn replace_component_geometry(project: &mut Project, comp_id: u32, asset: GeometryAsset) {
-    let old_aid = project
-        .comp(comp_id)
-        .and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
+    let old_aid = project.comp(comp_id).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
     let new_aid = project.add_geometry(asset);
     project.bind_geometry(comp_id, new_aid, None, None);
     if let Some(old_id) = old_aid
         && old_id != new_aid
     {
-        let still_used = project
-            .components
-            .iter()
-            .any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == old_id));
+        let still_used = project.components.iter().any(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == old_id));
         if !still_used {
             project.geometries.retain(|g| g.id != old_id);
         }
@@ -2461,12 +2112,8 @@ fn parse_cad_note_field(note: &str, key: &str) -> Option<String> {
 /// Orders `asm.instances` indices along kinematic chains (fixed/ground-connected roots first)
 /// to minimize wire crossings on the 2D schematic map.
 fn kinematic_instance_order(asm: &omp_cad::AssemblyAsset) -> Vec<usize> {
-    let id_to_idx: HashMap<&str, usize> = asm
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(i, inst)| (inst.id.as_str(), i))
-        .collect();
+    let id_to_idx: HashMap<&str, usize> =
+        asm.instances.iter().enumerate().map(|(i, inst)| (inst.id.as_str(), i)).collect();
     let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut ground_children: Vec<usize> = Vec::new();
     for j in &asm.joints {
@@ -2552,11 +2199,7 @@ fn motor_interface_names(motor_kind: &str) -> (&'static str, &'static str) {
 
 /// Converts JSON parameter values from `omp_cad::OmpJointMapping` into typed OMP [`Value`]s
 /// matching the library definition of `kind` (skipping unknown keys).
-fn apply_json_params(
-    kind: &str,
-    src: &BTreeMap<String, serde_json::Value>,
-    dst: &mut BTreeMap<String, Value>,
-) {
+fn apply_json_params(kind: &str, src: &BTreeMap<String, serde_json::Value>, dst: &mut BTreeMap<String, Value>) {
     let Some(def) = library::def(kind) else {
         return;
     };
@@ -2573,25 +2216,16 @@ fn apply_json_params(
 fn json_to_omp_value(kind: &ParamKind, v: &serde_json::Value) -> Option<Value> {
     match kind {
         ParamKind::Num(_) => v.as_f64().map(Value::Num),
-        ParamKind::Int => v
-            .as_i64()
-            .or_else(|| v.as_f64().map(|x| x.round() as i64))
-            .map(Value::Int),
+        ParamKind::Int => v.as_i64().or_else(|| v.as_f64().map(|x| x.round() as i64)).map(Value::Int),
         ParamKind::Bool => v.as_bool().map(Value::Bool),
         ParamKind::Vec3(_) => {
             let arr = v.as_array()?;
             if arr.len() != 3 {
                 return None;
             }
-            Some(Value::Vec3([
-                arr[0].as_f64()?,
-                arr[1].as_f64()?,
-                arr[2].as_f64()?,
-            ]))
+            Some(Value::Vec3([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?]))
         }
-        ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
-            v.as_str().map(|s| Value::Choice(s.to_string()))
-        }
+        ParamKind::Choice(_) | ParamKind::DynChoice(_) => v.as_str().map(|s| Value::Choice(s.to_string())),
         ParamKind::Text | ParamKind::File(..) => v.as_str().map(|s| Value::Text(s.to_string())),
         ParamKind::Func(..) => {
             if let Ok(spec) = serde_json::from_value::<FnSpec>(v.clone()) {
@@ -2611,9 +2245,8 @@ fn json_to_omp_value(kind: &ParamKind, v: &serde_json::Value) -> Option<Value> {
 mod tests {
     use super::*;
     use omp_cad::{
-        AssemblyAsset, AssemblyJoint, CadFeatureKind, CadParam, CadPart, DimValue, ExposedCadParam,
-        FeatureOp, JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole,
-        Transform3D,
+        AssemblyAsset, AssemblyJoint, CadFeatureKind, CadParam, CadPart, DimValue, ExposedCadParam, FeatureOp,
+        JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, Transform3D,
     };
 
     /// Builds a parametric 2-link robotic arm assembly:
@@ -2629,11 +2262,7 @@ mod tests {
             "PedestalBox",
             CadFeatureKind::PrimitiveBox {
                 center: [0.0, 0.0, 0.05],
-                size: [
-                    DimValue::Value(0.20),
-                    DimValue::Value(0.20),
-                    DimValue::Value(0.10),
-                ],
+                size: [DimValue::Value(0.20), DimValue::Value(0.20), DimValue::Value(0.10)],
                 op: FeatureOp::NewBody,
             },
         );
@@ -2645,11 +2274,7 @@ mod tests {
             "UpperArmBox",
             CadFeatureKind::PrimitiveBox {
                 center: [0.20, 0.0, 0.0],
-                size: [
-                    DimValue::Param("L1".into()),
-                    DimValue::Value(0.05),
-                    DimValue::Value(0.05),
-                ],
+                size: [DimValue::Param("L1".into()), DimValue::Value(0.05), DimValue::Value(0.05)],
                 op: FeatureOp::NewBody,
             },
         );
@@ -2661,11 +2286,7 @@ mod tests {
             "ForearmBox",
             CadFeatureKind::PrimitiveBox {
                 center: [0.15, 0.0, 0.0],
-                size: [
-                    DimValue::Param("L2".into()),
-                    DimValue::Value(0.04),
-                    DimValue::Value(0.04),
-                ],
+                size: [DimValue::Param("L2".into()), DimValue::Value(0.04), DimValue::Value(0.04)],
                 op: FeatureOp::NewBody,
             },
         );
@@ -2713,11 +2334,7 @@ mod tests {
                 axis: [0.0, 0.0, 1.0],
                 axis_b: None,
                 limits: None,
-                motor: Some(JointMotorSpec {
-                    kind: JointMotorKind::Rotational,
-                    mode: "Speed".into(),
-                    value: 1.5,
-                }),
+                motor: Some(JointMotorSpec { kind: JointMotorKind::Rotational, mode: "Speed".into(), value: 1.5 }),
                 offset_param: None,
                 source_mate: "cad:revolute".into(),
             },
@@ -2765,8 +2382,7 @@ mod tests {
     fn convert_two_link_robot_arm_validates_with_exact_masses_and_exposed_params() {
         let asm = build_two_link_robot_arm();
         let opts = ConvertOptions::default();
-        let report = convert_assembly_to_project(&asm, &[], &opts)
-            .expect("convert_assembly_to_project failed");
+        let report = convert_assembly_to_project(&asm, &[], &opts).expect("convert_assembly_to_project failed");
 
         assert_eq!(report.bodies_created, 3);
         assert_eq!(report.joints_created, 2);
@@ -2776,15 +2392,8 @@ mod tests {
 
         // Model validation must pass with zero errors.
         let issues = crate::validate::validate(&report.project);
-        let errors: Vec<String> = issues
-            .iter()
-            .filter(|i| i.error)
-            .map(|i| i.text(&report.project))
-            .collect();
-        assert!(
-            errors.is_empty(),
-            "converted project had validation errors: {errors:?}"
-        );
+        let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&report.project)).collect();
+        assert!(errors.is_empty(), "converted project had validation errors: {errors:?}");
 
         // Verify exact analytical masses: m = rho * V.
         let find_mass = |name: &str| -> f64 {
@@ -2807,25 +2416,13 @@ mod tests {
         assert!((find_mass("Link2") - expected_link2).abs() < 1e-6);
 
         // Verify persistent CAD face interfaces were projected onto bound GeometryAssets.
-        let link1_comp = report
-            .project
-            .components
-            .iter()
-            .find(|c| c.name == "Link1")
-            .unwrap();
+        let link1_comp = report.project.components.iter().find(|c| c.name == "Link1").unwrap();
         let geom_ref = link1_comp.geom.as_ref().expect("Link1 should have GeomRef");
-        let asset = report
-            .project
-            .geometry(geom_ref.asset_id)
-            .expect("Link1 GeometryAsset missing");
+        let asset = report.project.geometry(geom_ref.asset_id).expect("Link1 GeometryAsset missing");
         let face_ifaces = asset
             .interfaces
             .iter()
-            .filter(|i| {
-                i.selectors
-                    .iter()
-                    .any(|s| matches!(s, GeomSelector::CadFace { .. }))
-            })
+            .filter(|i| i.selectors.iter().any(|s| matches!(s, GeomSelector::CadFace { .. })))
             .count();
         assert_eq!(face_ifaces, 6, "box link should expose 6 persistent CadFace interfaces");
 
@@ -2840,20 +2437,8 @@ mod tests {
 
         // Verify assembly and both E1 materials were stored on Project.
         assert_eq!(report.project.assemblies.len(), 1);
-        assert!(
-            report
-                .project
-                .materials
-                .iter()
-                .any(|m| m.id == "steel_s355")
-        );
-        assert!(
-            report
-                .project
-                .materials
-                .iter()
-                .any(|m| m.id == "al_6061_t6")
-        );
+        assert!(report.project.materials.iter().any(|m| m.id == "steel_s355"));
+        assert!(report.project.materials.iter().any(|m| m.id == "al_6061_t6"));
     }
 
     #[test]
@@ -2886,19 +2471,13 @@ mod tests {
 
         // Convert to Project and reassign Link2 from aluminum to titanium (`ti_6al_4v`).
         let mut report = convert_assembly_to_project(&asm, &[], &ConvertOptions::default()).unwrap();
-        let assign =
-            assign_material_to_assembly_part(&mut report.project, 0, "link2", "ti_6al_4v").unwrap();
+        let assign = assign_material_to_assembly_part(&mut report.project, 0, "link2", "ti_6al_4v").unwrap();
         assert_eq!(assign.material_id, "ti_6al_4v");
         assert!(assign.imported_to_project);
         assert_eq!(assign.instances_updated, 1);
         assert_eq!(assign.components_updated.len(), 1);
 
-        let link2_comp = report
-            .project
-            .components
-            .iter()
-            .find(|c| c.name == "Link2")
-            .unwrap();
+        let link2_comp = report.project.components.iter().find(|c| c.name == "Link2").unwrap();
         let expected_ti_mass = 4430.0 * (0.30 * 0.04 * 0.04);
         match link2_comp.params.get("mass") {
             Some(Value::Num(m)) => assert!((m - expected_ti_mass).abs() < 1e-6),

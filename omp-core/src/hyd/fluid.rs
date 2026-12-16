@@ -26,7 +26,16 @@ use std::sync::Arc;
 pub const P_ATM: f64 = 101_325.0;
 
 /// Names of the built-in liquids (choice attribute `fluid`).
-pub const FLUIDS: &[&str] = &["Water", "Ethylene glycol 30 %", "Ethylene glycol 50 %", "Propylene glycol 30 %", "Propylene glycol 50 %", "Dielectric oil", "Hydraulic oil ISO VG 46", "Diesel fuel (ISO 4113 test oil)"];
+pub const FLUIDS: &[&str] = &[
+    "Water",
+    "Ethylene glycol 30 %",
+    "Ethylene glycol 50 %",
+    "Propylene glycol 30 %",
+    "Propylene glycol 50 %",
+    "Dielectric oil",
+    "Hydraulic oil ISO VG 46",
+    "Diesel fuel (ISO 4113 test oil)",
+];
 
 /// Properties of a liquid at one state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,14 +80,33 @@ pub fn fluid(name: &str) -> Result<Fluid, String> {
     let n = name.trim();
     let f: Fluid = match n {
         "Water" => Arc::new(Water),
-        "Ethylene glycol 30 %" => Arc::new(Liq::glycol(n, 1034.0, 4.2e-4, 3700.0, 2.2, 0.450, 0.0009, 2.8e-3, 1.05e-3, 0.889, 2.5e9, 6.5).with_correlations("MEG", 0.30)),
-        "Ethylene glycol 50 %" => Arc::new(Liq::glycol(n, 1068.0, 5.0e-4, 3300.0, 3.2, 0.385, 0.0006, 5.2e-3, 1.70e-3, 0.775, 2.9e9, 6.5).with_correlations("MEG", 0.50)),
-        "Propylene glycol 30 %" => Arc::new(Liq::glycol(n, 1025.0, 4.6e-4, 3860.0, 2.6, 0.460, 0.0008, 3.2e-3, 1.10e-3, 0.908, 2.4e9, 6.5).with_correlations("MPG", 0.30)),
-        "Propylene glycol 50 %" => Arc::new(Liq::glycol(n, 1040.0, 5.6e-4, 3600.0, 3.6, 0.380, 0.0007, 8.0e-3, 2.20e-3, 0.809, 2.6e9, 7.0).with_correlations("MPG", 0.50)),
-        "Dielectric oil" => Arc::new(Liq::oil(n, 880.0, 7.0e-4, 1900.0, 3.6, 0.130, 1.5e-4, 10e-6, 2.7e-6, 1.5e9, 9.0).with_correlations("PMS1", 0.0)),
-        "Hydraulic oil ISO VG 46" => Arc::new(Liq::oil(n, 870.0, 7.0e-4, 1900.0, 3.6, 0.130, 1.5e-4, 46e-6, 6.8e-6, 1.6e9, 10.0)),
+        "Ethylene glycol 30 %" => Arc::new(
+            Liq::glycol(n, 1034.0, 4.2e-4, 3700.0, 2.2, 0.450, 0.0009, 2.8e-3, 1.05e-3, 0.889, 2.5e9, 6.5)
+                .with_correlations("MEG", 0.30),
+        ),
+        "Ethylene glycol 50 %" => Arc::new(
+            Liq::glycol(n, 1068.0, 5.0e-4, 3300.0, 3.2, 0.385, 0.0006, 5.2e-3, 1.70e-3, 0.775, 2.9e9, 6.5)
+                .with_correlations("MEG", 0.50),
+        ),
+        "Propylene glycol 30 %" => Arc::new(
+            Liq::glycol(n, 1025.0, 4.6e-4, 3860.0, 2.6, 0.460, 0.0008, 3.2e-3, 1.10e-3, 0.908, 2.4e9, 6.5)
+                .with_correlations("MPG", 0.30),
+        ),
+        "Propylene glycol 50 %" => Arc::new(
+            Liq::glycol(n, 1040.0, 5.6e-4, 3600.0, 3.6, 0.380, 0.0007, 8.0e-3, 2.20e-3, 0.809, 2.6e9, 7.0)
+                .with_correlations("MPG", 0.50),
+        ),
+        "Dielectric oil" => Arc::new(
+            Liq::oil(n, 880.0, 7.0e-4, 1900.0, 3.6, 0.130, 1.5e-4, 10e-6, 2.7e-6, 1.5e9, 9.0)
+                .with_correlations("PMS1", 0.0),
+        ),
+        "Hydraulic oil ISO VG 46" => {
+            Arc::new(Liq::oil(n, 870.0, 7.0e-4, 1900.0, 3.6, 0.130, 1.5e-4, 46e-6, 6.8e-6, 1.6e9, 10.0))
+        }
         // calibration fluid of injection equipment (ISO 4113): 826 kg/m³ at 20 °C, 2.55 mm²/s at 40 °C, 1.5 GPa
-        "Diesel fuel (ISO 4113 test oil)" => Arc::new(Liq::oil(n, 826.0, 8.5e-4, 2000.0, 3.6, 0.125, 1.5e-4, 2.55e-6, 1.0e-6, 1.5e9, 9.0)),
+        "Diesel fuel (ISO 4113 test oil)" => {
+            Arc::new(Liq::oil(n, 826.0, 8.5e-4, 2000.0, 3.6, 0.125, 1.5e-4, 2.55e-6, 1.0e-6, 1.5e9, 9.0))
+        }
         other => return Err(format!("unknown liquid '{other}' (available: {})", FLUIDS.join(", "))),
     };
     Ok(f)
@@ -94,7 +122,10 @@ impl LiquidModel for Water {
     }
     fn rho(&self, t: f64, p: f64) -> f64 {
         let c = (t - 273.15).clamp(0.0, 150.0);
-        let r0 = (999.83952 + 16.945176 * c - 7.9870401e-3 * c * c - 46.170461e-6 * c.powi(3) + 105.56302e-9 * c.powi(4) - 280.54253e-12 * c.powi(5)) / (1.0 + 16.879850e-3 * c);
+        let r0 = (999.83952 + 16.945176 * c - 7.9870401e-3 * c * c - 46.170461e-6 * c.powi(3)
+            + 105.56302e-9 * c.powi(4)
+            - 280.54253e-12 * c.powi(5))
+            / (1.0 + 16.879850e-3 * c);
         tait_rho(r0, self.bulk(t, P_ATM), 6.0, p)
     }
     fn cp(&self, t: f64) -> f64 {
@@ -166,23 +197,78 @@ impl Liq {
     }
 
     /// A glycol solution: `mu20` and `mu60` are the dynamic viscosities at 20 and 60 °C [Pa·s], `x_w` the mole fraction of water.
-    #[allow(clippy::too_many_arguments)]
-    fn glycol(name: &str, rho20: f64, beta: f64, cp20: f64, cp_t: f64, k20: f64, k_t: f64, mu20: f64, mu60: f64, x_w: f64, b20: f64, b_p: f64) -> Liq {
+    fn glycol(
+        name: &str,
+        rho20: f64,
+        beta: f64,
+        cp20: f64,
+        cp_t: f64,
+        k20: f64,
+        k_t: f64,
+        mu20: f64,
+        mu60: f64,
+        x_w: f64,
+        b20: f64,
+        b_p: f64,
+    ) -> Liq {
         let (t1, t2) = (293.15, 333.15);
         let mu_b = (mu20 / mu60).ln() / (1.0 / t1 - 1.0 / t2);
         let mu_a = mu20 / (mu_b / t1).exp();
-        Liq { name: name.into(), rho20, beta, cp20, cp_t, k20, k_t, mu_a, mu_b, pv_factor: x_w, pv_floor: 0.0, b20, b_t: 0.0035, b_p, inc: None }
+        Liq {
+            name: name.into(),
+            rho20,
+            beta,
+            cp20,
+            cp_t,
+            k20,
+            k_t,
+            mu_a,
+            mu_b,
+            pv_factor: x_w,
+            pv_floor: 0.0,
+            b20,
+            b_t: 0.0035,
+            b_p,
+            inc: None,
+        }
     }
 
     /// An oil: `nu40` and `nu100` are the kinematic viscosities at 40 and 100 °C [m²/s].
-    #[allow(clippy::too_many_arguments)]
-    fn oil(name: &str, rho20: f64, beta: f64, cp20: f64, cp_t: f64, k20: f64, k_t: f64, nu40: f64, nu100: f64, b20: f64, b_p: f64) -> Liq {
+    fn oil(
+        name: &str,
+        rho20: f64,
+        beta: f64,
+        cp20: f64,
+        cp_t: f64,
+        k20: f64,
+        k_t: f64,
+        nu40: f64,
+        nu100: f64,
+        b20: f64,
+        b_p: f64,
+    ) -> Liq {
         let (t1, t2) = (313.15, 373.15);
         let rho = |t: f64| rho20 * (1.0 - beta * (t - 293.15));
         let (mu1, mu2) = (nu40 * rho(t1), nu100 * rho(t2));
         let mu_b = (mu1 / mu2).ln() / (1.0 / t1 - 1.0 / t2);
         let mu_a = mu1 / (mu_b / t1).exp();
-        Liq { name: name.into(), rho20, beta, cp20, cp_t, k20, k_t: -k_t, mu_a, mu_b, pv_factor: 0.0, pv_floor: 10.0, b20, b_t: 0.0045, b_p, inc: None }
+        Liq {
+            name: name.into(),
+            rho20,
+            beta,
+            cp20,
+            cp_t,
+            k20,
+            k_t: -k_t,
+            mu_a,
+            mu_b,
+            pv_factor: 0.0,
+            pv_floor: 10.0,
+            b20,
+            b_t: 0.0045,
+            b_p,
+            inc: None,
+        }
     }
 }
 

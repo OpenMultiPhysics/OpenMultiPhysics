@@ -19,9 +19,8 @@ use serde::{Deserialize, Serialize};
 
 /// Standard 28 ANSI S1.11 / IEC 61260 1/3-octave nominal center frequencies [Hz] (25 Hz – 12.5 kHz).
 pub const THIRD_OCTAVE_28_HZ: [f64; 28] = [
-    25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0,
-    630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0,
-    10000.0, 12500.0,
+    25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0,
+    1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0,
 ];
 
 /// Exact base-10 1/3-octave center frequencies $1000 \cdot 10^{(k-16)/10}$ [Hz] matching ANSI S1.11.
@@ -148,9 +147,7 @@ pub fn naca0012_boundary_layer(
 
     let mut delta0 = c * 10.0_f64.powf(1.6569 - 0.9045 * lrc + 0.0596 * lrc * lrc);
     let mut dstr0 = match trip {
-        BoundaryLayerTrip::Untripped => {
-            c * 10.0_f64.powf(3.0187 - 1.5397 * lrc + 0.1059 * lrc * lrc)
-        }
+        BoundaryLayerTrip::Untripped => c * 10.0_f64.powf(3.0187 - 1.5397 * lrc + 0.1059 * lrc * lrc),
         BoundaryLayerTrip::HeavyTrip | BoundaryLayerTrip::LightTrip => {
             if rc <= 0.3e6 {
                 c * 0.0601 * rc.powf(-0.114)
@@ -371,11 +368,7 @@ fn g5_base(hdstar: f64, eta: f64) -> f64 {
 /// Combine dB levels by acoustic power summation ($10\log_{10}\sum 10^{L_i/10}$).
 #[inline]
 pub fn db_power_sum(levels_db: &[f64]) -> f64 {
-    let sum: f64 = levels_db
-        .iter()
-        .filter(|&&l| l.is_finite() && l > -180.0)
-        .map(|&l| 10.0_f64.powf(l / 10.0))
-        .sum();
+    let sum: f64 = levels_db.iter().filter(|&&l| l.is_finite() && l > -180.0).map(|&l| 10.0_f64.powf(l / 10.0)).sum();
     if sum > 1e-24 { 10.0 * sum.log10() } else { -200.0 }
 }
 
@@ -417,18 +410,8 @@ impl BpmBandSpectrum {
 }
 
 /// Evaluates the BPM airfoil self-noise 1/3-octave spectrum for a single blade element / airfoil segment.
-pub fn evaluate_segment_bpm(
-    seg: &BpmSegment,
-    obs: &BpmObserver,
-    air: &BpmAir,
-) -> BpmBandSpectrum {
-    let bl = naca0012_boundary_layer(
-        seg.chord_m,
-        seg.velocity_mps,
-        seg.alpha_deg,
-        air.nu_m2s,
-        seg.trip,
-    );
+pub fn evaluate_segment_bpm(seg: &BpmSegment, obs: &BpmObserver, air: &BpmAir) -> BpmBandSpectrum {
+    let bl = naca0012_boundary_layer(seg.chord_m, seg.velocity_mps, seg.alpha_deg, air.nu_m2s, seg.trip);
     let u = seg.velocity_mps.abs().max(1e-4);
     let c = seg.chord_m.max(1e-6);
     let l = seg.span_m.max(1e-8);
@@ -467,11 +450,7 @@ pub fn evaluate_segment_bpm(
         128.5
     };
     let rdstrp = rc * (bl.delta_star_p_m / c);
-    let del_k1 = if rdstrp <= 5000.0 {
-        -alpha * (5.29 - 1.43 * rdstrp.max(1.0).log10())
-    } else {
-        0.0
-    };
+    let del_k1 = if rdstrp <= 5000.0 { -alpha * (5.29 - 1.43 * rdstrp.max(1.0).log10()) } else { 0.0 };
     let gamma = 27.094 * m + 3.31;
     let beta = 72.650 * m + 10.74;
     let gamma0 = 23.430 * m + 4.651;
@@ -480,10 +459,7 @@ pub fn evaluate_segment_bpm(
         + if alpha <= (gamma0 - gamma) {
             -1000.0
         } else if alpha <= (gamma0 + gamma) {
-            (beta * beta - (beta / gamma).powi(2) * (alpha - gamma0).powi(2))
-                .max(0.0)
-                .sqrt()
-                + beta0
+            (beta * beta - (beta / gamma).powi(2) * (alpha - gamma0).powi(2)).max(0.0).sqrt() + beta0
         } else {
             -12.0
         };
@@ -499,11 +475,7 @@ pub fn evaluate_segment_bpm(
         0.28
     };
     let stpk_lbl = st1_lbl * 10.0_f64.powf(-0.04 * alpha);
-    let rc0 = if alpha <= 3.0 {
-        10.0_f64.powf(0.215 * alpha + 4.978)
-    } else {
-        10.0_f64.powf(0.120 * alpha + 5.263)
-    };
+    let rc0 = if alpha <= 3.0 { 10.0_f64.powf(0.215 * alpha + 4.978) } else { 10.0_f64.powf(0.120 * alpha + 5.263) };
     let d_lbl = rc / rc0;
     let g2 = g2_lbl(d_lbl);
     let g3 = 171.04 - 3.03 * alpha;
@@ -515,11 +487,7 @@ pub fn evaluate_segment_bpm(
     let psi = seg.te_wedge_deg.clamp(0.0, 45.0);
     let blunt_active = hdstar > 0.02 && seg.te_thickness_m > 0.0;
     let g4 = if blunt_active {
-        if hdstar <= 5.0 {
-            17.5 * hdstar.log10() + 157.5 - 1.114 * psi
-        } else {
-            169.7 - 1.114 * psi
-        }
+        if hdstar <= 5.0 { 17.5 * hdstar.log10() + 157.5 - 1.114 * psi } else { 169.7 - 1.114 * psi }
     } else {
         -200.0
     };
@@ -535,11 +503,8 @@ pub fn evaluate_segment_bpm(
         0.2
     };
     let hdstar_p = 6.724 * hdstar * hdstar - 4.019 * hdstar + 1.107;
-    let scale_blunt = if blunt_active {
-        10.0 * (seg.te_thickness_m * m.powf(5.5) * l * dh / (r * r)).log10()
-    } else {
-        -200.0
-    };
+    let scale_blunt =
+        if blunt_active { 10.0 * (seg.te_thickness_m * m.powf(5.5) * l * dh / (r * r)).log10() } else { -200.0 };
 
     // Tip vortex setup (NASA RP-1218 Eqs. 64–66)
     let tip_terms = seg.tip.map(|cfg| {

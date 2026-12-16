@@ -106,7 +106,8 @@ impl Solid2d {
                 let mut local = Vec::with_capacity((e1 - e0) * nd_est * nd_est);
                 for e in e0..e1 {
                     let c = self.mesh.elem_coords(e);
-                    let ke = elem2d::stiffness(self.mesh.kind, &c, &self.d[self.mesh.mat[e]], self.thickness, self.order);
+                    let ke =
+                        elem2d::stiffness(self.mesh.kind, &c, &self.d[self.mesh.mat[e]], self.thickness, self.order);
                     let (dofs, nd) = self.elem_dofs(e);
                     push_elem(&mut local, &dofs[..nd], &ke);
                 }
@@ -389,7 +390,8 @@ impl Conduction2d {
                 let mut local = Vec::with_capacity((e1 - e0) * nn * nn);
                 for e in e0..e1 {
                     let c = self.mesh.elem_coords(e);
-                    let ke = elem2d::conduction(self.mesh.kind, &c, &self.k[self.mesh.mat[e]], self.thickness, self.order);
+                    let ke =
+                        elem2d::conduction(self.mesh.kind, &c, &self.k[self.mesh.mat[e]], self.thickness, self.order);
                     push_elem(&mut local, &self.mesh.elems[e], &ke);
                 }
                 local
@@ -418,7 +420,13 @@ pub fn push_elem(t: &mut Trips, dofs: &[usize], ke: &[f64]) {
 }
 
 /// Solves K u = f with prescribed values `fixed` (dof, value). `spd`: try Cholesky first.
-pub fn solve_dirichlet(n: usize, k: &[(u32, u32, f64)], f: &[f64], fixed: &[(usize, f64)], spd: bool) -> Result<Vec<f64>, String> {
+pub fn solve_dirichlet(
+    n: usize,
+    k: &[(u32, u32, f64)],
+    f: &[f64],
+    fixed: &[(usize, f64)],
+    spd: bool,
+) -> Result<Vec<f64>, String> {
     let mut is_fixed = vec![false; n];
     let mut u = vec![0.0f64; n];
     for &(d, v) in fixed {
@@ -462,7 +470,7 @@ pub fn fix_nodes(nodes: &[usize], which: Option<usize>, value: f64) -> Vec<(usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pde::solid::mat::{iso_plane, PlaneKind};
+    use crate::pde::solid::mat::{PlaneKind, iso_plane};
     use crate::pde::solid::mesh2d::{graded, uniform};
 
     #[test]
@@ -475,10 +483,7 @@ mod tests {
             for (e, m) in mesh.mat.iter_mut().enumerate() {
                 *m = e % 2;
             }
-            let d = vec![
-                iso_plane(210e9, 0.3, PlaneKind::Stress),
-                iso_plane(70e9, 0.33, PlaneKind::Strain),
-            ];
+            let d = vec![iso_plane(210e9, 0.3, PlaneKind::Stress), iso_plane(70e9, 0.33, PlaneKind::Strain)];
             let mut solid = Solid2d::new(mesh.clone(), d, 0.02);
             solid.rho = vec![7850.0, 2700.0];
 

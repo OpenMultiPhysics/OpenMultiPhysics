@@ -3,7 +3,7 @@
 A user-code module extends OpenMultiPhysics without recompiling it: a PI controller or any control law
 (`ctl_wasm` block), a material property law, a heat transfer or friction correlation, a source term or a KPI.
 The plugin ABI (version 1), the entry points and the sandbox are documented in
-[`omp/src/usercode/mod.rs`](../mod.rs) (`cargo doc --open -p omp`).
+[`omp-core/src/usercode/mod.rs`](../mod.rs) (`cargo doc --open -p omp`).
 
 Pick the way to write a module:
 

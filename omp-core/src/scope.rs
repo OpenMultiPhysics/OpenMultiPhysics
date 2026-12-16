@@ -45,9 +45,13 @@ pub fn has_contact(c: &Component) -> bool {
         Some(Value::Choice(s)) => s.clone(),
         _ => String::new(),
     };
-    matches!(c.kind.as_str(), "floor" | "heightfield" | "conveyor" | "particle_cloud" | "granular" | "peri_solid" | "feeder")
-        || (c.kind == "body" && matches!(c.params.get("collide"), Some(Value::Bool(true))))
-        || (matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid") && !choice("contact").is_empty() && choice("contact") != "None")
+    matches!(
+        c.kind.as_str(),
+        "floor" | "heightfield" | "conveyor" | "particle_cloud" | "granular" | "peri_solid" | "feeder"
+    ) || (c.kind == "body" && matches!(c.params.get("collide"), Some(Value::Bool(true))))
+        || (matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")
+            && !choice("contact").is_empty()
+            && choice("contact") != "None")
         || crate::vehicle::is_vehicle(&c.kind)
 }
 
@@ -84,7 +88,8 @@ impl RunScope {
             } else {
                 s.mech = true;
                 if let Some(d) = crate::library::def(k) {
-                    let massive = matches!(d.cat, Cat::Rigid | Cat::Flexible | Cat::Vehicle) && (d.cat != Cat::Rigid || d.interfaces.iter().any(|x| matches!(x.domain, Domain::Mech)));
+                    let massive = matches!(d.cat, Cat::Rigid | Cat::Flexible | Cat::Vehicle)
+                        && (d.cat != Cat::Rigid || d.interfaces.iter().any(|x| matches!(x.domain, Domain::Mech)));
                     s.bodies |= massive;
                 }
                 s.contact |= has_contact(c);
@@ -139,9 +144,5 @@ impl RunScope {
 /// electrical/thermal/magnetic models, and `1e-8 s` whenever Chrono mechanics are present.
 pub fn min_dt_for(p: &Project) -> f64 {
     let s = RunScope::of(p);
-    if !s.mech && (s.circuit || s.thermal || s.magnetic) {
-        MIN_CIRCUIT_STEP
-    } else {
-        MIN_TIME_STEP
-    }
+    if !s.mech && (s.circuit || s.thermal || s.magnetic) { MIN_CIRCUIT_STEP } else { MIN_TIME_STEP }
 }

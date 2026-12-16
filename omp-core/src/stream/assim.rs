@@ -104,7 +104,13 @@ impl<F: Filter + Send> Assimilator<F> {
     /// `channels`: plant output indices forming the measurement vector `y` of the filter; `r_default`: their default
     /// variances; `info` / `readout`: names of the published estimate channels and the function reading them from the
     /// filter.
-    pub fn new(filter: F, channels: Vec<usize>, r_default: Vec<f64>, info: Vec<ChannelInfo>, readout: impl Fn(&F) -> Vec<f64> + Send + 'static) -> Result<Self, String> {
+    pub fn new(
+        filter: F,
+        channels: Vec<usize>,
+        r_default: Vec<f64>,
+        info: Vec<ChannelInfo>,
+        readout: impl Fn(&F) -> Vec<f64> + Send + 'static,
+    ) -> Result<Self, String> {
         if channels.len() != r_default.len() {
             return Err(format!("{} measured channels but {} default variances", channels.len(), r_default.len()));
         }
@@ -112,7 +118,18 @@ impl<F: Filter + Send> Assimilator<F> {
             return Err(format!("measurement variances must be positive and finite, got {bad}"));
         }
         let n = channels.len();
-        Ok(Assimilator { filter, channels, y: vec![0.0; n], r_default, r_new: vec![None; n], fresh: vec![false; n], info, readout: Box::new(readout), updates: 0, inputs: vec![] })
+        Ok(Assimilator {
+            filter,
+            channels,
+            y: vec![0.0; n],
+            r_default,
+            r_new: vec![None; n],
+            fresh: vec![false; n],
+            info,
+            readout: Box::new(readout),
+            updates: 0,
+            inputs: vec![],
+        })
     }
 
     /// Plant output channels fed to the filter's model as its input `u` at every step.
@@ -161,7 +178,9 @@ impl<F: Filter + Send> Assimilate for Assimilator<F> {
     fn step(&mut self, dt: f64) {
         self.filter.predict(dt);
         if self.fresh.iter().any(|&f| f) {
-            let r: Vec<f64> = (0..self.y.len()).map(|i| if self.fresh[i] { self.r_new[i].unwrap_or(self.r_default[i]) } else { f64::INFINITY }).collect();
+            let r: Vec<f64> = (0..self.y.len())
+                .map(|i| if self.fresh[i] { self.r_new[i].unwrap_or(self.r_default[i]) } else { f64::INFINITY })
+                .collect();
             self.filter.update(&self.y, &r);
             self.fresh.iter_mut().for_each(|f| *f = false);
             self.r_new.iter_mut().for_each(|v| *v = None);
@@ -202,11 +221,18 @@ fn find_channel(outputs: &[ChannelInfo], name: &str) -> Option<usize> {
 /// Builds the assimilation of an `omp-stream --assimilate` configuration for a plant with the output channels
 /// `outputs`: the filter of [`crate::assimilate::config::build`], the measured and input channels bound by name, and
 /// the published estimates: every state (`<name>`, `<name> std`) and, for a ROM model, every ROM output.
-pub fn from_config(cfg: &crate::assimilate::config::AssimConfig, outputs: &[ChannelInfo]) -> Result<Box<dyn Assimilate>, String> {
+pub fn from_config(
+    cfg: &crate::assimilate::config::AssimConfig,
+    outputs: &[ChannelInfo],
+) -> Result<Box<dyn Assimilate>, String> {
     let bind = |names: &[String], what: &str| -> Result<Vec<usize>, String> {
         names
             .iter()
-            .map(|n| find_channel(outputs, n).ok_or_else(|| format!("{what} channel '{n}' is not an output of the model (omp-stream --list shows them)")))
+            .map(|n| {
+                find_channel(outputs, n).ok_or_else(|| {
+                    format!("{what} channel '{n}' is not an output of the model (omp-stream --list shows them)")
+                })
+            })
             .collect()
     };
     let measured = bind(&cfg.measured, "measured")?;

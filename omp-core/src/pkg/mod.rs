@@ -65,10 +65,17 @@ pub struct PkgManifest {
 
 /// Name rule of packages.
 pub fn check_name(name: &str) -> Result<(), String> {
-    let seg_ok = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')) && !s.starts_with(['.', '-']);
+    let seg_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+            && !s.starts_with(['.', '-'])
+    };
     let parts: Vec<&str> = name.split('/').collect();
     if parts.len() > 2 || !parts.iter().all(|p| seg_ok(p)) {
-        return Err(format!("bad package name '{name}': use `name` or `vendor/name` with lower case letters, digits, '.', '_' and '-'"));
+        return Err(format!(
+            "bad package name '{name}': use `name` or `vendor/name` with lower case letters, digits, '.', '_' and '-'"
+        ));
     }
     Ok(())
 }
@@ -88,7 +95,10 @@ pub fn files_hash(files: &[PkgFile]) -> String {
 }
 
 fn list_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    Ok(crate::attest::zip::list_files(dir)?.into_iter().filter(|(rel, _)| rel != manifest_file() && !rel.starts_with(".git/") && !rel.ends_with(".DS_Store")).collect())
+    Ok(crate::attest::zip::list_files(dir)?
+        .into_iter()
+        .filter(|(rel, _)| rel != manifest_file() && !rel.starts_with(".git/") && !rel.ends_with(".DS_Store"))
+        .collect())
 }
 
 impl PkgManifest {
@@ -110,7 +120,9 @@ impl PkgManifest {
 /// Reads the manifest of a package folder and fills in its files and hashes from the folder.
 pub fn finalize_manifest(dir: &Path) -> Result<PkgManifest, String> {
     let p = dir.join(manifest_file());
-    let mut m: PkgManifest = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut m: PkgManifest =
+        serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
     m.check()?;
     m.files.clear();
     for (rel, abs) in list_files(dir)? {
@@ -138,7 +150,10 @@ pub fn verify_dir(dir: &Path, m: &PkgManifest) -> Result<(), String> {
         }
         let h = sha256_file(&dir.join(&f.path)).map_err(|e| format!("{} {}: {e}", m.name, m.version))?;
         if h != f.sha256 {
-            return Err(format!("{} {}: {} does not match its SHA-256 (corrupt or tampered)", m.name, m.version, f.path));
+            return Err(format!(
+                "{} {}: {} does not match its SHA-256 (corrupt or tampered)",
+                m.name, m.version, f.path
+            ));
         }
     }
     Ok(())
@@ -163,7 +178,8 @@ pub fn registry_specs() -> Vec<String> {
         }
     }
     if let Ok(t) = std::fs::read_to_string(pkg_dir().join("registries.txt")) {
-        let v: Vec<String> = t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        let v: Vec<String> =
+            t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
         if !v.is_empty() {
             return v;
         }
@@ -245,18 +261,28 @@ pub fn resolve(roots: &[(String, VersionReq)], regs: &[Box<dyn Registry>]) -> Re
         }
         for c in chosen.values() {
             for (n, r) in &c.manifest.deps {
-                reqs.entry(n.clone()).or_default().push((VersionReq::parse(r).map_err(|e| e.to_string())?, format!("{} {}", c.manifest.name, c.manifest.version)));
+                reqs.entry(n.clone()).or_default().push((
+                    VersionReq::parse(r).map_err(|e| e.to_string())?,
+                    format!("{} {}", c.manifest.name, c.manifest.version),
+                ));
             }
         }
         let mut next: BTreeMap<String, Resolved> = BTreeMap::new();
         for (name, rs) in &reqs {
             let versions = find_versions(regs, name)?;
             if versions.is_empty() {
-                return Err(format!("package '{name}' is not in any registry ({})", regs.iter().map(|r| r.describe()).collect::<Vec<_>>().join("; ")));
+                return Err(format!(
+                    "package '{name}' is not in any registry ({})",
+                    regs.iter().map(|r| r.describe()).collect::<Vec<_>>().join("; ")
+                ));
             }
             let pick = versions.iter().rev().find(|(v, _)| rs.iter().all(|(r, _)| r.matches(v)));
             let Some((v, ri)) = pick else {
-                return Err(format!("no version of '{name}' satisfies {} (available: {})", rs.iter().map(|(r, by)| format!("{r} (from {by})")).collect::<Vec<_>>().join(" and "), versions.iter().map(|(v, _)| v.to_string()).collect::<Vec<_>>().join(", ")));
+                return Err(format!(
+                    "no version of '{name}' satisfies {} (available: {})",
+                    rs.iter().map(|(r, by)| format!("{r} (from {by})")).collect::<Vec<_>>().join(" and "),
+                    versions.iter().map(|(v, _)| v.to_string()).collect::<Vec<_>>().join(", ")
+                ));
             };
             let manifest = match chosen.get(name) {
                 Some(c) if c.version == *v => c.manifest.clone(),
@@ -264,7 +290,8 @@ pub fn resolve(roots: &[(String, VersionReq)], regs: &[Box<dyn Registry>]) -> Re
             };
             next.insert(name.clone(), Resolved { manifest, version: v.clone(), registry: *ri });
         }
-        let same = next.len() == chosen.len() && next.iter().all(|(k, v)| chosen.get(k).is_some_and(|c| c.version == v.version));
+        let same = next.len() == chosen.len()
+            && next.iter().all(|(k, v)| chosen.get(k).is_some_and(|c| c.version == v.version));
         chosen = next;
         if same {
             return order(chosen);
@@ -276,7 +303,12 @@ pub fn resolve(roots: &[(String, VersionReq)], regs: &[Box<dyn Registry>]) -> Re
 fn order(chosen: BTreeMap<String, Resolved>) -> Result<Vec<Resolved>, String> {
     let mut out: Vec<Resolved> = vec![];
     let mut state: BTreeMap<String, u8> = BTreeMap::new();
-    fn visit(n: &str, chosen: &BTreeMap<String, Resolved>, state: &mut BTreeMap<String, u8>, out: &mut Vec<Resolved>) -> Result<(), String> {
+    fn visit(
+        n: &str,
+        chosen: &BTreeMap<String, Resolved>,
+        state: &mut BTreeMap<String, u8>,
+        out: &mut Vec<Resolved>,
+    ) -> Result<(), String> {
         match state.get(n) {
             Some(2) => return Ok(()),
             Some(1) => return Err(format!("dependency cycle through '{n}'")),
@@ -312,12 +344,16 @@ pub struct Installed {
 }
 
 pub fn installed() -> Vec<Installed> {
-    std::fs::read_to_string(pkg_dir().join("installed.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(pkg_dir().join("installed.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 fn save_installed(v: &[Installed]) -> Result<(), String> {
     std::fs::create_dir_all(pkg_dir()).map_err(|e| e.to_string())?;
-    let r = std::fs::write(pkg_dir().join("installed.json"), serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string());
+    let r = std::fs::write(pkg_dir().join("installed.json"), serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string());
     INSTALLED_GENERATION.fetch_add(1, Ordering::Release);
     r
 }
@@ -378,26 +414,40 @@ pub fn install(specs: &[String], registry_specs: &[String], force: bool) -> Resu
         if let Some(d) = dest.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        std::fs::rename(&tmp, &dest).or_else(|_| {
-            // another file system: copy
-            let r = (|| -> Result<(), String> {
-                for (rel, abs) in list_files(&tmp)? {
-                    let to = dest.join(&rel);
-                    if let Some(d) = to.parent() {
-                        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &dest)
+            .or_else(|_| {
+                // another file system: copy
+                let r = (|| -> Result<(), String> {
+                    for (rel, abs) in list_files(&tmp)? {
+                        let to = dest.join(&rel);
+                        if let Some(d) = to.parent() {
+                            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                        }
+                        std::fs::copy(abs, to).map_err(|e| e.to_string())?;
                     }
-                    std::fs::copy(abs, to).map_err(|e| e.to_string())?;
-                }
-                std::fs::copy(tmp.join(manifest_file()), dest.join(manifest_file())).map_err(|e| e.to_string())?;
-                Ok(())
-            })();
-            let _ = std::fs::remove_dir_all(&tmp);
-            r
-        })
-        .map_err(|e| format!("installing {}: {e}", m.name))?;
+                    std::fs::copy(tmp.join(manifest_file()), dest.join(manifest_file())).map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                let _ = std::fs::remove_dir_all(&tmp);
+                r
+            })
+            .map_err(|e| format!("installing {}: {e}", m.name))?;
         inst.retain(|i| !(i.name == m.name && i.version == m.version));
-        inst.push(Installed { name: m.name.clone(), version: m.version.clone(), kind: m.kind.clone(), sha256: m.sha256.clone(), registry: regs[p.registry].describe(), requested });
-        report.push_str(&format!("installed {} {} ({}) from {}\n", m.name, m.version, m.kind, regs[p.registry].describe()));
+        inst.push(Installed {
+            name: m.name.clone(),
+            version: m.version.clone(),
+            kind: m.kind.clone(),
+            sha256: m.sha256.clone(),
+            registry: regs[p.registry].describe(),
+            requested,
+        });
+        report.push_str(&format!(
+            "installed {} {} ({}) from {}\n",
+            m.name,
+            m.version,
+            m.kind,
+            regs[p.registry].describe()
+        ));
     }
     save_installed(&inst)?;
     Ok(report)
@@ -408,7 +458,8 @@ pub fn remove(name: &str, version: Option<&str>) -> Result<String, String> {
     check_name(name)?;
     let mut inst = installed();
     let before = inst.len();
-    let gone: Vec<Installed> = inst.iter().filter(|i| i.name == name && version.is_none_or(|v| v == i.version)).cloned().collect();
+    let gone: Vec<Installed> =
+        inst.iter().filter(|i| i.name == name && version.is_none_or(|v| v == i.version)).cloned().collect();
     inst.retain(|i| !(i.name == name && version.is_none_or(|v| v == i.version)));
     if inst.len() == before {
         return Err(format!("'{name}' is not installed"));
@@ -422,15 +473,23 @@ pub fn remove(name: &str, version: Option<&str>) -> Result<String, String> {
 
 /// The newest installed version of `name` that satisfies `req`.
 pub fn find_installed(name: &str, req: &VersionReq) -> Option<(Installed, PathBuf)> {
-    installed().into_iter().filter(|i| i.name == name).filter_map(|i| Version::parse(&i.version).ok().map(|v| (v, i))).filter(|(v, _)| req.matches(v)).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, i)| {
-        let d = installed_dir(&i.name, &i.version);
-        (i, d)
-    })
+    installed()
+        .into_iter()
+        .filter(|i| i.name == name)
+        .filter_map(|i| Version::parse(&i.version).ok().map(|v| (v, i)))
+        .filter(|(v, _)| req.matches(v))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, i)| {
+            let d = installed_dir(&i.name, &i.version);
+            (i, d)
+        })
 }
 
 /// Files of a package folder with the given file-name ending.
 fn files_with(dir: &Path, ends: &str) -> Vec<PathBuf> {
-    list_files(dir).map(|v| v.into_iter().filter(|(rel, _)| rel.ends_with(ends)).map(|(_, p)| p).collect()).unwrap_or_default()
+    list_files(dir)
+        .map(|v| v.into_iter().filter(|(rel, _)| rel.ends_with(ends)).map(|(_, p)| p).collect())
+        .unwrap_or_default()
 }
 
 /// Subassembly (and device) files of the installed packages: (package, version, file), for the subassembly library
@@ -447,7 +506,10 @@ pub fn installed_subassembly_files() -> Vec<(String, String, PathBuf)> {
 
 /// The subassemblies of the installed packages: (definition name, file), by name, like `subassembly::user_library`.
 pub fn installed_subassemblies() -> Vec<(String, PathBuf)> {
-    let mut v: Vec<(String, PathBuf)> = installed_subassembly_files().into_iter().filter_map(|(_, _, f)| crate::subassembly::read_file(&f).ok().map(|s| (s.main, f))).collect();
+    let mut v: Vec<(String, PathBuf)> = installed_subassembly_files()
+        .into_iter()
+        .filter_map(|(_, _, f)| crate::subassembly::read_file(&f).ok().map(|s| (s.main, f)))
+        .collect();
     v.sort();
     v
 }
@@ -490,7 +552,8 @@ pub fn installed_material_packages() -> Vec<(String, crate::materials::MaterialL
 /// device package imports its definitions, a material package merges its materials and tables (existing ids are kept).
 /// Returns what was added.
 pub fn import_into_project(p: &mut Project, name: &str, req: &VersionReq) -> Result<String, String> {
-    let (i, dir) = find_installed(name, req).ok_or_else(|| format!("'{name}' {req} is not installed (omp-cli pkg install {name})"))?;
+    let (i, dir) = find_installed(name, req)
+        .ok_or_else(|| format!("'{name}' {req} is not installed (omp-cli pkg install {name})"))?;
     match i.kind.as_str() {
         "subassembly" | "device" => {
             let files = files_with(&dir, crate::subassembly::FILE_EXT);
@@ -506,7 +569,8 @@ pub fn import_into_project(p: &mut Project, name: &str, req: &VersionReq) -> Res
         "material" => {
             let (mut added, mut replaced) = (0, 0);
             for f in files_with(&dir, ".json") {
-                let lib = crate::materials::parse_library_json(&std::fs::read_to_string(&f).map_err(|e| e.to_string())?)?;
+                let lib =
+                    crate::materials::parse_library_json(&std::fs::read_to_string(&f).map_err(|e| e.to_string())?)?;
                 let (a, r) = crate::materials::merge_library(&mut p.materials, &mut p.tables, lib, false);
                 added += a;
                 replaced += r;
@@ -598,7 +662,9 @@ pub fn cli(args: &[String]) -> Result<String, String> {
         None | Some("help") | Some("--help") | Some("-h") => Ok(usage().to_string()),
         Some("registries") => Ok(registry_specs().iter().map(|s| format!("{s}\n")).collect()),
         Some("init") => {
-            let dir = PathBuf::from(pos.first().ok_or("usage: omp-cli pkg init <dir> --name ... --version ... --kind ... --file <path>")?);
+            let dir = PathBuf::from(
+                pos.first().ok_or("usage: omp-cli pkg init <dir> --name ... --version ... --kind ... --file <path>")?,
+            );
             let m = PkgManifest {
                 name: opt("name").ok_or("--name is required")?,
                 version: opt("version").unwrap_or_else(|| "0.1.0".into()),
@@ -606,7 +672,16 @@ pub fn cli(args: &[String]) -> Result<String, String> {
                 description: opt("description").unwrap_or_default(),
                 license: opt("license").unwrap_or_default(),
                 authors: opts.get("author").cloned().unwrap_or_default(),
-                deps: opts.get("dep").into_iter().flatten().map(|d| d.split_once('=').map(|(n, r)| (n.trim().to_string(), r.trim().to_string())).ok_or_else(|| format!("--dep needs name=requirement, got '{d}'"))).collect::<Result<_, _>>()?,
+                deps: opts
+                    .get("dep")
+                    .into_iter()
+                    .flatten()
+                    .map(|d| {
+                        d.split_once('=')
+                            .map(|(n, r)| (n.trim().to_string(), r.trim().to_string()))
+                            .ok_or_else(|| format!("--dep needs name=requirement, got '{d}'"))
+                    })
+                    .collect::<Result<_, _>>()?,
                 omp_format: crate::model::FORMAT,
                 files: vec![],
                 sha256: String::new(),
@@ -618,16 +693,30 @@ pub fn cli(args: &[String]) -> Result<String, String> {
                 let to = dir.join(src.file_name().ok_or("bad --file")?);
                 std::fs::copy(src, &to).map_err(|e| format!("{f}: {e}"))?;
             }
-            std::fs::write(dir.join(manifest_file()), serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join(manifest_file()), serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
             let fin = finalize_manifest(&dir)?;
-            Ok(format!("wrote {} ({} {}, {} file(s))\n", dir.join(manifest_file()).display(), fin.name, fin.version, fin.files.len()))
+            Ok(format!(
+                "wrote {} ({} {}, {} file(s))\n",
+                dir.join(manifest_file()).display(),
+                fin.name,
+                fin.version,
+                fin.files.len()
+            ))
         }
         Some("publish") => {
             let dir = pos.first().ok_or("usage: omp-cli pkg publish <dir> [--registry spec]")?;
             let regs = open_all(&regs)?;
             let reg = regs.first().ok_or("no registry")?;
             let m = publish(Path::new(dir), reg.as_ref())?;
-            Ok(format!("published {} {} ({} file(s), sha256 {}) to {}\n", m.name, m.version, m.files.len(), &m.sha256[..16], reg.describe()))
+            Ok(format!(
+                "published {} {} ({} file(s), sha256 {}) to {}\n",
+                m.name,
+                m.version,
+                m.files.len(),
+                &m.sha256[..16],
+                reg.describe()
+            ))
         }
         Some("install") => {
             if pos.is_empty() {
@@ -653,7 +742,21 @@ pub fn cli(args: &[String]) -> Result<String, String> {
             let main = plan.iter().find(|p| p.manifest.name == n).ok_or("not resolved")?;
             let m = &main.manifest;
             let all: Vec<String> = find_versions(&regs, &n)?.iter().map(|(v, _)| v.to_string()).collect();
-            let mut s = format!("{} {}  ({})\n{}\nlicense: {}\nversions: {}\nsha256: {}\ndependencies: {}\nfiles:\n", m.name, m.version, m.kind, m.description, m.license, all.join(", "), m.sha256, if m.deps.is_empty() { "none".to_string() } else { m.deps.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") });
+            let mut s = format!(
+                "{} {}  ({})\n{}\nlicense: {}\nversions: {}\nsha256: {}\ndependencies: {}\nfiles:\n",
+                m.name,
+                m.version,
+                m.kind,
+                m.description,
+                m.license,
+                all.join(", "),
+                m.sha256,
+                if m.deps.is_empty() {
+                    "none".to_string()
+                } else {
+                    m.deps.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
+                }
+            );
             for f in &m.files {
                 s.push_str(&format!("  {} ({} bytes, {})\n", f.path, f.bytes, &f.sha256[..12]));
             }
@@ -664,15 +767,31 @@ pub fn cli(args: &[String]) -> Result<String, String> {
             if v.is_empty() {
                 return Ok("no packages installed\n".into());
             }
-            Ok(v.iter().map(|i| format!("{} {} ({}){}  [{}]\n", i.name, i.version, i.kind, if i.requested { "" } else { " dependency" }, i.registry)).collect())
+            Ok(v.iter()
+                .map(|i| {
+                    format!(
+                        "{} {} ({}){}  [{}]\n",
+                        i.name,
+                        i.version,
+                        i.kind,
+                        if i.requested { "" } else { " dependency" },
+                        i.registry
+                    )
+                })
+                .collect())
         }
-        Some("remove") => remove(pos.first().ok_or("usage: omp-cli pkg remove <name> [--version v]")?, opt("version").as_deref()),
+        Some("remove") => {
+            remove(pos.first().ok_or("usage: omp-cli pkg remove <name> [--version v]")?, opt("version").as_deref())
+        }
         Some("verify") => {
             let mut out = String::new();
             let mut bad = 0;
             for i in installed() {
                 let d = installed_dir(&i.name, &i.version);
-                let r = std::fs::read_to_string(d.join(manifest_file())).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<PkgManifest>(&t).map_err(|e| e.to_string())).and_then(|m| verify_dir(&d, &m));
+                let r = std::fs::read_to_string(d.join(manifest_file()))
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| serde_json::from_str::<PkgManifest>(&t).map_err(|e| e.to_string()))
+                    .and_then(|m| verify_dir(&d, &m));
                 match r {
                     Ok(()) => out.push_str(&format!("ok      {} {}\n", i.name, i.version)),
                     Err(e) => {

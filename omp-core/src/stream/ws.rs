@@ -10,8 +10,8 @@
 //! message is replayed to every new connection. A peer whose socket buffer is full gets the packet dropped (counted in
 //! [`Transport::dropped`]) once more than 1 MiB is waiting; a peer that closed is forgotten.
 
-use super::transport::{Packet, PacketKind, Transport};
 use super::StreamError;
+use super::transport::{Packet, PacketKind, Transport};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -43,7 +43,11 @@ fn would_block(e: &WsError) -> bool {
 }
 
 fn to_message(p: &Packet) -> Message {
-    if p.text { Message::text(String::from_utf8_lossy(&p.payload).into_owned()) } else { Message::binary(p.payload.clone()) }
+    if p.text {
+        Message::text(String::from_utf8_lossy(&p.payload).into_owned())
+    } else {
+        Message::binary(p.payload.clone())
+    }
 }
 
 #[derive(Default)]
@@ -146,7 +150,14 @@ impl WsServer {
                 }
             }
         })?;
-        Ok(WsServer { addr: local, peers: Peers::default(), new_rx: rx, stop, acceptor: Some(acceptor), retained: Vec::new() })
+        Ok(WsServer {
+            addr: local,
+            peers: Peers::default(),
+            new_rx: rx,
+            stop,
+            acceptor: Some(acceptor),
+            retained: Vec::new(),
+        })
     }
 
     /// The address the server listens on (with the real port when bound to port 0).
@@ -235,7 +246,9 @@ pub struct WsClient {
 impl WsClient {
     /// Connects to `ws://host[:port][/path]` (blocking, 3 s timeouts for the handshake).
     pub fn connect(url: &str) -> Result<WsClient, StreamError> {
-        let rest = url.strip_prefix("ws://").ok_or_else(|| StreamError::Unsupported(format!("'{url}': only ws:// is supported (no TLS)")))?;
+        let rest = url
+            .strip_prefix("ws://")
+            .ok_or_else(|| StreamError::Unsupported(format!("'{url}': only ws:// is supported (no TLS)")))?;
         let host_port = rest.split('/').next().unwrap_or(rest);
         let host_port = if host_port.contains(':') { host_port.to_string() } else { format!("{host_port}:80") };
         let stream = TcpStream::connect(&host_port)?;

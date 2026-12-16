@@ -39,7 +39,7 @@
 //!   $A_{\text{floor}}$ [m²]):
 //!   $$m_{\max,\text{plume}} = 2.5\, \text{LFL}^{1.25}\, h_0\, \sqrt{A_{\text{floor}}}.$$
 
-use crate::attest::{checks::Status, DISCLAIMER};
+use crate::attest::{DISCLAIMER, checks::Status};
 use serde::{Deserialize, Serialize};
 
 /// ASHRAE 34 / ISO 817 safety classification group.
@@ -165,11 +165,8 @@ pub const SAFETY_SPECS: &[RefrigerantSafetySpec] = &[
 
 /// Looks up a built-in [`RefrigerantSafetySpec`] by id (e.g. `"R290"`, `"R-290"`, `"R32"`, `"R-454B"`, `"R717"`).
 pub fn lookup_refrigerant(name_or_id: &str) -> Option<RefrigerantSafetySpec> {
-    let norm: String = name_or_id
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let norm: String =
+        name_or_id.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_ascii_lowercase();
     SAFETY_SPECS.iter().copied().find(|s| {
         let sid: String = s.id.chars().filter(|c| *c != '-').collect::<String>().to_ascii_lowercase();
         let sname = s.name.to_ascii_lowercase();
@@ -256,18 +253,11 @@ impl LeakScenario {
         let t_leak = self.leak_duration_s.max(1e-6);
         let mdot = self.charge_released_kg / t_leak;
 
-        let c_peak = if lam > 1e-12 {
-            (mdot / (lam * v)) * (1.0 - (-lam * t_leak).exp())
-        } else {
-            self.charge_released_kg / v
-        };
+        let c_peak =
+            if lam > 1e-12 { (mdot / (lam * v)) * (1.0 - (-lam * t_leak).exp()) } else { self.charge_released_kg / v };
 
         if t_s <= t_leak {
-            if lam > 1e-12 {
-                (mdot / (lam * v)) * (1.0 - (-lam * t_s).exp())
-            } else {
-                mdot * t_s / v
-            }
+            if lam > 1e-12 { (mdot / (lam * v)) * (1.0 - (-lam * t_s).exp()) } else { mdot * t_s / v }
         } else {
             c_peak * (-lam * (t_s - t_leak)).exp()
         }
@@ -332,11 +322,7 @@ pub fn screen_leak_scenario(scenario: &LeakScenario) -> LeakScreeningResult {
     let plume_charge_limit_kg =
         2.5 * lfl.powf(1.25) * scenario.release_height_m.max(0.1) * scenario.floor_area_m2.max(0.1).sqrt();
 
-    let status = if peak_lfl_fraction <= f_safe {
-        Status::Meets
-    } else {
-        Status::Outside
-    };
+    let status = if peak_lfl_fraction <= f_safe { Status::Meets } else { Status::Outside };
 
     LeakScreeningResult {
         refrigerant_id: scenario.refrigerant.id.to_string(),

@@ -61,7 +61,9 @@ impl NorrisLandzberg {
 
     /// Life ratio $N_{use}/N_{test}$ (the acceleration factor of the test over the field is its inverse).
     pub fn life_ratio(&self, dt_test: f64, dt_use: f64, f_test: f64, f_use: f64, tmax_test: f64, tmax_use: f64) -> f64 {
-        (dt_test / dt_use).powf(self.n_exp) * (f_use / f_test).powf(self.f_exp) * (self.ea_k * (1.0 / tmax_use - 1.0 / tmax_test)).exp()
+        (dt_test / dt_use).powf(self.n_exp)
+            * (f_use / f_test).powf(self.f_exp)
+            * (self.ea_k * (1.0 / tmax_use - 1.0 / tmax_test)).exp()
     }
 }
 
@@ -133,15 +135,8 @@ pub struct BayererExponents {
 
 impl BayererExponents {
     /// Published Bayerer et al. (CIPS 2008) constants.
-    pub const CIPS_2008: Self = Self {
-        k: 9.34e14,
-        beta1: -4.416,
-        beta2: 1285.0,
-        beta3: -0.463,
-        beta4: -0.716,
-        beta5: -0.761,
-        beta6: -0.5,
-    };
+    pub const CIPS_2008: Self =
+        Self { k: 9.34e14, beta1: -4.416, beta2: 1285.0, beta3: -0.463, beta4: -0.716, beta5: -0.761, beta6: -0.5 };
 }
 
 impl Default for BayererExponents {
@@ -370,13 +365,8 @@ pub enum InsulationClass {
 }
 
 impl InsulationClass {
-    pub const NAMES: &[&str] = &[
-        "Class A (105 °C)",
-        "Class B (130 °C)",
-        "Class F (155 °C)",
-        "Class H (180 °C)",
-        "Class N (200 °C)",
-    ];
+    pub const NAMES: &[&str] =
+        &["Class A (105 °C)", "Class B (130 °C)", "Class F (155 °C)", "Class H (180 °C)", "Class N (200 °C)"];
 
     pub fn from_choice(s: &str) -> Self {
         if s == Self::NAMES[0] {

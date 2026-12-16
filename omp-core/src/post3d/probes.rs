@@ -10,7 +10,7 @@
 //! * [`plane_samples`] samples any domain on a regular rectangle (slice images).
 
 use super::clip::clip_tet_halfspace;
-use super::{add, cross, dot, norm, scale, signed_volume, sub, BaryMap, Sample3, TetLocator, TetMesh, V3};
+use super::{BaryMap, Sample3, TetLocator, TetMesh, V3, add, cross, dot, norm, scale, signed_volume, sub};
 use std::collections::HashMap;
 
 /// Value of `f` at `p` (None outside the domain).
@@ -195,7 +195,14 @@ pub fn plane_section(mesh: &TetMesh, f: &[f64], origin: V3, normal: V3) -> Plane
         }
         let cut = |i: usize, j: usize| -> (V3, f64) {
             let tt = d[i] / (d[i] - d[j]);
-            ([p[i][0] + (p[j][0] - p[i][0]) * tt, p[i][1] + (p[j][1] - p[i][1]) * tt, p[i][2] + (p[j][2] - p[i][2]) * tt], fv[i] + (fv[j] - fv[i]) * tt)
+            (
+                [
+                    p[i][0] + (p[j][0] - p[i][0]) * tt,
+                    p[i][1] + (p[j][1] - p[i][1]) * tt,
+                    p[i][2] + (p[j][2] - p[i][2]) * tt,
+                ],
+                fv[i] + (fv[j] - fv[i]) * tt,
+            )
         };
         let mut pts: Vec<(V3, f64)> = zero.iter().map(|&i| (p[i], fv[i])).collect();
         if pos.len() == 2 && neg.len() == 2 {
@@ -241,7 +248,11 @@ impl ClippedField {
 
     /// `int f dV` over the clipped volume (exact for P1 fields).
     pub fn integral(&self) -> f64 {
-        self.tets.iter().zip(&self.values).map(|(t, v)| signed_volume(t[0], t[1], t[2], t[3]).abs() * 0.25 * (v[0] + v[1] + v[2] + v[3])).sum()
+        self.tets
+            .iter()
+            .zip(&self.values)
+            .map(|(t, v)| signed_volume(t[0], t[1], t[2], t[3]).abs() * 0.25 * (v[0] + v[1] + v[2] + v[3]))
+            .sum()
     }
 
     /// Welds the corner points into a conforming mesh with a nodal field.
@@ -253,7 +264,8 @@ impl ClippedField {
         for (t, v) in self.tets.iter().zip(&self.values) {
             let mut ids = [0u32; 4];
             for k in 0..4 {
-                let key = [(t[k][0] / tol).round() as i64, (t[k][1] / tol).round() as i64, (t[k][2] / tol).round() as i64];
+                let key =
+                    [(t[k][0] / tol).round() as i64, (t[k][1] / tol).round() as i64, (t[k][2] / tol).round() as i64];
                 let id = *map.entry(key).or_insert_with(|| {
                     nodes.push(t[k]);
                     vals.push(v[k]);

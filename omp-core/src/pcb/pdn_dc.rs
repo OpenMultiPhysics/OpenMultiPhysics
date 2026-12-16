@@ -138,10 +138,7 @@ pub struct PdnDcResult {
 
 /// Solves the 2D Tri3 sheet-conductance FEM IR-drop problem, optionally using a per-cell
 /// temperature field `cell_temp_c` (length `(nx-1)*(ny-1)`) for electro-thermal iteration.
-pub fn solve_pdn_dc(
-    prob: &PdnDcProblem,
-    cell_temp_c: Option<&[f64]>,
-) -> Result<PdnDcResult, String> {
+pub fn solve_pdn_dc(prob: &PdnDcProblem, cell_temp_c: Option<&[f64]>) -> Result<PdnDcResult, String> {
     let nx = prob.nx.max(3);
     let ny = prob.ny.max(3);
     let n_layers = prob.layers.len();
@@ -163,10 +160,7 @@ pub fn solve_pdn_dc(
 
     let node_id = |l: usize, ix: usize, iy: usize| l * nodes_per_layer + iy * nx + ix;
     let node_xy = |ix: usize, iy: usize| -> Point2 {
-        [
-            prob.bbox_mm.min[0] + (ix as f64) * dx_mm,
-            prob.bbox_mm.min[1] + (iy as f64) * dy_mm,
-        ]
+        [prob.bbox_mm.min[0] + (ix as f64) * dx_mm, prob.bbox_mm.min[1] + (iy as f64) * dy_mm]
     };
 
     // Determine active cells per layer (excluding plane cutouts).
@@ -179,10 +173,7 @@ pub fn solve_pdn_dc(
             for ix in 0..(nx - 1) {
                 let cx = prob.bbox_mm.min[0] + (ix as f64 + 0.5) * dx_mm;
                 let cy = prob.bbox_mm.min[1] + (iy as f64 + 0.5) * dy_mm;
-                let in_cutout = layer
-                    .cutouts_mm
-                    .iter()
-                    .any(|hole| point_in_poly([cx, cy], hole));
+                let in_cutout = layer.cutouts_mm.iter().any(|hole| point_in_poly([cx, cy], hole));
                 let cidx = l * n_cells_xy + iy * (nx - 1) + ix;
                 if in_cutout {
                     cell_active[cidx] = false;
@@ -307,19 +298,15 @@ pub fn solve_pdn_dc(
                 if !cell_active[l * n_cells_xy + c_xy] {
                     continue;
                 }
-                let t_c = cell_temp_c
-                    .and_then(|arr| arr.get(c_xy).copied())
-                    .unwrap_or(prob.temp_c);
+                let t_c = cell_temp_c.and_then(|arr| arr.get(c_xy).copied()).unwrap_or(prob.temp_c);
                 let sigma_s = t_m / copper_resistivity(t_c);
 
                 let n00 = node_id(l, ix, iy);
                 let n10 = node_id(l, ix + 1, iy);
                 let n01 = node_id(l, ix, iy + 1);
                 let n11 = node_id(l, ix + 1, iy + 1);
-                let center = [
-                    prob.bbox_mm.min[0] + (ix as f64 + 0.5) * dx_mm,
-                    prob.bbox_mm.min[1] + (iy as f64 + 0.5) * dy_mm,
-                ];
+                let center =
+                    [prob.bbox_mm.min[0] + (ix as f64 + 0.5) * dx_mm, prob.bbox_mm.min[1] + (iy as f64 + 0.5) * dy_mm];
                 stamp_tri([n00, n10, n11], b1, c1, sigma_s);
                 stamp_tri([n00, n11, n01], b2, c2, sigma_s);
                 tris.push(([n00, n10, n11], sigma_s, t_m, c_xy, center));
@@ -343,10 +330,10 @@ pub fn solve_pdn_dc(
         if via.layer_a >= n_layers || via.layer_b >= n_layers || via.layer_a == via.layer_b {
             continue;
         }
-        let ix = (((via.pos_mm[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize)
-            .clamp(0, (nx - 1) as isize) as usize;
-        let iy = (((via.pos_mm[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize)
-            .clamp(0, (ny - 1) as isize) as usize;
+        let ix =
+            (((via.pos_mm[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let iy =
+            (((via.pos_mm[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize).clamp(0, (ny - 1) as isize) as usize;
         let na = node_id(via.layer_a, ix, iy);
         let nb = node_id(via.layer_b, ix, iy);
         if !node_active[na] || !node_active[nb] {
@@ -356,9 +343,7 @@ pub fn solve_pdn_dc(
         let r_in = (r_out - via.plating_mm.max(0.005) * 1e-3).max(0.0);
         let a_barrel = PI * (r_out * r_out - r_in * r_in);
         let c_xy = iy.min(ny - 2) * (nx - 1) + ix.min(nx - 2);
-        let t_c = cell_temp_c
-            .and_then(|arr| arr.get(c_xy).copied())
-            .unwrap_or(prob.temp_c);
+        let t_c = cell_temp_c.and_then(|arr| arr.get(c_xy).copied()).unwrap_or(prob.temp_c);
         let g_via = a_barrel / (copper_resistivity(t_c) * via.height_mm.max(0.05) * 1e-3);
 
         let ua = unk_map[na];
@@ -413,10 +398,10 @@ pub fn solve_pdn_dc(
                 }
             }
             if weights.is_empty() {
-                let ix = (((load.pos_mm[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize)
-                    .clamp(0, (nx - 1) as isize) as usize;
-                let iy = (((load.pos_mm[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize)
-                    .clamp(0, (ny - 1) as isize) as usize;
+                let ix = (((load.pos_mm[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize).clamp(0, (nx - 1) as isize)
+                    as usize;
+                let iy = (((load.pos_mm[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize).clamp(0, (ny - 1) as isize)
+                    as usize;
                 let id = node_id(load.layer_idx, ix, iy);
                 if node_active[id] && unk_map[id] != usize::MAX {
                     weights.push((id, 1.0));
@@ -436,10 +421,8 @@ pub fn solve_pdn_dc(
     // Solve sparse system with `faer` LU.
     let a_mat = SparseColMat::<usize, f64>::try_new_from_triplets(n_unk, n_unk, &triplets)
         .map_err(|e| format!("PDN DC sparse assembly failed: {e:?}"))?;
-    let sym = SymbolicLu::try_new(a_mat.symbolic())
-        .map_err(|e| format!("PDN DC symbolic LU failed: {e:?}"))?;
-    let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref())
-        .map_err(|e| format!("PDN DC numeric LU failed: {e:?}"))?;
+    let sym = SymbolicLu::try_new(a_mat.symbolic()).map_err(|e| format!("PDN DC symbolic LU failed: {e:?}"))?;
+    let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref()).map_err(|e| format!("PDN DC numeric LU failed: {e:?}"))?;
     let b_mat = Mat::<f64>::from_fn(n_unk, 1, |i, _| rhs[i]);
     let sol = Solve::solve(&lu, &b_mat);
 
@@ -450,11 +433,7 @@ pub fn solve_pdn_dc(
         if !node_active[id] {
             continue;
         }
-        let v = if let Some(vd) = dirichlet_v[id] {
-            vd
-        } else {
-            sol[(unk_map[id], 0)]
-        };
+        let v = if let Some(vd) = dirichlet_v[id] { vd } else { sol[(unk_map[id], 0)] };
         nodal_v[id] = v;
         v_min = v_min.min(v);
         v_max = v_max.max(v);
@@ -504,10 +483,7 @@ pub fn solve_pdn_dc(
     // Power conservation: sum of `(V_vrm_ref - V_load_i) * I_load_i` equals total Joule loss for
     // ideal single-voltage VRM; for Norton VRMs include VRM internal drop cleanly.
     let v_ref = prob.vrms[0].voltage_v;
-    let p_loads_drop: f64 = load_injections
-        .iter()
-        .map(|&(id, i_l)| (v_ref - nodal_v[id]) * i_l)
-        .sum();
+    let p_loads_drop: f64 = load_injections.iter().map(|&(id, i_l)| (v_ref - nodal_v[id]) * i_l).sum();
     let p_vrm_internal: f64 = vrm_norton_nodes
         .iter()
         .map(|&(id, g, vs)| {

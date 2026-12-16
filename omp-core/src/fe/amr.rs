@@ -60,7 +60,11 @@ struct Bisector {
 impl Bisector {
     fn edges_of(&self, id: u32) -> Vec<(u32, u32)> {
         let e = &self.elems[id as usize];
-        if self.dim == 2 { TRI_E.iter().map(|(a, b)| ek(e[*a], e[*b])).collect() } else { TET_E.iter().map(|(a, b)| ek(e[*a], e[*b])).collect() }
+        if self.dim == 2 {
+            TRI_E.iter().map(|(a, b)| ek(e[*a], e[*b])).collect()
+        } else {
+            TET_E.iter().map(|(a, b)| ek(e[*a], e[*b])).collect()
+        }
     }
 
     fn add(&mut self, nodes: Vec<u32>, region: u32, cad: Option<CadFaceId>, with_cad: bool) -> u32 {
@@ -142,7 +146,12 @@ impl Bisector {
         let on_bnd = if self.dim == 2 {
             self.bnd.contains_key(&fkey(a, b, NONE))
         } else {
-            ts.iter().any(|t| self.elems[*t as usize].iter().filter(|o| **o != a && **o != b).any(|o| self.bnd.contains_key(&fkey(a, b, *o))))
+            ts.iter().any(|t| {
+                self.elems[*t as usize]
+                    .iter()
+                    .filter(|o| **o != a && **o != b)
+                    .any(|o| self.bnd.contains_key(&fkey(a, b, *o)))
+            })
         };
         let (pa, pb) = (self.nodes[a as usize], self.nodes[b as usize]);
         let mut p = scale(add(pa, pb), 0.5);
@@ -202,7 +211,11 @@ pub struct RefineStats {
 /// projection, surface patches lost). Boundary midpoints may be moved with `snap` (e.g. onto a
 /// curved boundary; moves of more than a quarter of the edge are ignored). Regions, surface patches
 /// and CAD faces of the elements and boundary facets are inherited.
-pub fn refine_marked(mesh: &mut Mesh, marked: &[bool], snap: Option<&dyn Fn(V3) -> Option<V3>>) -> Result<RefineStats, String> {
+pub fn refine_marked(
+    mesh: &mut Mesh,
+    marked: &[bool],
+    snap: Option<&dyn Fn(V3) -> Option<V3>>,
+) -> Result<RefineStats, String> {
     let target = mesh.shape;
     let lin = target.linear();
     if lin != ElemShape::Tri3 && lin != ElemShape::Tet4 {
@@ -238,7 +251,8 @@ pub fn refine_marked(mesh: &mut Mesh, marked: &[bool], snap: Option<&dyn Fn(V3) 
     }
     let n_before = mesh.elems.len();
     let n_nodes0 = mesh.nodes.len();
-    let region = if mesh.elem_region.len() == mesh.elems.len() { mesh.elem_region.clone() } else { vec![0; mesh.elems.len()] };
+    let region =
+        if mesh.elem_region.len() == mesh.elems.len() { mesh.elem_region.clone() } else { vec![0; mesh.elems.len()] };
     let mut bs = Bisector {
         dim,
         nodes: mesh.nodes.clone(),
@@ -281,7 +295,9 @@ pub fn refine_marked(mesh: &mut Mesh, marked: &[bool], snap: Option<&dyn Fn(V3) 
     mesh.elems = elems;
     mesh.elem_region = reg;
     mesh.finalize();
-    let key = |f: &super::BFace| if dim == 2 { fkey(f.nodes[0], f.nodes[1], NONE) } else { fkey(f.nodes[0], f.nodes[1], f.nodes[nc - 1]) };
+    let key = |f: &super::BFace| {
+        if dim == 2 { fkey(f.nodes[0], f.nodes[1], NONE) } else { fkey(f.nodes[0], f.nodes[1], f.nodes[nc - 1]) }
+    };
     if keep_patch {
         mesh.face_patch = mesh.bfaces.iter().map(|f| bs.bnd.get(&key(f)).map(|v| v.0).unwrap_or(NONE)).collect();
     }
@@ -291,7 +307,14 @@ pub fn refine_marked(mesh: &mut Mesh, marked: &[bool], snap: Option<&dyn Fn(V3) 
     if cad_shell {
         mesh.cad_face = cads;
     }
-    let stats = RefineStats { n_marked, n_before, n_after: mesh.elems.len(), nodes_added: mesh.nodes.len() - n_nodes0, n_bisections: bs.n_split, passes: 1 };
+    let stats = RefineStats {
+        n_marked,
+        n_before,
+        n_after: mesh.elems.len(),
+        nodes_added: mesh.nodes.len() - n_nodes0,
+        n_bisections: bs.n_split,
+        passes: 1,
+    };
     if target != lin {
         mesh.to_quadratic(target, &|_| None);
     }
@@ -305,10 +328,21 @@ pub fn longest_edges(mesh: &Mesh) -> Vec<f64> {
         ElemShape::Tri3 => &TRI_E,
         ElemShape::Tet4 => &TET_E,
         ElemShape::Quad4 => &[(0, 1), (1, 2), (2, 3), (3, 0)],
-        ElemShape::Hex8 => &[(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)],
+        ElemShape::Hex8 => {
+            &[(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        }
         _ => &[(0, 1)],
     };
-    mesh.elems.iter().map(|e| pairs.iter().filter(|(a, b)| *a < e.len() && *b < e.len()).map(|(a, b)| dist(mesh.nodes[e[*a] as usize], mesh.nodes[e[*b] as usize])).fold(0.0, f64::max)).collect()
+    mesh.elems
+        .iter()
+        .map(|e| {
+            pairs
+                .iter()
+                .filter(|(a, b)| *a < e.len() && *b < e.len())
+                .map(|(a, b)| dist(mesh.nodes[e[*a] as usize], mesh.nodes[e[*b] as usize]))
+                .fold(0.0, f64::max)
+        })
+        .collect()
 }
 
 fn elem_centroid(mesh: &Mesh, e: &[u32]) -> V3 {
@@ -322,11 +356,18 @@ fn elem_centroid(mesh: &Mesh, e: &[u32]) -> V3 {
 
 /// Bisects until every element's longest edge is at most `ratio` times the size `h(centroid)`, at
 /// most `max_passes` sweeps (each sweep marks the offending elements once). Returns the totals.
-pub fn refine_to_size(mesh: &mut Mesh, h: &dyn Fn(V3) -> f64, ratio: f64, max_passes: usize, snap: Option<&dyn Fn(V3) -> Option<V3>>) -> Result<RefineStats, String> {
+pub fn refine_to_size(
+    mesh: &mut Mesh,
+    h: &dyn Fn(V3) -> f64,
+    ratio: f64,
+    max_passes: usize,
+    snap: Option<&dyn Fn(V3) -> Option<V3>>,
+) -> Result<RefineStats, String> {
     let mut total = RefineStats { n_before: mesh.elems.len(), ..Default::default() };
     for _ in 0..max_passes {
         let l = longest_edges(mesh);
-        let marked: Vec<bool> = mesh.elems.iter().zip(&l).map(|(e, l)| *l > ratio * h(elem_centroid(mesh, e))).collect();
+        let marked: Vec<bool> =
+            mesh.elems.iter().zip(&l).map(|(e, l)| *l > ratio * h(elem_centroid(mesh, e))).collect();
         let n = marked.iter().filter(|m| **m).count();
         if n == 0 {
             break;
@@ -363,7 +404,11 @@ pub fn simplex_grads(mesh: &Mesh) -> Result<(Vec<Vec<V3>>, Vec<f64>), String> {
                 continue;
             }
             let n = scale(c, 1.0 / a2);
-            grads.push(vec![scale(cross(n, sub(p(2), p(1))), 1.0 / a2), scale(cross(n, sub(p(0), p(2))), 1.0 / a2), scale(cross(n, sub(p(1), p(0))), 1.0 / a2)]);
+            grads.push(vec![
+                scale(cross(n, sub(p(2), p(1))), 1.0 / a2),
+                scale(cross(n, sub(p(0), p(2))), 1.0 / a2),
+                scale(cross(n, sub(p(1), p(0))), 1.0 / a2),
+            ]);
             meas.push(0.5 * a2);
         } else {
             let v = tet_volume(p(0), p(1), p(2), p(3));
@@ -391,7 +436,12 @@ fn element_gradients(mesh: &Mesh, u: &[f64]) -> Result<(Vec<V3>, Vec<Vec<V3>>, V
         return Err("one solution value per node is needed".into());
     }
     let (grads, meas) = simplex_grads(mesh)?;
-    let g: Vec<V3> = mesh.elems.iter().zip(&grads).map(|(e, gr)| e.iter().zip(gr).fold([0.0; 3], |acc, (k, gk)| add(acc, scale(*gk, u[*k as usize])))).collect();
+    let g: Vec<V3> = mesh
+        .elems
+        .iter()
+        .zip(&grads)
+        .map(|(e, gr)| e.iter().zip(gr).fold([0.0; 3], |acc, (k, gk)| add(acc, scale(*gk, u[*k as usize]))))
+        .collect();
     Ok((g, grads, meas))
 }
 
@@ -433,9 +483,15 @@ pub fn kelly_indicator(mesh: &Mesh, u: &[f64]) -> Result<Vec<f64>, String> {
     let (g, _, _) = element_gradients(mesh, u)?;
     let lin = mesh.shape.linear();
     let two_d = lin == ElemShape::Tri3;
-    let faces: Vec<Vec<usize>> = if two_d { TRI_E.iter().map(|(a, b)| vec![*a, *b]).collect() } else { TET_F.iter().map(|f| f.to_vec()).collect() };
+    let faces: Vec<Vec<usize>> = if two_d {
+        TRI_E.iter().map(|(a, b)| vec![*a, *b]).collect()
+    } else {
+        TET_F.iter().map(|f| f.to_vec()).collect()
+    };
     let mut fm: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
-    let key = |e: &Vec<u32>, f: &Vec<usize>| if two_d { fkey(e[f[0]], e[f[1]], NONE) } else { fkey(e[f[0]], e[f[1]], e[f[2]]) };
+    let key = |e: &Vec<u32>, f: &Vec<usize>| {
+        if two_d { fkey(e[f[0]], e[f[1]], NONE) } else { fkey(e[f[0]], e[f[1]], e[f[2]]) }
+    };
     for (ei, e) in mesh.elems.iter().enumerate() {
         for f in &faces {
             fm.entry(key(e, f)).or_default().push(ei as u32);
@@ -450,7 +506,10 @@ pub fn kelly_indicator(mesh: &Mesh, u: &[f64]) -> Result<Vec<f64>, String> {
             let p: Vec<V3> = f.iter().map(|k| mesh.nodes[e[*k] as usize]).collect();
             let (nrm, area, hf) = if two_d {
                 let t = sub(p[1], p[0]);
-                let el_n = unit(cross(sub(mesh.nodes[e[1] as usize], mesh.nodes[e[0] as usize]), sub(mesh.nodes[e[2] as usize], mesh.nodes[e[0] as usize])));
+                let el_n = unit(cross(
+                    sub(mesh.nodes[e[1] as usize], mesh.nodes[e[0] as usize]),
+                    sub(mesh.nodes[e[2] as usize], mesh.nodes[e[0] as usize]),
+                ));
                 (unit(cross(t, el_n)), norm(t), norm(t))
             } else {
                 let a = scale(cross(sub(p[1], p[0]), sub(p[2], p[0])), 0.5);
@@ -486,7 +545,12 @@ pub fn dorfler_mark(eta: &[f64], theta: f64) -> Vec<bool> {
 }
 
 /// One adaptive step: ZZ indicator of `u`, Dörfler marking with `theta`, bisection.
-pub fn adapt_zz(mesh: &mut Mesh, u: &[f64], theta: f64, snap: Option<&dyn Fn(V3) -> Option<V3>>) -> Result<RefineStats, String> {
+pub fn adapt_zz(
+    mesh: &mut Mesh,
+    u: &[f64],
+    theta: f64,
+    snap: Option<&dyn Fn(V3) -> Option<V3>>,
+) -> Result<RefineStats, String> {
     let eta = zz_indicator(mesh, u)?;
     let marked = dorfler_mark(&eta, theta);
     refine_marked(mesh, &marked, snap)
@@ -552,7 +616,11 @@ pub fn hanging_nodes(mesh: &Mesh) -> usize {
 /// Solves `−Δu = f` on a Tri3 / Tet4 mesh with P1 elements by Jacobi-preconditioned conjugate
 /// gradients. `fixed(x)` gives the Dirichlet value at boundary nodes (`None`: natural boundary
 /// condition). `source(x)` is evaluated at the element centroids. Returns the nodal values.
-pub fn p1_poisson(mesh: &Mesh, source: &dyn Fn(V3) -> f64, fixed: &dyn Fn(V3) -> Option<f64>) -> Result<Vec<f64>, String> {
+pub fn p1_poisson(
+    mesh: &Mesh,
+    source: &dyn Fn(V3) -> f64,
+    fixed: &dyn Fn(V3) -> Option<f64>,
+) -> Result<Vec<f64>, String> {
     let (grads, meas) = simplex_grads(mesh)?;
     let nn = mesh.nodes.len();
     let nl = mesh.shape.linear().n_nodes();

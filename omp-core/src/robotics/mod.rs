@@ -24,17 +24,18 @@ pub mod osc;
 pub mod trajopt;
 
 pub use featherstone::{
-    AbaDerivatives, FkState, JointSpec, JointType, MAX_DOF, RneaDerivatives, SerialChain,
-    TaskJacobian, crm, crf, euler_xyz_to_rot, rodrigues, rot_to_euler_xyz, rotvec_to_rot, skew,
-    so3_log, spatial_inertia, spatial_xform_inv_motion, spatial_xform_motion,
+    AbaDerivatives, FkState, JointSpec, JointType, MAX_DOF, RneaDerivatives, SerialChain, TaskJacobian, crf, crm,
+    euler_xyz_to_rot, rodrigues, rot_to_euler_xyz, rotvec_to_rot, skew, so3_log, spatial_inertia,
+    spatial_xform_inv_motion, spatial_xform_motion,
 };
 pub use ik::{DiffIkConfig, IkConfig, IkResult, solve_diff_ik, solve_ik};
 pub use import_robot::{
-    RobotControllerKind, RobotFormat, RobotImportOptions, RobotImportReport,
-    detect_robot_format, import_robot_from_path, import_robot_from_str,
+    RobotControllerKind, RobotFormat, RobotImportOptions, RobotImportReport, detect_robot_format,
+    import_robot_from_path, import_robot_from_str,
 };
+pub use localize::{channel_notes, defs, specific_help};
 pub use osc::{OscConfig, OscOutput, OscState, OscTarget, compute_osc_torque};
 pub use trajopt::{
-    CollocationConfig, CollocationResult, IlqrConfig, IlqrResult, Rk4StepSens,
-    hermite_simpson_defects, rk4_step, rk4_step_and_sens, solve_direct_collocation, solve_ilqr,
+    CollocationConfig, CollocationResult, IlqrConfig, IlqrResult, Rk4StepSens, hermite_simpson_defects, rk4_step,
+    rk4_step_and_sens, solve_direct_collocation, solve_ilqr,
 };

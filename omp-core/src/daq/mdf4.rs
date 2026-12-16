@@ -32,10 +32,14 @@ fn u16_at(b: &[u8], o: usize) -> Result<u16, String> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or_else(|| format!("MDF4 block truncated at {o}"))
 }
 fn u32_at(b: &[u8], o: usize) -> Result<u32, String> {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| format!("MDF4 block truncated at {o}"))
+    b.get(o..o + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| format!("MDF4 block truncated at {o}"))
 }
 fn u64_at(b: &[u8], o: usize) -> Result<u64, String> {
-    b.get(o..o + 8).map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])).ok_or_else(|| format!("MDF4 block truncated at {o}"))
+    b.get(o..o + 8)
+        .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        .ok_or_else(|| format!("MDF4 block truncated at {o}"))
 }
 fn f64_at(b: &[u8], o: usize) -> Result<f64, String> {
     u64_at(b, o).map(f64::from_bits)
@@ -104,7 +108,10 @@ enum Conv {
     Identity,
     Linear(f64, f64),
     Rational([f64; 6]),
-    Table { interp: bool, pairs: Vec<(f64, f64)> },
+    Table {
+        interp: bool,
+        pairs: Vec<(f64, f64)>,
+    },
     #[allow(dead_code)]
     Unsupported(u8),
 }
@@ -284,7 +291,9 @@ fn collect_data(file: &[u8], off: u64, out: &mut Vec<u8>, depth: usize) -> Resul
             }
             let payload = b.data.get(24..24 + comp_len).ok_or_else(|| "MDF4: DZ block truncated".to_string())?;
             let mut plain = Vec::with_capacity(org_len);
-            ZlibDecoder::new(payload).read_to_end(&mut plain).map_err(|e| format!("MDF4: cannot inflate a DZ block: {e}"))?;
+            ZlibDecoder::new(payload)
+                .read_to_end(&mut plain)
+                .map_err(|e| format!("MDF4: cannot inflate a DZ block: {e}"))?;
             if zip_type == 1 && zip_param > 0 {
                 // transposition: the bytes of `zip_param` wide records are stored column by column
                 let rows = plain.len() / zip_param;
@@ -384,7 +393,10 @@ pub fn read_mdf4(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
     }
     let mut file = DaqFile::new(DaqFormat::Mdf4, name);
     file.props.insert("mdf_version".into(), version);
-    file.props.insert("program".into(), String::from_utf8_lossy(&bytes[16..24]).trim_matches(|c: char| c == '\0' || c == ' ').to_string());
+    file.props.insert(
+        "program".into(),
+        String::from_utf8_lossy(&bytes[16..24]).trim_matches(|c: char| c == '\0' || c == ' ').to_string(),
+    );
     let hd = block_at(bytes, 64)?;
     if &hd.id != b"##HD" {
         return Err("MDF4: the header block ##HD is missing at offset 64".into());
@@ -444,11 +456,16 @@ pub fn read_mdf4(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
                     id = (id << 8) | data[p + k] as u64;
                 }
                 let Some(gi) = cgs.iter().position(|g| g.record_id == id) else {
-                    file.warnings.push(format!("unsorted data: unknown record id {id} at byte {p}; the rest of the data group is ignored"));
+                    file.warnings.push(format!(
+                        "unsorted data: unknown record id {id} at byte {p}; the rest of the data group is ignored"
+                    ));
                     break;
                 };
                 if cgs[gi].flags & 0x1 != 0 {
-                    file.warnings.push(format!("channel group '{}' stores variable length (VLSD) records; its data is skipped", cgs[gi].name));
+                    file.warnings.push(format!(
+                        "channel group '{}' stores variable length (VLSD) records; its data is skipped",
+                        cgs[gi].name
+                    ));
                     break;
                 }
                 let rs = cgs[gi].data_bytes + cgs[gi].inval_bytes;
@@ -462,7 +479,10 @@ pub fn read_mdf4(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
 
         for (gi, cg) in cgs.iter().enumerate() {
             let starts = &per_group[gi];
-            let mut group = DaqGroup { name: if cg.name.is_empty() { format!("group{gi}") } else { cg.name.clone() }, ..Default::default() };
+            let mut group = DaqGroup {
+                name: if cg.name.is_empty() { format!("group{gi}") } else { cg.name.clone() },
+                ..Default::default()
+            };
             let read_values = |cn: &Cn| -> Vec<f64> {
                 let mut v = Vec::with_capacity(starts.len());
                 for &s in starts.iter() {
@@ -484,11 +504,17 @@ pub fn read_mdf4(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
             let time: Option<Vec<f64>> = master.map(|m| read_values(m));
             for cn in &cg.channels {
                 if !kind_supported(cn) {
-                    file.warnings.push(format!("channel '{}/{}' skipped: data type {} / channel type {} is not supported", group.name, cn.name, cn.data_type, cn.cn_type));
+                    file.warnings.push(format!(
+                        "channel '{}/{}' skipped: data type {} / channel type {} is not supported",
+                        group.name, cn.name, cn.data_type, cn.cn_type
+                    ));
                     continue;
                 }
                 if cn.unsupported_conv {
-                    file.warnings.push(format!("channel '{}/{}': conversion type is not supported, raw values returned", group.name, cn.name));
+                    file.warnings.push(format!(
+                        "channel '{}/{}': conversion type is not supported, raw values returned",
+                        group.name, cn.name
+                    ));
                 }
                 let vals = read_values(cn);
                 let mut ch = DaqChannel::new(cn.name.clone(), cn.unit.clone(), vals);

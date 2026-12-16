@@ -158,11 +158,7 @@ impl CurieMaterial {
         let b_sat_t = self.b_sat0 * curie_fac;
         let chi0 = (mu_low - 1.0).max(1e-9);
         let h_knee = b_sat_t / (MU0 * chi0);
-        let chi_sec = if h_knee > 1e-12 {
-            b_sat_t / (MU0 * (h_amp.abs() + h_knee))
-        } else {
-            0.0
-        };
+        let chi_sec = if h_knee > 1e-12 { b_sat_t / (MU0 * (h_amp.abs() + h_knee)) } else { 0.0 };
         1.0 + chi_sec.min(chi0)
     }
 
@@ -201,11 +197,8 @@ impl CurieMaterial {
         let hv = (fm * hv_m + (1.0 - fm) * hv_fp).max(80.0);
         // Open smooth fit to standard HRC-HV conversion: HRC ≈ 115.6 - 4.035e4 / (HV + 350)
         // Refined piecewise/rational approximation: accurate within +-1 HRC over 20-68 HRC.
-        let hrc = if hv < 230.0 {
-            (0.105 * hv - 4.0).max(0.0)
-        } else {
-            (86.4 - 2.34e4 / (hv + 145.0)).clamp(20.0, 68.5)
-        };
+        let hrc =
+            if hv < 230.0 { (0.105 * hv - 4.0).max(0.0) } else { (86.4 - 2.34e4 / (hv + 145.0)).clamp(20.0, 68.5) };
         (hv, hrc)
     }
 }
@@ -219,11 +212,7 @@ pub fn skin_depth(freq_hz: f64, mu_r: f64, sigma: f64) -> f64 {
 
 /// Koistinen–Marburger (1959) martensite fraction $f_M = 1 - \exp(-\beta (M_s - T))$ for $T < M_s$.
 pub fn koistinen_marburger(t_k: f64, ms_k: f64, beta: f64) -> f64 {
-    if t_k >= ms_k {
-        0.0
-    } else {
-        1.0 - (-beta.max(0.0) * (ms_k - t_k)).exp()
-    }
+    if t_k >= ms_k { 0.0 } else { 1.0 - (-beta.max(0.0) * (ms_k - t_k)).exp() }
 }
 
 /// Configuration of the moving-coil induction hardening and spray quench simulation.
@@ -379,9 +368,7 @@ impl InductionQuenchSolver {
         let (r_faces, r_centers) = self.build_radial_grid();
         let dz = self.cfg.length / nz as f64;
         let z_centers: Vec<f64> = (0..nz).map(|j| (j as f64 + 0.5) * dz).collect();
-        let vols: Vec<f64> = (0..nr)
-            .map(|i| PI * (r_faces[i + 1].powi(2) - r_faces[i].powi(2)) * dz)
-            .collect();
+        let vols: Vec<f64> = (0..nr).map(|i| PI * (r_faces[i + 1].powi(2) - r_faces[i].powi(2)) * dz).collect();
 
         let mut temp = vec![self.cfg.t_init; n_cells];
         let mut temp_peak = vec![self.cfg.t_init; n_cells];
@@ -466,9 +453,10 @@ impl InductionQuenchSolver {
             let mut h_conv_z = vec![self.cfg.h_air; nz];
             let mut t_inf_z = vec![self.cfg.t_init; nz];
             for j in 0..nz {
-                let in_trailing_quench = self.cfg.trailing_quench_offset.is_some_and(|off| {
-                    self.cfg.scan_speed > 0.0 && z_centers[j] < (z_coil - off)
-                });
+                let in_trailing_quench = self
+                    .cfg
+                    .trailing_quench_offset
+                    .is_some_and(|off| self.cfg.scan_speed > 0.0 && z_centers[j] < (z_coil - off));
                 if !heating_active || in_trailing_quench {
                     h_conv_z[j] = self.cfg.h_quench;
                     t_inf_z[j] = self.cfg.t_quench_fluid;
@@ -481,9 +469,8 @@ impl InductionQuenchSolver {
                 temp = self.solve_step_1d(&t_prev, &q_src_w, &vols, &r_faces, &r_centers, dt, h_conv_z[0], t_inf_z[0]);
             } else {
                 // 2D axisymmetric sparse linear solve via DirectSolver (faer)
-                temp = self.solve_step_2d(
-                    &t_prev, &q_src_w, &vols, &r_faces, &r_centers, dz, dt, &h_conv_z, &t_inf_z,
-                )?;
+                temp =
+                    self.solve_step_2d(&t_prev, &q_src_w, &vols, &r_faces, &r_centers, dz, dt, &h_conv_z, &t_inf_z)?;
             }
 
             // Track boundary energy loss using updated surface temperatures
@@ -607,7 +594,10 @@ impl InductionQuenchSolver {
                 // Convective + linearized radiative Robin BC at outer surface
                 let a_surf = 2.0 * PI * self.cfg.radius * dz;
                 let t_s = t_prev[i].max(1.0);
-                let h_rad = self.cfg.emissivity * SIGMA_SB * (t_s + self.cfg.t_init) * (t_s * t_s + self.cfg.t_init * self.cfg.t_init);
+                let h_rad = self.cfg.emissivity
+                    * SIGMA_SB
+                    * (t_s + self.cfg.t_init)
+                    * (t_s * t_s + self.cfg.t_init * self.cfg.t_init);
                 // Put convection implicitly and exact explicit/Picard radiation
                 let g_conv = a_surf * h_conv;
                 b[i] += g_conv + a_surf * h_rad;
@@ -656,7 +646,10 @@ impl InductionQuenchSolver {
                 } else {
                     let a_surf = 2.0 * PI * self.cfg.radius * dz;
                     let t_s = t_prev[idx].max(1.0);
-                    let h_rad = self.cfg.emissivity * SIGMA_SB * (t_s + self.cfg.t_init) * (t_s * t_s + self.cfg.t_init * self.cfg.t_init);
+                    let h_rad = self.cfg.emissivity
+                        * SIGMA_SB
+                        * (t_s + self.cfg.t_init)
+                        * (t_s * t_s + self.cfg.t_init * self.cfg.t_init);
                     let g_conv = a_surf * h_conv_z[j];
                     diag += g_conv + a_surf * h_rad;
                     r_val += g_conv * t_inf_z[j] + a_surf * h_rad * self.cfg.t_init;

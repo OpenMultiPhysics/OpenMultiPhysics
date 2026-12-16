@@ -69,15 +69,29 @@ impl Core {
             let p0 = nodes[t[0] as usize];
             // rows of A: edges from node 0; grad N_k (k = 1..3) = column k of A⁻¹
             let a = [sub3(nodes[t[1] as usize], p0), sub3(nodes[t[2] as usize], p0), sub3(nodes[t[3] as usize], p0)];
-            let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+            let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
             let scale = dot3(a[0], a[0]).max(dot3(a[1], a[1])).max(dot3(a[2], a[2])).powf(1.5);
             if det.abs() <= 1e-14 * scale {
                 return Err(format!("degenerate tetrahedron {ei}"));
             }
             let inv = [
-                [(a[1][1] * a[2][2] - a[1][2] * a[2][1]) / det, (a[0][2] * a[2][1] - a[0][1] * a[2][2]) / det, (a[0][1] * a[1][2] - a[0][2] * a[1][1]) / det],
-                [(a[1][2] * a[2][0] - a[1][0] * a[2][2]) / det, (a[0][0] * a[2][2] - a[0][2] * a[2][0]) / det, (a[0][2] * a[1][0] - a[0][0] * a[1][2]) / det],
-                [(a[1][0] * a[2][1] - a[1][1] * a[2][0]) / det, (a[0][1] * a[2][0] - a[0][0] * a[2][1]) / det, (a[0][0] * a[1][1] - a[0][1] * a[1][0]) / det],
+                [
+                    (a[1][1] * a[2][2] - a[1][2] * a[2][1]) / det,
+                    (a[0][2] * a[2][1] - a[0][1] * a[2][2]) / det,
+                    (a[0][1] * a[1][2] - a[0][2] * a[1][1]) / det,
+                ],
+                [
+                    (a[1][2] * a[2][0] - a[1][0] * a[2][2]) / det,
+                    (a[0][0] * a[2][2] - a[0][2] * a[2][0]) / det,
+                    (a[0][2] * a[1][0] - a[0][0] * a[1][2]) / det,
+                ],
+                [
+                    (a[1][0] * a[2][1] - a[1][1] * a[2][0]) / det,
+                    (a[0][1] * a[2][0] - a[0][0] * a[2][1]) / det,
+                    (a[0][0] * a[1][1] - a[0][1] * a[1][0]) / det,
+                ],
             ];
             let mut g = [[0.0; 3]; 4];
             for k in 0..3 {
@@ -106,7 +120,8 @@ impl Core {
             col.extend_from_slice(l);
             row_ptr.push(col.len());
         }
-        let find = |r: usize, c: u32| -> usize { row_ptr[r] + col[row_ptr[r]..row_ptr[r + 1]].binary_search(&c).unwrap() };
+        let find =
+            |r: usize, c: u32| -> usize { row_ptr[r] + col[row_ptr[r]..row_ptr[r + 1]].binary_search(&c).unwrap() };
         let pos: Vec<[usize; 16]> = tets
             .iter()
             .map(|t| {
@@ -168,7 +183,8 @@ impl Core {
         for i in 0..n {
             r[i] = if fixed[i] { 0.0 } else { f[i] - r[i] };
         }
-        let minv: Vec<f64> = (0..n).map(|i| if fixed[i] || k[self.diag[i]] <= 0.0 { 0.0 } else { 1.0 / k[self.diag[i]] }).collect();
+        let minv: Vec<f64> =
+            (0..n).map(|i| if fixed[i] || k[self.diag[i]] <= 0.0 { 0.0 } else { 1.0 / k[self.diag[i]] }).collect();
         let norm = |v: &[f64]| v.iter().map(|a| a * a).sum::<f64>().sqrt();
         // reference: the right-hand side of the free rows including the imposed values
         let r0 = norm(&r).max(1e-300);
@@ -246,7 +262,10 @@ impl Core {
         let opts = SolverOptions { rtol: 0.0, atol: PCG_TOL * r0, max_iter: 10 * n + 100, ..Default::default() };
         let s = cg(&a, &b, x, &amg, &opts);
         if !s.converged {
-            return Err(format!("the potential solve did not converge: {:?} after {} iterations", s.reason, s.iterations));
+            return Err(format!(
+                "the potential solve did not converge: {:?} after {} iterations",
+                s.reason, s.iterations
+            ));
         }
         Ok(s.iterations)
     }
@@ -398,7 +417,14 @@ pub struct Builder {
 
 impl Builder {
     /// `first`: global id of local node 0; `pid`: Chrono part id; `eps` [F/m], `sigma` [S/m] of the part's material.
-    pub fn new(name: &str, part: i32, first: i32, mesh: &crate::fe::Mesh, eps: f64, sigma: f64) -> Result<Builder, String> {
+    pub fn new(
+        name: &str,
+        part: i32,
+        first: i32,
+        mesh: &crate::fe::Mesh,
+        eps: f64,
+        sigma: f64,
+    ) -> Result<Builder, String> {
         let mut tets = Vec::with_capacity(mesh.elems.len());
         for e in &mesh.elems {
             if e.len() != 4 {
@@ -410,7 +436,18 @@ impl Builder {
             return Err(format!("{name}: the permittivity must be positive and the conductivity not negative"));
         }
         let ne = tets.len();
-        Ok(Builder { name: name.to_string(), part, first, nodes: mesh.nodes.clone(), tets, eps: vec![eps; ne], sigma: vec![sigma; ne], electrodes: vec![], sources: vec![], regions: vec![] })
+        Ok(Builder {
+            name: name.to_string(),
+            part,
+            first,
+            nodes: mesh.nodes.clone(),
+            tets,
+            eps: vec![eps; ne],
+            sigma: vec![sigma; ne],
+            electrodes: vec![],
+            sources: vec![],
+            regions: vec![],
+        })
     }
 
     /// Whether global node `g` belongs to the part.
@@ -442,14 +479,30 @@ impl Builder {
             let t = self.tets[e];
             let p = |k: usize| self.nodes[t[k] as usize];
             let (a, b, c) = (sub3(p(1), p(0)), sub3(p(2), p(0)), sub3(p(3), p(0)));
-            volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])).abs() / 6.0;
+            volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                .abs()
+                / 6.0;
         }
-        self.regions.push(format!("{name}: {} elements ({} m³), ε_r = {}, σ = {} S/m", elems.len(), crate::model::fmt_num(volume), crate::model::fmt_num(eps / EPS0), crate::model::fmt_num(sigma)));
+        self.regions.push(format!(
+            "{name}: {} elements ({} m³), ε_r = {}, σ = {} S/m",
+            elems.len(),
+            crate::model::fmt_num(volume),
+            crate::model::fmt_num(eps / EPS0),
+            crate::model::fmt_num(sigma)
+        ));
         Ok(volume)
     }
 
     /// Electrode on the global nodes `nodes` (a `voltage_bc` component).
-    pub fn add_electrode(&mut self, comp: u32, name: &str, nodes: &[i32], v: FnSpec, wired: bool) -> Result<(), String> {
+    pub fn add_electrode(
+        &mut self,
+        comp: u32,
+        name: &str,
+        nodes: &[i32],
+        v: FnSpec,
+        wired: bool,
+    ) -> Result<(), String> {
         let l = self.local(nodes);
         if l.is_empty() {
             return Err(format!("{name}: the electrode area contains no node of the part"));
@@ -467,7 +520,10 @@ impl Builder {
         let core_vol = |t: &[u32; 4]| -> f64 {
             let p = |k: usize| self.nodes[t[k] as usize];
             let (a, b, c) = (sub3(p(1), p(0)), sub3(p(2), p(0)), sub3(p(3), p(0)));
-            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])).abs() / 6.0
+            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                .abs()
+                / 6.0
         };
         let mut acc: std::collections::BTreeMap<u32, f64> = Default::default();
         let mut size = 0.0;
@@ -479,13 +535,25 @@ impl Builder {
                 *acc.entry(k).or_insert(0.0) += v / 4.0;
             }
         }
-        self.sources.push(Source { name: name.to_string(), shares: acc.into_iter().collect(), elems: el, size, surface: false, g: rho });
+        self.sources.push(Source {
+            name: name.to_string(),
+            shares: acc.into_iter().collect(),
+            elems: el,
+            size,
+            surface: false,
+            g: rho,
+        });
         Ok(())
     }
 
     /// Surface charge density σ_s(t) [C/m²] on boundary facets (global node ids and area vector, as
     /// `NodeSet::facets`); lumped equally on the facet nodes.
-    pub fn add_surface_charge(&mut self, name: &str, facets: &[(Vec<i32>, [f64; 3])], sigma_s: FnSpec) -> Result<(), String> {
+    pub fn add_surface_charge(
+        &mut self,
+        name: &str,
+        facets: &[(Vec<i32>, [f64; 3])],
+        sigma_s: FnSpec,
+    ) -> Result<(), String> {
         let mut acc: std::collections::BTreeMap<u32, f64> = Default::default();
         let mut size = 0.0;
         for (nodes, a) in facets {
@@ -502,7 +570,14 @@ impl Builder {
         if acc.is_empty() {
             return Err(format!("{name}: the area contains no boundary face of the part"));
         }
-        self.sources.push(Source { name: name.to_string(), shares: acc.into_iter().collect(), elems: vec![], size, surface: true, g: sigma_s });
+        self.sources.push(Source {
+            name: name.to_string(),
+            shares: acc.into_iter().collect(),
+            elems: vec![],
+            size,
+            surface: true,
+            g: sigma_s,
+        });
         Ok(())
     }
 
@@ -702,8 +777,17 @@ fn sym_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
 /// dY/ds at every point. The modes of the reduced pencil give the Foster form
 ///     Y(s) = s C_inst + G_dc + Σ_m (f_m f_mᵀ / λ_m) s / (s + λ_m).
 /// `rates`: distinct element rates σ/ε [1/s].
-#[allow(clippy::too_many_arguments)]
-pub fn reduce_port(core: &Core, k_eps: &[f64], k_sig: &[f64], fixed: &[bool], xs: &[Vec<f64>], rates: &[f64], eta: f64, dt: f64, t_end: f64) -> Result<ReducedPort, String> {
+pub fn reduce_port(
+    core: &Core,
+    k_eps: &[f64],
+    k_sig: &[f64],
+    fixed: &[bool],
+    xs: &[Vec<f64>],
+    rates: &[f64],
+    eta: f64,
+    dt: f64,
+    t_end: f64,
+) -> Result<ReducedPort, String> {
     const MAX_BASIS: usize = 160;
     let n = core.n;
     let ne = xs.len();
@@ -791,7 +875,16 @@ pub fn reduce_port(core: &Core, k_eps: &[f64], k_sig: &[f64], fixed: &[bool], xs
         }
     }
     let r = basis.len();
-    let mut out = ReducedPort { g_dc: g_inf.clone(), c_dc: vec![], g_inf, points: pts.len(), basis: r, iterations: its, capped, modes: vec![] };
+    let mut out = ReducedPort {
+        g_dc: g_inf.clone(),
+        c_dc: vec![],
+        g_inf,
+        points: pts.len(),
+        basis: r,
+        iterations: its,
+        capped,
+        modes: vec![],
+    };
     // reduced pencil (K_σ, I) and drive
     let mut a = vec![vec![0.0; r]; r];
     for j in 0..r {
@@ -877,7 +970,14 @@ pub struct Post {
 
 impl std::fmt::Debug for Post {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "electrostatics part {} ({} nodes, {} elements, {:?})", self.name, self.core.n, self.core.tets.len(), self.mode)
+        write!(
+            f,
+            "electrostatics part {} ({} nodes, {} elements, {:?})",
+            self.name,
+            self.core.n,
+            self.core.tets.len(),
+            self.mode
+        )
     }
 }
 
@@ -909,7 +1009,8 @@ impl Builder {
             log.push(format!("{name}: region {r}"));
         }
         let ne = core.tets.len();
-        let tau_e: Vec<f64> = (0..ne).map(|e| if self.sigma[e] > 0.0 { self.eps[e] / self.sigma[e] } else { f64::INFINITY }).collect();
+        let tau_e: Vec<f64> =
+            (0..ne).map(|e| if self.sigma[e] > 0.0 { self.eps[e] / self.sigma[e] } else { f64::INFINITY }).collect();
         let mut tau_n = vec![f64::INFINITY; core.n];
         for (e, t) in core.tets.iter().enumerate() {
             for k in t {
@@ -918,11 +1019,20 @@ impl Builder {
         }
         match mode {
             Mode::Electrostatic => log.push(format!("{name}: electrostatics (no conduction)")),
-            Mode::Uniform { tau } => log.push(format!("{name}: leaky dielectric, uniform relaxation time τ = ε/σ = {} s", crate::model::fmt_num(tau))),
+            Mode::Uniform { tau } => log.push(format!(
+                "{name}: leaky dielectric, uniform relaxation time τ = ε/σ = {} s",
+                crate::model::fmt_num(tau)
+            )),
             Mode::Conductive => {
-                let (lo, hi) = tau_e.iter().fold((f64::INFINITY, 0.0f64), |(a, b), t| (a.min(*t), if t.is_finite() { b.max(*t) } else { b }));
+                let (lo, hi) = tau_e
+                    .iter()
+                    .fold((f64::INFINITY, 0.0f64), |(a, b), t| (a.min(*t), if t.is_finite() { b.max(*t) } else { b }));
                 let n_cond = tau_e.iter().filter(|t| t.is_finite()).count();
-                let range = if hi > lo * (1.0 + 1e-9) { format!("{} … {} s", crate::model::fmt_num(lo), crate::model::fmt_num(hi)) } else { format!("{} s", crate::model::fmt_num(lo)) };
+                let range = if hi > lo * (1.0 + 1e-9) {
+                    format!("{} … {} s", crate::model::fmt_num(lo), crate::model::fmt_num(hi))
+                } else {
+                    format!("{} s", crate::model::fmt_num(lo))
+                };
                 log.push(format!(
                     "{name}: conductive dielectric (several materials): ε/σ of the conducting elements {range} ({n_cond} of {ne} elements conduct). \
                      These are local values: the interface (Maxwell–Wagner) charge between materials builds up with the time constants of the \
@@ -935,7 +1045,9 @@ impl Builder {
 
         // ------------------------------------------------------------ Chrono materials
         let eta = match mode {
-            Mode::Conductive => ETA_REL * tau_e.iter().filter(|t| t.is_finite()).map(|t| 1.0 / t).fold(f64::INFINITY, f64::min),
+            Mode::Conductive => {
+                ETA_REL * tau_e.iter().filter(|t| t.is_finite()).map(|t| 1.0 / t).fold(f64::INFINITY, f64::min)
+            }
             _ => 0.0,
         };
         if mode == Mode::Conductive && stat {
@@ -943,7 +1055,9 @@ impl Builder {
             // Laplace / Poisson solution between the conductors
             let coef: Vec<f64> = (0..ne).map(|e| self.sigma[e] + eta * self.eps[e]).collect();
             sim.scalar_part_materials(self.part, &coef, &self.sigma, 0).map_err(|e| format!("{name}: {e}"))?;
-            log.push(format!("{name}: static analysis = steady conduction field (free charge of the conducting regions relaxed)"));
+            log.push(format!(
+                "{name}: static analysis = steady conduction field (free charge of the conducting regions relaxed)"
+            ));
         } else if mode == Mode::Conductive {
             sim.scalar_part_materials(self.part, &self.eps, &self.sigma, 1).map_err(|e| format!("{name}: {e}"))?;
         } else {
@@ -951,7 +1065,9 @@ impl Builder {
         }
         if let (Mode::Uniform { .. }, true) = (mode, stat) {
             if !self.sources.is_empty() {
-                log.push(format!("{name}: static analysis = steady state: the free charge has relaxed (space charge omitted)"));
+                log.push(format!(
+                    "{name}: static analysis = steady state: the free charge has relaxed (space charge omitted)"
+                ));
             }
         }
 
@@ -961,7 +1077,10 @@ impl Builder {
             for n in &el.nodes {
                 if let Some(o) = owner[*n as usize] {
                     if o != k {
-                        log.push(format!("{name}: electrodes '{}' and '{}' share nodes; '{}' imposes them", self.electrodes[o].name, el.name, el.name));
+                        log.push(format!(
+                            "{name}: electrodes '{}' and '{}' share nodes; '{}' imposes them",
+                            self.electrodes[o].name, el.name, el.name
+                        ));
                     }
                 }
                 owner[*n as usize] = Some(k);
@@ -978,7 +1097,8 @@ impl Builder {
         let fixed: Vec<bool> = owner.iter().map(|o| o.is_some()).collect();
 
         // ------------------------------------------------------------ charge sources
-        let (t_end, dt) = (study.t_end.max(0.0), if study.dt > 0.0 { study.dt } else { study.t_end.max(1e-9) / 1000.0 });
+        let (t_end, dt) =
+            (study.t_end.max(0.0), if study.dt > 0.0 { study.dt } else { study.t_end.max(1e-9) / 1000.0 });
         let mut eff: Vec<Vec<(u64, Vec<[f64; 2]>)>> = vec![];
         for s in &self.sources {
             // distinct relaxation times seen by the source
@@ -995,7 +1115,11 @@ impl Builder {
             };
             taus.sort_by(|a, b| a.partial_cmp(b).unwrap());
             taus.dedup();
-            let tabs = if transient { taus.iter().map(|t| (t.to_bits(), relax_table(&s.g, *t, t_end, dt))).collect() } else { vec![] };
+            let tabs = if transient {
+                taus.iter().map(|t| (t.to_bits(), relax_table(&s.g, *t, t_end, dt))).collect()
+            } else {
+                vec![]
+            };
             eff.push(tabs);
         }
         for (si, s) in self.sources.iter().enumerate() {
@@ -1020,7 +1144,8 @@ impl Builder {
                     let shares: Vec<(u32, f64)> = if s.surface {
                         s.shares.iter().filter(|(n, _)| !tau_n[*n as usize].is_finite()).cloned().collect()
                     } else {
-                        let ins: Vec<u32> = s.elems.iter().filter(|e| !tau_e[**e as usize].is_finite()).cloned().collect();
+                        let ins: Vec<u32> =
+                            s.elems.iter().filter(|e| !tau_e[**e as usize].is_finite()).cloned().collect();
                         core.node_volumes(&ins)
                     };
                     for (n, w) in shares {
@@ -1035,7 +1160,12 @@ impl Builder {
                     }
                 }
             }
-            log.push(format!("{name}: {} '{sname}' on {} {}", if s.surface { "surface charge" } else { "space charge" }, crate::model::fmt_num(s.size), if s.surface { "m²" } else { "m³" }));
+            log.push(format!(
+                "{name}: {} '{sname}' on {} {}",
+                if s.surface { "surface charge" } else { "space charge" },
+                crate::model::fmt_num(s.size),
+                if s.surface { "m²" } else { "m³" }
+            ));
         }
 
         let mut post = Post {
@@ -1106,16 +1236,19 @@ impl Builder {
             };
             if mode == Mode::Conductive && !stat && post.electrodes.iter().any(|e| e.wired) {
                 // dynamic circuit port: the interface (Maxwell–Wagner) relaxation as R-C modes
-                let mut rates: Vec<f64> = post.tau_e.iter().filter(|t| t.is_finite() && **t > 0.0).map(|t| 1.0 / t).collect();
+                let mut rates: Vec<f64> =
+                    post.tau_e.iter().filter(|t| t.is_finite() && **t > 0.0).map(|t| 1.0 / t).collect();
                 rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 rates.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * b.abs());
-                let red = reduce_port(&post.core, &post.k_eps, &post.k_sig, &fixed, &xs, &rates, eta, dt, t_end).map_err(|e| format!("{name}: circuit port: {e}"))?;
+                let red = reduce_port(&post.core, &post.k_eps, &post.k_sig, &fixed, &xs, &rates, eta, dt, t_end)
+                    .map_err(|e| format!("{name}: circuit port: {e}"))?;
                 // deviations relative to the largest diagonal entry of the reference, or of `alt` (the DC conductance of
                 // a part without a conduction path between its electrodes is zero: relative to G_∞)
                 let dev = |a: &Vec<Vec<f64>>, b: &Vec<Vec<f64>>, alt: &Vec<Vec<f64>>| {
                     let diag = |m: &Vec<Vec<f64>>| m.iter().enumerate().map(|(k, r)| r[k].abs()).fold(0.0f64, f64::max);
                     let scale = diag(b).max(diag(alt)).max(1e-300);
-                    a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max) / scale
+                    a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max)
+                        / scale
                 };
                 let taus: Vec<f64> = red.modes.iter().map(|m| 1.0 / m.lambda).collect();
                 let n_lumped = red.modes.iter().filter(|m| m.lumped).count();
@@ -1148,11 +1281,17 @@ impl Builder {
                 post.induced.push(q);
             }
             for (k, row) in post.cap.iter().enumerate().take(8) {
-                log.push(format!("{name}: C[{}] = [{}] F", post.electrodes[k].name, row.iter().map(|v| format!("{v:.6e}")).collect::<Vec<_>>().join(", ")));
+                log.push(format!(
+                    "{name}: C[{}] = [{}] F",
+                    post.electrodes[k].name,
+                    row.iter().map(|v| format!("{v:.6e}")).collect::<Vec<_>>().join(", ")
+                ));
             }
         } else if post.electrodes.iter().any(|e| e.wired) {
             // the circuit sees the part only through its capacitance and conductance matrices
-            return Err(format!("{name}: {ne_el} electrodes: a part wired to a circuit can have at most {MAX_PORTS} electrodes (one capacitance matrix solve per electrode)"));
+            return Err(format!(
+                "{name}: {ne_el} electrodes: a part wired to a circuit can have at most {MAX_PORTS} electrodes (one capacitance matrix solve per electrode)"
+            ));
         } else {
             log.push(format!("{name}: {ne_el} electrodes: no capacitance matrix (more than {MAX_PORTS})"));
         }
@@ -1166,7 +1305,9 @@ impl Builder {
 
         // ------------------------------------------------------------ channels
         let mut ch = vec![];
-        let mut put = |comp: &str, n: &str, unit: &'static str, q: Quantity| ch.push(ChannelSpec { comp: comp.to_string(), name: n.to_string(), unit, q });
+        let mut put = |comp: &str, n: &str, unit: &'static str, q: Quantity| {
+            ch.push(ChannelSpec { comp: comp.to_string(), name: n.to_string(), unit, q })
+        };
         let conducts = mode != Mode::Electrostatic;
         put(&name, "stored energy W", "J", Quantity::Energy);
         put(&name, "electric field |E| max", "V/m", Quantity::EMax);
@@ -1228,8 +1369,12 @@ impl Post {
     /// Unit-potential solves of every electrode with the operator `k_solve`; entry (k, j) of matrix r is the residual
     /// charge of electrode k with operator `k_res[r]` for electrode j at 1 V, the others at 0 V.
     /// Also returns the unit solutions.
-    #[allow(clippy::type_complexity)]
-    fn unit_solves(&self, fixed: &[bool], k_solve: &[f64], k_res: &[&[f64]]) -> Result<(Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>, usize), String> {
+    fn unit_solves(
+        &self,
+        fixed: &[bool],
+        k_solve: &[f64],
+        k_res: &[&[f64]],
+    ) -> Result<(Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>, usize), String> {
         let ne = self.electrodes.len();
         let zero = vec![0.0; self.core.n];
         let mut m = vec![vec![vec![0.0; ne]; ne]; k_res.len()];
@@ -1319,7 +1464,9 @@ impl Post {
     /// the consistent initial field of a transient run. Wired electrode k is at `wired[k]` (0 V where not given).
     pub fn static_field(&self, t: f64, wired: &[f64]) -> Result<Vec<f64>, String> {
         let fixed: Vec<bool> = self.owner.iter().map(|o| o.is_some()).collect();
-        let pot = |k: usize| if self.electrodes[k].wired { wired.get(k).copied().unwrap_or(0.0) } else { self.electrodes[k].v.eval(t) };
+        let pot = |k: usize| {
+            if self.electrodes[k].wired { wired.get(k).copied().unwrap_or(0.0) } else { self.electrodes[k].v.eval(t) }
+        };
         let mut x: Vec<f64> = self.owner.iter().map(|o| o.map(pot).unwrap_or(0.0)).collect();
         let f = self.free_charge(t);
         self.core.solve(&self.k_eps, &fixed, &f, &mut x)?;
@@ -1347,7 +1494,9 @@ impl Post {
         let qt = self.residual_charges(&self.k_eps, &v, &zero);
         fr.cond = self.residual_charges(&self.k_sig, &v, &zero);
         fr.cur = match prev {
-            Some((tp, qp)) if t > *tp => qt.iter().zip(qp).zip(&fr.cond).map(|((a, b), c)| (a - b) / (t - tp) + c).collect(),
+            Some((tp, qp)) if t > *tp => {
+                qt.iter().zip(qp).zip(&fr.cond).map(|((a, b), c)| (a - b) / (t - tp) + c).collect()
+            }
             _ => fr.cond.clone(),
         };
         let ne = self.electrodes.len();
@@ -1438,9 +1587,28 @@ impl Post {
     fn source_charge(&self, s: usize, t: f64) -> f64 {
         let src = &self.sources[s];
         if src.surface {
-            src.shares.iter().map(|(n, w)| w * self.weight(s, if self.mode == Mode::Conductive { self.tau_n[*n as usize] } else { self.uniform_tau() }, t)).sum()
+            src.shares
+                .iter()
+                .map(|(n, w)| {
+                    w * self.weight(
+                        s,
+                        if self.mode == Mode::Conductive { self.tau_n[*n as usize] } else { self.uniform_tau() },
+                        t,
+                    )
+                })
+                .sum()
         } else {
-            src.elems.iter().map(|e| self.core.vol[*e as usize] * self.weight(s, if self.mode == Mode::Conductive { self.tau_e[*e as usize] } else { self.uniform_tau() }, t)).sum()
+            src.elems
+                .iter()
+                .map(|e| {
+                    self.core.vol[*e as usize]
+                        * self.weight(
+                            s,
+                            if self.mode == Mode::Conductive { self.tau_e[*e as usize] } else { self.uniform_tau() },
+                            t,
+                        )
+                })
+                .sum()
         }
     }
 
@@ -1468,7 +1636,9 @@ impl Post {
                 }
                 let add: Vec<[f64; 2]> = rate.iter().map(|p| [p[0], qk * p[1]]).collect();
                 induced[k] = Some(match induced[k].take() {
-                    Some(FnSpec::Table { pts }) => FnSpec::Table { pts: pts.iter().zip(&add).map(|(a, b)| [a[0], a[1] + b[1]]).collect() },
+                    Some(FnSpec::Table { pts }) => {
+                        FnSpec::Table { pts: pts.iter().zip(&add).map(|(a, b)| [a[0], a[1] + b[1]]).collect() }
+                    }
                     _ => FnSpec::Table { pts: add },
                 });
             }
@@ -1546,7 +1716,13 @@ mod tests {
     use super::*;
 
     /// Six Kuhn tetrahedra per cell of a structured grid; `map` places the logical node (i, j, k).
-    fn kuhn(nx: usize, ny: usize, nz: usize, wrap_y: bool, map: impl Fn(usize, usize, usize) -> [f64; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 4]>) {
+    fn kuhn(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        wrap_y: bool,
+        map: impl Fn(usize, usize, usize) -> [f64; 3],
+    ) -> (Vec<[f64; 3]>, Vec<[u32; 4]>) {
         let nyn = if wrap_y { ny } else { ny + 1 };
         let id = |i: usize, j: usize, k: usize| ((i * nyn + (j % nyn)) * (nz + 1) + k) as u32;
         let mut nodes = vec![];
@@ -1578,7 +1754,14 @@ mod tests {
     }
 
     /// Solve with electrodes given as node sets and potentials; returns (core, K_ε, V, charges).
-    fn solve(nodes: &[[f64; 3]], tets: &[[u32; 4]], eps: f64, sets: &[Vec<usize>], v: &[f64], rho: f64) -> (Core, Vec<f64>, Vec<f64>, Vec<f64>) {
+    fn solve(
+        nodes: &[[f64; 3]],
+        tets: &[[u32; 4]],
+        eps: f64,
+        sets: &[Vec<usize>],
+        v: &[f64],
+        rho: f64,
+    ) -> (Core, Vec<f64>, Vec<f64>, Vec<f64>) {
         let core = Core::new(nodes, tets).unwrap();
         let k = core.matrix(&vec![eps; tets.len()]);
         let mut fixed = vec![false; core.n];
@@ -1602,7 +1785,8 @@ mod tests {
     #[test]
     fn parallel_plate_is_exact() {
         let (d, a, v0, eps) = (0.01, 0.04, 100.0, 4.0 * EPS0);
-        let (nodes, tets) = kuhn(4, 4, 4, false, |i, j, k| [d * i as f64 / 4.0, a * j as f64 / 4.0, a * k as f64 / 4.0]);
+        let (nodes, tets) =
+            kuhn(4, 4, 4, false, |i, j, k| [d * i as f64 / 4.0, a * j as f64 / 4.0, a * k as f64 / 4.0]);
         let s0: Vec<usize> = (0..nodes.len()).filter(|i| nodes[*i][0] == 0.0).collect();
         let s1: Vec<usize> = (0..nodes.len()).filter(|i| (nodes[*i][0] - d).abs() < 1e-12).collect();
         let (core, k, x, q) = solve(&nodes, &tets, eps, &[s0, s1], &[v0, 0.0], 0.0);
@@ -1645,7 +1829,8 @@ mod tests {
     fn space_charge_slab_conserves_charge() {
         let (d, a, v0, eps, rho) = (0.01, 0.004, 50.0, 3.0 * EPS0, 1e-4);
         let n = 8;
-        let (nodes, tets) = kuhn(n, 2, 2, false, |i, j, k| [d * i as f64 / n as f64, a * j as f64 / 2.0, a * k as f64 / 2.0]);
+        let (nodes, tets) =
+            kuhn(n, 2, 2, false, |i, j, k| [d * i as f64 / n as f64, a * j as f64 / 2.0, a * k as f64 / 2.0]);
         let s0: Vec<usize> = (0..nodes.len()).filter(|i| nodes[*i][0] == 0.0).collect();
         let s1: Vec<usize> = (0..nodes.len()).filter(|i| (nodes[*i][0] - d).abs() < 1e-12).collect();
         let (_, _, x, q) = solve(&nodes, &tets, eps, &[s0, s1], &[v0, 0.0], rho);
@@ -1663,7 +1848,13 @@ mod tests {
         let (tau, tr) = (0.5, 2.0);
         let g = FnSpec::Table { pts: vec![[0.0, 0.0], [tr, 1.0], [5.0, 1.0]] };
         let tab = relax_table(&g, tau, 5.0, 0.01);
-        let exact = |t: f64| if t <= tr { (tau / tr) * (1.0 - (-t / tau).exp()) } else { (tau / tr) * (1.0 - (-tr / tau).exp()) * (-(t - tr) / tau).exp() };
+        let exact = |t: f64| {
+            if t <= tr {
+                (tau / tr) * (1.0 - (-t / tau).exp())
+            } else {
+                (tau / tr) * (1.0 - (-tr / tau).exp()) * (-(t - tr) / tau).exp()
+            }
+        };
         for t in [0.5, 1.0, 2.0, 3.0, 4.5] {
             assert!((table_eval(&tab, t) - exact(t)).abs() < 1e-6, "t = {t}");
         }
@@ -1788,10 +1979,14 @@ mod tests {
         let n = 8;
         let (nodes, tets) = kuhn(n, 1, 1, false, |i, j, k| [d * i as f64 / n as f64, a * j as f64, a * k as f64]);
         let core = Core::new(&nodes, &tets).unwrap();
-        let right: Vec<bool> = tets.iter().map(|t| t.iter().map(|k| nodes[*k as usize][0]).sum::<f64>() / 4.0 > 0.5 * d).collect();
+        let right: Vec<bool> =
+            tets.iter().map(|t| t.iter().map(|k| nodes[*k as usize][0]).sum::<f64>() / 4.0 > 0.5 * d).collect();
         let ke = core.matrix(&right.iter().map(|r| if *r { e2 } else { e1 }).collect::<Vec<_>>());
         let ks = core.matrix(&right.iter().map(|r| if *r { s2 } else { 0.0 }).collect::<Vec<_>>());
-        let sets: Vec<Vec<usize>> = vec![(0..core.n).filter(|i| nodes[*i][0] == 0.0).collect(), (0..core.n).filter(|i| (nodes[*i][0] - d).abs() < 1e-12).collect()];
+        let sets: Vec<Vec<usize>> = vec![
+            (0..core.n).filter(|i| nodes[*i][0] == 0.0).collect(),
+            (0..core.n).filter(|i| (nodes[*i][0] - d).abs() < 1e-12).collect(),
+        ];
         let mut fixed = vec![false; core.n];
         for i in sets.iter().flatten() {
             fixed[*i] = true;
@@ -1818,9 +2013,21 @@ mod tests {
         let c_inst = area / (0.5 * d / e1 + 0.5 * d / e2);
         let c_dc = e1 * area / (0.5 * d);
         let c_mode = m.f[0] * m.f[0] / (m.lambda * m.lambda);
-        assert!(((red.c_dc[0][0]) - c_dc).abs() < 1e-6 * c_dc, "relaxed C {} F, expected ε1 A/d1 = {c_dc} F", red.c_dc[0][0]);
-        assert!(((red.c_dc[0][0] - c_mode) - c_inst).abs() < 1e-6 * c_dc, "instantaneous C {} F, expected {c_inst} F", red.c_dc[0][0] - c_mode);
-        assert!(red.g_dc[0][0].abs() < 1e-9 * red.g_inf[0][0], "DC conductance {} S through an insulating layer", red.g_dc[0][0]);
+        assert!(
+            ((red.c_dc[0][0]) - c_dc).abs() < 1e-6 * c_dc,
+            "relaxed C {} F, expected ε1 A/d1 = {c_dc} F",
+            red.c_dc[0][0]
+        );
+        assert!(
+            ((red.c_dc[0][0] - c_mode) - c_inst).abs() < 1e-6 * c_dc,
+            "instantaneous C {} F, expected {c_inst} F",
+            red.c_dc[0][0] - c_mode
+        );
+        assert!(
+            red.g_dc[0][0].abs() < 1e-9 * red.g_inf[0][0],
+            "DC conductance {} S through an insulating layer",
+            red.g_dc[0][0]
+        );
         assert!(!m.lumped);
     }
 }

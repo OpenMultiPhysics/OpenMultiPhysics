@@ -101,7 +101,9 @@ impl Heat {
         }
         if self.beta > 0.0 {
             const K0: f64 = 273.15;
-            return (self.beta * (1.0 / (self.t + K0).max(1.0) - 1.0 / (self.t_ref + K0).max(1.0))).exp().clamp(1e-4, 1e4);
+            return (self.beta * (1.0 / (self.t + K0).max(1.0) - 1.0 / (self.t_ref + K0).max(1.0)))
+                .exp()
+                .clamp(1e-4, 1e4);
         }
         (1.0 + self.tc * (self.t - self.t_ref)).max(0.05)
     }

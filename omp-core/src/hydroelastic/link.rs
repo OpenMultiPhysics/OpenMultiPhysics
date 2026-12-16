@@ -3,13 +3,9 @@
 //! 6-DOF Chrono `body_load` accumulators, evaluates surface-patch pressure quadrature before
 //! every Chrono substep, and publishes result channels via [`Probe::Vt`].
 
-use super::contact::{
-    BodyKin, HydroContactEval, HydroContactParams, eval_hydroelastic_pair_ex,
-};
-use super::sdf::{
-    HydroSdf, SparseVoxelSdf, SurfaceQuadMesh, add3, norm3, qconj, qrot, sub3, unit3,
-};
-use super::{CHANNELS, HYDROELASTIC, is_ground_name};
+use super::contact::{BodyKin, HydroContactEval, HydroContactParams, eval_hydroelastic_pair_ex};
+use super::sdf::{HydroSdf, SparseVoxelSdf, SurfaceQuadMesh, add3, norm3, qconj, qrot, sub3, unit3};
+use super::{CHANNELS, HYDROELASTIC, HydroelasticContactParams, is_ground_name};
 use crate::assemble::{Anchor, Ctx, P, Probe, Target, Visual};
 use crate::chrono::Sim;
 use crate::model::Project;
@@ -106,11 +102,7 @@ fn resolve_body_name(
 }
 
 /// Registers a shared local-frame 6-DOF `body_load` set on Chrono body `bid` if not already registered.
-fn ensure_body_loads(
-    cx: &mut Ctx,
-    body_loads: &mut HashMap<i32, [i32; 6]>,
-    bid: i32,
-) -> Result<(), String> {
+fn ensure_body_loads(cx: &mut Ctx, body_loads: &mut HashMap<i32, [i32; 6]>, bid: i32) -> Result<(), String> {
     if bid < 0 || body_loads.contains_key(&bid) {
         return Ok(());
     }
@@ -177,21 +169,11 @@ fn sdf_from_geom(
     samples: usize,
 ) -> Result<HydroSdf, String> {
     if body_id < 0 {
-        return Ok(HydroSdf::Plane {
-            normal: [0.0, 0.0, 1.0],
-            offset: 0.0,
-        });
+        return Ok(HydroSdf::Plane { normal: [0.0, 0.0, 1.0], offset: 0.0 });
     }
 
     for v in &cx.visuals {
-        if let Visual::Body {
-            id,
-            shape,
-            dims,
-            offset,
-            surf,
-            ..
-        } = v
+        if let Visual::Body { id, shape, dims, offset, surf, .. } = v
             && *id == body_id
         {
             let base_sdf = match *shape {
@@ -202,41 +184,25 @@ fn sdf_from_geom(
                         (0.5 * dims[2].abs()).max(1e-6),
                     ],
                 },
-                1 => HydroSdf::Sphere {
-                    r: dims[0].abs().max(1e-6),
-                },
+                1 => HydroSdf::Sphere { r: dims[0].abs().max(1e-6) },
                 2 => {
-                    let cyl = HydroSdf::Cylinder {
-                        r: dims[0].abs().max(1e-6),
-                        half_h: (0.5 * dims[1].abs()).max(1e-6),
-                    };
+                    let cyl =
+                        HydroSdf::Cylinder { r: dims[0].abs().max(1e-6), half_h: (0.5 * dims[1].abs()).max(1e-6) };
                     let ax = dims[2].round() as i32;
                     if ax == 0 {
                         // Rotate local Z onto X (+90 deg about Y)
                         let s = std::f64::consts::FRAC_1_SQRT_2;
-                        HydroSdf::Transformed {
-                            inner: Arc::new(cyl),
-                            pos: [0.0; 3],
-                            quat: [s, 0.0, s, 0.0],
-                        }
+                        HydroSdf::Transformed { inner: Arc::new(cyl), pos: [0.0; 3], quat: [s, 0.0, s, 0.0] }
                     } else if ax == 1 {
                         // Rotate local Z onto Y (-90 deg about X)
                         let s = std::f64::consts::FRAC_1_SQRT_2;
-                        HydroSdf::Transformed {
-                            inner: Arc::new(cyl),
-                            pos: [0.0; 3],
-                            quat: [s, -s, 0.0, 0.0],
-                        }
+                        HydroSdf::Transformed { inner: Arc::new(cyl), pos: [0.0; 3], quat: [s, -s, 0.0, 0.0] }
                     } else {
                         cyl
                     }
                 }
                 3 => {
-                    let semi = [
-                        dims[0].abs().max(1e-6),
-                        dims[1].abs().max(1e-6),
-                        dims[2].abs().max(1e-6),
-                    ];
+                    let semi = [dims[0].abs().max(1e-6), dims[1].abs().max(1e-6), dims[2].abs().max(1e-6)];
                     let (ev, et) = tessellate_ellipsoid(semi, samples.max(16), (samples / 2).max(10));
                     let res = (samples * 2).clamp(20, 48);
                     let vg = SparseVoxelSdf::from_tri_mesh(&ev, &et, res, None)?;
@@ -244,11 +210,7 @@ fn sdf_from_geom(
                 }
                 4 | 9 => {
                     let ts = surf.as_ref().ok_or_else(|| {
-                        format!(
-                            "body '{}' has shape={} (TriSurf) with no surface mesh",
-                            body_name.trim(),
-                            shape
-                        )
+                        format!("body '{}' has shape={} (TriSurf) with no surface mesh", body_name.trim(), shape)
                     })?;
                     let res = (samples * 2).clamp(20, 48);
                     let vg = SparseVoxelSdf::from_tri_surf(ts, res, None)?;
@@ -286,19 +248,12 @@ fn sdf_from_geom(
                 _ => None,
             })
             .unwrap_or(0.0);
-        return Ok(HydroSdf::Plane {
-            normal: [0.0, 0.0, 1.0],
-            offset: floor_h - s[2],
-        });
+        return Ok(HydroSdf::Plane { normal: [0.0, 0.0, 1.0], offset: floor_h - s[2] });
     }
 
-    Err(format!(
-        "could not infer geometry for '{}' with shape='FromGeom'; select an explicit shape",
-        body_name.trim()
-    ))
+    Err(format!("could not infer geometry for '{}' with shape='FromGeom'; select an explicit shape", body_name.trim()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_shape(
     cx: &mut Ctx,
     project: &Project,
@@ -327,51 +282,29 @@ fn resolve_shape(
             if dims[0] <= 0.0 || dims[1] <= 0.0 {
                 return Err("Cylinder radius dims[0] and half-height dims[1] must be > 0 m".into());
             }
-            Ok(HydroSdf::Cylinder {
-                r: dims[0],
-                half_h: dims[1],
-            })
+            Ok(HydroSdf::Cylinder { r: dims[0], half_h: dims[1] })
         }
         "Capsule" => {
             if dims[0] <= 0.0 || dims[1] < 0.0 {
                 return Err("Capsule radius dims[0] must be > 0 m and half-height dims[1] >= 0 m".into());
             }
-            Ok(HydroSdf::Capsule {
-                r: dims[0],
-                half_h: dims[1],
-            })
+            Ok(HydroSdf::Capsule { r: dims[0], half_h: dims[1] })
         }
         "Plane" => {
-            let n = if norm3(dims) > 1e-12 {
-                unit3(dims)
-            } else {
-                [0.0, 0.0, 1.0]
-            };
-            Ok(HydroSdf::Plane {
-                normal: n,
-                offset: plane_offset,
-            })
+            let n = if norm3(dims) > 1e-12 { unit3(dims) } else { [0.0, 0.0, 1.0] };
+            Ok(HydroSdf::Plane { normal: n, offset: plane_offset })
         }
         "ThreadedBolt" | "ThreadedNut" => {
             let major_r = dims[0];
             let minor_r = dims[1];
             let length = dims[2];
             if major_r <= 0.0 || minor_r <= 0.0 || major_r <= minor_r {
-                return Err(
-                    "Threaded screw dims=[major_r, minor_r, length] requires major_r > minor_r > 0 m"
-                        .into(),
-                );
+                return Err("Threaded screw dims=[major_r, minor_r, length] requires major_r > minor_r > 0 m".into());
             }
             if length <= 0.0 || pitch <= 0.0 {
                 return Err("Threaded screw length dims[2] and pitch must be > 0 m".into());
             }
-            Ok(HydroSdf::ThreadedScrew {
-                major_r,
-                minor_r,
-                pitch,
-                length,
-                is_internal: shape == "ThreadedNut",
-            })
+            Ok(HydroSdf::ThreadedScrew { major_r, minor_r, pitch, length, is_internal: shape == "ThreadedNut" })
         }
         "FromGeom" => sdf_from_geom(cx, project, body_name, body_id, samples),
         other => Err(format!("unknown hydroelastic shape '{other}'")),
@@ -380,8 +313,8 @@ fn resolve_shape(
 
 /// Reduced inertia $(1/m_a + 1/m_b)^{-1}$ for two series bodies (handles `f64::INFINITY` cleanly).
 fn reduced_inertia(a: f64, b: f64) -> f64 {
-    let inv = (if a.is_finite() && a > 0.0 { 1.0 / a } else { 0.0 })
-        + (if b.is_finite() && b > 0.0 { 1.0 / b } else { 0.0 });
+    let inv =
+        (if a.is_finite() && a > 0.0 { 1.0 / a } else { 0.0 }) + (if b.is_finite() && b > 0.0 { 1.0 / b } else { 0.0 });
     if inv > 0.0 { 1.0 / inv } else { f64::INFINITY }
 }
 
@@ -397,9 +330,7 @@ fn body_mass_props(
         return (f64::INFINITY, [f64::INFINITY; 3]);
     }
     let comp = project.components.iter().find(|c| {
-        targets
-            .iter()
-            .any(|((cid, _), t)| *cid == c.id && matches!(t, Target::Body(id) if *id == bid))
+        targets.iter().any(|((cid, _), t)| *cid == c.id && matches!(t, Target::Body(id) if *id == bid))
             || cx
                 .visuals
                 .iter()
@@ -538,9 +469,7 @@ fn peel_transform(mut sdf: &HydroSdf) -> &HydroSdf {
 
 fn shape_char_area(sdf: &HydroSdf) -> f64 {
     match peel_transform(sdf) {
-        HydroSdf::Box { half } => {
-            4.0 * (half[0] * half[1]).max(half[1] * half[2]).max(half[2] * half[0])
-        }
+        HydroSdf::Box { half } => 4.0 * (half[0] * half[1]).max(half[1] * half[2]).max(half[2] * half[0]),
         HydroSdf::Sphere { r } => 0.25 * PI * r * r,
         HydroSdf::Cylinder { r, half_h } => (PI * r * r).max(2.0 * r * half_h),
         HydroSdf::Capsule { r, half_h } => 0.5 * (PI * r * r).max(2.0 * r * half_h),
@@ -556,20 +485,8 @@ fn shape_char_area(sdf: &HydroSdf) -> f64 {
 
 fn pair_char_area(sdf_a: &HydroSdf, sdf_b: &HydroSdf) -> f64 {
     if let (
-        HydroSdf::ThreadedScrew {
-            major_r: ma,
-            minor_r: na,
-            pitch: pa,
-            length: la,
-            is_internal: ia,
-        },
-        HydroSdf::ThreadedScrew {
-            major_r: mb,
-            minor_r: nb,
-            pitch: pb,
-            length: lb,
-            is_internal: ib,
-        },
+        HydroSdf::ThreadedScrew { major_r: ma, minor_r: na, pitch: pa, length: la, is_internal: ia },
+        HydroSdf::ThreadedScrew { major_r: mb, minor_r: nb, pitch: pb, length: lb, is_internal: ib },
     ) = (peel_transform(sdf_a), peel_transform(sdf_b))
         && *ia != *ib
     {
@@ -591,11 +508,7 @@ pub(crate) fn build(
     case: usize,
     targets: &HashMap<(u32, String), Target>,
 ) -> Result<Option<HydroelasticRt>, String> {
-    let comps: Vec<&crate::model::Component> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == HYDROELASTIC)
-        .collect();
+    let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| c.kind == HYDROELASTIC).collect();
     if comps.is_empty() {
         return Ok(None);
     }
@@ -608,25 +521,17 @@ pub(crate) fn build(
     let mut dt_lim = f64::INFINITY;
 
     for c in &comps {
-        let p = P {
-            comp: c,
-            project,
-            case,
-        };
+        let p = P { comp: c, project, case };
         let ctx = |e: String| {
-            if e.starts_with(&c.name) {
-                e
-            } else {
-                format!("{}: {e}", c.name)
-            }
+            if e.starts_with(&c.name) { e } else { format!("{}: {e}", c.name) }
         };
 
-        let name_a = p.text("body_a");
-        let name_b = p.text("body_b");
-        let body_a = resolve_body_name(cx, project, targets, &name_a)
-            .map_err(|e| ctx(format!("body_a: {e}")))?;
-        let body_b = resolve_body_name(cx, project, targets, &name_b)
-            .map_err(|e| ctx(format!("body_b: {e}")))?;
+        let hp = HydroelasticContactParams::try_read(&p).map_err(ctx)?;
+
+        let name_a = hp.body_a;
+        let name_b = hp.body_b;
+        let body_a = resolve_body_name(cx, project, targets, &name_a).map_err(|e| ctx(format!("body_a: {e}")))?;
+        let body_b = resolve_body_name(cx, project, targets, &name_b).map_err(|e| ctx(format!("body_b: {e}")))?;
 
         if body_a == body_b && body_a >= 0 {
             return Err(ctx("body_a and body_b cannot be the same rigid body".into()));
@@ -641,57 +546,37 @@ pub(crate) fn build(
             ensure_body_loads(cx, &mut body_loads, body_b).map_err(ctx)?;
         }
 
-        let shape_a = p.choice("shape_a");
-        let shape_b = p.choice("shape_b");
-        let dims_a = p.vec3("dims_a").map_err(ctx)?;
-        let dims_b = p.vec3("dims_b").map_err(ctx)?;
-        let plane_off_a = p.num("plane_offset_a").unwrap_or(0.0);
-        let plane_off_b = p.num("plane_offset_b").unwrap_or(0.0);
-        let pitch = p.num("pitch").map_err(ctx)?;
-        let samples = p.int("samples").map_err(ctx)?.clamp(4, 128) as usize;
+        let shape_a = hp.shape_a;
+        let shape_b = hp.shape_b;
+        let dims_a = hp.dims_a;
+        let dims_b = hp.dims_b;
+        let plane_off_a = hp.plane_offset_a;
+        let plane_off_b = hp.plane_offset_b;
+        let pitch = hp.pitch;
+        let samples = hp.samples.clamp(4, 128) as usize;
 
-        let sdf_a = resolve_shape(
-            cx,
-            project,
-            &name_a,
-            body_a,
-            &shape_a,
-            dims_a,
-            plane_off_a,
-            pitch,
-            samples,
-        )
-        .map_err(|e| ctx(format!("shape_a: {e}")))?;
-        let sdf_b = resolve_shape(
-            cx,
-            project,
-            &name_b,
-            body_b,
-            &shape_b,
-            dims_b,
-            plane_off_b,
-            pitch,
-            samples,
-        )
-        .map_err(|e| ctx(format!("shape_b: {e}")))?;
+        let sdf_a = resolve_shape(cx, project, &name_a, body_a, &shape_a, dims_a, plane_off_a, pitch, samples)
+            .map_err(|e| ctx(format!("shape_a: {e}")))?;
+        let sdf_b = resolve_shape(cx, project, &name_b, body_b, &shape_b, dims_b, plane_off_b, pitch, samples)
+            .map_err(|e| ctx(format!("shape_b: {e}")))?;
 
         let mesh_a = sdf_a.build_surface_mesh(samples);
         let mesh_b = sdf_b.build_surface_mesh(samples);
 
-        let hydro_modulus = p.num("hydro_modulus").map_err(ctx)?;
+        let hydro_modulus = hp.hydro_modulus;
         if !hydro_modulus.is_finite() || hydro_modulus <= 0.0 {
             return Err(ctx("hydro_modulus must be > 0 Pa".into()));
         }
-        let d_ref = p.num("d_ref").unwrap_or(0.0);
-        let dissipation = p.num("dissipation").map_err(ctx)?;
+        let d_ref = hp.d_ref;
+        let dissipation = hp.dissipation;
         if !dissipation.is_finite() || dissipation < 0.0 {
             return Err(ctx("dissipation must be >= 0 s/m".into()));
         }
-        let friction = p.num("friction").map_err(ctx)?;
+        let friction = hp.friction;
         if !friction.is_finite() || friction < 0.0 {
             return Err(ctx("friction must be >= 0".into()));
         }
-        let v_eps = p.num("v_eps").map_err(ctx)?;
+        let v_eps = hp.v_eps;
         if !v_eps.is_finite() || v_eps <= 0.0 {
             return Err(ctx("v_eps must be > 0 m/s".into()));
         }
@@ -746,14 +631,7 @@ pub(crate) fn build(
             sdf_b,
             mesh_a,
             mesh_b,
-            HydroContactParams {
-                hydro_modulus,
-                d_ref,
-                dissipation,
-                friction,
-                v_eps,
-                max_adapt: 2,
-            },
+            HydroContactParams { hydro_modulus, d_ref, dissipation, friction, v_eps, max_adapt: 2 },
             samples,
             base,
         ));
@@ -761,26 +639,22 @@ pub(crate) fn build(
 
     let body_ids: Vec<i32> = body_set.into_iter().collect();
     let idx_map: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-    let body_loads_dense: Vec<[i32; 6]> = body_ids
-        .iter()
-        .map(|bid| body_loads.get(bid).copied().unwrap_or([-1; 6]))
-        .collect();
+    let body_loads_dense: Vec<[i32; 6]> =
+        body_ids.iter().map(|bid| body_loads.get(bid).copied().unwrap_or([-1; 6])).collect();
     let pairs: Vec<PairItem> = pair_specs
         .into_iter()
-        .map(
-            |(name, body_a, body_b, sdf_a, sdf_b, mesh_a, mesh_b, params, samples, base)| PairItem {
-                name,
-                idx_a: if body_a >= 0 { idx_map.get(&body_a).copied() } else { None },
-                idx_b: if body_b >= 0 { idx_map.get(&body_b).copied() } else { None },
-                sdf_a,
-                sdf_b,
-                mesh_a,
-                mesh_b,
-                params,
-                samples,
-                base,
-            },
-        )
+        .map(|(name, body_a, body_b, sdf_a, sdf_b, mesh_a, mesh_b, params, samples, base)| PairItem {
+            name,
+            idx_a: if body_a >= 0 { idx_map.get(&body_a).copied() } else { None },
+            idx_b: if body_b >= 0 { idx_map.get(&body_b).copied() } else { None },
+            sdf_a,
+            sdf_b,
+            mesh_a,
+            mesh_b,
+            params,
+            samples,
+            base,
+        })
         .collect();
 
     let buf = Arc::new(Mutex::new(out.clone()));
@@ -790,11 +664,7 @@ pub(crate) fn build(
         }
     }
 
-    cx.log.push(format!(
-        "hydroelastic: {} contact pair(s), {} coupled body(ies)",
-        pairs.len(),
-        body_loads_dense.len()
-    ));
+    cx.log.push(format!("hydroelastic: {} contact pair(s), {} coupled body(ies)", pairs.len(), body_loads_dense.len()));
 
     let n_bodies = body_ids.len();
     let last_evals = vec![HydroContactEval::default(); pairs.len()];
@@ -849,14 +719,7 @@ impl HydroelasticRt {
                 let cp = ev.pressure_centroid;
                 let fa = ev.force_a;
                 if cp.iter().all(|v| v.is_finite()) && fa.iter().all(|v| v.is_finite()) {
-                    dots.push([
-                        cp[0] as f32,
-                        cp[1] as f32,
-                        cp[2] as f32,
-                        fa[0] as f32,
-                        fa[1] as f32,
-                        fa[2] as f32,
-                    ]);
+                    dots.push([cp[0] as f32, cp[1] as f32, cp[2] as f32, fa[0] as f32, fa[1] as f32, fa[2] as f32]);
                 }
             }
         }
@@ -889,9 +752,11 @@ impl HydroelasticRt {
         let cache_hit = self.cache_valid
             && t == self.cache_time
             && self.scratch_kins.len() == self.kins.len()
-            && self.scratch_kins.iter().zip(&self.kins).all(|(a, b)| {
-                a.pos == b.pos && a.quat == b.quat && a.vel == b.vel && a.angvel == b.angvel
-            });
+            && self
+                .scratch_kins
+                .iter()
+                .zip(&self.kins)
+                .all(|(a, b)| a.pos == b.pos && a.quat == b.quat && a.vel == b.vel && a.angvel == b.angvel);
 
         if cache_hit {
             if !push_loads || self.cache_loads_pushed {
@@ -918,12 +783,9 @@ impl HydroelasticRt {
 
             if self.pairs.len() > 1 {
                 let parallel_tris = self.pairs.len() < rayon::current_num_threads();
-                self.pairs
-                    .par_iter()
-                    .zip(self.last_evals.par_iter_mut())
-                    .for_each(|(pair, out_ev)| {
-                        *out_ev = eval_one(pair, parallel_tris);
-                    });
+                self.pairs.par_iter().zip(self.last_evals.par_iter_mut()).for_each(|(pair, out_ev)| {
+                    *out_ev = eval_one(pair, parallel_tris);
+                });
             } else if let Some((pair, out_ev)) = self.pairs.first().zip(self.last_evals.first_mut()) {
                 *out_ev = eval_one(pair, true);
             }
@@ -975,10 +837,7 @@ impl HydroelasticRt {
                 let t_loc = qrot(q_inv, t_w);
                 for k in 0..3 {
                     sim.function_set_const(fns[k], if f_loc[k].is_finite() { f_loc[k] } else { 0.0 });
-                    sim.function_set_const(
-                        fns[3 + k],
-                        if t_loc[k].is_finite() { t_loc[k] } else { 0.0 },
-                    );
+                    sim.function_set_const(fns[3 + k], if t_loc[k].is_finite() { t_loc[k] } else { 0.0 });
                 }
             }
             self.cache_loads_pushed = true;

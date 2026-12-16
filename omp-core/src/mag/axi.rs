@@ -11,14 +11,13 @@
 //! avoids $1/0$; on-axis $B_z(0, z)$ uses L'Hôpital's rule $\partial^2 u/\partial r^2|_{r=0}$ on `Tri6`
 //! and quadratic-patch / non-axis extrapolation on `Tri3`.
 
+use super::NU0;
 use super::fem2d::{
-    DofMap, HarmonicExcitation, TransientExcitation, TriElemGeom, build_tri_elem_geoms,
-    edge1d_quad3, eval_tri_gp, mix_u64, shape_edge2, shape_edge3, tri3_quad, tri6_quad,
-    validate_tri_mesh,
+    DofMap, HarmonicExcitation, TransientExcitation, TriElemGeom, build_tri_elem_geoms, edge1d_quad3, eval_tri_gp,
+    mix_u64, shape_edge2, shape_edge3, tri3_quad, tri6_quad, validate_tri_mesh,
 };
 use super::linalg::{SparseComplexCache, SparseRealCache};
 use super::materials::MagMaterial;
-use super::NU0;
 use crate::circuit::engine::Coef;
 use crate::fe::Mesh;
 use faer::Mat;
@@ -40,13 +39,7 @@ pub struct RegionPropAxi {
 
 impl Default for RegionPropAxi {
     fn default() -> Self {
-        Self {
-            mat: MagMaterial::air(),
-            sigma_override: None,
-            temp_c: 25.0,
-            pm_dir: None,
-            j_src: 0.0,
-        }
+        Self { mat: MagMaterial::air(), sigma_override: None, temp_c: 25.0, pm_dir: None, j_src: 0.0 }
     }
 }
 
@@ -66,11 +59,7 @@ pub enum BcAxi {
     Dirichlet { nodes: Vec<u32>, values: Vec<f64> },
     /// Far-field spherical asymptotic Kelvin/Robin condition on outer edges `[n0, n1, mid_or_u32max]`
     /// centered at `[0.0, z_center]`.
-    KelvinRobin {
-        edges: Vec<[u32; 3]>,
-        z_center: f64,
-        radius: Option<f64>,
-    },
+    KelvinRobin { edges: Vec<[u32; 3]>, z_center: f64, radius: Option<f64> },
     /// Prescribed surface tangential magnetic field $H_t$ (`(\nu/r) \partial u / \partial n = h_t`) [A/m].
     Neumann { edges: Vec<[u32; 3]>, h_t: f64 },
 }
@@ -113,11 +102,7 @@ impl Default for WindingAxi {
 impl WindingAxi {
     pub fn resistance_at_temp(&self) -> f64 {
         let factor = (1.0 + self.alpha_r * (self.temp_c - self.t_ref)).max(0.05);
-        if self.solid {
-            self.r_end * factor
-        } else {
-            (self.r_dc + self.r_end) * factor
-        }
+        if self.solid { self.r_end * factor } else { (self.r_dc + self.r_end) * factor }
     }
 
     pub fn sigma_at_temp(&self) -> f64 {
@@ -302,9 +287,7 @@ impl AxiModel {
 
     /// Returns `true` when every region uses a linear reluctivity (constant linear `B(H)` or PM recoil).
     pub fn is_linear(&self) -> bool {
-        self.regions
-            .values()
-            .all(|r| r.mat.nu_pm().is_some() || r.mat.bh.is_linear())
+        self.regions.values().all(|r| r.mat.nu_pm().is_some() || r.mat.bh.is_linear())
     }
 
     pub fn set_region(&mut self, reg: u32, prop: RegionPropAxi) {
@@ -339,9 +322,7 @@ impl AxiModel {
     fn region_of(&self, ei: usize) -> &RegionPropAxi {
         static AIR: std::sync::OnceLock<RegionPropAxi> = std::sync::OnceLock::new();
         let rid = self.mesh.elem_region_of(ei);
-        self.regions
-            .get(&rid)
-            .unwrap_or_else(|| AIR.get_or_init(RegionPropAxi::default))
+        self.regions.get(&rid).unwrap_or_else(|| AIR.get_or_init(RegionPropAxi::default))
     }
 
     #[inline]
@@ -355,10 +336,7 @@ impl AxiModel {
         for bc in &self.bcs {
             if let BcAxi::Dirichlet { nodes, values } = bc {
                 for (k, &nid) in nodes.iter().enumerate() {
-                    let v = values
-                        .get(k)
-                        .copied()
-                        .unwrap_or_else(|| values.first().copied().unwrap_or(0.0));
+                    let v = values.get(k).copied().unwrap_or_else(|| values.first().copied().unwrap_or(0.0));
                     dirichlet.push((nid as usize, v));
                 }
             }
@@ -372,11 +350,7 @@ impl AxiModel {
 
         for bc in &self.bcs {
             match bc {
-                BcAxi::KelvinRobin {
-                    edges,
-                    z_center,
-                    radius,
-                } => {
+                BcAxi::KelvinRobin { edges, z_center, radius } => {
                     for &ed in edges {
                         let is_q = ed[2] != u32::MAX && self.is_tri6;
                         let idx: Vec<usize> = if is_q {
@@ -410,10 +384,7 @@ impl AxiModel {
                                 (n.to_vec(), p)
                             } else {
                                 let (n, _) = shape_edge2(s);
-                                (
-                                    n.to_vec(),
-                                    [n[0] * pa[0] + n[1] * pb[0], n[0] * pa[1] + n[1] * pb[1]],
-                                )
+                                (n.to_vec(), [n[0] * pa[0] + n[1] * pb[0], n[0] * pa[1] + n[1] * pb[1]])
                             };
                             let rq = xq[0].max(rf);
                             let dzc = xq[1] - z_center;
@@ -451,11 +422,7 @@ impl AxiModel {
                         let pb = self.nodes[idx[1]];
                         let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
                         for (s, w) in edge_gp {
-                            let n1: Vec<f64> = if is_q {
-                                shape_edge3(s).0.to_vec()
-                            } else {
-                                shape_edge2(s).0.to_vec()
-                            };
+                            let n1: Vec<f64> = if is_q { shape_edge3(s).0.to_vec() } else { shape_edge2(s).0.to_vec() };
                             let wt = w * len * h_t;
                             for (a, &na) in idx.iter().enumerate() {
                                 if let Some(da) = self.dof_map.dof[na] {
@@ -548,14 +515,7 @@ impl AxiModel {
                 if w.solid {
                     solid_bars += 1;
                 }
-                arms.push(CompiledAxiArm {
-                    region: reg,
-                    polarity: pol,
-                    area,
-                    vec_full,
-                    vec_free,
-                    g_arm,
-                });
+                arms.push(CompiledAxiArm { region: reg, polarity: pol, area, vec_full, vec_free, g_arm });
             }
             self.compiled_windings.push(CompiledAxiWinding { arms });
         }
@@ -807,19 +767,15 @@ impl AxiModel {
 
     pub fn commit_step(&mut self, cf: Coef) {
         for i in 0..self.u_curr.len() {
-            let du = cf.a0 * self.u_curr[i]
-                + cf.a1 * self.u_prev[i]
-                + cf.a2 * self.u_prev2[i]
-                + cf.b1 * self.du_dt_prev[i];
+            let du =
+                cf.a0 * self.u_curr[i] + cf.a1 * self.u_prev[i] + cf.a2 * self.u_prev2[i] + cf.b1 * self.du_dt_prev[i];
             self.u_prev2[i] = self.u_prev[i];
             self.u_prev[i] = self.u_curr[i];
             self.du_dt_prev[i] = du;
         }
         for k in 0..self.i_curr.len() {
-            let di = cf.a0 * self.i_curr[k]
-                + cf.a1 * self.i_prev[k]
-                + cf.a2 * self.i_prev2[k]
-                + cf.b1 * self.di_dt_prev[k];
+            let di =
+                cf.a0 * self.i_curr[k] + cf.a1 * self.i_prev[k] + cf.a2 * self.i_prev2[k] + cf.b1 * self.di_dt_prev[k];
             self.i_prev2[k] = self.i_prev[k];
             self.i_prev[k] = self.i_curr[k];
             self.di_dt_prev[k] = di;
@@ -835,11 +791,7 @@ impl AxiModel {
         }
     }
 
-    pub fn step_transient(
-        &mut self,
-        cf: Coef,
-        excitations: &[TransientExcitation],
-    ) -> Result<AxiSolution, String> {
+    pub fn step_transient(&mut self, cf: Coef, excitations: &[TransientExcitation]) -> Result<AxiSolution, String> {
         if !self.prepared {
             self.prepare()?;
         }
@@ -847,8 +799,7 @@ impl AxiModel {
         let mut h_u_free = vec![0.0; nf];
         for i in 0..self.nodes.len() {
             if let Some(d) = self.dof_map.dof[i] {
-                h_u_free[d] =
-                    cf.a1 * self.u_prev[i] + cf.a2 * self.u_prev2[i] + cf.b1 * self.du_dt_prev[i];
+                h_u_free[d] = cf.a1 * self.u_prev[i] + cf.a2 * self.u_prev2[i] + cf.b1 * self.du_dt_prev[i];
             }
         }
         let mut mh_free = vec![0.0; nf];
@@ -922,10 +873,7 @@ impl AxiModel {
                 let mut solid_cursor = 0usize;
                 for (wk, w) in self.windings.iter().enumerate() {
                     let cw = &self.compiled_windings[wk];
-                    let exc = excitations
-                        .get(wk)
-                        .copied()
-                        .unwrap_or(TransientExcitation::Current(0.0));
+                    let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
                     if !w.solid {
                         match exc {
                             TransientExcitation::Current(iv) => {
@@ -941,9 +889,8 @@ impl AxiModel {
                             }
                             TransientExcitation::Voltage(v_term) => {
                                 let vi = volt_idx[wk].unwrap();
-                                let h_i = cf.a1 * self.i_prev[wk]
-                                    + cf.a2 * self.i_prev2[wk]
-                                    + cf.b1 * self.di_dt_prev[wk];
+                                let h_i =
+                                    cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                                 let mut h_flux = 0.0;
                                 for arm in &cw.arms {
                                     for d in 0..nf {
@@ -973,9 +920,7 @@ impl AxiModel {
                         }
                         if let TransientExcitation::Voltage(v_term) = exc {
                             let vi = volt_idx[wk].unwrap();
-                            let h_i = cf.a1 * self.i_prev[wk]
-                                + cf.a2 * self.i_prev2[wk]
-                                + cf.b1 * self.di_dt_prev[wk];
+                            let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                             rhs[vi] = v_term - w.l_end * h_i;
                         }
                     }
@@ -1001,10 +946,7 @@ impl AxiModel {
                 let mut solid_cursor = 0usize;
                 for (wk, w) in self.windings.iter().enumerate() {
                     let cw = &self.compiled_windings[wk];
-                    let exc = excitations
-                        .get(wk)
-                        .copied()
-                        .unwrap_or(TransientExcitation::Current(0.0));
+                    let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
                     if !w.solid {
                         if let Some(vi) = volt_idx[wk] {
                             for arm in &cw.arms {
@@ -1046,9 +988,7 @@ impl AxiModel {
                     }
                 }
                 let rhs = build_lin_rhs(&f_mag0);
-                x = self
-                    .cache_real
-                    .solve_and_cache(n_tot, epoch, &trips, &rhs, try_spd, lin_key)?;
+                x = self.cache_real.solve_and_cache(n_tot, epoch, &trips, &rhs, try_spd, lin_key)?;
                 self.lin_f_mag0 = Some((lin_key, f_mag0));
             }
             iters = 1;
@@ -1056,16 +996,8 @@ impl AxiModel {
             let mut scale_ref = 1.0f64;
             for it in 0..40 {
                 iters = it + 1;
-                let (res, trips) = self.eval_transient_sys(
-                    &x,
-                    cf,
-                    excitations,
-                    &volt_idx,
-                    &h_u_free,
-                    &mh_free,
-                    n_tot,
-                    true,
-                )?;
+                let (res, trips) =
+                    self.eval_transient_sys(&x, cf, excitations, &volt_idx, &h_u_free, &mh_free, n_tot, true)?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
                 if it == 0 {
@@ -1084,16 +1016,8 @@ impl AxiModel {
                 let mut accepted = false;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
-                    let (r_try, _) = self.eval_transient_sys(
-                        &x_try,
-                        cf,
-                        excitations,
-                        &volt_idx,
-                        &h_u_free,
-                        &mh_free,
-                        n_tot,
-                        false,
-                    )?;
+                    let (r_try, _) =
+                        self.eval_transient_sys(&x_try, cf, excitations, &volt_idx, &h_u_free, &mh_free, n_tot, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                     if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= 1e-12 {
                         x = x_try;
@@ -1108,9 +1032,7 @@ impl AxiModel {
                     }
                 }
                 let step_n: f64 = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
-                if step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
-                    && r_norm <= 1e-9 * scale_ref
-                {
+                if step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt()) && r_norm <= 1e-9 * scale_ref {
                     break;
                 }
             }
@@ -1122,10 +1044,7 @@ impl AxiModel {
         let mut w_cur = vec![0.0; self.windings.len()];
         let mut w_volt = vec![0.0; self.windings.len()];
         for (wk, w) in self.windings.iter().enumerate() {
-            let exc = excitations
-                .get(wk)
-                .copied()
-                .unwrap_or(TransientExcitation::Current(0.0));
+            let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
             let cur = match exc {
                 TransientExcitation::Current(iv) => iv,
                 TransientExcitation::Voltage(_) => x[volt_idx[wk].unwrap()],
@@ -1145,9 +1064,7 @@ impl AxiModel {
                 let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                 w_volt[wk] = match exc {
                     TransientExcitation::Voltage(v) => v,
-                    TransientExcitation::Current(_) => {
-                        r_end * cur + w.l_end * (cf.a0 * cur + h_i) + two_pi * sum_psi
-                    }
+                    TransientExcitation::Current(_) => r_end * cur + w.l_end * (cf.a0 * cur + h_i) + two_pi * sum_psi,
                 };
             } else {
                 let r_t = w.resistance_at_temp();
@@ -1164,16 +1081,13 @@ impl AxiModel {
                 }
                 w_volt[wk] = match exc {
                     TransientExcitation::Voltage(v) => v,
-                    TransientExcitation::Current(_) => {
-                        r_t * cur + w.l_end * (cf.a0 * cur + h_i) + dpsi_dt
-                    }
+                    TransientExcitation::Current(_) => r_t * cur + w.l_end * (cf.a0 * cur + h_i) + dpsi_dt,
                 };
             }
         }
         self.postprocess(&u_full, &w_cur, &w_volt, Some(cf), iters)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_transient_sys(
         &self,
         x_cur: &[f64],
@@ -1205,10 +1119,7 @@ impl AxiModel {
         let mut solid_cursor = 0usize;
         for (wk, w) in self.windings.iter().enumerate() {
             let cw = &self.compiled_windings[wk];
-            let exc = excitations
-                .get(wk)
-                .copied()
-                .unwrap_or(TransientExcitation::Current(0.0));
+            let exc = excitations.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
             let cur = match exc {
                 TransientExcitation::Current(iv) => iv,
                 TransientExcitation::Voltage(_) => x_cur[volt_idx[wk].unwrap()],
@@ -1227,9 +1138,7 @@ impl AxiModel {
                 if let TransientExcitation::Voltage(v_term) = exc {
                     let vi = volt_idx[wk].unwrap();
                     let r_t = w.resistance_at_temp();
-                    let h_i = cf.a1 * self.i_prev[wk]
-                        + cf.a2 * self.i_prev2[wk]
-                        + cf.b1 * self.di_dt_prev[wk];
+                    let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                     let di_dt = cf.a0 * cur + h_i;
                     let mut dpsi_dt = 0.0;
                     for arm in &cw.arms {
@@ -1284,9 +1193,7 @@ impl AxiModel {
                 if let TransientExcitation::Voltage(v_term) = exc {
                     let vi = volt_idx[wk].unwrap();
                     let r_end = w.resistance_at_temp();
-                    let h_i = cf.a1 * self.i_prev[wk]
-                        + cf.a2 * self.i_prev2[wk]
-                        + cf.b1 * self.di_dt_prev[wk];
+                    let h_i = cf.a1 * self.i_prev[wk] + cf.a2 * self.i_prev2[wk] + cf.b1 * self.di_dt_prev[wk];
                     let di_dt = cf.a0 * cur + h_i;
                     res_mag[vi] = r_end * cur + w.l_end * di_dt + two_pi * sum_psi - v_term;
                     if with_tangent {
@@ -1340,11 +1247,7 @@ impl AxiModel {
         let mut elem_nu: Vec<f64> = (0..self.elems.len())
             .map(|ei| {
                 let p = self.region_of(ei);
-                if let Some(np) = p.mat.nu_pm() {
-                    np
-                } else {
-                    p.mat.bh.eval_nu_dnu(0.0).0
-                }
+                if let Some(np) = p.mat.nu_pm() { np } else { p.mat.bh.eval_nu_dnu(0.0).0 }
             })
             .collect();
 
@@ -1393,10 +1296,7 @@ impl AxiModel {
             let mut s_cur = 0usize;
             for (wk, w) in self.windings.iter().enumerate() {
                 let cw = &self.compiled_windings[wk];
-                let exc = excitations
-                    .get(wk)
-                    .copied()
-                    .unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+                let exc = excitations.get(wk).copied().unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
                 if !w.solid {
                     for arm in &cw.arms {
                         match exc {
@@ -1412,11 +1312,7 @@ impl AxiModel {
                                 for d in 0..nf {
                                     if arm.vec_free[d] != 0.0 {
                                         trips.push((d, vi, C64::new(-arm.vec_free[d], 0.0)));
-                                        trips.push((
-                                            vi,
-                                            d,
-                                            C64::new(0.0, omega * two_pi * arm.vec_free[d]),
-                                        ));
+                                        trips.push((vi, d, C64::new(0.0, omega * two_pi * arm.vec_free[d])));
                                     }
                                 }
                             }
@@ -1543,9 +1439,7 @@ impl AxiModel {
             elem_h.push([br * nu_e, bz * nu_e]);
 
             let psi_r = reg_psi.get(&rid).copied().unwrap_or(C64::new(0.0, 0.0));
-            let jphi_c = C64::new(prop.j_src, 0.0)
-                - C64::new(0.0, omega * sigma / rc) * uc
-                + psi_r * (sigma / rc);
+            let jphi_c = C64::new(prop.j_src, 0.0) - C64::new(0.0, omega * sigma / rc) * uc + psi_r * (sigma / rc);
             elem_jphi.push(jphi_c);
 
             let mut p_elem = 0.0;
@@ -1573,10 +1467,7 @@ impl AxiModel {
         let mut s_idx = 0usize;
         for (wk, w) in self.windings.iter().enumerate() {
             let cw = &self.compiled_windings[wk];
-            let exc = excitations
-                .get(wk)
-                .copied()
-                .unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+            let exc = excitations.get(wk).copied().unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
             let cur = match exc {
                 HarmonicExcitation::Current(i_ac) => i_ac,
                 HarmonicExcitation::Voltage(_) => x_sol[volt_idx[wk].unwrap()],
@@ -1606,9 +1497,7 @@ impl AxiModel {
                 let r_end = w.resistance_at_temp();
                 let v = match exc {
                     HarmonicExcitation::Voltage(va) => va,
-                    HarmonicExcitation::Current(_) => {
-                        cur * C64::new(r_end, omega * w.l_end) + sum_psi * two_pi
-                    }
+                    HarmonicExcitation::Current(_) => cur * C64::new(r_end, omega * w.l_end) + sum_psi * two_pi,
                 };
                 winding_voltages.push(v);
             }
@@ -1649,8 +1538,7 @@ impl AxiModel {
             if !w.solid {
                 let cur = w_cur.get(wk).copied().unwrap_or(0.0);
                 for arm in &self.compiled_windings[wk].arms {
-                    *reg_j_extra.entry(arm.region).or_insert(0.0) +=
-                        arm.polarity * w.turns * cur / arm.area;
+                    *reg_j_extra.entry(arm.region).or_insert(0.0) += arm.polarity * w.turns * cur / arm.area;
                 }
             }
         }
@@ -1911,8 +1799,8 @@ impl AxiModel {
                     let u_xx = 4.0 * (sol.u[el[0]] + sol.u[el[1]] - 2.0 * sol.u[el[3]]);
                     let u_yy = 4.0 * (sol.u[el[0]] + sol.u[el[2]] - 2.0 * sol.u[el[5]]);
                     let u_xy = 4.0 * (sol.u[el[0]] + sol.u[el[4]] - sol.u[el[3]] - sol.u[el[5]]);
-                    let d2u_dr2 = inv_j00 * (u_xx * inv_j00 + u_xy * inv_j10)
-                        + inv_j10 * (u_xy * inv_j00 + u_yy * inv_j10);
+                    let d2u_dr2 =
+                        inv_j00 * (u_xx * inv_j00 + u_xy * inv_j10) + inv_j10 * (u_xy * inv_j00 + u_yy * inv_j10);
                     sum_lhop += d2u_dr2;
                     cnt += 1;
                 }
@@ -1954,11 +1842,7 @@ impl AxiModel {
                 }
             }
         }
-        if sum_w > 0.0 {
-            Some(sum_bz / sum_w)
-        } else {
-            Some(sol.elem_b[ei][1])
-        }
+        if sum_w > 0.0 { Some(sum_bz / sum_w) } else { Some(sol.elem_b[ei][1]) }
     }
 
     /// Evaluates field at an arbitrary point `[r, z]` ($r \ge 0$).
@@ -1988,14 +1872,7 @@ impl AxiModel {
                     } else {
                         prop.mat.bh.eval_nu_dnu(bz * bz).0 * bz
                     };
-                    return Some(AxiFieldSample {
-                        u: 0.0,
-                        a_phi: 0.0,
-                        b: [0.0, bz],
-                        h: [0.0, hz],
-                        j_phi: 0.0,
-                        region,
-                    });
+                    return Some(AxiFieldSample { u: 0.0, a_phi: 0.0, b: [0.0, bz], h: [0.0, hz], j_phi: 0.0, region });
                 }
             }
             return None;
@@ -2050,21 +1927,11 @@ impl AxiModel {
         None
     }
 
-    pub fn inductance_matrix(
-        &mut self,
-        sol: &AxiSolution,
-        incremental: bool,
-    ) -> Result<Vec<Vec<f64>>, String> {
+    pub fn inductance_matrix(&mut self, sol: &AxiSolution, incremental: bool) -> Result<Vec<Vec<f64>>, String> {
         if !self.prepared {
             self.prepare()?;
         }
-        let stranded: Vec<usize> = self
-            .windings
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| !w.solid)
-            .map(|(k, _)| k)
-            .collect();
+        let stranded: Vec<usize> = self.windings.iter().enumerate().filter(|(_, w)| !w.solid).map(|(k, _)| k).collect();
         let nw = stranded.len();
         if nw == 0 {
             return Ok(vec![]);
@@ -2127,15 +1994,9 @@ impl AxiModel {
 
         let rhs = Mat::<f64>::from_fn(nf, nw, |r, c| {
             let wk = stranded[c];
-            self.compiled_windings[wk]
-                .arms
-                .iter()
-                .map(|arm| arm.vec_free[r])
-                .sum()
+            self.compiled_windings[wk].arms.iter().map(|arm| arm.vec_free[r]).sum()
         });
-        let u_cols = self
-            .cache_real
-            .solve_multi(nf, self.epoch + 30_000, &trips, &rhs)?;
+        let u_cols = self.cache_real.solve_multi(nf, self.epoch + 30_000, &trips, &rhs)?;
         let mut lmat = vec![vec![0.0; nw]; nw];
         for i in 0..nw {
             let wi = stranded[i];

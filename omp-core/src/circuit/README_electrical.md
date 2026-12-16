@@ -2,13 +2,13 @@
 
 # Electrical Circuits, Power Electronics, PCB/Packaging & Electrochemistry
 
-OpenMultiPhysics provides pure-Rust engines for circuit simulation (`el_*`), power electronics and electric drives, multi-fidelity PCB and 2.5D/3D chiplet packaging (`omp/src/pcb/`), and electrochemical cells, fuel cells, exhaust aftertreatment, and Direct Air Capture (`omp/src/electrochem/`).
+OpenMultiPhysics provides pure-Rust engines for circuit simulation (`el_*`), power electronics and electric drives, multi-fidelity PCB and 2.5D/3D chiplet packaging (`omp-core/src/pcb/`), and electrochemical cells, fuel cells, exhaust aftertreatment, and Direct Air Capture (`omp-core/src/electrochem/`).
 
 ---
 
 ## Electrical circuits, power electronics and drives (`el_*`)
 
-Components of kind `el_*` (library folder *Electrical circuits, power electronics, drives*) are simulated by a pure-Rust circuit engine (`omp/src/circuit/`), co-simulated with Project Chrono:
+Components of kind `el_*` (library folder *Electrical circuits, power electronics, drives*) are simulated by a pure-Rust circuit engine (`omp-core/src/circuit/`), co-simulated with Project Chrono:
 
 * **Engine** (`engine.rs`, `linalg.rs`): modified nodal analysis (node voltages plus branch currents of voltage sources, inductor windings, controlled sources, transformers, meters, and magnetics Thevenin ports), time integration with one set of companion coefficients for every dynamic element (capacitors, inductors, saturable inductors, solenoids, coupled windings, machine windings): TR-BDF2 (default, second order, L-stable), trapezoidal, variable-step BDF2 (Gear-2) or backward Euler. After a switching event or a source discontinuity the state derivatives are re-initialized for the new topology and the step is taken as a TR-BDF2 step, so the restart is second order too (a backward-Euler restart dissipates numerical energy in switching converters). The step is fixed or adaptive (local truncation error control of capacitor voltages and inductor currents, step rejection) and always ends on the output instant, the controller sampling instants, PWM edges, dead-time ends and source edges; diode, transistor-channel and comparator commutations are located by interpolating the controlling quantity and repeating the step up to the crossing, so switching is not quantized to the step grid. Newton non-convergence triggers state-snapshot rollback and step-halving (`step_halving = true`) down to `MIN_CIRCUIT_STEP = 1e-15 s`. Ideal / piecewise-linear switches and diodes whose on / off states are iterated until consistent with the solution work alongside full Newton–Raphson with SPICE `pnjlim` junction limiting for Shockley diodes, EKV v2.6 MOSFETs, Gummel–Poon BJTs, and saturable magnetics. Both real and complex MNA solvers automatically switch from dense LU to `faer` CSC sparse LU (`SymbolicLu` + `Lu`, caching the symbolic pattern) when the unknown count meets or exceeds `sparse_threshold` (default `40`). In `dc_op` (`continuation = true`), failed direct Newton iterations automatically fall back through Gmin stepping → source stepping → pseudo-transient continuation.
 * **Elements**: resistor, capacitor, inductor, coupled inductors, transformer (leakage / magnetizing) and ideal transformer, saturable inductor (`el_saturable_inductor`), solenoid actuator (`el_solenoid`), DC / sine / pulse / PWM / `FnSpec` voltage and current sources, the four controlled sources, diode (`el_diode`: piecewise-linear or temperature-coupled exponential Shockley), ideal switch, power MOSFET and IGBT, 4-pin EKV v2.6 NMOS/PMOS (`el_nmos`, `el_pmos`), Gummel–Poon NPN/PNP BJTs (`el_npn`, `el_pnp`), analog/mixed-signal and digital ICs (`el_opamp`, `el_comparator`, `el_schmitt`, `el_gate`, `el_dff`, `el_dlatch`, `el_clock`, `el_pattern`, `el_adc`, `el_dac`), half bridge, H-bridge and three-phase inverter, DC motor, PMSM, induction motor, FOC / V/Hz / DC-drive controllers, voltmeter, ammeter, impedance probe, and five energy / transducer elements (below). Wiring: pins (red) → circuit nodes, the node of an Electrical Ground is 0 V; signal interfaces (grey) join controllers, converters, machines, ADCs/DACs, and sensors.
@@ -62,9 +62,9 @@ Physics-specific schematic result tabs draw live overlays on the model-map layou
 
 ---
 
-## Fast-loop PCB & 2.5D/3D chiplet packaging (`omp/src/pcb/`)
+## Fast-loop PCB & 2.5D/3D chiplet packaging (`omp-core/src/pcb/`)
 
-`omp/src/pcb/` is a pure-Rust multi-fidelity physics engine with incremental geometry-hash caching (`PcbCache`) for printed circuit boards and 2.5D/3D chiplet packages. All parsers and solvers are clean-room under `MIT OR Apache-2.0` (no GPL ECAD libraries linked; KiCad files are parsed directly from S-expressions).
+`omp-core/src/pcb/` is a pure-Rust multi-fidelity physics engine with incremental geometry-hash caching (`PcbCache`) for printed circuit boards and 2.5D/3D chiplet packages. All parsers and solvers are clean-room under `MIT OR Apache-2.0` (no GPL ECAD libraries linked; KiCad files are parsed directly from S-expressions).
 
 ### ECAD import, design intent & incremental caching
 
@@ -96,9 +96,9 @@ Physics-specific schematic result tabs draw live overlays on the model-map layou
 
 ---
 
-## Electrochemistry, exhaust aftertreatment & DAC (`omp/src/electrochem/`)
+## Electrochemistry, exhaust aftertreatment & DAC (`omp-core/src/electrochem/`)
 
-`omp/src/electrochem/` provides four standalone study components (library category *Chemistry*, SI units; each runs on its own without wiring to other component families):
+`omp-core/src/electrochem/` provides four standalone study components (library category *Chemistry*, SI units; each runs on its own without wiring to other component families):
 
 | Kind | Physics Core | Key Parameters (defaults) | Primary Outputs |
 |---|---|---|---|

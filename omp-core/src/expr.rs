@@ -328,7 +328,11 @@ impl Parser {
                             break;
                         }
                         if !self.eat(',') {
-                            return self.err(format!("missing ')' after the arguments of {id}"), self.i.min(self.c.len().saturating_sub(1)), 1);
+                            return self.err(
+                                format!("missing ')' after the arguments of {id}"),
+                                self.i.min(self.c.len().saturating_sub(1)),
+                                1,
+                            );
                         }
                     }
                 }
@@ -337,7 +341,11 @@ impl Parser {
                 };
                 if args.len() < lo || args.len() > hi {
                     let want = if lo == hi { format!("{lo}") } else { format!("{lo} to {hi}") };
-                    return self.err(format!("{id}() takes {want} argument(s), not {}", args.len()), st, id.chars().count());
+                    return self.err(
+                        format!("{id}() takes {want} argument(s), not {}", args.len()),
+                        st,
+                        id.chars().count(),
+                    );
                 }
                 return Ok(Node::Call(id, args));
             }
@@ -361,7 +369,11 @@ pub fn parse(text: &str) -> Result<Node, ParseError> {
     p.skip();
     if p.i < p.c.len() {
         let rest: String = p.c[p.i..].iter().collect();
-        let hint = if p.i > 0 && p.c[p.i - 1].is_ascii_digit() && is_ident_start(p.c[p.i]) { " (write a unit in square brackets right after the number, e.g. 5[mm])" } else { "" };
+        let hint = if p.i > 0 && p.c[p.i - 1].is_ascii_digit() && is_ident_start(p.c[p.i]) {
+            " (write a unit in square brackets right after the number, e.g. 5[mm])"
+        } else {
+            ""
+        };
         return p.err(format!("unexpected '{rest}'{hint}"), p.i, p.c.len() - p.i);
     }
     Ok(n)
@@ -460,7 +472,10 @@ fn scan_names(t: &str) -> Vec<String> {
                 j += 1;
             }
             let id = &t[st..i];
-            let num_exp = st > 0 && b[st - 1].is_ascii_digit() && (id.starts_with('e') || id.starts_with('E')) && id[1..].chars().all(|c| c.is_ascii_digit());
+            let num_exp = st > 0
+                && b[st - 1].is_ascii_digit()
+                && (id.starts_with('e') || id.starts_with('E'))
+                && id[1..].chars().all(|c| c.is_ascii_digit());
             if !(j < b.len() && b[j] == b'(') && id != "pi" && !num_exp {
                 out.push(id.to_string());
             }
@@ -643,16 +658,19 @@ impl Ev<'_> {
 
     fn dimless(&mut self, f: &str, q: Q) {
         if let DimInfo::Known(d) = q.d
-            && !d.is_none() {
-                self.problems.push(format!("{f}() needs a dimensionless argument (angles are dimensionless), got {}", d.describe()));
-            }
+            && !d.is_none()
+        {
+            self.problems
+                .push(format!("{f}() needs a dimensionless argument (angles are dimensionless), got {}", d.describe()));
+        }
     }
 
     fn pow_dim(&mut self, base: DimInfo, exp: DimInfo, e: Option<f64>) -> DimInfo {
         if let DimInfo::Known(d) = exp
-            && !d.is_none() {
-                self.problems.push(format!("an exponent must be dimensionless, got {}", d.describe()));
-            }
+            && !d.is_none()
+        {
+            self.problems.push(format!("an exponent must be dimensionless, got {}", d.describe()));
+        }
         match base {
             DimInfo::Any => DimInfo::Any,
             DimInfo::Known(d) if d.is_none() => base,
@@ -684,9 +702,13 @@ impl Ev<'_> {
             Node::Unit(a, u, text) => {
                 let q = self.ev(a);
                 if let DimInfo::Known(d) = q.d
-                    && !d.is_none() {
-                        self.problems.push(format!("[{text}] is written after a value that already has the dimension {}", d.describe()));
-                    }
+                    && !d.is_none()
+                {
+                    self.problems.push(format!(
+                        "[{text}] is written after a value that already has the dimension {}",
+                        d.describe()
+                    ));
+                }
                 Q { v: q.v * u.factor + u.offset, d: DimInfo::Known(u.dim) }
             }
             Node::Bin(op, a, b) => {
@@ -713,7 +735,8 @@ impl Ev<'_> {
             }
             Node::Call(f, args) if f == "table" => {
                 let Node::Str(name) = &args[0] else {
-                    self.problems.push("table() first argument must be a quoted table name, e.g. table(\"map\", x)".into());
+                    self.problems
+                        .push("table() first argument must be a quoted table name, e.g. table(\"map\", x)".into());
                     return Q { v: f64::NAN, d: DimInfo::Any };
                 };
                 let qs: Vec<Q> = args[1..].iter().map(|a| self.ev(a)).collect();
@@ -727,14 +750,10 @@ impl Ev<'_> {
                         let d = if tbl.value_unit.trim().is_empty() {
                             DimInfo::Any
                         } else {
-                            units::parse_unit(&tbl.value_unit)
-                                .map(|u| DimInfo::Known(u.dim))
-                                .unwrap_or(DimInfo::Any)
+                            units::parse_unit(&tbl.value_unit).map(|u| DimInfo::Known(u.dim)).unwrap_or(DimInfo::Any)
                         };
                         let v_out = if self.strict {
-                            units::parse_unit(&tbl.value_unit)
-                                .map(|u| v * u.factor + u.offset)
-                                .unwrap_or(v)
+                            units::parse_unit(&tbl.value_unit).map(|u| v * u.factor + u.offset).unwrap_or(v)
                         } else {
                             v
                         };
@@ -748,7 +767,10 @@ impl Ev<'_> {
             }
             Node::Call(f, args) if f == "mat" => {
                 let (Node::Str(mat_name), Node::Str(prop_name)) = (&args[0], &args[1]) else {
-                    self.problems.push("mat() requires quoted material and property names, e.g. mat(\"steel_s355\", \"E\", 300)".into());
+                    self.problems.push(
+                        "mat() requires quoted material and property names, e.g. mat(\"steel_s355\", \"E\", 300)"
+                            .into(),
+                    );
                     return Q { v: f64::NAN, d: DimInfo::Any };
                 };
                 let t_q = self.ev(&args[2]);
@@ -773,9 +795,7 @@ impl Ev<'_> {
                         let d = if u_str.is_empty() {
                             DimInfo::Any
                         } else {
-                            units::parse_unit(u_str)
-                                .map(|u| DimInfo::Known(u.dim))
-                                .unwrap_or(DimInfo::Any)
+                            units::parse_unit(u_str).map(|u| DimInfo::Known(u.dim)).unwrap_or(DimInfo::Any)
                         };
                         Q { v, d }
                     }
@@ -794,7 +814,8 @@ impl Ev<'_> {
                     "pow" => self.pow_dim(qs[0].d, qs[1].d, const_eval(&args[1])),
                     "abs" | "floor" | "ceil" | "round" => qs[0].d,
                     "sign" => DimInfo::Known(Dim::NONE),
-                    "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "ln" | "log10" => {
+                    "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "ln"
+                    | "log10" => {
                         self.dimless(f, qs[0]);
                         DimInfo::Known(Dim::NONE)
                     }
@@ -948,7 +969,15 @@ pub fn check_with_ctx(text: &str, lookup: &Lookup, unit: &str, ctx: &ExprContext
         }
     };
     let a = analyze_with_ctx(&node, lookup, unit, ctx);
-    let mut c = Check { verdict: Verdict::Ok, message: String::new(), strict: a.strict, value: Some(a.value), dim: None, span: None, unknown: a.unknown.clone() };
+    let mut c = Check {
+        verdict: Verdict::Ok,
+        message: String::new(),
+        strict: a.strict,
+        value: Some(a.value),
+        dim: None,
+        span: None,
+        unknown: a.unknown.clone(),
+    };
     if let DimInfo::Known(d) = a.dim {
         c.dim = Some(d);
     }
@@ -956,18 +985,35 @@ pub fn check_with_ctx(text: &str, lookup: &Lookup, unit: &str, ctx: &ExprContext
     if !a.unknown.is_empty() {
         c.verdict = Verdict::Unknown;
         c.value = None;
-        c.message = if a.unknown.len() == 1 { format!("case parameter [{}] is not defined", a.unknown[0]) } else { format!("case parameters [{}] are not defined", a.unknown.join("], [")) };
+        c.message = if a.unknown.len() == 1 {
+            format!("case parameter [{}] is not defined", a.unknown[0])
+        } else {
+            format!("case parameters [{}] are not defined", a.unknown.join("], ["))
+        };
     } else if !a.value.is_finite() {
         c.verdict = Verdict::Math;
         c.value = None;
         c.message = "the result is not a finite number (division by zero, sqrt or ln of a negative number, ...)".into();
     } else if !a.problems.is_empty() {
         c.verdict = Verdict::Inconsistent;
-        let hint = if a.strict { "" } else { " (plain expressions use the units declared for the parameters in the Case Setup)" };
+        let hint = if a.strict {
+            ""
+        } else {
+            " (plain expressions use the units declared for the parameters in the Case Setup)"
+        };
         c.message = format!("{}{hint}", a.problems.join("; "));
     } else if let Some((got, want)) = a.mismatch {
         c.verdict = Verdict::Mismatch;
-        c.message = format!("unit mismatch: the expression is {}, the attribute is {}{}", got.describe(), want.describe(), if a.strict { "" } else { ". Plain numbers carry no unit; write constants with units (e.g. 0.14[m]) to check them" });
+        c.message = format!(
+            "unit mismatch: the expression is {}, the attribute is {}{}",
+            got.describe(),
+            want.describe(),
+            if a.strict {
+                ""
+            } else {
+                ". Plain numbers carry no unit; write constants with units (e.g. 0.14[m]) to check them"
+            }
+        );
     } else {
         let shown = crate::model::fmt_sci(a.value);
         let suffix = if unit_t.is_empty() || unit_t == "-" { String::new() } else { format!(" {unit_t}") };
@@ -978,14 +1024,21 @@ pub fn check_with_ctx(text: &str, lookup: &Lookup, unit: &str, ctx: &ExprContext
             }
             (DimInfo::Known(d), None) => {
                 c.verdict = Verdict::Unchecked;
-                c.message = format!("= {shown}{suffix}; the expression is {} but this attribute's unit is not known to the unit check", d.describe());
+                c.message = format!(
+                    "= {shown}{suffix}; the expression is {} but this attribute's unit is not known to the unit check",
+                    d.describe()
+                );
             }
             (DimInfo::Any, _) => {
                 c.verdict = Verdict::Unchecked;
                 c.message = if a.strict {
-                    format!("= {shown}{suffix}; a parameter in this expression has no usable unit, so the dimension cannot be checked")
+                    format!(
+                        "= {shown}{suffix}; a parameter in this expression has no usable unit, so the dimension cannot be checked"
+                    )
                 } else {
-                    format!("= {shown}{suffix}; plain numbers carry no unit. Write a number with its unit, e.g. 5[mm], to have the dimensions checked")
+                    format!(
+                        "= {shown}{suffix}; plain numbers carry no unit. Write a number with its unit, e.g. 5[mm], to have the dimensions checked"
+                    )
                 };
             }
         }

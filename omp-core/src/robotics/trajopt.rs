@@ -263,12 +263,7 @@ fn check_state_control(chain: &SerialChain, x: &[f64], u: &[f64]) -> Result<usiz
 }
 
 #[inline]
-fn cont_rhs_stack(
-    chain: &SerialChain,
-    x: &[f64],
-    u: &[f64],
-    n: usize,
-) -> Result<[f64; MAX_STATE], String> {
+fn cont_rhs_stack(chain: &SerialChain, x: &[f64], u: &[f64], n: usize) -> Result<[f64; MAX_STATE], String> {
     let q = &x[..n];
     let qd = &x[n..2 * n];
     let qdd = chain.aba_stack(q, qd, u)?;
@@ -364,8 +359,7 @@ fn stage_chain_blocks(
             let base_bot = if col < n { d.dqdd_dq[r][col] } else { d.dqdd_dqd[r][col - n] };
             let mut corr = 0.0;
             for m in 0..n {
-                corr += d.dqdd_dq[r][m] * prev_dx[m][col]
-                    + d.dqdd_dqd[r][m] * prev_dx[n + m][col];
+                corr += d.dqdd_dq[r][m] * prev_dx[m][col] + d.dqdd_dqd[r][m] * prev_dx[n + m][col];
             }
             dx[n + r][col] = base_bot + c_dt * corr;
         }
@@ -374,8 +368,7 @@ fn stage_chain_blocks(
 
             let mut corr = 0.0;
             for m in 0..n {
-                corr += d.dqdd_dq[r][m] * prev_du[m][col]
-                    + d.dqdd_dqd[r][m] * prev_du[n + m][col];
+                corr += d.dqdd_dq[r][m] * prev_du[m][col] + d.dqdd_dqd[r][m] * prev_du[n + m][col];
             }
             du[n + r][col] = d.dqdd_dtau[r][col] + c_dt * corr;
         }
@@ -437,12 +430,10 @@ fn rk4_step_and_sens_stack(
     for r in 0..nx {
         for col in 0..nx {
             let eye = if r == col { 1.0 } else { 0.0 };
-            a_out[r][col] =
-                eye + h6 * (dk1_dx[r][col] + 2.0 * dk2_dx[r][col] + 2.0 * dk3_dx[r][col] + dk4_dx[r][col]);
+            a_out[r][col] = eye + h6 * (dk1_dx[r][col] + 2.0 * dk2_dx[r][col] + 2.0 * dk3_dx[r][col] + dk4_dx[r][col]);
         }
         for col in 0..n {
-            b_out[r][col] =
-                h6 * (dk1_du[r][col] + 2.0 * dk2_du[r][col] + 2.0 * dk3_du[r][col] + dk4_du[r][col]);
+            b_out[r][col] = h6 * (dk1_du[r][col] + 2.0 * dk2_du[r][col] + 2.0 * dk3_du[r][col] + dk4_du[r][col]);
         }
     }
     Ok(())
@@ -452,12 +443,7 @@ fn rk4_step_and_sens_stack(
 /// sensitivities $\mathbf{A}_k = \partial\mathbf{x}_{k+1}/\partial\mathbf{x}_k$ and
 /// $\mathbf{B}_k = \partial\mathbf{x}_{k+1}/\partial\mathbf{u}_k$ by differentiating through
 /// [`SerialChain::aba_derivatives`] across all four RK4 stages (zero finite differences).
-pub fn rk4_step_and_sens(
-    chain: &SerialChain,
-    x: &[f64],
-    u: &[f64],
-    dt: f64,
-) -> Result<Rk4StepSens, String> {
+pub fn rk4_step_and_sens(chain: &SerialChain, x: &[f64], u: &[f64], dt: f64) -> Result<Rk4StepSens, String> {
     let n = check_state_control(chain, x, u)?;
     if !dt.is_finite() || dt <= 0.0 {
         return Err(format!("dt ({dt}) must be finite and > 0"));
@@ -754,7 +740,8 @@ pub fn solve_ilqr(
                 let dq = xs[k][i] - get_q_ref(k, i);
                 let dqd = xs[k][n + i] - get_qd_ref(k, i);
                 let du = us[k][i] - get_u_ref(k, i);
-                total += 0.5 * (cfg.q_weights[i] * dq * dq + cfg.qd_weights[i] * dqd * dqd + cfg.r_weights[i] * du * du);
+                total +=
+                    0.5 * (cfg.q_weights[i] * dq * dq + cfg.qd_weights[i] * dqd * dqd + cfg.r_weights[i] * du * du);
             }
             let tcp_t = cfg.tcp_targets.as_ref().and_then(|v| v.get(k).copied());
             let z_min = cfg.tcp_z_min.as_ref().and_then(|v| v.get(k).copied());
@@ -1138,16 +1125,9 @@ pub fn solve_ilqr(
             };
             let dj_exp = -(alpha * dv1_sum + alpha * alpha * dv2_sum);
             let dcost = cost - new_cost;
-            let accept_step = if dj_exp > 1e-12 {
-                dcost / dj_exp > 1e-4
-            } else {
-                dcost > 0.0
-            };
+            let accept_step = if dj_exp > 1e-12 { dcost / dj_exp > 1e-4 } else { dcost > 0.0 };
             if accept_step {
-                let max_k = k_ff
-                    .iter()
-                    .flat_map(|row| row[..n].iter().map(|v| v.abs()))
-                    .fold(0.0f64, f64::max);
+                let max_k = k_ff.iter().flat_map(|row| row[..n].iter().map(|v| v.abs())).fold(0.0f64, f64::max);
                 std::mem::swap(&mut x, &mut xn);
                 std::mem::swap(&mut u, &mut un);
                 cost = new_cost;
@@ -1169,10 +1149,7 @@ pub fn solve_ilqr(
             dmu = (dmu * 2.0).max(2.0);
             mu = (mu * dmu).max(cfg.mu_min);
             if mu > cfg.mu_max {
-                let max_k = k_ff
-                    .iter()
-                    .flat_map(|row| row[..n].iter().map(|v| v.abs()))
-                    .fold(0.0f64, f64::max);
+                let max_k = k_ff.iter().flat_map(|row| row[..n].iter().map(|v| v.abs())).fold(0.0f64, f64::max);
                 if max_k < 1e-3 {
                     converged = true;
                 }
@@ -1184,18 +1161,8 @@ pub fn solve_ilqr(
     let q_traj = x.iter().map(|s| s[..n].to_vec()).collect();
     let qd_traj = x.iter().map(|s| s[n..nx].to_vec()).collect();
     let u_traj = u.iter().map(|row| row[..n].to_vec()).collect();
-    let k_gains_out = k_gains
-        .iter()
-        .map(|mat| (0..n).map(|r| mat[r][..nx].to_vec()).collect())
-        .collect();
-    Ok(IlqrResult {
-        q_traj,
-        qd_traj,
-        u_traj,
-        k_gains: k_gains_out,
-        cost_history,
-        converged,
-    })
+    let k_gains_out = k_gains.iter().map(|mat| (0..n).map(|r| mat[r][..nx].to_vec()).collect()).collect();
+    Ok(IlqrResult { q_traj, qd_traj, u_traj, k_gains: k_gains_out, cost_history, converged })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1401,19 +1368,20 @@ pub fn solve_direct_collocation(
     }
 
     // Apply exact start/end boundary constraints as fixed box variables
-    let pin_slice = |offset: usize, vals: Option<&Vec<f64>>, z: &mut [f64], lo: &mut [f64], hi: &mut [f64]| -> Result<(), String> {
-        if let Some(v) = vals {
-            if v.len() != n {
-                return Err(format!("boundary constraint length ({}) != DOF ({n})", v.len()));
+    let pin_slice =
+        |offset: usize, vals: Option<&Vec<f64>>, z: &mut [f64], lo: &mut [f64], hi: &mut [f64]| -> Result<(), String> {
+            if let Some(v) = vals {
+                if v.len() != n {
+                    return Err(format!("boundary constraint length ({}) != DOF ({n})", v.len()));
+                }
+                for i in 0..n {
+                    lo[offset + i] = v[i];
+                    hi[offset + i] = v[i];
+                    z[offset + i] = v[i];
+                }
             }
-            for i in 0..n {
-                lo[offset + i] = v[i];
-                hi[offset + i] = v[i];
-                z[offset + i] = v[i];
-            }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     pin_slice(0, cfg.q_start.as_ref(), &mut z, &mut lo, &mut hi)?;
     pin_slice(n, cfg.qd_start.as_ref(), &mut z, &mut lo, &mut hi)?;
     pin_slice(n_seg * knot_stride, cfg.q_end.as_ref(), &mut z, &mut lo, &mut hi)?;
@@ -1495,26 +1463,49 @@ pub fn solve_direct_collocation(
                     let w1 = ((h / 6.0) * rw).sqrt();
                     let w2 = ((4.0 * h / 6.0) * rw).sqrt();
                     add_gn_residual_band(
-                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
-                        &[(uk_off + i, w1)], w1 * zv[uk_off + i],
+                        &mut f_cost,
+                        &mut w.g_cost,
+                        &mut w.h_cost_band,
+                        stride_max,
+                        need_jac,
+                        &[(uk_off + i, w1)],
+                        w1 * zv[uk_off + i],
                     );
                     add_gn_residual_band(
-                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
-                        &[(um_off + i, w2)], w2 * zv[um_off + i],
+                        &mut f_cost,
+                        &mut w.g_cost,
+                        &mut w.h_cost_band,
+                        stride_max,
+                        need_jac,
+                        &[(um_off + i, w2)],
+                        w2 * zv[um_off + i],
                     );
                     add_gn_residual_band(
-                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
-                        &[(uk1_off + i, w1)], w1 * zv[uk1_off + i],
+                        &mut f_cost,
+                        &mut w.g_cost,
+                        &mut w.h_cost_band,
+                        stride_max,
+                        need_jac,
+                        &[(uk1_off + i, w1)],
+                        w1 * zv[uk1_off + i],
                     );
                 }
                 if wd > 0.0 {
                     add_gn_residual_band(
-                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
+                        &mut f_cost,
+                        &mut w.g_cost,
+                        &mut w.h_cost_band,
+                        stride_max,
+                        need_jac,
                         &[(uk1_off + i, wd), (uk_off + i, -wd)],
                         wd * (zv[uk1_off + i] - zv[uk_off + i]),
                     );
                     add_gn_residual_band(
-                        &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
+                        &mut f_cost,
+                        &mut w.g_cost,
+                        &mut w.h_cost_band,
+                        stride_max,
+                        need_jac,
                         &[(um_off + i, wd), (uk_off + i, -0.5 * wd), (uk1_off + i, -0.5 * wd)],
                         wd * (zv[um_off + i] - 0.5 * (zv[uk_off + i] + zv[uk1_off + i])),
                     );
@@ -1534,8 +1525,13 @@ pub fn solve_direct_collocation(
                     if wq > 0.0 {
                         let sw = wq.sqrt();
                         add_gn_residual_band(
-                            &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, need_jac,
-                            &[(q_off + i, sw)], sw * (zv[q_off + i] - qr[i]),
+                            &mut f_cost,
+                            &mut w.g_cost,
+                            &mut w.h_cost_band,
+                            stride_max,
+                            need_jac,
+                            &[(q_off + i, sw)],
+                            sw * (zv[q_off + i] - qr[i]),
                         );
                     }
                 }
@@ -1557,16 +1553,19 @@ pub fn solve_direct_collocation(
                             cols_buf[i] = (q_off + i, wo * jac.cols[i][2]);
                         }
                         add_gn_residual_band(
-                            &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, true,
-                            &cols_buf[..n], wo * err,
+                            &mut f_cost,
+                            &mut w.g_cost,
+                            &mut w.h_cost_band,
+                            stride_max,
+                            true,
+                            &cols_buf[..n],
+                            wo * err,
                         );
                     } else {
                         f_cost += 0.5 * cfg.w_obstacle * err * err;
                     }
                 }
-                if is_end
-                    && let Some(tgt) = cfg.tcp_target_end
-                {
+                if is_end && let Some(tgt) = cfg.tcp_target_end {
                     for axis in 0..3 {
                         let wt = cfg.w_tcp_end[axis];
                         if wt > 0.0 {
@@ -1577,8 +1576,13 @@ pub fn solve_direct_collocation(
                                     cols_buf[i] = (q_off + i, sw * jac.cols[i][axis]);
                                 }
                                 add_gn_residual_band(
-                                    &mut f_cost, &mut w.g_cost, &mut w.h_cost_band, stride_max, true,
-                                    &cols_buf[..n], sw * err,
+                                    &mut f_cost,
+                                    &mut w.g_cost,
+                                    &mut w.h_cost_band,
+                                    stride_max,
+                                    true,
+                                    &cols_buf[..n],
+                                    sw * err,
                                 );
                             } else {
                                 f_cost += 0.5 * wt * err * err;
@@ -1614,7 +1618,8 @@ pub fn solve_direct_collocation(
 
             let r_off = k * nx;
             for i in 0..nx {
-                w.c_eq[r_off + i] = zv[xk1_off + i] - zv[xk_off + i] - h6 * (w.f_k[k][i] + 4.0 * fc[i] + w.f_k[k + 1][i]);
+                w.c_eq[r_off + i] =
+                    zv[xk1_off + i] - zv[xk_off + i] - h6 * (w.f_k[k][i] + 4.0 * fc[i] + w.f_k[k + 1][i]);
             }
 
             if let Some(dc) = dc_opt {
@@ -1844,13 +1849,7 @@ pub fn solve_direct_collocation(
                         if pf_idx >= 0 {
                             rhs_col[pf_idx as usize] = 1.0;
                         }
-                        banded_solve(
-                            &b_ff[..nf * stride],
-                            nf,
-                            bw,
-                            &rhs_col[..nf],
-                            &mut u_per[m * nf..(m + 1) * nf],
-                        );
+                        banded_solve(&b_ff[..nf * stride], nf, bw, &rhs_col[..nf], &mut u_per[m * nf..(m + 1) * nf]);
                     }
                     let mut s_mat = [[0.0; MAX_STATE]; MAX_STATE];
                     let mut c_d0 = [0.0; MAX_STATE];
@@ -2189,10 +2188,7 @@ mod tests {
         let u_init = vec![vec![4.0, -3.0]; n_seg + 1];
         let u_mid_init = vec![vec![4.0, -3.0]; n_seg];
         let init_defects = hermite_simpson_defects(&leg, &q_init, &qd_init, &u_init, &u_mid_init, horizon).unwrap();
-        let init_max_def = init_defects
-            .iter()
-            .flat_map(|r| r.iter().map(|v| v.abs()))
-            .fold(0.0f64, f64::max);
+        let init_max_def = init_defects.iter().flat_map(|r| r.iter().map(|v| v.abs())).fold(0.0f64, f64::max);
 
         let mut cfg = CollocationConfig::with_dof(2, n_seg, horizon);
         cfg.q_start = Some(q_start.clone());
@@ -2217,11 +2213,9 @@ mod tests {
         assert!((res.q_traj[n_seg][0] - q_end[0]).abs() < 1e-12);
         assert!(res.qd_traj[0][0].abs() < 1e-12 && res.qd_traj[n_seg][1].abs() < 1e-12);
 
-        let check_def = hermite_simpson_defects(&leg, &res.q_traj, &res.qd_traj, &res.u_traj, &res.u_mid, horizon).unwrap();
-        let check_max = check_def
-            .iter()
-            .flat_map(|r| r.iter().map(|v| v.abs()))
-            .fold(0.0f64, f64::max);
+        let check_def =
+            hermite_simpson_defects(&leg, &res.q_traj, &res.qd_traj, &res.u_traj, &res.u_mid, horizon).unwrap();
+        let check_max = check_def.iter().flat_map(|r| r.iter().map(|v| v.abs())).fold(0.0f64, f64::max);
         assert!(check_max < 1e-6, "recomputed Hermite–Simpson defect {check_max:.3e} >= 1e-6");
     }
 

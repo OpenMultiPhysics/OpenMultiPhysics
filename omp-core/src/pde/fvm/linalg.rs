@@ -373,7 +373,15 @@ pub struct SolveStats {
 
 /// A linear solver for LDU systems (swap point: Krylov here, direct LU in `fvm::direct`, AMG later).
 pub trait LinearSolver {
-    fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats;
+    fn solve(
+        &mut self,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats;
 }
 
 fn sum_abs(v: &[f64]) -> f64 {
@@ -412,9 +420,7 @@ fn norm_factor_into(
 /// and b − A x̄ with x̄ the mean of x.
 pub fn norm_factor(a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &[f64], ax: &[f64]) -> f64 {
     let mut rowsum = Vec::new();
-    with_cell_face_index(a.diag.len(), l, u, |idx| {
-        norm_factor_into(a, l, u, b, x, ax, &mut rowsum, idx)
-    })
+    with_cell_face_index(a.diag.len(), l, u, |idx| norm_factor_into(a, l, u, b, x, ax, &mut rowsum, idx))
 }
 
 /// Normalised residual of A x = b.
@@ -606,7 +612,15 @@ impl Pcg {
 }
 
 impl LinearSolver for Pcg {
-    fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats {
+    fn solve(
+        &mut self,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats {
         KRYLOV_SCRATCH.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 Self::solve_with_scratch(&mut guard, a, l, u, b, x, ctrl)
@@ -721,7 +735,15 @@ impl PBiCgStab {
 }
 
 impl LinearSolver for PBiCgStab {
-    fn solve(&mut self, a: &LduMatrix, l: &[usize], u: &[usize], b: &[f64], x: &mut [f64], ctrl: &SolverControl) -> SolveStats {
+    fn solve(
+        &mut self,
+        a: &LduMatrix,
+        l: &[usize],
+        u: &[usize],
+        b: &[f64],
+        x: &mut [f64],
+        ctrl: &SolverControl,
+    ) -> SolveStats {
         KRYLOV_SCRATCH.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 Self::solve_with_scratch(&mut guard, a, l, u, b, x, ctrl)

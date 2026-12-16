@@ -209,7 +209,9 @@ impl Runtime {
             // MAP averaged over about half an engine firing cycle (120/rpm for 4-stroke piston, 60/rpm for rotary)
             let is_rotary = !self.ecus[ei].rotors.is_empty() && self.ecus[ei].cyls.is_empty();
             let cyc = if rpm > 50.0 { if is_rotary { 60.0 / rpm } else { 120.0 / rpm } } else { 0.0 };
-            let lp = |prev: f64, tau: f64| if tau > 0.0 && prev > 0.0 { prev + (1.0 - (-dt / tau).exp()) * (map_raw - prev) } else { map_raw };
+            let lp = |prev: f64, tau: f64| {
+                if tau > 0.0 && prev > 0.0 { prev + (1.0 - (-dt / tau).exp()) * (map_raw - prev) } else { map_raw }
+            };
             let map_p = lp(self.ecus[ei].map_p, 0.5 * cyc);
             // a cycle-averaged MAP detects load transients (the intake pulsates within a cycle)
             let map_slow = lp(self.ecus[ei].map_slow, cyc);
@@ -231,7 +233,8 @@ impl Runtime {
                     let u = e.idle_base + e.idle_kp * (err - IDLE_LEAD * accel) + e.idle_i;
                     let saturated = (u >= hi && err > 0.0) || (u <= lo && err < 0.0);
                     if !saturated && !e.decel_cut && !e.rev_cut {
-                        e.idle_i = (e.idle_i + e.idle_ki * err * dt).clamp(-e.idle_base.max(0.0), hi - e.idle_base.min(hi));
+                        e.idle_i =
+                            (e.idle_i + e.idle_ki * err * dt).clamp(-e.idle_base.max(0.0), hi - e.idle_base.min(hi));
                     }
                     (e.idle_base + e.idle_kp * (err - IDLE_LEAD * accel) + e.idle_i).clamp(lo, hi)
                 } else {
@@ -262,28 +265,47 @@ impl Runtime {
                 let burned = lambda_meas.is_none_or(|l| l < CL_LEAN);
                 let flush = e.cl_hold > CL_FLUSH || (e.cl_hold > 0.0 && !burned);
                 let steady = e.map_rate.abs() < 0.5e5 && !flush;
-                if let (true, Some(lm)) = (e.closed_loop && t >= e.cl_start && !e.rev_cut && !e.decel_cut && steady, lambda_meas)
+                if let (true, Some(lm)) =
+                    (e.closed_loop && t >= e.cl_start && !e.rev_cut && !e.decel_cut && steady, lambda_meas)
                     && lm.is_finite()
                 {
                     let phi_meas = 1.0 / lm;
-                    e.trim = (e.trim + e.cl_gain * dt * (e.phi_target - phi_meas) / e.phi_target.max(1e-3)).clamp(-0.25, 0.25);
+                    e.trim = (e.trim + e.cl_gain * dt * (e.phi_target - phi_meas) / e.phi_target.max(1e-3))
+                        .clamp(-0.25, 0.25);
                 }
-                let ve = e.ve.eval(rpm).clamp(0.0, 1.5) * (1.0 - e.ve_load * (1.0 - map_p / e.p_amb).clamp(0.0, 1.0)).max(0.05);
+                let ve = e.ve.eval(rpm).clamp(0.0, 1.5)
+                    * (1.0 - e.ve_load * (1.0 - map_p / e.p_amb).clamp(0.0, 1.0)).max(0.05);
                 let m_air = ve * map_p * e.vd / (r_gas * map_t).max(1e-6);
                 let enrich = 1.0 + (e.accel_enrich * e.map_rate.max(0.0) / 1e5).min(0.6);
-                e.fuel_mass = if e.rev_cut || e.decel_cut { 0.0 } else { m_air * e.fa_stoich * e.phi_target * (1.0 + e.trim) * enrich };
+                e.fuel_mass = if e.rev_cut || e.decel_cut {
+                    0.0
+                } else {
+                    m_air * e.fa_stoich * e.phi_target * (1.0 + e.trim) * enrich
+                };
                 // ---- ignition
                 let load = (map_p / e.p_amb).clamp(0.0, 1.2);
-                e.advance = e.adv_offset + match e.adv_const {
-                    Some(a) => a,
-                    None => e.adv_table.eval(rpm) + e.adv_load * (1.0 - load).max(0.0),
-                };
+                e.advance = e.adv_offset
+                    + match e.adv_const {
+                        Some(a) => a,
+                        None => e.adv_table.eval(rpm) + e.adv_load * (1.0 - load).max(0.0),
+                    };
                 e.rpm = rpm;
                 e.map_p = map_p;
                 e.map_t = map_t;
                 e.lambda_meas = lambda_meas.unwrap_or(f64::NAN);
                 e.pedal_now = pedal;
-                (e.throttle_cmd, e.rev_cut || e.decel_cut, e.fuel_mass, e.eoi, e.film_comp, e.advance, e.throttles.len(), e.injectors.len(), e.cyls.len(), e.rotors.len())
+                (
+                    e.throttle_cmd,
+                    e.rev_cut || e.decel_cut,
+                    e.fuel_mass,
+                    e.eoi,
+                    e.film_comp,
+                    e.advance,
+                    e.throttles.len(),
+                    e.injectors.len(),
+                    e.cyls.len(),
+                    e.rotors.len(),
+                )
             };
             // ---- commands to the actuators (indexed in place without cloning Vecs or Ecu)
             for ti in 0..n_thr {
@@ -378,7 +400,16 @@ impl Runtime {
             }
             None => false,
         };
-        let spray = match inj.ext { Some(r) => r.max(0.0), None => if open { inj.rate } else { 0.0 } };
+        let spray = match inj.ext {
+            Some(r) => r.max(0.0),
+            None => {
+                if open {
+                    inj.rate
+                } else {
+                    0.0
+                }
+            }
+        };
         let film_evap = if inj.direct || inj.film_tau <= 0.0 { 0.0 } else { inj.film / inj.film_tau };
         let x = if inj.direct { 0.0 } else { inj.film_x.clamp(0.0, 1.0) };
         let to_gas = (1.0 - x) * spray + film_evap;
@@ -428,9 +459,10 @@ impl Runtime {
             let start = inj.eoi - dur;
             // the latched pulse ends at its end angle
             if let Some((s, e, _)) = inj.pulse
-                && (phi - s).rem_euclid(period) >= (e - s).rem_euclid(period) {
-                    inj.pulse = None;
-                }
+                && (phi - s).rem_euclid(period) >= (e - s).rem_euclid(period)
+            {
+                inj.pulse = None;
+            }
             // the window [start, eoi) moves with the commanded mass: re-arm outside of it, open on
             // the first step inside (a crossing test would miss cycles when the start jumps back)
             if inj.pulse.is_none() {
@@ -467,16 +499,21 @@ impl Runtime {
             let gamma = v.mix.map(|m| m.gamma(v.t)).unwrap_or(1.33).clamp(1.2, 1.4);
             let sp = self.cyls[ci].spark.as_mut().unwrap();
             sp.since += w * dt;
-            if burning && xb < 0.98
-                && let Some((p1, _, t1)) = ivc {
-                    // unburned gas compressed isentropically from IVC; Douaud–Eyzat delay [s]
-                    let tu = t1 * (p / p1.max(1.0)).powf((gamma - 1.0) / gamma);
-                    let tau = 17.68e-3 * (sp.octane / 100.0).powf(3.402) * (p / 101325.0).max(1e-3).powf(-1.7) * (3800.0 / tu).exp();
-                    sp.knock += dt / tau.max(1e-12);
-                    if sp.knock >= 1.0 && sp.knock_onset.is_none() {
-                        sp.knock_onset = Some(phi_now);
-                    }
+            if burning
+                && xb < 0.98
+                && let Some((p1, _, t1)) = ivc
+            {
+                // unburned gas compressed isentropically from IVC; Douaud–Eyzat delay [s]
+                let tu = t1 * (p / p1.max(1.0)).powf((gamma - 1.0) / gamma);
+                let tau = 17.68e-3
+                    * (sp.octane / 100.0).powf(3.402)
+                    * (p / 101325.0).max(1e-3).powf(-1.7)
+                    * (3800.0 / tu).exp();
+                sp.knock += dt / tau.max(1e-12);
+                if sp.knock >= 1.0 && sp.knock_onset.is_none() {
+                    sp.knock_onset = Some(phi_now);
                 }
+            }
         }
         // rotary rotors: degrees since spark, knock integral of the currently burning chamber
         for ri in 0..self.rotors.len() {
@@ -488,7 +525,8 @@ impl Runtime {
             let mut active_k: Option<(f64, f64, f64, f64, f64, f64)> = None;
             for j in 0..3 {
                 let ch = &r.ch[j];
-                if ch.burning && ch.xb < 0.98
+                if ch.burning
+                    && ch.xb < 0.98
                     && let Some((p1, _, t1)) = ch.ivc
                 {
                     let v = &self.vols[ch.vol];
@@ -502,7 +540,10 @@ impl Runtime {
             sp.since += w * dt;
             if let Some((p, p1, t1, gamma, alpha_now, _)) = active_k {
                 let tu = t1 * (p / p1.max(1.0)).powf((gamma - 1.0) / gamma);
-                let tau = 17.68e-3 * (sp.octane / 100.0).powf(3.402) * (p / 101325.0).max(1e-3).powf(-1.7) * (3800.0 / tu).exp();
+                let tau = 17.68e-3
+                    * (sp.octane / 100.0).powf(3.402)
+                    * (p / 101325.0).max(1e-3).powf(-1.7)
+                    * (3800.0 / tu).exp();
                 sp.knock += dt / tau.max(1e-12);
                 if sp.knock >= 1.0 && sp.knock_onset.is_none() {
                     sp.knock_onset = Some(alpha_now);
@@ -529,7 +570,13 @@ impl Runtime {
             let phi_mix = self.phi_of(&v.y);
             let fuel: f64 = self.chem.fuel_species().iter().map(|k| v.y[*k]).sum();
             let rpm = c.omega.abs() * 30.0 / PI;
-            let (dur0, delay_ms) = (match c.comb { super::net::Comb::Spark { dur0, .. } => dur0, _ => 45.0 }, sp.delay_ms);
+            let (dur0, delay_ms) = (
+                match c.comb {
+                    super::net::Comb::Spark { dur0, .. } => dur0,
+                    _ => 45.0,
+                },
+                sp.delay_ms,
+            );
             let w_deg = c.omega.abs().to_degrees();
             let sp = self.cyls[ci].spark.as_mut().unwrap();
             sp.since = 0.0;
@@ -568,7 +615,14 @@ impl Runtime {
                 let phi_mix = self.phi_of(&v.y);
                 let fuel: f64 = self.chem.fuel_species().iter().map(|k| v.y[*k]).sum();
                 let rpm = r.omega.abs() * 30.0 / PI;
-                let (dur0, delay_ms, split) = (match r.comb { Comb::Spark { dur0, .. } => dur0, _ => 68.0 }, sp.delay_ms, r.spark_split_deg);
+                let (dur0, delay_ms, split) = (
+                    match r.comb {
+                        Comb::Spark { dur0, .. } => dur0,
+                        _ => 68.0,
+                    },
+                    sp.delay_ms,
+                    r.spark_split_deg,
+                );
                 let w_deg = r.omega.abs().to_degrees();
                 let r_mut = &mut self.rotors[ri];
                 let sp = r_mut.spark.as_mut().unwrap();

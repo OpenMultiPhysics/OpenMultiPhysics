@@ -153,7 +153,14 @@ impl MappedMachine {
                 torque[i * nq + j] = avg(&lut.torque);
             }
         }
-        Ok(MappedMachine { id_grid: lut.id_grid.clone(), iq_grid: lut.iq_grid.clone(), psi_d, psi_q, torque, lut: Arc::new(lut) })
+        Ok(MappedMachine {
+            id_grid: lut.id_grid.clone(),
+            iq_grid: lut.iq_grid.clone(),
+            psi_d,
+            psi_q,
+            torque,
+            lut: Arc::new(lut),
+        })
     }
 
     fn bilinear(&self, v: &[f64], id: f64, iq: f64) -> f64 {
@@ -203,7 +210,15 @@ fn pmsm_preset(name: &str) -> Option<(f64, f64, f64, f64, f64)> {
 
 impl PmsmSpec {
     pub fn linear(pole_pairs: f64, rs: f64, ld: f64, lq: f64, psif: f64) -> PmsmSpec {
-        PmsmSpec { pole_pairs, rs, machine: MachineKind::Linear { ld, lq, psif }, k_hyst: 0.0, k_eddy: 0.0, t_coulomb: 0.0, b_visc: 0.0 }
+        PmsmSpec {
+            pole_pairs,
+            rs,
+            machine: MachineKind::Linear { ld, lq, psif },
+            k_hyst: 0.0,
+            k_eddy: 0.0,
+            t_coulomb: 0.0,
+            b_visc: 0.0,
+        }
     }
 
     /// Reads the machine data of an `el_pmsm` component (preset, `pp`, `rs`, `ld`, `lq`, `psif`, `machine_lut` /
@@ -219,7 +234,9 @@ impl PmsmSpec {
         let (pp, rs, ld, lq, psif) = match pmsm_preset(&choice) {
             Some(v) => v,
             None => {
-                let g = |k: &str| attr_num(project, c, k).ok_or_else(|| format!("'{}': attribute '{k}' is missing", c.name));
+                let g = |k: &str| {
+                    attr_num(project, c, k).ok_or_else(|| format!("'{}': attribute '{k}' is missing", c.name))
+                };
                 (g("pp")?, g("rs")?, g("ld")?, g("lq")?, g("psif")?)
             }
         };
@@ -243,7 +260,11 @@ impl PmsmSpec {
 }
 
 fn attr(project: &Project, c: &Component, key: &str) -> Option<Value> {
-    let v = c.params.get(key).cloned().or_else(|| crate::library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()))?;
+    let v = c
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| crate::library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()))?;
     if let Value::Param(name) = &v {
         let p = project.cases.params.iter().find(|p| &p.name == name)?;
         return p.values.first().map(|x| Value::Num(*x));
@@ -281,7 +302,11 @@ impl DriveLimits {
 /// Reads machine data and limits of the first `el_pmsm` of `project` (limits from an `el_foc` `i_max` / `k_u` and an
 /// `el_inverter3` `vdc_nom`; defaults 540 V, 0.95, 1.5 × rated current of nothing → 12 A when missing).
 pub fn drive_from_project(project: &Project) -> Result<(String, PmsmSpec, DriveLimits), String> {
-    let m = project.components.iter().find(|c| c.kind == "el_pmsm").ok_or_else(|| "the model has no el_pmsm".to_string())?;
+    let m = project
+        .components
+        .iter()
+        .find(|c| c.kind == "el_pmsm")
+        .ok_or_else(|| "the model has no el_pmsm".to_string())?;
     let spec = PmsmSpec::from_component(project, m)?;
     let mut lim = DriveLimits { vdc: 540.0, k_u: 0.95, svpwm: true, i_max: 12.0 };
     if let Some(inv) = project.components.iter().find(|c| c.kind == "el_inverter3")
@@ -469,7 +494,11 @@ impl MotorDrive {
             best = Some(match best {
                 None => t,
                 Some(b) => {
-                    if sign > 0.0 { b.max(t) } else { b.min(t) }
+                    if sign > 0.0 {
+                        b.max(t)
+                    } else {
+                        b.min(t)
+                    }
                 }
             });
         }
@@ -546,7 +575,25 @@ impl MotorDrive {
         } else {
             0.0
         };
-        Some(OperatingPoint { omega_m, t_shaft, t_em, id, iq, i_amp, vd: e.vd, vq: e.vq, v_amp: e.v_amp, p_cu: e.p_cu, p_fe: e.p_fe, p_mech, p_out, p_in, loss_w: p_in - p_out, eta, regime })
+        Some(OperatingPoint {
+            omega_m,
+            t_shaft,
+            t_em,
+            id,
+            iq,
+            i_amp,
+            vd: e.vd,
+            vq: e.vq,
+            v_amp: e.v_amp,
+            p_cu: e.p_cu,
+            p_fe: e.p_fe,
+            p_mech,
+            p_out,
+            p_in,
+            loss_w: p_in - p_out,
+            eta,
+            regime,
+        })
     }
 
     /// Operating point for the **shaft** torque `t_shaft` at `omega_m`.
@@ -657,7 +704,8 @@ impl EffMap {
 
     /// Efficiency at `(ω, T_sh)` (lookup, NaN outside the envelope).
     pub fn eta_at(&self, omega: f64, torque: f64) -> f64 {
-        self.bilinear(&self.eta, omega, torque).unwrap_or_else(|| self.drive.operating_point(torque, omega.abs()).map(|p| p.eta).unwrap_or(f64::NAN))
+        self.bilinear(&self.eta, omega, torque)
+            .unwrap_or_else(|| self.drive.operating_point(torque, omega.abs()).map(|p| p.eta).unwrap_or(f64::NAN))
     }
 
     /// E1 lookup tables of the map (names `{prefix}_eta`, `_loss_w`, `_id`, `_iq`, `_v_amp` over speed [rpm] × shaft
@@ -668,13 +716,45 @@ impl EffMap {
         let ax_speed = TableAxis { name: "speed".into(), unit: "rpm".into(), coords: rpm.clone() };
         let ax_torque = TableAxis { name: "shaft torque".into(), unit: "N·m".into(), coords: self.torques.clone() };
         let mut out = Vec::new();
-        for (suffix, vals, unit) in [("eta", &self.eta, "-"), ("loss_w", &self.loss_w, "W"), ("id", &self.id, "A"), ("iq", &self.iq, "A"), ("v_amp", &self.v_amp, "V")] {
-            let mut t = TableAsset::new_2d(format!("{prefix}_{suffix}"), ax_speed.clone(), ax_torque.clone(), fin(vals), unit, TableInterp::Linear, TableExtrap::Clamp)?;
+        for (suffix, vals, unit) in [
+            ("eta", &self.eta, "-"),
+            ("loss_w", &self.loss_w, "W"),
+            ("id", &self.id, "A"),
+            ("iq", &self.iq, "A"),
+            ("v_amp", &self.v_amp, "V"),
+        ] {
+            let mut t = TableAsset::new_2d(
+                format!("{prefix}_{suffix}"),
+                ax_speed.clone(),
+                ax_torque.clone(),
+                fin(vals),
+                unit,
+                TableInterp::Linear,
+                TableExtrap::Clamp,
+            )?;
             t.description = "PMSM efficiency-map study (0 outside the torque envelope)".into();
             out.push(t);
         }
-        out.push(TableAsset::new_1d(format!("{prefix}_t_max"), "speed", "rpm", rpm.clone(), self.t_max.clone(), "N·m", TableInterp::Linear, TableExtrap::Clamp)?);
-        out.push(TableAsset::new_1d(format!("{prefix}_t_min"), "speed", "rpm", rpm, self.t_min.clone(), "N·m", TableInterp::Linear, TableExtrap::Clamp)?);
+        out.push(TableAsset::new_1d(
+            format!("{prefix}_t_max"),
+            "speed",
+            "rpm",
+            rpm.clone(),
+            self.t_max.clone(),
+            "N·m",
+            TableInterp::Linear,
+            TableExtrap::Clamp,
+        )?);
+        out.push(TableAsset::new_1d(
+            format!("{prefix}_t_min"),
+            "speed",
+            "rpm",
+            rpm,
+            self.t_min.clone(),
+            "N·m",
+            TableInterp::Linear,
+            TableExtrap::Clamp,
+        )?);
         Ok(out)
     }
 

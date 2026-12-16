@@ -17,25 +17,22 @@
 //! All quantities use SI units (m, s, K, Pa, mol, kg, A, V, W, J).
 
 pub mod aftertreatment;
+pub mod comps;
 pub mod dac;
 pub mod fuel_cell;
 pub mod p2d;
-pub mod comps;
+pub use comps::{channel_notes, defs, specific_help, validate};
 
 pub const R_GAS: f64 = 8.314_462_618_153_24;
 pub const FARADAY: f64 = 96_485.332_123_310_02;
 
 pub use aftertreatment::{
-    AftertreatmentTrainResult, CatalystBrick, CatalystKind, CatalystStepResult, DocKinetics,
-    DpfConfig, DpfStepResult, ExhaustGas, MonolithGeometry, ScrKinetics, WallFlowDpf,
+    AftertreatmentTrainResult, CatalystBrick, CatalystKind, CatalystStepResult, DocKinetics, DpfConfig, DpfStepResult,
+    ExhaustGas, MonolithGeometry, ScrKinetics, WallFlowDpf,
 };
-pub use dac::{
-    DacBedConfig, DacColumnSolver, DacCycleResult, DacStepResult, IsothermModel, SorbentMaterial,
-};
+pub use dac::{DacBedConfig, DacColumnSolver, DacCycleResult, DacStepResult, IsothermModel, SorbentMaterial};
 pub use fuel_cell::{
-    FuelCell1dResult, FuelCellChannel1d, FuelCellConfig, FuelCellPointResult, FuelCellSolver,
-    FuelCellTech, springer_lambda, springer_sigma_s_m,
+    FuelCell1dResult, FuelCellChannel1d, FuelCellConfig, FuelCellPointResult, FuelCellSolver, FuelCellTech,
+    springer_lambda, springer_sigma_s_m,
 };
-pub use p2d::{
-    LiIonCellParams, LiIonChemistry, P2dBatterySolver, P2dResult, P2dStepOutput, SpmeBatterySolver,
-};
+pub use p2d::{LiIonCellParams, LiIonChemistry, P2dBatterySolver, P2dResult, P2dStepOutput, SpmeBatterySolver};

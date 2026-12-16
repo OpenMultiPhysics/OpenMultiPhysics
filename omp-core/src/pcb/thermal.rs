@@ -53,12 +53,7 @@ impl ThermalLayer {
         let f = f_cu.clamp(0.0, 1.0);
         let k_xy = f * K_CU + (1.0 - f) * K_FR4;
         let k_z = 1.0 / (f / K_CU + (1.0 - f) / K_FR4);
-        Self {
-            name: name.into(),
-            thickness_mm,
-            k_xy_w_mk: k_xy,
-            k_z_w_mk: k_z,
-        }
+        Self { name: name.into(), thickness_mm, k_xy_w_mk: k_xy, k_z_w_mk: k_z }
     }
 }
 
@@ -125,11 +120,7 @@ impl BoardThermalProblem {
         let mut sources = Vec::new();
         for fp in &board.footprints {
             if fp.power_w > 1e-4 {
-                let layer_idx = if fp.layer == "B.Cu" {
-                    layers.len() - 1
-                } else {
-                    0
-                };
+                let layer_idx = if fp.layer == "B.Cu" { layers.len() - 1 } else { 0 };
                 sources.push(ThermalHeatSource {
                     name: fp.refdes.clone(),
                     layer_idx,
@@ -142,12 +133,7 @@ impl BoardThermalProblem {
         let thermal_vias = board
             .vias
             .iter()
-            .map(|v| ThermalViaCluster {
-                pos_mm: v.pos_mm,
-                count: 1,
-                drill_mm: v.drill_mm,
-                plating_mm: v.plating_mm,
-            })
+            .map(|v| ThermalViaCluster { pos_mm: v.pos_mm, count: 1, drill_mm: v.drill_mm, plating_mm: v.plating_mm })
             .collect();
 
         Self {
@@ -210,10 +196,7 @@ pub fn solve_board_thermal(
     let total_nodes = nl * nodes_per_layer;
     let node_id = |l: usize, ix: usize, iy: usize| l * nodes_per_layer + iy * nx + ix;
     let node_xy = |ix: usize, iy: usize| -> Point2 {
-        [
-            prob.bbox_mm.min[0] + (ix as f64) * dx_mm,
-            prob.bbox_mm.min[1] + (iy as f64) * dy_mm,
-        ]
+        [prob.bbox_mm.min[0] + (ix as f64) * dx_mm, prob.bbox_mm.min[1] + (iy as f64) * dy_mm]
     };
 
     // Nodal surface area weights (lumped control-volume area per node).
@@ -259,12 +242,8 @@ pub fn solve_board_thermal(
         if ov_total > 1e-12 {
             for (ix, iy, a) in cell_overlaps {
                 let q4 = 0.25 * src.power_w * (a / ov_total);
-                let corners = [
-                    node_id(l, ix, iy),
-                    node_id(l, ix + 1, iy),
-                    node_id(l, ix, iy + 1),
-                    node_id(l, ix + 1, iy + 1),
-                ];
+                let corners =
+                    [node_id(l, ix, iy), node_id(l, ix + 1, iy), node_id(l, ix, iy + 1), node_id(l, ix + 1, iy + 1)];
                 for id in corners {
                     q_in[id] += q4;
                     hit.push(id);
@@ -274,10 +253,8 @@ pub fn solve_board_thermal(
             hit.dedup();
         } else {
             let c = src.bbox_mm.center();
-            let ix = (((c[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize)
-                .clamp(0, (nx - 1) as isize) as usize;
-            let iy = (((c[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize)
-                .clamp(0, (ny - 1) as isize) as usize;
+            let ix = (((c[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let iy = (((c[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize).clamp(0, (ny - 1) as isize) as usize;
             let id = node_id(l, ix, iy);
             q_in[id] += src.power_w;
             hit.push(id);
@@ -308,10 +285,8 @@ pub fn solve_board_thermal(
     // Precompute thermal via nodal extra through-conductance `g_via_extra[ix, iy]` [W/K per m of height].
     let mut via_ka_node = vec![0.0_f64; nodes_per_layer];
     for vc in &prob.thermal_vias {
-        let ix = (((vc.pos_mm[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize)
-            .clamp(0, (nx - 1) as isize) as usize;
-        let iy = (((vc.pos_mm[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize)
-            .clamp(0, (ny - 1) as isize) as usize;
+        let ix = (((vc.pos_mm[0] - prob.bbox_mm.min[0]) / dx_mm).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let iy = (((vc.pos_mm[1] - prob.bbox_mm.min[1]) / dy_mm).round() as isize).clamp(0, (ny - 1) as isize) as usize;
         let r_out = 0.5 * vc.drill_mm.max(0.05) * 1e-3;
         let r_in = (r_out - vc.plating_mm.max(0.005) * 1e-3).max(0.0);
         let a_barrel = PI * (r_out * r_out - r_in * r_in) * (vc.count as f64);
@@ -326,8 +301,7 @@ pub fn solve_board_thermal(
     let b2 = [0.0, dy_m, -dy_m];
     let c2 = [-dx_m, 0.0, dx_m];
 
-    let mut base_triplets: Vec<Triplet<usize, usize, f64>> =
-        Vec::with_capacity(total_nodes * 10);
+    let mut base_triplets: Vec<Triplet<usize, usize, f64>> = Vec::with_capacity(total_nodes * 10);
 
     for (l, layer) in prob.layers.iter().enumerate() {
         let kt = layer.k_xy_w_mk.max(1e-4) * (layer.thickness_mm.max(1e-3) * 1e-3);
@@ -417,14 +391,14 @@ pub fn solve_board_thermal(
         let sym = match &cached_sym {
             Some(s) => s.clone(),
             None => {
-                let s = SymbolicLu::try_new(a_mat.symbolic())
-                    .map_err(|e| format!("thermal symbolic LU failed: {e:?}"))?;
+                let s =
+                    SymbolicLu::try_new(a_mat.symbolic()).map_err(|e| format!("thermal symbolic LU failed: {e:?}"))?;
                 cached_sym = Some(s.clone());
                 s
             }
         };
-        let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref())
-            .map_err(|e| format!("thermal numeric LU failed: {e:?}"))?;
+        let lu =
+            Lu::try_new_with_symbolic(sym, a_mat.as_ref()).map_err(|e| format!("thermal numeric LU failed: {e:?}"))?;
         let b_mat = Mat::<f64>::from_fn(total_nodes, 1, |i, _| rhs[i]);
         let sol = Solve::solve(&lu, &b_mat);
 
@@ -445,10 +419,10 @@ pub fn solve_board_thermal(
         let area = node_area[xy];
         let tt = temp_k[xy];
         let tb = temp_k[(nl - 1) * nodes_per_layer + xy];
-        total_power_out_w += area * (prob.h_top_w_m2k * (tt - t_amb_k)
-            + prob.emissivity * SIGMA_SB * (tt.powi(4) - t_amb_k.powi(4)));
-        total_power_out_w += area * (prob.h_bot_w_m2k * (tb - t_amb_k)
-            + prob.emissivity * SIGMA_SB * (tb.powi(4) - t_amb_k.powi(4)));
+        total_power_out_w +=
+            area * (prob.h_top_w_m2k * (tt - t_amb_k) + prob.emissivity * SIGMA_SB * (tt.powi(4) - t_amb_k.powi(4)));
+        total_power_out_w +=
+            area * (prob.h_bot_w_m2k * (tb - t_amb_k) + prob.emissivity * SIGMA_SB * (tb.powi(4) - t_amb_k.powi(4)));
     }
 
     let nodal_temp_c: Vec<f64> = temp_k.iter().map(|&tk| tk - 273.15).collect();
@@ -495,10 +469,7 @@ pub fn solve_board_thermal(
     let source_peak_temp_c = source_nodes
         .into_iter()
         .map(|(name, ids)| {
-            let peak = ids
-                .iter()
-                .map(|&id| nodal_temp_c[id])
-                .fold(f64::NEG_INFINITY, f64::max);
+            let peak = ids.iter().map(|&id| nodal_temp_c[id]).fold(f64::NEG_INFINITY, f64::max);
             (name, peak)
         })
         .collect();
@@ -526,13 +497,7 @@ pub fn solve_board_thermal(
 ///
 /// Total resistance from source peak to ambient is `R_total = R_1D + R_sp`, where
 /// `R_1D = t / (k π b²) + 1 / (h π b²)`.
-pub fn lee_yovanovich_spreading_resistance(
-    a_m: f64,
-    b_m: f64,
-    t_m: f64,
-    k_w_mk: f64,
-    h_w_m2k: f64,
-) -> (f64, f64) {
+pub fn lee_yovanovich_spreading_resistance(a_m: f64, b_m: f64, t_m: f64, k_w_mk: f64, h_w_m2k: f64) -> (f64, f64) {
     let a = a_m.max(1e-6);
     let b = b_m.max(a * 1.001);
     let t = t_m.max(1e-6);
@@ -543,8 +508,7 @@ pub fn lee_yovanovich_spreading_resistance(
     let tau = t / b;
     let bi = h * b / k;
     let lambda_c = PI + 1.0 / (PI.sqrt() * eps);
-    let phi_c = ((lambda_c * tau).tanh() + lambda_c / bi)
-        / (1.0 + (lambda_c / bi) * (lambda_c * tau).tanh());
+    let phi_c = ((lambda_c * tau).tanh() + lambda_c / bi) / (1.0 + (lambda_c / bi) * (lambda_c * tau).tanh());
     let psi_max = (1.0 - eps) / PI.sqrt() * phi_c;
     let r_sp = psi_max / (k * a * PI.sqrt());
     let r_1d = t / (k * PI * b * b) + 1.0 / (h * PI * b * b);
@@ -581,11 +545,7 @@ pub fn solve_electro_thermal(
 
     for it in 1..=max_iters.max(1) {
         iters = it;
-        last_delta = cell_t
-            .iter()
-            .zip(&th_res.cell_temp_c)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
+        last_delta = cell_t.iter().zip(&th_res.cell_temp_c).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         cell_t = th_res.cell_temp_c.clone();
         if last_delta <= tol_k {
             break;
@@ -594,10 +554,5 @@ pub fn solve_electro_thermal(
         th_res = solve_board_thermal(th_prob, Some(&pdn_res.cell_joule_w))?;
     }
 
-    Ok(ElectroThermalResult {
-        iterations: iters,
-        max_temp_delta_k: last_delta,
-        pdn: pdn_res,
-        thermal: th_res,
-    })
+    Ok(ElectroThermalResult { iterations: iters, max_temp_delta_k: last_delta, pdn: pdn_res, thermal: th_res })
 }

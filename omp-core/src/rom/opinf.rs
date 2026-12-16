@@ -18,7 +18,7 @@
 //! to round-off (discrete time, or continuous time with exact derivatives); with finite-difference
 //! derivatives the error is `O(Δt²)`.
 
-use super::linalg::{roundoff_ridge, tikhonov_lstsq, DMat};
+use super::linalg::{DMat, roundoff_ridge, tikhonov_lstsq};
 use super::pod::Pod;
 use super::snapshots::SnapshotSet;
 use serde::{Deserialize, Serialize};
@@ -111,7 +111,13 @@ impl ReducedSystem {
             x0: vec![0.0; r],
             input_names: (0..m).map(|k| format!("u{}", k + 1)).collect(),
             input_units: vec![String::new(); m],
-            outputs: OutputMap { names: (0..r).map(|k| format!("x{}", k + 1)).collect(), units: vec![String::new(); r], offset: vec![0.0; r], c: DMat::identity(r), d: DMat::zeros(r, 0) },
+            outputs: OutputMap {
+                names: (0..r).map(|k| format!("x{}", k + 1)).collect(),
+                units: vec![String::new(); r],
+                offset: vec![0.0; r],
+                c: DMat::identity(r),
+                d: DMat::zeros(r, 0),
+            },
             basis: None,
         }
     }
@@ -169,7 +175,8 @@ impl ReducedSystem {
                 let n = (dt / ms).ceil().max(1.0) as usize;
                 let h = dt / n as f64;
                 let r = self.r;
-                let (mut k1, mut k2, mut k3, mut k4, mut xt) = (vec![0.0; r], vec![0.0; r], vec![0.0; r], vec![0.0; r], vec![0.0; r]);
+                let (mut k1, mut k2, mut k3, mut k4, mut xt) =
+                    (vec![0.0; r], vec![0.0; r], vec![0.0; r], vec![0.0; r], vec![0.0; r]);
                 let mut s = vec![];
                 for _ in 0..n {
                     self.rhs_into(x, u, &mut k1, &mut s);
@@ -240,7 +247,13 @@ impl ReducedSystem {
                 c.set(row, k, pod.basis[i * r + k]);
             }
         }
-        self.outputs = OutputMap { names, units: vec![unit.to_string(); dofs.len()], offset: off, c, d: DMat::zeros(dofs.len(), 0) };
+        self.outputs = OutputMap {
+            names,
+            units: vec![unit.to_string(); dofs.len()],
+            offset: off,
+            c,
+            d: DMat::zeros(dofs.len(), 0),
+        };
         Ok(())
     }
 }
@@ -272,7 +285,13 @@ pub struct OpInfOptions {
 
 impl Default for OpInfOptions {
     fn default() -> Self {
-        OpInfOptions { mode: TimeMode::Continuous { max_step: 0.0 }, constant: true, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 }
+        OpInfOptions {
+            mode: TimeMode::Continuous { max_step: 0.0 },
+            constant: true,
+            quadratic: false,
+            reg_linear: 0.0,
+            reg_quadratic: 0.0,
+        }
     }
 }
 
@@ -289,7 +308,9 @@ pub fn fd_derivative(times: &[f64], xs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, St
         }
     }
     let r = xs[0].len();
-    let comb = |w: [f64; 3], i: [usize; 3]| -> Vec<f64> { (0..r).map(|j| w[0] * xs[i[0]][j] + w[1] * xs[i[1]][j] + w[2] * xs[i[2]][j]).collect() };
+    let comb = |w: [f64; 3], i: [usize; 3]| -> Vec<f64> {
+        (0..r).map(|j| w[0] * xs[i[0]][j] + w[1] * xs[i[1]][j] + w[2] * xs[i[2]][j]).collect()
+    };
     if n == 2 {
         let h = times[1] - times[0];
         let d: Vec<f64> = (0..r).map(|j| (xs[1][j] - xs[0][j]) / h).collect();
@@ -306,14 +327,18 @@ pub fn fd_derivative(times: &[f64], xs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, St
     }
     {
         let (h1, h2) = (times[n - 2] - times[n - 3], times[n - 1] - times[n - 2]);
-        out.push(comb([h2 / (h1 * (h1 + h2)), -(h1 + h2) / (h1 * h2), (2.0 * h2 + h1) / (h2 * (h1 + h2))], [n - 3, n - 2, n - 1]));
+        out.push(comb(
+            [h2 / (h1 * (h1 + h2)), -(h1 + h2) / (h1 * h2), (2.0 * h2 + h1) / (h2 * (h1 + h2))],
+            [n - 3, n - 2, n - 1],
+        ));
     }
     Ok(out)
 }
 
 /// Infers the reduced operators from trajectories of reduced states.
 pub fn opinf_fit(trajs: &[Trajectory], opts: &OpInfOptions) -> Result<ReducedSystem, String> {
-    let first = trajs.iter().find(|t| !t.states.is_empty()).ok_or("operator inference needs at least one trajectory")?;
+    let first =
+        trajs.iter().find(|t| !t.states.is_empty()).ok_or("operator inference needs at least one trajectory")?;
     let r = first.states[0].len();
     let m = first.inputs.first().map(|u| u.len()).unwrap_or(0);
     if r == 0 {
@@ -337,7 +362,9 @@ pub fn opinf_fit(trajs: &[Trajectory], opts: &OpInfOptions) -> Result<ReducedSys
             return Err(format!("trajectory {ti}: {} input samples of dimension {m} expected", k));
         }
         let (idx, targets): (Vec<usize>, Vec<Vec<f64>>) = match opts.mode {
-            TimeMode::Discrete { .. } => ((0..k.saturating_sub(1)).collect(), (1..k).map(|j| tr.states[j].clone()).collect()),
+            TimeMode::Discrete { .. } => {
+                ((0..k.saturating_sub(1)).collect(), (1..k).map(|j| tr.states[j].clone()).collect())
+            }
             TimeMode::Continuous { .. } => {
                 let d = match &tr.derivs {
                     Some(d) => {
@@ -369,7 +396,10 @@ pub fn opinf_fit(trajs: &[Trajectory], opts: &OpInfOptions) -> Result<ReducedSys
         }
     }
     if rows_d.len() < q {
-        return Err(format!("operator inference: {} data rows for {q} unknowns per state (add snapshots or regularize)", rows_d.len()));
+        return Err(format!(
+            "operator inference: {} data rows for {q} unknowns per state (add snapshots or regularize)",
+            rows_d.len()
+        ));
     }
     let d = DMat::from_rows(&rows_d)?;
     let rr = DMat::from_rows(&rows_r)?;

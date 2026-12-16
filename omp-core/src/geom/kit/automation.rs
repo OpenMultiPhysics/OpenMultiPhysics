@@ -8,15 +8,13 @@
 
 use super::{
     GAP, add_joint, box_mass, c_channel_x_mass, cyl_mass, expose_param, ibeam_mass, lin_motor,
-    make_beveled_housing_part, make_c_channel_x_part, make_chamfered_box_part, make_domed_cap_part,
-    make_ibeam_part, make_lidar_head_part, make_metadata, make_port, make_ribbed_pedestal_part,
-    make_roller_part, make_signal, make_spindle_nose_part, make_stepped_column_part,
-    make_stepped_drum_part, make_wheel_hub_part, param_range, place_part, resolve_preset_param,
-    ribbed_pedestal_mass, rot_motor,
+    make_beveled_housing_part, make_c_channel_x_part, make_chamfered_box_part, make_domed_cap_part, make_ibeam_part,
+    make_lidar_head_part, make_metadata, make_port, make_ribbed_pedestal_part, make_roller_part, make_signal,
+    make_spindle_nose_part, make_stepped_column_part, make_stepped_drum_part, make_wheel_hub_part, param_range,
+    place_part, resolve_preset_param, ribbed_pedestal_mass, rot_motor,
 };
 use omp_cad::{
-    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind,
-    SimReadyMetadata, SizePreset,
+    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind, SimReadyMetadata, SizePreset,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -25,10 +23,7 @@ use std::f64::consts::{PI, TAU};
 /// power-and-force-limiting payload classes (`Small`: 5 kg / 850 mm, `Default`: 12 kg / 1300 mm,
 /// `Large`: 16 kg / 900 mm), optional floor pedestal (`pedestal_height`), ISO 9409-1-50-4-M6 tool
 /// flange port, 6 revolute joints, and PLC-ready safety/motion I/O.
-pub fn build_cobot_6axis(
-    preset: SizePreset,
-    overrides: &BTreeMap<String, f64>,
-) -> (AssemblyAsset, SimReadyMetadata) {
+pub fn build_cobot_6axis(preset: SizePreset, overrides: &BTreeMap<String, f64>) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
         param_range(
             "payload_kg",
@@ -113,7 +108,15 @@ pub fn build_cobot_6axis(
         &mut asm,
         "shoulder_link",
         "J1 Shoulder Turret",
-        make_stepped_drum_part("cobot_shoulder", "Shoulder Turret", "motor_housing", [0.0, 0.0, 1.0], base_r * 0.92, sh_h, 18),
+        make_stepped_drum_part(
+            "cobot_shoulder",
+            "Shoulder Turret",
+            "motor_housing",
+            [0.0, 0.0, 1.0],
+            base_r * 0.92,
+            sh_h,
+            18,
+        ),
         [0.0, 0.0, z_sh],
         [0.0; 3],
         false,
@@ -204,17 +207,110 @@ pub fn build_cobot_6axis(
     mass_est += 0.65 * cyl_mass(fl_r, fl_h, "steel_aisi304");
 
     // 6 Revolute Joints.
-    add_joint(&mut asm, "j1_base", "Base Pan J1", JointKind::Revolute, Some("base_link"), "shoulder_link", [0.0, 0.0, z_base_bot + base_h], [0.0, 0.0, 1.0], Some([-TAU, TAU]), rot_motor("Angle", 0.0), "kit:cobot_j1");
-    add_joint(&mut asm, "j2_shoulder", "Shoulder Lift J2", JointKind::Revolute, Some("shoulder_link"), "upper_arm_link", [0.0, y_sh_off, z_j2_piv], [0.0, 1.0, 0.0], Some([-TAU, TAU]), rot_motor("Angle", 0.0), "kit:cobot_j2");
-    add_joint(&mut asm, "j3_elbow", "Elbow Pitch J3", JointKind::Revolute, Some("upper_arm_link"), "forearm_link", [0.0, y_fore, z_j3_piv], [0.0, 1.0, 0.0], Some([-PI, PI]), rot_motor("Angle", 0.0), "kit:cobot_j3");
-    add_joint(&mut asm, "j4_wrist1", "Wrist 1 J4", JointKind::Revolute, Some("forearm_link"), "wrist_1_link", [x_w1, y_fore, z_j3_piv], [0.0, 1.0, 0.0], Some([-TAU, TAU]), rot_motor("Angle", 0.0), "kit:cobot_j4");
-    add_joint(&mut asm, "j5_wrist2", "Wrist 2 J5", JointKind::Revolute, Some("wrist_1_link"), "wrist_2_link", [x_w1, y_fore, z_w2], [0.0, 0.0, 1.0], Some([-TAU, TAU]), rot_motor("Angle", 0.0), "kit:cobot_j5");
-    add_joint(&mut asm, "j6_wrist3", "Wrist 3 Flange J6", JointKind::Revolute, Some("wrist_2_link"), "tool_flange_link", [x_w1, y_fore, z_fl], [0.0, 0.0, 1.0], Some([-TAU, TAU]), rot_motor("Angle", 0.0), "kit:cobot_j6");
+    add_joint(
+        &mut asm,
+        "j1_base",
+        "Base Pan J1",
+        JointKind::Revolute,
+        Some("base_link"),
+        "shoulder_link",
+        [0.0, 0.0, z_base_bot + base_h],
+        [0.0, 0.0, 1.0],
+        Some([-TAU, TAU]),
+        rot_motor("Angle", 0.0),
+        "kit:cobot_j1",
+    );
+    add_joint(
+        &mut asm,
+        "j2_shoulder",
+        "Shoulder Lift J2",
+        JointKind::Revolute,
+        Some("shoulder_link"),
+        "upper_arm_link",
+        [0.0, y_sh_off, z_j2_piv],
+        [0.0, 1.0, 0.0],
+        Some([-TAU, TAU]),
+        rot_motor("Angle", 0.0),
+        "kit:cobot_j2",
+    );
+    add_joint(
+        &mut asm,
+        "j3_elbow",
+        "Elbow Pitch J3",
+        JointKind::Revolute,
+        Some("upper_arm_link"),
+        "forearm_link",
+        [0.0, y_fore, z_j3_piv],
+        [0.0, 1.0, 0.0],
+        Some([-PI, PI]),
+        rot_motor("Angle", 0.0),
+        "kit:cobot_j3",
+    );
+    add_joint(
+        &mut asm,
+        "j4_wrist1",
+        "Wrist 1 J4",
+        JointKind::Revolute,
+        Some("forearm_link"),
+        "wrist_1_link",
+        [x_w1, y_fore, z_j3_piv],
+        [0.0, 1.0, 0.0],
+        Some([-TAU, TAU]),
+        rot_motor("Angle", 0.0),
+        "kit:cobot_j4",
+    );
+    add_joint(
+        &mut asm,
+        "j5_wrist2",
+        "Wrist 2 J5",
+        JointKind::Revolute,
+        Some("wrist_1_link"),
+        "wrist_2_link",
+        [x_w1, y_fore, z_w2],
+        [0.0, 0.0, 1.0],
+        Some([-TAU, TAU]),
+        rot_motor("Angle", 0.0),
+        "kit:cobot_j5",
+    );
+    add_joint(
+        &mut asm,
+        "j6_wrist3",
+        "Wrist 3 Flange J6",
+        JointKind::Revolute,
+        Some("wrist_2_link"),
+        "tool_flange_link",
+        [x_w1, y_fore, z_fl],
+        [0.0, 0.0, 1.0],
+        Some([-TAU, TAU]),
+        rot_motor("Angle", 0.0),
+        "kit:cobot_j6",
+    );
 
     let ports = vec![
-        make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(2.0 * base_r)),
-        make_port("tool_flange", PortKind::ToolFlange, [x_w1, y_fore, z_tcp], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(0.050)),
-        make_port("power_inlet", PortKind::PowerInlet, [-base_r, 0.0, z_base], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.024)),
+        make_port(
+            "base_mount",
+            PortKind::BaseMount,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            Some(2.0 * base_r),
+        ),
+        make_port(
+            "tool_flange",
+            PortKind::ToolFlange,
+            [x_w1, y_fore, z_tcp],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            Some(0.050),
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [-base_r, 0.0, z_base],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.024),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -227,18 +323,126 @@ pub fn build_cobot_6axis(
             reach * 1000.0
         ),
         signals: vec![
-            make_signal("CBT_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Collaborative safety E-stop healthy", "base_link", "estop_ok"),
-            make_signal("CBT_PFL_SAFE", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "ISO/TS 15066 force/torque limit normal", "base_link", "pfl_ok"),
-            make_signal("CBT_PROG_RUN", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Start robot task program", "base_link", "run_cmd"),
-            make_signal("CBT_BUSY", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Manipulator in motion", "base_link", "busy"),
-            make_signal("CBT_GRIPPER_CMD", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Tool flange gripper close DO", "tool_flange_link", "grip_cmd"),
-            make_signal("CBT_GRIPPER_CLOSED", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Tool flange part gripped DI", "tool_flange_link", "gripped"),
-            make_signal("CBT_J1_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Joint 1 target angle", "j1_base", "angle_cmd"),
-            make_signal("CBT_J2_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Joint 2 target angle", "j2_shoulder", "angle_cmd"),
-            make_signal("CBT_J3_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Joint 3 target angle", "j3_elbow", "angle_cmd"),
-            make_signal("CBT_J4_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Joint 4 target angle", "j4_wrist1", "angle_cmd"),
-            make_signal("CBT_J5_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Joint 5 target angle", "j5_wrist2", "angle_cmd"),
-            make_signal("CBT_J6_CMD_RAD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Joint 6 target angle", "j6_wrist3", "angle_cmd"),
+            make_signal(
+                "CBT_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Collaborative safety E-stop healthy",
+                "base_link",
+                "estop_ok",
+            ),
+            make_signal(
+                "CBT_PFL_SAFE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "ISO/TS 15066 force/torque limit normal",
+                "base_link",
+                "pfl_ok",
+            ),
+            make_signal(
+                "CBT_PROG_RUN",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Start robot task program",
+                "base_link",
+                "run_cmd",
+            ),
+            make_signal(
+                "CBT_BUSY",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Manipulator in motion",
+                "base_link",
+                "busy",
+            ),
+            make_signal(
+                "CBT_GRIPPER_CMD",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Tool flange gripper close DO",
+                "tool_flange_link",
+                "grip_cmd",
+            ),
+            make_signal(
+                "CBT_GRIPPER_CLOSED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Tool flange part gripped DI",
+                "tool_flange_link",
+                "gripped",
+            ),
+            make_signal(
+                "CBT_J1_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Joint 1 target angle",
+                "j1_base",
+                "angle_cmd",
+            ),
+            make_signal(
+                "CBT_J2_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Joint 2 target angle",
+                "j2_shoulder",
+                "angle_cmd",
+            ),
+            make_signal(
+                "CBT_J3_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Joint 3 target angle",
+                "j3_elbow",
+                "angle_cmd",
+            ),
+            make_signal(
+                "CBT_J4_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Joint 4 target angle",
+                "j4_wrist1",
+                "angle_cmd",
+            ),
+            make_signal(
+                "CBT_J5_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Joint 5 target angle",
+                "j5_wrist2",
+                "angle_cmd",
+            ),
+            make_signal(
+                "CBT_J6_CMD_RAD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad",
+                0.0,
+                "Joint 6 target angle",
+                "j6_wrist3",
+                "angle_cmd",
+            ),
         ],
     };
 
@@ -301,19 +505,10 @@ pub fn build_mdr_accumulation_conveyor(
         ),
     ];
 
-    let zones = resolve_preset_param(&ranges, "zone_count", preset, 3.0, 5.0, 8.0, overrides)
-        .round()
-        .clamp(3.0, 10.0) as usize;
+    let zones =
+        resolve_preset_param(&ranges, "zone_count", preset, 3.0, 5.0, 8.0, overrides).round().clamp(3.0, 10.0) as usize;
     let lane_w = resolve_preset_param(&ranges, "lane_width", preset, 0.45, 0.60, 0.85, overrides);
-    let tor_h = resolve_preset_param(
-        &ranges,
-        "conveying_height",
-        preset,
-        0.78,
-        0.85,
-        0.92,
-        overrides,
-    );
+    let tor_h = resolve_preset_param(&ranges, "conveying_height", preset, 0.78, 0.85, 0.92, overrides);
     let zone_l = resolve_preset_param(&ranges, "zone_length", preset, 0.50, 0.60, 0.70, overrides);
 
     let total_l = (zones as f64) * zone_l;
@@ -407,10 +602,46 @@ pub fn build_mdr_accumulation_conveyor(
     let y_pe = y_rail + 0.5 * rail_t + GAP + 0.5 * pe_s;
 
     let mut signals = vec![
-        make_signal("CONV_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Conveyor line E-stop healthy", "rail_left", "estop_ok"),
-        make_signal("CONV_SPEED_MPS", PlcIoDir::Ao, PlcIoType::Real, "m/s", 0.50, "Global MDR nominal conveying speed", "rail_left", "speed_cmd"),
-        make_signal("CONV_UPSTREAM_RDY", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Upstream transfer ready handshake", "conveyor_in", "upstream_rdy"),
-        make_signal("CONV_DOWNSTREAM_CLR", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Downstream zone clear to discharge", "conveyor_out", "downstream_clr"),
+        make_signal(
+            "CONV_ESTOP_OK",
+            PlcIoDir::Di,
+            PlcIoType::Bool,
+            "",
+            1.0,
+            "Conveyor line E-stop healthy",
+            "rail_left",
+            "estop_ok",
+        ),
+        make_signal(
+            "CONV_SPEED_MPS",
+            PlcIoDir::Ao,
+            PlcIoType::Real,
+            "m/s",
+            0.50,
+            "Global MDR nominal conveying speed",
+            "rail_left",
+            "speed_cmd",
+        ),
+        make_signal(
+            "CONV_UPSTREAM_RDY",
+            PlcIoDir::Di,
+            PlcIoType::Bool,
+            "",
+            0.0,
+            "Upstream transfer ready handshake",
+            "conveyor_in",
+            "upstream_rdy",
+        ),
+        make_signal(
+            "CONV_DOWNSTREAM_CLR",
+            PlcIoDir::Di,
+            PlcIoType::Bool,
+            "",
+            1.0,
+            "Downstream zone clear to discharge",
+            "conveyor_out",
+            "downstream_clr",
+        ),
     ];
 
     for z in 0..zones {
@@ -488,9 +719,30 @@ pub fn build_mdr_accumulation_conveyor(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("conveyor_in", PortKind::ConveyorIn, [-0.5 * total_l, 0.0, tor_h], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("conveyor_out", PortKind::ConveyorOut, [0.5 * total_l, 0.0, tor_h], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("power_inlet", PortKind::PowerInlet, [0.0, -y_rail - 0.5 * rail_t, z_rail], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], Some(0.025)),
+        make_port(
+            "conveyor_in",
+            PortKind::ConveyorIn,
+            [-0.5 * total_l, 0.0, tor_h],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "conveyor_out",
+            PortKind::ConveyorOut,
+            [0.5 * total_l, 0.0, tor_h],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [0.0, -y_rail - 0.5 * rail_t, z_rail],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.025),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -524,9 +776,33 @@ pub fn build_powered_belt_conveyor(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("length", 2.40, 0.80, 6.00, "m", "Pulley center-to-center conveyor length", "CEMA Belt Conveyors for Bulk & Unit Materials"),
-        param_range("belt_width", 0.50, 0.25, 1.20, "m", "Flat PVC/urethane conveying belt width", "CEMA unit-handling belt sizing"),
-        param_range("conveying_height", 0.85, 0.50, 1.20, "m", "Top-of-belt conveying elevation above floor", "ISO 14738 conveyor working elevation"),
+        param_range(
+            "length",
+            2.40,
+            0.80,
+            6.00,
+            "m",
+            "Pulley center-to-center conveyor length",
+            "CEMA Belt Conveyors for Bulk & Unit Materials",
+        ),
+        param_range(
+            "belt_width",
+            0.50,
+            0.25,
+            1.20,
+            "m",
+            "Flat PVC/urethane conveying belt width",
+            "CEMA unit-handling belt sizing",
+        ),
+        param_range(
+            "conveying_height",
+            0.85,
+            0.50,
+            1.20,
+            "m",
+            "Top-of-belt conveying elevation above floor",
+            "ISO 14738 conveyor working elevation",
+        ),
     ];
 
     let len = resolve_preset_param(&ranges, "length", preset, 1.60, 2.40, 3.60, overrides);
@@ -546,9 +822,28 @@ pub fn build_powered_belt_conveyor(
     let y_rail = 0.5 * bw + GAP + 0.5 * rail_t;
 
     // Side C-channel rails (opening inward toward belt & pulleys).
-    let rail_p = make_c_channel_x_part("belt_rail", "Belt Conveyor Side Frame", "al_extrusion", len, rail_t, rail_h, false);
-    place_part(&mut asm, "frame_left", "Left Side Frame", rail_p.clone(), [0.0, y_rail, z_rail], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "frame_right", "Right Side Frame", rail_p, [0.0, -y_rail, z_rail], [0.0, 0.0, PI], true, PhysicsRole::RigidBody);
+    let rail_p =
+        make_c_channel_x_part("belt_rail", "Belt Conveyor Side Frame", "al_extrusion", len, rail_t, rail_h, false);
+    place_part(
+        &mut asm,
+        "frame_left",
+        "Left Side Frame",
+        rail_p.clone(),
+        [0.0, y_rail, z_rail],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "frame_right",
+        "Right Side Frame",
+        rail_p,
+        [0.0, -y_rail, z_rail],
+        [0.0, 0.0, PI],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     // 4 flanged steel support legs.
     let leg_s = 0.05;
@@ -556,7 +851,16 @@ pub fn build_powered_belt_conveyor(
     let leg_p = make_ribbed_pedestal_part("belt_leg", "Conveyor Leg", "steel_s355", leg_s, leg_s, leg_h);
     let lx = 0.5 * len - 0.18;
     for (id, sx, sy) in [("leg_fl", -1.0, 1.0), ("leg_fr", -1.0, -1.0), ("leg_rl", 1.0, 1.0), ("leg_rr", 1.0, -1.0)] {
-        place_part(&mut asm, id, "Support Leg", leg_p.clone(), [sx * lx, sy * y_rail, 0.5 * leg_h], [0.0; 3], true, PhysicsRole::RigidBody);
+        place_part(
+            &mut asm,
+            id,
+            "Support Leg",
+            leg_p.clone(),
+            [sx * lx, sy * y_rail, 0.5 * leg_h],
+            [0.0; 3],
+            true,
+            PhysicsRole::RigidBody,
+        );
     }
 
     // Flat PVC belt deck strictly between head and tail pulleys (inner tangent planes at ±(len/2 - 2*pul_r)).
@@ -576,8 +880,26 @@ pub fn build_powered_belt_conveyor(
     // Head drive pulley (+X) & tail idler pulley (-X).
     let pul_p = make_roller_part("belt_pulley", "Crowned Steel Pulley", "steel_s355", [0.0, 1.0, 0.0], pul_r, bw, 20);
     let x_pul = 0.5 * len - pul_r;
-    place_part(&mut asm, "head_pulley", "Head Drive Pulley", pul_p.clone(), [x_pul, 0.0, z_pul], [0.0; 3], false, PhysicsRole::RigidBody);
-    place_part(&mut asm, "tail_pulley", "Tail Idler Pulley", pul_p, [-x_pul, 0.0, z_pul], [0.0; 3], false, PhysicsRole::RigidBody);
+    place_part(
+        &mut asm,
+        "head_pulley",
+        "Head Drive Pulley",
+        pul_p.clone(),
+        [x_pul, 0.0, z_pul],
+        [0.0; 3],
+        false,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "tail_pulley",
+        "Tail Idler Pulley",
+        pul_p,
+        [-x_pul, 0.0, z_pul],
+        [0.0; 3],
+        false,
+        PhysicsRole::RigidBody,
+    );
 
     // Side-mounted AC gearmotor at head pulley.
     let mot_r = 0.065;
@@ -594,8 +916,32 @@ pub fn build_powered_belt_conveyor(
         PhysicsRole::RigidBody,
     );
 
-    add_joint(&mut asm, "j_head_pulley", "Head Drive Pulley Bearing", JointKind::Revolute, Some("frame_left"), "head_pulley", [x_pul, 0.0, z_pul], [0.0, 1.0, 0.0], None, rot_motor("Speed", 0.0), "kit:belt_head_drive");
-    add_joint(&mut asm, "j_tail_pulley", "Tail Idler Pulley Bearing", JointKind::Revolute, Some("frame_left"), "tail_pulley", [-x_pul, 0.0, z_pul], [0.0, 1.0, 0.0], None, None, "kit:belt_tail_idler");
+    add_joint(
+        &mut asm,
+        "j_head_pulley",
+        "Head Drive Pulley Bearing",
+        JointKind::Revolute,
+        Some("frame_left"),
+        "head_pulley",
+        [x_pul, 0.0, z_pul],
+        [0.0, 1.0, 0.0],
+        None,
+        rot_motor("Speed", 0.0),
+        "kit:belt_head_drive",
+    );
+    add_joint(
+        &mut asm,
+        "j_tail_pulley",
+        "Tail Idler Pulley Bearing",
+        JointKind::Revolute,
+        Some("frame_left"),
+        "tail_pulley",
+        [-x_pul, 0.0, z_pul],
+        [0.0, 1.0, 0.0],
+        None,
+        None,
+        "kit:belt_tail_idler",
+    );
 
     let target_mass_kg = 2.0 * c_channel_x_mass(len, rail_t, rail_h, "al_extrusion")
         + 4.0 * ribbed_pedestal_mass(leg_s, leg_s, leg_h, "steel_s355")
@@ -605,9 +951,30 @@ pub fn build_powered_belt_conveyor(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("conveyor_in", PortKind::ConveyorIn, [-0.5 * len, 0.0, tob_h], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("conveyor_out", PortKind::ConveyorOut, [0.5 * len, 0.0, tob_h], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("power_inlet", PortKind::PowerInlet, [x_pul, y_mot - 0.5 * mot_l, z_pul], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], Some(0.025)),
+        make_port(
+            "conveyor_in",
+            PortKind::ConveyorIn,
+            [-0.5 * len, 0.0, tob_h],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "conveyor_out",
+            PortKind::ConveyorOut,
+            [0.5 * len, 0.0, tob_h],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [x_pul, y_mot - 0.5 * mot_l, z_pul],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.025),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -617,12 +984,66 @@ pub fn build_powered_belt_conveyor(
             speed reference -> track infeed/outfeed photoeyes -> stop on downstream backpressure or fault."
             .into(),
         signals: vec![
-            make_signal("BELT_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Conveyor E-stop circuit healthy", "frame_left", "estop_ok"),
-            make_signal("BELT_RUN_CMD", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "VFD motor run command", "drive_gearmotor", "run_cmd"),
-            make_signal("BELT_SPEED_CMD", PlcIoDir::Ao, PlcIoType::Real, "m/s", 0.45, "VFD belt speed setpoint", "j_head_pulley", "speed_cmd"),
-            make_signal("BELT_PE_IN", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Infeed photoeye presence", "conveyor_in", "pe_in"),
-            make_signal("BELT_PE_OUT", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Outfeed photoeye presence", "conveyor_out", "pe_out"),
-            make_signal("BELT_VFD_FAULT", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "VFD overload/trip diagnostic", "drive_gearmotor", "fault"),
+            make_signal(
+                "BELT_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Conveyor E-stop circuit healthy",
+                "frame_left",
+                "estop_ok",
+            ),
+            make_signal(
+                "BELT_RUN_CMD",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "VFD motor run command",
+                "drive_gearmotor",
+                "run_cmd",
+            ),
+            make_signal(
+                "BELT_SPEED_CMD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m/s",
+                0.45,
+                "VFD belt speed setpoint",
+                "j_head_pulley",
+                "speed_cmd",
+            ),
+            make_signal(
+                "BELT_PE_IN",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Infeed photoeye presence",
+                "conveyor_in",
+                "pe_in",
+            ),
+            make_signal(
+                "BELT_PE_OUT",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Outfeed photoeye presence",
+                "conveyor_out",
+                "pe_out",
+            ),
+            make_signal(
+                "BELT_VFD_FAULT",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "VFD overload/trip diagnostic",
+                "drive_gearmotor",
+                "fault",
+            ),
         ],
     };
 
@@ -647,9 +1068,33 @@ pub fn build_vision_inspection_tunnel(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("lane_width", 0.60, 0.30, 1.20, "m", "Conveyor clearance passage width (Y)", "AIA / EMVA 1288 inline machine-vision cell sizing"),
-        param_range("conveying_height", 0.85, 0.50, 1.20, "m", "Nominal conveyor pass-line elevation (Z)", "ISO 14738 conveyor pass-line elevation"),
-        param_range("tunnel_length", 0.75, 0.45, 1.40, "m", "Light-tight inspection tunnel length along flow (X)", "Optical stray-light baffling geometry"),
+        param_range(
+            "lane_width",
+            0.60,
+            0.30,
+            1.20,
+            "m",
+            "Conveyor clearance passage width (Y)",
+            "AIA / EMVA 1288 inline machine-vision cell sizing",
+        ),
+        param_range(
+            "conveying_height",
+            0.85,
+            0.50,
+            1.20,
+            "m",
+            "Nominal conveyor pass-line elevation (Z)",
+            "ISO 14738 conveyor pass-line elevation",
+        ),
+        param_range(
+            "tunnel_length",
+            0.75,
+            0.45,
+            1.40,
+            "m",
+            "Light-tight inspection tunnel length along flow (X)",
+            "Optical stray-light baffling geometry",
+        ),
     ];
 
     let lane_w = resolve_preset_param(&ranges, "lane_width", preset, 0.45, 0.60, 0.90, overrides);
@@ -668,17 +1113,53 @@ pub fn build_vision_inspection_tunnel(
     let col_p = make_ibeam_part("vis_post", "Tunnel Support Post", "al_extrusion", 'z', col_s, col_s, hood_top);
     let px = 0.5 * t_len - 0.5 * col_s;
     let py = 0.5 * arch_w - 0.5 * col_s;
-    for (id, sx, sy) in [("post_fl", -1.0, 1.0), ("post_fr", -1.0, -1.0), ("post_rl", 1.0, 1.0), ("post_rr", 1.0, -1.0)] {
-        place_part(&mut asm, id, "Frame Support Post", col_p.clone(), [sx * px, sy * py, 0.5 * hood_top], [0.0; 3], true, PhysicsRole::RigidBody);
+    for (id, sx, sy) in [("post_fl", -1.0, 1.0), ("post_fr", -1.0, -1.0), ("post_rl", 1.0, 1.0), ("post_rr", 1.0, -1.0)]
+    {
+        place_part(
+            &mut asm,
+            id,
+            "Frame Support Post",
+            col_p.clone(),
+            [sx * px, sy * py, 0.5 * hood_top],
+            [0.0; 3],
+            true,
+            PhysicsRole::RigidBody,
+        );
     }
 
     // Tinted polycarbonate side shrouds + roof panel above pass-line so internal camera & box remain visible.
     let wall_t = 0.025;
     let wall_l = t_len - 2.0 * col_s - 2.0 * GAP;
     let z_hood = hood_bot + 0.5 * hood_h;
-    let side_p = make_beveled_housing_part("vis_side", "Tinted Inspection Side Shroud", "polycarbonate", wall_l, wall_t, hood_h, 0.005);
-    place_part(&mut asm, "shroud_left", "Left Hood Shroud", side_p.clone(), [0.0, py, z_hood], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "shroud_right", "Right Hood Shroud", side_p, [0.0, -py, z_hood], [0.0; 3], true, PhysicsRole::RigidBody);
+    let side_p = make_beveled_housing_part(
+        "vis_side",
+        "Tinted Inspection Side Shroud",
+        "polycarbonate",
+        wall_l,
+        wall_t,
+        hood_h,
+        0.005,
+    );
+    place_part(
+        &mut asm,
+        "shroud_left",
+        "Left Hood Shroud",
+        side_p.clone(),
+        [0.0, py, z_hood],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "shroud_right",
+        "Right Hood Shroud",
+        side_p,
+        [0.0, -py, z_hood],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     let roof_t = 0.03;
     let z_roof = hood_top + GAP + 0.5 * roof_t;
@@ -733,9 +1214,30 @@ pub fn build_vision_inspection_tunnel(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("conveyor_in", PortKind::ConveyorIn, [-0.5 * t_len, 0.0, tor_h], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("conveyor_out", PortKind::ConveyorOut, [0.5 * t_len, 0.0, tor_h], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("sensor_mount", PortKind::SensorMount, [0.0, 0.0, z_cam + 0.5 * cam_h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(0.042)),
+        make_port(
+            "conveyor_in",
+            PortKind::ConveyorIn,
+            [-0.5 * t_len, 0.0, tor_h],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "conveyor_out",
+            PortKind::ConveyorOut,
+            [0.5 * t_len, 0.0, tor_h],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "sensor_mount",
+            PortKind::SensorMount,
+            [0.0, 0.0, z_cam + 0.5 * cam_h],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            Some(0.042),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -746,13 +1248,76 @@ pub fn build_vision_inspection_tunnel(
             defect score AI to route downstream diverter."
             .into(),
         signals: vec![
-            make_signal("VIS_PART_TRIG", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "In-tunnel part arrival sensor", "conveyor_in", "part_present"),
-            make_signal("VIS_ACQ_TRIG", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Camera exposure & strobe trigger", "vision_camera", "trigger"),
-            make_signal("VIS_BUSY", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Image processing active", "vision_camera", "busy"),
-            make_signal("VIS_PASS", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Inspection result meets tolerance", "vision_camera", "pass"),
-            make_signal("VIS_FAIL", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Inspection defect flagged", "vision_camera", "fail"),
-            make_signal("VIS_DEFECT_SCORE", PlcIoDir::Ai, PlcIoType::Real, "", 0.0, "Normalized anomaly score (0.0-1.0)", "vision_camera", "score"),
-            make_signal("VIS_LED_PCT", PlcIoDir::Ao, PlcIoType::Real, "%", 80.0, "LED illuminator brightness setpoint", "led_illuminator", "intensity_pct"),
+            make_signal(
+                "VIS_PART_TRIG",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "In-tunnel part arrival sensor",
+                "conveyor_in",
+                "part_present",
+            ),
+            make_signal(
+                "VIS_ACQ_TRIG",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Camera exposure & strobe trigger",
+                "vision_camera",
+                "trigger",
+            ),
+            make_signal(
+                "VIS_BUSY",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Image processing active",
+                "vision_camera",
+                "busy",
+            ),
+            make_signal(
+                "VIS_PASS",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Inspection result meets tolerance",
+                "vision_camera",
+                "pass",
+            ),
+            make_signal(
+                "VIS_FAIL",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Inspection defect flagged",
+                "vision_camera",
+                "fail",
+            ),
+            make_signal(
+                "VIS_DEFECT_SCORE",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "",
+                0.0,
+                "Normalized anomaly score (0.0-1.0)",
+                "vision_camera",
+                "score",
+            ),
+            make_signal(
+                "VIS_LED_PCT",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "%",
+                80.0,
+                "LED illuminator brightness setpoint",
+                "led_illuminator",
+                "intensity_pct",
+            ),
         ],
     };
 
@@ -771,14 +1336,35 @@ pub fn build_vision_inspection_tunnel(
 
 /// Build a parametric Moving-Bridge Coordinate Measuring Machine (`bridge_cmm`) with metrology
 /// granite table, 3 air-bearing linear axes (X, Y, Z), and touch-trigger probe head.
-pub fn build_bridge_cmm(
-    preset: SizePreset,
-    overrides: &BTreeMap<String, f64>,
-) -> (AssemblyAsset, SimReadyMetadata) {
+pub fn build_bridge_cmm(preset: SizePreset, overrides: &BTreeMap<String, f64>) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("x_range", 0.70, 0.40, 1.50, "m", "CMM bridge X measuring range", "ISO 10360-2 coordinate metrology volume"),
-        param_range("y_range", 1.00, 0.50, 2.20, "m", "CMM granite table Y measuring range", "ISO 10360-2 coordinate metrology volume"),
-        param_range("z_range", 0.55, 0.35, 1.00, "m", "CMM vertical Z ram measuring range", "ISO 10360-2 coordinate metrology volume"),
+        param_range(
+            "x_range",
+            0.70,
+            0.40,
+            1.50,
+            "m",
+            "CMM bridge X measuring range",
+            "ISO 10360-2 coordinate metrology volume",
+        ),
+        param_range(
+            "y_range",
+            1.00,
+            0.50,
+            2.20,
+            "m",
+            "CMM granite table Y measuring range",
+            "ISO 10360-2 coordinate metrology volume",
+        ),
+        param_range(
+            "z_range",
+            0.55,
+            0.35,
+            1.00,
+            "m",
+            "CMM vertical Z ram measuring range",
+            "ISO 10360-2 coordinate metrology volume",
+        ),
     ];
 
     let xr = resolve_preset_param(&ranges, "x_range", preset, 0.50, 0.70, 1.00, overrides);
@@ -794,13 +1380,23 @@ pub fn build_bridge_cmm(
     let leg_r = 0.085;
 
     // 3 vibration-isolating kinematic support pillars at z = 0..leg_h.
-    let leg_p = make_stepped_drum_part("cmm_leg", "Vibration Isolator Pillar", "steel_s355", [0.0, 0.0, 1.0], leg_r, leg_h, 18);
+    let leg_p =
+        make_stepped_drum_part("cmm_leg", "Vibration Isolator Pillar", "steel_s355", [0.0, 0.0, 1.0], leg_r, leg_h, 18);
     for (id, x, y) in [
         ("iso_front", 0.0, -0.35 * gran_l),
         ("iso_rear_l", -0.34 * gran_w, 0.34 * gran_l),
         ("iso_rear_r", 0.34 * gran_w, 0.34 * gran_l),
     ] {
-        place_part(&mut asm, id, "Isolator Pillar", leg_p.clone(), [x, y, 0.5 * leg_h], [0.0; 3], true, PhysicsRole::RigidBody);
+        place_part(
+            &mut asm,
+            id,
+            "Isolator Pillar",
+            leg_p.clone(),
+            [x, y, 0.5 * leg_h],
+            [0.0; 3],
+            true,
+            PhysicsRole::RigidBody,
+        );
     }
 
     // Metrology black granite surface plate.
@@ -839,8 +1435,26 @@ pub fn build_bridge_cmm(
     let side_p = make_stepped_column_part("cmm_bridge_leg", "Bridge Upright", "al_6061_t6", col_w, col_d, side_col_h);
     let x_col = 0.5 * beam_w - 0.5 * col_w;
     let z_col = z_surf + GAP + 0.5 * side_col_h;
-    place_part(&mut asm, "bridge_leg_l", "Bridge Left Leg", side_p.clone(), [-x_col, 0.0, z_col], [0.0; 3], false, PhysicsRole::RigidBody);
-    place_part(&mut asm, "bridge_leg_r", "Bridge Right Leg", side_p, [x_col, 0.0, z_col], [0.0; 3], false, PhysicsRole::RigidBody);
+    place_part(
+        &mut asm,
+        "bridge_leg_l",
+        "Bridge Left Leg",
+        side_p.clone(),
+        [-x_col, 0.0, z_col],
+        [0.0; 3],
+        false,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "bridge_leg_r",
+        "Bridge Right Leg",
+        side_p,
+        [x_col, 0.0, z_col],
+        [0.0; 3],
+        false,
+        PhysicsRole::RigidBody,
+    );
 
     // X-carriage riding front (-Y) face of bridge crossbeam.
     let xc_w = 0.18;
@@ -874,11 +1488,71 @@ pub fn build_bridge_cmm(
     );
 
     // 3 Primary Linear Joints + 2 Fixed Bridge Leg Ties.
-    add_joint(&mut asm, "j_bridge_y", "Bridge Y-Axis Air Bearing", JointKind::Prismatic, Some("granite_table"), "bridge_y", [0.0, 0.0, z_surf], [0.0, 1.0, 0.0], Some([-0.5 * yr, 0.5 * yr]), lin_motor("Position", 0.0), "kit:cmm_y_way");
-    add_joint(&mut asm, "j_leg_l", "Left Bridge Upright Tie", JointKind::Fixed, Some("bridge_y"), "bridge_leg_l", [-x_col, 0.0, z_beam_c - 0.5 * beam_h], [0.0, 0.0, 1.0], None, None, "kit:cmm_leg_l");
-    add_joint(&mut asm, "j_leg_r", "Right Bridge Upright Tie", JointKind::Fixed, Some("bridge_y"), "bridge_leg_r", [x_col, 0.0, z_beam_c - 0.5 * beam_h], [0.0, 0.0, 1.0], None, None, "kit:cmm_leg_r");
-    add_joint(&mut asm, "j_carriage_x", "Carriage X-Axis Air Bearing", JointKind::Prismatic, Some("bridge_y"), "carriage_x", [0.0, y_xc, z_beam_c], [1.0, 0.0, 0.0], Some([-0.5 * xr, 0.5 * xr]), lin_motor("Position", 0.0), "kit:cmm_x_way");
-    add_joint(&mut asm, "j_quill_z", "Quill Z-Axis Air Bearing", JointKind::Prismatic, Some("carriage_x"), "quill_z", [0.0, y_xc, z_ram], [0.0, 0.0, 1.0], Some([-0.5 * zr, 0.20 * zr]), lin_motor("Position", 0.0), "kit:cmm_z_way");
+    add_joint(
+        &mut asm,
+        "j_bridge_y",
+        "Bridge Y-Axis Air Bearing",
+        JointKind::Prismatic,
+        Some("granite_table"),
+        "bridge_y",
+        [0.0, 0.0, z_surf],
+        [0.0, 1.0, 0.0],
+        Some([-0.5 * yr, 0.5 * yr]),
+        lin_motor("Position", 0.0),
+        "kit:cmm_y_way",
+    );
+    add_joint(
+        &mut asm,
+        "j_leg_l",
+        "Left Bridge Upright Tie",
+        JointKind::Fixed,
+        Some("bridge_y"),
+        "bridge_leg_l",
+        [-x_col, 0.0, z_beam_c - 0.5 * beam_h],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:cmm_leg_l",
+    );
+    add_joint(
+        &mut asm,
+        "j_leg_r",
+        "Right Bridge Upright Tie",
+        JointKind::Fixed,
+        Some("bridge_y"),
+        "bridge_leg_r",
+        [x_col, 0.0, z_beam_c - 0.5 * beam_h],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:cmm_leg_r",
+    );
+    add_joint(
+        &mut asm,
+        "j_carriage_x",
+        "Carriage X-Axis Air Bearing",
+        JointKind::Prismatic,
+        Some("bridge_y"),
+        "carriage_x",
+        [0.0, y_xc, z_beam_c],
+        [1.0, 0.0, 0.0],
+        Some([-0.5 * xr, 0.5 * xr]),
+        lin_motor("Position", 0.0),
+        "kit:cmm_x_way",
+    );
+    add_joint(
+        &mut asm,
+        "j_quill_z",
+        "Quill Z-Axis Air Bearing",
+        JointKind::Prismatic,
+        Some("carriage_x"),
+        "quill_z",
+        [0.0, y_xc, z_ram],
+        [0.0, 0.0, 1.0],
+        Some([-0.5 * zr, 0.20 * zr]),
+        lin_motor("Position", 0.0),
+        "kit:cmm_z_way",
+    );
 
     let target_mass_kg = 3.0 * 0.84 * cyl_mass(leg_r, leg_h, "steel_s355")
         + 0.96 * box_mass(gran_w, gran_l, gran_t, "granite")
@@ -889,8 +1563,22 @@ pub fn build_bridge_cmm(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, 0.0, z_surf], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
-        make_port("sensor_mount", PortKind::SensorMount, [0.0, y_xc, z_ram - 0.5 * ram_h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(0.025)),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, 0.0, z_surf],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
+        make_port(
+            "sensor_mount",
+            PortKind::SensorMount,
+            [0.0, y_xc, z_ram - 0.5 * ram_h],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            Some(0.025),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -901,12 +1589,66 @@ pub fn build_bridge_cmm(
             return part tolerance status to cell PLC."
             .into(),
         signals: vec![
-            make_signal("CMM_AIR_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Air-bearing pressure switch OK", "granite_table", "air_ok"),
-            make_signal("CMM_CYCLE_START", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Start CMM inspection routine", "bridge_y", "start"),
-            make_signal("CMM_PROBE_TRIG", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Touch-trigger probe contact pulse", "quill_z", "probe_trig"),
-            make_signal("CMM_X_POS_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Optical scale X position", "j_carriage_x", "pos"),
-            make_signal("CMM_Y_POS_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Optical scale Y position", "j_bridge_y", "pos"),
-            make_signal("CMM_Z_POS_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Optical scale Z position", "j_quill_z", "pos"),
+            make_signal(
+                "CMM_AIR_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Air-bearing pressure switch OK",
+                "granite_table",
+                "air_ok",
+            ),
+            make_signal(
+                "CMM_CYCLE_START",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Start CMM inspection routine",
+                "bridge_y",
+                "start",
+            ),
+            make_signal(
+                "CMM_PROBE_TRIG",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Touch-trigger probe contact pulse",
+                "quill_z",
+                "probe_trig",
+            ),
+            make_signal(
+                "CMM_X_POS_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Optical scale X position",
+                "j_carriage_x",
+                "pos",
+            ),
+            make_signal(
+                "CMM_Y_POS_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Optical scale Y position",
+                "j_bridge_y",
+                "pos",
+            ),
+            make_signal(
+                "CMM_Z_POS_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Optical scale Z position",
+                "j_quill_z",
+                "pos",
+            ),
         ],
     };
 
@@ -931,10 +1673,42 @@ pub fn build_amr_lidar_platform(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("chassis_length", 0.90, 0.55, 1.50, "m", "AMR mobile base overall length (X)", "ISO 3691-4 driverless industrial truck sizing"),
-        param_range("chassis_width", 0.65, 0.42, 1.05, "m", "AMR mobile base overall width (Y)", "ISO 3691-4 aisle clearance sizing"),
-        param_range("payload_capacity_kg", 250.0, 60.0, 1000.0, "kg", "Rated top-deck payload capacity", "ANSI/ITSDF B56.5 / ISO 3691-4"),
-        param_range("lidar_mast_height", 0.45, 0.15, 1.20, "m", "Elevated 720-ray 360° LiDAR mast height above payload deck", "Mobile robot SLAM & obstacle field-of-view geometry"),
+        param_range(
+            "chassis_length",
+            0.90,
+            0.55,
+            1.50,
+            "m",
+            "AMR mobile base overall length (X)",
+            "ISO 3691-4 driverless industrial truck sizing",
+        ),
+        param_range(
+            "chassis_width",
+            0.65,
+            0.42,
+            1.05,
+            "m",
+            "AMR mobile base overall width (Y)",
+            "ISO 3691-4 aisle clearance sizing",
+        ),
+        param_range(
+            "payload_capacity_kg",
+            250.0,
+            60.0,
+            1000.0,
+            "kg",
+            "Rated top-deck payload capacity",
+            "ANSI/ITSDF B56.5 / ISO 3691-4",
+        ),
+        param_range(
+            "lidar_mast_height",
+            0.45,
+            0.15,
+            1.20,
+            "m",
+            "Elevated 720-ray 360° LiDAR mast height above payload deck",
+            "Mobile robot SLAM & obstacle field-of-view geometry",
+        ),
     ];
 
     let len = resolve_preset_param(&ranges, "chassis_length", preset, 0.68, 0.90, 1.25, overrides);
@@ -966,9 +1740,35 @@ pub fn build_amr_lidar_platform(
 
     // Left & right driven rubber wheels with recessed hub & tread crown touching floor z = 0.0.
     let y_wheel = 0.5 * ch_w + GAP + 0.5 * wheel_w;
-    let wheel_p = make_wheel_hub_part("amr_wheel", "Diff-Drive Rubber Wheel", "natural_rubber_mr", [0.0, 1.0, 0.0], wheel_r, wheel_w, 22);
-    place_part(&mut asm, "wheel_left", "Left Drive Wheel", wheel_p.clone(), [0.0, y_wheel, wheel_r], [0.0; 3], false, PhysicsRole::RigidBody);
-    place_part(&mut asm, "wheel_right", "Right Drive Wheel", wheel_p, [0.0, -y_wheel, wheel_r], [0.0; 3], false, PhysicsRole::RigidBody);
+    let wheel_p = make_wheel_hub_part(
+        "amr_wheel",
+        "Diff-Drive Rubber Wheel",
+        "natural_rubber_mr",
+        [0.0, 1.0, 0.0],
+        wheel_r,
+        wheel_w,
+        22,
+    );
+    place_part(
+        &mut asm,
+        "wheel_left",
+        "Left Drive Wheel",
+        wheel_p.clone(),
+        [0.0, y_wheel, wheel_r],
+        [0.0; 3],
+        false,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "wheel_right",
+        "Right Drive Wheel",
+        wheel_p,
+        [0.0, -y_wheel, wheel_r],
+        [0.0; 3],
+        false,
+        PhysicsRole::RigidBody,
+    );
 
     // Top bolted payload transfer deck spanning full width above chassis & wheels.
     let deck_t = 0.025;
@@ -1019,7 +1819,15 @@ pub fn build_amr_lidar_platform(
         &mut asm,
         "safety_scanner_front",
         "Front ISO 3691-4 Safety Scanner",
-        make_domed_cap_part("amr_safety_scan", "Safety Scanner Dome", "polycarbonate", [1.0, 0.0, 0.0], scan_r, 2.0 * scan_r, 18),
+        make_domed_cap_part(
+            "amr_safety_scan",
+            "Safety Scanner Dome",
+            "polycarbonate",
+            [1.0, 0.0, 0.0],
+            scan_r,
+            2.0 * scan_r,
+            18,
+        ),
         [0.5 * len + GAP + scan_r, 0.0, ch_z_bot + 0.09],
         [0.0; 3],
         false,
@@ -1027,12 +1835,84 @@ pub fn build_amr_lidar_platform(
     );
 
     // 2 Wheel Drive Revolute Joints + Rigid Frame Ties.
-    add_joint(&mut asm, "j_wheel_left", "Left Traction Wheel Motor", JointKind::Revolute, Some("chassis"), "wheel_left", [0.0, y_wheel, wheel_r], [0.0, 1.0, 0.0], None, rot_motor("Speed", 0.0), "kit:amr_drive_l");
-    add_joint(&mut asm, "j_wheel_right", "Right Traction Wheel Motor", JointKind::Revolute, Some("chassis"), "wheel_right", [0.0, -y_wheel, wheel_r], [0.0, 1.0, 0.0], None, rot_motor("Speed", 0.0), "kit:amr_drive_r");
-    add_joint(&mut asm, "j_deck_mount", "Payload Deck Fastening", JointKind::Fixed, Some("chassis"), "payload_deck", [0.0, 0.0, z_deck], [0.0, 0.0, 1.0], None, None, "kit:amr_deck_tie");
-    add_joint(&mut asm, "j_mast_mount", "LiDAR Mast Base", JointKind::Fixed, Some("payload_deck"), "lidar_mast", [x_mast, 0.0, z_deck_top], [0.0, 0.0, 1.0], None, None, "kit:amr_mast_tie");
-    add_joint(&mut asm, "j_lidar_head", "LiDAR Head Mount", JointKind::Fixed, Some("lidar_mast"), "lidar_720", [x_mast, 0.0, z_lid - 0.5 * lid_h], [0.0, 0.0, 1.0], None, None, "kit:amr_lidar_tie");
-    add_joint(&mut asm, "j_safety_scan", "Front Safety Scanner Mount", JointKind::Fixed, Some("chassis"), "safety_scanner_front", [0.5 * len, 0.0, ch_z_bot + 0.09], [1.0, 0.0, 0.0], None, None, "kit:amr_scan_tie");
+    add_joint(
+        &mut asm,
+        "j_wheel_left",
+        "Left Traction Wheel Motor",
+        JointKind::Revolute,
+        Some("chassis"),
+        "wheel_left",
+        [0.0, y_wheel, wheel_r],
+        [0.0, 1.0, 0.0],
+        None,
+        rot_motor("Speed", 0.0),
+        "kit:amr_drive_l",
+    );
+    add_joint(
+        &mut asm,
+        "j_wheel_right",
+        "Right Traction Wheel Motor",
+        JointKind::Revolute,
+        Some("chassis"),
+        "wheel_right",
+        [0.0, -y_wheel, wheel_r],
+        [0.0, 1.0, 0.0],
+        None,
+        rot_motor("Speed", 0.0),
+        "kit:amr_drive_r",
+    );
+    add_joint(
+        &mut asm,
+        "j_deck_mount",
+        "Payload Deck Fastening",
+        JointKind::Fixed,
+        Some("chassis"),
+        "payload_deck",
+        [0.0, 0.0, z_deck],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:amr_deck_tie",
+    );
+    add_joint(
+        &mut asm,
+        "j_mast_mount",
+        "LiDAR Mast Base",
+        JointKind::Fixed,
+        Some("payload_deck"),
+        "lidar_mast",
+        [x_mast, 0.0, z_deck_top],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:amr_mast_tie",
+    );
+    add_joint(
+        &mut asm,
+        "j_lidar_head",
+        "LiDAR Head Mount",
+        JointKind::Fixed,
+        Some("lidar_mast"),
+        "lidar_720",
+        [x_mast, 0.0, z_lid - 0.5 * lid_h],
+        [0.0, 0.0, 1.0],
+        None,
+        None,
+        "kit:amr_lidar_tie",
+    );
+    add_joint(
+        &mut asm,
+        "j_safety_scan",
+        "Front Safety Scanner Mount",
+        JointKind::Fixed,
+        Some("chassis"),
+        "safety_scanner_front",
+        [0.5 * len, 0.0, ch_z_bot + 0.09],
+        [1.0, 0.0, 0.0],
+        None,
+        None,
+        "kit:amr_scan_tie",
+    );
 
     let target_mass_kg = 0.90 * box_mass(len, ch_w, ch_h, "sheet_metal_enclosure")
         + 2.0 * 0.78 * cyl_mass(wheel_r, wheel_w, "natural_rubber_mr")
@@ -1043,9 +1923,30 @@ pub fn build_amr_lidar_platform(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("payload_mount", PortKind::WorkpieceOrigin, [-0.06 * len, 0.0, z_deck_top], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
-        make_port("lidar_mount", PortKind::SensorMount, [x_mast, 0.0, z_lid + 0.5 * lid_h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(2.0 * lid_r)),
-        make_port("power_inlet", PortKind::PowerInlet, [-0.5 * len, 0.0, z_ch], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.05)),
+        make_port(
+            "payload_mount",
+            PortKind::WorkpieceOrigin,
+            [-0.06 * len, 0.0, z_deck_top],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
+        make_port(
+            "lidar_mount",
+            PortKind::SensorMount,
+            [x_mast, 0.0, z_lid + 0.5 * lid_h],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            Some(2.0 * lid_r),
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [-0.5 * len, 0.0, z_ch],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.05),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -1057,13 +1958,76 @@ pub fn build_amr_lidar_platform(
              alignment and payload presence handshake with station PLC."
         ),
         signals: vec![
-            make_signal("AMR_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "AMR bumper/E-stop safety loop OK", "chassis", "estop_ok"),
-            make_signal("AMR_SAFETY_CLEAR", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "ISO 3691-4 protective field clear", "safety_scanner_front", "field_clear"),
-            make_signal("AMR_VX_CMD_MPS", PlcIoDir::Ao, PlcIoType::Real, "m/s", 0.0, "Linear forward velocity command", "chassis", "vx_cmd"),
-            make_signal("AMR_WZ_CMD_RADS", PlcIoDir::Ao, PlcIoType::Real, "rad/s", 0.0, "Yaw angular velocity command", "chassis", "wz_cmd"),
-            make_signal("AMR_SOC_PCT", PlcIoDir::Ai, PlcIoType::Real, "%", 85.0, "Traction battery state of charge", "chassis", "soc_pct"),
-            make_signal("AMR_PAYLOAD_DET", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Payload deck occupancy switch", "payload_deck", "payload_ok"),
-            make_signal("AMR_DOCKED", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Station dock alignment confirmed", "chassis", "docked"),
+            make_signal(
+                "AMR_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "AMR bumper/E-stop safety loop OK",
+                "chassis",
+                "estop_ok",
+            ),
+            make_signal(
+                "AMR_SAFETY_CLEAR",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "ISO 3691-4 protective field clear",
+                "safety_scanner_front",
+                "field_clear",
+            ),
+            make_signal(
+                "AMR_VX_CMD_MPS",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m/s",
+                0.0,
+                "Linear forward velocity command",
+                "chassis",
+                "vx_cmd",
+            ),
+            make_signal(
+                "AMR_WZ_CMD_RADS",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rad/s",
+                0.0,
+                "Yaw angular velocity command",
+                "chassis",
+                "wz_cmd",
+            ),
+            make_signal(
+                "AMR_SOC_PCT",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "%",
+                85.0,
+                "Traction battery state of charge",
+                "chassis",
+                "soc_pct",
+            ),
+            make_signal(
+                "AMR_PAYLOAD_DET",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Payload deck occupancy switch",
+                "payload_deck",
+                "payload_ok",
+            ),
+            make_signal(
+                "AMR_DOCKED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Station dock alignment confirmed",
+                "chassis",
+                "docked",
+            ),
         ],
     };
 

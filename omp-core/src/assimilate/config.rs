@@ -20,8 +20,8 @@
 //! ROM outputs listed in `observe`, default all, `y = y₀ + C x + D u` with the latest input).
 
 use super::{DMat, EnKf, EnKfOptions, EnKfVariant, Filter, Kalman, LinearModel, StateModel, Ukf, UkfOptions};
-use crate::rom::io::{RomFile, read_gz_json};
 use crate::rom::ReducedSystem;
+use crate::rom::io::{RomFile, read_gz_json};
 use serde::Deserialize;
 use std::sync::Mutex;
 
@@ -152,7 +152,9 @@ pub fn load_rom(file: &str, data: Option<&serde_json::Value>) -> Result<ReducedS
     };
     match rf {
         RomFile::System(s) => Ok(s),
-        RomFile::Field(_) => Err("the ROM is a parametric field ROM; the filter needs a reduced dynamical system".into()),
+        RomFile::Field(_) => {
+            Err("the ROM is a parametric field ROM; the filter needs a reduced dynamical system".into())
+        }
     }
 }
 
@@ -197,40 +199,49 @@ pub fn build(cfg: &AssimConfig) -> Result<Built, String> {
         return Err(format!("{ny} measured channels but {} variances in 'r'", cfg.r.len()));
     }
     let kind = cfg.filter.trim().to_ascii_lowercase();
-    let (model, x0_default, nu, rom): (Box<dyn StateModel>, Vec<f64>, usize, Option<std::sync::Arc<RomModel>>) = match &cfg.model {
-        ModelConfig::Linear { f, g, h, dt } => {
-            let f = mat(f, "f")?;
-            let n = f.rows;
-            if f.cols != n {
-                return Err("model 'f' must be square".into());
+    let (model, x0_default, nu, rom): (Box<dyn StateModel>, Vec<f64>, usize, Option<std::sync::Arc<RomModel>>) =
+        match &cfg.model {
+            ModelConfig::Linear { f, g, h, dt } => {
+                let f = mat(f, "f")?;
+                let n = f.rows;
+                if f.cols != n {
+                    return Err("model 'f' must be square".into());
+                }
+                let g = if g.is_empty() { DMat::zeros(n, 0) } else { mat(g, "g")? };
+                let h = mat(h, "h")?;
+                if g.rows != n || h.cols != n {
+                    return Err(format!("model 'g' needs {n} rows and 'h' {n} columns"));
+                }
+                let q = DMat::diag(&(0..n).map(|i| cfg.q.get(i).copied().unwrap_or(0.0) * dt).collect::<Vec<f64>>());
+                let lm = LinearModel { f, g: g.clone(), h, q, dt_model: *dt };
+                if kind == "kf" {
+                    let x0 = if cfg.x0.is_empty() { vec![0.0; n] } else { cfg.x0.clone() };
+                    let p0 = p0_of(cfg, n)?;
+                    check_ny(&lm, ny)?;
+                    let k = Kalman::new(lm, x0, p0)?;
+                    return Ok(Built {
+                        filter: Box::new(k),
+                        state_names: names_of(cfg, n),
+                        rom_outputs: vec![],
+                        rom: None,
+                        nu: g.cols,
+                    });
+                }
+                (Box::new(lm), vec![0.0; n], g.cols, None)
             }
-            let g = if g.is_empty() { DMat::zeros(n, 0) } else { mat(g, "g")? };
-            let h = mat(h, "h")?;
-            if g.rows != n || h.cols != n {
-                return Err(format!("model 'g' needs {n} rows and 'h' {n} columns"));
+            ModelConfig::Rom { file, data, observe } => {
+                if kind == "kf" {
+                    return Err(
+                        "the plain Kalman filter takes a 'linear' model; use ukf, enkf or etkf with a ROM".into()
+                    );
+                }
+                let sys = load_rom(file, data.as_ref())?;
+                let x0 = sys.x0.clone();
+                let nu = sys.m;
+                let rm = std::sync::Arc::new(RomModel::new(sys, observe.clone(), cfg.q.clone())?);
+                (Box::new(Shared(rm.clone())), x0, nu, Some(rm))
             }
-            let q = DMat::diag(&(0..n).map(|i| cfg.q.get(i).copied().unwrap_or(0.0) * dt).collect::<Vec<f64>>());
-            let lm = LinearModel { f, g: g.clone(), h, q, dt_model: *dt };
-            if kind == "kf" {
-                let x0 = if cfg.x0.is_empty() { vec![0.0; n] } else { cfg.x0.clone() };
-                let p0 = p0_of(cfg, n)?;
-                check_ny(&lm, ny)?;
-                let k = Kalman::new(lm, x0, p0)?;
-                return Ok(Built { filter: Box::new(k), state_names: names_of(cfg, n), rom_outputs: vec![], rom: None, nu: g.cols });
-            }
-            (Box::new(lm), vec![0.0; n], g.cols, None)
-        }
-        ModelConfig::Rom { file, data, observe } => {
-            if kind == "kf" {
-                return Err("the plain Kalman filter takes a 'linear' model; use ukf, enkf or etkf with a ROM".into());
-            }
-            let sys = load_rom(file, data.as_ref())?;
-            let x0 = sys.x0.clone();
-            let nu = sys.m;
-            let rm = std::sync::Arc::new(RomModel::new(sys, observe.clone(), cfg.q.clone())?);
-            (Box::new(Shared(rm.clone())), x0, nu, Some(rm))
-        }
-    };
+        };
     let n = model.nx();
     if model.ny() != ny {
         return Err(format!("the model has {} measurements, 'measured' lists {ny}", model.ny()));
@@ -257,7 +268,19 @@ pub fn build(cfg: &AssimConfig) -> Result<Built, String> {
         }
         other => return Err(format!("unknown filter '{other}' (kf, enkf, etkf, ukf)")),
     };
-    let rom_outputs = rom.as_ref().map(|r| (0..r.sys.outputs.c.rows).map(|i| (r.sys.outputs.names.get(i).cloned().unwrap_or_else(|| format!("y{}", i + 1)), r.sys.outputs.units.get(i).cloned().unwrap_or_default())).collect()).unwrap_or_default();
+    let rom_outputs = rom
+        .as_ref()
+        .map(|r| {
+            (0..r.sys.outputs.c.rows)
+                .map(|i| {
+                    (
+                        r.sys.outputs.names.get(i).cloned().unwrap_or_else(|| format!("y{}", i + 1)),
+                        r.sys.outputs.units.get(i).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Built { filter, state_names: names_of(cfg, n), rom_outputs, rom, nu })
 }
 
@@ -279,5 +302,7 @@ fn p0_of(cfg: &AssimConfig, n: usize) -> Result<DMat, String> {
 }
 
 fn names_of(cfg: &AssimConfig, n: usize) -> Vec<String> {
-    (0..n).map(|i| cfg.names.get(i).cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("x{}", i + 1))).collect()
+    (0..n)
+        .map(|i| cfg.names.get(i).cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("x{}", i + 1)))
+        .collect()
 }

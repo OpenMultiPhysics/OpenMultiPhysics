@@ -39,11 +39,7 @@ static FLUIDS: OnceLock<Vec<PureFluid>> = OnceLock::new();
 /// Default reference state of h and s of a fluid: IIR for the refrigerants, the IAPWS triple-point
 /// liquid (u = 0, s = 0) for water.
 pub fn default_reference(id: &str) -> Reference {
-    if id == "R718" {
-        Reference::TripleLiquid
-    } else {
-        Reference::Iir
-    }
+    if id == "R718" { Reference::TripleLiquid } else { Reference::Iir }
 }
 
 fn all() -> &'static [PureFluid] {
@@ -61,7 +57,11 @@ pub fn pure_fluid(name: &str) -> Result<&'static PureFluid, String> {
     let key = name.trim().to_ascii_lowercase();
     all()
         .iter()
-        .find(|f| f.data.name.to_ascii_lowercase() == key || f.data.coolprop.to_ascii_lowercase() == key || f.data.aliases.iter().any(|a| a.to_ascii_lowercase() == key))
+        .find(|f| {
+            f.data.name.to_ascii_lowercase() == key
+                || f.data.coolprop.to_ascii_lowercase() == key
+                || f.data.aliases.iter().any(|a| a.to_ascii_lowercase() == key)
+        })
         .ok_or_else(|| format!("unknown fluid '{name}' (available: {})", ids().join(", ")))
 }
 

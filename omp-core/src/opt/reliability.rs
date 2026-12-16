@@ -54,14 +54,12 @@
 //! * [`crude_mc`]: indicator Monte Carlo with Clopper-Pearson interval.
 
 use crate::model::Project;
-use crate::opt::copula::{ln_gamma, norm_cdf, norm_inv_cdf, norm_pdf, GaussianCopula};
+use crate::opt::copula::{GaussianCopula, ln_gamma, norm_cdf, norm_inv_cdf, norm_pdf};
 use crate::opt::engine::uncertain_overrides;
 use crate::opt::kpi::eval_constraint_margin;
 use crate::opt::mc::reliability_stats;
-use crate::opt::schema::{
-    CmpOp, CorrelationSpec, McSetup, ReliabilityMethod, ReliabilitySettings, UncertainVar,
-};
-use crate::run::{run_eval_batch_map, EvalMode, EvalRequest, STOPPED};
+use crate::opt::schema::{CmpOp, CorrelationSpec, McSetup, ReliabilityMethod, ReliabilitySettings, UncertainVar};
+use crate::run::{EvalMode, EvalRequest, STOPPED, run_eval_batch_map};
 use faer::{Mat, Side};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -173,11 +171,8 @@ impl StdNormalMap {
     /// Builds the map. `nataf = true`: `corr` holds physical Pearson correlations (Nataf integral
     /// equation); `false`: normal-score correlations (see [`GaussianCopula::new`]).
     pub fn new(vars: &[UncertainVar], corr: &CorrelationSpec, nataf: bool) -> Result<Self, String> {
-        let (cop, warning) = if nataf {
-            GaussianCopula::new_nataf(vars, corr)?
-        } else {
-            GaussianCopula::new(vars, corr)?
-        };
+        let (cop, warning) =
+            if nataf { GaussianCopula::new_nataf(vars, corr)? } else { GaussianCopula::new(vars, corr)? };
         Ok(Self { cop, warning })
     }
 
@@ -197,10 +192,7 @@ impl StdNormalMap {
 
     /// `x(u)`: physical inputs for independent standard normals `u`.
     pub fn u_to_x(&self, u: &[f64]) -> Vec<f64> {
-        let p: Vec<f64> = u
-            .iter()
-            .map(|&z| norm_cdf(z.clamp(-37.0, 37.0)).clamp(1e-300, 1.0 - 1e-16))
-            .collect();
+        let p: Vec<f64> = u.iter().map(|&z| norm_cdf(z.clamp(-37.0, 37.0)).clamp(1e-300, 1.0 - 1e-16)).collect();
         self.cop.to_physical_from_unit(&p)
     }
 
@@ -337,12 +329,7 @@ impl<'a> LimitState<'a> {
 }
 
 /// Value and gradient of `G_u` at `u`.
-fn value_and_grad(
-    ls: &LimitState,
-    map: &StdNormalMap,
-    u: &[f64],
-    h: f64,
-) -> Result<(f64, Vec<f64>), String> {
+fn value_and_grad(ls: &LimitState, map: &StdNormalMap, u: &[f64], h: f64) -> Result<(f64, Vec<f64>), String> {
     let n = u.len();
     if ls.has_gradient() {
         let x = map.u_to_x(u);
@@ -459,7 +446,9 @@ pub fn form(ls: &LimitState, map: &StdNormalMap, set: &FormSettings) -> Result<F
         warnings.push(w.to_string());
     }
     if g_origin <= 0.0 {
-        warnings.push("the origin of standard-normal space (mean-like point) is in the failure domain; beta is negative".into());
+        warnings.push(
+            "the origin of standard-normal space (mean-like point) is in the failure domain; beta is negative".into(),
+        );
     }
 
     let mut history: Vec<f64> = Vec::new();
@@ -541,7 +530,8 @@ pub fn form(ls: &LimitState, map: &StdNormalMap, set: &FormSettings) -> Result<F
             history.push(norm(&u));
             let gn2b = dot(&grad, &grad);
             let dotu2 = dot(&grad, &u);
-            let perp2: f64 = u.iter().zip(grad.iter()).map(|(ui, gi)| (ui - dotu2 / gn2b * gi).powi(2)).sum::<f64>().sqrt();
+            let perp2: f64 =
+                u.iter().zip(grad.iter()).map(|(ui, gi)| (ui - dotu2 / gn2b * gi).powi(2)).sum::<f64>().sqrt();
             converged = g.abs() <= 10.0 * set.tol_g * scale && perp2 <= 10.0 * set.tol_u * norm(&u).max(1.0);
             break;
         }
@@ -734,12 +724,11 @@ pub fn curvatures_from_hessian(hess: &[Vec<f64>], alpha: &[f64], grad_norm: f64)
     if m == 0 {
         return Ok(Vec::new());
     }
-    let ht: Vec<Vec<f64>> = tan
-        .iter()
-        .map(|t| (0..n).map(|i| (0..n).map(|j| hess[i][j] * t[j]).sum()).collect())
-        .collect();
+    let ht: Vec<Vec<f64>> =
+        tan.iter().map(|t| (0..n).map(|i| (0..n).map(|j| hess[i][j] * t[j]).sum()).collect()).collect();
     let k = Mat::<f64>::from_fn(m, m, |a, b| 0.5 * (dot(&tan[a], &ht[b]) + dot(&tan[b], &ht[a])) / grad_norm);
-    let evd = k.self_adjoint_eigen(Side::Lower).map_err(|_| "curvature matrix eigendecomposition failed".to_string())?;
+    let evd =
+        k.self_adjoint_eigen(Side::Lower).map_err(|_| "curvature matrix eigendecomposition failed".to_string())?;
     let ev = evd.S().column_vector();
     let mut kappas: Vec<f64> = (0..m).map(|i| ev[i]).collect();
     kappas.sort_by(|a, b| a.total_cmp(b));
@@ -780,11 +769,7 @@ fn sorm_formulas(beta: f64, kappas: &[f64], warnings: &mut Vec<String>) -> (f64,
 }
 
 fn beta_of(pf: f64) -> f64 {
-    if pf.is_finite() && pf > 0.0 && pf < 1.0 {
-        -norm_inv_cdf(pf)
-    } else {
-        f64::NAN
-    }
+    if pf.is_finite() && pf > 0.0 && pf < 1.0 { -norm_inv_cdf(pf) } else { f64::NAN }
 }
 
 /// SORM at the FORM design point `form`.
@@ -837,7 +822,16 @@ pub struct SamplingSettings {
 
 impl Default for SamplingSettings {
     fn default() -> Self {
-        Self { n_samples: 1000, seed: 42, sigma: 1.0, p0: 0.1, max_levels: 15, r_max: 10.0, march_step: 0.5, batch: 2048 }
+        Self {
+            n_samples: 1000,
+            seed: 42,
+            sigma: 1.0,
+            p0: 0.1,
+            max_levels: 15,
+            r_max: 10.0,
+            march_step: 0.5,
+            batch: 2048,
+        }
     }
 }
 
@@ -904,7 +898,8 @@ pub fn crude_mc(ls: &LimitState, map: &StdNormalMap, set: &SamplingSettings) -> 
     }
     let (pf, ci, beta) = reliability_stats(fails, total);
     let se = (pf * (1.0 - pf) / total as f64).sqrt();
-    let mut r = finish_sampling("crude Monte Carlo", pf, se, total, ls.n_evals() - evals0, fails, Vec::new(), Vec::new());
+    let mut r =
+        finish_sampling("crude Monte Carlo", pf, se, total, ls.n_evals() - evals0, fails, Vec::new(), Vec::new());
     r.ci95 = ci;
     if fails > 0 {
         r.beta = beta;
@@ -961,7 +956,16 @@ pub fn importance_sampling(
     if hits == 0 {
         notes.push("no sample reached the failure domain; check the design point / sigma".into());
     }
-    Ok(finish_sampling("importance sampling at the design point", pf, se, total, ls.n_evals() - evals0, hits, Vec::new(), notes))
+    Ok(finish_sampling(
+        "importance sampling at the design point",
+        pf,
+        se,
+        total,
+        ls.n_evals() - evals0,
+        hits,
+        Vec::new(),
+        notes,
+    ))
 }
 
 /// Per-line state of the lock-step root search.
@@ -989,9 +993,8 @@ fn line_roots(
     g_scale: f64,
 ) -> Result<Vec<Option<f64>>, String> {
     let m = origins.len();
-    let point = |i: usize, s: f64| -> Vec<f64> {
-        origins[i].iter().zip(dirs[i].iter()).map(|(o, d)| o + s * d).collect()
-    };
+    let point =
+        |i: usize, s: f64| -> Vec<f64> { origins[i].iter().zip(dirs[i].iter()).map(|(o, d)| o + s * d).collect() };
     let tol_f = 1e-9 * g_scale;
     let f0 = ls.eval_u_batch(map, &(0..m).map(|i| point(i, s0)).collect::<Vec<_>>())?;
     let mut st: Vec<LineState> = Vec::with_capacity(m);
@@ -1123,7 +1126,12 @@ fn line_roots(
 }
 
 /// ISPUD (Harbitz 1986): line sampling along the design-point direction. See the module docs.
-pub fn ispud(ls: &LimitState, map: &StdNormalMap, form: &FormResult, set: &SamplingSettings) -> Result<SamplingResult, String> {
+pub fn ispud(
+    ls: &LimitState,
+    map: &StdNormalMap,
+    form: &FormResult,
+    set: &SamplingSettings,
+) -> Result<SamplingResult, String> {
     if form.beta <= 0.0 {
         return Err("ISPUD requires a design point with beta > 0".into());
     }
@@ -1161,13 +1169,29 @@ pub fn ispud(ls: &LimitState, map: &StdNormalMap, form: &FormResult, set: &Sampl
     let se = sd / (total as f64).sqrt();
     let mut notes = Vec::new();
     if found < total {
-        notes.push(format!("{} of {total} lines had no limit-state crossing within the search range (contribution 0)", total - found));
+        notes.push(format!(
+            "{} of {total} lines had no limit-state crossing within the search range (contribution 0)",
+            total - found
+        ));
     }
-    Ok(finish_sampling("ISPUD (design-point line sampling)", pf, se, total, ls.n_evals() - evals0, found, Vec::new(), notes))
+    Ok(finish_sampling(
+        "ISPUD (design-point line sampling)",
+        pf,
+        se,
+        total,
+        ls.n_evals() - evals0,
+        found,
+        Vec::new(),
+        notes,
+    ))
 }
 
 /// Directional simulation with uniformly distributed directions.
-pub fn directional_sampling(ls: &LimitState, map: &StdNormalMap, set: &SamplingSettings) -> Result<SamplingResult, String> {
+pub fn directional_sampling(
+    ls: &LimitState,
+    map: &StdNormalMap,
+    set: &SamplingSettings,
+) -> Result<SamplingResult, String> {
     let n = map.dim();
     let evals0 = ls.n_evals();
     let total = set.n_samples.max(2);
@@ -1203,7 +1227,11 @@ pub fn directional_sampling(ls: &LimitState, map: &StdNormalMap, set: &SamplingS
     let se = sd / (total as f64).sqrt();
     let mut notes = Vec::new();
     if found < total {
-        notes.push(format!("{} of {total} directions had no crossing within r <= {} (contribution 0)", total - found, set.r_max));
+        notes.push(format!(
+            "{} of {total} directions had no crossing within r <= {} (contribution 0)",
+            total - found,
+            set.r_max
+        ));
     }
     Ok(finish_sampling("directional simulation", pf, se, total, ls.n_evals() - evals0, found, Vec::new(), notes))
 }
@@ -1230,7 +1258,11 @@ fn chain_correlation_factor(ind: &[f64], n_c: usize, n_s: usize, p: f64) -> f64 
 }
 
 /// Subset simulation (Au & Beck 2001) with component-wise modified Metropolis-Hastings (uniform proposal of width 2).
-pub fn subset_simulation(ls: &LimitState, map: &StdNormalMap, set: &SamplingSettings) -> Result<SamplingResult, String> {
+pub fn subset_simulation(
+    ls: &LimitState,
+    map: &StdNormalMap,
+    set: &SamplingSettings,
+) -> Result<SamplingResult, String> {
     let n = map.dim();
     let evals0 = ls.n_evals();
     let p0 = set.p0.clamp(0.02, 0.5);
@@ -1304,7 +1336,10 @@ pub fn subset_simulation(ls: &LimitState, map: &StdNormalMap, set: &SamplingSett
         g = chains_g.into_iter().flatten().collect();
     }
     if !converged {
-        notes.push(format!("subset simulation did not reach G <= 0 in {} levels; pf is an upper bound of the explored levels", set.max_levels));
+        notes.push(format!(
+            "subset simulation did not reach G <= 0 in {} levels; pf is an upper bound of the explored levels",
+            set.max_levels
+        ));
     }
     let se = pf * d2.max(0.0).sqrt();
     let mut r = finish_sampling("subset simulation", pf, se, total, ls.n_evals() - evals0, 0, levels, notes);
@@ -1346,7 +1381,10 @@ pub fn analyze(
         improved: settings.improved_hlrf,
         ..Default::default()
     };
-    let needs_dp = !matches!(settings.method, ReliabilityMethod::Directional | ReliabilityMethod::Subset | ReliabilityMethod::MonteCarlo);
+    let needs_dp = !matches!(
+        settings.method,
+        ReliabilityMethod::Directional | ReliabilityMethod::Subset | ReliabilityMethod::MonteCarlo
+    );
     let form_res = match form(ls, &map, &fset) {
         Ok(r) => {
             warnings.extend(r.warnings.iter().cloned());
@@ -1372,7 +1410,9 @@ pub fn analyze(
                 sorm_res = Some(r);
             }
         }
-        ReliabilityMethod::Ispud => sampling = Some(ispud(ls, &map, form_res.as_ref().ok_or("no design point")?, &sset)?),
+        ReliabilityMethod::Ispud => {
+            sampling = Some(ispud(ls, &map, form_res.as_ref().ok_or("no design point")?, &sset)?)
+        }
         ReliabilityMethod::ImportanceSampling => {
             sampling = Some(importance_sampling(ls, &map, &form_res.as_ref().ok_or("no design point")?.u_star, &sset)?)
         }
@@ -1408,10 +1448,13 @@ pub fn run_reliability_with_setup(
     if setup.vars.is_empty() {
         return Err("reliability analysis requires at least one uncertain variable".into());
     }
-    let con = setup
-        .constraints
-        .get(settings.constraint)
-        .ok_or_else(|| format!("constraint index {} out of range ({} constraint(s) defined)", settings.constraint, setup.constraints.len()))?;
+    let con = setup.constraints.get(settings.constraint).ok_or_else(|| {
+        format!(
+            "constraint index {} out of range ({} constraint(s) defined)",
+            settings.constraint,
+            setup.constraints.len()
+        )
+    })?;
     if con.op == CmpOp::Eq {
         return Err("an equality constraint is not a limit state; use '<=' or '>='".into());
     }
@@ -1424,7 +1467,11 @@ pub fn run_reliability_with_setup(
         let reqs: Vec<EvalRequest> = xs
             .iter()
             .enumerate()
-            .map(|(k, x)| EvalRequest { id: k, overrides: uncertain_overrides(project, vars, x), mode: EvalMode::KpiOnly })
+            .map(|(k, x)| EvalRequest {
+                id: k,
+                overrides: uncertain_overrides(project, vars, x),
+                mode: EvalMode::KpiOnly,
+            })
             .collect();
         let out: Vec<Result<f64, String>> = run_eval_batch_map(project, &reqs, cancel, None, |_, req, out| {
             if let Some(e) = &out.result.error {

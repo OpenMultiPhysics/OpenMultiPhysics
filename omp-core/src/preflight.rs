@@ -180,8 +180,7 @@ mod os_mem {
         unsafe {
             let pages = libc::sysconf(libc::_SC_AVPHYS_PAGES);
             let page_size = libc::sysconf(libc::_SC_PAGESIZE);
-            (pages > 0 && page_size > 0)
-                .then(|| (pages as u64).saturating_mul(page_size as u64).min(total))
+            (pages > 0 && page_size > 0).then(|| (pages as u64).saturating_mul(page_size as u64).min(total))
         }
     }
 }
@@ -321,39 +320,21 @@ pub fn host_capabilities() -> HostCapabilities {
         .unwrap_or_else(|| (total_ram_bytes as f64 * 0.65) as u64)
         .min(total_ram_bytes);
     let (gpu_name, gpu_vram_bytes) = probe_gpu_once();
-    HostCapabilities {
-        total_ram_bytes,
-        available_ram_bytes,
-        logical_cpus,
-        gpu_name,
-        gpu_vram_bytes,
-    }
+    HostCapabilities { total_ram_bytes, available_ram_bytes, logical_cpus, gpu_name, gpu_vram_bytes }
 }
 
 // --------------------------------------------------------------------------- Static parameter & geometry helpers
 
 fn opt_num(p: &P, key: &str) -> Option<f64> {
-    if p.get_opt(key).is_some() {
-        p.num(key).ok().filter(|v| v.is_finite())
-    } else {
-        None
-    }
+    if p.get_opt(key).is_some() { p.num(key).ok().filter(|v| v.is_finite()) } else { None }
 }
 
 fn opt_int(p: &P, key: &str) -> Option<i32> {
-    if p.get_opt(key).is_some() {
-        p.int(key).ok()
-    } else {
-        None
-    }
+    if p.get_opt(key).is_some() { p.int(key).ok() } else { None }
 }
 
 fn opt_vec3(p: &P, key: &str) -> Option<[f64; 3]> {
-    if p.get_opt(key).is_some() {
-        p.vec3(key).ok().filter(|v| v.iter().all(|x| x.is_finite()))
-    } else {
-        None
-    }
+    if p.get_opt(key).is_some() { p.vec3(key).ok().filter(|v| v.iter().all(|x| x.is_finite())) } else { None }
 }
 
 fn opt_bool(p: &P, key: &str, default: bool) -> bool {
@@ -364,11 +345,7 @@ fn opt_bool(p: &P, key: &str, default: bool) -> bool {
 }
 
 fn opt_choice(p: &P, key: &str) -> String {
-    if p.get_opt(key).is_some() {
-        p.choice(key)
-    } else {
-        String::new()
-    }
+    if p.get_opt(key).is_some() { p.choice(key) } else { String::new() }
 }
 
 /// Fast AABB `[lo, hi]` over primitive features of a `GeometryAsset` (never meshes or evaluates CAD B-reps).
@@ -409,7 +386,9 @@ fn fast_asset_aabb(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f64; 3], [
                 }
             }
             GeomOp::Cylinder { a, b, radius } => {
-                if let (Ok(pa), Ok(pb), Ok(r)) = (eval_v3(a, env, "m"), eval_v3(b, env, "m"), radius.eval_unit(env, "m")) {
+                if let (Ok(pa), Ok(pb), Ok(r)) =
+                    (eval_v3(a, env, "m"), eval_v3(b, env, "m"), radius.eval_unit(env, "m"))
+                {
                     let r = r.abs();
                     add_box(
                         [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
@@ -418,12 +397,9 @@ fn fast_asset_aabb(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f64; 3], [
                 }
             }
             GeomOp::Cone { a, b, ra, rb } => {
-                if let (Ok(pa), Ok(pb), Ok(ra), Ok(rb)) = (
-                    eval_v3(a, env, "m"),
-                    eval_v3(b, env, "m"),
-                    ra.eval_unit(env, "m"),
-                    rb.eval_unit(env, "m"),
-                ) {
+                if let (Ok(pa), Ok(pb), Ok(ra), Ok(rb)) =
+                    (eval_v3(a, env, "m"), eval_v3(b, env, "m"), ra.eval_unit(env, "m"), rb.eval_unit(env, "m"))
+                {
                     let r = ra.abs().max(rb.abs());
                     add_box(
                         [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
@@ -432,11 +408,9 @@ fn fast_asset_aabb(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f64; 3], [
                 }
             }
             GeomOp::Torus { center, major, minor, .. } => {
-                if let (Ok(c), Ok(mj), Ok(mn)) = (
-                    eval_v3(center, env, "m"),
-                    major.eval_unit(env, "m"),
-                    minor.eval_unit(env, "m"),
-                ) {
+                if let (Ok(c), Ok(mj), Ok(mn)) =
+                    (eval_v3(center, env, "m"), major.eval_unit(env, "m"), minor.eval_unit(env, "m"))
+                {
                     let r = mj.abs() + mn.abs();
                     add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
                 }
@@ -508,11 +482,7 @@ fn asset_size(project: &Project, comp: &Component, env: &ParamEnv, fallback: [f6
     if let Some((lo, hi)) = fast_asset_aabb(asset, env) {
         let sx = (hi[0] - lo[0]).max(1e-4);
         let sy = (hi[1] - lo[1]).max(1e-4);
-        let sz = if asset.dim == GeomDim::D2 {
-            0.0
-        } else {
-            (hi[2] - lo[2]).max(1e-4)
-        };
+        let sz = if asset.dim == GeomDim::D2 { 0.0 } else { (hi[2] - lo[2]).max(1e-4) };
         [sx, sy, sz]
     } else {
         fallback
@@ -694,17 +664,8 @@ fn estimate_wbm(project: &Project, case: usize, env: &ParamEnv, host: &HostCapab
         } else if mode == "WBM example model" {
             let ex_title = opt_choice(&wp, "example");
             if let Some((core, h, layers, r, def_fmax)) = known_wbm_fe_example(&ex_title) {
-                let (nfe, ram, wall, is_faer) = estimate_wbm_fe_footprint(
-                    core,
-                    h,
-                    layers,
-                    r,
-                    340.0,
-                    n_trunc,
-                    f_max.max(def_fmax),
-                    n_freq,
-                    host,
-                );
+                let (nfe, ram, wall, is_faer) =
+                    estimate_wbm_fe_footprint(core, h, layers, r, 340.0, n_trunc, f_max.max(def_fmax), n_freq, host);
                 total_ram = total_ram.saturating_add(ram);
                 total_wall += wall;
                 max_fe_dofs = max_fe_dofs.max(nfe);
@@ -763,7 +724,12 @@ fn estimate_wbm(project: &Project, case: usize, env: &ParamEnv, host: &HostCapab
     })
 }
 
-fn estimate_cfd_lbm(project: &Project, case: usize, env: &ParamEnv, host: &HostCapabilities) -> Option<DomainFootprint> {
+fn estimate_cfd_lbm(
+    project: &Project,
+    case: usize,
+    env: &ParamEnv,
+    host: &HostCapabilities,
+) -> Option<DomainFootprint> {
     let domains: Vec<&Component> = project.components.iter().filter(|c| c.kind == "cfd_domain").collect();
     if domains.is_empty() {
         return None;
@@ -776,13 +742,9 @@ fn estimate_cfd_lbm(project: &Project, case: usize, env: &ParamEnv, host: &HostC
     let mut dim_label = "3D";
     let mut max_cells_u64 = 0u64;
 
-    let any_strong = domains
-        .iter()
-        .any(|c| opt_int(&P { comp: c, project, case }, "fsi_iter").unwrap_or(1) > 1);
+    let any_strong = domains.iter().any(|c| opt_int(&P { comp: c, project, case }, "fsi_iter").unwrap_or(1) > 1);
     let n_frames = if project.study.kind == StudyKind::Transient {
-        (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9))
-            .ceil()
-            .clamp(1.0, 100_000.0)
+        (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9)).ceil().clamp(1.0, 100_000.0)
     } else {
         1.0
     };
@@ -796,12 +758,7 @@ fn estimate_cfd_lbm(project: &Project, case: usize, env: &ParamEnv, host: &HostC
         }
         let size = asset_size(project, c, env, [1.0, 1.0, if dim3 { 1.0 } else { 0.0 }]);
         let cells_long = opt_int(&dp, "cells").unwrap_or(160).max(8) as f64;
-        let longest = if dim3 {
-            size[0].max(size[1]).max(size[2])
-        } else {
-            size[0].max(size[1])
-        }
-        .max(1e-6);
+        let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) }.max(1e-6);
         let dx = longest / cells_long;
         let nx = (size[0] / dx).round().max(4.0);
         let ny = (size[1] / dx).round().max(4.0);
@@ -820,7 +777,13 @@ fn estimate_cfd_lbm(project: &Project, case: usize, env: &ParamEnv, host: &HostC
         let bpe = match opt_choice(&dp, "precision").as_str() {
             "FP32" => 4.0,
             "FP16S" => 2.0,
-            _ => if dim3 { 2.0 } else { 4.0 },
+            _ => {
+                if dim3 {
+                    2.0
+                } else {
+                    4.0
+                }
+            }
         };
         let thermal = opt_bool(&dp, "thermal", false);
         let fs = opt_bool(&dp, "free_surface", false);
@@ -834,11 +797,7 @@ fn estimate_cfd_lbm(project: &Project, case: usize, env: &ParamEnv, host: &HostC
         let dev_bytes = (copies * count * bpc) as u64;
         total_gpu = total_gpu.saturating_add(dev_bytes);
 
-        let vol_cells = if dim3 {
-            opt_int(&dp, "vol_cells").unwrap_or(50_000).max(0) as f64
-        } else {
-            0.0
-        };
+        let vol_cells = if dim3 { opt_int(&dp, "vol_cells").unwrap_or(50_000).max(0) as f64 } else { 0.0 };
         let host_domain = (count * 12.0 + n_frames * vol_cells * 14.0).min(128.0 * GIB as f64) as u64;
         total_ram = total_ram.saturating_add(host_domain + 64 * MIB);
 
@@ -894,7 +853,12 @@ fn estimate_cfd_lbm(project: &Project, case: usize, env: &ParamEnv, host: &HostC
     })
 }
 
-fn estimate_fea_and_am_mag(project: &Project, case: usize, env: &ParamEnv, host: &HostCapabilities) -> Option<DomainFootprint> {
+fn estimate_fea_and_am_mag(
+    project: &Project,
+    case: usize,
+    env: &ParamEnv,
+    host: &HostCapabilities,
+) -> Option<DomainFootprint> {
     let mut total_dofs: usize = 0;
     let mut total_ram: u64 = 0;
     let mut total_wall = 0.0;
@@ -1012,11 +976,7 @@ fn estimate_fea_and_am_mag(project: &Project, case: usize, env: &ParamEnv, host:
     let solver = project.study.effective_solver();
     let direct = solver.is_direct();
     let dofs_f = total_dofs as f64;
-    let sparse_bytes = if direct {
-        (dofs_f.powf(4.0 / 3.0) * 260.0).min(256.0 * GIB as f64)
-    } else {
-        dofs_f * 4_096.0
-    };
+    let sparse_bytes = if direct { (dofs_f.powf(4.0 / 3.0) * 260.0).min(256.0 * GIB as f64) } else { dofs_f * 4_096.0 };
     total_ram = total_ram.saturating_add(sparse_bytes as u64 + 64 * MIB);
 
     let steps = match project.study.kind {
@@ -1027,11 +987,8 @@ fn estimate_fea_and_am_mag(project: &Project, case: usize, env: &ParamEnv, host:
         _ => 10.0,
     };
     let cores = host.logical_cpus.max(1) as f64;
-    let per_step_secs = if direct {
-        0.008 * (dofs_f / 5_000.0).powf(1.6) / cores.sqrt()
-    } else {
-        0.004 * (dofs_f / 10_000.0)
-    };
+    let per_step_secs =
+        if direct { 0.008 * (dofs_f / 5_000.0).powf(1.6) / cores.sqrt() } else { 0.004 * (dofs_f / 10_000.0) };
     total_wall += steps * per_step_secs;
 
     Some(DomainFootprint {
@@ -1052,9 +1009,7 @@ fn estimate_particles(project: &Project, case: usize, host: &HostCapabilities) -
     let mut driver = String::new();
 
     let n_frames = if project.study.kind == StudyKind::Transient {
-        (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9))
-            .ceil()
-            .clamp(1.0, 100_000.0)
+        (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9)).ceil().clamp(1.0, 100_000.0)
     } else {
         1.0
     };
@@ -1065,12 +1020,7 @@ fn estimate_particles(project: &Project, case: usize, host: &HostCapabilities) -
         let dp = P { comp: dom, project, case };
         let dim3 = opt_choice(&dp, "dim").starts_with("3D");
         let size = opt_vec3(&dp, "size").unwrap_or([1.0, 0.8, 0.6]);
-        let longest = if dim3 {
-            size[0].max(size[1]).max(size[2])
-        } else {
-            size[0].max(size[1])
-        }
-        .max(1e-4);
+        let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) }.max(1e-4);
         let detail = opt_choice(&dp, "detail");
         let dx = if detail.contains("dx") || detail.contains("Δx") {
             opt_num(&dp, "dx").unwrap_or(0.025).max(1e-4)
@@ -1173,22 +1123,13 @@ fn estimate_particles(project: &Project, case: usize, host: &HostCapabilities) -
         return None;
     }
 
-    Some(DomainFootprint {
-        ram_bytes,
-        gpu_bytes,
-        wall_secs,
-        driver,
-        wbm_fe_dofs: 0,
-        warnings: Vec::new(),
-    })
+    Some(DomainFootprint { ram_bytes, gpu_bytes, wall_secs, driver, wbm_fe_dofs: 0, warnings: Vec::new() })
 }
 
 fn estimate_baseline_chrono(project: &Project, host: &HostCapabilities) -> DomainFootprint {
     let n_comps = project.components.len().max(1);
     let n_frames = if project.study.kind == StudyKind::Transient {
-        (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9))
-            .ceil()
-            .clamp(1.0, 200_000.0)
+        (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9)).ceil().clamp(1.0, 200_000.0)
     } else {
         1.0
     };
@@ -1219,11 +1160,7 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
     let project = rooted.as_ref();
 
     let default_case = [0usize];
-    let cases_slice: &[usize] = if active_cases.is_empty() {
-        &default_case
-    } else {
-        active_cases
-    };
+    let cases_slice: &[usize] = if active_cases.is_empty() { &default_case } else { active_cases };
     let n_cases = cases_slice.len().max(1);
     let eval_mult = eval_multiplier.max(1);
 
@@ -1280,11 +1217,7 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
     }
 
     let has_cfd = project.components.iter().any(|c| c.kind == "cfd_domain");
-    let concurrent_workers = if has_cfd || has_heavy_wbm_fe {
-        1
-    } else {
-        n_cases.min(host.logical_cpus.max(1))
-    };
+    let concurrent_workers = if has_cfd || has_heavy_wbm_fe { 1 } else { n_cases.min(host.logical_cpus.max(1)) };
     let total_batches = (n_cases as f64 / concurrent_workers.max(1) as f64).ceil() * eval_mult as f64;
     let peak_ram_bytes = worst_case_ram.saturating_mul(concurrent_workers as u64);
     let gpu_vram_bytes = worst_case_gpu;
@@ -1367,7 +1300,11 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
             warnings.push(PreflightWarning {
                 severity: PreflightSeverity::HighRisk,
                 title: "Long simulation wall time expected".into(),
-                detail: format!("Estimated runtime is ~{:.0} s ({:.1} min) across {n_cases} case(s) × {eval_mult} evaluation(s).", secs, secs / 60.0),
+                detail: format!(
+                    "Estimated runtime is ~{:.0} s ({:.1} min) across {n_cases} case(s) × {eval_mult} evaluation(s).",
+                    secs,
+                    secs / 60.0
+                ),
                 mitigation: "Reduce end time / frequency points / evaluation count, or coarsen mesh resolution.".into(),
             });
         } else if secs > 90.0 {
@@ -1380,15 +1317,10 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
         }
     }
 
-    let severity = warnings
-        .iter()
-        .fold(PreflightSeverity::Ok, |acc, w| acc.max(w.severity));
+    let severity = warnings.iter().fold(PreflightSeverity::Ok, |acc, w| acc.max(w.severity));
 
-    let gpu_part = if gpu_vram_bytes > 0 {
-        format!(", {} GPU VRAM", format_bytes(gpu_vram_bytes))
-    } else {
-        String::new()
-    };
+    let gpu_part =
+        if gpu_vram_bytes > 0 { format!(", {} GPU VRAM", format_bytes(gpu_vram_bytes)) } else { String::new() };
     let time_part = estimated_wall_secs
         .map(|s| if s < 1.0 { format!("{:.2} s", s) } else { format!("{:.1} s", s) })
         .unwrap_or_else(|| "n/a".into());
@@ -1397,14 +1329,12 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
             "OK — {primary_driver}: ~{} RAM{gpu_part}, ~{time_part} ({recommended_threads} threads)",
             format_bytes(peak_ram_bytes),
         ),
-        PreflightSeverity::Caution => format!(
-            "Caution — {primary_driver}: ~{} RAM{gpu_part}, ~{time_part}",
-            format_bytes(peak_ram_bytes),
-        ),
-        PreflightSeverity::HighRisk => format!(
-            "High risk — {primary_driver}: ~{} RAM{gpu_part}, ~{time_part}",
-            format_bytes(peak_ram_bytes),
-        ),
+        PreflightSeverity::Caution => {
+            format!("Caution — {primary_driver}: ~{} RAM{gpu_part}, ~{time_part}", format_bytes(peak_ram_bytes),)
+        }
+        PreflightSeverity::HighRisk => {
+            format!("High risk — {primary_driver}: ~{} RAM{gpu_part}, ~{time_part}", format_bytes(peak_ram_bytes),)
+        }
     };
 
     PreflightAssessment {

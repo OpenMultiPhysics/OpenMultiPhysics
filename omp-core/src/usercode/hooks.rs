@@ -27,7 +27,11 @@ pub fn parse_params(text: &str) -> Result<Vec<f64>, String> {
 
 fn scalar(module: &UserModule, entry: Entry, input: &[f64]) -> Result<f64, UserCodeError> {
     let v = module.call(entry, input, 1)?[0];
-    if v.is_finite() { Ok(v) } else { Err(UserCodeError::NonFinite { module: module.name().to_string(), entry: entry.symbol() }) }
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(UserCodeError::NonFinite { module: module.name().to_string(), entry: entry.symbol() })
+    }
 }
 
 fn require(module: UserModule, entry: Entry) -> Result<UserModule, UserCodeError> {
@@ -58,7 +62,11 @@ pub struct CtlWasmBlock {
 
 impl std::fmt::Debug for CtlWasmBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CtlWasmBlock").field("module", &self.module).field("inputs", &self.n_in).field("outputs", &self.n_out).finish()
+        f.debug_struct("CtlWasmBlock")
+            .field("module", &self.module)
+            .field("inputs", &self.n_in)
+            .field("outputs", &self.n_out)
+            .finish()
     }
 }
 
@@ -73,7 +81,12 @@ impl CtlWasmBlock {
         let module = UserModule::load(source, limits).map_err(|e| e.to_string())?;
         let module = require(module, Entry::Step).map_err(|e| e.to_string())?;
         module.init(&p).map_err(|e| e.to_string())?;
-        Ok(CtlWasmBlock { module, state: Arc::new(Mutex::new(BlockState { y: vec![0.0; n_out], error: None })), n_in, n_out })
+        Ok(CtlWasmBlock {
+            module,
+            state: Arc::new(Mutex::new(BlockState { y: vec![0.0; n_out], error: None })),
+            n_in,
+            n_out,
+        })
     }
 
     /// Advances the block one sample: time `t` [s], step `dt` [s], wired inputs `u`. Returns the outputs.
@@ -90,7 +103,11 @@ impl CtlWasmBlock {
         }
         match self.module.call(Entry::Step, &input, self.n_out) {
             Ok(y) if y.iter().all(|v| v.is_finite()) => g.y = y,
-            Ok(_) => g.error = Some(UserCodeError::NonFinite { module: self.module.name().to_string(), entry: "omp_step" }.to_string()),
+            Ok(_) => {
+                g.error = Some(
+                    UserCodeError::NonFinite { module: self.module.name().to_string(), entry: "omp_step" }.to_string(),
+                )
+            }
             Err(e) => g.error = Some(e.to_string()),
         }
         g.y.clone()
@@ -122,7 +139,11 @@ impl PropertyHook {
 
     /// Value of the property at `state`: the module gets `[T, freq, H, strain, strain_rate, wavelength_nm]`.
     pub fn eval(&self, state: &MaterialState) -> Result<f64, UserCodeError> {
-        scalar(&self.module, Entry::Property, &[state.t, state.freq, state.h_field, state.strain, state.strain_rate, state.wavelength_nm])
+        scalar(
+            &self.module,
+            Entry::Property,
+            &[state.t, state.freq, state.h_field, state.strain, state.strain_rate, state.wavelength_nm],
+        )
     }
 }
 
@@ -196,7 +217,11 @@ impl KpiHook {
     /// The KPI of the series `y(t)`: the module gets `[n, t_0 .. t_n-1, y_0 .. y_n-1]`.
     pub fn eval(&self, t: &[f64], y: &[f64]) -> Result<f64, UserCodeError> {
         if t.len() != y.len() {
-            return Err(UserCodeError::Io { module: self.module.name().to_string(), entry: "omp_kpi", msg: format!("{} times but {} values", t.len(), y.len()) });
+            return Err(UserCodeError::Io {
+                module: self.module.name().to_string(),
+                entry: "omp_kpi",
+                msg: format!("{} times but {} values", t.len(), y.len()),
+            });
         }
         let mut input = Vec::with_capacity(1 + 2 * t.len());
         input.push(t.len() as f64);

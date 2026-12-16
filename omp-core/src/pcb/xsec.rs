@@ -29,9 +29,14 @@ use std::f64::consts::PI;
 pub enum RoughnessModel {
     Smooth,
     /// Hammerstad & Bekkadal (1975) RMS roughness `rq_um` [µm].
-    Hammerstad { rq_um: f64 },
+    Hammerstad {
+        rq_um: f64,
+    },
     /// Huray (2010) snowball model: sphere radius `a_um` [µm] and matte-surface ratio `sr` (typically 2–6).
-    Huray { a_um: f64, sr: f64 },
+    Huray {
+        a_um: f64,
+        sr: f64,
+    },
 }
 
 /// Rectangular conductor trace in the 2D cross section (`x` horizontal, `y` vertical above bottom ground).
@@ -85,13 +90,7 @@ impl XsecGeometry {
             box_height_mm: box_h,
             bottom_ground: true,
             top_ground: false,
-            dielectrics: vec![XsecDielectric {
-                y_min_mm: 0.0,
-                y_max_mm: h_mm,
-                eps_r,
-                tan_d,
-                f_ref_hz: 1.0e9,
-            }],
+            dielectrics: vec![XsecDielectric { y_min_mm: 0.0, y_max_mm: h_mm, eps_r, tan_d, f_ref_hz: 1.0e9 }],
             conductors: vec![XsecConductor {
                 x_center_mm: 0.0,
                 y_bottom_mm: h_mm,
@@ -111,13 +110,7 @@ impl XsecGeometry {
             box_height_mm: b_mm,
             bottom_ground: true,
             top_ground: true,
-            dielectrics: vec![XsecDielectric {
-                y_min_mm: 0.0,
-                y_max_mm: b_mm,
-                eps_r,
-                tan_d,
-                f_ref_hz: 1.0e9,
-            }],
+            dielectrics: vec![XsecDielectric { y_min_mm: 0.0, y_max_mm: b_mm, eps_r, tan_d, f_ref_hz: 1.0e9 }],
             conductors: vec![XsecConductor {
                 x_center_mm: 0.0,
                 y_bottom_mm: 0.5 * (b_mm - t_mm),
@@ -130,14 +123,7 @@ impl XsecGeometry {
     }
 
     /// Edge-coupled differential microstrip pair (`w_mm`, gap `s_mm`, substrate `h_mm`, `t_mm`).
-    pub fn coupled_microstrip(
-        w_mm: f64,
-        s_mm: f64,
-        h_mm: f64,
-        t_mm: f64,
-        eps_r: f64,
-        tan_d: f64,
-    ) -> Self {
+    pub fn coupled_microstrip(w_mm: f64, s_mm: f64, h_mm: f64, t_mm: f64, eps_r: f64, tan_d: f64) -> Self {
         let pitch = w_mm + s_mm;
         let box_w = (12.0 * h_mm).max(6.0 * pitch + 4.0 * w_mm);
         let box_h = 8.0 * h_mm;
@@ -146,13 +132,7 @@ impl XsecGeometry {
             box_height_mm: box_h,
             bottom_ground: true,
             top_ground: false,
-            dielectrics: vec![XsecDielectric {
-                y_min_mm: 0.0,
-                y_max_mm: h_mm,
-                eps_r,
-                tan_d,
-                f_ref_hz: 1.0e9,
-            }],
+            dielectrics: vec![XsecDielectric { y_min_mm: 0.0, y_max_mm: h_mm, eps_r, tan_d, f_ref_hz: 1.0e9 }],
             conductors: vec![
                 XsecConductor {
                     x_center_mm: -0.5 * pitch,
@@ -320,15 +300,7 @@ pub fn solve_xsec_quasi_tem(geom: &XsecGeometry, refine: usize) -> Result<XsecQu
         None
     };
 
-    Ok(XsecQuasiTem {
-        n_cond,
-        c_mat,
-        c0_mat,
-        l_mat,
-        z0_ohm,
-        eps_eff,
-        diff_modes,
-    })
+    Ok(XsecQuasiTem { n_cond, c_mat, c0_mat, l_mat, z0_ohm, eps_eff, diff_modes })
 }
 
 fn solve_capacitance_matrix(
@@ -405,10 +377,8 @@ fn solve_capacitance_matrix(
 
     let a_mat = SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &triplets)
         .map_err(|e| format!("xsec sparse assembly failed: {e:?}"))?;
-    let sym = SymbolicLu::try_new(a_mat.symbolic())
-        .map_err(|e| format!("xsec symbolic LU failed: {e:?}"))?;
-    let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref())
-        .map_err(|e| format!("xsec numeric LU failed: {e:?}"))?;
+    let sym = SymbolicLu::try_new(a_mat.symbolic()).map_err(|e| format!("xsec symbolic LU failed: {e:?}"))?;
+    let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref()).map_err(|e| format!("xsec numeric LU failed: {e:?}"))?;
     let sol = Solve::solve(&lu, &rhs);
 
     // Reconstruct full nodal potentials for each conductor excitation.
@@ -430,14 +400,11 @@ fn solve_capacitance_matrix(
         for p in 0..n_cond {
             let mut k_phi_p = [0.0; 3];
             for i in 0..3 {
-                k_phi_p[i] = ke[i][0] * phi[p][nodes[0]]
-                    + ke[i][1] * phi[p][nodes[1]]
-                    + ke[i][2] * phi[p][nodes[2]];
+                k_phi_p[i] = ke[i][0] * phi[p][nodes[0]] + ke[i][1] * phi[p][nodes[1]] + ke[i][2] * phi[p][nodes[2]];
             }
             for q in p..n_cond {
-                let e_pq = phi[q][nodes[0]] * k_phi_p[0]
-                    + phi[q][nodes[1]] * k_phi_p[1]
-                    + phi[q][nodes[2]] * k_phi_p[2];
+                let e_pq =
+                    phi[q][nodes[0]] * k_phi_p[0] + phi[q][nodes[1]] * k_phi_p[1] + phi[q][nodes[2]] * k_phi_p[2];
                 c_mat[p * n_cond + q] += e_pq;
             }
         }
@@ -472,9 +439,7 @@ pub fn solve_coax_2d_fem(
     let idx = |ir: usize, it: usize| ir * nt + (it % nt);
 
     // Log-spaced radial nodes match exact 1/r radial electric field variation.
-    let rs: Vec<f64> = (0..=nr)
-        .map(|i| r_inner_m * (r_outer_m / r_inner_m).powf(i as f64 / nr as f64))
-        .collect();
+    let rs: Vec<f64> = (0..=nr).map(|i| r_inner_m * (r_outer_m / r_inner_m).powf(i as f64 / nr as f64)).collect();
     let mut px = vec![0.0; n_nodes];
     let mut py = vec![0.0; n_nodes];
     for ir in 0..=nr {
@@ -515,9 +480,7 @@ pub fn solve_coax_2d_fem(
         let mut elem_ke = Vec::with_capacity(tris.len());
         for &n in &tris {
             let area = 0.5
-                * ((px[n[1]] - px[n[0]]) * (py[n[2]] - py[n[0]])
-                    - (px[n[2]] - px[n[0]]) * (py[n[1]] - py[n[0]]))
-                .abs();
+                * ((px[n[1]] - px[n[0]]) * (py[n[2]] - py[n[0]]) - (px[n[2]] - px[n[0]]) * (py[n[1]] - py[n[0]])).abs();
             let b = [py[n[1]] - py[n[2]], py[n[2]] - py[n[0]], py[n[0]] - py[n[1]]];
             let c = [px[n[2]] - px[n[1]], px[n[0]] - px[n[2]], px[n[1]] - px[n[0]]];
             let inv4a = eps / (4.0 * area).max(1e-30);
@@ -545,10 +508,9 @@ pub fn solve_coax_2d_fem(
         }
         let a_mat = SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &trips)
             .map_err(|e| format!("coax sparse assembly failed: {e:?}"))?;
-        let sym = SymbolicLu::try_new(a_mat.symbolic())
-            .map_err(|e| format!("coax symbolic LU failed: {e:?}"))?;
-        let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref())
-            .map_err(|e| format!("coax numeric LU failed: {e:?}"))?;
+        let sym = SymbolicLu::try_new(a_mat.symbolic()).map_err(|e| format!("coax symbolic LU failed: {e:?}"))?;
+        let lu =
+            Lu::try_new_with_symbolic(sym, a_mat.as_ref()).map_err(|e| format!("coax numeric LU failed: {e:?}"))?;
         let sol = Solve::solve(&lu, &rhs);
         let mut phi = vec![0.0_f64; n_nodes];
         for it in 0..nt {
@@ -579,17 +541,10 @@ pub fn solve_coax_2d_fem(
 
 /// Computes wideband frequency-dependent RLGC matrices from a static quasi-TEM cross-section solve
 /// using DC + skin-effect + surface-roughness `R(f)` and causal Djordjevic–Sarkar `C(f), G(f)`.
-pub fn compute_rlgc_spectrum(
-    geom: &XsecGeometry,
-    qtem: &XsecQuasiTem,
-    freqs_hz: &[f64],
-) -> RlgcSpectrum {
+pub fn compute_rlgc_spectrum(geom: &XsecGeometry, qtem: &XsecQuasiTem, freqs_hz: &[f64]) -> RlgcSpectrum {
     let n = qtem.n_cond;
-    let (er_ref, td_ref, f_ref) = geom
-        .dielectrics
-        .first()
-        .map(|d| (d.eps_r, d.tan_d, d.f_ref_hz.max(1.0)))
-        .unwrap_or((4.2, 0.02, 1.0e9));
+    let (er_ref, td_ref, f_ref) =
+        geom.dielectrics.first().map(|d| (d.eps_r, d.tan_d, d.f_ref_hz.max(1.0))).unwrap_or((4.2, 0.02, 1.0e9));
 
     let mut r_list = Vec::with_capacity(freqs_hz.len());
     let mut l_list = Vec::with_capacity(freqs_hz.len());
@@ -605,11 +560,7 @@ pub fn compute_rlgc_spectrum(
         // Djordjevic–Sarkar wideband causal dielectric scaling.
         let (er_f, td_f) = djordjevic_sarkar(er_ref, td_ref, f_ref, f_pos);
         // Scale excess permittivity `(ε_eff - 1)` proportionally with `(er_f - 1)/(er_ref - 1)`.
-        let excess_ratio = if er_ref > 1.001 {
-            ((er_f - 1.0) / (er_ref - 1.0)).clamp(0.5, 1.5)
-        } else {
-            1.0
-        };
+        let excess_ratio = if er_ref > 1.001 { ((er_f - 1.0) / (er_ref - 1.0)).clamp(0.5, 1.5) } else { 1.0 };
 
         let mut c_f = vec![0.0; n * n];
         let mut g_f = vec![0.0; n * n];
@@ -675,9 +626,7 @@ pub fn djordjevic_sarkar(eps_r_ref: f64, tan_d_ref: f64, f_ref_hz: f64, freq_hz:
     let f2 = 1.0e11_f64;
     let m2_m1 = (f2 / f1).ln();
     let delta_e = (eps_r_ref * tan_d_ref * m2_m1) / (0.5 * PI);
-    let log_ratio = |f: f64| -> f64 {
-        0.5 * ((f2 * f2 + f * f) / (f1 * f1 + f * f)).ln()
-    };
+    let log_ratio = |f: f64| -> f64 { 0.5 * ((f2 * f2 + f * f) / (f1 * f1 + f * f)).ln() };
     let eps_inf = eps_r_ref - (delta_e / m2_m1) * log_ratio(f_ref_hz);
     let er_prime = (eps_inf + (delta_e / m2_m1) * log_ratio(freq_hz)).max(1.0);
     let er_double = (delta_e / m2_m1) * ((freq_hz / f1).atan() - (freq_hz / f2).atan());
@@ -719,21 +668,9 @@ fn build_graded_axis_x(geom: &XsecGeometry, refine: usize) -> Vec<f64> {
     key_pts.sort_by(|a, b| a.total_cmp(b));
     key_pts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
-    let min_w = geom
-        .conductors
-        .iter()
-        .map(|c| c.width_mm)
-        .fold(f64::INFINITY, f64::min)
-        .max(0.05);
-    let min_t = geom
-        .conductors
-        .iter()
-        .map(|c| c.thickness_mm)
-        .fold(f64::INFINITY, f64::min)
-        .max(0.015);
-    let h_fine = (min_w / (2.0 * refine as f64))
-        .min(min_t / (0.5 * refine as f64).max(1.0))
-        .max(0.004);
+    let min_w = geom.conductors.iter().map(|c| c.width_mm).fold(f64::INFINITY, f64::min).max(0.05);
+    let min_t = geom.conductors.iter().map(|c| c.thickness_mm).fold(f64::INFINITY, f64::min).max(0.015);
+    let h_fine = (min_w / (2.0 * refine as f64)).min(min_t / (0.5 * refine as f64).max(1.0)).max(0.004);
     subdivide_graded(&key_pts, h_fine, 1.22)
 }
 
@@ -750,12 +687,7 @@ fn build_graded_axis_y(geom: &XsecGeometry, refine: usize) -> Vec<f64> {
     key_pts.sort_by(|a, b| a.total_cmp(b));
     key_pts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
-    let min_t = geom
-        .conductors
-        .iter()
-        .map(|c| c.thickness_mm)
-        .fold(f64::INFINITY, f64::min)
-        .max(0.015);
+    let min_t = geom.conductors.iter().map(|c| c.thickness_mm).fold(f64::INFINITY, f64::min).max(0.015);
     let h_fine = (min_t / (refine as f64)).max(0.004);
     subdivide_graded(&key_pts, h_fine, 1.22)
 }

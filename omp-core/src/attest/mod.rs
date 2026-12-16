@@ -212,12 +212,33 @@ fn write(dir: &Path, rel: &str, data: &[u8]) -> Result<(), String> {
 }
 
 fn report_md(m: &Manifest, reports: &[CheckReport]) -> String {
-    let mut s = format!("# Evidence pack: {}\n\n> {DISCLAIMER}\n\n- model: {} (SHA-256 {})\n- created: {}\n- OpenMultiPhysics {}\n- overall: **{}**\n\n", m.pack, m.model_name, m.model_sha256, m.created_utc, m.omp_version, verdict_label(&m.overall));
+    let mut s = format!(
+        "# Evidence pack: {}\n\n> {DISCLAIMER}\n\n- model: {} (SHA-256 {})\n- created: {}\n- OpenMultiPhysics {}\n- overall: **{}**\n\n",
+        m.pack,
+        m.model_name,
+        m.model_sha256,
+        m.created_utc,
+        m.omp_version,
+        verdict_label(&m.overall)
+    );
     for r in reports {
-        s.push_str(&format!("## {} - {} [{}]\n\n{}\n\n| criterion | result | value | limit | note |\n|---|---|---|---|---|\n", r.standard, r.title, r.status.label(), r.summary));
+        s.push_str(&format!(
+            "## {} - {} [{}]\n\n{}\n\n| criterion | result | value | limit | note |\n|---|---|---|---|---|\n",
+            r.standard,
+            r.title,
+            r.status.label(),
+            r.summary
+        ));
         for i in &r.items {
             let v = i.value.map(|v| format!("{v:.5} {}", i.unit)).unwrap_or_default();
-            s.push_str(&format!("| {} | {} | {} | {} | {} |\n", i.name.replace('|', "/"), i.status.label(), v, i.limit.replace('|', "/"), i.note.replace('|', "/").replace('\n', " ")));
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                i.name.replace('|', "/"),
+                i.status.label(),
+                v,
+                i.limit.replace('|', "/"),
+                i.note.replace('|', "/").replace('\n', " ")
+            ));
         }
         s.push_str("\nAssumptions:\n\n");
         for a in &r.assumptions {
@@ -232,13 +253,20 @@ fn report_md(m: &Manifest, reports: &[CheckReport]) -> String {
 /// Runs the checks and writes the signed pack.
 pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) -> Result<PackSummary, String> {
     let sets = checks::check_sets();
-    let ids: Vec<String> = if po.checks.iter().any(|c| c == "all") { sets.iter().map(|c| c.0.clone()).collect() } else { po.checks.clone() };
+    let ids: Vec<String> = if po.checks.iter().any(|c| c == "all") {
+        sets.iter().map(|c| c.0.clone()).collect()
+    } else {
+        po.checks.clone()
+    };
     if ids.is_empty() {
         return Err("name a check set (omp-cli attest list)".into());
     }
     for id in &ids {
         if !sets.iter().any(|c| &c.0 == id) {
-            return Err(format!("unknown check set '{id}' (known: {})", sets.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ")));
+            return Err(format!(
+                "unknown check set '{id}' (known: {})",
+                sets.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ")
+            ));
         }
     }
     if po.out.exists() && std::fs::read_dir(&po.out).map(|mut d| d.next().is_some()).unwrap_or(true) {
@@ -256,7 +284,10 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
         run_all()
     };
     if results.iter().all(|r| r.error.is_some()) {
-        return Err(format!("the model did not run: {}", results.first().and_then(|r| r.error.clone()).unwrap_or_default()));
+        return Err(format!(
+            "the model did not run: {}",
+            results.first().and_then(|r| r.error.clone()).unwrap_or_default()
+        ));
     }
     // evidence files
     let mut evidence: Vec<(String, String)> = vec![];
@@ -268,14 +299,29 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
         evidence_data.push((name, data));
     }
     let rerun: &(dyn Fn() -> Vec<CaseResult> + Sync) = &run_all;
-    let inp = CheckInput { project, results: &results, opts: &po.opts, rerun: if po.no_run { None } else { Some(rerun) }, evidence: &evidence };
+    let inp = CheckInput {
+        project,
+        results: &results,
+        opts: &po.opts,
+        rerun: if po.no_run { None } else { Some(rerun) },
+        evidence: &evidence,
+    };
     let mut reports = vec![];
     for id in &ids {
         match checks::run_check(id, &inp) {
             Ok(r) => reports.push(r),
             Err(e) if ids.len() > 1 => {
                 let c = sets.iter().find(|c| &c.0 == id).unwrap();
-                reports.push(CheckReport { id: id.clone(), title: c.2.clone(), standard: c.1.clone(), status: Status::NotApplicable, summary: format!("not evaluated: {e}"), items: vec![], assumptions: vec![], attachments: vec![] });
+                reports.push(CheckReport {
+                    id: id.clone(),
+                    title: c.2.clone(),
+                    standard: c.1.clone(),
+                    status: Status::NotApplicable,
+                    summary: format!("not evaluated: {e}"),
+                    items: vec![],
+                    assumptions: vec![],
+                    attachments: vec![],
+                });
             }
             Err(e) => return Err(e),
         }
@@ -286,7 +332,11 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
     let model_bytes = serde_json::to_vec_pretty(project).map_err(|e| e.to_string())?;
     write(dir, "model.omp.json", &model_bytes)?;
     for r in &results {
-        write(dir, &format!("results/case_{}.json", r.case), &serde_json::to_vec_pretty(&crate::cloud::summary::light(r)).map_err(|e| e.to_string())?)?;
+        write(
+            dir,
+            &format!("results/case_{}.json", r.case),
+            &serde_json::to_vec_pretty(&crate::cloud::summary::light(r)).map_err(|e| e.to_string())?,
+        )?;
     }
     if let Ok(b) = crate::cloud::worker::ompr_bytes(project, &results) {
         write(dir, "results.ompr", &b)?;
@@ -300,7 +350,12 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
             write(dir, &format!("checks/{}/{n}", r.id), d)?;
         }
     }
-    write(dir, "report.json", &serde_json::to_vec_pretty(&serde_json::json!({ "disclaimer": DISCLAIMER, "checks": reports })).map_err(|e| e.to_string())?)?;
+    write(
+        dir,
+        "report.json",
+        &serde_json::to_vec_pretty(&serde_json::json!({ "disclaimer": DISCLAIMER, "checks": reports }))
+            .map_err(|e| e.to_string())?,
+    )?;
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let overall = status_key(if reports.iter().any(|r| r.status == Status::Outside) {
         Status::Outside
@@ -309,7 +364,11 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
     } else {
         Status::Info
     });
-    let name = if po.name.is_empty() { po.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "pack".into()) } else { po.name.clone() };
+    let name = if po.name.is_empty() {
+        po.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "pack".into())
+    } else {
+        po.name.clone()
+    };
     let mut m = Manifest {
         format: FORMAT.into(),
         pack: name.clone(),
@@ -318,7 +377,15 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
         omp_version: crate::VERSION.into(),
         model_name: project.name.clone(),
         model_sha256: sha256_hex(&model_bytes),
-        checks: reports.iter().map(|r| CheckVerdict { id: r.id.clone(), standard: r.standard.clone(), status: status_key(r.status).into(), summary: r.summary.clone() }).collect(),
+        checks: reports
+            .iter()
+            .map(|r| CheckVerdict {
+                id: r.id.clone(),
+                standard: r.standard.clone(),
+                status: status_key(r.status).into(),
+                summary: r.summary.clone(),
+            })
+            .collect(),
         overall: overall.into(),
         disclaimer: DISCLAIMER.into(),
         files: vec![],
@@ -333,7 +400,12 @@ pub fn build_pack(project: &Project, stored: Vec<CaseResult>, po: &PackOptions) 
     }
     m.tree_sha256 = tree_hash(&m.files);
     if let Some(k) = &po.key {
-        m.signature = Some(SigBlock { algorithm: "ed25519".into(), public_key: k.public.clone(), signature: sign::sign(k, &m.signed_bytes())?, label: k.label.clone() });
+        m.signature = Some(SigBlock {
+            algorithm: "ed25519".into(),
+            public_key: k.public.clone(),
+            signature: sign::sign(k, &m.signed_bytes())?,
+            label: k.label.clone(),
+        });
     }
     write(dir, "manifest.json", &serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?)?;
     let zip_path = if po.zip {
@@ -415,7 +487,8 @@ fn verify_dir(dir: &Path, trusted: Option<&str>) -> Result<VerifyReport, String>
     let (mut sig_valid, mut key_trusted) = (None, None);
     match &m.signature {
         Some(sb) => {
-            let ok = sb.algorithm == "ed25519" && sign::verify(&sb.public_key, &m.signed_bytes(), &sb.signature).is_ok();
+            let ok =
+                sb.algorithm == "ed25519" && sign::verify(&sb.public_key, &m.signed_bytes(), &sb.signature).is_ok();
             if !ok {
                 problems.push("the signature does not match the manifest".into());
             }
@@ -434,7 +507,16 @@ fn verify_dir(dir: &Path, trusted: Option<&str>) -> Result<VerifyReport, String>
             }
         }
     }
-    Ok(VerifyReport { ok: problems.is_empty(), signed: m.signature.is_some(), signature_valid: sig_valid, public_key: m.signature.as_ref().map(|s| s.public_key.clone()), trusted_key: key_trusted, files_checked: m.files.len(), overall: m.overall, problems })
+    Ok(VerifyReport {
+        ok: problems.is_empty(),
+        signed: m.signature.is_some(),
+        signature_valid: sig_valid,
+        public_key: m.signature.as_ref().map(|s| s.public_key.clone()),
+        trusted_key: key_trusted,
+        files_checked: m.files.len(),
+        overall: m.overall,
+        problems,
+    })
 }
 
 /// Runs the check set(s) `check_set` (comma separated, or `all`) on the model at `model` with default options and writes
@@ -443,7 +525,11 @@ fn verify_dir(dir: &Path, trusted: Option<&str>) -> Result<VerifyReport, String>
 pub fn run_pack(model: &Path, check_set: &str) -> Result<PathBuf, String> {
     let (p, stored) = job::load_arg(&model.to_string_lossy())?;
     let stem = model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
-    let parent = model.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let parent = model
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let tag = check_set.replace([',', ' '], "-");
     let mut out = parent.join(format!("{stem}.attest-{tag}"));
     let mut k = 1;
@@ -455,7 +541,16 @@ pub fn run_pack(model: &Path, check_set: &str) -> Result<PathBuf, String> {
         Some(f) => Some(load_key(Path::new(&f))?),
         None => None,
     };
-    let po = PackOptions { name: String::new(), checks: check_set.split([',', ' ']).filter(|s| !s.is_empty()).map(str::to_string).collect(), opts: CheckOpts::default(), key, evidence: vec![], no_run: !stored.is_empty() && stored.iter().all(|r| r.error.is_none()), zip: false, out: out.clone() };
+    let po = PackOptions {
+        name: String::new(),
+        checks: check_set.split([',', ' ']).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+        opts: CheckOpts::default(),
+        key,
+        evidence: vec![],
+        no_run: !stored.is_empty() && stored.iter().all(|r| r.error.is_none()),
+        zip: false,
+        out: out.clone(),
+    };
     build_pack(&p, stored, &po)?;
     Ok(out)
 }
@@ -523,7 +618,8 @@ pub fn cli(args: &[String]) -> Result<CliOut, String> {
             ok(format!("wrote {} (secret key, keep it private)\npublic key: {}\n", out.display(), k.public))
         }
         Some("check") => {
-            let target = args.get(1).ok_or("usage: omp-cli attest check <pack dir | pack.zip> [--public-key hex|file]")?;
+            let target =
+                args.get(1).ok_or("usage: omp-cli attest check <pack dir | pack.zip> [--public-key hex|file]")?;
             let mut trusted: Option<String> = None;
             let mut json = false;
             let mut i = 2;
@@ -545,9 +641,21 @@ pub fn cli(args: &[String]) -> Result<CliOut, String> {
             let text = if json {
                 serde_json::to_string_pretty(&r).unwrap_or_default() + "\n"
             } else {
-                let mut s = format!("{}: {} file(s) checked, overall verdict {}\n", if r.ok { "VERIFIED" } else { "FAILED" }, r.files_checked, verdict_label(&r.overall));
+                let mut s = format!(
+                    "{}: {} file(s) checked, overall verdict {}\n",
+                    if r.ok { "VERIFIED" } else { "FAILED" },
+                    r.files_checked,
+                    verdict_label(&r.overall)
+                );
                 s.push_str(&match (&r.public_key, r.signature_valid) {
-                    (Some(k), Some(true)) => format!("signature valid, public key {k}{}\n", match r.trusted_key { Some(true) => " (trusted)", Some(false) => " (NOT the trusted key)", None => "" }),
+                    (Some(k), Some(true)) => format!(
+                        "signature valid, public key {k}{}\n",
+                        match r.trusted_key {
+                            Some(true) => " (trusted)",
+                            Some(false) => " (NOT the trusted key)",
+                            None => "",
+                        }
+                    ),
                     (Some(k), _) => format!("signature INVALID, public key {k}\n"),
                     _ => "not signed (hashes only)\n".to_string(),
                 });
@@ -578,7 +686,9 @@ pub fn cli(args: &[String]) -> Result<CliOut, String> {
                 }
                 let v = args.get(i + 1).ok_or_else(|| format!("{flag} needs a value"))?.clone();
                 match flag {
-                    "--check" => po.checks = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                    "--check" => {
+                        po.checks = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                    }
                     "--out" => out = Some(PathBuf::from(&v)),
                     "--name" => po.name = v,
                     "--key" => po.key = Some(load_key(Path::new(&v))?),
@@ -587,7 +697,9 @@ pub fn cli(args: &[String]) -> Result<CliOut, String> {
                     }
                     "--evidence" => po.evidence.push(PathBuf::from(&v)),
                     "--opts" => {
-                        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?).map_err(|e| format!("{v}: {e}"))?;
+                        let j: serde_json::Value =
+                            serde_json::from_str(&std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?)
+                                .map_err(|e| format!("{v}: {e}"))?;
                         po.opts.0.extend(CheckOpts::from_json(&j)?.0);
                     }
                     "--set" => {
@@ -604,17 +716,34 @@ pub fn cli(args: &[String]) -> Result<CliOut, String> {
                 po.key = Some(load_key(Path::new(&f))?);
             }
             let (project, stored) = job::load_arg(target)?;
-            po.out = out.unwrap_or_else(|| PathBuf::from(format!("{}.attest", project.name.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "_"))));
+            po.out = out.unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "{}.attest",
+                    project.name.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "_")
+                ))
+            });
             let s = build_pack(&project, stored, &po)?;
             let code = if s.manifest.outside() { 2 } else { 0 };
             if json {
                 return Ok(CliOut { text: serde_json::to_string_pretty(&s.manifest).unwrap_or_default() + "\n", code });
             }
-            let mut t = format!("pack: {}{}\noverall: {}  ({})\n", s.dir.display(), s.zip.as_ref().map(|z| format!(" and {}", z.display())).unwrap_or_default(), verdict_label(&s.manifest.overall), if s.manifest.signature.is_some() { "signed" } else { "unsigned: pass --key to sign" });
+            let mut t = format!(
+                "pack: {}{}\noverall: {}  ({})\n",
+                s.dir.display(),
+                s.zip.as_ref().map(|z| format!(" and {}", z.display())).unwrap_or_default(),
+                verdict_label(&s.manifest.overall),
+                if s.manifest.signature.is_some() { "signed" } else { "unsigned: pass --key to sign" }
+            );
             for r in &s.reports {
                 t.push_str(&format!("\n[{}] {} - {}\n  {}\n", r.status.label(), r.standard, r.title, r.summary));
                 for it in &r.items {
-                    t.push_str(&format!("  {:17} {}{}{}\n", it.status.label(), it.name, it.value.map(|v| format!(" = {v:.5} {}", it.unit)).unwrap_or_default(), if it.note.is_empty() { String::new() } else { format!("  ({})", it.note) }));
+                    t.push_str(&format!(
+                        "  {:17} {}{}{}\n",
+                        it.status.label(),
+                        it.name,
+                        it.value.map(|v| format!(" = {v:.5} {}", it.unit)).unwrap_or_default(),
+                        if it.note.is_empty() { String::new() } else { format!("  ({})", it.note) }
+                    ));
                 }
             }
             t.push_str(&format!("\n{DISCLAIMER}\n"));

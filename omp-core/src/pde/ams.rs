@@ -84,7 +84,11 @@ pub struct Ams {
 /// Nédélec interpolation components `Π_d` (d < `dim`) for the edges `rows[k] = (tail, head)` (row k of the edge
 /// system, global vertex indices into `coords`). Columns with only zero entries are dropped; returns per component
 /// the matrix (rows × used vertices).
-pub fn nedelec_interpolation(rows: &[[u32; 2]], coords: &[[f64; 3]], dim: usize) -> Result<Vec<CsrMatrix<f64>>, String> {
+pub fn nedelec_interpolation(
+    rows: &[[u32; 2]],
+    coords: &[[f64; 3]],
+    dim: usize,
+) -> Result<Vec<CsrMatrix<f64>>, String> {
     let mut out = Vec::with_capacity(dim);
     for d in 0..dim {
         let mut col_of = vec![usize::MAX; coords.len()];
@@ -132,7 +136,11 @@ pub fn restricted_gradient(rows: &[[u32; 2]], vertex_free: &[bool]) -> Result<Cs
     CsrMatrix::from_triplets(rows.len(), n, &trips)
 }
 
-fn galerkin_regularized(a: &CsrMatrix<f64>, p: &CsrMatrix<f64>, reg: f64) -> Result<(CsrMatrix<f64>, CsrMatrix<f64>), String> {
+fn galerkin_regularized(
+    a: &CsrMatrix<f64>,
+    p: &CsrMatrix<f64>,
+    reg: f64,
+) -> Result<(CsrMatrix<f64>, CsrMatrix<f64>), String> {
     let pt = p.transpose();
     let ap = pt.matmul(&a.matmul(p));
     let d: Vec<f64> = ap.diagonal().iter().map(|x| reg * x.abs()).collect();
@@ -143,7 +151,12 @@ fn galerkin_regularized(a: &CsrMatrix<f64>, p: &CsrMatrix<f64>, reg: f64) -> Res
 impl Ams {
     /// AMS for the edge system `a` (n_e × n_e, SPD), the discrete gradient `g` (n_e × n_v) and the Nédélec
     /// interpolation components `pi` (each n_e × n_v,d).
-    pub fn new(a: &CsrMatrix<f64>, g: &CsrMatrix<f64>, pi: Vec<CsrMatrix<f64>>, opts: &AmsOptions) -> Result<Self, String> {
+    pub fn new(
+        a: &CsrMatrix<f64>,
+        g: &CsrMatrix<f64>,
+        pi: Vec<CsrMatrix<f64>>,
+        opts: &AmsOptions,
+    ) -> Result<Self, String> {
         let n = a.nrows();
         if a.ncols() != n || g.nrows() != n || pi.iter().any(|p| p.nrows() != n) {
             return Err("AMS: the gradient and interpolation matrices need one row per edge of the system".into());
@@ -171,7 +184,12 @@ impl Ams {
     /// AMS for an edge system over the free edges of `mesh` (`fixed_edges[e]`: PEC / Dirichlet edge, eliminated;
     /// the free edges are numbered in increasing global order as by [`Reduction::new`], e.g. the matrices of
     /// [`super::maxwell::cavity`]).
-    pub fn for_mesh(mesh: &SimplexMesh, a: &CsrMatrix<f64>, fixed_edges: &[bool], opts: &AmsOptions) -> Result<Self, String> {
+    pub fn for_mesh(
+        mesh: &SimplexMesh,
+        a: &CsrMatrix<f64>,
+        fixed_edges: &[bool],
+        opts: &AmsOptions,
+    ) -> Result<Self, String> {
         if fixed_edges.len() != mesh.edges.len() {
             return Err("AMS: the edge mask needs one entry per mesh edge".into());
         }
@@ -263,7 +281,6 @@ impl Preconditioner<f64> for Ams {
 ///
 /// `x` holds the initial guess on entry. Returns the CG statistics; an error when the setup fails or CG does not
 /// reach the tolerance (callers then fall back to a direct solver).
-#[allow(clippy::too_many_arguments)]
 pub fn solve_edge_system_cg(
     rows: &[[u32; 2]],
     vertex_free: &[bool],
@@ -289,7 +306,10 @@ pub fn solve_edge_system_cg(
     let pre = Ams::new(&a, &g, pi, ams)?;
     let st = cg(&a, b, x, &pre, opts);
     if !st.converged {
-        return Err(format!("AMS-CG did not converge in {} iterations (residual {:.3e})", st.iterations, st.residual_norm));
+        return Err(format!(
+            "AMS-CG did not converge in {} iterations (residual {:.3e})",
+            st.iterations, st.residual_norm
+        ));
     }
     Ok(st)
 }

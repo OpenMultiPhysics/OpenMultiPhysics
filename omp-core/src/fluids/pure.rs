@@ -243,11 +243,7 @@ impl PureFluid {
         let s = r * (tau * (a0.t + ar.t) - a0.a - ar.a) + self.s_off;
         let u = r * t * tau * (a0.t + ar.t) + self.h_off;
         let phase = if t >= self.tc {
-            if p >= self.pc {
-                Phase::Supercritical
-            } else {
-                Phase::Gas
-            }
+            if p >= self.pc { Phase::Supercritical } else { Phase::Gas }
         } else if rho > self.rhoc {
             Phase::Liquid
         } else {
@@ -349,11 +345,7 @@ impl PureFluid {
             }
         }
         // reject the trivial solution δ_l = δ_v
-        if ok && dl > dv * (1.0 + 1e-7) && dv > 0.0 {
-            Some((dl, dv))
-        } else {
-            None
-        }
+        if ok && dl > dv * (1.0 + 1e-7) && dv > 0.0 { Some((dl, dv)) } else { None }
     }
 
     /// Saturation state at p [Pa]. At and above p_c: the critical point.
@@ -550,8 +542,17 @@ impl PureFluid {
     /// `which`: 0 enthalpy, 1 entropy) with a safeguarded Newton iteration (slope c_p or c_p/T) inside the
     /// bracket. `branch` as in [`Self::rho_pt`]; `y_lo`, `y_hi`: known values at the ends (saturated
     /// states, where the root search of the density would be ambiguous).
-    #[allow(clippy::too_many_arguments)]
-    fn solve_t(&self, p: f64, target: f64, which: u8, mut lo: f64, mut hi: f64, branch: Option<bool>, y_lo: Option<f64>, y_hi: Option<f64>) -> Result<Props, String> {
+    fn solve_t(
+        &self,
+        p: f64,
+        target: f64,
+        which: u8,
+        mut lo: f64,
+        mut hi: f64,
+        branch: Option<bool>,
+        y_lo: Option<f64>,
+        y_hi: Option<f64>,
+    ) -> Result<Props, String> {
         let id = self.data.name;
         let what = if which == 0 { "enthalpy" } else { "entropy" };
         let eval = |t: f64| -> Result<(Props, f64, f64), String> {

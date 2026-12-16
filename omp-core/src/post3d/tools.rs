@@ -7,12 +7,12 @@
 use super::case_diff::{diff_field, same_mesh};
 use super::field_calc::{self, Field, FieldSet};
 use super::grid::Grid3;
-use super::mapper::{map_nodal, MapMethod};
+use super::mapper::{MapMethod, map_nodal};
 use super::probes::{line_integral_exact, probe_line};
 use super::vortex::VortexField;
-use super::vtu::{read_vtu_file, write_vtu, VtuData};
+use super::vtu::{VtuData, read_vtu_file, write_vtu};
 use super::{TetLocator, TetMesh, V3};
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 
 fn s_arg<'a>(a: &'a Json, k: &str) -> Option<&'a str> {
     a.get(k).and_then(|v| v.as_str())
@@ -56,7 +56,9 @@ fn load_case(path: &str) -> Result<VtuData, String> {
 /// a vector (`u.x`, `u.y`, `u.z`, also `u_x`).
 fn scalar_field(d: &VtuData, name: &str) -> Result<Vec<f64>, String> {
     if let Some(a) = d.point_data.get(name) {
-        return a.scalar().ok_or_else(|| format!("'{name}' has {} components; use '{name}.x' for a component", a.ncomp));
+        return a
+            .scalar()
+            .ok_or_else(|| format!("'{name}' has {} components; use '{name}.x' for a component", a.ncomp));
     }
     if let Some(v) = d.cell_scalar_per_tet(name) {
         return Ok(d.mesh.element_to_nodal(&v));
@@ -112,7 +114,9 @@ pub fn map_field(a: &Json) -> Result<String, String> {
     let src = load_case(req(a, "source")?)?;
     let dst = load_case(req(a, "target")?)?;
     let method = match s_arg(a, "method") {
-        Some(m) => MapMethod::parse(m).ok_or_else(|| format!("unknown method '{m}' (nearest, consistent, conservative_l2, conservative_lumped, rbf)"))?,
+        Some(m) => MapMethod::parse(m).ok_or_else(|| {
+            format!("unknown method '{m}' (nearest, consistent, conservative_l2, conservative_lumped, rbf)")
+        })?,
         None => MapMethod::ConservativeL2,
     };
     let radius = f_arg(a, "rbf_radius");
@@ -139,7 +143,9 @@ pub fn map_field(a: &Json) -> Result<String, String> {
                     integral[c] = src.mesh.integrate_nodal(&col);
                     integral_dst[c] = dst.mesh.integrate_nodal(&colm);
                 }
-                report.push(json!({"field": name, "components": 3, "integral_src": integral, "integral_dst": integral_dst}));
+                report.push(
+                    json!({"field": name, "components": 3, "integral_src": integral, "integral_dst": integral_dst}),
+                );
                 out_vectors.push((name.clone(), mapped));
                 continue;
             }
@@ -161,7 +167,9 @@ pub fn map_field(a: &Json) -> Result<String, String> {
         write_text(p, &write_vtu(&dst.mesh, &out_scalars, &out_vectors, &[]))?;
         written = json!(p);
     }
-    pretty(json!({"method": method.name(), "source_nodes": src.mesh.n_nodes(), "target_nodes": dst.mesh.n_nodes(), "fields": report, "written": written}))
+    pretty(
+        json!({"method": method.name(), "source_nodes": src.mesh.n_nodes(), "target_nodes": dst.mesh.n_nodes(), "fields": report, "written": written}),
+    )
 }
 
 /// `field_calculator`: evaluates `expression` over the fields of the `.vtu` at `path` (scalar,
@@ -197,7 +205,9 @@ pub fn field_calculator(a: &Json) -> Result<String, String> {
         write_text(p, &write_vtu(&d.mesh, &sc, &ve, &[]))?;
         written = json!(p);
     }
-    pretty(json!({"expression": expr, "name": name, "type": res.kind(), "stats": stats_json(&st), "fields_available": set.fields.keys().collect::<Vec<_>>(), "written": written}))
+    pretty(
+        json!({"expression": expr, "name": name, "type": res.kind(), "stats": stats_json(&st), "fields_available": set.fields.keys().collect::<Vec<_>>(), "written": written}),
+    )
 }
 
 fn vortex_summary_json(vf: &VortexField, a: &Json) -> Json {
@@ -223,21 +233,37 @@ fn vortex_summary_json(vf: &VortexField, a: &Json) -> Json {
 pub fn vortex_cores(a: &Json) -> Result<String, String> {
     let d = read_vtu_file(req(a, "path")?)?;
     let (ux, uy, uz): (Vec<f64>, Vec<f64>, Vec<f64>) = {
-        let vname = s_arg(a, "velocity").map(|s| s.to_string()).or_else(|| ["velocity", "u", "U", "vel"].iter().find(|n| d.point_data.get(**n).is_some_and(|x| x.ncomp == 3)).map(|s| s.to_string()));
+        let vname = s_arg(a, "velocity").map(|s| s.to_string()).or_else(|| {
+            ["velocity", "u", "U", "vel"]
+                .iter()
+                .find(|n| d.point_data.get(**n).is_some_and(|x| x.ncomp == 3))
+                .map(|s| s.to_string())
+        });
         match vname.and_then(|n| d.point_data.get(&n).and_then(|x| x.vector())) {
-            Some(v) => (v.iter().map(|p| p[0]).collect(), v.iter().map(|p| p[1]).collect(), v.iter().map(|p| p[2]).collect()),
+            Some(v) => {
+                (v.iter().map(|p| p[0]).collect(), v.iter().map(|p| p[1]).collect(), v.iter().map(|p| p[2]).collect())
+            }
             None => (scalar_field(&d, "ux")?, scalar_field(&d, "uy")?, scalar_field(&d, "uz")?),
         }
     };
     let elements = s_arg(a, "mode").unwrap_or("elements") != "nodes";
-    let vf = if elements { VortexField::on_tet_elements(&d.mesh, [&ux, &uy, &uz]) } else { VortexField::on_domain(&d.mesh, [&ux, &uy, &uz], None) };
+    let vf = if elements {
+        VortexField::on_tet_elements(&d.mesh, [&ux, &uy, &uz])
+    } else {
+        VortexField::on_domain(&d.mesh, [&ux, &uy, &uz], None)
+    };
     let mut j = vortex_summary_json(&vf, a);
     j["mode"] = json!(if elements { "elements" } else { "nodes" });
     if let Some(p) = s_arg(a, "output") {
         let thr = j["q_threshold"].as_f64().unwrap_or(0.0);
         let core = vf.core_indicator(thr);
         let named = |v: &Vec<f64>, n: &str| (n.to_string(), v.clone());
-        let list = vec![named(&vf.q, "Q"), named(&vf.lambda2, "lambda2"), named(&vf.vorticity, "vorticity_magnitude"), named(&core, "vortex_core")];
+        let list = vec![
+            named(&vf.q, "Q"),
+            named(&vf.lambda2, "lambda2"),
+            named(&vf.vorticity, "vorticity_magnitude"),
+            named(&core, "vortex_core"),
+        ];
         let text = if elements { write_vtu(&d.mesh, &[], &[], &list) } else { write_vtu(&d.mesh, &list, &[], &[]) };
         write_text(p, &text)?;
         j["written"] = json!(p);
@@ -251,7 +277,11 @@ pub fn vortex_cores(a: &Json) -> Result<String, String> {
 pub fn cfd_vortex_cores(res: &crate::run::CaseResult, a: &Json) -> Result<String, String> {
     let cfd = res.cfd.as_ref().ok_or("the result has no CFD fields")?;
     let want = s_arg(a, "domain");
-    let dom = cfd.domains.iter().find(|d| want.is_none_or(|w| d.comp.contains(w)) && d.frames.iter().any(|f| f.vol.is_some())).ok_or("no CFD domain with a 3D volume output (enable the volume output of the cfd_domain)")?;
+    let dom = cfd
+        .domains
+        .iter()
+        .find(|d| want.is_none_or(|w| d.comp.contains(w)) && d.frames.iter().any(|f| f.vol.is_some()))
+        .ok_or("no CFD domain with a 3D volume output (enable the volume output of the cfd_domain)")?;
     let fi = match f_arg(a, "frame") {
         Some(f) => f as usize,
         None => dom.frames.iter().rposition(|f| f.vol.is_some()).unwrap_or(0),
@@ -261,7 +291,8 @@ pub fn cfd_vortex_cores(res: &crate::run::CaseResult, a: &Json) -> Result<String
     let grid = Grid3::from_cfd_volume(vol, fr.lo(dom.axes), dom.size)?;
     let u = |k: &str| grid.fields.get(k).cloned().unwrap_or_default();
     let (ux, uy, uz) = (u("ux"), u("uy"), u("uz"));
-    let valid: Option<Vec<bool>> = if grid.solid.is_empty() { None } else { Some(grid.solid.iter().map(|s| !s).collect()) };
+    let valid: Option<Vec<bool>> =
+        if grid.solid.is_empty() { None } else { Some(grid.solid.iter().map(|s| !s).collect()) };
     let vf = VortexField::on_domain(&grid, [&ux, &uy, &uz], valid.as_deref());
     let mut j = vortex_summary_json(&vf, a);
     j["domain"] = json!(dom.comp);
@@ -312,7 +343,12 @@ pub fn diff_cases(a: &Json) -> Result<String, String> {
     };
     let names: Vec<String> = match s_arg(a, "field") {
         Some(f) => vec![f.to_string()],
-        None => ca.point_data.iter().filter(|(k, v)| v.ncomp == 1 && cb.point_data.get(*k).is_some_and(|x| x.ncomp == 1)).map(|(k, _)| k.clone()).collect(),
+        None => ca
+            .point_data
+            .iter()
+            .filter(|(k, v)| v.ncomp == 1 && cb.point_data.get(*k).is_some_and(|x| x.ncomp == 1))
+            .map(|(k, _)| k.clone())
+            .collect(),
     };
     if names.is_empty() {
         return Err("the cases have no common scalar point field".into());
@@ -348,7 +384,10 @@ pub fn cli(args: &[String]) -> Result<String, String> {
     let mut obj = serde_json::Map::new();
     for kv in args.iter().skip(1) {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("expected key=value, got '{kv}'"))?;
-        let val = serde_json::from_str::<Json>(v).ok().filter(|j| !j.is_string()).unwrap_or_else(|| Json::String(v.to_string()));
+        let val = serde_json::from_str::<Json>(v)
+            .ok()
+            .filter(|j| !j.is_string())
+            .unwrap_or_else(|| Json::String(v.to_string()));
         obj.insert(k.to_string(), val);
     }
     let a = Json::Object(obj);

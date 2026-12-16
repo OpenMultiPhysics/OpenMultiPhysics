@@ -2,7 +2,7 @@
 
 [Root README](../../../README.md) · [User Manual](../../README.md) · [Bibliography](../../../BIBLIOGRAPHY.md)
 
-This manual covers OpenMultiPhysics's structural and continuum finite-element capabilities: Chrono::FEA line, shell, and solid parts (geometry, meshing, contact, electrostatics, and modal reduction), Peridynamics, rigid and distributing couplings (RBE2/RBE3), the pure-Rust small-strain solid structural toolkit (`solid_*`), composite laminate mechanics (Classical Laminate Theory), ASME BPVC Section VIII Division 2 stress linearization and structural post-processing, fatigue/life/reliability monitors (`ctl_life_*`), crashworthiness and Johnson–Cook viscoplasticity (`omp/src/impact/`), soft robotics and superelastic Nitinol (`omp/src/soft/`), multi-physics topology optimization (`omp/src/topopt/` and `omp/src/pde/topopt.rs`), and the pure-Rust continuum PDE toolkit (`omp/src/pde/`). All quantities use SI units unless noted otherwise.
+This manual covers OpenMultiPhysics's structural and continuum finite-element capabilities: Chrono::FEA line, shell, and solid parts (geometry, meshing, contact, electrostatics, and modal reduction), Peridynamics, rigid and distributing couplings (RBE2/RBE3), the pure-Rust small-strain solid structural toolkit (`solid_*`), composite laminate mechanics (Classical Laminate Theory), ASME BPVC Section VIII Division 2 stress linearization and structural post-processing, fatigue/life/reliability monitors (`ctl_life_*`), crashworthiness and Johnson–Cook viscoplasticity (`omp-core/src/impact/`), soft robotics and superelastic Nitinol (`omp-core/src/soft/`), multi-physics topology optimization (`omp-core/src/topopt/` and `omp-core/src/pde/topopt.rs`), and the pure-Rust continuum PDE toolkit (`omp-core/src/pde/`). All quantities use SI units unless noted otherwise.
 
 ---
 
@@ -28,14 +28,14 @@ This manual covers OpenMultiPhysics's structural and continuum finite-element ca
 ### Interfaces, surface patches, contact, and materials
 
 * **Interfaces and connection areas:** defined in the Geometry Editor using Step 1 topological/geometric selectors (`CadFace`, `CadEdge`, `CadVertex`, `Tangent`, `TangentEdge`, `Plane`, `Box`, `Sphere`, `Nearest`, `Region`, `All`, or surface patches of imported solids) plus optional Step 2 node-level add/remove overrides directly on the mesh. Each interface projects onto bound components on the model map. Because the mesher tracks the surface patch of every boundary face, a brush, box, or sphere selects complete faces on hit patches without spilling onto adjacent thin faces. For a spherical selector centered on a bore of radius $r$ in a plate of thickness $t$, set the sphere radius to at least $\sqrt{r^2 + (t/2)^2}$ to capture the full bore.
-* **Surface patches of imported solids** (`omp/src/fe/patch.rs`): STEP / IGES / BREP imports yield one patch per B-rep face; grouped OBJ (`g` / `o`) or multi-`solid` STL files yield one patch per group in file order; ungrouped OBJ/STL meshes are segmented into smooth regions where adjacent face normals differ by less than the **crease angle** (`crease`, default 30°). Regions below 0.2% of total area merge into the neighbor with the longest shared boundary; patches are numbered by decreasing area and labeled (plane, cylinder, cone, sphere, other).
+* **Surface patches of imported solids** (`omp-core/src/fe/patch.rs`): STEP / IGES / BREP imports yield one patch per B-rep face; grouped OBJ (`g` / `o`) or multi-`solid` STL files yield one patch per group in file order; ungrouped OBJ/STL meshes are segmented into smooth regions where adjacent face normals differ by less than the **crease angle** (`crease`, default 30°). Regions below 0.2% of total area merge into the neighbor with the longest shared boundary; patches are numbered by decreasing area and labeled (plane, cylinder, cone, sphere, other).
 * **Contact:** per part, a boundary triangle mesh (`ChContactSurfaceMesh`, supporting mesh–mesh contact including multiphysics parts), a node cloud (`ChContactSurfaceNodeCloud`), or beam/cable segments (`ChContactSurfaceSegmentSet`), using SMC contact materials.
 * **Materials and FEM-specific conditions:** Rayleigh $\alpha$ / $\beta$ damping (`ChContinuumElastic`), Rayleigh beam sections (rotary inertia), lumped Cosserat plasticity for IGA beams (`ChPlasticityCosseratLumped`), finite-strain J2 / Drucker–Prager (cap) plasticity on `ChElementHexaANCF_3813_9`, node-to-face ties between non-matching meshes (`ChLinkNodeFace`), slope clamps for ANCF nodes (`ChLinkNodeSlopeFrame`; a translation-only Fixed Support pins an ANCF node while a full support clamps its slope), and IGA beam sleeves (`ChLinkBeamIGAFrame`). Standalone `ChContinuumPlasticVonMises` / `ChContinuumDruckerPrager` classes are not exposed because Chrono elements embed plasticity directly in the element/section formulations above.
 * **Model reduction:** optional Craig–Bampton / Herting modal reduction via Chrono::Modal (`ChModalAssembly`), retaining connection-area nodes as boundary DOFs.
 
 ### Electrostatics and electro-quasistatics
 
-FE Solid parts with physics *Scalar field: electrostatics (Tetra 4_P)* (`omp/src/fe/electro.rs`) solve $-\nabla \cdot (\varepsilon \nabla V) = \rho$ with $\mathbf{E} = -\nabla V$, permittivity $\varepsilon = \varepsilon_r \varepsilon_0$ ($\varepsilon_0 = 8.854 \times 10^{-12}\text{ F/m}$), and conductivity $\sigma$ [S/m] (0 = ideal insulator). At least one electrode is required; boundary conditions and region materials wire to connection areas:
+FE Solid parts with physics *Scalar field: electrostatics (Tetra 4_P)* (`omp-core/src/fe/electro.rs`) solve $-\nabla \cdot (\varepsilon \nabla V) = \rho$ with $\mathbf{E} = -\nabla V$, permittivity $\varepsilon = \varepsilon_r \varepsilon_0$ ($\varepsilon_0 = 8.854 \times 10^{-12}\text{ F/m}$), and conductivity $\sigma$ [S/m] (0 = ideal insulator). At least one electrode is required; boundary conditions and region materials wire to connection areas:
 
 | Component | Behavior and channels |
 |---|---|
@@ -82,7 +82,7 @@ Both couplings tie a face or connection area of an FE part (interface `nodes`) t
 
 ## Solid structural toolkit (`solid_*`)
 
-Pure-Rust small-strain solid mechanics (`omp/src/pde/solid/`) for specialized analyses outside the Chrono FEA bridge. Components run standalone (no Chrono system or interfaces) on parameterized specimens, emitting analytic comparisons, curves, channels, and nodal fields for the Fields view:
+Pure-Rust small-strain solid mechanics (`omp-core/src/pde/solid/`) for specialized analyses outside the Chrono FEA bridge. Components run standalone (no Chrono system or interfaces) on parameterized specimens, emitting analytic comparisons, curves, channels, and nodal fields for the Fields view:
 
 | Kind | Capability | Study | Example |
 |---|---|---|---|
@@ -100,7 +100,7 @@ For `solid_cohesive_2d`, dissipation-based arc-length path control (`arc_dlambda
 
 ## Composite laminates (Classical Laminate Theory)
 
-Composite laminate mechanics (`omp/src/comp.rs`) serves both Chrono multi-ply `fe_shell` elements (via the `layup` attribute) and standalone post-processing via CLI (`omp-cli post --mode clt`) and MCP (`post_structural` with `action: "clt_laminate"`).
+Composite laminate mechanics (`omp-core/src/comp.rs`) serves both Chrono multi-ply `fe_shell` elements (via the `layup` attribute) and standalone post-processing via CLI (`omp-cli post --mode clt`) and MCP (`post_structural` with `action: "clt_laminate"`).
 
 ### Governing equations and layup schema
 
@@ -126,7 +126,7 @@ Composite laminate mechanics (`omp/src/comp.rs`) serves both Chrono multi-ply `f
 
 ## ASME BPVC Sec. VIII Div. 2 Stress Classification Lines and structural post-processing
 
-Pure-Rust structural post-processing (`omp/src/post.rs`) is accessible from the GUI Structural Post-Processing utility, `omp-cli post`, and the MCP tool `post_structural`.
+Pure-Rust structural post-processing (`omp-core/src/post.rs`) is accessible from the GUI Structural Post-Processing utility, `omp-cli post`, and the MCP tool `post_structural`.
 
 ### Stress Classification Line (SCL) linearization
 
@@ -149,7 +149,7 @@ $$\sigma_{m+b,ij}(\pm t/2) = \sigma_{m,ij} \pm \sigma_{b,ij}, \qquad \sigma_{F,i
 
 ## Fatigue, life, and reliability monitors (`ctl_life_*`)
 
-Life monitors (`omp/src/life/`) name a result channel (`Component | channel`) and post-process its time history once the run finishes, emitting cumulative damage, predicted life, and model-specific metrics plus a damage-history channel. They have no interfaces and do not feed back into the simulation.
+Life monitors (`omp-core/src/life/`) name a result channel (`Component | channel`) and post-process its time history once the run finishes, emitting cumulative damage, predicted life, and model-specific metrics plus a damage-history channel. They have no interfaces and do not feed back into the simulation.
 
 | Kind | Input channel | Model |
 |---|---|---|
@@ -164,7 +164,7 @@ The same fatigue engine can analyze any saved channel via MCP (`fatigue_analysis
 
 ---
 
-## Crashworthiness and Johnson–Cook viscoplasticity (`omp/src/impact/`)
+## Crashworthiness and Johnson–Cook viscoplasticity (`omp-core/src/impact/`)
 
 Civilian automotive and EV crashworthiness toolkit providing rate- and temperature-dependent metal plasticity, high-rate calibration, and progressive axial tube crush:
 
@@ -179,7 +179,7 @@ Civilian automotive and EV crashworthiness toolkit providing rate- and temperatu
 
 ---
 
-## Soft robotics, superelastic Nitinol, and pulsatile FSI (`omp/src/soft/`)
+## Soft robotics, superelastic Nitinol, and pulsatile FSI (`omp-core/src/soft/`)
 
 Pure-Rust constitutive and coupled study modules for elastomeric soft actuators, shape-memory alloy (SMA) stents, and vascular fluid–structure interaction:
 
@@ -189,9 +189,9 @@ Pure-Rust constitutive and coupled study modules for elastomeric soft actuators,
 
 ---
 
-## Topology optimization (`omp/src/topopt/` & `omp/src/pde/topopt.rs`)
+## Topology optimization (`omp-core/src/topopt/` & `omp-core/src/pde/topopt.rs`)
 
-OpenMultiPhysics provides both a structured-grid SIMP solver (`omp/src/pde/topopt.rs`) and a unified multi-physics implicit & continuum topology optimization platform (`omp/src/topopt/`).
+OpenMultiPhysics provides both a structured-grid SIMP solver (`omp-core/src/pde/topopt.rs`) and a unified multi-physics implicit & continuum topology optimization platform (`omp-core/src/topopt/`).
 
 ### Four unified parametrizations (`TopOptMode`)
 
@@ -228,7 +228,7 @@ All six `topopt_*` analysis components declare domain-typed interfaces and follo
 
 ---
 
-## Continuum PDE toolkit (`omp/src/pde/`)
+## Continuum PDE toolkit (`omp-core/src/pde/`)
 
 Pure-Rust sparse linear algebra backbone and finite-element / finite-volume discretization library supporting real (`f64`) and complex (`C64`) systems up to $10^5\text{–}10^6$ unknowns:
 

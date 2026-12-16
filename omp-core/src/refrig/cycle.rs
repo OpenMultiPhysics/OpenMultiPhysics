@@ -197,7 +197,8 @@ fn norm(r: &[f64]) -> f64 {
 fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     for k in 0..n {
-        let piv = (k..n).max_by(|&i, &j| a[i][k].abs().partial_cmp(&a[j][k].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
+        let piv =
+            (k..n).max_by(|&i, &j| a[i][k].abs().partial_cmp(&a[j][k].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
         if a[piv][k].abs() < 1e-14 {
             return None;
         }
@@ -262,7 +263,11 @@ impl Hx {
         let s0 = f.state(p, h);
         // predictor with the two-phase conductance and an infinite refrigerant capacity
         let ua_full = self.ua / n;
-        let k_pred = if c_s.is_finite() { if c_s > 1e-12 { c_s * (1.0 - (-ua_full / c_s).exp()) } else { 0.0 } } else { ua_full };
+        let k_pred = if c_s.is_finite() {
+            if c_s > 1e-12 { c_s * (1.0 - (-ua_full / c_s).exp()) } else { 0.0 }
+        } else {
+            ua_full
+        };
         // moist air: the latent potential (condensation / frost) adds to the temperature difference
         let dlat = match (&self.moist, self.sec) {
             (Some(m), Sec::Stream { .. }) => m.wet(ts, s0.t, k_pred, n).0,
@@ -285,7 +290,8 @@ impl Hx {
                 } else {
                     [(sat.hl, sat.tl), (sat.hv, sat.t)].into_iter().find(|e| e.0 > hc + tol)
                 };
-                let Some((he, te)) = edge.filter(|e| (qc - mdot * (e.0 - hc)) * dt > 0.0 && (e.1 - tsc) * dt < 0.0) else {
+                let Some((he, te)) = edge.filter(|e| (qc - mdot * (e.0 - hc)) * dt > 0.0 && (e.1 - tsc) * dt < 0.0)
+                else {
                     acc += qc;
                     break;
                 };
@@ -338,11 +344,14 @@ impl Hx {
     /// parts of a split segment never heat or cool the stream past the refrigerant temperature). In counter
     /// and parallel flow the whole stream passes the parts in series (`c_s` for each, with the secondary
     /// temperature carried from one part to the next by `segment`).
-    #[allow(clippy::too_many_arguments)]
     fn seg_q(&self, f: &Fluid, p: f64, h: f64, t0: f64, mdot: f64, ts: f64, c_s: f64, frac: f64) -> (f64, f64) {
         let ua_full = self.ua / self.nseg as f64 * frac;
         let c_s = if matches!(self.sec, Sec::Stream { arr: Arr::Cross, .. }) { c_s * frac } else { c_s };
-        let k_pred = if c_s.is_finite() { if c_s > 1e-12 { c_s * (1.0 - (-ua_full / c_s).exp()) } else { 0.0 } } else { ua_full };
+        let k_pred = if c_s.is_finite() {
+            if c_s > 1e-12 { c_s * (1.0 - (-ua_full / c_s).exp()) } else { 0.0 }
+        } else {
+            ua_full
+        };
         let dt = ts - t0;
         let mut h1 = h + k_pred * dt / mdot;
         // the capacity rate and the conductance are those of the zone of the inlet: the predicted interval
@@ -386,8 +395,16 @@ impl Hx {
     /// wall secondary: every segment sees the inlet temperature, the conductances add. A stream through the
     /// segments in series (counter / parallel flow): a change of its inlet temperature reaches the outlet
     /// decayed by Π(1 − k/C_sec), so dQ/dT_sec = C_sec·(1 − Π(1 − k/C_sec)).
-    #[allow(clippy::too_many_arguments)]
-    fn pass(&self, f: &Fluid, p: f64, h_in: f64, mdot: f64, ts0: f64, c_sec: f64, mut path: Option<&mut Vec<(f64, f64)>>) -> (f64, f64, f64, f64, f64, f64) {
+    fn pass(
+        &self,
+        f: &Fluid,
+        p: f64,
+        h_in: f64,
+        mdot: f64,
+        ts0: f64,
+        c_sec: f64,
+        mut path: Option<&mut Vec<(f64, f64)>>,
+    ) -> (f64, f64, f64, f64, f64, f64) {
         let arr = match self.sec {
             Sec::Stream { arr, .. } => Some(arr),
             Sec::Wall => None,
@@ -442,7 +459,12 @@ impl Hx {
                 // and a looser one leaves noise in the cycle residuals that stalls the finite-difference Newton
                 let t_r = f.state(p, h_in).t;
                 let (lo, hi) = (ts_in.min(t_r) - 1.0, ts_in.max(t_r) + 1.0);
-                let tso = super::fluid::root(&|tso: f64| self.pass(f, p, h_in, mdot, tso, c_sec, None).3 - ts_in, lo, hi, 1e-9);
+                let tso = super::fluid::root(
+                    &|tso: f64| self.pass(f, p, h_in, mdot, tso, c_sec, None).3 - ts_in,
+                    lo,
+                    hi,
+                    1e-9,
+                );
                 let r = self.pass(f, p, h_in, mdot, tso, c_sec, if rec { Some(&mut path) } else { None });
                 (r.0, r.1, r.2, tso, r.4, r.5)
             }
@@ -475,11 +497,7 @@ impl Hx {
     /// Superheat at the outlet (negative inside the dome: enthalpy deficit over 2 kJ/(kg·K)).
     fn superheat(&self, f: &Fluid, p: f64, h: f64) -> f64 {
         let sat = f.sat(p);
-        if h >= sat.hv {
-            f.state(p, h).t - sat.t
-        } else {
-            (h - sat.hv) / 2000.0
-        }
+        if h >= sat.hv { f.state(p, h).t - sat.t } else { (h - sat.hv) / 2000.0 }
     }
 
     fn subcooling(&self, f: &Fluid, p: f64, h: f64) -> f64 {
@@ -637,7 +655,10 @@ impl Loop {
                             r_low = (m_v - mdot) / mdot.max(1e-6);
                         }
                         VMode::HighP(_) => {
-                            debug_assert!(r_high.is_nan(), "high-side closure equation overwritten by high-pressure valve");
+                            debug_assert!(
+                                r_high.is_nan(),
+                                "high-side closure equation overwritten by high-pressure valve"
+                            );
                             r_high = (ph - self.valve.p_set) / self.valve.p_set;
                         }
                         VMode::Txv(_) => {}
@@ -679,11 +700,12 @@ impl Loop {
         }
         let r_loop = (h - hs) / HS * 10.0;
         if let VMode::Txv(sh) = self.valve.mode
-            && let Some(b) = self.bulb {
-                debug_assert!(r_low.is_nan(), "low-side closure equation overwritten by TXV");
-                let hb = self.hxs[b].h_out;
-                r_low = (self.hxs[b].superheat(&f, pl, hb) - sh) / 10.0;
-            }
+            && let Some(b) = self.bulb
+        {
+            debug_assert!(r_low.is_nan(), "low-side closure equation overwritten by TXV");
+            let hb = self.hxs[b].h_out;
+            r_low = (self.hxs[b].superheat(&f, pl, hb) - sh) / 10.0;
+        }
         if r_high.is_nan() {
             r_high = match self.closure {
                 HiClosure::Subcool(sc) => match self.last_cond {
@@ -758,7 +780,9 @@ impl Loop {
     ///   warmer than the low-side one), outside the range of a vapor-compression cycle.
     pub fn hint(&self) -> String {
         let f = &self.fluid;
-        let subcool = matches!(self.closure, HiClosure::Subcool(_)) && self.receivers.is_empty() && !matches!(self.valve.mode, VMode::HighP(_));
+        let subcool = matches!(self.closure, HiClosure::Subcool(_))
+            && self.receivers.is_empty()
+            && !matches!(self.valve.mode, VMode::HighP(_));
         if subcool && self.p_high > 0.95 * f.pc {
             format!(
                 "; the condensing pressure ({:.1} bar) reached the critical pressure ({:.1} bar) before the condenser outlet was subcooled: the condenser is too small for the compressor at its secondary temperature (or the cycle is transcritical: use a gas cooler with a high-pressure control valve)",
@@ -766,7 +790,11 @@ impl Loop {
                 f.pc / 1e5
             )
         } else if self.p_high < 1.05 * self.p_low {
-            format!("; the high pressure ({:.2} bar) came down to the low pressure ({:.2} bar): the high-side secondary is not warmer than the low-side one, so the cycle has no lift", self.p_high / 1e5, self.p_low / 1e5)
+            format!(
+                "; the high pressure ({:.2} bar) came down to the low pressure ({:.2} bar): the high-side secondary is not warmer than the low-side one, so the cycle has no lift",
+                self.p_high / 1e5,
+                self.p_low / 1e5
+            )
         } else {
             String::new()
         }
@@ -855,7 +883,10 @@ impl Loop {
             let Some(mut dx) = gauss(jac, r.iter().map(|v| -v).collect()) else { break };
             // step limits: 25 % in pressure, 30 kJ/kg in enthalpy
             let mut s = 1.0f64;
-            s = s.min(0.25 / dx[0].abs().max(1e-12)).min(0.25 / dx[1].abs().max(1e-12)).min(0.3 / dx[2].abs().max(1e-12));
+            s = s
+                .min(0.25 / dx[0].abs().max(1e-12))
+                .min(0.25 / dx[1].abs().max(1e-12))
+                .min(0.3 / dx[2].abs().max(1e-12));
             dx.iter_mut().for_each(|v| *v *= s);
             let mut lam = 1.0;
             let mut best: Option<(Vec<f64>, Vec<f64>, f64)> = None;
@@ -935,4 +966,3 @@ impl Loop {
         }
     }
 }
-

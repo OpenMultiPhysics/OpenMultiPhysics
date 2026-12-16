@@ -55,9 +55,7 @@
 //! ([`crate::life::rainflow::rainflow`]) and Palmgren–Miner S–N damage
 //! ([`crate::life::sn::SnCurve::miner`]).
 
-use super::involute::{
-    GearMaterial, GearPairGeometry, InvoluteGearPair, MicroGeometry, involute_fn, solve_mesh_cycle,
-};
+use super::involute::{GearMaterial, GearPairGeometry, InvoluteGearPair, MicroGeometry, involute_fn, solve_mesh_cycle};
 use crate::life::rainflow::{Cycle, rainflow};
 use crate::life::sn::{BelowLimit, MeanStress, SnCurve};
 use serde::{Deserialize, Serialize};
@@ -239,9 +237,7 @@ fn root_geometry_factors(
 
     // Generated root fillet curvature radius at the 30-deg tangent (Euler-Savary / Niemann & Winter)
     let cos_gam = (PI / 3.0 - phi).clamp(0.05, 1.45).cos();
-    let rho_f_star = (rho_fp_star
-        + 2.0 * g_depth * g_depth / (zn * cos_gam * cos_gam + 2.0 * g_depth))
-        .max(0.15);
+    let rho_f_star = (rho_fp_star + 2.0 * g_depth * g_depth / (zn * cos_gam * cos_gam + 2.0 * g_depth)).max(0.15);
     let rho_f = rho_f_star * mn;
 
     let y_f = 6.0 * (h_fe / mn) * alpha_fen.cos() / (s_fn_star * s_fn_star * cos_a);
@@ -315,7 +311,9 @@ pub fn rate_gear_pair(
     let k_h_beta = opts.k_h_beta_override.unwrap_or(mesh.k_h_beta).max(1.0);
     let k_v = opts
         .k_v_override
-        .unwrap_or_else(|| compute_dynamic_factor(pair, &geom, ft_n, pitch_v_mps, mesh.c_gamma_n_per_m2, opts.accuracy_grade))
+        .unwrap_or_else(|| {
+            compute_dynamic_factor(pair, &geom, ft_n, pitch_v_mps, mesh.c_gamma_n_per_m2, opts.accuracy_grade)
+        })
         .max(1.0);
     let k_h_alpha = opts.k_h_alpha.max(1.0);
     let k_f_alpha = opts.k_f_alpha.max(1.0);
@@ -329,25 +327,19 @@ pub fn rate_gear_pair(
     // --- Flank contact stress (Hertz 1882) ---
     let z_h = (2.0 * geom.beta_b_rad.cos() * geom.alpha_wt_rad.cos()
         / (geom.alpha_t_rad.cos().powi(2) * geom.alpha_wt_rad.sin()))
-        .sqrt();
-    let e_inv = (1.0 - pair.mat1.nu.powi(2)) / pair.mat1.e_pa
-        + (1.0 - pair.mat2.nu.powi(2)) / pair.mat2.e_pa;
+    .sqrt();
+    let e_inv = (1.0 - pair.mat1.nu.powi(2)) / pair.mat1.e_pa + (1.0 - pair.mat2.nu.powi(2)) / pair.mat2.e_pa;
     let z_e_sqrt_pa = (1.0 / (PI * e_inv)).sqrt();
 
     let z_eps = if geom.eps_beta < 1.0 {
-        (((4.0 - geom.eps_alpha).max(0.5) / 3.0) * (1.0 - geom.eps_beta)
-            + geom.eps_beta / geom.eps_alpha)
-            .sqrt()
+        (((4.0 - geom.eps_alpha).max(0.5) / 3.0) * (1.0 - geom.eps_beta) + geom.eps_beta / geom.eps_alpha).sqrt()
     } else {
         (1.0 / geom.eps_alpha).sqrt()
     };
     let z_beta = (1.0 / pair.helix_angle_rad.cos()).sqrt();
 
-    let sigma_h0_pa = z_h
-        * z_e_sqrt_pa
-        * z_eps
-        * z_beta
-        * ((ft_n / (d1 * pair.face_width_m)) * (geom.u + 1.0) / geom.u).sqrt();
+    let sigma_h0_pa =
+        z_h * z_e_sqrt_pa * z_eps * z_beta * ((ft_n / (d1 * pair.face_width_m)) * (geom.u + 1.0) / geom.u).sqrt();
     let sigma_h_pa = sigma_h0_pa * (k_a * k_v * k_h_beta * k_h_alpha).sqrt();
 
     let safety_factor_sh1 = pair.mat1.sigma_hp_pa / sigma_h_pa.max(1.0);
@@ -370,17 +362,7 @@ pub fn rate_gear_pair(
         let sigma_f0_pa = (ft_n / (pair.face_width_m * pair.module_n_m)) * y_f * y_s * y_beta;
         let sigma_f_pa = sigma_f0_pa * k_a * k_v * k_f_beta * k_f_alpha;
         let safety_factor_sf = mat.sigma_fp_pa / sigma_f_pa.max(1.0);
-        BendingRating {
-            y_f,
-            y_s,
-            y_beta,
-            s_fn_m,
-            h_fe_m,
-            rho_f_m,
-            sigma_f0_pa,
-            sigma_f_pa,
-            safety_factor_sf,
-        }
+        BendingRating { y_f, y_s, y_beta, s_fn_m, h_fe_m, rho_f_m, sigma_f0_pa, sigma_f_pa, safety_factor_sf }
     };
 
     let bending_pinion = eval_bending(pair.z1, pair.x1, pair.mat1);
@@ -488,36 +470,18 @@ pub fn gear_fatigue_life_from_duty(
     }
 
     // Reference rating at unit torque to obtain linear bending sensitivity and sqrt contact sensitivity
-    let ref_t = torque_nm
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let ref_rpm = speed_rpm
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max)
-        .max(100.0);
+    let ref_t = torque_nm.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+    let ref_rpm = speed_rpm.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(100.0);
     let r_ref = rate_gear_pair(pair, ref_t, ref_rpm, opts)?;
 
     // S-N curves for case-hardened tooth root (knee at 3e6 cycles, slope k ~ 9, Haibach below knee)
     // and flank pitting (knee at 5e7 cycles, slope k ~ 6.6 -> b = -1/6.6, Haibach below knee).
-    let mut sn_bend = SnCurve::from_two_points(
-        2.0 * pair.mat1.sigma_fp_pa,
-        1.0e3,
-        pair.mat1.sigma_fp_pa,
-        3.0e6,
-    )?;
+    let mut sn_bend = SnCurve::from_two_points(2.0 * pair.mat1.sigma_fp_pa, 1.0e3, pair.mat1.sigma_fp_pa, 3.0e6)?;
     sn_bend.se = pair.mat1.sigma_fp_pa;
     sn_bend.below = BelowLimit::Haibach;
     sn_bend.mean = MeanStress::None;
 
-    let mut sn_contact = SnCurve::from_two_points(
-        1.6 * pair.mat1.sigma_hp_pa,
-        1.0e5,
-        pair.mat1.sigma_hp_pa,
-        5.0e7,
-    )?;
+    let mut sn_contact = SnCurve::from_two_points(1.6 * pair.mat1.sigma_hp_pa, 1.0e5, pair.mat1.sigma_hp_pa, 5.0e7)?;
     sn_contact.se = pair.mat1.sigma_hp_pa;
     sn_contact.below = BelowLimit::Haibach;
     sn_contact.mean = MeanStress::None;
@@ -564,11 +528,7 @@ pub fn gear_fatigue_life_from_duty(
     let life_repeats_bending = if damage_bending > 0.0 { 1.0 / damage_bending } else { f64::INFINITY };
     let life_repeats_contact = if damage_contact > 0.0 { 1.0 / damage_contact } else { f64::INFINITY };
     let min_repeats = life_repeats_bending.min(life_repeats_contact);
-    let governing_life_hours = if min_repeats.is_finite() {
-        min_repeats * duration_s / 3600.0
-    } else {
-        f64::INFINITY
-    };
+    let governing_life_hours = if min_repeats.is_finite() { min_repeats * duration_s / 3600.0 } else { f64::INFINITY };
 
     Ok(GearFatigueResult {
         duration_s,

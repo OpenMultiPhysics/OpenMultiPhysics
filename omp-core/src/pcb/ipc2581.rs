@@ -5,16 +5,15 @@
 //! `Pad`/`Pin`, `Line` traces, `Via`, and `Polygon` copper pours into [`BoardModel`].
 
 use super::board::{
-    BoardModel, Footprint, LayerKind, Net, Pad, PadShape, Point2, Stackup, StackupLayer, Track, Via,
-    ViaKind, Zone,
+    BoardModel, Footprint, LayerKind, Net, Pad, PadShape, Point2, Stackup, StackupLayer, Track, Via, ViaKind, Zone,
 };
 use roxmltree::{Document, Node};
 use std::path::Path;
 
 /// Reads and parses an IPC-2581 `.xml` / `.cvg` file from disk.
 pub fn read_ipc2581_file(path: &Path) -> Result<BoardModel, String> {
-    let xml = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read IPC-2581 '{}': {e}", path.display()))?;
+    let xml =
+        std::fs::read_to_string(path).map_err(|e| format!("failed to read IPC-2581 '{}': {e}", path.display()))?;
     let mut board = parse_ipc2581(&xml)?;
     if board.name.is_empty()
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -29,10 +28,7 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
     let doc = Document::parse(xml).map_err(|e| format!("IPC-2581 XML parse error: {e}"))?;
     let root = doc.root_element();
     if root.tag_name().name() != "IPC-2581" {
-        return Err(format!(
-            "expected root <IPC-2581>, got <{}>",
-            root.tag_name().name()
-        ));
+        return Err(format!("expected root <IPC-2581>, got <{}>", root.tag_name().name()));
     }
 
     let version = root.attribute("revision").unwrap_or("B").to_string();
@@ -55,23 +51,12 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
     // 1. Stackup layers.
     for node in root.descendants().filter(|n| n.is_element()) {
         if node.tag_name().name() == "StackupLayer" {
-            let lname = node
-                .attribute("layerOrGroupRef")
-                .or_else(|| node.attribute("name"))
-                .unwrap_or("Layer")
-                .to_string();
+            let lname =
+                node.attribute("layerOrGroupRef").or_else(|| node.attribute("name")).unwrap_or("Layer").to_string();
             let thickness = attr_f64(&node, "thickness").unwrap_or(0.035) * unit_scale;
-            let mat = node
-                .attribute("material")
-                .or_else(|| node.attribute("type"))
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            let er = attr_f64(&node, "dielectricConstant")
-                .or_else(|| attr_f64(&node, "er"))
-                .unwrap_or(4.2);
-            let td = attr_f64(&node, "lossTangent")
-                .or_else(|| attr_f64(&node, "tanD"))
-                .unwrap_or(0.02);
+            let mat = node.attribute("material").or_else(|| node.attribute("type")).unwrap_or("").to_ascii_uppercase();
+            let er = attr_f64(&node, "dielectricConstant").or_else(|| attr_f64(&node, "er")).unwrap_or(4.2);
+            let td = attr_f64(&node, "lossTangent").or_else(|| attr_f64(&node, "tanD")).unwrap_or(0.02);
 
             let is_cu = mat.contains("COPPER")
                 || mat.contains("CONDUCTOR")
@@ -92,10 +77,7 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
                 l.thickness_mm = thickness;
                 board.stackup.layers.push(l);
             } else {
-                board
-                    .stackup
-                    .layers
-                    .push(StackupLayer::dielectric(lname, thickness, er, td));
+                board.stackup.layers.push(StackupLayer::dielectric(lname, thickness, er, td));
             }
         }
     }
@@ -112,19 +94,21 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
 
     // 3. Logical nets.
     let mut next_id = 1u32;
-    for node in root
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "LogicalNet")
-    {
+    for node in root.descendants().filter(|n| n.is_element() && n.tag_name().name() == "LogicalNet") {
         let Some(name) = node.attribute("name") else {
             continue;
         };
         let u = name.to_ascii_uppercase();
         let is_ground = u.contains("GND") || u.contains("VSS");
         let is_power = !is_ground
-            && (u.starts_with("VDD") || u.starts_with("VCC") || u.contains("3V3") || u.contains("5V") || u.contains("PWR"));
+            && (u.starts_with("VDD")
+                || u.starts_with("VCC")
+                || u.contains("3V3")
+                || u.contains("5V")
+                || u.contains("PWR"));
         let is_analog = u.contains("ADC") || u.contains("DAC") || u.contains("ANA") || u.contains("VREF");
-        let is_high_speed = u.contains("USB") || u.contains("CLK") || u.contains("DDR") || u.ends_with("_P") || u.ends_with("_N");
+        let is_high_speed =
+            u.contains("USB") || u.contains("CLK") || u.contains("DDR") || u.ends_with("_P") || u.ends_with("_N");
         board.nets.push(Net {
             id: next_id,
             name: name.to_string(),
@@ -139,10 +123,7 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
     }
 
     // 4. Components (footprints).
-    for node in root
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Component")
-    {
+    for node in root.descendants().filter(|n| n.is_element() && n.tag_name().name() == "Component") {
         let refdes = node.attribute("refDes").unwrap_or("").to_string();
         let package = node.attribute("packageRef").unwrap_or("").to_string();
         let value = node.attribute("part").unwrap_or(&package).to_string();
@@ -150,21 +131,13 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
         let power_w = attr_f64(&node, "powerW").unwrap_or(0.0);
         let pos_mm = find_descendant(&node, "Location")
             .map(|loc| {
-                [
-                    attr_f64(&loc, "x").unwrap_or(0.0) * unit_scale,
-                    attr_f64(&loc, "y").unwrap_or(0.0) * unit_scale,
-                ]
+                [attr_f64(&loc, "x").unwrap_or(0.0) * unit_scale, attr_f64(&loc, "y").unwrap_or(0.0) * unit_scale]
             })
             .unwrap_or([0.0, 0.0]);
-        let rot_deg = find_descendant(&node, "Xform")
-            .and_then(|x| attr_f64(&x, "rotation"))
-            .unwrap_or(0.0);
+        let rot_deg = find_descendant(&node, "Xform").and_then(|x| attr_f64(&x, "rotation")).unwrap_or(0.0);
 
         let mut pads = Vec::new();
-        for pin in node
-            .descendants()
-            .filter(|n| n.is_element() && matches!(n.tag_name().name(), "Pin" | "Pad"))
-        {
+        for pin in node.descendants().filter(|n| n.is_element() && matches!(n.tag_name().name(), "Pin" | "Pad")) {
             let number = pin.attribute("number").or_else(|| pin.attribute("name")).unwrap_or("1").to_string();
             let net = pin.attribute("net").unwrap_or("").to_string();
             let p_xy = find_descendant(&pin, "Location")
@@ -202,15 +175,9 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
     }
 
     // 5. LayerFeature blocks: tracks (`Line`), vias (`Via` / `Hole`), copper pours (`Polygon`).
-    for lf in root
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "LayerFeature")
-    {
+    for lf in root.descendants().filter(|n| n.is_element() && n.tag_name().name() == "LayerFeature") {
         let layer_name = lf.attribute("layerRef").unwrap_or("F.Cu").to_string();
-        for set in lf
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Set")
-        {
+        for set in lf.descendants().filter(|n| n.is_element() && n.tag_name().name() == "Set") {
             let net = set.attribute("net").unwrap_or("").to_string();
             for child in set.descendants().filter(|n| n.is_element()) {
                 match child.tag_name().name() {
@@ -239,9 +206,7 @@ pub fn parse_ipc2581(xml: &str) -> Result<BoardModel, String> {
                             .or_else(|| attr_f64(&child, "drill"))
                             .unwrap_or(0.3 / unit_scale)
                             * unit_scale;
-                        let size_mm = attr_f64(&child, "padDiameter")
-                            .map(|v| v * unit_scale)
-                            .unwrap_or(drill_mm + 0.3);
+                        let size_mm = attr_f64(&child, "padDiameter").map(|v| v * unit_scale).unwrap_or(drill_mm + 0.3);
                         board.vias.push(Via {
                             pos_mm: [x, y],
                             size_mm,
@@ -290,8 +255,7 @@ fn find_unit_scale(root: &Node) -> f64 {
 }
 
 fn find_descendant<'a, 'input>(node: &Node<'a, 'input>, tag: &str) -> Option<Node<'a, 'input>> {
-    node.descendants()
-        .find(|n| n.is_element() && n.tag_name().name() == tag)
+    node.descendants().find(|n| n.is_element() && n.tag_name().name() == tag)
 }
 
 fn attr_f64(node: &Node, name: &str) -> Option<f64> {

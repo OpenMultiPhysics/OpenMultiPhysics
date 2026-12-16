@@ -24,15 +24,16 @@
 //! (zero for linear ROMs; the linearization error of one step for quadratic ones).
 
 use super::block::resolve_rom_path;
-use super::interface::{admittance, passivity, scheme, step_jac, steady_affine, Admittance};
-use super::io::{from_bytes, read_gz_json, RomFile};
+use super::interface::{Admittance, admittance, passivity, scheme, steady_affine, step_jac};
+use super::io::{RomFile, from_bytes, read_gz_json};
 use super::linalg::DMat;
 use super::opinf::{ReducedSystem, TimeMode};
-use crate::assemble::{Ctx, Probe, P};
+use crate::assemble::{Ctx, Probe};
 use crate::chrono::Sim;
-use crate::library::{choice, file, housing_axis, housing_interface, interface, num, text, Cat, CompDef, Dim, Domain, InterfaceDef, Side};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, InterfaceDef, Side, housing_interface, interface};
+use crate::issue::Issue;
 use crate::model::{Project, StudyKind};
-use crate::validate::Issue;
+use crate::params::P;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -63,24 +64,65 @@ pub fn is_rom_coupled(kind: &str) -> bool {
     kind == ROM_THERMAL || kind == ROM_SHAFT
 }
 
-fn source_params(what: &'static str) -> Vec<crate::library::ParamDef> {
-    vec![
-        choice("source", "ROM source", "ROM", SOURCES, SOURCES[0]).help("File: a .omprom written by the ROM tools (omp::rom). Embedded: the ROM's JSON is stored in the model itself (attribute 'Embedded ROM'), so that the model carries it."),
-        file("rom", "ROM file", "ROM", what, &["omprom", "json"]).when("source", &["File"]).help(what),
-        text("rom_data", "Embedded ROM (JSON)", "ROM", "").when("source", &["Embedded in the model"]).help("A reduced dynamical system as written by omp::rom (the JSON of a .omprom file with \"rom\": \"system\")."),
-        choice("init", "Initial state", "ROM", INITS, INITS[0]).help("Steady state: the reduced state in equilibrium with the interface values at the start (linear ROMs; a quadratic ROM starts from its stored state). Stored: the initial state saved with the ROM (the first training sample)."),
-        num("max_step", "Largest internal step", "Numerics", "s", 0.0).help("A continuous-time ROM takes backward-Euler substeps no longer than this within every run step (0: one step per run step, the discretization of the lumped network). A discrete-time ROM always takes round(Δt / its sample time) of its own steps."),
-        choice("passivity", "Passivity check", "Numerics", PASSIVITY, PASSIVITY[0]).help("The interface block of the ROM is checked for passivity at the start (Hermitian part of the admittance ≥ 0 on the imaginary axis and on the unit circle of the step map, stable step map). A passive ROM coupled implicitly to a passive network is stable at any step; a non-passive one can create energy. Warn: a model-check warning when the ROM is not passive; Error: the run is refused. An unstable step map (spectral radius above 1 at the run step) is an error in both, because the ROM then grows by itself; Off skips all checks."),
-    ]
+const THERMAL_ROM_WHAT: &str = "Reduced thermal subsystem: inputs the interface temperatures [K or °C], outputs 1 … m the heat flows into it [W] (.omprom; a relative path is looked up in the working folder and in OMP_ROM_DIR)";
+const SHAFT_ROM_WHAT: &str = "Reduced shaft load: input the shaft speed [rad/s or rpm], output 1 the load torque [N·m] (.omprom; a relative path is looked up in the working folder and in OMP_ROM_DIR)";
+const ROM_SOURCE_HELP: &str = "File: a .omprom written by the ROM tools (omp::rom). Embedded: the ROM's JSON is stored in the model itself (attribute 'Embedded ROM'), so that the model carries it.";
+const ROM_DATA_HELP: &str =
+    "A reduced dynamical system as written by omp::rom (the JSON of a .omprom file with \"rom\": \"system\").";
+const ROM_INIT_HELP: &str = "Steady state: the reduced state in equilibrium with the interface values at the start (linear ROMs; a quadratic ROM starts from its stored state). Stored: the initial state saved with the ROM (the first training sample).";
+const ROM_MAX_STEP_HELP: &str = "A continuous-time ROM takes backward-Euler substeps no longer than this within every run step (0: one step per run step, the discretization of the lumped network). A discrete-time ROM always takes round(Δt / its sample time) of its own steps.";
+const ROM_PASSIVITY_HELP: &str = "The interface block of the ROM is checked for passivity at the start (Hermitian part of the admittance ≥ 0 on the imaginary axis and on the unit circle of the step map, stable step map). A passive ROM coupled implicitly to a passive network is stable at any step; a non-passive one can create energy. Warn: a model-check warning when the ROM is not passive; Error: the run is refused. An unstable step map (spectral radius above 1 at the run step) is an error in both, because the ROM then grows by itself; Off skips all checks.";
+const ROM_HOUSING_AXIS_HELP: &str = "Direction of positive shaft rotation in the frame of the body wired to the 'housing' interface: the reaction of the shaft torque acts on that body about this axis (the stator of a motor, an engine block, a compressor casing). Unused while the housing interface is open (the reaction goes to the ground).";
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `rom_thermal`.
+    pub struct RomThermalParams {
+        source: choice("ROM source", "ROM", SOURCES, SOURCES[0])
+            .help(ROM_SOURCE_HELP),
+        rom: file("ROM file", "ROM", THERMAL_ROM_WHAT, &["omprom", "json"])
+            .when("source", &["File"])
+            .help(THERMAL_ROM_WHAT),
+        rom_data: text("Embedded ROM (JSON)", "ROM", "")
+            .when("source", &["Embedded in the model"])
+            .help(ROM_DATA_HELP),
+        init: choice("Initial state", "ROM", INITS, INITS[0])
+            .help(ROM_INIT_HELP),
+        max_step: num("Largest internal step", "Numerics", "s", 0.0)
+            .help(ROM_MAX_STEP_HELP),
+        passivity: choice("Passivity check", "Numerics", PASSIVITY, PASSIVITY[0])
+            .help(ROM_PASSIVITY_HELP),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `rom_shaft`.
+    pub struct RomShaftParams {
+        source: choice("ROM source", "ROM", SOURCES, SOURCES[0])
+            .help(ROM_SOURCE_HELP),
+        rom: file("ROM file", "ROM", SHAFT_ROM_WHAT, &["omprom", "json"])
+            .when("source", &["File"])
+            .help(SHAFT_ROM_WHAT),
+        rom_data: text("Embedded ROM (JSON)", "ROM", "")
+            .when("source", &["Embedded in the model"])
+            .help(ROM_DATA_HELP),
+        init: choice("Initial state", "ROM", INITS, INITS[0])
+            .help(ROM_INIT_HELP),
+        max_step: num("Largest internal step", "Numerics", "s", 0.0)
+            .help(ROM_MAX_STEP_HELP),
+        passivity: choice("Passivity check", "Numerics", PASSIVITY, PASSIVITY[0])
+            .help(ROM_PASSIVITY_HELP),
+        sense: choice("Torque output", "ROM", TORQUE_SENSES, TORQUE_SENSES[0])
+            .help("Load: the ROM's torque output resists the rotation (power T·ω flows into the ROM; a passive load has a positive-real speed-to-torque admittance). Drive: the output turns the shaft (the sign is reversed)."),
+        housing_axis: vec3("Shaft axis in the housing frame", "Mounting", "-", [0.0, 0.0, 1.0])
+            .help(ROM_HOUSING_AXIS_HELP),
+    }
 }
 
 /// Library entries of the ROM components with physical interfaces.
 pub fn defs() -> Vec<CompDef> {
     let sides = [Side::Left, Side::Right, Side::Top, Side::Bottom, Side::Left, Side::Right];
-    let heat: Vec<InterfaceDef> = (0..ROM_HEAT_INTERFACES).map(|k| interface(&heat_interface(k), Domain::Heat, false, sides[k])).collect();
-    let mut shaft_params = source_params("Reduced shaft load: input the shaft speed [rad/s or rpm], output 1 the load torque [N·m] (.omprom; a relative path is looked up in the working folder and in OMP_ROM_DIR)");
-    shaft_params.push(choice("sense", "Torque output", "ROM", TORQUE_SENSES, TORQUE_SENSES[0]).help("Load: the ROM's torque output resists the rotation (power T·ω flows into the ROM; a passive load has a positive-real speed-to-torque admittance). Drive: the output turns the shaft (the sign is reversed)."));
-    shaft_params.push(housing_axis("Mounting"));
+    let heat: Vec<InterfaceDef> =
+        (0..ROM_HEAT_INTERFACES).map(|k| interface(&heat_interface(k), Domain::Heat, false, sides[k])).collect();
     vec![
         CompDef {
             kind: ROM_THERMAL,
@@ -92,7 +134,7 @@ pub fn defs() -> Vec<CompDef> {
             chrono: "Reduced-order model on heat interfaces: inputs the node temperatures, outputs the heat flows into the model (implicit in the lumped network)",
             description: "A reduced-order model of a heat-conducting subsystem (a wall, a heat sink, a battery module, a cold plate) trained with omp::rom (operator inference, DMD) that takes the temperatures of the heat nodes wired to heat1 … heatm as inputs and returns the heat flows from those nodes into the subsystem. The network solves the ROM implicitly (its step admittance enters the network matrix), so the coupling is stable for a passive ROM at any step and the heat leaving the network equals the heat the ROM takes up. Interfaces heat1 … heatm match the ROM's inputs in order; further ROM outputs become monitor channels. Channels: heat flow k, temperature k, heat absorbed, net heat flow, coupling residual, monitors.",
             interfaces: heat,
-            params: source_params("Reduced thermal subsystem: inputs the interface temperatures [K or °C], outputs 1 … m the heat flows into it [W] (.omprom; a relative path is looked up in the working folder and in OMP_ROM_DIR)"),
+            params: RomThermalParams::param_defs(),
         },
         CompDef {
             kind: ROM_SHAFT,
@@ -104,9 +146,27 @@ pub fn defs() -> Vec<CompDef> {
             chrono: "Reduced-order model on a ChShaft: input the shaft speed relative to the housing, output the torque (externally driven shaft torque + implicit ChShaftsTorsionSpring damper)",
             description: "A reduced-order model of a rotating load or drive (a driveline with flexible stages, a fluid coupling, a pump or fan with its flow dynamics) trained with omp::rom: its input is the speed of the shaft wired to 'shaft' relative to the housing, its first output the torque it takes from the shaft. The linear part of the step torque acts implicitly as a damper between the shaft and its reaction, the rest explicitly, so Chrono applies the ROM torque at the end-of-step speed. The reaction acts on the body wired to 'housing' (about the shaft axis in the housing frame) or on the ground. Channels: speed, load torque, power, energy absorbed, coupling residual, monitors.",
             interfaces: vec![interface("shaft", Domain::Shaft, false, Side::Left), housing_interface(Side::Bottom)],
-            params: shaft_params,
+            params: RomShaftParams::param_defs(),
         },
     ]
+}
+
+/// Per-attribute help overrides for coupled ROM components (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `rom_thermal` and `rom_shaft`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    match kind {
+        ROM_THERMAL => Some(
+            "A reduced dynamical model (operator inference or DMD, `.omprom`) on up to six heat interfaces. Causality is admittance: the interface temperatures are the ROM inputs, its first outputs are the heat flows into it [W]. Each step is linearized and solved implicitly with the heat network, so the interface heat flows of the ROM and the network agree to round-off. A passivity check (Hermitian part of the transfer function and of the step map) runs when the model is built: a non-passive ROM is a warning (or an error with 'Passivity check' = Error), an unstable step map is always an error unless the check is Off. Train one with `omp-cli rom train --dynamic opinf` or the training helper; see [[rom_shaft|ROM Shaft Load]] and [[ctl_rom|ROM block]].",
+        ),
+        ROM_SHAFT => Some(
+            "A reduced dynamical model on a 1D shaft: input the shaft speed [rad/s or rpm], first output the load torque [N·m] (sense: load or drive). It is coupled through an implicit damper equal to the ROM's step admittance plus an explicit torque, with the reaction on the housing interface. Channels: speed, load torque, power, energy absorbed, coupling residual.",
+        ),
+        _ => None,
+    }
 }
 
 /// Input scaling `u_rom = a·u + b` from the unit the ROM expects (temperatures in K or °C, speeds in
@@ -131,7 +191,11 @@ fn input_affine(unit: &str, shaft: bool) -> Result<(f64, f64), String> {
 fn check_output_unit(unit: &str, shaft: bool) -> Result<(), String> {
     let u = unit.trim();
     let ok = if shaft { matches!(u, "" | "N·m" | "N*m" | "Nm" | "N m" | "N.m") } else { matches!(u, "" | "W") };
-    if ok { Ok(()) } else { Err(format!("ROM output unit '{u}' is not {}", if shaft { "a torque (N·m)" } else { "a heat flow (W)" })) }
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("ROM output unit '{u}' is not {}", if shaft { "a torque (N·m)" } else { "a heat flow (W)" }))
+    }
 }
 
 /// Loads the reduced system of a ROM component (file or embedded JSON).
@@ -163,12 +227,24 @@ fn check_system(sys: &ReducedSystem, kind: &str) -> Result<Vec<(f64, f64)>, Stri
         return Err(format!("a shaft ROM has one input (the shaft speed); this ROM has {m}"));
     }
     if !shaft && (m == 0 || m > ROM_HEAT_INTERFACES) {
-        return Err(format!("a thermal ROM has 1 … {ROM_HEAT_INTERFACES} inputs (interface temperatures); this ROM has {m}"));
+        return Err(format!(
+            "a thermal ROM has 1 … {ROM_HEAT_INTERFACES} inputs (interface temperatures); this ROM has {m}"
+        ));
     }
     if sys.outputs.c.rows < m || sys.outputs.c.cols != sys.r {
-        return Err(format!("the ROM has {} outputs for {m} inputs: its first {m} outputs must be the interface {}", sys.outputs.c.rows, if shaft { "torque" } else { "heat flows" }));
+        return Err(format!(
+            "the ROM has {} outputs for {m} inputs: its first {m} outputs must be the interface {}",
+            sys.outputs.c.rows,
+            if shaft { "torque" } else { "heat flows" }
+        ));
     }
-    if sys.a.rows != sys.r || sys.a.cols != sys.r || sys.b.rows != sys.r || sys.b.cols != m || sys.c.len() != sys.r || sys.x0.len() != sys.r {
+    if sys.a.rows != sys.r
+        || sys.a.cols != sys.r
+        || sys.b.rows != sys.r
+        || sys.b.cols != m
+        || sys.c.len() != sys.r
+        || sys.x0.len() != sys.r
+    {
         return Err("the ROM's operators do not match its state and input dimensions".into());
     }
     for k in 0..m {
@@ -182,7 +258,13 @@ fn ctx_err(name: &str) -> impl Fn(String) -> String + '_ {
 }
 
 fn ch_name(sys: &ReducedSystem, i: usize) -> (String, String) {
-    let n = sys.outputs.names.get(i).cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("output {}", i + 1));
+    let n = sys
+        .outputs
+        .names
+        .get(i)
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("output {}", i + 1));
     (n, sys.outputs.units.get(i).cloned().unwrap_or_default())
 }
 
@@ -250,7 +332,13 @@ pub struct RomRt {
 }
 
 /// Builds the ROM components of the model; None when it has none.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>, thermal: &mut Option<crate::thermal_net::Runtime>) -> Result<Option<RomRt>, String> {
+pub(crate) fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    shaft_interfaces: &HashMap<(u32, String), i32>,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
+) -> Result<Option<RomRt>, String> {
     let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_rom_coupled(&c.kind)).collect();
     if comps.is_empty() {
         return Ok(None);
@@ -270,17 +358,18 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let e = ctx_err(&c.name);
         let sys = load_system(&p).map_err(&e)?;
         let scale = check_system(&sys, &c.kind).map_err(&e)?;
-        let max_step = p.num("max_step").map_err(&e)?.max(0.0);
-        let sc = scheme(&sys, dt, max_step);
-        if let TimeMode::Discrete { dt: ds } = sys.mode
-            && ds > 0.0
-            && ((dt / ds) - (dt / ds).round()).abs() > 1e-6 * (dt / ds)
-        {
-            cx.log.push(format!("{}: the run step {dt} s is not a multiple of the ROM's sample time {ds} s: it takes {} of its steps per run step", c.name, sc.n));
-        }
-        let want_steady = p.choice("init") == INITS[0];
-        let pas = p.choice("passivity");
         if c.kind == ROM_THERMAL {
+            let rp = RomThermalParams::try_read(&p).map_err(&e)?;
+            let max_step = rp.max_step.max(0.0);
+            let sc = scheme(&sys, dt, max_step);
+            if let TimeMode::Discrete { dt: ds } = sys.mode
+                && ds > 0.0
+                && ((dt / ds) - (dt / ds).round()).abs() > 1e-6 * (dt / ds)
+            {
+                cx.log.push(format!("{}: the run step {dt} s is not a multiple of the ROM's sample time {ds} s: it takes {} of its steps per run step", c.name, sc.n));
+            }
+            let want_steady = rp.init == INITS[0];
+            let pas = rp.passivity;
             let th = thermal.as_mut().ok_or_else(|| e("the heat interfaces are not wired to a heat node".into()))?;
             let m = sys.m;
             let mut ext = vec![];
@@ -288,7 +377,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let name = heat_interface(k);
                 match th.ext_attach(c.id, &name).map_err(&e)? {
                     Some(i) => ext.push(i),
-                    None => return Err(e(format!("interface {name} is not wired: the ROM has {m} temperature inputs, wire heat1 … heat{m} to heat nodes"))),
+                    None => {
+                        return Err(e(format!(
+                            "interface {name} is not wired: the ROM has {m} temperature inputs, wire heat1 … heat{m} to heat nodes"
+                        )));
+                    }
                 }
             }
             let t0: Vec<f64> = ext.iter().map(|&i| th.ext_temp(i)).collect();
@@ -307,12 +400,21 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let r = passivity(&sys, &x, &u0, sc, 1.0).map_err(&e)?;
                 let line = format!("{}: passivity of the heat interfaces: {}", c.name, r.summary());
                 if !r.stable() && study.kind == StudyKind::Transient {
-                    return Err(format!("{line}: the step map of the ROM is unstable at the run step (spectral radius {:.6} > 1), so the run would diverge (backward Euler is A-stable: the reduced operator itself has growing modes); retrain it (more regularization, lower rank) or set 'Passivity check' to Off", r.step_radius));
+                    return Err(format!(
+                        "{line}: the step map of the ROM is unstable at the run step (spectral radius {:.6} > 1), so the run would diverge (backward Euler is A-stable: the reduced operator itself has growing modes); retrain it (more regularization, lower rank) or set 'Passivity check' to Off",
+                        r.step_radius
+                    ));
                 }
                 if !r.passive() && pas == PASSIVITY[1] {
-                    return Err(format!("{line}: the ROM is not passive (it can create heat); retrain it (more regularization, lower rank) or set 'Passivity check' to Warn"));
+                    return Err(format!(
+                        "{line}: the ROM is not passive (it can create heat); retrain it (more regularization, lower rank) or set 'Passivity check' to Warn"
+                    ));
                 }
-                cx.log.push(if r.passive() { line } else { format!("{line} - NOT passive: the coupled run may gain energy") });
+                cx.log.push(if r.passive() {
+                    line
+                } else {
+                    format!("{line} - NOT passive: the coupled run may gain energy")
+                });
             }
             let y = sys.output(&x, &u0);
             let ch0 = chans.len();
@@ -327,9 +429,41 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let (n, u) = ch_name(&sys, i);
                 chans.push((c.name.clone(), n, u));
             }
-            cx.log.push(format!("{}: thermal ROM, {} states, {} heat interfaces, {} monitor outputs{}", c.name, sys.r, m, sys.outputs.c.rows - m, if sys.is_quadratic() { ", quadratic" } else { "" }));
-            rt.thermal.push(ThermalRom { q: y[..m].to_vec(), mon: y[m..].to_vec(), t: t0, sys, max_step, x, ext, scale, pred: None, steady: None, energy: 0.0, resid: 0.0, ch0 });
+            cx.log.push(format!(
+                "{}: thermal ROM, {} states, {} heat interfaces, {} monitor outputs{}",
+                c.name,
+                sys.r,
+                m,
+                sys.outputs.c.rows - m,
+                if sys.is_quadratic() { ", quadratic" } else { "" }
+            ));
+            rt.thermal.push(ThermalRom {
+                q: y[..m].to_vec(),
+                mon: y[m..].to_vec(),
+                t: t0,
+                sys,
+                max_step,
+                x,
+                ext,
+                scale,
+                pred: None,
+                steady: None,
+                energy: 0.0,
+                resid: 0.0,
+                ch0,
+            });
         } else {
+            let rp = RomShaftParams::try_read(&p).map_err(&e)?;
+            let max_step = rp.max_step.max(0.0);
+            let sc = scheme(&sys, dt, max_step);
+            if let TimeMode::Discrete { dt: ds } = sys.mode
+                && ds > 0.0
+                && ((dt / ds) - (dt / ds).round()).abs() > 1e-6 * (dt / ds)
+            {
+                cx.log.push(format!("{}: the run step {dt} s is not a multiple of the ROM's sample time {ds} s: it takes {} of its steps per run step", c.name, sc.n));
+            }
+            let want_steady = rp.init == INITS[0];
+            let pas = rp.passivity;
             let sid = match shaft_interfaces.get(&(c.id, "shaft".to_string())) {
                 Some(&s) => s,
                 None => return Err(e("the 'shaft' interface is not wired to a shaft".into())),
@@ -338,9 +472,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             if sid == gs {
                 return Err(e("the 'shaft' interface is wired to the ground only: wire it to a shaft".into()));
             }
-            let reaction = cx.reaction_shaft(c.id, "housing", p.vec3("housing_axis").map_err(&e)?).map_err(&e)?;
+            let reaction = cx.reaction_shaft(c.id, "housing", rp.housing_axis).map_err(&e)?;
             let item = cx.sim.shaft_couple_add(12, sid, reaction, -1, &[], -1, -1).map_err(&e)?;
-            let sign = if p.choice("sense") == TORQUE_SENSES[1] { -1.0 } else { 1.0 };
+            let sign = if rp.sense == TORQUE_SENSES[1] { -1.0 } else { 1.0 };
             let a = scale[0].0;
             let s0 = cx.sim.shaft_get(sid);
             let r0 = cx.sim.shaft_get(reaction);
@@ -360,12 +494,21 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let r = passivity(&sys, &x, &u0, sc, sign).map_err(&e)?;
                 let line = format!("{}: passivity of the shaft interface: {}", c.name, r.summary());
                 if !r.stable() && study.kind == StudyKind::Transient {
-                    return Err(format!("{line}: the step map of the ROM is unstable at the run step (spectral radius {:.6} > 1), so the run would diverge (backward Euler is A-stable: the reduced operator itself has growing modes); retrain it (more regularization, lower rank) or set 'Passivity check' to Off", r.step_radius));
+                    return Err(format!(
+                        "{line}: the step map of the ROM is unstable at the run step (spectral radius {:.6} > 1), so the run would diverge (backward Euler is A-stable: the reduced operator itself has growing modes); retrain it (more regularization, lower rank) or set 'Passivity check' to Off",
+                        r.step_radius
+                    ));
                 }
                 if !r.passive() && pas == PASSIVITY[1] {
-                    return Err(format!("{line}: the ROM is not passive (it can drive the shaft from nothing); retrain it or set 'Passivity check' to Warn"));
+                    return Err(format!(
+                        "{line}: the ROM is not passive (it can drive the shaft from nothing); retrain it or set 'Passivity check' to Warn"
+                    ));
                 }
-                cx.log.push(if r.passive() { line } else { format!("{line} - NOT passive: the coupled run may gain energy") });
+                cx.log.push(if r.passive() {
+                    line
+                } else {
+                    format!("{line} - NOT passive: the coupled run may gain energy")
+                });
             }
             // implicit part: the step admittance dT/dω at the start (constant for a linear ROM at a fixed step)
             let adm = admittance(&sys, &x, &u0, sc).map_err(&e)?;
@@ -378,15 +521,44 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             let y = sys.output(&x, &u0);
             let ch0 = chans.len();
-            for (n, u) in [("speed", "rad/s"), ("load torque", "N·m"), ("power", "W"), ("energy absorbed", "J"), ("coupling residual", "N·m")] {
+            for (n, u) in [
+                ("speed", "rad/s"),
+                ("load torque", "N·m"),
+                ("power", "W"),
+                ("energy absorbed", "J"),
+                ("coupling residual", "N·m"),
+            ] {
                 chans.push((c.name.clone(), n.into(), u.into()));
             }
             for i in 1..sys.outputs.c.rows {
                 let (n, u) = ch_name(&sys, i);
                 chans.push((c.name.clone(), n, u));
             }
-            cx.log.push(format!("{}: shaft ROM, {} states, implicit damping {damp:.4e} N·m·s/rad{}", c.name, sys.r, if sys.is_quadratic() { ", quadratic" } else { "" }));
-            rt.shaft.push(ShaftRom { torque: sign * y[0], mon: y[1..].to_vec(), sys, max_step, x, shaft: sid, reaction, item, damp, sign, a, pred: None, t_ex: 0.0, speed: w0, energy: 0.0, resid: 0.0, ch0 });
+            cx.log.push(format!(
+                "{}: shaft ROM, {} states, implicit damping {damp:.4e} N·m·s/rad{}",
+                c.name,
+                sys.r,
+                if sys.is_quadratic() { ", quadratic" } else { "" }
+            ));
+            rt.shaft.push(ShaftRom {
+                torque: sign * y[0],
+                mon: y[1..].to_vec(),
+                sys,
+                max_step,
+                x,
+                shaft: sid,
+                reaction,
+                item,
+                damp,
+                sign,
+                a,
+                pred: None,
+                t_ex: 0.0,
+                speed: w0,
+                energy: 0.0,
+                resid: 0.0,
+                ch0,
+            });
         }
     }
     rt.n_ch = chans.len();
@@ -444,7 +616,12 @@ impl RomRt {
 
     /// Before the step of the network and of Chrono: the linearized step of every ROM is handed to the
     /// network (heat interfaces: `Q = q₀ + G T`, implicit) and to the shafts (explicit torque + damper).
-    pub fn before(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, dt: f64) -> Result<(), String> {
+    pub fn before(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        dt: f64,
+    ) -> Result<(), String> {
         for r in self.thermal.iter_mut() {
             let th = thermal.as_deref_mut().ok_or("thermal ROM without a heat network")?;
             let u: Vec<f64> = r.ext.iter().zip(&r.scale).map(|(&e, (a, b))| a * th.ext_temp(e) + b).collect();
@@ -478,13 +655,22 @@ impl RomRt {
     }
 
     /// After the step: every ROM advances with the end-of-step interface values the solvers found.
-    pub fn after(&mut self, sim: &mut Sim, thermal: Option<&crate::thermal_net::Runtime>, dt: f64) -> Result<(), String> {
+    pub fn after(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        dt: f64,
+    ) -> Result<(), String> {
         for r in self.thermal.iter_mut() {
             let th = thermal.ok_or("thermal ROM without a heat network")?;
             let Some(adm) = r.pred.take() else { continue };
             let t: Vec<f64> = r.ext.iter().map(|&e| th.ext_temp(e)).collect();
             let u: Vec<f64> = t.iter().zip(&r.scale).map(|(t, (a, b))| a * t + b).collect();
-            let x1 = if r.sys.is_quadratic() { step_jac(&r.sys, &r.x, &u, scheme(&r.sys, dt, r.max_step))?.x1 } else { adm.state_at(&u) };
+            let x1 = if r.sys.is_quadratic() {
+                step_jac(&r.sys, &r.x, &u, scheme(&r.sys, dt, r.max_step))?.x1
+            } else {
+                adm.state_at(&u)
+            };
             let y = r.sys.output(&x1, &u);
             let m = r.ext.len();
             let q_net: Vec<f64> = r.ext.iter().map(|&e| th.ext_heat(e)).collect();
@@ -499,7 +685,11 @@ impl RomRt {
             let Some((adm, _)) = r.pred.take() else { continue };
             let w = r.rel(sim)[1];
             let u = [r.a * w];
-            let x1 = if r.sys.is_quadratic() { step_jac(&r.sys, &r.x, &u, scheme(&r.sys, dt, r.max_step))?.x1 } else { adm.state_at(&u) };
+            let x1 = if r.sys.is_quadratic() {
+                step_jac(&r.sys, &r.x, &u, scheme(&r.sys, dt, r.max_step))?.x1
+            } else {
+                adm.state_at(&u)
+            };
             let y = r.sys.output(&x1, &u);
             let t_rom = r.sign * y[0];
             // torque Chrono applied to the shaft over the step: explicit part and the damper at the end-of-step speed
@@ -517,7 +707,11 @@ impl RomRt {
 
     /// Static study: the steady admittance of every ROM is handed to the network (heat interfaces) and the
     /// steady torque at rest to the shafts, before the steady solves.
-    pub fn prepare_static(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>) -> Result<(), String> {
+    pub fn prepare_static(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+    ) -> Result<(), String> {
         for r in self.thermal.iter_mut() {
             let th = thermal.as_deref_mut().ok_or("thermal ROM without a heat network")?;
             let (xc, xu) = steady_affine(&r.sys)?;
@@ -611,14 +805,26 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let shaft = c.kind == ROM_SHAFT;
         if shaft {
             if !wired(p, c.id, "shaft") {
-                push(true, "the 'shaft' interface is not wired: wire it to a shaft (a Shaft, a motor or gearbox shaft)".into());
+                push(
+                    true,
+                    "the 'shaft' interface is not wired: wire it to a shaft (a Shaft, a motor or gearbox shaft)".into(),
+                );
             }
         } else {
             for k in 0..ROM_HEAT_INTERFACES {
                 let name = heat_interface(k);
                 match (k < sys.m, wired(p, c.id, &name)) {
-                    (true, false) => push(true, format!("interface {name} is not wired: the ROM has {} temperature inputs (heat1 … heat{})", sys.m, sys.m)),
-                    (false, true) => push(false, format!("interface {name} is wired but the ROM has only {} inputs: it is not used", sys.m)),
+                    (true, false) => push(
+                        true,
+                        format!(
+                            "interface {name} is not wired: the ROM has {} temperature inputs (heat1 … heat{})",
+                            sys.m, sys.m
+                        ),
+                    ),
+                    (false, true) => push(
+                        false,
+                        format!("interface {name} is wired but the ROM has only {} inputs: it is not used", sys.m),
+                    ),
                     _ => {}
                 }
             }
@@ -630,8 +836,21 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             let sign = if shaft && pp.choice("sense") == TORQUE_SENSES[1] { -1.0 } else { 1.0 };
             let u: Vec<f64> = scale.iter().map(|(_, b)| if shaft { 0.0 } else { 293.15 + b }).collect();
             match passivity(&sys, &sys.x0, &u, scheme(&sys, dt, max_step), sign) {
-                Ok(r) if !r.stable() => push(true, format!("the step map of the ROM is unstable at the run step (spectral radius {:.6} > 1): the run would diverge; retrain it (more regularization, lower rank) or set 'Passivity check' to Off ({})", r.step_radius, r.summary())),
-                Ok(r) if !r.passive() => push(pas == PASSIVITY[1], format!("the ROM is not passive at the run step ({}): coupled to the model it can create energy", r.summary())),
+                Ok(r) if !r.stable() => push(
+                    true,
+                    format!(
+                        "the step map of the ROM is unstable at the run step (spectral radius {:.6} > 1): the run would diverge; retrain it (more regularization, lower rank) or set 'Passivity check' to Off ({})",
+                        r.step_radius,
+                        r.summary()
+                    ),
+                ),
+                Ok(r) if !r.passive() => push(
+                    pas == PASSIVITY[1],
+                    format!(
+                        "the ROM is not passive at the run step ({}): coupled to the model it can create energy",
+                        r.summary()
+                    ),
+                ),
                 Ok(_) => {}
                 Err(e) => push(false, format!("passivity check failed: {e}")),
             }

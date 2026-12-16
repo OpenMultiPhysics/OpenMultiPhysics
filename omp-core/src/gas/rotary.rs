@@ -36,10 +36,7 @@ const GL_W: [f64; 8] = [
 /// Major axis along `u` (`±(R + e)`), minor axis pinches along `v` (`±(R - e)`).
 #[inline]
 pub fn epitrochoid_point(e: f64, r_gen: f64, nu: f64) -> [f64; 2] {
-    [
-        r_gen * nu.cos() + e * (3.0 * nu).cos(),
-        r_gen * nu.sin() + e * (3.0 * nu).sin(),
-    ]
+    [r_gen * nu.cos() + e * (3.0 * nu).cos(), r_gen * nu.sin() + e * (3.0 * nu).sin()]
 }
 
 /// Samples `n` CCW points along the stationary 2-lobe epitrochoid housing bore (`r_offset` radial clearance).
@@ -383,22 +380,10 @@ impl RotaryRotor {
 
     /// Superposed dual-spark Wiebe burned mass fraction `x_b(alpha)` in `[0, 1]`.
     #[inline]
-    pub fn dual_wiebe(
-        alpha: f64,
-        soc_l: f64,
-        soc_t: f64,
-        dur: f64,
-        a: f64,
-        m: f64,
-        w_l: f64,
-    ) -> f64 {
+    pub fn dual_wiebe(alpha: f64, soc_l: f64, soc_t: f64, dur: f64, a: f64, m: f64, w_l: f64) -> f64 {
         let single = |soc: f64| -> f64 {
             let pos = (alpha - soc).rem_euclid(1080.0);
-            if pos > 540.0 {
-                0.0
-            } else {
-                1.0 - (-a * (pos / dur.max(1e-3)).powf(m + 1.0)).exp()
-            }
+            if pos > 540.0 { 0.0 } else { 1.0 - (-a * (pos / dur.max(1e-3)).powf(m + 1.0)).exp() }
         };
         let wl = w_l.clamp(0.0, 1.0);
         wl * single(soc_l) + (1.0 - wl) * single(soc_t)

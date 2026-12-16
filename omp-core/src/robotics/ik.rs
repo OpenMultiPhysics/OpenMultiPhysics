@@ -1,9 +1,7 @@
 //! Inverse kinematics (Levenberg–Marquardt DLS with $\mathrm{SO}(3)$ orientation error, joint
 //! limits, and null-space posture regularization) and velocity-level differential IK.
 
-use crate::robotics::featherstone::{
-    FkState, MAX_DOF, SerialChain, mat3_mul, mat3_t, norm3, so3_log, solve_spd, sub3,
-};
+use crate::robotics::featherstone::{FkState, MAX_DOF, SerialChain, mat3_mul, mat3_t, norm3, so3_log, solve_spd, sub3};
 
 /// Configuration for nonlinear damped-least-squares / Levenberg–Marquardt IK ([`solve_ik`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -62,12 +60,7 @@ pub struct DiffIkConfig {
 
 impl Default for DiffIkConfig {
     fn default() -> Self {
-        DiffIkConfig {
-            use_orientation: true,
-            damping: 1e-3,
-            null_gain: 0.0,
-            clamp_vel_limits: true,
-        }
+        DiffIkConfig { use_orientation: true, damping: 1e-3, null_gain: 0.0, clamp_vel_limits: true }
     }
 }
 
@@ -100,10 +93,7 @@ pub fn solve_ik(
     for i in 0..n {
         let j = &chain.joints[i];
         q[i] = q_init[i].clamp(j.q_min, j.q_max);
-        let qr = q_nom
-            .and_then(|v| v.get(i).copied())
-            .or_else(|| chain.q_nom.get(i).copied())
-            .unwrap_or(0.0);
+        let qr = q_nom.and_then(|v| v.get(i).copied()).or_else(|| chain.q_nom.get(i).copied()).unwrap_or(0.0);
         q_ref[i] = if qr.is_finite() { qr.clamp(j.q_min, j.q_max) } else { 0.0 };
     }
 
@@ -170,9 +160,7 @@ pub fn solve_ik(
             }
             grad[c] = s;
             let jnt = &chain.joints[c];
-            if (q[c] <= jnt.q_min + 1e-12 && grad[c] < 0.0)
-                || (q[c] >= jnt.q_max - 1e-12 && grad[c] > 0.0)
-            {
+            if (q[c] <= jnt.q_min + 1e-12 && grad[c] < 0.0) || (q[c] >= jnt.q_max - 1e-12 && grad[c] > 0.0) {
                 free[c] = false;
             }
         }
@@ -316,13 +304,7 @@ pub fn solve_ik(
     }
 
     let converged = ep_best <= tol && (!cfg.use_orientation || ew_best <= tol);
-    Ok(IkResult {
-        q: q_best[..n].to_vec(),
-        iters: iters_done,
-        converged,
-        pos_err_norm: ep_best,
-        rot_err_norm: ew_best,
-    })
+    Ok(IkResult { q: q_best[..n].to_vec(), iters: iters_done, converged, pos_err_norm: ep_best, rot_err_norm: ew_best })
 }
 
 /// Velocity-level differential inverse kinematics writing directly into `out_qd` (`len == n_dof`).
@@ -349,10 +331,7 @@ pub(crate) fn solve_diff_ik_into(
     let mut v_null = [0.0; MAX_DOF];
     if cfg.null_gain.abs() > 0.0 {
         for i in 0..n {
-            let qr = q_nom
-                .and_then(|v| v.get(i).copied())
-                .or_else(|| chain.q_nom.get(i).copied())
-                .unwrap_or(0.0);
+            let qr = q_nom.and_then(|v| v.get(i).copied()).or_else(|| chain.q_nom.get(i).copied()).unwrap_or(0.0);
             let qr = if qr.is_finite() { qr } else { 0.0 };
             v_null[i] = cfg.null_gain * (qr - q[i]);
         }
@@ -417,9 +396,7 @@ pub(crate) fn solve_diff_ik_into(
             }
             let val = v_null[i] + jt_y;
             let jnt = &chain.joints[i];
-            if (q[i] <= jnt.q_min + 1e-12 && val < 0.0)
-                || (q[i] >= jnt.q_max - 1e-12 && val > 0.0)
-            {
+            if (q[i] <= jnt.q_min + 1e-12 && val < 0.0) || (q[i] >= jnt.q_max - 1e-12 && val > 0.0) {
                 free[i] = false;
                 out_qd[i] = 0.0;
                 newly_masked = true;
@@ -487,15 +464,9 @@ mod tests {
             posture_weight: 0.01,
             rot_weight: 1.0,
         };
-        let res = solve_ik(
-            &chain,
-            fk_goal.tcp_pos,
-            Some(fk_goal.tcp_rot),
-            &[0.1, -0.1, 0.2, 0.0, 0.1, 0.0],
-            None,
-            &cfg,
-        )
-        .unwrap();
+        let res =
+            solve_ik(&chain, fk_goal.tcp_pos, Some(fk_goal.tcp_rot), &[0.1, -0.1, 0.2, 0.0, 0.1, 0.0], None, &cfg)
+                .unwrap();
         assert!(res.converged, "IK did not converge: ep={}, ew={}", res.pos_err_norm, res.rot_err_norm);
         assert!(res.pos_err_norm < 1e-6, "pos_err_norm={}", res.pos_err_norm);
         assert!(res.rot_err_norm < 1e-6, "rot_err_norm={}", res.rot_err_norm);
@@ -528,12 +499,7 @@ mod tests {
         let chain = SerialChain::preset("6R Articulated", 7).unwrap();
         let q = [0.3, -0.4, 0.5, -0.3, 0.6, -0.2, 0.1];
         let twist = [0.12, -0.08, 0.05, 0.2, -0.15, 0.3];
-        let cfg = DiffIkConfig {
-            use_orientation: true,
-            damping: 1e-6,
-            null_gain: 2.0,
-            clamp_vel_limits: false,
-        };
+        let cfg = DiffIkConfig { use_orientation: true, damping: 1e-6, null_gain: 2.0, clamp_vel_limits: false };
         let qd = solve_diff_ik(&chain, &q, &twist, Some(&[0.0; 7]), &cfg).unwrap();
         let j = chain.task_jacobian(&q).unwrap();
         for r in 0..6 {
@@ -578,11 +544,7 @@ mod tests {
         };
         let res = solve_ik(&chain, target, None, &q_init, Some(&[1.2, 0.9]), &cfg).unwrap();
         let err0 = norm3(sub3(target, fk0.tcp_pos));
-        assert!(
-            res.pos_err_norm <= err0 + 1e-12,
-            "IK degraded unreachable pose: {} > {err0}",
-            res.pos_err_norm
-        );
+        assert!(res.pos_err_norm <= err0 + 1e-12, "IK degraded unreachable pose: {} > {err0}", res.pos_err_norm);
     }
 
     #[test]
@@ -595,12 +557,7 @@ mod tests {
         // Joint 0 sits at upper limit q_max; moving in +y would push q0 > q_max
         let q = [0.2, 0.3, -0.2];
         let twist = [0.0, 0.4, 0.0, 0.0, 0.0, 0.0];
-        let cfg_lim = DiffIkConfig {
-            use_orientation: false,
-            damping: 1e-6,
-            null_gain: 0.0,
-            clamp_vel_limits: true,
-        };
+        let cfg_lim = DiffIkConfig { use_orientation: false, damping: 1e-6, null_gain: 0.0, clamp_vel_limits: true };
         let qd = solve_diff_ik(&chain, &q, &twist, None, &cfg_lim).unwrap();
         assert!(qd[0] <= 1e-12, "joint 0 at q_max moved outward: qd[0]={}", qd[0]);
         let j = chain.task_jacobian(&q).unwrap();

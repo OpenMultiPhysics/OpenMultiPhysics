@@ -37,9 +37,7 @@ use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMatRef, Tripl
 use faer::traits::{ComplexField, math_utils::is_finite};
 
 use crate::fe::{ElemShape, Mesh, tet_volume};
-use crate::topopt::mma::{
-    BetaSchedule, DensityFilter, HeavisideProjection, MmaConfig, MmaSolver,
-};
+use crate::topopt::mma::{BetaSchedule, DensityFilter, HeavisideProjection, MmaConfig, MmaSolver};
 
 // =================================================================================================
 // 1. Tetrahedral Mesh Validation
@@ -84,27 +82,19 @@ pub struct LuCache<T> {
 
 impl<T> Clone for LuCache<T> {
     fn clone(&self) -> Self {
-        Self {
-            cached: self.cached.clone(),
-            _marker: PhantomData,
-        }
+        Self { cached: self.cached.clone(), _marker: PhantomData }
     }
 }
 
 impl<T> Default for LuCache<T> {
     fn default() -> Self {
-        Self {
-            cached: None,
-            _marker: PhantomData,
-        }
+        Self { cached: None, _marker: PhantomData }
     }
 }
 
 impl<T> fmt::Debug for LuCache<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LuCache")
-            .field("cached", &self.dims())
-            .finish()
+        f.debug_struct("LuCache").field("cached", &self.dims()).finish()
     }
 }
 
@@ -138,16 +128,10 @@ impl<T> LuCache<T> {
             Some((cn, cep, cnnz, _)) if *cn == n && *cep == epoch && *cnnz == nnz
         );
         if !reuse {
-            let sym = SymbolicLu::try_new(sym_csc)
-                .map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
+            let sym = SymbolicLu::try_new(sym_csc).map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
             self.cached = Some((n, epoch, nnz, sym));
         }
-        Ok(self
-            .cached
-            .as_ref()
-            .expect("cached symbolic LU")
-            .3
-            .clone())
+        Ok(self.cached.as_ref().expect("cached symbolic LU").3.clone())
     }
 }
 
@@ -166,8 +150,8 @@ impl<T: ComplexField> LuCache<T> {
         match Lu::try_new_with_symbolic(sym, mat) {
             Ok(lu) => Ok(lu),
             Err(_) => {
-                let sym2 = SymbolicLu::try_new(sym_csc)
-                    .map_err(|e| format!("sparse symbolic LU retry failed: {e:?}"))?;
+                let sym2 =
+                    SymbolicLu::try_new(sym_csc).map_err(|e| format!("sparse symbolic LU retry failed: {e:?}"))?;
                 let lu2 = Lu::try_new_with_symbolic(sym2.clone(), mat)
                     .map_err(|e| format!("sparse numeric LU failed (singular matrix?): {e:?}"))?;
                 self.cached = Some((n, epoch, nnz, sym2));
@@ -201,10 +185,8 @@ pub(crate) fn factor_lu_with_symbolic<T: ComplexField>(
     match Lu::try_new_with_symbolic(sym_lu.clone(), mat) {
         Ok(lu) => Ok(lu),
         Err(_) => {
-            let sym2 = SymbolicLu::try_new(sym_csc)
-                .map_err(|e| format!("sparse symbolic LU retry failed: {e:?}"))?;
-            Lu::try_new_with_symbolic(sym2, mat)
-                .map_err(|e| format!("sparse numeric LU failed: {e:?}"))
+            let sym2 = SymbolicLu::try_new(sym_csc).map_err(|e| format!("sparse symbolic LU retry failed: {e:?}"))?;
+            Lu::try_new_with_symbolic(sym2, mat).map_err(|e| format!("sparse numeric LU failed: {e:?}"))
         }
     }
 }
@@ -260,10 +242,7 @@ pub(crate) fn lu_solve_multi_cols<T: ComplexField + Copy>(
     let mut buf = Vec::with_capacity(n * ncols);
     for col in cols {
         if col.len() != n {
-            return Err(format!(
-                "sparse LU multi-RHS column length {} != expected {n}",
-                col.len()
-            ));
+            return Err(format!("sparse LU multi-RHS column length {} != expected {n}", col.len()));
         }
         buf.extend_from_slice(col);
     }
@@ -381,15 +360,11 @@ pub struct DensityMmaOutcome {
 
 #[inline]
 fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(u, v)| (u - v).abs())
-        .fold(0.0_f64, f64::max)
+    a.iter().zip(b).map(|(u, v)| (u - v).abs()).fold(0.0_f64, f64::max)
 }
 
 /// Runs a filtered continuum density-field MMA / GCMMA optimization loop with optional Heaviside
 /// $\beta$-continuation, stage resets, feasible backtracking, cancellation, and progress reporting.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_density_mma<F, R, C>(
     cfg: &DensityMmaConfig,
     filter: &DensityFilter,
@@ -410,10 +385,7 @@ where
     }
     let n_design = filter.n_elems();
     if x0.len() != n_design {
-        return Err(format!(
-            "initial density length {} != filter element count {n_design}",
-            x0.len()
-        ));
+        return Err(format!("initial density length {} != filter element count {n_design}", x0.len()));
     }
 
     let mut x: Vec<f64> = x0.iter().map(|v| v.clamp(0.0, 1.0)).collect();
@@ -424,16 +396,8 @@ where
 
     let mut history = Vec::with_capacity(cfg.max_iter);
     let mut converged = false;
-    let mut last_x_tilde = if cfg.post_step_eval {
-        filter.forward(&x)
-    } else {
-        Vec::new()
-    };
-    let mut last_rho_bar = if cfg.post_step_eval {
-        x.clone()
-    } else {
-        Vec::new()
-    };
+    let mut last_x_tilde = if cfg.post_step_eval { filter.forward(&x) } else { Vec::new() };
+    let mut last_rho_bar = if cfg.post_step_eval { x.clone() } else { Vec::new() };
     let mut best_feas: Option<(f64, Vec<f64>, Vec<f64>, Vec<f64>)> = None;
     let mut best_infeas: Option<(f64, f64, Vec<f64>, Vec<f64>, Vec<f64>)> = None;
 
@@ -445,8 +409,7 @@ where
             cb(iter as f64 / cfg.max_iter as f64, label);
         }
 
-        let beta_jump = cfg.reset_on_beta_jump
-            && cfg.beta_schedule.is_some_and(|bs| bs.is_update_iter(iter));
+        let beta_jump = cfg.reset_on_beta_jump && cfg.beta_schedule.is_some_and(|bs| bs.is_update_iter(iter));
         let ext_reset = stage_reset(iter);
         if beta_jump || ext_reset {
             mma.reset_asymptotes();
@@ -472,19 +435,14 @@ where
         let pullback = |grad_rb: &[f64]| -> Vec<f64> {
             match &drho_dtilde {
                 Some(drb) => {
-                    let grad_tilde: Vec<f64> =
-                        grad_rb.iter().zip(drb).map(|(g, d)| g * d).collect();
+                    let grad_tilde: Vec<f64> = grad_rb.iter().zip(drb).map(|(g, d)| g * d).collect();
                     filter.backward(&grad_tilde)
                 }
                 None => filter.backward(grad_rb),
             }
         };
         let grad_x = pullback(&ev.grad_rho_bar);
-        let g_grads: Vec<Vec<f64>> = ev
-            .constraint_grads_rho_bar
-            .iter()
-            .map(|dg| pullback(dg))
-            .collect();
+        let g_grads: Vec<Vec<f64>> = ev.constraint_grads_rho_bar.iter().map(|dg| pullback(dg)).collect();
 
         if !cfg.post_step_eval {
             history.push(ev.record_obj);
@@ -493,11 +451,7 @@ where
 
             let x_new = mma.step(&x, ev.mma_obj, &grad_x, &ev.constraints, &g_grads)?;
             let dx_max = max_abs_diff(&x_new, &x);
-            let max_viol = ev
-                .constraints
-                .iter()
-                .copied()
-                .fold(0.0_f64, f64::max);
+            let max_viol = ev.constraints.iter().copied().fold(0.0_f64, f64::max);
             let feas = max_viol <= cfg.feas_tol;
             x = x_new;
 
@@ -514,9 +468,7 @@ where
             continue;
         }
 
-        let eval_candidate = |xc: &[f64],
-                              eval_fn: &mut F|
-         -> Result<(Vec<f64>, Vec<f64>, DensityMmaEval), String> {
+        let eval_candidate = |xc: &[f64], eval_fn: &mut F| -> Result<(Vec<f64>, Vec<f64>, DensityMmaEval), String> {
             let xt = filter.forward(xc);
             let rb = match proj {
                 Some(p) => p.forward(&xt),
@@ -528,29 +480,19 @@ where
 
         let (x_new, obj_new, rec_new, xt_new, rb_new, g_new) = if cfg.conservative_gcmma {
             let mut last_eval: Option<(Vec<f64>, f64, f64, Vec<f64>, Vec<f64>, Vec<f64>)> = None;
-            let xc_out =
-                mma.step_gcmma(&x, ev.mma_obj, &grad_x, &ev.constraints, &g_grads, |xc| {
-                    let (xt, rb, ev_c) = eval_candidate(xc, &mut eval_fn)?;
-                    let o_c = ev_c.mma_obj;
-                    let r_c = ev_c.record_obj;
-                    let gc = ev_c.constraints;
-                    last_eval = Some((xc.to_vec(), o_c, r_c, xt, rb, gc.clone()));
-                    Ok((o_c, gc))
-                })?;
+            let xc_out = mma.step_gcmma(&x, ev.mma_obj, &grad_x, &ev.constraints, &g_grads, |xc| {
+                let (xt, rb, ev_c) = eval_candidate(xc, &mut eval_fn)?;
+                let o_c = ev_c.mma_obj;
+                let r_c = ev_c.record_obj;
+                let gc = ev_c.constraints;
+                last_eval = Some((xc.to_vec(), o_c, r_c, xt, rb, gc.clone()));
+                Ok((o_c, gc))
+            })?;
             match last_eval {
-                Some((xc, o_c, r_c, xt, rb, gc)) if xc == xc_out => {
-                    (xc_out, o_c, r_c, xt, rb, gc)
-                }
+                Some((xc, o_c, r_c, xt, rb, gc)) if xc == xc_out => (xc_out, o_c, r_c, xt, rb, gc),
                 _ => {
                     let (xt, rb, ev_c) = eval_candidate(&xc_out, &mut eval_fn)?;
-                    (
-                        xc_out,
-                        ev_c.mma_obj,
-                        ev_c.record_obj,
-                        xt,
-                        rb,
-                        ev_c.constraints,
-                    )
+                    (xc_out, ev_c.mma_obj, ev_c.record_obj, xt, rb, ev_c.constraints)
                 }
             }
         } else {
@@ -570,15 +512,10 @@ where
             {
                 let mut step = 0.5_f64;
                 for _ in 0..cfg.backtrack_max_halvings {
-                    let x_try: Vec<f64> = x
-                        .iter()
-                        .zip(&xc_out)
-                        .map(|(&a, &b)| (a + step * (b - a)).clamp(0.0, 1.0))
-                        .collect();
+                    let x_try: Vec<f64> =
+                        x.iter().zip(&xc_out).map(|(&a, &b)| (a + step * (b - a)).clamp(0.0, 1.0)).collect();
                     let (xt_try, rb_try, ev_try) = eval_candidate(&x_try, &mut eval_fn)?;
-                    if ev_try.constraints.iter().all(|&v| v <= cfg.feas_tol)
-                        && ev_try.mma_obj < o_c
-                    {
+                    if ev_try.constraints.iter().all(|&v| v <= cfg.feas_tol) && ev_try.mma_obj < o_c {
                         xc_out = x_try;
                         xt = xt_try;
                         rb = rb_try;
@@ -602,16 +539,11 @@ where
             if best_feas.as_ref().is_none_or(|b| obj_new < b.0) {
                 best_feas = Some((obj_new, x_new.clone(), xt_new.clone(), rb_new.clone()));
             }
-        } else if best_infeas.as_ref().is_none_or(|b| {
-            max_viol < b.0 - 1e-6 || ((max_viol - b.0).abs() <= 1e-6 && obj_new < b.1)
-        }) {
-            best_infeas = Some((
-                max_viol,
-                obj_new,
-                x_new.clone(),
-                xt_new.clone(),
-                rb_new.clone(),
-            ));
+        } else if best_infeas
+            .as_ref()
+            .is_none_or(|b| max_viol < b.0 - 1e-6 || ((max_viol - b.0).abs() <= 1e-6 && obj_new < b.1))
+        {
+            best_infeas = Some((max_viol, obj_new, x_new.clone(), xt_new.clone(), rb_new.clone()));
         }
 
         let dx_max = max_abs_diff(&x_new, &x);
@@ -620,13 +552,7 @@ where
         last_x_tilde = xt_new;
         last_rho_bar = rb_new;
 
-        if iter >= cfg.min_iter
-            && can_converge(iter)
-            && !beta_jump
-            && !ext_reset
-            && dx_max <= cfg.tol_change
-            && feas
-        {
+        if iter >= cfg.min_iter && can_converge(iter) && !beta_jump && !ext_reset && dx_max <= cfg.tol_change && feas {
             converged = true;
             break;
         }
@@ -644,14 +570,7 @@ where
         (x, last_x_tilde, last_rho_bar)
     };
     let iterations = history.len();
-    Ok(DensityMmaOutcome {
-        x: best_x,
-        x_tilde: best_xt,
-        rho_bar: best_rb,
-        history,
-        converged,
-        iterations,
-    })
+    Ok(DensityMmaOutcome { x: best_x, x_tilde: best_xt, rho_bar: best_rb, history, converged, iterations })
 }
 
 /// Output of one custom-projection evaluation inside [`run_custom_mma_loop`], where the caller
@@ -673,7 +592,6 @@ pub(crate) struct CustomMmaStep {
 /// Runs a direct MMA loop for custom filter/projection chains (e.g. Langelaar AM overhang or
 /// 3-field eroded/intermediate/dilated robust projections), sharing MMA initialization,
 /// cancellation, progress reporting, and convergence checks.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_custom_mma_loop<F>(
     x0: &[f64],
     max_iter: usize,
@@ -712,13 +630,7 @@ where
         let step = eval_fn(iter, &x)?;
         history.push(step.record_obj);
 
-        let x_new = mma.step(
-            &x,
-            step.mma_obj,
-            &step.grad_x,
-            &step.constraints,
-            &step.constraint_grads_x,
-        )?;
+        let x_new = mma.step(&x, step.mma_obj, &step.grad_x, &step.constraints, &step.constraint_grads_x)?;
         let chg = max_abs_diff(&x_new, &x);
         let max_viol = step.constraints.iter().copied().fold(0.0_f64, f64::max);
         x = x_new;
@@ -775,12 +687,7 @@ mod tests {
 
         let sol = lu_solve_col(&lu, &rhs, false, "non-finite").expect("forward solve");
         for i in 0..3 {
-            assert!(
-                (sol[i] - x_true[i]).abs() < 1e-12,
-                "f64 forward mismatch at {i}: {} vs {}",
-                sol[i],
-                x_true[i]
-            );
+            assert!((sol[i] - x_true[i]).abs() < 1e-12, "f64 forward mismatch at {i}: {} vs {}", sol[i], x_true[i]);
         }
 
         let sol_t = lu_solve_col(&lu, &rhs_t, true, "non-finite").expect("transpose solve");
@@ -796,8 +703,7 @@ mod tests {
         // Multi-RHS solve reusing cached symbolic pattern
         let lu2 = cache.factor_triplets(3, 1, &trips).expect("cached f64 LU");
         let rhs2 = [rhs[0] * 2.0, rhs[1] * 2.0, rhs[2] * 2.0];
-        let multi = lu_solve_multi_cols(&lu2, &[&rhs, &rhs2], false, "non-finite")
-            .expect("multi-RHS solve");
+        let multi = lu_solve_multi_cols(&lu2, &[&rhs, &rhs2], false, "non-finite").expect("multi-RHS solve");
         assert_eq!(multi.len(), 2);
         for i in 0..3 {
             assert!((multi[0][i] - x_true[i]).abs() < 1e-12);
@@ -825,21 +731,13 @@ mod tests {
             Triplet::new(2, 2, a22),
         ];
 
-        let u_true = [
-            C64::new(1.0, -0.5),
-            C64::new(-0.25, 2.0),
-            C64::new(0.75, 0.5),
-        ];
+        let u_true = [C64::new(1.0, -0.5), C64::new(-0.25, 2.0), C64::new(0.75, 0.5)];
         let rhs = [
             a00 * u_true[0] + a01 * u_true[1],
             a10 * u_true[0] + a11 * u_true[1] + a12 * u_true[2],
             a21 * u_true[1] + a22 * u_true[2],
         ];
-        let lam_true = [
-            C64::new(0.5, 1.25),
-            C64::new(-1.0, -0.5),
-            C64::new(2.0, -1.5),
-        ];
+        let lam_true = [C64::new(0.5, 1.25), C64::new(-1.0, -0.5), C64::new(2.0, -1.5)];
         // Unconjugated transpose A^T * lam_true:
         let rhs_t = [
             a00 * lam_true[0] + a10 * lam_true[1],
@@ -851,16 +749,10 @@ mod tests {
         let lu = cache.factor_triplets(3, 7, &trips).expect("C64 LU");
         let u = lu_solve_col(&lu, &rhs, false, "non-finite complex").expect("C64 forward");
         for i in 0..3 {
-            assert!(
-                (u[i] - u_true[i]).norm() < 1e-12,
-                "C64 forward mismatch at {i}: {} vs {}",
-                u[i],
-                u_true[i]
-            );
+            assert!((u[i] - u_true[i]).norm() < 1e-12, "C64 forward mismatch at {i}: {} vs {}", u[i], u_true[i]);
         }
 
-        let lam_cols = lu_solve_multi_cols(&lu, &[&rhs_t], true, "non-finite complex")
-            .expect("C64 transpose");
+        let lam_cols = lu_solve_multi_cols(&lu, &[&rhs_t], true, "non-finite complex").expect("C64 transpose");
         for i in 0..3 {
             assert!(
                 (lam_cols[0][i] - lam_true[i]).norm() < 1e-12,
@@ -871,13 +763,9 @@ mod tests {
         }
 
         // Also verify factor_lu_with_symbolic round-trip on CSC parts
-        let csc = SparseColMat::<usize, C64>::try_new_from_triplets(3, 3, &trips)
-            .expect("CSC assembly");
-        let sym_lu = cache
-            .get_or_build_symbolic(3, 7, csc.symbolic())
-            .expect("symbolic LU");
-        let lu_sym = factor_lu_with_symbolic(csc.symbolic(), csc.val(), &sym_lu)
-            .expect("factor_lu_with_symbolic");
+        let csc = SparseColMat::<usize, C64>::try_new_from_triplets(3, 3, &trips).expect("CSC assembly");
+        let sym_lu = cache.get_or_build_symbolic(3, 7, csc.symbolic()).expect("symbolic LU");
+        let lu_sym = factor_lu_with_symbolic(csc.symbolic(), csc.val(), &sym_lu).expect("factor_lu_with_symbolic");
         let u2 = lu_solve_col(&lu_sym, &rhs, false, "non-finite").expect("re-factored solve");
         for i in 0..3 {
             assert!((u2[i] - u_true[i]).norm() < 1e-12);
@@ -887,12 +775,7 @@ mod tests {
     #[test]
     fn count_inverted_tets_handles_tet4_tri3_and_hex8() {
         let tri_mesh = Mesh {
-            nodes: vec![
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [1.0, 1.0, 0.0],
-            ],
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
             elems: vec![vec![0, 1, 2], vec![1, 3, 2]],
             shape: ElemShape::Tri3,
             ..Mesh::default()
@@ -917,12 +800,7 @@ mod tests {
         assert_eq!(count_inverted_tets(&hex_mesh), 0);
 
         let tet_mesh = Mesh {
-            nodes: vec![
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-            ],
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             elems: vec![
                 vec![0, 1, 2, 3], // +1/6 (valid)
                 vec![0, 2, 1, 3], // -1/6 (inverted)
@@ -973,24 +851,12 @@ mod tests {
             |_| false,
             |_| true,
             |_it, rho, need_grad| {
-                let obj = 0.5
-                    * rho
-                        .iter()
-                        .zip(&target)
-                        .map(|(&r, &t)| (r - t) * (r - t))
-                        .sum::<f64>();
+                let obj = 0.5 * rho.iter().zip(&target).map(|(&r, &t)| (r - t) * (r - t)).sum::<f64>();
                 let vf = rho.iter().sum::<f64>() * inv_n;
                 let g = vec![vf - v_max];
-                let grad_rho_bar = if need_grad {
-                    rho.iter().zip(&target).map(|(&r, &t)| r - t).collect()
-                } else {
-                    Vec::new()
-                };
-                let constraint_grads_rho_bar = if need_grad {
-                    vec![vec![inv_n; n]]
-                } else {
-                    Vec::new()
-                };
+                let grad_rho_bar =
+                    if need_grad { rho.iter().zip(&target).map(|(&r, &t)| r - t).collect() } else { Vec::new() };
+                let constraint_grads_rho_bar = if need_grad { vec![vec![inv_n; n]] } else { Vec::new() };
                 Ok(DensityMmaEval {
                     mma_obj: obj,
                     record_obj: obj,
@@ -1005,18 +871,10 @@ mod tests {
         assert!(out.history.len() >= 2);
         // Monotone descent under conservative GCMMA from feasible x0
         for w in out.history.windows(2) {
-            assert!(
-                w[1] <= w[0] + 1e-7,
-                "GCMMA history increased: {} -> {}",
-                w[0],
-                w[1]
-            );
+            assert!(w[1] <= w[0] + 1e-7, "GCMMA history increased: {} -> {}", w[0], w[1]);
         }
         let vf_final = out.rho_bar.iter().sum::<f64>() * inv_n;
-        assert!(
-            vf_final <= v_max + 1e-3,
-            "volume constraint violated: {vf_final} > {v_max}"
-        );
+        assert!(vf_final <= v_max + 1e-3, "volume constraint violated: {vf_final} > {v_max}");
         for i in 0..n {
             assert!(
                 (out.rho_bar[i] - x_star[i]).abs() < 2e-2,
@@ -1039,13 +897,8 @@ mod tests {
         let cone = ConeFilter::new(&centroids, &vols, 1.5).expect("2D cone filter");
         let filter2 = DensityFilter::Cone(cone);
         cfg = DensityMmaConfig::direct(30, 1, 0.2);
-        cfg.beta_schedule = Some(BetaSchedule {
-            beta_init: 1.0,
-            beta_max: 4.0,
-            factor: 2.0,
-            step_iters: 10,
-            start_iter: 10,
-        });
+        cfg.beta_schedule =
+            Some(BetaSchedule { beta_init: 1.0, beta_max: 4.0, factor: 2.0, step_iters: 10, start_iter: 10 });
         let inv_n2 = 1.0 / n2 as f64;
         // Linear reward favoring left columns (lower ix) subject to volume <= 0.5
         let weights: Vec<f64> = (0..n2).map(|k| -1.0 / (1.0 + (k / ny) as f64)).collect();
@@ -1063,17 +916,9 @@ mod tests {
                 Ok(DensityMmaEval {
                     mma_obj: obj,
                     record_obj: obj,
-                    grad_rho_bar: if need_grad {
-                        weights.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    grad_rho_bar: if need_grad { weights.clone() } else { Vec::new() },
                     constraints: vec![vf - 0.5],
-                    constraint_grads_rho_bar: if need_grad {
-                        vec![vec![inv_n2; n2]]
-                    } else {
-                        Vec::new()
-                    },
+                    constraint_grads_rho_bar: if need_grad { vec![vec![inv_n2; n2]] } else { Vec::new() },
                 })
             },
         )

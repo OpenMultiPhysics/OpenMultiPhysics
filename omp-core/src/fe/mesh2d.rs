@@ -25,7 +25,12 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         }
         let (v, t) = super::io::read_surface(path)?;
         let nodes: Vec<V3> = v.into_iter().map(|x| add(scale(x, *sc), *offset)).collect();
-        let mut m = Mesh { nodes, elems: t.into_iter().map(|t| t.to_vec()).collect(), shape: ElemShape::Tri3, ..Default::default() };
+        let mut m = Mesh {
+            nodes,
+            elems: t.into_iter().map(|t| t.to_vec()).collect(),
+            shape: ElemShape::Tri3,
+            ..Default::default()
+        };
         subdivide(&mut m, p.size);
         if quad {
             m = tri_to_quad(&m);
@@ -243,7 +248,10 @@ fn tri_mesh(region: &Region, p: &MeshParams) -> Result<(Vec<V2>, Vec<[u32; 3]>),
                     continue;
                 }
                 let t = tm.t[idt as usize];
-                let c = [(tm.v[t[0] as usize][0] + tm.v[t[1] as usize][0] + tm.v[t[2] as usize][0]) / 3.0, (tm.v[t[0] as usize][1] + tm.v[t[1] as usize][1] + tm.v[t[2] as usize][1]) / 3.0];
+                let c = [
+                    (tm.v[t[0] as usize][0] + tm.v[t[1] as usize][0] + tm.v[t[2] as usize][0]) / 3.0,
+                    (tm.v[t[0] as usize][1] + tm.v[t[1] as usize][1] + tm.v[t[2] as usize][1]) / 3.0,
+                ];
                 let e = tm.longest(idt);
                 let l = d2(tm.v[e.0 as usize], tm.v[e.1 as usize]);
                 let sd = region.sdf(c);
@@ -368,7 +376,9 @@ fn stuff(verts: &mut Vec<V2>, tris: &[[u32; 3]], phi: &mut Vec<f64>, region: &Re
     };
     let mut order: Vec<u32> = nb.keys().copied().collect();
     order.sort_unstable();
-    order.sort_by(|a, b| phi[*a as usize].abs().partial_cmp(&phi[*b as usize].abs()).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|a, b| {
+        phi[*a as usize].abs().partial_cmp(&phi[*b as usize].abs()).unwrap_or(std::cmp::Ordering::Equal)
+    });
     for v in order {
         let f = phi[v as usize];
         if f == 0.0 {
@@ -514,7 +524,10 @@ pub(crate) fn bpatches(region: &Region, x: V2, h: f64) -> Vec<u16> {
     let n: Vec<V2> = all.iter().map(|k| region.patch_normal(*k as usize, x, 1e-7 * h)).collect();
     let real: Vec<u16> = (0..all.len())
         .filter(|&i| {
-            let others: Vec<u16> = (0..all.len()).filter(|&j| j != i && (n[i][0] * n[j][0] + n[i][1] * n[j][1]).abs() < 0.999).map(|j| all[j]).collect();
+            let others: Vec<u16> = (0..all.len())
+                .filter(|&j| j != i && (n[i][0] * n[j][0] + n[i][1] * n[j][1]).abs() < 0.999)
+                .map(|j| all[j])
+                .collect();
             genuine(region, all[i], x, &others, h)
         })
         .map(|i| all[i])
@@ -550,7 +563,15 @@ fn corners(verts: &mut Vec<V2>, tris: &mut Vec<[u32; 3]>, region: &Region) {
                 }
             }
         }
-        let star_q = |verts: &[V2], tris: &[[u32; 3]], v: u32| vt[&v].iter().map(|ti| { let t = tris[*ti]; tri_quality(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) }).fold(f64::INFINITY, f64::min);
+        let star_q = |verts: &[V2], tris: &[[u32; 3]], v: u32| {
+            vt[&v]
+                .iter()
+                .map(|ti| {
+                    let t = tris[*ti];
+                    tri_quality(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
         let mut changed = 0;
         let mut touched = vec![false; tris.len()];
         for ((a, b), ti) in be {
@@ -559,7 +580,10 @@ fn corners(verts: &mut Vec<V2>, tris: &mut Vec<[u32; 3]>, region: &Region) {
                 continue;
             }
             // the corner between the two pieces nearest to the edge
-            let mid = [(verts[a as usize][0] + verts[b as usize][0]) * 0.5, (verts[a as usize][1] + verts[b as usize][1]) * 0.5];
+            let mid = [
+                (verts[a as usize][0] + verts[b as usize][0]) * 0.5,
+                (verts[a as usize][1] + verts[b as usize][1]) * 0.5,
+            ];
             let l = d2(verts[a as usize], verts[b as usize]);
             let mut best: Option<(f64, V2)> = None;
             for ka in &pa {
@@ -641,11 +665,22 @@ fn smooth(verts: &mut [V2], tris: &[[u32; 3]], region: &Region) {
         l.sort_unstable();
         l.dedup();
     }
-    let hl = |verts: &[V2], v: u32| nb[&v].iter().map(|w| d2(verts[*w as usize], verts[v as usize])).sum::<f64>() / nb[&v].len() as f64;
-    let on: HashMap<u32, Vec<u16>> = bnb.keys().map(|v| (*v, bpatches(region, verts[*v as usize], hl(verts, *v)))).collect();
+    let hl = |verts: &[V2], v: u32| {
+        nb[&v].iter().map(|w| d2(verts[*w as usize], verts[v as usize])).sum::<f64>() / nb[&v].len() as f64
+    };
+    let on: HashMap<u32, Vec<u16>> =
+        bnb.keys().map(|v| (*v, bpatches(region, verts[*v as usize], hl(verts, *v)))).collect();
     let mut ids: Vec<u32> = nb.keys().copied().collect();
     ids.sort_unstable();
-    let star_q = |verts: &[V2], v: u32| vt[&v].iter().map(|ti| { let t = tris[*ti]; tri_quality(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) }).fold(f64::INFINITY, f64::min);
+    let star_q = |verts: &[V2], v: u32| {
+        vt[&v]
+            .iter()
+            .map(|ti| {
+                let t = tris[*ti];
+                tri_quality(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize])
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
     for _sweep in 0..4 {
         for &v in &ids {
             let x0 = verts[v as usize];
@@ -657,7 +692,10 @@ fn smooth(verts: &mut [V2], tris: &[[u32; 3]], region: &Region) {
                 if same.len() < 2 {
                     continue;
                 }
-                let c = [(verts[same[0] as usize][0] + verts[same[1] as usize][0]) * 0.5, (verts[same[0] as usize][1] + verts[same[1] as usize][1]) * 0.5];
+                let c = [
+                    (verts[same[0] as usize][0] + verts[same[1] as usize][0]) * 0.5,
+                    (verts[same[0] as usize][1] + verts[same[1] as usize][1]) * 0.5,
+                ];
                 let h = hl(verts, v);
                 let Some(x) = region.project_patches(pv, c, h) else { continue };
                 if region.sdf(x).abs() > 1e-6 * h || d2(x, x0) > 0.5 * h || bpatches(region, x, h).len() != 1 {
@@ -666,7 +704,9 @@ fn smooth(verts: &mut [V2], tris: &[[u32; 3]], region: &Region) {
                 x
             } else {
                 let n = nb[&v].len() as f64;
-                nb[&v].iter().fold([0.0, 0.0], |a, w| [a[0] + verts[*w as usize][0] / n, a[1] + verts[*w as usize][1] / n])
+                nb[&v]
+                    .iter()
+                    .fold([0.0, 0.0], |a, w| [a[0] + verts[*w as usize][0] / n, a[1] + verts[*w as usize][1] / n])
             };
             let q0 = star_q(verts, v);
             verts[v as usize] = target;
@@ -692,7 +732,11 @@ fn tri_to_quad_uv(v: &[V2], tris: &[[u32; 3]], on_outline: &dyn Fn(V2, V2) -> Op
         }
     }
     let p = |i: u32| v[i as usize];
-    let longest = |t: &[u32; 3]| -> usize { (0..3).max_by(|&a, &b| d2(p(t[a]), p(t[(a + 1) % 3])).partial_cmp(&d2(p(t[b]), p(t[(b + 1) % 3]))).unwrap()).unwrap() };
+    let longest = |t: &[u32; 3]| -> usize {
+        (0..3)
+            .max_by(|&a, &b| d2(p(t[a]), p(t[(a + 1) % 3])).partial_cmp(&d2(p(t[b]), p(t[(b + 1) % 3]))).unwrap())
+            .unwrap()
+    };
     // angles of a convex quad within [45°, 135°]
     let good = |q: &[u32; 4]| -> bool {
         (0..4).all(|k| {
@@ -745,11 +789,16 @@ fn tri_to_quad_uv(v: &[V2], tris: &[[u32; 3]], on_outline: &dyn Fn(V2, V2) -> Op
                 let (pa, pb) = (nodes[a as usize], nodes[b as usize]);
                 // new nodes on boundary edges lie on the outline
                 let boundary = et.get(&ek(a, b)).is_some_and(|l| l.len() == 1);
-                nodes.push(if boundary { on_outline(pa, pb) } else { None }.unwrap_or([(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5]));
+                nodes.push(
+                    if boundary { on_outline(pa, pb) } else { None }
+                        .unwrap_or([(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5]),
+                );
                 (nodes.len() - 1) as u32
             });
         }
-        let c = poly.iter().fold([0.0, 0.0], |s, x| [s[0] + v[*x as usize][0] / n as f64, s[1] + v[*x as usize][1] / n as f64]);
+        let c = poly
+            .iter()
+            .fold([0.0, 0.0], |s, x| [s[0] + v[*x as usize][0] / n as f64, s[1] + v[*x as usize][1] / n as f64]);
         nodes.push(c);
         let g = (nodes.len() - 1) as u32;
         for k in 0..n {
@@ -785,7 +834,14 @@ fn tri_to_quad(m: &Mesh) -> Mesh {
 /// Uniform 1→4 subdivision of a triangle surface until edges are shorter than `h`.
 fn subdivide(m: &mut Mesh, h: f64) {
     for _ in 0..6 {
-        let maxe = m.elems.iter().map(|t| dist(m.nodes[t[0] as usize], m.nodes[t[1] as usize]).max(dist(m.nodes[t[1] as usize], m.nodes[t[2] as usize]))).fold(0.0, f64::max);
+        let maxe = m
+            .elems
+            .iter()
+            .map(|t| {
+                dist(m.nodes[t[0] as usize], m.nodes[t[1] as usize])
+                    .max(dist(m.nodes[t[1] as usize], m.nodes[t[2] as usize]))
+            })
+            .fold(0.0, f64::max);
         if maxe <= h * 1.01 || m.elems.len() > 200_000 {
             break;
         }
@@ -828,7 +884,13 @@ pub(crate) fn edge_root_union_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, v
     ([v_in[0] + (v_out[0] - v_in[0]) * t, v_in[1] + (v_out[1] - v_in[1]) * t], t)
 }
 
-pub(crate) fn edge_root_fn_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, lu: usize, lv: usize, a: V2, b: V2) -> (V2, f64) {
+pub(crate) fn edge_root_fn_2d<S: SdfEval<V2>>(
+    dom: &MultiDomain<'_, S, V2>,
+    lu: usize,
+    lv: usize,
+    a: V2,
+    b: V2,
+) -> (V2, f64) {
     if lu == dom.m {
         let (pt, t) = edge_root_union_2d(dom, b, a);
         return (pt, 1.0 - t);
@@ -884,7 +946,14 @@ fn bary_2d(pa: V2, pb: V2, pe: V2, pt: V2) -> [f64; 3] {
     [l0, l1, 1.0 - l0 - l1]
 }
 
-fn triple_point_with_ext_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, a: usize, b: usize, pa: V2, pb: V2, pe: V2) -> V2 {
+fn triple_point_with_ext_2d<S: SdfEval<V2>>(
+    dom: &MultiDomain<'_, S, V2>,
+    a: usize,
+    b: usize,
+    pa: V2,
+    pb: V2,
+    pe: V2,
+) -> V2 {
     let (c_ae, _) = edge_root_union_2d(dom, pa, pe);
     let (c_be, _) = edge_root_union_2d(dom, pb, pe);
     let eps = 1e-4;
@@ -903,7 +972,8 @@ fn triple_point_with_ext_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, a: usi
     let q = [c_ae[0] + (c_be[0] - c_ae[0]) * u, c_ae[1] + (c_be[1] - c_ae[1]) * u];
     let mut lam = bary_2d(pa, pb, pe, q);
     let sum01 = (lam[0] + lam[1]).max(1e-12);
-    let dir_base = [(lam[0] / sum01) * pa[0] + (lam[1] / sum01) * pb[0], (lam[0] / sum01) * pa[1] + (lam[1] / sum01) * pb[1]];
+    let dir_base =
+        [(lam[0] / sum01) * pa[0] + (lam[1] / sum01) * pb[0], (lam[0] / sum01) * pa[1] + (lam[1] / sum01) * pb[1]];
     if dom.union_sdf(dir_base) <= 0.0 && dom.union_sdf(pe) > 0.0 {
         let (pt, _) = edge_root_union_2d(dom, dir_base, pe);
         lam = bary_2d(pa, pb, pe, pt);
@@ -915,10 +985,7 @@ fn triple_point_with_ext_2d<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, a: usi
     for l in &mut lam {
         *l /= s;
     }
-    [
-        lam[0] * pa[0] + lam[1] * pb[0] + lam[2] * pe[0],
-        lam[0] * pa[1] + lam[1] * pb[1] + lam[2] * pe[1],
-    ]
+    [lam[0] * pa[0] + lam[1] * pb[0] + lam[2] * pe[0], lam[0] * pa[1] + lam[1] * pb[1] + lam[2] * pe[1]]
 }
 
 pub(crate) fn triple_point_2d_tri<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, vs: [usize; 3], pts: [V2; 3]) -> V2 {
@@ -929,11 +996,7 @@ pub(crate) fn triple_point_2d_tri<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, 
     }
     let (a, b, c) = (vs[0], vs[1], vs[2]);
     let (p0, p1, p2) = (pts[0], pts[1], pts[2]);
-    let ps = [
-        dom.psi_subset([a, b, c], p0),
-        dom.psi_subset([a, b, c], p1),
-        dom.psi_subset([a, b, c], p2),
-    ];
+    let ps = [dom.psi_subset([a, b, c], p0), dom.psi_subset([a, b, c], p1), dom.psi_subset([a, b, c], p2)];
     let m = [
         [ps[0][0] - ps[0][1], ps[1][0] - ps[1][1], ps[2][0] - ps[2][1]],
         [ps[0][0] - ps[0][2], ps[1][0] - ps[1][2], ps[2][0] - ps[2][2]],
@@ -953,10 +1016,7 @@ pub(crate) fn triple_point_2d_tri<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, 
     let h = d2(p0, p1).max(d2(p0, p2)).max(1e-12);
     let d1 = [p1[0] - p0[0], p1[1] - p0[1]];
     let d2v = [p2[0] - p0[0], p2[1] - p0[1]];
-    let mut x = [
-        lam[0] * p0[0] + lam[1] * p1[0] + lam[2] * p2[0],
-        lam[0] * p0[1] + lam[1] * p1[1] + lam[2] * p2[1],
-    ];
+    let mut x = [lam[0] * p0[0] + lam[1] * p1[0] + lam[2] * p2[0], lam[0] * p0[1] + lam[1] * p1[1] + lam[2] * p2[1]];
     let px0 = dom.psi_subset([a, b, c], x);
     let mut f0 = px0[0] - px0[1];
     let mut f1 = px0[0] - px0[2];
@@ -982,16 +1042,9 @@ pub(crate) fn triple_point_2d_tri<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, 
         let dl2 = (-j00 * f1 + j10 * f0) / det;
         let mut accepted = false;
         for alpha in [1.0, 0.5, 0.25, 0.125] {
-            let nl = [
-                lam[0] - alpha * (dl1 + dl2),
-                lam[1] + alpha * dl1,
-                lam[2] + alpha * dl2,
-            ];
+            let nl = [lam[0] - alpha * (dl1 + dl2), lam[1] + alpha * dl1, lam[2] + alpha * dl2];
             if nl[0] >= 0.01 && nl[1] >= 0.01 && nl[2] >= 0.01 {
-                let nx = [
-                    nl[0] * p0[0] + nl[1] * p1[0] + nl[2] * p2[0],
-                    nl[0] * p0[1] + nl[1] * p1[1] + nl[2] * p2[1],
-                ];
+                let nx = [nl[0] * p0[0] + nl[1] * p1[0] + nl[2] * p2[0], nl[0] * p0[1] + nl[1] * p1[1] + nl[2] * p2[1]];
                 let npx = dom.psi_subset([a, b, c], nx);
                 let nf0 = npx[0] - npx[1];
                 let nf1 = npx[0] - npx[2];
@@ -1018,10 +1071,7 @@ pub(crate) fn triple_point_2d_tri<S: SdfEval<V2>>(dom: &MultiDomain<'_, S, V2>, 
     for l in &mut lam {
         *l /= s;
     }
-    [
-        lam[0] * p0[0] + lam[1] * p1[0] + lam[2] * p2[0],
-        lam[0] * p0[1] + lam[1] * p1[1] + lam[2] * p2[1],
-    ]
+    [lam[0] * p0[0] + lam[1] * p1[0] + lam[2] * p2[0], lam[0] * p0[1] + lam[1] * p1[1] + lam[2] * p2[1]]
 }
 
 fn collapse_short_edges_multiregion_2d<S: SdfEval<V2>>(
@@ -1141,11 +1191,7 @@ pub(crate) fn collapse_short_edges_multiregion_2d_with_pins<S: SdfEval<V2>>(
             if busy[a as usize] || busy[b as usize] {
                 continue;
             }
-            let shared: Vec<u32> = nb[a as usize]
-                .iter()
-                .copied()
-                .filter(|k| nb[b as usize].contains(k))
-                .collect();
+            let shared: Vec<u32> = nb[a as usize].iter().copied().filter(|k| nb[b as usize].contains(k)).collect();
             let mut opp: Vec<u32> = vt[a as usize]
                 .iter()
                 .filter(|&&ti| tris[ti].contains(&b))
@@ -1284,7 +1330,10 @@ fn corners_multiregion_2d(
                 continue;
             }
             // Also require a and b not shared across multiple internal regions (preserve triple junctions)
-            let mid = [(verts[a as usize][0] + verts[b as usize][0]) * 0.5, (verts[a as usize][1] + verts[b as usize][1]) * 0.5];
+            let mid = [
+                (verts[a as usize][0] + verts[b as usize][0]) * 0.5,
+                (verts[a as usize][1] + verts[b as usize][1]) * 0.5,
+            ];
             let l = d2(verts[a as usize], verts[b as usize]);
             let mut best: Option<(f64, V2)> = None;
             for &ka in pa {
@@ -1346,7 +1395,12 @@ fn corners_multiregion_2d(
     }
 }
 
-fn smooth_multiregion_2d<S: SdfEval<V2>>(verts: &mut [V2], tris: &[[u32; 3]], regs: &[usize], dom: &MultiDomain<'_, S, V2>) {
+fn smooth_multiregion_2d<S: SdfEval<V2>>(
+    verts: &mut [V2],
+    tris: &[[u32; 3]],
+    regs: &[usize],
+    dom: &MultiDomain<'_, S, V2>,
+) {
     smooth_multiregion_2d_with_pins(verts, tris, regs, dom, &[]);
 }
 
@@ -1407,7 +1461,8 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
         }
     }
     let hl = |verts: &[V2], v: u32| {
-        nb[v as usize].iter().map(|w| d2(verts[*w as usize], verts[v as usize])).sum::<f64>() / nb[v as usize].len() as f64
+        nb[v as usize].iter().map(|w| d2(verts[*w as usize], verts[v as usize])).sum::<f64>()
+            / nb[v as usize].len() as f64
     };
     let ids: Vec<u32> = (0..nv as u32).filter(|&v| !nb[v as usize].is_empty()).collect();
     let star_q = |verts: &[V2], v: u32| {
@@ -1429,7 +1484,9 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
             let x0 = verts[vu];
             let target = if rv.len() == 1 {
                 let n = nb[vu].len() as f64;
-                nb[vu].iter().fold([0.0, 0.0], |acc, w| [acc[0] + verts[*w as usize][0] / n, acc[1] + verts[*w as usize][1] / n])
+                nb[vu]
+                    .iter()
+                    .fold([0.0, 0.0], |acc, w| [acc[0] + verts[*w as usize][0] / n, acc[1] + verts[*w as usize][1] / n])
             } else if rv.len() == 2 {
                 let (ra, rb) = (rv[0], rv[1]);
                 let Some(chain) = bnb[vu].iter().find(|x| x.0 == (ra, rb)).map(|x| x.1.as_slice()) else { continue };
@@ -1460,8 +1517,12 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
                     if f.abs() < 1e-10 * h {
                         break;
                     }
-                    let gx = (dom.interface_fn(ra, rb, [x[0] + eps, x[1]]) - dom.interface_fn(ra, rb, [x[0] - eps, x[1]])) / (2.0 * eps);
-                    let gy = (dom.interface_fn(ra, rb, [x[0], x[1] + eps]) - dom.interface_fn(ra, rb, [x[0], x[1] - eps])) / (2.0 * eps);
+                    let gx = (dom.interface_fn(ra, rb, [x[0] + eps, x[1]])
+                        - dom.interface_fn(ra, rb, [x[0] - eps, x[1]]))
+                        / (2.0 * eps);
+                    let gy = (dom.interface_fn(ra, rb, [x[0], x[1] + eps])
+                        - dom.interface_fn(ra, rb, [x[0], x[1] - eps]))
+                        / (2.0 * eps);
                     let gg = gx * gx + gy * gy;
                     if gg < 1e-20 {
                         projected = false;
@@ -1516,7 +1577,6 @@ fn tri_to_quad_multiregion_uv<S: SdfEval<V2>>(
     tri_to_quad_multiregion_uv_with(v, tris, regs, dom, None)
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) fn tri_to_quad_multiregion_uv_with<S: SdfEval<V2>>(
     v: &[V2],
     tris: &[[u32; 3]],
@@ -1592,8 +1652,10 @@ pub(crate) fn tri_to_quad_multiregion_uv_with<S: SdfEval<V2>>(
             if f.abs() < 1e-8 * l {
                 break;
             }
-            let gx = (dom.interface_fn(ra, rb, [x[0] + eps, x[1]]) - dom.interface_fn(ra, rb, [x[0] - eps, x[1]])) / (2.0 * eps);
-            let gy = (dom.interface_fn(ra, rb, [x[0], x[1] + eps]) - dom.interface_fn(ra, rb, [x[0], x[1] - eps])) / (2.0 * eps);
+            let gx = (dom.interface_fn(ra, rb, [x[0] + eps, x[1]]) - dom.interface_fn(ra, rb, [x[0] - eps, x[1]]))
+                / (2.0 * eps);
+            let gy = (dom.interface_fn(ra, rb, [x[0], x[1] + eps]) - dom.interface_fn(ra, rb, [x[0], x[1] - eps]))
+                / (2.0 * eps);
             let gg = gx * gx + gy * gy;
             if gg < 1e-20 {
                 break;
@@ -1623,7 +1685,9 @@ pub(crate) fn tri_to_quad_multiregion_uv_with<S: SdfEval<V2>>(
                 (nodes.len() - 1) as u32
             });
         }
-        let c = poly.iter().fold([0.0, 0.0], |acc, &idx| [acc[0] + v[idx as usize][0] / n as f64, acc[1] + v[idx as usize][1] / n as f64]);
+        let c = poly.iter().fold([0.0, 0.0], |acc, &idx| {
+            [acc[0] + v[idx as usize][0] / n as f64, acc[1] + v[idx as usize][1] / n as f64]
+        });
         nodes.push(c);
         let g = (nodes.len() - 1) as u32;
         for k in 0..n {
@@ -1672,12 +1736,7 @@ pub fn mesh_multiregion_2d(
                 (uv, tris.into_iter().map(|t| t.to_vec()).collect(), ElemShape::Tri3)
             }
         };
-        let mut m = Mesh {
-            nodes: uv.iter().map(|q| [q[0], q[1], 0.0]).collect(),
-            elems,
-            shape,
-            ..Default::default()
-        };
+        let mut m = Mesh { nodes: uv.iter().map(|q| [q[0], q[1], 0.0]).collect(), elems, shape, ..Default::default() };
         m.compact();
         m.to_quadratic(p.shape, &|_| None);
         m.elem_region = vec![reg_id; m.elems.len()];
@@ -1844,9 +1903,7 @@ pub fn mesh_multiregion_2d(
             }
         }
         if s1.len() == 2 {
-            let ok = nb[v].iter().all(|&w| {
-                nb[w as usize].iter().all(|&u| s1.contains(&labels[u as usize]))
-            });
+            let ok = nb[v].iter().all(|&w| nb[w as usize].iter().all(|&u| s1.contains(&labels[u as usize])));
             if ok {
                 let (a, b) = (s1[0].min(s1[1]), s1[0].max(s1[1]));
                 pure_pair[v] = Some((a, b));
@@ -1857,9 +1914,7 @@ pub fn mesh_multiregion_2d(
 
     let mut zero_pair: Vec<Option<(usize, usize)>> = vec![None; n_grid_v];
     let mut warp_cuts: HashMap<(u32, u32), V2> = HashMap::new();
-    order.sort_by(|&a, &b| {
-        psi_dist[a as usize].total_cmp(&psi_dist[b as usize]).then(a.cmp(&b))
-    });
+    order.sort_by(|&a, &b| psi_dist[a as usize].total_cmp(&psi_dist[b as usize]).then(a.cmp(&b)));
 
     for v in order {
         let vu = v as usize;
@@ -1875,7 +1930,9 @@ pub fn mesh_multiregion_2d(
                 continue;
             }
             let key = ek(v, w);
-            let c = *warp_cuts.entry(key).or_insert_with(|| edge_root_fn_2d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
+            let c = *warp_cuts
+                .entry(key)
+                .or_insert_with(|| edge_root_fn_2d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
             let frac = d2(c, x0) / d2(verts[wu], x0).max(1e-300);
             if frac < WARP && best.is_none_or(|bn| frac < bn.0) {
                 best = Some((frac, c));
@@ -1947,34 +2004,38 @@ pub fn mesh_multiregion_2d(
     let mut out_tris: Vec<[u32; 3]> = Vec::new();
     let mut out_regs: Vec<usize> = Vec::new();
     let mut rejected = 0usize;
-    let emit = |t: [u32; 3], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
-        if reg >= dom.m {
-            return;
-        }
-        if area(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) <= 0.0 {
-            *rej += 1;
-            return;
-        }
-        out_t.push(t);
-        out_r.push(reg);
-    };
-    let emit_quad = |q: [u32; 4], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
-        let m = *q.iter().min().unwrap();
-        if m == q[0] || m == q[2] {
-            emit([q[0], q[1], q[2]], reg, verts, out_t, out_r, rej);
-            emit([q[0], q[2], q[3]], reg, verts, out_t, out_r, rej);
-        } else {
-            emit([q[1], q[2], q[3]], reg, verts, out_t, out_r, rej);
-            emit([q[1], q[3], q[0]], reg, verts, out_t, out_r, rej);
-        }
-    };
+    let emit =
+        |t: [u32; 3], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
+            if reg >= dom.m {
+                return;
+            }
+            if area(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) <= 0.0 {
+                *rej += 1;
+                return;
+            }
+            out_t.push(t);
+            out_r.push(reg);
+        };
+    let emit_quad =
+        |q: [u32; 4], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
+            let m = *q.iter().min().unwrap();
+            if m == q[0] || m == q[2] {
+                emit([q[0], q[1], q[2]], reg, verts, out_t, out_r, rej);
+                emit([q[0], q[2], q[3]], reg, verts, out_t, out_r, rej);
+            } else {
+                emit([q[1], q[2], q[3]], reg, verts, out_t, out_r, rej);
+                emit([q[1], q[3], q[0]], reg, verts, out_t, out_r, rej);
+            }
+        };
 
     for t in cand {
         let z_vs: Vec<u32> = t.iter().copied().filter(|&k| zero_pair[k as usize].is_some()).collect();
         if !z_vs.is_empty() {
             let (a, b) = zero_pair[z_vs[0] as usize].unwrap();
-            let a_vs: Vec<u32> = t.iter().copied().filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == a).collect();
-            let b_vs: Vec<u32> = t.iter().copied().filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == b).collect();
+            let a_vs: Vec<u32> =
+                t.iter().copied().filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == a).collect();
+            let b_vs: Vec<u32> =
+                t.iter().copied().filter(|&k| zero_pair[k as usize].is_none() && labels[k as usize] == b).collect();
             if a_vs.is_empty() && b_vs.is_empty() {
                 let cen = [
                     (verts[t[0] as usize][0] + verts[t[1] as usize][0] + verts[t[2] as usize][0]) / 3.0,

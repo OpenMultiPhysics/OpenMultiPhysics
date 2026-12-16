@@ -24,11 +24,12 @@ pub mod link;
 pub mod net;
 pub mod wave;
 
-pub use defs::{defs, dynamic_interfaces, int_param, is_hyd, notes};
+pub use defs::{channel_notes, defs, dynamic_interfaces, int_param, is_hyd, notes, specific_help};
 
-use crate::library::{self, Domain};
+use crate::comp_types::Domain;
+use crate::issue::Issue;
+use crate::library;
 use crate::model::{Component, Project, StudyKind, Value};
-use crate::validate::Issue;
 use std::collections::HashMap;
 
 /// Nodes of the liquid wiring: every group of liquid interfaces joined by wires.
@@ -73,7 +74,9 @@ pub fn topology(p: &Project) -> Topo {
     let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
     let mut parent: Vec<usize> = (0..keys.len()).collect();
     for con in &p.connections {
-        if let (Some(&a), Some(&b)) = (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone()))) {
+        if let (Some(&a), Some(&b)) =
+            (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
+        {
             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
             parent[ra] = rb;
         }
@@ -106,7 +109,10 @@ pub fn bool_of(c: &Component, key: &str) -> bool {
     match c.params.get(key) {
         Some(Value::Bool(b)) => *b,
         Some(_) => false,
-        None => matches!(library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()), Some(Value::Bool(true))),
+        None => matches!(
+            library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()),
+            Some(Value::Bool(true))
+        ),
     }
 }
 
@@ -129,7 +135,8 @@ pub fn num_of(c: &Component, key: &str) -> Option<f64> {
 /// Branches of a component as pairs of liquid interfaces (flow from the first to the second interface).
 pub fn branch_ends(c: &Component) -> Vec<(&'static str, &'static str)> {
     match c.kind.as_str() {
-        "hyd_pipe" | "hyd_pump" | "hyd_valve_2way" | "hyd_cold_plate" | "hyd_orifice" | "hyd_check_valve" | "hyd_relief_valve" | "hyd_plunger" => vec![("in", "out")],
+        "hyd_pipe" | "hyd_pump" | "hyd_valve_2way" | "hyd_cold_plate" | "hyd_orifice" | "hyd_check_valve"
+        | "hyd_relief_valve" | "hyd_plunger" => vec![("in", "out")],
         "hyd_valve_3way" => vec![("common", "a"), ("common", "b")],
         "hyd_thermostat" => vec![("common", "rad"), ("common", "byp")],
         "hyd_valve_4way" => vec![("p", "a"), ("b", "t"), ("p", "b"), ("a", "t")],
@@ -149,8 +156,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     if !p.components.iter().any(|c| is_hyd(&c.kind)) {
         return;
     }
-    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
-    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| out.push(Issue { error: false, comp: id, conn: None, msg: m });
+    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: true, comp: id, conn: None, msg: m })
+    };
+    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: false, comp: id, conn: None, msg: m })
+    };
     if !matches!(p.study.kind, StudyKind::Transient | StudyKind::Static) {
         err(out, None, "liquid hydraulic networks run in the Transient and Static studies".into());
     }
@@ -158,7 +169,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         err(out, None, "the model has more than one Hydraulic Settings component".into());
     }
     let topo = topology(p);
-    let wired = |id: u32, interface: &str| p.connections.iter().any(|x| (x.a.comp == id && x.a.interface == interface) || (x.b.comp == id && x.b.interface == interface));
+    let wired = |id: u32, interface: &str| {
+        p.connections
+            .iter()
+            .any(|x| (x.a.comp == id && x.a.interface == interface) || (x.b.comp == id && x.b.interface == interface))
+    };
     // nodes joined through branches: one pressure level (and one liquid) per group
     let mut parent: Vec<usize> = (0..topo.members.len()).collect();
     let mut has_branch = vec![false; topo.members.len()];
@@ -167,7 +182,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         for (a, b) in branch_ends(c) {
             for end in [a, b] {
                 if !wired(c.id, end) {
-                    err(out, Some(c.id), format!("the liquid interface '{end}' is not wired: connect it to the line (a Junction, or another component)"));
+                    err(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "the liquid interface '{end}' is not wired: connect it to the line (a Junction, or another component)"
+                        ),
+                    );
                 }
             }
             if let (Some(na), Some(nb)) = (topo.node(c.id, a), topo.node(c.id, b)) {
@@ -178,7 +199,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 first_branch.entry(na).or_insert(c.id);
                 first_branch.entry(nb).or_insert(c.id);
                 if na == nb {
-                    warn(out, Some(c.id), format!("'{a}' and '{b}' are wired to the same node: the branch is short-circuited"));
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!("'{a}' and '{b}' are wired to the same node: the branch is short-circuited"),
+                    );
                 }
             }
         }
@@ -199,12 +224,22 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             let fixed = c.kind == "hyd_ambient" || bool_of(c, "vented");
             if fixed && let Some(other) = fixed_at.insert(n, c.id) {
                 let name = p.comp(other).map(|o| o.name.clone()).unwrap_or_default();
-                err(out, Some(c.id), format!("two pressure references ('{name}' and this one) are wired to the same node: keep one"));
+                err(
+                    out,
+                    Some(c.id),
+                    format!("two pressure references ('{name}' and this one) are wired to the same node: keep one"),
+                );
             }
         }
         let f = choice_of(c, "fluid");
         match fluids.get(&g) {
-            Some(prev) if *prev != f => err(out, Some(c.id), format!("the line has two different liquids ({prev} and {f}): a line carries one liquid; separate lines meet only in a heat exchanger")),
+            Some(prev) if *prev != f => err(
+                out,
+                Some(c.id),
+                format!(
+                    "the line has two different liquids ({prev} and {f}): a line carries one liquid; separate lines meet only in a heat exchanger"
+                ),
+            ),
             _ => {
                 fluids.insert(g, f);
             }
@@ -218,7 +253,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let g = find(&mut parent, n);
         if refs.get(&g).copied().unwrap_or(0) == 0 && !reported.contains(&g) {
             reported.push(g);
-            err(out, first_branch.get(&n).copied(), "this liquid line has no pressure reference: add a Tank or an Ambient (reservoir) to it".into());
+            err(
+                out,
+                first_branch.get(&n).copied(),
+                "this liquid line has no pressure reference: add a Tank or an Ambient (reservoir) to it".into(),
+            );
         }
     }
     for c in p.components.iter().filter(|c| is_hyd(&c.kind)) {
@@ -264,13 +303,24 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 // user-code correlations: the module has to load, export the entry and serve the pipe (probe over Re)
                 let (d_m, rough_m) = (num_of(c, "d").unwrap_or(0.0) * 1e-3, num_of(c, "rough").unwrap_or(0.0) * 1e-6);
                 if choice_of(c, "corr") == friction::USER_FRICTION {
-                    if let Err(m) = friction::UserFriction::new(&choice_of(c, "friction_module"), &choice_of(c, "friction_params"), if d_m > 0.0 { rough_m / d_m } else { 0.0 }, Default::default()) {
+                    if let Err(m) = friction::UserFriction::new(
+                        &choice_of(c, "friction_module"),
+                        &choice_of(c, "friction_params"),
+                        if d_m > 0.0 { rough_m / d_m } else { 0.0 },
+                        Default::default(),
+                    ) {
                         err(out, Some(c.id), format!("friction factor: {m}"));
                     }
                 }
                 if choice_of(c, "htc_model") == defs::USER_HTC {
                     let l_over_d = if d_m > 0.0 { num_of(c, "len").unwrap_or(0.0) / d_m } else { 0.0 };
-                    if let Err(m) = friction::UserHtc::new(&choice_of(c, "htc_module"), &choice_of(c, "htc_params"), d_m.max(1e-6), l_over_d, Default::default()) {
+                    if let Err(m) = friction::UserHtc::new(
+                        &choice_of(c, "htc_module"),
+                        &choice_of(c, "htc_params"),
+                        d_m.max(1e-6),
+                        l_over_d,
+                        Default::default(),
+                    ) {
                         err(out, Some(c.id), format!("heat transfer coefficient: {m}"));
                     }
                     if !wired(c.id, "heat") && !(1..=defs::MAX_SUB).any(|j| wired(c.id, &format!("heat_{j}"))) {
@@ -290,7 +340,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, Some(c.id), "the rod diameter must be smaller than the bore".into());
                 }
                 if wired(c.id, "rod") && !wired(c.id, "housing") {
-                    warn(out, Some(c.id), "the rod is wired to a body and the housing is open: the reaction force acts on the ground".into());
+                    warn(
+                        out,
+                        Some(c.id),
+                        "the rod is wired to a body and the housing is open: the reaction force acts on the ground"
+                            .into(),
+                    );
                 }
             }
             "hyd_plunger" => {
@@ -311,7 +366,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         ),
                     );
                 }
-                if let (Some(Value::Func(crate::model::FnSpec::Const { v: hs })), Some(hc)) = (c.params.get("h_spill"), num_of(c, "h_close"))
+                if let (Some(Value::Func(crate::model::FnSpec::Const { v: hs })), Some(hc)) =
+                    (c.params.get("h_spill"), num_of(c, "h_close"))
                     && *hs <= hc
                 {
                     warn(out, Some(c.id), "the spill lift is below the port-closing lift: the plunger delivers nothing (zero effective stroke)".into());
@@ -319,7 +375,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "hyd_injector" => {
                 if !wired(c.id, "in") {
-                    err(out, Some(c.id), "the liquid interface 'in' is not wired: connect the injector to its supply line".into());
+                    err(
+                        out,
+                        Some(c.id),
+                        "the liquid interface 'in' is not wired: connect the injector to its supply line".into(),
+                    );
                 }
                 let peer_ids_of_kind = |interface: &str, kind: &str| -> std::collections::HashSet<u32> {
                     p.connections
@@ -365,7 +425,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             "hyd_setup" => {
                 if choice_of(c, "air_model") == defs::AIR_MODELS[2] {
                     if num_of(c, "n_nuc").is_some_and(|v| v <= 0.0) || num_of(c, "r_nuc").is_some_and(|v| v <= 0.0) {
-                        err(out, Some(c.id), "the bubbly mixture needs a positive nuclei density and nucleus radius".into());
+                        err(
+                            out,
+                            Some(c.id),
+                            "the bubbly mixture needs a positive nuclei density and nucleus radius".into(),
+                        );
                     }
                     if p.study.dt > 0.0 && p.study.dt > 1e-3 {
                         warn(out, Some(c.id), "the bubbly mixture resolves the gas release and the bubble dynamics with the hydraulic step: a study step above 1 ms is coarse for it".into());
@@ -396,7 +460,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             })
             .collect();
         if injs.len() > 1 {
-            warn(out, Some(c.id), "piezo actuator 'act' is wired to multiple Injector Nozzles (use one actuator per injector)".into());
+            warn(
+                out,
+                Some(c.id),
+                "piezo actuator 'act' is wired to multiple Injector Nozzles (use one actuator per injector)".into(),
+            );
         }
     }
 }

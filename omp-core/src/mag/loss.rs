@@ -25,12 +25,8 @@ impl CoreLossModel {
     pub fn eval_sinusoidal(&self, freq_hz: f64, b_pk: f64) -> f64 {
         match *self {
             CoreLossModel::None => 0.0,
-            CoreLossModel::Steinmetz { ks, alpha, beta } => {
-                steinmetz_power_density(ks, alpha, beta, freq_hz, b_pk)
-            }
-            CoreLossModel::Bertotti { kh, kc, ke, alpha } => {
-                bertotti_power_density(kh, kc, ke, alpha, freq_hz, b_pk)
-            }
+            CoreLossModel::Steinmetz { ks, alpha, beta } => steinmetz_power_density(ks, alpha, beta, freq_hz, b_pk),
+            CoreLossModel::Bertotti { kh, kc, ke, alpha } => bertotti_power_density(kh, kc, ke, alpha, freq_hz, b_pk),
         }
     }
 
@@ -38,9 +34,7 @@ impl CoreLossModel {
     pub fn eval_waveform(&self, t: &[f64], b: &[f64]) -> f64 {
         match *self {
             CoreLossModel::None => 0.0,
-            CoreLossModel::Steinmetz { ks, alpha, beta } => {
-                igse_waveform_power_density(ks, alpha, beta, t, b)
-            }
+            CoreLossModel::Steinmetz { ks, alpha, beta } => igse_waveform_power_density(ks, alpha, beta, t, b),
             CoreLossModel::Bertotti { kh, kc, ke, alpha } => {
                 let (ph, pc, pe) = bertotti_waveform_power_density(kh, kc, ke, alpha, t, b);
                 ph + pc + pe
@@ -107,27 +101,13 @@ pub fn lamination_kc(sigma: f64, thickness_m: f64) -> f64 {
 
 /// Bertotti 3-term sinusoidal power loss density [W/m³]:
 /// $$p_{\text{fe}} = k_h f B_{\text{pk}}^\alpha + k_c (f B_{\text{pk}})^2 + k_e (f B_{\text{pk}})^{1.5}.$$
-pub fn bertotti_power_density(
-    kh: f64,
-    kc: f64,
-    ke: f64,
-    alpha: f64,
-    freq_hz: f64,
-    b_pk: f64,
-) -> f64 {
+pub fn bertotti_power_density(kh: f64, kc: f64, ke: f64, alpha: f64, freq_hz: f64, b_pk: f64) -> f64 {
     let (ph, pc, pe) = bertotti_separated(kh, kc, ke, alpha, freq_hz, b_pk);
     ph + pc + pe
 }
 
 /// Separated Bertotti components `(p_hyst, p_eddy, p_excess)` [W/m³].
-pub fn bertotti_separated(
-    kh: f64,
-    kc: f64,
-    ke: f64,
-    alpha: f64,
-    freq_hz: f64,
-    b_pk: f64,
-) -> (f64, f64, f64) {
+pub fn bertotti_separated(kh: f64, kc: f64, ke: f64, alpha: f64, freq_hz: f64, b_pk: f64) -> (f64, f64, f64) {
     if freq_hz <= 0.0 || b_pk <= 0.0 {
         return (0.0, 0.0, 0.0);
     }
@@ -205,11 +185,7 @@ impl IgseLoopTracker {
         let span = (b_turn - self.b_start).abs();
         // Symmetric excitation starting near zero reaches +B_pk at T/4 (half of peak-to-peak 2*B_pk),
         // whereas cosine-like excitation starting at +B_pk reaches -B_pk at T/2 (already full 2*B_pk).
-        if self.b_start.abs() < 0.25 * b_turn.abs() {
-            2.0 * span
-        } else {
-            span
-        }
+        if self.b_start.abs() < 0.25 * b_turn.abs() { 2.0 * span } else { span }
     }
 
     /// Non-mutating estimate of the active peak-to-peak flux density swing $\Delta B$ [T] for a
@@ -233,18 +209,10 @@ impl IgseLoopTracker {
             half.max((b_next - b_turn).abs())
         } else if let Some(&last_ext) = self.ext_stack.last() {
             let cur = (b_next - last_ext).abs();
-            if self.has_completed_half {
-                self.last_half_swing.max(cur)
-            } else {
-                self.last_half_swing.max(cur)
-            }
+            if self.has_completed_half { self.last_half_swing.max(cur) } else { self.last_half_swing.max(cur) }
         } else {
             let span = (b_next - self.b_start).abs();
-            let est = if self.b_start.abs() < 0.25 * b_next.abs() {
-                2.0 * span
-            } else {
-                span
-            };
+            let est = if self.b_start.abs() < 0.25 * b_next.abs() { 2.0 * span } else { span };
             est.max(self.last_half_swing)
         }
     }
@@ -318,11 +286,7 @@ fn step_loop_swings(b: &[f64]) -> Vec<f64> {
     for i in 1..n - 1 {
         let d0 = b[i] - b[i - 1];
         let d1 = b[i + 1] - b[i];
-        if (d0 >= 0.0 && d1 < 0.0)
-            || (d0 <= 0.0 && d1 > 0.0)
-            || (d0 > 0.0 && d1 <= 0.0)
-            || (d0 < 0.0 && d1 >= 0.0)
-        {
+        if (d0 >= 0.0 && d1 < 0.0) || (d0 <= 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 <= 0.0) || (d0 < 0.0 && d1 >= 0.0) {
             if let Some(&last) = ext.last()
                 && (b[i] - b[last]).abs() > 0.0
             {
@@ -394,14 +358,7 @@ pub fn igse_waveform_power_density(ks: f64, alpha: f64, beta: f64, t: &[f64], b:
 
 /// Evaluates time-averaged Bertotti 3-term core loss components `(p_hyst, p_eddy, p_excess)` [W/m³]
 /// on an arbitrary waveform `(t, b)`.
-pub fn bertotti_waveform_power_density(
-    kh: f64,
-    kc: f64,
-    ke: f64,
-    alpha: f64,
-    t: &[f64],
-    b: &[f64],
-) -> (f64, f64, f64) {
+pub fn bertotti_waveform_power_density(kh: f64, kc: f64, ke: f64, alpha: f64, t: &[f64], b: &[f64]) -> (f64, f64, f64) {
     if t.len() < 2 || t.len() != b.len() {
         return (0.0, 0.0, 0.0);
     }
@@ -454,24 +411,12 @@ impl Default for JilesAthertonParams {
 impl JilesAthertonParams {
     /// Typical non-oriented silicon electrical steel parameters.
     pub fn silicon_steel() -> Self {
-        Self {
-            ms: 1.55e6,
-            a: 220.0,
-            alpha: 5.0e-4,
-            k: 160.0,
-            c: 0.20,
-        }
+        Self { ms: 1.55e6, a: 220.0, alpha: 5.0e-4, k: 160.0, c: 0.20 }
     }
 
     /// Typical MnZn power ferrite parameters.
     pub fn ferrite() -> Self {
-        Self {
-            ms: 3.9e5,
-            a: 45.0,
-            alpha: 2.0e-4,
-            k: 25.0,
-            c: 0.25,
-        }
+        Self { ms: 3.9e5, a: 45.0, alpha: 2.0e-4, k: 25.0, c: 0.25 }
     }
 }
 

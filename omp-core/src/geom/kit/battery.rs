@@ -3,14 +3,12 @@
 //! - `battery_fastening_gantry`: Overhead 4-axis XYZ + nutrunner battery pack fastening gantry (PLC-ready).
 
 use super::{
-    GAP, add_joint, box_mass, cyl_mass, expose_param, ibeam_mass, lin_motor,
-    make_beveled_housing_part, make_chamfered_box_part, make_ibeam_part, make_metadata, make_port,
-    make_signal, make_spindle_nose_part, make_stepped_drum_part, make_tslot_table_part,
-    param_range, place_part, resolve_preset_param, rot_motor,
+    GAP, add_joint, box_mass, cyl_mass, expose_param, ibeam_mass, lin_motor, make_beveled_housing_part,
+    make_chamfered_box_part, make_ibeam_part, make_metadata, make_port, make_signal, make_spindle_nose_part,
+    make_stepped_drum_part, make_tslot_table_part, param_range, place_part, resolve_preset_param, rot_motor,
 };
 use omp_cad::{
-    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind,
-    SimReadyMetadata, SizePreset,
+    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind, SimReadyMetadata, SizePreset,
 };
 use std::collections::BTreeMap;
 
@@ -107,8 +105,26 @@ pub fn build_battery_module_compression_station(
     let x_col = 0.5 * base_w - 0.5 * col_w;
     let z_col = base_h + GAP + 0.5 * col_h;
     let col_p = make_ibeam_part("bcomp_col", "H-Frame Upright Column", "steel_s355", 'z', col_w, col_d, col_h);
-    place_part(&mut asm, "column_left", "Left H-Frame Column", col_p.clone(), [-x_col, 0.0, z_col], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "column_right", "Right H-Frame Column", col_p, [x_col, 0.0, z_col], [0.0; 3], true, PhysicsRole::RigidBody);
+    place_part(
+        &mut asm,
+        "column_left",
+        "Left H-Frame Column",
+        col_p.clone(),
+        [-x_col, 0.0, z_col],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "column_right",
+        "Right H-Frame Column",
+        col_p,
+        [x_col, 0.0, z_col],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     // 4. Overhead I-beam crown tying columns.
     let crown_h = 0.18;
@@ -132,7 +148,15 @@ pub fn build_battery_module_compression_station(
         &mut asm,
         "servo_actuator",
         "Ball-Screw Servo Press Actuator",
-        make_stepped_drum_part("bcomp_actuator", "Servo Press Actuator", "motor_housing", [0.0, 0.0, 1.0], cyl_r, cyl_h, 20),
+        make_stepped_drum_part(
+            "bcomp_actuator",
+            "Servo Press Actuator",
+            "motor_housing",
+            [0.0, 0.0, 1.0],
+            cyl_r,
+            cyl_h,
+            20,
+        ),
         [0.0, 0.0, z_cyl],
         [0.0; 3],
         true,
@@ -146,7 +170,15 @@ pub fn build_battery_module_compression_station(
         &mut asm,
         "upper_platen",
         "Guided Upper Compression Platen",
-        make_beveled_housing_part("bcomp_upper_platen", "Upper Compression Platen", "steel_aisi304", pw, pd, up_h, 0.010),
+        make_beveled_housing_part(
+            "bcomp_upper_platen",
+            "Upper Compression Platen",
+            "steel_aisi304",
+            pw,
+            pd,
+            up_h,
+            0.010,
+        ),
         [0.0, 0.0, z_up],
         [0.0; 3],
         false,
@@ -158,9 +190,28 @@ pub fn build_battery_module_compression_station(
     let lc_h = daylight + 0.10;
     let y_lc = -0.5 * base_d - GAP - 0.5 * lc_s - 0.02;
     let z_lc = base_h + 0.5 * lc_h;
-    let lc_p = make_chamfered_box_part("bcomp_lc", "Safety Light-Curtain Bar", "safety_yellow", lc_s, lc_s, lc_h, 0.008);
-    place_part(&mut asm, "light_curtain_l", "Left Safety Light Curtain", lc_p.clone(), [-x_col, y_lc, z_lc], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "light_curtain_r", "Right Safety Light Curtain", lc_p, [x_col, y_lc, z_lc], [0.0; 3], true, PhysicsRole::RigidBody);
+    let lc_p =
+        make_chamfered_box_part("bcomp_lc", "Safety Light-Curtain Bar", "safety_yellow", lc_s, lc_s, lc_h, 0.008);
+    place_part(
+        &mut asm,
+        "light_curtain_l",
+        "Left Safety Light Curtain",
+        lc_p.clone(),
+        [-x_col, y_lc, z_lc],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "light_curtain_r",
+        "Right Safety Light Curtain",
+        lc_p,
+        [x_col, y_lc, z_lc],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     // 1 Prismatic Press Joint.
     add_joint(
@@ -187,8 +238,22 @@ pub fn build_battery_module_compression_station(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, 0.0, z_bol_top], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
-        make_port("power_inlet", PortKind::PowerInlet, [0.5 * base_w, 0.25 * base_d, 0.40], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.04)),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, 0.0, z_bol_top],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [0.5 * base_w, 0.25 * base_d, 0.40],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.04),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -200,13 +265,76 @@ pub fn build_battery_module_compression_station(
              -> verify force/displacement envelope -> retract to home."
         ),
         signals: vec![
-            make_signal("BCMP_LC_SAFE", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Front optical safety light curtain clear", "light_curtain_l", "safe"),
-            make_signal("BCMP_CLAMP_CMD", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Start stack compression cycle", "j_press_ram", "clamp_cmd"),
-            make_signal("BCMP_FORCE_CMD_N", PlcIoDir::Ao, PlcIoType::Real, "N", f_kn * 500.0, "Target compression preload force", "j_press_ram", "force_cmd"),
-            make_signal("BCMP_FORCE_FB_N", PlcIoDir::Ai, PlcIoType::Real, "N", 0.0, "Load-cell measured stack force", "j_press_ram", "force"),
-            make_signal("BCMP_POS_FB_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Upper platen linear encoder position", "j_press_ram", "pos"),
-            make_signal("BCMP_AT_FORCE", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Stack force within tolerance band", "j_press_ram", "at_force"),
-            make_signal("BCMP_CYCLE_DONE", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Compression & strapping cycle complete", "press_base", "done"),
+            make_signal(
+                "BCMP_LC_SAFE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Front optical safety light curtain clear",
+                "light_curtain_l",
+                "safe",
+            ),
+            make_signal(
+                "BCMP_CLAMP_CMD",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Start stack compression cycle",
+                "j_press_ram",
+                "clamp_cmd",
+            ),
+            make_signal(
+                "BCMP_FORCE_CMD_N",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "N",
+                f_kn * 500.0,
+                "Target compression preload force",
+                "j_press_ram",
+                "force_cmd",
+            ),
+            make_signal(
+                "BCMP_FORCE_FB_N",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "N",
+                0.0,
+                "Load-cell measured stack force",
+                "j_press_ram",
+                "force",
+            ),
+            make_signal(
+                "BCMP_POS_FB_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Upper platen linear encoder position",
+                "j_press_ram",
+                "pos",
+            ),
+            make_signal(
+                "BCMP_AT_FORCE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Stack force within tolerance band",
+                "j_press_ram",
+                "at_force",
+            ),
+            make_signal(
+                "BCMP_CYCLE_DONE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Compression & strapping cycle complete",
+                "press_base",
+                "done",
+            ),
         ],
     };
 
@@ -231,10 +359,42 @@ pub fn build_battery_fastening_gantry(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("span_x", 2.40, 1.40, 3.80, "m", "Gantry longitudinal X fastening span (EV pack length)", "EV traction battery pack assembly line envelope"),
-        param_range("span_y", 1.65, 1.00, 2.40, "m", "Gantry transverse Y fastening span (EV pack width)", "EV traction battery pack assembly line envelope"),
-        param_range("clearance_z", 1.85, 1.35, 2.50, "m", "Under-bridge clear height above floor", "ISO 14738 / overhead assembly gantry clearance"),
-        param_range("max_torque_nm", 45.0, 5.0, 150.0, "N*m", "DC electric nutrunner rated tightening torque", "VDI/VDE 2862 Class-A safety-critical fastener rundown"),
+        param_range(
+            "span_x",
+            2.40,
+            1.40,
+            3.80,
+            "m",
+            "Gantry longitudinal X fastening span (EV pack length)",
+            "EV traction battery pack assembly line envelope",
+        ),
+        param_range(
+            "span_y",
+            1.65,
+            1.00,
+            2.40,
+            "m",
+            "Gantry transverse Y fastening span (EV pack width)",
+            "EV traction battery pack assembly line envelope",
+        ),
+        param_range(
+            "clearance_z",
+            1.85,
+            1.35,
+            2.50,
+            "m",
+            "Under-bridge clear height above floor",
+            "ISO 14738 / overhead assembly gantry clearance",
+        ),
+        param_range(
+            "max_torque_nm",
+            45.0,
+            5.0,
+            150.0,
+            "N*m",
+            "DC electric nutrunner rated tightening torque",
+            "VDI/VDE 2862 Class-A safety-critical fastener rundown",
+        ),
     ];
 
     let sx = resolve_preset_param(&ranges, "span_x", preset, 1.80, 2.40, 3.20, overrides);
@@ -255,14 +415,41 @@ pub fn build_battery_fastening_gantry(
     // 4 vertical steel H-section gantry columns at z = 0..col_h.
     let col_p = make_ibeam_part("bfast_col", "Gantry Steel Column", "steel_s355", 'z', col_s, col_s, col_h);
     for (id, x_s, y_s) in [("col_fl", -1.0, -1.0), ("col_fr", 1.0, -1.0), ("col_rl", -1.0, 1.0), ("col_rr", 1.0, 1.0)] {
-        place_part(&mut asm, id, "Gantry Column", col_p.clone(), [x_s * px, y_s * py, 0.5 * col_h], [0.0; 3], true, PhysicsRole::RigidBody);
+        place_part(
+            &mut asm,
+            id,
+            "Gantry Column",
+            col_p.clone(),
+            [x_s * px, y_s * py, 0.5 * col_h],
+            [0.0; 3],
+            true,
+            PhysicsRole::RigidBody,
+        );
     }
 
     // Left & right longitudinal I-beam X-runway rails atop columns.
     let z_rail = col_h + GAP + 0.5 * rail_h;
     let rail_p = make_ibeam_part("bfast_runway", "X-Axis Runway Beam", "steel_s355", 'x', fw, col_s, rail_h);
-    place_part(&mut asm, "runway_front", "Front X Runway Beam", rail_p.clone(), [0.0, -py, z_rail], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "runway_rear", "Rear X Runway Beam", rail_p, [0.0, py, z_rail], [0.0; 3], true, PhysicsRole::RigidBody);
+    place_part(
+        &mut asm,
+        "runway_front",
+        "Front X Runway Beam",
+        rail_p.clone(),
+        [0.0, -py, z_rail],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "runway_rear",
+        "Rear X Runway Beam",
+        rail_p,
+        [0.0, py, z_rail],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
     expose_param(&mut asm, "span_x", "bfast_runway", "sx", sx, "m", 1.4, 3.8);
 
     // Moving X-bridge spanning Y atop runways.
@@ -320,7 +507,15 @@ pub fn build_battery_fastening_gantry(
         &mut asm,
         "nutrunner_spindle",
         "DC Torque-Angle Nutrunner Spindle",
-        make_spindle_nose_part("bfast_nutrunner", "DC Nutrunner Spindle", "motor_housing", [0.0, 0.0, 1.0], sp_r, sp_h, 18),
+        make_spindle_nose_part(
+            "bfast_nutrunner",
+            "DC Nutrunner Spindle",
+            "motor_housing",
+            [0.0, 0.0, 1.0],
+            sp_r,
+            sp_h,
+            18,
+        ),
         [0.0, 0.0, z_sp],
         [0.0; 3],
         false,
@@ -328,10 +523,58 @@ pub fn build_battery_fastening_gantry(
     );
 
     // 4 Kinematic Joints (X, Y, Z prismatic + nutrunner revolute).
-    add_joint(&mut asm, "j_bridge_x", "Gantry Bridge X-Axis", JointKind::Prismatic, Some("runway_front"), "bridge_x", [0.0, 0.0, z_br], [1.0, 0.0, 0.0], Some([-0.46 * sx, 0.46 * sx]), lin_motor("Position", 0.0), "kit:bfast_x");
-    add_joint(&mut asm, "j_carriage_y", "Trolley Carriage Y-Axis", JointKind::Prismatic, Some("bridge_x"), "carriage_y", [0.0, 0.0, z_yc], [0.0, 1.0, 0.0], Some([-0.45 * sy, 0.45 * sy]), lin_motor("Position", 0.0), "kit:bfast_y");
-    add_joint(&mut asm, "j_slide_z", "Fastening Quill Z-Axis", JointKind::Prismatic, Some("carriage_y"), "slide_z", [0.0, 0.0, z_zm], [0.0, 0.0, 1.0], Some([-0.45, 0.10]), lin_motor("Position", 0.0), "kit:bfast_z");
-    add_joint(&mut asm, "j_nutrunner", "Nutrunner Spindle Rotation", JointKind::Revolute, Some("slide_z"), "nutrunner_spindle", [0.0, 0.0, z_sp], [0.0, 0.0, 1.0], None, rot_motor("Torque", 0.0), "kit:bfast_spindle");
+    add_joint(
+        &mut asm,
+        "j_bridge_x",
+        "Gantry Bridge X-Axis",
+        JointKind::Prismatic,
+        Some("runway_front"),
+        "bridge_x",
+        [0.0, 0.0, z_br],
+        [1.0, 0.0, 0.0],
+        Some([-0.46 * sx, 0.46 * sx]),
+        lin_motor("Position", 0.0),
+        "kit:bfast_x",
+    );
+    add_joint(
+        &mut asm,
+        "j_carriage_y",
+        "Trolley Carriage Y-Axis",
+        JointKind::Prismatic,
+        Some("bridge_x"),
+        "carriage_y",
+        [0.0, 0.0, z_yc],
+        [0.0, 1.0, 0.0],
+        Some([-0.45 * sy, 0.45 * sy]),
+        lin_motor("Position", 0.0),
+        "kit:bfast_y",
+    );
+    add_joint(
+        &mut asm,
+        "j_slide_z",
+        "Fastening Quill Z-Axis",
+        JointKind::Prismatic,
+        Some("carriage_y"),
+        "slide_z",
+        [0.0, 0.0, z_zm],
+        [0.0, 0.0, 1.0],
+        Some([-0.45, 0.10]),
+        lin_motor("Position", 0.0),
+        "kit:bfast_z",
+    );
+    add_joint(
+        &mut asm,
+        "j_nutrunner",
+        "Nutrunner Spindle Rotation",
+        JointKind::Revolute,
+        Some("slide_z"),
+        "nutrunner_spindle",
+        [0.0, 0.0, z_sp],
+        [0.0, 0.0, 1.0],
+        None,
+        rot_motor("Torque", 0.0),
+        "kit:bfast_spindle",
+    );
 
     let target_mass_kg = 4.0 * ibeam_mass('z', col_s, col_s, col_h, "steel_s355")
         + 2.0 * ibeam_mass('x', fw, col_s, rail_h, "steel_s355")
@@ -342,8 +585,22 @@ pub fn build_battery_fastening_gantry(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("tool_flange", PortKind::ToolFlange, [0.0, 0.0, z_sp - 0.5 * sp_h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(0.024)),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, 0.0, 0.85], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
+        make_port(
+            "tool_flange",
+            PortKind::ToolFlange,
+            [0.0, 0.0, z_sp - 0.5 * sp_h],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            Some(0.024),
+        ),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, 0.0, 0.85],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
         make_port("power_inlet", PortKind::PowerInlet, [-px, py, 0.50], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.04)),
     ];
 
@@ -356,15 +613,96 @@ pub fn build_battery_fastening_gantry(
              RUNDOWN_OK and log torque/angle to MES -> index to next bolt."
         ),
         signals: vec![
-            make_signal("BFST_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Gantry safety E-stop healthy", "col_fl", "estop_ok"),
-            make_signal("BFST_X_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Bridge X coordinate target", "j_bridge_x", "pos_cmd"),
-            make_signal("BFST_Y_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Carriage Y coordinate target", "j_carriage_y", "pos_cmd"),
-            make_signal("BFST_Z_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Quill Z coordinate target", "j_slide_z", "pos_cmd"),
-            make_signal("BFST_RUN_START", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Start DC nutrunner rundown", "j_nutrunner", "start"),
-            make_signal("BFST_TORQUE_NM", PlcIoDir::Ai, PlcIoType::Real, "N*m", 0.0, "Measured rundown torque", "j_nutrunner", "torque"),
-            make_signal("BFST_ANGLE_DEG", PlcIoDir::Ai, PlcIoType::Real, "deg", 0.0, "Measured rundown angle", "j_nutrunner", "angle_deg"),
-            make_signal("BFST_RUNDOWN_OK", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Torque-angle window verified OK", "nutrunner_spindle", "ok"),
-            make_signal("BFST_RUNDOWN_NOK", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Fastener cross-thread/strip NOK", "nutrunner_spindle", "nok"),
+            make_signal(
+                "BFST_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Gantry safety E-stop healthy",
+                "col_fl",
+                "estop_ok",
+            ),
+            make_signal(
+                "BFST_X_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Bridge X coordinate target",
+                "j_bridge_x",
+                "pos_cmd",
+            ),
+            make_signal(
+                "BFST_Y_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Carriage Y coordinate target",
+                "j_carriage_y",
+                "pos_cmd",
+            ),
+            make_signal(
+                "BFST_Z_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Quill Z coordinate target",
+                "j_slide_z",
+                "pos_cmd",
+            ),
+            make_signal(
+                "BFST_RUN_START",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Start DC nutrunner rundown",
+                "j_nutrunner",
+                "start",
+            ),
+            make_signal(
+                "BFST_TORQUE_NM",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "N*m",
+                0.0,
+                "Measured rundown torque",
+                "j_nutrunner",
+                "torque",
+            ),
+            make_signal(
+                "BFST_ANGLE_DEG",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "deg",
+                0.0,
+                "Measured rundown angle",
+                "j_nutrunner",
+                "angle_deg",
+            ),
+            make_signal(
+                "BFST_RUNDOWN_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Torque-angle window verified OK",
+                "nutrunner_spindle",
+                "ok",
+            ),
+            make_signal(
+                "BFST_RUNDOWN_NOK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Fastener cross-thread/strip NOK",
+                "nutrunner_spindle",
+                "nok",
+            ),
         ],
     };
 

@@ -125,7 +125,8 @@ fn array_values(attrs: &str, body: &str) -> Result<Vec<f64>, String> {
 pub fn read_vtu(text: &str) -> Result<VtuData, String> {
     let piece = blocks(text, "Piece");
     let (pattrs, pbody) = piece.first().ok_or("VTU: no <Piece>")?;
-    let n_points: usize = attr(pattrs, "NumberOfPoints").and_then(|s| s.parse().ok()).ok_or("VTU: Piece without NumberOfPoints")?;
+    let n_points: usize =
+        attr(pattrs, "NumberOfPoints").and_then(|s| s.parse().ok()).ok_or("VTU: Piece without NumberOfPoints")?;
     let n_cells: usize = attr(pattrs, "NumberOfCells").and_then(|s| s.parse().ok()).unwrap_or(0);
 
     let points_body = blocks(pbody, "Points");
@@ -191,7 +192,8 @@ pub fn read_vtu(text: &str) -> Result<VtuData, String> {
     }
     let mesh = TetMesh::new(nodes, tets)?;
 
-    let mut data = VtuData { mesh, point_data: BTreeMap::new(), cell_data: BTreeMap::new(), tet_cell, skipped_cells: skipped };
+    let mut data =
+        VtuData { mesh, point_data: BTreeMap::new(), cell_data: BTreeMap::new(), tet_cell, skipped_cells: skipped };
     for (sect, count, is_point) in [("PointData", n_points, true), ("CellData", offs.len(), false)] {
         for (_, body) in blocks(pbody, sect) {
             for (k, (a, b)) in blocks(body, "DataArray").into_iter().enumerate() {
@@ -224,7 +226,12 @@ pub fn read_vtu_file(path: &str) -> Result<VtuData, String> {
 }
 
 /// Writes an ASCII `.vtu` with tetrahedra, point scalars / vectors and cell scalars.
-pub fn write_vtu(mesh: &TetMesh, point_scalars: &[(String, Vec<f64>)], point_vectors: &[(String, Vec<V3>)], cell_scalars: &[(String, Vec<f64>)]) -> String {
+pub fn write_vtu(
+    mesh: &TetMesh,
+    point_scalars: &[(String, Vec<f64>)],
+    point_vectors: &[(String, Vec<V3>)],
+    cell_scalars: &[(String, Vec<f64>)],
+) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "<?xml version=\"1.0\"?>");
@@ -234,14 +241,20 @@ pub fn write_vtu(mesh: &TetMesh, point_scalars: &[(String, Vec<f64>)], point_vec
     if !point_scalars.is_empty() || !point_vectors.is_empty() {
         let _ = writeln!(s, "      <PointData>");
         for (name, v) in point_scalars {
-            let _ = writeln!(s, "        <DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"1\" format=\"ascii\">");
+            let _ = writeln!(
+                s,
+                "        <DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"1\" format=\"ascii\">"
+            );
             for x in v {
                 let _ = write!(s, "{x} ");
             }
             let _ = writeln!(s, "\n        </DataArray>");
         }
         for (name, v) in point_vectors {
-            let _ = writeln!(s, "        <DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"3\" format=\"ascii\">");
+            let _ = writeln!(
+                s,
+                "        <DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"3\" format=\"ascii\">"
+            );
             for x in v {
                 let _ = write!(s, "{} {} {} ", x[0], x[1], x[2]);
             }
@@ -252,7 +265,10 @@ pub fn write_vtu(mesh: &TetMesh, point_scalars: &[(String, Vec<f64>)], point_vec
     if !cell_scalars.is_empty() {
         let _ = writeln!(s, "      <CellData>");
         for (name, v) in cell_scalars {
-            let _ = writeln!(s, "        <DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"1\" format=\"ascii\">");
+            let _ = writeln!(
+                s,
+                "        <DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"1\" format=\"ascii\">"
+            );
             for x in v {
                 let _ = write!(s, "{x} ");
             }

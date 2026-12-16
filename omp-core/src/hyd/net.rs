@@ -544,7 +544,18 @@ pub struct Cell {
 
 impl Cell {
     pub fn new(t: f64, vol: f64) -> Cell {
-        Cell { t, vol: vol.max(V_MIN), c_extra: 0.0, g: 0.0, tw: t, q_src: 0.0, ext: None, q_wall: 0.0, g_eff: 0.0, t_f: t }
+        Cell {
+            t,
+            vol: vol.max(V_MIN),
+            c_extra: 0.0,
+            g: 0.0,
+            tw: t,
+            q_src: 0.0,
+            ext: None,
+            q_wall: 0.0,
+            g_eff: 0.0,
+            t_f: t,
+        }
     }
 }
 
@@ -664,7 +675,24 @@ pub struct Branch {
 
 impl Branch {
     pub fn new(name: &str, a: usize, b: usize, law: Law, dz: f64, fluid: usize, cells: Vec<Cell>) -> Branch {
-        Branch { name: name.into(), a, b, law, dz, dev: Dev::None, cells, hx: None, fluid, moc: None, q: 0.0, mdot: 0.0, dqdp: 0.0, fs: Fs { rho: 1000.0, mu: 1e-3 }, cp: 4180.0, p_diss: 0.0 }
+        Branch {
+            name: name.into(),
+            a,
+            b,
+            law,
+            dz,
+            dev: Dev::None,
+            cells,
+            hx: None,
+            fluid,
+            moc: None,
+            q: 0.0,
+            mdot: 0.0,
+            dqdp: 0.0,
+            fs: Fs { rho: 1000.0, mu: 1e-3 },
+            cp: 4180.0,
+            p_diss: 0.0,
+        }
     }
 }
 
@@ -718,7 +746,22 @@ pub struct Node {
 
 impl Node {
     pub fn new(name: &str, fluid: usize, p: f64, t: f64) -> Node {
-        Node { name: name.into(), fluid, p, p_old: p, fixed: None, t, t_fix: None, vol: V_MIN, src: 0.0, piston: 0.0, cap: 0.0, gas: None, cav: None, rho: 1000.0 }
+        Node {
+            name: name.into(),
+            fluid,
+            p,
+            p_old: p,
+            fixed: None,
+            t,
+            t_fix: None,
+            vol: V_MIN,
+            src: 0.0,
+            piston: 0.0,
+            cap: 0.0,
+            gas: None,
+            cav: None,
+            rho: 1000.0,
+        }
     }
 }
 
@@ -898,11 +941,7 @@ impl Net {
     fn newton_with_scratch(&mut self, sc: &mut NetScratch) -> (usize, bool) {
         let nn = self.nodes.len();
         let inv_h = if self.h > 0.0 && !self.steady { 1.0 / self.h } else { 0.0 };
-        let newton_thresh = if sc.newton_threshold == 0 {
-            NEWTON_SPARSE_THRESHOLD
-        } else {
-            sc.newton_threshold
-        };
+        let newton_thresh = if sc.newton_threshold == 0 { NEWTON_SPARSE_THRESHOLD } else { sc.newton_threshold };
         // nodes that no branch reaches (an unwired port) keep their pressure
         sc.linked.resize(nn, false);
         sc.linked.fill(false);
@@ -959,9 +998,7 @@ impl Net {
             pv[i] <= p_floor[i] + 1e-6 * p_floor[i].max(1.0) && rv[i] < 0.0
         };
         let norm = |free: &[usize], p_floor: &[f64], pv: &[f64], rv: &[f64]| {
-            free.iter()
-                .map(|&i| if is_cavitating(i, pv, rv, p_floor) { 0.0 } else { rv[i].abs() })
-                .fold(0.0, f64::max)
+            free.iter().map(|&i| if is_cavitating(i, pv, rv, p_floor) { 0.0 } else { rv[i].abs() }).fold(0.0, f64::max)
         };
         self.eval_residual_into(&sc.p, &mut sc.r);
         let mut nr = norm(&sc.free, &sc.p_floor, &sc.p, &sc.r);
@@ -1046,10 +1083,8 @@ impl Net {
                 }
                 solve_dense(&mut sc.newton_dense_a, &mut sc.newton_rhs, na).is_ok()
             } else {
-                let need_new = sc
-                    .newton_mat
-                    .as_ref()
-                    .is_none_or(|m| m.dim() != na || m.sparse_threshold() != newton_thresh);
+                let need_new =
+                    sc.newton_mat.as_ref().is_none_or(|m| m.dim() != na || m.sparse_threshold() != newton_thresh);
                 if need_new {
                     sc.newton_mat = Some(CircuitMatrix::with_threshold(na, newton_thresh));
                     sc.newton_last_active.clear();
@@ -1380,20 +1415,13 @@ impl Net {
         }
         let inv_h = h.map(|h| 1.0 / h).unwrap_or(0.0);
         let eps_diag = 1e-12;
-        let energy_thresh = if sc.energy_threshold == 0 {
-            ENERGY_SPARSE_THRESHOLD
-        } else {
-            sc.energy_threshold
-        };
+        let energy_thresh = if sc.energy_threshold == 0 { ENERGY_SPARSE_THRESHOLD } else { sc.energy_threshold };
         sc.energy_rhs.resize(n, 0.0);
         sc.energy_rhs.fill(0.0);
 
         let use_sparse = n >= energy_thresh;
         if use_sparse {
-            let need_new = sc
-                .energy_mat
-                .as_ref()
-                .is_none_or(|m| m.dim() != n || m.sparse_threshold() != energy_thresh);
+            let need_new = sc.energy_mat.as_ref().is_none_or(|m| m.dim() != n || m.sparse_threshold() != energy_thresh);
             if need_new {
                 sc.energy_mat = Some(CircuitMatrix::with_threshold(n, energy_thresh));
             } else {
@@ -1405,9 +1433,8 @@ impl Net {
         }
 
         let off = &sc.energy_off;
-        let unk = |bi: usize, nc: usize, fwd: bool, j: usize| -> usize {
-            nn + off[bi] + if fwd { j } else { nc - 1 - j }
-        };
+        let unk =
+            |bi: usize, nc: usize, fwd: bool, j: usize| -> usize { nn + off[bi] + if fwd { j } else { nc - 1 - j } };
 
         macro_rules! stamp_add {
             ($r:expr, $c:expr, $v:expr) => {
@@ -1833,12 +1860,8 @@ mod tests {
 
         net_sparse.solve_hydraulics(None);
         net_dense.solve_hydraulics(None);
-        let max_p_diff = net_sparse
-            .nodes
-            .iter()
-            .zip(&net_dense.nodes)
-            .map(|(a, b)| (a.p - b.p).abs())
-            .fold(0.0f64, f64::max);
+        let max_p_diff =
+            net_sparse.nodes.iter().zip(&net_dense.nodes).map(|(a, b)| (a.p - b.p).abs()).fold(0.0f64, f64::max);
         let max_m_diff = net_sparse
             .branches
             .iter()

@@ -12,15 +12,14 @@ pub mod bioreactor;
 pub mod dep;
 
 pub use bioheat::{
-    BioheatBc, BioheatMaterial, BioheatProblem, BioheatResult, TissueGeometry,
-    compute_cem43_minutes, solve_bioheat_transient, steady_cylindrical_analytical,
-    steady_planar_analytical, steady_spherical_analytical,
+    BioheatBc, BioheatMaterial, BioheatProblem, BioheatResult, TissueGeometry, compute_cem43_minutes,
+    solve_bioheat_transient, steady_cylindrical_analytical, steady_planar_analytical, steady_spherical_analytical,
 };
 pub use bioreactor::{
     BioreactorChtSample, BioreactorHydroMetrics, BioreactorSpec, ImpellerType, MediaCoalescence,
     evaluate_bioreactor_steady, power_number_baffled, simulate_bioreactor_cht,
 };
 pub use dep::{
-    DepMedium, DepParticle, DepTrajectoryPoint, EPS0, clausius_mossotti,
-    crossover_frequencies_hz, dep_force, simulate_dep_trajectory, uniform_grad_analytical_y,
+    DepMedium, DepParticle, DepTrajectoryPoint, EPS0, clausius_mossotti, crossover_frequencies_hz, dep_force,
+    simulate_dep_trajectory, uniform_grad_analytical_y,
 };

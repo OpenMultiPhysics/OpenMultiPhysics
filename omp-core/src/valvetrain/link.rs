@@ -4,14 +4,14 @@
 //! the lift of the poppet valves, with result channels, metrics and curves.
 
 use super::cam::{Family, Follower, Lobe, Profile};
-use super::defs::{is_vt, GENERATED};
-use super::engine::{Act, CamRt, Ch, Hla, Hyd, Law, Link, Node, Runtime, Shaft, Src, ValveRt, BINS};
-use super::viz::{placement_quat, CamViz, Face, Part, PartKind, Viz, N_BASE};
-use crate::assemble::{Ctx, Probe, P};
+use super::defs::{GENERATED, VtPushrodParams, VtSpringParams, is_vt};
+use super::engine::{Act, BINS, CamRt, Ch, Hla, Hyd, Law, Link, Node, Runtime, Shaft, Src, ValveRt};
+use super::viz::{CamViz, Face, N_BASE, Part, PartKind, Viz, placement_quat};
+use crate::assemble::{Ctx, P, Probe};
 use crate::chrono::Sim;
+use crate::issue::Issue;
 use crate::model::{Component, FnSpec, Project, StudyKind};
 use crate::run::{Curve, CurveDomain};
-use crate::validate::Issue;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
@@ -95,10 +95,22 @@ fn trace(project: &Project, w: &Wires, valve: u32, interface: &str) -> Result<(u
     for _ in 0..24 {
         let ps = w.all(cur.0, &cur.1);
         let Some(first) = ps.first() else {
-            return Err((cur.0, format!("'{}' is not wired: connect it to the 'out' interface of the part before it, or to the 'follower' of a cam", cur.1)));
+            return Err((
+                cur.0,
+                format!(
+                    "'{}' is not wired: connect it to the 'out' interface of the part before it, or to the 'follower' of a cam",
+                    cur.1
+                ),
+            ));
         };
         if ps.len() > 1 {
-            return Err((cur.0, format!("'{}' is wired more than once: a chain does not branch backwards (the cam may feed several parts, but a part is driven from one side)", cur.1)));
+            return Err((
+                cur.0,
+                format!(
+                    "'{}' is wired more than once: a chain does not branch backwards (the cam may feed several parts, but a part is driven from one side)",
+                    cur.1
+                ),
+            ));
         }
         let Some(pc) = project.comp(first.0) else { return Err((cur.0, "broken valvetrain connection".into())) };
         match (pc.kind.as_str(), first.1.as_str()) {
@@ -111,7 +123,13 @@ fn trace(project: &Project, w: &Wires, valve: u32, interface: &str) -> Result<(u
                 cur = (pc.id, "in".to_string());
             }
             (k, i) => {
-                return Err((cur.0, format!("'{}' is wired to the '{i}' interface of {} ({k}): wire it to the 'out' of the part before it or the 'follower' of a cam", cur.1, pc.name)));
+                return Err((
+                    cur.0,
+                    format!(
+                        "'{}' is wired to the '{i}' interface of {} ({k}): wire it to the 'out' of the part before it or the 'follower' of a cam",
+                        cur.1, pc.name
+                    ),
+                ));
             }
         }
     }
@@ -152,14 +170,41 @@ fn positive(p: &P, key: &str) -> Result<f64, String> {
 }
 
 fn mk_link(comp: &str, a: Src, b: usize, sigma: f64, k: f64, c: f64) -> Link {
-    Link { comp: comp.to_string(), a, b, sigma, k, c, gap: 0.0, bilateral: false, preload: 0.0, law: Law::Linear, bind: None, hla: None, watch: None, k_rod: 0.0, f_buckle: 0.0, delta: 0.0, force: 0.0, v_in: 0.0, f_step: 0.0, f_peak: 0.0 }
+    Link {
+        comp: comp.to_string(),
+        a,
+        b,
+        sigma,
+        k,
+        c,
+        gap: 0.0,
+        bilateral: false,
+        preload: 0.0,
+        law: Law::Linear,
+        bind: None,
+        hla: None,
+        watch: None,
+        k_rod: 0.0,
+        f_buckle: 0.0,
+        delta: 0.0,
+        force: 0.0,
+        v_in: 0.0,
+        f_step: 0.0,
+        f_peak: 0.0,
+    }
 }
 
 fn hla_of(p: &P) -> Result<Option<Hla>, String> {
     if !p.boolean("hla") {
         return Ok(None);
     }
-    Ok(Some(Hla { lam: 0.0, lam_max: positive(p, "hla_travel")? * 1e-3, leak: p.num("hla_leak")?.max(0.0) * 1e-3 / 1000.0, fill_tau: positive(p, "hla_tau")?, fill_v: positive(p, "hla_fill_v")? * 1e-3 }))
+    Ok(Some(Hla {
+        lam: 0.0,
+        lam_max: positive(p, "hla_travel")? * 1e-3,
+        leak: p.num("hla_leak")?.max(0.0) * 1e-3 / 1000.0,
+        fill_tau: positive(p, "hla_tau")?,
+        fill_v: positive(p, "hla_fill_v")? * 1e-3,
+    }))
 }
 
 fn follower_of(p: &P) -> Result<Follower, String> {
@@ -240,7 +285,14 @@ impl<'a> B<'a> {
     }
 
     /// A drive for the component `c` (speed function or Chrono shaft wired to `interface`); returns the engine shaft index.
-    fn drive(&mut self, cx: &mut Ctx, shaft_interfaces: &HashMap<(u32, String), i32>, c: &'a Component, interface: &str, couple: bool) -> Result<usize, String> {
+    fn drive(
+        &mut self,
+        cx: &mut Ctx,
+        shaft_interfaces: &HashMap<(u32, String), i32>,
+        c: &'a Component,
+        interface: &str,
+        couple: bool,
+    ) -> Result<usize, String> {
         let p = self.p(c);
         let e = ctx_err(&c.name);
         let from_shaft = p.choice("speed_drive").starts_with("Shaft");
@@ -253,7 +305,11 @@ impl<'a> B<'a> {
         if from_shaft {
             let sid = match shaft_interfaces.get(&(c.id, interface.to_string())) {
                 Some(&s) if Some(s) != self.gs => s,
-                _ => return Err(e(format!("wire a shaft with an inertia (power train) to the '{interface}' interface, or choose the speed function"))),
+                _ => {
+                    return Err(e(format!(
+                        "wire a shaft with an inertia (power train) to the '{interface}' interface, or choose the speed function"
+                    )));
+                }
             };
             d.sid = Some(sid);
             if couple {
@@ -287,7 +343,9 @@ impl<'a> B<'a> {
         let profile = cam_profile(&p).map_err(&e)?;
         // geometry of the contact with the first follower
         let fol = match self.wires.all(id, "follower").first().and_then(|(fid, _)| self.project.comp(*fid)) {
-            Some(fc) if crate::library::def(&fc.kind).is_some_and(|d| d.param("face").is_some()) => follower_of(&self.p(fc)).map_err(&e)?,
+            Some(fc) if crate::library::def(&fc.kind).is_some_and(|d| d.param("face").is_some()) => {
+                follower_of(&self.p(fc)).map_err(&e)?
+            }
             _ => Follower::Flat { r_face: 0.016 },
         };
         let base_r = positive(&p, "base_r").map_err(&e)? * 1e-3;
@@ -318,7 +376,8 @@ impl<'a> B<'a> {
             hertz_peak: 0.0,
             t_total: 0.0,
         });
-        self.cam_info.push(CamInfo { plot: p.boolean("show_profile"), hertz_limit: p.num("hertz_limit").map_err(&e)? * 1e6 });
+        self.cam_info
+            .push(CamInfo { plot: p.boolean("show_profile"), hertz_limit: p.num("hertz_limit").map_err(&e)? * 1e6 });
         self.cam_of.insert(id, ci);
         Ok(ci)
     }
@@ -377,33 +436,45 @@ impl<'a> B<'a> {
         for (sid, iface) in self.wires.all(vid, "spring").to_vec() {
             let c = self.comp(sid)?;
             if c.kind != "vt_spring" || iface != "valve" {
-                return Err(format!("{}: the 'spring' interface is wired to {} ({}): wire it to the 'valve' interface of a Valve Spring", self.comp(vid)?.name, c.name, c.kind));
+                return Err(format!(
+                    "{}: the 'spring' interface is wired to {} ({}): wire it to the 'valve' interface of a Valve Spring",
+                    self.comp(vid)?.name,
+                    c.name,
+                    c.kind
+                ));
             }
             let p = self.p(c);
             let e = ctx_err(&c.name);
-            let ty = p.choice("type");
-            let damping = p.num("damping").map_err(&e)?.max(0.0);
+            let sp = VtSpringParams::try_read(&p).map_err(&e)?;
+            let ty = sp.spring_type.as_str();
+            let damping = sp.damping.max(0.0);
             let mut l = mk_link(&c.name, Src::Ground, vn, -1.0, 0.0, damping);
             l.bilateral = true;
             if ty.starts_with("Linear") || ty.starts_with("Coil") {
-                l.k = npm(&p, "rate").map_err(&e)?;
-                l.preload = p.num("preload").map_err(&e)?;
+                l.k = sp.rate * 1e3;
+                l.preload = sp.preload;
                 if ty.starts_with("Coil spring with") {
-                    l.bind = Some((mm(&p, "bind_at").map_err(&e)?, npm(&p, "bind_rate").map_err(&e)?));
+                    l.bind = Some((sp.bind_at * 1e-3, sp.bind_rate * 1e3));
                 }
             } else if ty.starts_with("Force") {
-                let mut pts: Vec<[f64; 2]> = table_pts(&p.func("table")).iter().map(|q| [q[0] * 1e-3, q[1]]).collect();
+                let mut pts: Vec<[f64; 2]> = table_pts(&sp.table).iter().map(|q| [q[0] * 1e-3, q[1]]).collect();
                 pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
                 if pts.len() < 2 {
                     return Err(e("the force table needs at least two points".into()));
                 }
                 l.law = Law::Table(pts);
             } else {
-                let area = mm2(&p, "area").map_err(&e)?;
-                let v0 = positive(&p, "v0").map_err(&e)? * 1e-6;
-                l.law = Law::Pneumatic { area, p0: bar(&p, "p0").map_err(&e)?, v0, gamma: positive(&p, "gamma").map_err(&e)?, p_atm: 101_325.0 };
+                let area = sp.area * 1e-6;
+                if !(sp.v0 > 0.0) {
+                    return Err(e("'v0' must be positive".into()));
+                }
+                if !(sp.gamma > 0.0) {
+                    return Err(e("'gamma' must be positive".into()));
+                }
+                let v0 = sp.v0 * 1e-6;
+                l.law = Law::Pneumatic { area, p0: sp.p0 * 1e5, v0, gamma: sp.gamma, p_atm: 101_325.0 };
             }
-            self.rt.nodes[vn].m += kg(&p, "mass").map_err(&e)?.max(0.0) / 3.0;
+            self.rt.nodes[vn].m += (sp.mass * 1e-3).max(0.0) / 3.0;
             let li = self.add_link(l);
             self.rt.valves[vi].spring_links.push(li);
             let eq = self.rt.links[li].clone();
@@ -415,12 +486,20 @@ impl<'a> B<'a> {
     }
 
     /// The opening chain from the cam to the valve.
-    fn opening(&mut self, cx: &mut Ctx, shaft_interfaces: &HashMap<(u32, String), i32>, vid: u32, vi: usize) -> Result<(), String> {
+    fn opening(
+        &mut self,
+        cx: &mut Ctx,
+        shaft_interfaces: &HashMap<(u32, String), i32>,
+        vid: u32,
+        vi: usize,
+    ) -> Result<(), String> {
         let vc = self.comp(vid)?;
         let vp = self.p(vc);
         let ve = ctx_err(&vc.name);
         let vn = self.rt.valves[vi].node;
-        let (cam_id, elems) = trace(self.project, &self.wires, vid, "in").map_err(|(id, m)| format!("{}: {m}", self.project.comp(id).map(|c| c.name.as_str()).unwrap_or("valvetrain")))?;
+        let (cam_id, elems) = trace(self.project, &self.wires, vid, "in").map_err(|(id, m)| {
+            format!("{}: {m}", self.project.comp(id).map(|c| c.name.as_str()).unwrap_or("valvetrain"))
+        })?;
         let ci = self.cam(cx, shaft_interfaces, cam_id)?;
         let mut src = Src::Cam(ci);
         let mut r_src = 1.0;
@@ -435,22 +514,28 @@ impl<'a> B<'a> {
             let e = ctx_err(&c.name);
             match c.kind.as_str() {
                 "vt_pushrod" => {
-                    let (len, d, wall) = (mm(&p, "length").map_err(&e)?, mm(&p, "diameter").map_err(&e)?, mm(&p, "wall").map_err(&e)?);
-                    let e_mod = positive(&p, "e_mod").map_err(&e)? * 1e9;
+                    let pr = VtPushrodParams::try_read(&p).map_err(&e)?;
+                    let (len, d, wall) = (pr.length * 1e-3, pr.diameter * 1e-3, pr.wall * 1e-3);
+                    if !(pr.e_mod > 0.0) {
+                        return Err(e("'e_mod' must be positive".into()));
+                    }
+                    let e_mod = pr.e_mod * 1e9;
                     if !(len > 0.0 && d > 0.0) || wall < 0.0 || (wall > 0.0 && 2.0 * wall >= d) {
-                        return Err(e("the rod needs a positive length and diameter and a wall thinner than the radius".into()));
+                        return Err(e(
+                            "the rod needs a positive length and diameter and a wall thinner than the radius".into(),
+                        ));
                     }
                     let di = if wall > 0.0 { d - 2.0 * wall } else { 0.0 };
                     let area = 0.25 * PI * (d * d - di * di);
                     let inertia = PI / 64.0 * (d.powi(4) - di.powi(4));
                     let k = e_mod * area / len;
-                    let kl = p.num("k_end").map_err(&e)?.max(0.1) * len;
+                    let kl = pr.k_end.max(0.1) * len;
                     let f_buckle = PI * PI * e_mod * inertia / (kl * kl);
                     pend.compliance += 1.0 / k;
                     pend.k_rod = if pend.k_rod > 0.0 { series(pend.k_rod, k) } else { k };
                     pend.f_buckle = if pend.f_buckle > 0.0 { pend.f_buckle.min(f_buckle) } else { f_buckle };
                     // half of the mass moves with each end of the rod
-                    let m_rod = kg(&p, "mass").map_err(&e)?;
+                    let m_rod = pr.mass * 1e-3;
                     if let Src::Node(n) = src {
                         let r = self.rt.nodes[n].r_out;
                         self.rt.nodes[n].m += 0.5 * m_rod * r * r;
@@ -462,7 +547,10 @@ impl<'a> B<'a> {
                 }
                 "vt_hydraulic" => {
                     if pend.hyd.is_some() {
-                        return Err(e("two hydraulic links follow each other: put a lumped part (tappet or rocker) between them".into()));
+                        return Err(e(
+                            "two hydraulic links follow each other: put a lumped part (tappet or rocker) between them"
+                                .into(),
+                        ));
                     }
                     pend.hyd = Some(*eid);
                     pend.mass += kg(&p, "m_piston").map_err(&e)?;
@@ -483,13 +571,27 @@ impl<'a> B<'a> {
                     let rocker = c.kind == "vt_rocker";
                     let (mass, r_out, k_arm) = if rocker {
                         let (li, lo) = (positive(&p, "l_in").map_err(&e)?, positive(&p, "l_out").map_err(&e)?);
-                        (positive(&p, "inertia").map_err(&e)? / (li * li) + kg(&p, "mass_in").map_err(&e)?, lo / li, npm(&p, "k_arm").map_err(&e)?)
+                        (
+                            positive(&p, "inertia").map_err(&e)? / (li * li) + kg(&p, "mass_in").map_err(&e)?,
+                            lo / li,
+                            npm(&p, "k_arm").map_err(&e)?,
+                        )
                     } else {
                         (positive(&p, "mass").map_err(&e)? * 1e-3, 1.0, f64::INFINITY)
                     };
                     let m_tot = mass + pend.mass;
                     let node = self.rt.nodes.len();
-                    self.rt.nodes.push(Node { comp: c.name.clone(), m: m_tot, x: 0.0, v: 0.0, acc: 0.0, r_out, hold: p.num("return_force").map_err(&e)?.max(0.0), dir: 1.0, f: 0.0 });
+                    self.rt.nodes.push(Node {
+                        comp: c.name.clone(),
+                        m: m_tot,
+                        x: 0.0,
+                        v: 0.0,
+                        acc: 0.0,
+                        r_out,
+                        hold: p.num("return_force").map_err(&e)?.max(0.0),
+                        dir: 1.0,
+                        f: 0.0,
+                    });
                     let lash = mm(&p, "lash").map_err(&e)?;
                     let (link, gap, r_eff) = if let Some(hid) = pend.hyd {
                         let hc = self.comp(hid)?;
@@ -525,7 +627,11 @@ impl<'a> B<'a> {
                     arm_k = k_arm;
                     pend = Pend::default();
                 }
-                other => return Err(e(format!("a {other} cannot be part of the opening chain of a valve (the closing arm of a desmodromic valve is wired to the 'close' interface)"))),
+                other => {
+                    return Err(e(format!(
+                        "a {other} cannot be part of the opening chain of a valve (the closing arm of a desmodromic valve is wired to the 'close' interface)"
+                    )));
+                }
             }
         }
         // the link into the valve
@@ -567,12 +673,20 @@ impl<'a> B<'a> {
     }
 
     /// The closing chain of a desmodromic valve.
-    fn closing(&mut self, cx: &mut Ctx, shaft_interfaces: &HashMap<(u32, String), i32>, vid: u32, vi: usize) -> Result<(), String> {
+    fn closing(
+        &mut self,
+        cx: &mut Ctx,
+        shaft_interfaces: &HashMap<(u32, String), i32>,
+        vid: u32,
+        vi: usize,
+    ) -> Result<(), String> {
         let vc = self.comp(vid)?;
         let vp = self.p(vc);
         let ve = ctx_err(&vc.name);
         let vn = self.rt.valves[vi].node;
-        let (cam_id, arms) = trace(self.project, &self.wires, vid, "close").map_err(|(id, m)| format!("{}: {m}", self.project.comp(id).map(|c| c.name.as_str()).unwrap_or("valvetrain")))?;
+        let (cam_id, arms) = trace(self.project, &self.wires, vid, "close").map_err(|(id, m)| {
+            format!("{}: {m}", self.project.comp(id).map(|c| c.name.as_str()).unwrap_or("valvetrain"))
+        })?;
         if arms.is_empty() {
             return Err(ve("the closing cam must act on the valve through a Desmodromic Closing Arm".into()));
         }
@@ -593,14 +707,35 @@ impl<'a> B<'a> {
             let mass = positive(&p, "inertia").map_err(&e)? / (li * li) + kg(&p, "mass_in").map_err(&e)?;
             let r_out = lo / li;
             let node = self.rt.nodes.len();
-            self.rt.nodes.push(Node { comp: c.name.clone(), m: mass, x: 0.0, v: 0.0, acc: 0.0, r_out, hold: p.num("return_force").map_err(&e)?.max(0.0), dir: -1.0, f: 0.0 });
+            self.rt.nodes.push(Node {
+                comp: c.name.clone(),
+                m: mass,
+                x: 0.0,
+                v: 0.0,
+                acc: 0.0,
+                r_out,
+                hold: p.num("return_force").map_err(&e)?.max(0.0),
+                dir: -1.0,
+                f: 0.0,
+            });
             let k = series(npm(&p, "k_in").map_err(&e)?, arm_k);
             let zeta = p.num("zeta").map_err(&e)?.max(0.0);
             let mut l = mk_link(&c.name, src, node, -1.0, k, 2.0 * zeta * (k * mass).sqrt());
             l.watch = Some(vn);
             let lk = self.add_link(l);
             chain.push((node, r_src, 0.0));
-            self.node_of.insert(*aid, NodeInfo { node, link: Some(lk), cam_link: None, r_in: r_src, r_out, gap: 0.0, k_arm: npm(&p, "k_arm").map_err(&e)? });
+            self.node_of.insert(
+                *aid,
+                NodeInfo {
+                    node,
+                    link: Some(lk),
+                    cam_link: None,
+                    r_in: r_src,
+                    r_out,
+                    gap: 0.0,
+                    k_arm: npm(&p, "k_arm").map_err(&e)?,
+                },
+            );
             src = Src::Node(node);
             r_src = r_out;
             arm_k = npm(&p, "k_arm").map_err(&e)?;
@@ -620,12 +755,23 @@ impl<'a> B<'a> {
         Ok(())
     }
 
-    fn actuators(&mut self, cx: &mut Ctx, shaft_interfaces: &HashMap<(u32, String), i32>, vid: u32, vi: usize) -> Result<(), String> {
+    fn actuators(
+        &mut self,
+        cx: &mut Ctx,
+        shaft_interfaces: &HashMap<(u32, String), i32>,
+        vid: u32,
+        vi: usize,
+    ) -> Result<(), String> {
         let vn = self.rt.valves[vi].node;
         for (aid, iface) in self.wires.all(vid, "actuator").to_vec() {
             let c = self.comp(aid)?;
             if c.kind != "vt_actuator" || iface != "valve" {
-                return Err(format!("{}: the 'actuator' interface is wired to {} ({}): wire it to the 'valve' interface of a Camless Valve Actuator", self.comp(vid)?.name, c.name, c.kind));
+                return Err(format!(
+                    "{}: the 'actuator' interface is wired to {} ({}): wire it to the 'valve' interface of a Camless Valve Actuator",
+                    self.comp(vid)?.name,
+                    c.name,
+                    c.kind
+                ));
             }
             let p = self.p(c);
             let e = ctx_err(&c.name);
@@ -694,7 +840,9 @@ fn cam_profile(p: &P) -> Result<Profile, String> {
         None => {
             let f = match p.func("table") {
                 FnSpec::Table { pts } => FnSpec::Table { pts: pts.iter().map(|q| [q[0], q[1] * 1e-3]).collect() },
-                FnSpec::File { path, x_col, y_col, scale, pts } => FnSpec::File { path, x_col, y_col, scale, pts: pts.iter().map(|q| [q[0], q[1] * 1e-3]).collect() },
+                FnSpec::File { path, x_col, y_col, scale, pts } => {
+                    FnSpec::File { path, x_col, y_col, scale, pts: pts.iter().map(|q| [q[0], q[1] * 1e-3]).collect() }
+                }
                 other => FnSpec::Table { pts: (0..360).map(|i| [i as f64, other.eval(i as f64) * 1e-3]).collect() },
             };
             Profile::from_table(&f, p.num("smooth")?.max(0.0))
@@ -704,11 +852,19 @@ fn cam_profile(p: &P) -> Result<Profile, String> {
 
 /// Drawing data of the valves of the valvetrain (one `Visual::Valvetrain` per valve, side by side along the camshaft
 /// axis) and the result channels each of them reads every frame (the values `VtRt::viz_values` records).
-fn build_viz(project: &Project, case: usize, rt: &Runtime, cam_of: &HashMap<u32, usize>, node_of: &HashMap<u32, NodeInfo>, valve_of: &HashMap<u32, usize>) -> (Vec<crate::assemble::Visual>, Vec<usize>) {
+fn build_viz(
+    project: &Project,
+    case: usize,
+    rt: &Runtime,
+    cam_of: &HashMap<u32, usize>,
+    node_of: &HashMap<u32, NodeInfo>,
+    valve_of: &HashMap<u32, usize>,
+) -> (Vec<crate::assemble::Visual>, Vec<usize>) {
     let wires = Wires::of(project);
     let chan = |f: &dyn Fn(&Ch) -> bool| rt.chans.iter().position(|c| f(&c.3)).unwrap_or(usize::MAX);
     // attribute given in mm, as metres
-    let attr = |c: &Component, key: &str, def: f64| P { comp: c, project, case }.num(key).map(|v| v * 1e-3).unwrap_or(def);
+    let attr =
+        |c: &Component, key: &str, def: f64| P { comp: c, project, case }.num(key).map(|v| v * 1e-3).unwrap_or(def);
     let mut visuals = vec![];
     let mut slots: Vec<usize> = vec![];
     let mut y = 0.0;
@@ -742,23 +898,46 @@ fn build_viz(project: &Project, case: usize, rt: &Runtime, cam_of: &HashMap<u32,
                 let prof = &rt.cams[ci].profile;
                 cam_peak = prof.h.iter().cloned().fold(0.0, f64::max) * 1e3;
                 stroke[1] = cam_peak;
-                cam = Some(CamViz::from_samples(&cc.name, attr(cc, "base_r", 0.016), attr(cc, "width", 0.012), face, face_r, &prof.h, &prof.v));
+                cam = Some(CamViz::from_samples(
+                    &cc.name,
+                    attr(cc, "base_r", 0.016),
+                    attr(cc, "width", 0.012),
+                    face,
+                    face_r,
+                    &prof.h,
+                    &prof.v,
+                ));
             }
             for eid in &elems {
                 let Some(ec) = project.comp(*eid) else { continue };
                 let mut part = match ec.kind.as_str() {
                     "vt_tappet" => Part { kind: PartKind::Tappet, lift: None, dims: [0.0; 2] },
-                    "vt_rocker" => Part { kind: PartKind::Rocker, lift: None, dims: [attr(ec, "l_in", 0.025), attr(ec, "l_out", 0.038)] },
-                    "vt_pushrod" => Part { kind: PartKind::Pushrod, lift: None, dims: [attr(ec, "length", 0.2), attr(ec, "diameter", 0.008)] },
+                    "vt_rocker" => Part {
+                        kind: PartKind::Rocker,
+                        lift: None,
+                        dims: [attr(ec, "l_in", 0.025), attr(ec, "l_out", 0.038)],
+                    },
+                    "vt_pushrod" => Part {
+                        kind: PartKind::Pushrod,
+                        lift: None,
+                        dims: [attr(ec, "length", 0.2), attr(ec, "diameter", 0.008)],
+                    },
                     "vt_hydraulic" => Part { kind: PartKind::Hydraulic, lift: None, dims: [0.0; 2] },
                     _ => continue,
                 };
                 // tappets and rockers are lumped parts with a lift of their own; pushrods and hydraulic links follow
-                if let Some(ni) = node_of.get(eid).map(|n| chan(&|k| matches!(k, Ch::NodeLift(j) if *j == n.node))).filter(|k| *k != usize::MAX) {
+                if let Some(ni) = node_of
+                    .get(eid)
+                    .map(|n| chan(&|k| matches!(k, Ch::NodeLift(j) if *j == n.node)))
+                    .filter(|k| *k != usize::MAX)
+                {
                     part.lift = Some(idx.len());
                     idx.push(ni);
                     // lift of the part in its own coordinate: the cam lift through the ratios of the chain up to it
-                    let r: f64 = node_of.get(eid).and_then(|n| valve.chain.iter().position(|c| c.0 == n.node)).map_or(1.0, |j| valve.chain[..=j].iter().map(|c| c.1).product());
+                    let r: f64 = node_of
+                        .get(eid)
+                        .and_then(|n| valve.chain.iter().position(|c| c.0 == n.node))
+                        .map_or(1.0, |j| valve.chain[..=j].iter().map(|c| c.1).product());
                     stroke.push(cam_peak * r);
                 }
                 parts.push(part);
@@ -777,7 +956,19 @@ fn build_viz(project: &Project, case: usize, rt: &Runtime, cam_of: &HashMap<u32,
         } else {
             pos
         };
-        let viz = Viz { slot: slots.len(), n_values: idx.len(), origin, quat, head_d, springs: valve.spring_links.len().min(3) as u8, cam, parts, lo: [0.0; 3], hi: [0.0; 3] }.finish(&stroke);
+        let viz = Viz {
+            slot: slots.len(),
+            n_values: idx.len(),
+            origin,
+            quat,
+            head_d,
+            springs: valve.spring_links.len().min(3) as u8,
+            cam,
+            parts,
+            lo: [0.0; 3],
+            hi: [0.0; 3],
+        }
+        .finish(&stroke);
         debug_assert!(viz.n_values >= N_BASE);
         slots.extend(idx);
         visuals.push(crate::assemble::Visual::Valvetrain { comp: c.id, name: c.name.clone(), viz: Arc::new(viz) });
@@ -786,7 +977,12 @@ fn build_viz(project: &Project, case: usize, rt: &Runtime, cam_of: &HashMap<u32,
 }
 
 /// Builds the valvetrain; None without `vt_*` components.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>) -> Result<Option<VtRt>, String> {
+pub(crate) fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    shaft_interfaces: &HashMap<(u32, String), i32>,
+) -> Result<Option<VtRt>, String> {
     if !project.components.iter().any(|c| is_vt(&c.kind)) {
         return Ok(None);
     }
@@ -819,9 +1015,26 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let e = ctx_err(&c.name);
         let m = positive(&p, "mass").map_err(&e)? * 1e-3;
         let node = b.rt.nodes.len();
-        b.rt.nodes.push(Node { comp: c.name.clone(), m, x: 0.0, v: 0.0, acc: 0.0, r_out: 1.0, hold: 0.0, dir: 1.0, f: 0.0 });
+        b.rt.nodes.push(Node {
+            comp: c.name.clone(),
+            m,
+            x: 0.0,
+            v: 0.0,
+            acc: 0.0,
+            r_out: 1.0,
+            hold: 0.0,
+            dir: 1.0,
+            f: 0.0,
+        });
         let seat = b.rt.links.len();
-        b.rt.links.push(mk_link(&format!("{} seat", c.name), Src::Ground, node, 1.0, npm(&p, "k_seat").map_err(&e)?, 0.0));
+        b.rt.links.push(mk_link(
+            &format!("{} seat", c.name),
+            Src::Ground,
+            node,
+            1.0,
+            npm(&p, "k_seat").map_err(&e)?,
+            0.0,
+        ));
         let mut v = ValveRt::new(&c.name, node, seat);
         let gf = p.func("gas_force");
         if gf != (FnSpec::Const { v: 0.0 }) {
@@ -830,7 +1043,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         b.valve_of.insert(c.id, b.rt.valves.len());
         b.rt.valves.push(v);
     }
-    let valves: Vec<(u32, usize)> = project.components.iter().filter(|c| c.kind == "vt_valve").map(|c| (c.id, b.valve_of[&c.id])).collect();
+    let valves: Vec<(u32, usize)> =
+        project.components.iter().filter(|c| c.kind == "vt_valve").map(|c| (c.id, b.valve_of[&c.id])).collect();
     for (vid, vi) in &valves {
         let vc = b.comp(*vid)?;
         b.add_springs(*vid, *vi)?;
@@ -869,10 +1083,28 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     for (vid, vi) in &valves {
         let vc = b.comp(*vid)?;
         if b.rt.valves[*vi].cam.is_none() && b.rt.valves[*vi].acts.is_empty() {
-            return Err(format!("{}: nothing drives the valve: wire the 'in' interface to a chain from a cam or the 'actuator' interface to a camless actuator", vc.name));
+            return Err(format!(
+                "{}: nothing drives the valve: wire the 'in' interface to a chain from a cam or the 'actuator' interface to a camless actuator",
+                vc.name
+            ));
         }
     }
-    let B { rt, drives, couples, cam_info, valve_of, springs, rod_link, node_of, hyd_of, act_of, spring_of, cam_of, log, .. } = b;
+    let B {
+        rt,
+        drives,
+        couples,
+        cam_info,
+        valve_of,
+        springs,
+        rod_link,
+        node_of,
+        hyd_of,
+        act_of,
+        spring_of,
+        cam_of,
+        log,
+        ..
+    } = b;
     let mut rt = rt;
     // result channels
     let mut chans: Vec<(String, String, String, Ch)> = vec![];
@@ -944,7 +1176,19 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     rt.chans = chans;
     let (viz_visuals, viz_slots) = build_viz(project, case, &rt, &cam_of, &node_of, &valve_of);
     cx.visuals.extend(viz_visuals);
-    let mut vt = VtRt { rt, drives, couples, buf: Arc::new(Mutex::new(vec![])), gas: vec![], valve_of, cam_info, springs, rods: rod_link.iter().filter_map(|(id, li)| project.comp(*id).map(|c| (c.name.clone(), *li))).collect(), saved_rpm: HashMap::new(), viz_slots };
+    let mut vt = VtRt {
+        rt,
+        drives,
+        couples,
+        buf: Arc::new(Mutex::new(vec![])),
+        gas: vec![],
+        valve_of,
+        cam_info,
+        springs,
+        rods: rod_link.iter().filter_map(|(id, li)| project.comp(*id).map(|c| (c.name.clone(), *li))).collect(),
+        saved_rpm: HashMap::new(),
+        viz_slots,
+    };
     vt.rt.prepare();
     vt.feed(&mut cx.sim, 1e-3);
     vt.rt.init_state();
@@ -960,9 +1204,26 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let Some(&vi) = vt.valve_of.get(&c.id) else { continue };
         let v = &vt.rt.valves[vi];
         let name = c.name.as_str();
-        let kind = if v.cam.is_some() && !v.close_links.is_empty() { "desmodromic" } else if !v.hyds.is_empty() { "hydraulic lost motion" } else if v.cam.is_none() { "camless" } else { "spring-closed" };
-        let fs = vt.rt.float_speed(vi).map(|w| format!(", kinematic float speed {:.0} cam rpm", w * 30.0 / PI)).unwrap_or_default();
-        cx.log.push(format!("valvetrain {name}: {kind} valve, nominal lift {:.2} mm, {} spring(s){fs}; sub-step <= {:.2} us", v.lift_nom * 1e3, v.spring_links.len(), vt.rt.h_max * 1e6));
+        let kind = if v.cam.is_some() && !v.close_links.is_empty() {
+            "desmodromic"
+        } else if !v.hyds.is_empty() {
+            "hydraulic lost motion"
+        } else if v.cam.is_none() {
+            "camless"
+        } else {
+            "spring-closed"
+        };
+        let fs = vt
+            .rt
+            .float_speed(vi)
+            .map(|w| format!(", kinematic float speed {:.0} cam rpm", w * 30.0 / PI))
+            .unwrap_or_default();
+        cx.log.push(format!(
+            "valvetrain {name}: {kind} valve, nominal lift {:.2} mm, {} spring(s){fs}; sub-step <= {:.2} us",
+            v.lift_nom * 1e3,
+            v.spring_links.len(),
+            vt.rt.h_max * 1e6
+        ));
     }
     Ok(Some(vt))
 }
@@ -1032,13 +1293,27 @@ impl VtRt {
                 let which = match (cc.kind.as_str(), iface.as_str()) {
                     ("gas_cylinder", "intake_valve") => 0,
                     ("gas_cylinder", "exhaust_valve") => 1,
-                    _ => return Err(format!("{}: the 'lift' interface is wired to '{iface}' of {}: wire it to the intake_valve or exhaust_valve interface of an Engine Cylinder", project.comp(vid).map(|c| c.name.as_str()).unwrap_or("valve"), cc.name)),
+                    _ => {
+                        return Err(format!(
+                            "{}: the 'lift' interface is wired to '{iface}' of {}: wire it to the intake_valve or exhaust_valve interface of an Engine Cylinder",
+                            project.comp(vid).map(|c| c.name.as_str()).unwrap_or("valve"),
+                            cc.name
+                        ));
+                    }
                 };
                 let Some(ci) = gas.net.cyls.iter().position(|c| c.comp == cc.name) else {
-                    return Err(format!("{}: the engine cylinder {} is not part of the gas network", project.comp(vid).map(|c| c.name.as_str()).unwrap_or("valve"), cc.name));
+                    return Err(format!(
+                        "{}: the engine cylinder {} is not part of the gas network",
+                        project.comp(vid).map(|c| c.name.as_str()).unwrap_or("valve"),
+                        cc.name
+                    ));
                 };
                 let slot = gas.net.lifts.len();
-                gas.net.lifts.push(crate::gas::net::LiftTrack { t0: 0.0, dt: 1.0, x: self.rt.valves[vi].track.clone() });
+                gas.net.lifts.push(crate::gas::net::LiftTrack {
+                    t0: 0.0,
+                    dt: 1.0,
+                    x: self.rt.valves[vi].track.clone(),
+                });
                 gas.net.cyls[ci].ext[which] = Some(slot);
                 self.gas.push(GasLift { valve: vi, slot });
             }
@@ -1048,7 +1323,12 @@ impl VtRt {
 
     /// Advances the valvetrain over a study step with the shaft states of the step start, loads the Chrono shafts with the
     /// camshaft torques and hands the valve lift to the gas network.
-    pub(crate) fn step(&mut self, sim: &mut Sim, dt: f64, gas: Option<&mut crate::gas::link::GasRt>) -> Result<(), String> {
+    pub(crate) fn step(
+        &mut self,
+        sim: &mut Sim,
+        dt: f64,
+        gas: Option<&mut crate::gas::link::GasRt>,
+    ) -> Result<(), String> {
         if !(dt > 0.0) {
             return Ok(());
         }
@@ -1129,7 +1409,20 @@ impl VtRt {
     /// x-y curves: cam profile (lift, velocity, acceleration, jerk over the cam angle), valve lift and forces over the cam angle.
     pub fn curves(&self, out: &mut Vec<Curve>) {
         let rt = &self.rt;
-        let mut push = |comp: &str, name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>| out.push(Curve { comp: comp.to_string(), name: name.to_string(), x_name: xn.to_string(), x_unit: xu.to_string(), unit: u.to_string(), x, y, log_x: false, log_y: false, domain: CurveDomain::Valvetrain });
+        let mut push = |comp: &str, name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>| {
+            out.push(Curve {
+                comp: comp.to_string(),
+                name: name.to_string(),
+                x_name: xn.to_string(),
+                x_unit: xu.to_string(),
+                unit: u.to_string(),
+                x,
+                y,
+                log_x: false,
+                log_y: false,
+                domain: CurveDomain::Valvetrain,
+            })
+        };
         for (ci, cam) in rt.cams.iter().enumerate() {
             if !self.cam_info.get(ci).is_some_and(|i| i.plot) {
                 continue;
@@ -1137,20 +1430,76 @@ impl VtRt {
             let pr = &cam.profile;
             let idx: Vec<usize> = (0..pr.len()).step_by((pr.len() / 720).max(1)).collect();
             let x: Vec<f64> = idx.iter().map(|&i| pr.angle(i).to_degrees()).collect();
-            push(&cam.comp, "profile lift", "cam angle", "deg", "mm", x.clone(), idx.iter().map(|&i| pr.h[i] * 1e3).collect());
-            push(&cam.comp, "profile velocity dh/dφ", "cam angle", "deg", "mm/rad", x.clone(), idx.iter().map(|&i| pr.v[i] * 1e3).collect());
-            push(&cam.comp, "profile acceleration d²h/dφ²", "cam angle", "deg", "mm/rad²", x.clone(), idx.iter().map(|&i| pr.a[i] * 1e3).collect());
-            push(&cam.comp, "profile jerk d³h/dφ³", "cam angle", "deg", "mm/rad³", x, idx.iter().map(|&i| pr.j[i] * 1e3).collect());
+            push(
+                &cam.comp,
+                "profile lift",
+                "cam angle",
+                "deg",
+                "mm",
+                x.clone(),
+                idx.iter().map(|&i| pr.h[i] * 1e3).collect(),
+            );
+            push(
+                &cam.comp,
+                "profile velocity dh/dφ",
+                "cam angle",
+                "deg",
+                "mm/rad",
+                x.clone(),
+                idx.iter().map(|&i| pr.v[i] * 1e3).collect(),
+            );
+            push(
+                &cam.comp,
+                "profile acceleration d²h/dφ²",
+                "cam angle",
+                "deg",
+                "mm/rad²",
+                x.clone(),
+                idx.iter().map(|&i| pr.a[i] * 1e3).collect(),
+            );
+            push(
+                &cam.comp,
+                "profile jerk d³h/dφ³",
+                "cam angle",
+                "deg",
+                "mm/rad³",
+                x,
+                idx.iter().map(|&i| pr.j[i] * 1e3).collect(),
+            );
         }
         for v in &rt.valves {
             if v.ang.is_none() {
                 continue;
             }
             let x: Vec<f64> = (0..BINS).map(|b| (b as f64 + 0.5) * v.period_deg / BINS as f64).collect();
-            push(&v.comp, "valve lift over the cam angle", "cam angle", "deg", "mm", x.clone(), v.bin_lift.iter().map(|y| y * 1e3).collect());
+            push(
+                &v.comp,
+                "valve lift over the cam angle",
+                "cam angle",
+                "deg",
+                "mm",
+                x.clone(),
+                v.bin_lift.iter().map(|y| y * 1e3).collect(),
+            );
             if v.cam.is_some() {
-                push(&v.comp, "kinematic (rigid) lift over the cam angle", "cam angle", "deg", "mm", x.clone(), v.bin_kin.iter().map(|y| y * 1e3).collect());
-                push(&v.comp, "cam contact force over the cam angle", "cam angle", "deg", "N", x.clone(), v.bin_force.clone());
+                push(
+                    &v.comp,
+                    "kinematic (rigid) lift over the cam angle",
+                    "cam angle",
+                    "deg",
+                    "mm",
+                    x.clone(),
+                    v.bin_kin.iter().map(|y| y * 1e3).collect(),
+                );
+                push(
+                    &v.comp,
+                    "cam contact force over the cam angle",
+                    "cam angle",
+                    "deg",
+                    "N",
+                    x.clone(),
+                    v.bin_force.clone(),
+                );
             }
             push(&v.comp, "spring force over the cam angle", "cam angle", "deg", "N", x, v.bin_spring.clone());
         }
@@ -1175,7 +1524,13 @@ impl VtRt {
         }
         for (ci, cam) in rt.cams.iter().enumerate() {
             let lim = self.cam_info.get(ci).map_or(f64::INFINITY, |i| i.hertz_limit);
-            s.push_str(&format!("valvetrain {}: peak cam torque {:.3} N·m, peak Hertz stress {:.0} MPa{}\n", cam.comp, cam.q_peak, cam.hertz_peak * 1e-6, if cam.hertz_peak > lim { " (ABOVE the allowable stress)" } else { "" }));
+            s.push_str(&format!(
+                "valvetrain {}: peak cam torque {:.3} N·m, peak Hertz stress {:.0} MPa{}\n",
+                cam.comp,
+                cam.q_peak,
+                cam.hertz_peak * 1e-6,
+                if cam.hertz_peak > lim { " (ABOVE the allowable stress)" } else { "" }
+            ));
         }
         s.push_str(&format!("valvetrain: {} sub-steps, sub-step {:.2} us", rt.substeps, rt.h_max * 1e6));
         s
@@ -1187,7 +1542,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     if !p.components.iter().any(|c| is_vt(&c.kind)) {
         return;
     }
-    let issue = |out: &mut Vec<Issue>, error: bool, id: Option<u32>, m: String| out.push(Issue { error, comp: id, conn: None, msg: m });
+    let issue = |out: &mut Vec<Issue>, error: bool, id: Option<u32>, m: String| {
+        out.push(Issue { error, comp: id, conn: None, msg: m })
+    };
     if p.study.kind != StudyKind::Transient {
         issue(out, true, None, "valvetrains run in the Transient study".into());
     }
@@ -1198,7 +1555,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in p.components.iter().filter(|c| is_vt(&c.kind)) {
         match c.kind.as_str() {
             "vt_valve" => {
-                let (has_in, has_close, has_act) = (!w.all(c.id, "in").is_empty(), !w.all(c.id, "close").is_empty(), !w.all(c.id, "actuator").is_empty());
+                let (has_in, has_close, has_act) = (
+                    !w.all(c.id, "in").is_empty(),
+                    !w.all(c.id, "close").is_empty(),
+                    !w.all(c.id, "actuator").is_empty(),
+                );
                 if !has_in && !has_act {
                     issue(out, true, Some(c.id), "nothing drives the valve: wire its 'in' interface to a chain from a cam (tappet, pushrod, rocker) or its 'actuator' interface to a camless actuator".into());
                 }
@@ -1207,11 +1568,21 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if has_close {
                     match trace(p, &w, c.id, "close") {
-                        Ok((_, arms)) if arms.is_empty() => issue(out, true, Some(c.id), "the closing cam must act on the valve through a Desmodromic Closing Arm".into()),
+                        Ok((_, arms)) if arms.is_empty() => issue(
+                            out,
+                            true,
+                            Some(c.id),
+                            "the closing cam must act on the valve through a Desmodromic Closing Arm".into(),
+                        ),
                         Ok((_, arms)) => {
                             for a in arms {
                                 if p.comp(a).is_some_and(|a| a.kind != "vt_desmo") {
-                                    issue(out, true, Some(a), "only Desmodromic Closing Arms can be part of the closing chain".into());
+                                    issue(
+                                        out,
+                                        true,
+                                        Some(a),
+                                        "only Desmodromic Closing Arms can be part of the closing chain".into(),
+                                    );
                                 }
                             }
                         }
@@ -1219,14 +1590,26 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                 }
                 if w.all(c.id, "spring").is_empty() && !has_close && !has_act {
-                    issue(out, false, Some(c.id), "the valve has no spring, closing arm or actuator: nothing closes it".into());
+                    issue(
+                        out,
+                        false,
+                        Some(c.id),
+                        "the valve has no spring, closing arm or actuator: nothing closes it".into(),
+                    );
                 }
                 for (id, i) in w.all(c.id, "spring") {
                     if p.comp(*id).is_some_and(|x| x.kind != "vt_spring") || i != "valve" {
-                        issue(out, true, Some(c.id), "the 'spring' interface is wired to a part that is not a Valve Spring".into());
+                        issue(
+                            out,
+                            true,
+                            Some(c.id),
+                            "the 'spring' interface is wired to a part that is not a Valve Spring".into(),
+                        );
                     }
                 }
-                if let Some(v) = val(c, "mass") && !(v > 0.0) {
+                if let Some(v) = val(c, "mass")
+                    && !(v > 0.0)
+                {
                     issue(out, true, Some(c.id), "the valve mass must be positive".into());
                 }
             }
@@ -1235,13 +1618,29 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     issue(out, false, Some(c.id), "the cam drives nothing: wire 'follower' to the 'in' interface of a tappet, rocker, pushrod or valve".into());
                 }
                 if choice(c, "speed_drive").starts_with("Shaft") && w.all(c.id, "shaft").is_empty() {
-                    issue(out, true, Some(c.id), "the shaft drive needs a shaft wired to the 'shaft' interface (or choose the speed function)".into());
+                    issue(
+                        out,
+                        true,
+                        Some(c.id),
+                        "the shaft drive needs a shaft wired to the 'shaft' interface (or choose the speed function)"
+                            .into(),
+                    );
                 }
                 let prof = choice(c, "profile");
                 if GENERATED.contains(&prof.as_str()) {
                     if let Some(f) = Family::of(&prof) {
                         let g = |k: &str| val(c, k).unwrap_or(0.0);
-                        let lobe = Lobe { family: f, lift: g("lift") * 1e-3, nose: g("nose").to_radians(), dur_open: g("dur_open").to_radians(), dur_close: g("dur_close").to_radians(), ramp_h: g("ramp_h") * 1e-3, ramp_dur: g("ramp_dur").to_radians(), nose_acc: g("nose_k"), n: g("lobes").round().max(1.0) as usize };
+                        let lobe = Lobe {
+                            family: f,
+                            lift: g("lift") * 1e-3,
+                            nose: g("nose").to_radians(),
+                            dur_open: g("dur_open").to_radians(),
+                            dur_close: g("dur_close").to_radians(),
+                            ramp_h: g("ramp_h") * 1e-3,
+                            ramp_dur: g("ramp_dur").to_radians(),
+                            nose_acc: g("nose_k"),
+                            n: g("lobes").round().max(1.0) as usize,
+                        };
                         for m in lobe.problems() {
                             issue(out, true, Some(c.id), m);
                         }
@@ -1249,13 +1648,20 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             issue(out, true, Some(c.id), "the polydyne nose curvature k must be between 2 and 8 (outside this range the flank polynomial is not monotone)".into());
                         }
                     }
-                } else if let crate::model::Value::Func(f) = c.params.get("table").cloned().unwrap_or(crate::model::Value::Num(0.0)) {
+                } else if let crate::model::Value::Func(f) =
+                    c.params.get("table").cloned().unwrap_or(crate::model::Value::Num(0.0))
+                {
                     let n = match &f {
                         FnSpec::Table { pts } | FnSpec::File { pts, .. } => pts.len(),
                         _ => 8,
                     };
                     if n < 4 {
-                        issue(out, true, Some(c.id), "the lift table needs at least 4 points over the cam angle 0…360°".into());
+                        issue(
+                            out,
+                            true,
+                            Some(c.id),
+                            "the lift table needs at least 4 points over the cam angle 0…360°".into(),
+                        );
                     }
                 }
                 if val(c, "ratio").is_some_and(|r| !(r > 0.0)) {
@@ -1290,7 +1696,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     issue(out, true, Some(c.id), "the actuator is not wired to a valve: connect 'valve' to the 'actuator' interface of a Poppet Valve".into());
                 }
                 if choice(c, "speed_drive").starts_with("Shaft") && w.all(c.id, "timing").is_empty() {
-                    issue(out, true, Some(c.id), "the shaft timing needs a shaft wired to the 'timing' interface (or choose the speed function)".into());
+                    issue(
+                        out,
+                        true,
+                        Some(c.id),
+                        "the shaft timing needs a shaft wired to the 'timing' interface (or choose the speed function)"
+                            .into(),
+                    );
                 }
             }
             _ => {}

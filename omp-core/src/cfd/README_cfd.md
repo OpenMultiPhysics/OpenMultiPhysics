@@ -5,9 +5,9 @@
 OpenMultiPhysics provides three complementary fluid-dynamics solvers alongside aeroelastic flutter and positive-displacement rotor analysis:
 
 * **GPU Lattice Boltzmann (`omp-lbm`, `cfd_*`)** — pure-Rust CubeCL (`wgpu` / CUDA) explicit LBM for 2D/3D external and internal aerodynamics, thermal buoyancy, conjugate heat transfer, species/reactions, VOF free surfaces with wave makers, Lagrangian particles/sprays/DEP, porous/fan zones, Carreau–Yasuda rheology, MHD Lorentz forcing, rotors/propellers, FW-H aeroacoustics, and strongly coupled rigid/FE fluid–structure interaction.
-* **Pure-Rust Smoothed Particle Hydrodynamics (`omp/src/sph/`, `sph_*`)** — multi-core Lagrangian free-surface liquid solver (DFSPH and $\delta$-WCSPH) with surface tension, wall wetting, Carreau–Yasuda rheology, thermal conduction/buoyancy, and two-way rigid-body FSI.
-* **Pure-Rust 2D Finite Volume (`omp/src/pde/fvm/`, `fvm_flow_2d`, `fvm_twofluid_2d`)** — unstructured cell-centered incompressible RANS/LES/DDES, discrete-ordinates radiation, discrete-adjoint shape sensitivities, mixture cavitation, and Euler–Euler two-fluid flow with RPI subcooled wall boiling.
-* **Aeroelastic Flutter (`omp/src/turbo/flutter.rs`, `omp/src/cfd/pd_flutter.rs`)** — exact Theodorsen V–g and Hassig p–k 2-DOF flutter/divergence solvers plus time-domain Hilbert-envelope / log-decrement damping extraction and positive-displacement Roots/scroll IBM geometry utilities.
+* **Pure-Rust Smoothed Particle Hydrodynamics (`omp-core/src/sph/`, `sph_*`)** — multi-core Lagrangian free-surface liquid solver (DFSPH and $\delta$-WCSPH) with surface tension, wall wetting, Carreau–Yasuda rheology, thermal conduction/buoyancy, and two-way rigid-body FSI.
+* **Pure-Rust 2D Finite Volume (`omp-core/src/pde/fvm/`, `fvm_flow_2d`, `fvm_twofluid_2d`)** — unstructured cell-centered incompressible RANS/LES/DDES, discrete-ordinates radiation, discrete-adjoint shape sensitivities, mixture cavitation, and Euler–Euler two-fluid flow with RPI subcooled wall boiling.
+* **Aeroelastic Flutter (`omp-core/src/turbo/flutter.rs`, `omp-core/src/cfd/pd_flutter.rs`)** — exact Theodorsen V–g and Hassig p–k 2-DOF flutter/divergence solvers plus time-domain Hilbert-envelope / log-decrement damping extraction and positive-displacement Roots/scroll IBM geometry utilities.
 
 ---
 
@@ -65,7 +65,7 @@ A domain can transport up to 16 chemical species from the Gas Setup mechanism (`
 
 ### Droplets and spray (`cfd_particles`, droplet mode)
 
-In *Droplets (one-way parcels: evaporation, erosion)* mode, parcels advance on the host (`omp/src/cfd/spray.rs`) using the lattice gas velocity: Schiller–Naumann drag with exact exponential update, gravity with buoyancy, optional $d^2$-law evaporation, and Finnie wall erosion. Droplets do not act back on the fluid; unavailable with followed boxes, strong coupling, or erosion on 2D $z$ faces.
+In *Droplets (one-way parcels: evaporation, erosion)* mode, parcels advance on the host (`omp-core/src/cfd/spray.rs`) using the lattice gas velocity: Schiller–Naumann drag with exact exponential update, gravity with buoyancy, optional $d^2$-law evaporation, and Finnie wall erosion. Droplets do not act back on the fluid; unavailable with followed boxes, strong coupling, or erosion on 2D $z$ faces.
 
 * **Evaporation:** `Off`, `Isothermal droplet (d²-law)` ($d(d^2)/dt = -K$, $K = 4\,\text{Sh}\,\rho_g D_v \ln(1 + B_M)/\rho_l$, Spalding mass transfer number $B_M$, Ranz–Marshall Sherwood number with $\text{Sh} = 2$ in still gas), or `Lumped droplet temperature (wet bulb)` relaxing to the wet-bulb temperature; Clausius–Clapeyron vapor pressure from `t_boil`, gas properties from the domain. A droplet of initial diameter $d_0$ in still dry air has lifetime $d_0^2/K$.
 * **Erosion (`Finnie (ductile metal)`):** Finnie (1960) cutting wear on `erosion_wall` with wall flow stress `flow_stress`, $\psi$ (`fin_psi`), and $K$ (`fin_k`); parcels rebound with restitution `restitution` (or stick at 0). Solid-particle correlation: for liquid droplets it provides angle dependence and order-of-magnitude wear only.
@@ -80,9 +80,9 @@ In *Droplets (one-way parcels: evaporation, erosion)* mode, parcels advance on t
 
 ---
 
-## 2. Pure-Rust SPH fluid & two-way FSI (`omp/src/sph/`, `sph_*`)
+## 2. Pure-Rust SPH fluid & two-way FSI (`omp-core/src/sph/`, `sph_*`)
 
-The pure-Rust multi-core Smoothed Particle Hydrodynamics module (`omp/src/sph/`) solves violent free-surface liquid flows, splashes, sloshing, gearbox oil churning, and two-way rigid-body FSI without requiring an external helper process.
+The pure-Rust multi-core Smoothed Particle Hydrodynamics module (`omp-core/src/sph/`) solves violent free-surface liquid flows, splashes, sloshing, gearbox oil churning, and two-way rigid-body FSI without requiring an external helper process.
 
 ### Components
 
@@ -107,7 +107,7 @@ The pure-Rust multi-core Smoothed Particle Hydrodynamics module (`omp/src/sph/`)
 
 ---
 
-## 3. 2D finite-volume incompressible flow & two-fluid boiling (`omp/src/pde/fvm/`)
+## 3. 2D finite-volume incompressible flow & two-fluid boiling (`omp-core/src/pde/fvm/`)
 
 Two pure-Rust standalone finite-volume components (`fvm_flow_2d` and `fvm_twofluid_2d`) run directly without Chrono or external helpers.
 
@@ -130,7 +130,7 @@ Runs in **Static** (steady `SIMPLEC` or `SIMPLE`) and **Transient** (time-accura
 
 ### Euler–Euler two-fluid flow & subcooled boiling (`fvm_twofluid_2d`)
 
-Transient finite-volume two-fluid solver (`omp/src/pde/fvm/multiphase.rs`, `wall_boiling.rs`, `twofluid_model.rs`) for incompressible liquid and dispersed phases ($\alpha_c + \alpha_d = 1$) on either a 2D **Bubble column** ($W \times H$) or an area-averaged 1D **Heated tube** ($D, L$). Solves separate non-conservative phase momentum equations coupled by `Schiller-Naumann` or `Stokes` drag ($K = \frac{3}{4} C_D \alpha_d \alpha_c \rho_c |u_r|/d$) and a shared pressure via phase-coupled SIMPLE with partial elimination of drag and Rhie–Chow phase fluxes (exact phase volume conservation).
+Transient finite-volume two-fluid solver (`omp-core/src/pde/fvm/multiphase.rs`, `wall_boiling.rs`, `twofluid_model.rs`) for incompressible liquid and dispersed phases ($\alpha_c + \alpha_d = 1$) on either a 2D **Bubble column** ($W \times H$) or an area-averaged 1D **Heated tube** ($D, L$). Solves separate non-conservative phase momentum equations coupled by `Schiller-Naumann` or `Stokes` drag ($K = \frac{3}{4} C_D \alpha_d \alpha_c \rho_c |u_r|/d$) and a shared pressure via phase-coupled SIMPLE with partial elimination of drag and Rhie–Chow phase fluxes (exact phase volume conservation).
 
 * **Subcooled flow boiling (`boiling = true`):** Solves the liquid energy equation with vapor at saturation ($T_{\text{sat}}$), **RPI wall heat-flux partitioning** $q_w = q_c + q_q + q_e$ (Kurul & Podowski closures: Tolubinsky–Kostanchuk departure diameter, Cole bubble frequency, Lemmert–Chawla nucleation site density, Del Valle–Kenning area of influence, Dittus–Boelter or prescribed $h_c$), and **Ranz–Marshall bulk condensation** ($\Gamma = 6 h \alpha_v (T_l - T_{\text{sat}})/(d h_{lv})$, implicit in $\alpha_v$), closing the mixture energy balance to solver tolerance (`energy balance residual`).
 * **Validity:** Dispersed bubbly flow ($\alpha_d \lesssim 0.3\text{--}0.5$); no lift, wall lubrication, or turbulent dispersion; sub-CHF boiling; constant phase properties.
@@ -138,10 +138,10 @@ Transient finite-volume two-fluid solver (`omp/src/pde/fvm/multiphase.rs`, `wall
 
 ---
 
-## 4. Aeroelastic flutter (`omp/src/turbo/flutter.rs`, `omp/src/cfd/pd_flutter.rs`)
+## 4. Aeroelastic flutter (`omp-core/src/turbo/flutter.rs`, `omp-core/src/cfd/pd_flutter.rs`)
 
-* **2-DOF pitch–plunge flutter & static divergence (`omp/src/turbo/flutter.rs`):** Solves the classic typical-section aeroelastic equations (`TypicalSectionParams`: semi-chord $b$, mass ratio $\mu = m/(\pi \rho b^2)$, elastic axis $a$, CG offset $x_\alpha$, radius of gyration squared $r_\alpha^2$, uncoupled frequencies $\omega_h, \omega_\alpha$, hysteretic loss factors $g_h, g_\alpha$, air density $\rho$) using exact Theodorsen circulation $C(k) = H_1^{(2)}(k)/(H_1^{(2)}(k) + i H_0^{(2)}(k))$ (Theodorsen 1935, evaluated via `wbm::special::hankel2_01`):
+* **2-DOF pitch–plunge flutter & static divergence (`omp-core/src/turbo/flutter.rs`):** Solves the classic typical-section aeroelastic equations (`TypicalSectionParams`: semi-chord $b$, mass ratio $\mu = m/(\pi \rho b^2)$, elastic axis $a$, CG offset $x_\alpha$, radius of gyration squared $r_\alpha^2$, uncoupled frequencies $\omega_h, \omega_\alpha$, hysteretic loss factors $g_h, g_\alpha$, air density $\rho$) using exact Theodorsen circulation $C(k) = H_1^{(2)}(k)/(H_1^{(2)}(k) + i H_0^{(2)}(k))$ (Theodorsen 1935, evaluated via `wbm::special::hankel2_01`):
   * **Static torsional divergence (`static_divergence_speed`):** $U_{\text{div}} = b \omega_\alpha \sqrt{\mu r_\alpha^2 / (1 + 2a)}$ ($\infty$ when $a \le -0.5$).
   * **V–g (K-method) (`solve_flutter_vg`):** Sweeps reduced frequency $k = \omega b / U$ with eigenvector inner-product branch tracking to locate flutter onset speed $U_F$, frequency $\omega_F$, and $k_F$.
   * **Hassig p–k iteration (`solve_flutter_pk`):** True modal damping/frequency iteration (Hassig 1971) at prescribed airspeeds.
-* **Time-domain aeroelastic damping & PD rotor IBM utilities (`omp/src/cfd/pd_flutter.rs`):** Extracts modal damping ratios from coupled LBM + FE wing time histories (example: `aeroelastic_wing_flutter_vg`, `cfd_flex_wing`) via log-decrement and FFT Hilbert-envelope tracking (Marple 1999), and builds cycloidal Roots lobe and orbiting involute scroll IBM meshes with pocket $p\text{--}V$ extraction (Litvin & Fuentes 2004).
+* **Time-domain aeroelastic damping & PD rotor IBM utilities (`omp-core/src/cfd/pd_flutter.rs`):** Extracts modal damping ratios from coupled LBM + FE wing time histories (example: `aeroelastic_wing_flutter_vg`, `cfd_flex_wing`) via log-decrement and FFT Hilbert-envelope tracking (Marple 1999), and builds cycloidal Roots lobe and orbiting involute scroll IBM meshes with pocket $p\text{--}V$ extraction (Litvin & Fuentes 2004).

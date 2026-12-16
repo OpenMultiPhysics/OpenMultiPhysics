@@ -23,26 +23,21 @@
 //!   L_{\text{h}} = L_{\text{yr}} \, H_{\text{yr,eff}}$$
 //!   with two-parameter Weibull $B_{10}$ and $B_1$ scaling via [`crate::life::project`].
 
-use crate::assemble::P;
-use crate::life::monitor::{find_channel, to_kelvin, Report};
-use crate::life::project::{emit_projection, project_from_life_h, ProjectionSpec};
+use crate::life::monitor::{Report, find_channel, to_kelvin};
+use crate::life::project::{ProjectionSpec, emit_projection, project_from_life_h};
 use crate::life::rainflow;
 use crate::life::sn::{MeanStress, SnCurve};
-use crate::life::thermal::{arrhenius_life, Bayerer, Lesit, NorrisLandzberg, SolderRef};
-use crate::model::{fmt_num, Component, Project, Value};
+use crate::life::thermal::{Bayerer, Lesit, NorrisLandzberg, SolderRef, arrhenius_life};
+use crate::model::{Component, Project, Value, fmt_num};
+use crate::params::P;
 use crate::run::CaseResult;
 
 /// Operating modes of `ctl_life_mission`.
-pub const MISSION_MODES: &[&str] = &[
-    "Multi-case weighted",
-    "LUT duty histogram",
-];
+pub const MISSION_MODES: &[&str] = &["Multi-case weighted", "LUT duty histogram"];
 
 /// Interpretation of weights in `"Multi-case weighted"` mode.
-pub const MISSION_WEIGHT_MODES: &[&str] = &[
-    "Fractional weights (normalized to sum = 1)",
-    "Annual hours per case (h/yr)",
-];
+pub const MISSION_WEIGHT_MODES: &[&str] =
+    &["Fractional weights (normalized to sum = 1)", "Annual hours per case (h/yr)"];
 
 /// Damage law used for inter-case macro thermal transitions in `"Multi-case weighted"` mode.
 pub const MACRO_LAWS: &[&str] = &[
@@ -117,11 +112,7 @@ pub fn resolve_mission_table(project: &Project, lut_comp: &str, table_name: &str
                     let xs = parse_num_list(&comp_text_param(c, "inline_x"));
                     let ys = parse_num_list(&comp_text_param(c, "inline_y"));
                     if !xs.is_empty() && xs.len() == ys.len() {
-                        return Some(MissionTable::Lut1D {
-                            xs,
-                            ys,
-                            source: format!("ctl_lut1d '{}'", c.name),
-                        });
+                        return Some(MissionTable::Lut1D { xs, ys, source: format!("ctl_lut1d '{}'", c.name) });
                     }
                 } else {
                     let xs = parse_num_list(&comp_text_param(c, "inline_x"));
@@ -129,12 +120,7 @@ pub fn resolve_mission_table(project: &Project, lut_comp: &str, table_name: &str
                     let rows = parse_matrix_flat(&comp_text_param(c, "inline_z"));
                     let z: Vec<f64> = rows.into_iter().flatten().collect();
                     if !xs.is_empty() && !ys.is_empty() && z.len() == xs.len() * ys.len() {
-                        return Some(MissionTable::Lut2D {
-                            xs,
-                            ys,
-                            z,
-                            source: format!("ctl_lut2d '{}'", c.name),
-                        });
+                        return Some(MissionTable::Lut2D { xs, ys, z, source: format!("ctl_lut2d '{}'", c.name) });
                     }
                 }
             }
@@ -252,7 +238,12 @@ pub fn resolve_case_weights(
         match t {
             MissionTable::Lut1D { xs, ys, source } => {
                 // If table length matches n directly, use y values in case order; otherwise sample by 1-based case index (1..=n).
-                if ys.len() == n && xs.iter().enumerate().all(|(i, &x)| (x - (i as f64 + 1.0)).abs() < 1e-6 || (x - i as f64).abs() < 1e-6) {
+                if ys.len() == n
+                    && xs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &x)| (x - (i as f64 + 1.0)).abs() < 1e-6 || (x - i as f64).abs() < 1e-6)
+                {
                     return (ys.iter().map(|v| v.max(0.0)).collect(), source.clone());
                 }
                 let xp = case_x_param.trim();
@@ -305,9 +296,8 @@ pub fn resolve_case_weights(
                 // Option C: row sums when nx == n
                 if xs.len() == n {
                     let ny = ys.len();
-                    let w: Vec<f64> = (0..n)
-                        .map(|i| z[i * ny..(i + 1) * ny].iter().map(|v| v.max(0.0)).sum())
-                        .collect();
+                    let w: Vec<f64> =
+                        (0..n).map(|i| z[i * ny..(i + 1) * ny].iter().map(|v| v.max(0.0)).sum()).collect();
                     return (w, source.clone());
                 }
             }
@@ -350,10 +340,20 @@ fn macro_cycle_life(
     let t_min = (t_mean_k - 0.5 * dt_k).max(150.0);
     let t_max = t_mean_k + 0.5 * dt_k;
     if law == MACRO_LAWS[0] {
-        let bay = Bayerer { t_on: t_on_s.clamp(0.1, 60.0), i_foot: i_foot.max(0.1), v_class: v_class.max(100.0), d_um: d_wire.max(10.0) };
+        let bay = Bayerer {
+            t_on: t_on_s.clamp(0.1, 60.0),
+            i_foot: i_foot.max(0.1),
+            v_class: v_class.max(100.0),
+            d_um: d_wire.max(10.0),
+        };
         bay.cycles_scaled(dt_k, t_min, Bayerer::K_SIC_AL_WIRE)
     } else if law == MACRO_LAWS[1] {
-        let bay = Bayerer { t_on: t_on_s.clamp(0.1, 60.0), i_foot: i_foot.max(0.1), v_class: v_class.max(100.0), d_um: d_wire.max(10.0) };
+        let bay = Bayerer {
+            t_on: t_on_s.clamp(0.1, 60.0),
+            i_foot: i_foot.max(0.1),
+            v_class: v_class.max(100.0),
+            d_um: d_wire.max(10.0),
+        };
         bay.cycles_scaled(dt_k, t_min, Bayerer::K_SI_IGBT)
     } else if law == MACRO_LAWS[2] {
         Lesit::default().cycles(dt_k, t_mean_k)
@@ -580,12 +580,16 @@ pub fn evaluate_mission_multi(project: &Project, comp: &Component, results: &[Ca
         let d_ann = find_metric(res, &target, "annual damage");
         let contrib = if use_hours {
             let rate = d_rate.or_else(|| d_ann.map(|a| a / spec.op_hours_per_year)).unwrap_or(0.0);
-            if d_rate.is_some() || d_ann.is_some() { valid_cases += 1; }
+            if d_rate.is_some() || d_ann.is_some() {
+                valid_cases += 1;
+            }
             w * rate
         } else {
             let frac = w / sum_w;
             let ann = d_ann.or_else(|| d_rate.map(|r| r * spec.op_hours_per_year)).unwrap_or(0.0);
-            if d_ann.is_some() || d_rate.is_some() { valid_cases += 1; }
+            if d_ann.is_some() || d_rate.is_some() {
+                valid_cases += 1;
+            }
             frac * ann
         };
         per_case_d.push(contrib);
@@ -612,11 +616,7 @@ pub fn evaluate_mission_multi(project: &Project, comp: &Component, results: &[Ca
                 // Representative steady-state temperature = mean of final half of the run
                 let half = tk.len() / 2;
                 let slice = &tk[half..];
-                let mean_t = if !slice.is_empty() {
-                    slice.iter().sum::<f64>() / slice.len() as f64
-                } else {
-                    298.15
-                };
+                let mean_t = if !slice.is_empty() { slice.iter().sum::<f64>() / slice.len() as f64 } else { 298.15 };
                 case_temps.push(mean_t);
             } else {
                 case_temps.push(f64::NAN);
@@ -651,16 +651,7 @@ pub fn evaluate_mission_multi(project: &Project, comp: &Component, results: &[Ca
                     max_macro_dt = max_macro_dt.max(c.range);
                     macro_cycles_counted += c.count;
                     let nf = macro_cycle_life(
-                        &macro_law,
-                        c.range,
-                        c.mean,
-                        t_on,
-                        i_foot,
-                        v_class,
-                        d_wire,
-                        cm_n_ref,
-                        cm_dt_ref,
-                        cm_exp,
+                        &macro_law, c.range, c.mean, t_on, i_foot, v_class, d_wire, cm_n_ref, cm_dt_ref, cm_exp,
                     );
                     if nf.is_finite() && nf > 0.0 {
                         d_transitions += macro_rate_yr * c.count / nf;
@@ -678,14 +669,8 @@ pub fn evaluate_mission_multi(project: &Project, comp: &Component, results: &[Ca
     let life_h = if life_yr.is_finite() { life_yr * op_h_yr } else { f64::INFINITY };
 
     let mut r = Report::default();
-    let proj = project_from_life_h(
-        d_yr_total,
-        op_h_yr * 3600.0,
-        life_h * eff_spec.duty_factor,
-        life_yr,
-        None,
-        &eff_spec,
-    );
+    let proj =
+        project_from_life_h(d_yr_total, op_h_yr * 3600.0, life_h * eff_spec.duty_factor, life_yr, None, &eff_spec);
     emit_projection(&mut r, &proj, op_h_yr * 3600.0, true);
     r.m("steady-state annual damage", d_yr_steady, "1/yr");
     r.m("inter-case transition damage", d_transitions, "1/yr");
@@ -734,11 +719,7 @@ pub fn finalize_mission_profiles(project: &Project, results: &mut [CaseResult]) 
     if results.is_empty() {
         return log;
     }
-    let missions: Vec<&Component> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == "ctl_life_mission")
-        .collect();
+    let missions: Vec<&Component> = project.components.iter().filter(|c| c.kind == "ctl_life_mission").collect();
     if missions.is_empty() {
         return log;
     }
@@ -754,15 +735,11 @@ pub fn finalize_mission_profiles(project: &Project, results: &mut [CaseResult]) 
                     }
                 }
                 let show = |n: &str| rep.get(n).map(|v| format!("{n} {}", fmt_num(v)));
-                let parts: Vec<String> = [
-                    "annual damage",
-                    "estimated operating life",
-                    "B10 life (yr)",
-                    "inter-case transition damage",
-                ]
-                .iter()
-                .filter_map(|n| show(n))
-                .collect();
+                let parts: Vec<String> =
+                    ["annual damage", "estimated operating life", "B10 life (yr)", "inter-case transition damage"]
+                        .iter()
+                        .filter_map(|n| show(n))
+                        .collect();
                 let line = format!(
                     "life mission {}: {}{}",
                     c.name,

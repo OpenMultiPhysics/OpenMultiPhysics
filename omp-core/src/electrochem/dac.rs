@@ -80,8 +80,7 @@ impl SorbentMaterial {
         match self.isotherm {
             IsothermModel::Langmuir => self.q_max_mol_kg * bp / (1.0 + bp),
             IsothermModel::Toth => {
-                let t_exp = (self.toth_t0 + self.toth_alpha * (1.0 - self.t_ref_k / t_k.max(150.0)))
-                    .clamp(0.1, 2.5);
+                let t_exp = (self.toth_t0 + self.toth_alpha * (1.0 - self.t_ref_k / t_k.max(150.0))).clamp(0.1, 2.5);
                 self.q_max_mol_kg * bp / (1.0 + bp.powf(t_exp)).powf(1.0 / t_exp)
             }
         }
@@ -155,13 +154,7 @@ pub struct DacColumnSolver {
 impl DacColumnSolver {
     pub fn new(sorbent: SorbentMaterial, cfg: DacBedConfig, t_init_k: f64) -> Self {
         let n = cfg.n_cells.max(4);
-        Self {
-            sorbent,
-            cfg,
-            c_co2: vec![0.0; n],
-            q_sorbent: vec![0.0; n],
-            temp_k: vec![t_init_k; n],
-        }
+        Self { sorbent, cfg, c_co2: vec![0.0; n], q_sorbent: vec![0.0; n], temp_k: vec![t_init_k; n] }
     }
 
     pub fn bulk_density(&self) -> f64 {
@@ -234,8 +227,7 @@ impl DacColumnSolver {
             let u_cp = u * self.cfg.rho_gas_cp_j_m3_k / dz;
             let ha_v = self.cfg.h_jacket_w_m2_k * self.cfg.jacket_area_per_vol_1_m;
             let q_ads_v = rho_b * (-self.sorbent.dh_ads_j_mol) * dq_dt;
-            let t_new = (c_bed / dt * t_loc + u_cp * t_up + q_ads_v + ha_v * t_jacket_k)
-                / (c_bed / dt + u_cp + ha_v);
+            let t_new = (c_bed / dt * t_loc + u_cp * t_up + q_ads_v + ha_v * t_jacket_k) / (c_bed / dt + u_cp + ha_v);
 
             self.c_co2[i] = c_g;
             self.q_sorbent[i] = q_new;

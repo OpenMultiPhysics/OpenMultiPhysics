@@ -84,8 +84,10 @@ pub struct DfsphGpuInput<'a> {
 pub struct SphGpuBackend {
     pub available: fn() -> bool,
     pub device_name: fn() -> Option<String>,
-    pub solve_density: fn(&mut Option<SphGpuWork>, &DfsphGpuInput<'_>, &mut [[f64; 3]], &mut [f64], &mut [f64]) -> Result<(), String>,
-    pub solve_divergence: fn(&mut Option<SphGpuWork>, &DfsphGpuInput<'_>, &mut [[f64; 3]], &mut [f64]) -> Result<(), String>,
+    pub solve_density:
+        fn(&mut Option<SphGpuWork>, &DfsphGpuInput<'_>, &mut [[f64; 3]], &mut [f64], &mut [f64]) -> Result<(), String>,
+    pub solve_divergence:
+        fn(&mut Option<SphGpuWork>, &DfsphGpuInput<'_>, &mut [[f64; 3]], &mut [f64]) -> Result<(), String>,
 }
 
 static BACKEND: OnceLock<SphGpuBackend> = OnceLock::new();

@@ -88,29 +88,17 @@ impl Species {
 #[inline(always)]
 fn cp_r(a: &[f64; 9], t: f64) -> f64 {
     let poly = a[2] + t * (a[3] + t * (a[4] + t * (a[5] + t * a[6])));
-    if a[0] == 0.0 && a[1] == 0.0 {
-        poly
-    } else {
-        a[0] / (t * t) + a[1] / t + poly
-    }
+    if a[0] == 0.0 && a[1] == 0.0 { poly } else { a[0] / (t * t) + a[1] / t + poly }
 }
 #[inline(always)]
 fn h_r(a: &[f64; 9], t: f64) -> f64 {
     let poly = t * (a[2] + t * (a[3] * 0.5 + t * (a[4] * (1.0 / 3.0) + t * (a[5] * 0.25 + t * a[6] * 0.2)))) + a[7];
-    if a[0] == 0.0 && a[1] == 0.0 {
-        poly
-    } else {
-        -a[0] / t + a[1] * t.ln() + poly
-    }
+    if a[0] == 0.0 && a[1] == 0.0 { poly } else { -a[0] / t + a[1] * t.ln() + poly }
 }
 #[inline(always)]
 fn s_r(a: &[f64; 9], t: f64) -> f64 {
     let poly = a[2] * t.ln() + t * (a[3] + t * (a[4] * 0.5 + t * (a[5] * (1.0 / 3.0) + t * a[6] * 0.25))) + a[8];
-    if a[0] == 0.0 && a[1] == 0.0 {
-        poly
-    } else {
-        -a[0] / (2.0 * t * t) - a[1] / t + poly
-    }
+    if a[0] == 0.0 && a[1] == 0.0 { poly } else { -a[0] / (2.0 * t * t) - a[1] / t + poly }
 }
 
 /// A gas mixture model: the species of a mechanism with their thermodynamic data.
@@ -284,7 +272,11 @@ impl Mech {
         self.species.len()
     }
     pub fn index(&self, name: &str) -> Option<usize> {
-        self.index.get(name).copied().or_else(|| self.index.get(&name.to_uppercase()).copied()).or_else(|| self.species.iter().position(|s| s.name.eq_ignore_ascii_case(name)))
+        self.index
+            .get(name)
+            .copied()
+            .or_else(|| self.index.get(&name.to_uppercase()).copied())
+            .or_else(|| self.species.iter().position(|s| s.name.eq_ignore_ascii_case(name)))
     }
     pub fn names(&self) -> Vec<String> {
         self.species.iter().map(|s| s.name.clone()).collect()
@@ -414,10 +406,15 @@ impl Mech {
                 continue;
             }
             let (name, val) = match tok.rsplit_once(':') {
-                Some((a, b)) => (a.trim(), b.trim().parse::<f64>().map_err(|_| format!("composition '{spec}': '{b}' is not a number"))?),
+                Some((a, b)) => (
+                    a.trim(),
+                    b.trim().parse::<f64>().map_err(|_| format!("composition '{spec}': '{b}' is not a number"))?,
+                ),
                 None => (tok, 1.0),
             };
-            let k = self.index(name).ok_or_else(|| format!("species '{name}' is not in the mechanism {} (composition '{spec}')", self.file))?;
+            let k = self.index(name).ok_or_else(|| {
+                format!("species '{name}' is not in the mechanism {} (composition '{spec}')", self.file)
+            })?;
             v[k] += val;
             any = true;
         }
@@ -541,7 +538,8 @@ impl Mech {
     /// Complete combustion of a mixture (fixed element amounts): C → CO2, H → H2O with the
     /// available oxygen (rich mixtures: CO and H2), N → N2; other elements stay in their species.
     pub fn complete_combustion(&self, y: &[f64]) -> Result<Vec<f64>, String> {
-        let need = |n: &str| self.index(n).ok_or_else(|| format!("complete combustion needs species {n} in the mechanism"));
+        let need =
+            |n: &str| self.index(n).ok_or_else(|| format!("complete combustion needs species {n} in the mechanism"));
         let e = self.elements(y);
         let g = |k: &str| e.get(k).copied().unwrap_or(0.0);
         let (c, h, o, nn) = (g("C"), g("H"), g("O"), g("N"));
@@ -661,7 +659,10 @@ fn read_mech(file: &str) -> Result<String, String> {
     match file {
         "gri30.yaml" if !GRI30.is_empty() => Ok(GRI30.to_string()),
         "h2o2.yaml" if !H2O2.is_empty() => Ok(H2O2.to_string()),
-        _ => Err(format!("mechanism file '{file}' not found (searched {})", data_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "))),
+        _ => Err(format!(
+            "mechanism file '{file}' not found (searched {})",
+            data_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        )),
     }
 }
 
@@ -674,7 +675,10 @@ fn num(v: &serde_yaml::Value) -> Option<f64> {
 }
 
 fn parse_species(v: &serde_yaml::Value) -> Result<Species, String> {
-    let name = v.get("name").and_then(|n| n.as_str().map(|s| s.to_string()).or_else(|| num(n).map(|x| x.to_string()))).ok_or("species without a name")?;
+    let name = v
+        .get("name")
+        .and_then(|n| n.as_str().map(|s| s.to_string()).or_else(|| num(n).map(|x| x.to_string())))
+        .ok_or("species without a name")?;
     let mut elems = vec![];
     let mut w = 0.0;
     if let Some(serde_yaml::Value::Mapping(m)) = v.get("composition") {
@@ -687,8 +691,18 @@ fn parse_species(v: &serde_yaml::Value) -> Result<Species, String> {
     }
     let th = v.get("thermo").ok_or_else(|| format!("{name}: no thermo data"))?;
     let model = th.get("model").and_then(|m| m.as_str()).unwrap_or("");
-    let tr: Vec<f64> = th.get("temperature-ranges").and_then(|t| t.as_sequence()).map(|s| s.iter().filter_map(num).collect()).unwrap_or_default();
-    let data: Vec<Vec<f64>> = th.get("data").and_then(|d| d.as_sequence()).map(|s| s.iter().map(|r| r.as_sequence().map(|x| x.iter().filter_map(num).collect()).unwrap_or_default()).collect()).unwrap_or_default();
+    let tr: Vec<f64> = th
+        .get("temperature-ranges")
+        .and_then(|t| t.as_sequence())
+        .map(|s| s.iter().filter_map(num).collect())
+        .unwrap_or_default();
+    let data: Vec<Vec<f64>> = th
+        .get("data")
+        .and_then(|d| d.as_sequence())
+        .map(|s| {
+            s.iter().map(|r| r.as_sequence().map(|x| x.iter().filter_map(num).collect()).unwrap_or_default()).collect()
+        })
+        .unwrap_or_default();
     let mut ranges = vec![];
     match model {
         "NASA7" => {
@@ -696,7 +710,11 @@ fn parse_species(v: &serde_yaml::Value) -> Result<Species, String> {
                 return Err(format!("{name}: malformed NASA7 data"));
             }
             for (i, d) in data.iter().enumerate() {
-                ranges.push(Range { tlo: tr[i], thi: tr[i + 1], a: [0.0, 0.0, d[0], d[1], d[2], d[3], d[4], d[5], d[6]] });
+                ranges.push(Range {
+                    tlo: tr[i],
+                    thi: tr[i + 1],
+                    a: [0.0, 0.0, d[0], d[1], d[2], d[3], d[4], d[5], d[6]],
+                });
             }
         }
         "NASA9" => {
@@ -718,8 +736,13 @@ fn parse_species(v: &serde_yaml::Value) -> Result<Species, String> {
                     Some(v) => num(v).ok_or_else(|| format!("{name}: constant-cp '{k}' = {v:?} is not a plain number (values with units are not supported: give it in J/mol, J/(mol·K), K)")),
                 }
             };
-            let (t0, h0, s0, cp0) = (g("T0", 298.15)?, g("h0", 0.0)? * 1e3 / RU, g("s0", 0.0)? * 1e3 / RU, g("cp0", 0.0)? * 1e3 / RU);
-            ranges.push(Range { tlo: g("T-min", 200.0)?, thi: g("T-max", 5000.0)?, a: [0.0, 0.0, cp0, 0.0, 0.0, 0.0, 0.0, h0 - cp0 * t0, s0 - cp0 * t0.ln()] });
+            let (t0, h0, s0, cp0) =
+                (g("T0", 298.15)?, g("h0", 0.0)? * 1e3 / RU, g("s0", 0.0)? * 1e3 / RU, g("cp0", 0.0)? * 1e3 / RU);
+            ranges.push(Range {
+                tlo: g("T-min", 200.0)?,
+                thi: g("T-max", 5000.0)?,
+                a: [0.0, 0.0, cp0, 0.0, 0.0, 0.0, 0.0, h0 - cp0 * t0, s0 - cp0 * t0.ln()],
+            });
         }
         other => return Err(format!("{name}: thermo model '{other}' is not supported (NASA7, NASA9, constant-cp)")),
     }
@@ -730,10 +753,19 @@ fn build(file: &str, phase: &str) -> Result<Mech, String> {
     let text = read_mech(file)?;
     let doc: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
     let phases = doc.get("phases").and_then(|p| p.as_sequence()).cloned().unwrap_or_default();
-    let ph = if phase.is_empty() { phases.first().cloned() } else { phases.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(phase)).cloned() };
+    let ph = if phase.is_empty() {
+        phases.first().cloned()
+    } else {
+        phases.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(phase)).cloned()
+    };
     let ph = ph.ok_or_else(|| format!("{file}: phase '{phase}' not found"))?;
     let phase_name = ph.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-    let local: Vec<Species> = doc.get("species").and_then(|s| s.as_sequence()).map(|s| s.iter().map(parse_species).collect::<Result<Vec<_>, _>>()).transpose()?.unwrap_or_default();
+    let local: Vec<Species> = doc
+        .get("species")
+        .and_then(|s| s.as_sequence())
+        .map(|s| s.iter().map(parse_species).collect::<Result<Vec<_>, _>>())
+        .transpose()?
+        .unwrap_or_default();
     let from = |section: &str, names: Option<Vec<String>>| -> Result<Vec<Species>, String> {
         // "species" (this file) or "other.yaml/species"
         let pool: Vec<Species> = if section == "species" {
@@ -742,17 +774,28 @@ fn build(file: &str, phase: &str) -> Result<Mech, String> {
             let (f, sec) = section.rsplit_once('/').unwrap_or((section, "species"));
             let t = read_mech(f)?;
             let d: serde_yaml::Value = serde_yaml::from_str(&t).map_err(|e| format!("{f}: {e}"))?;
-            d.get(sec).and_then(|s| s.as_sequence()).map(|s| s.iter().map(parse_species).collect::<Result<Vec<_>, _>>()).transpose()?.unwrap_or_default()
+            d.get(sec)
+                .and_then(|s| s.as_sequence())
+                .map(|s| s.iter().map(parse_species).collect::<Result<Vec<_>, _>>())
+                .transpose()?
+                .unwrap_or_default()
         };
         match names {
             None => Ok(pool),
-            Some(ns) => ns.iter().map(|n| pool.iter().find(|s| &s.name == n).cloned().ok_or_else(|| format!("{file}: species {n} not found"))).collect(),
+            Some(ns) => ns
+                .iter()
+                .map(|n| {
+                    pool.iter().find(|s| &s.name == n).cloned().ok_or_else(|| format!("{file}: species {n} not found"))
+                })
+                .collect(),
         }
     };
     let names_of = |v: &serde_yaml::Value| -> Option<Vec<String>> {
         match v {
             serde_yaml::Value::String(s) if s == "all" => None,
-            serde_yaml::Value::Sequence(s) => Some(s.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()),
+            serde_yaml::Value::Sequence(s) => {
+                Some(s.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            }
             _ => None,
         }
     };
@@ -816,8 +859,23 @@ impl Mech {
             .map(|i| {
                 let lo = edges[i].max(1.0);
                 let hi = edges[i + 1].min(20000.0);
-                let mid = if i == 0 { hi - 1.0 } else if i == edges.len() - 2 { lo + 1.0 } else { 0.5 * (lo + hi) };
-                species.iter().map(|s| { let mut a = s.range_at(mid).a; for x in a.iter_mut() { *x /= s.w; } a }).collect()
+                let mid = if i == 0 {
+                    hi - 1.0
+                } else if i == edges.len() - 2 {
+                    lo + 1.0
+                } else {
+                    0.5 * (lo + hi)
+                };
+                species
+                    .iter()
+                    .map(|s| {
+                        let mut a = s.range_at(mid).a;
+                        for x in a.iter_mut() {
+                            *x /= s.w;
+                        }
+                        a
+                    })
+                    .collect()
             })
             .collect();
         let index = species.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
@@ -834,7 +892,19 @@ impl Mech {
             .map(|(s, &iw)| if Self::is_oxygenated_fuel_species(s) { s.atoms("O") * iw } else { 0.0 })
             .collect();
         let full_n = species.len();
-        Mech { file: file.into(), phase: phase.into(), species, index, breaks: b, coef, inv_w, is_nasa7, chon_w, oxy_fuel_ow, full_n }
+        Mech {
+            file: file.into(),
+            phase: phase.into(),
+            species,
+            index,
+            breaks: b,
+            coef,
+            inv_w,
+            is_nasa7,
+            chon_w,
+            oxy_fuel_ow,
+            full_n,
+        }
     }
 
     /// Temperature range covered by all species polynomials.

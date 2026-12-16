@@ -169,7 +169,8 @@ impl TriSurface {
 
     /// Closest surface point to `p`: (point, triangle, distance).
     pub fn closest(&self, p: [f64; 3]) -> ([f64; 3], usize, f64) {
-        let ci = [0, 1, 2].map(|r| ((((p[r] - self.lo[r]) / self.cell).floor()).max(0.0) as usize).min(self.dims[r] - 1));
+        let ci =
+            [0, 1, 2].map(|r| ((((p[r] - self.lo[r]) / self.cell).floor()).max(0.0) as usize).min(self.dims[r] - 1));
         let mut best = ([0.0f64; 3], usize::MAX, f64::MAX);
         let maxr = self.dims.iter().copied().max().unwrap_or(1);
         for ring in 0..=maxr {
@@ -408,7 +409,9 @@ pub fn map_to_elements(net: &DrapeNet, s: &TriSurface, reference: [f64; 3]) -> V
         .map(|t| {
             let c = s.centroid(t);
             let nrm = s.tri_normal(t);
-            let best = pts.iter().min_by(|a, b| norm(sub(a.2, c)).partial_cmp(&norm(sub(b.2, c))).unwrap_or(std::cmp::Ordering::Equal));
+            let best = pts
+                .iter()
+                .min_by(|a, b| norm(sub(a.2, c)).partial_cmp(&norm(sub(b.2, c))).unwrap_or(std::cmp::Ordering::Equal));
             let Some(&(i, j, p)) = best else { return DrapedElement::default() };
             if norm(sub(p, c)) > 1.5 * net.cell {
                 return DrapedElement::default();
@@ -418,7 +421,13 @@ pub fn map_to_elements(net: &DrapeNet, s: &TriSurface, reference: [f64; 3]) -> V
             let (r, w, f) = (proj(reference), proj(w), proj(f));
             let ang = |v: [f64; 3]| dot(cross(r, v), nrm).atan2(dot(r, v)).to_degrees();
             let gam = std::f64::consts::FRAC_PI_2 - dot(w, f).clamp(-1.0, 1.0).acos();
-            DrapedElement { warp_angle_deg: ang(w), weft_angle_deg: ang(f), shear_deg: gam.to_degrees(), thickness_factor: 1.0 / gam.cos(), draped: true }
+            DrapedElement {
+                warp_angle_deg: ang(w),
+                weft_angle_deg: ang(f),
+                shear_deg: gam.to_degrees(),
+                thickness_factor: 1.0 / gam.cos(),
+                draped: true,
+            }
         })
         .collect()
 }

@@ -10,7 +10,7 @@
 
 use num_complex::Complex64;
 
-use super::engine::{Coef, Node, GMIN};
+use super::engine::{Coef, GMIN, Node};
 use super::semi::MnaSink;
 use super::thermal::Heat;
 
@@ -75,21 +75,29 @@ pub fn smooth_clamp(x: f64, lo: f64, hi: f64, knee: f64) -> (f64, f64, f64, f64)
 /// Resolves supply rail voltages `(vdd, vss, dv = vdd - vss)` cleanly.
 #[inline]
 pub fn resolve_rails(vdd_pin: f64, vss_pin: f64, rail_powered: bool, vdd_nom: f64, vss_nom: f64) -> (f64, f64, f64) {
-    if rail_powered {
-        (vdd_pin, vss_pin, vdd_pin - vss_pin)
-    } else {
-        (vdd_nom, vss_nom, vdd_nom - vss_nom)
-    }
+    if rail_powered { (vdd_pin, vss_pin, vdd_pin - vss_pin) } else { (vdd_nom, vss_nom, vdd_nom - vss_nom) }
 }
 
 /// Helper to stamp a linear RC branch `1/r || c` between `(a, b)` under `cf`.
 #[inline]
-fn stamp_rc<S: MnaSink>(sink: &mut S, a: Node, b: Node, r: f64, c: f64, v_prev: f64, v_m: f64, i_prev: f64, cf: Option<Coef>) {
+fn stamp_rc<S: MnaSink>(
+    sink: &mut S,
+    a: Node,
+    b: Node,
+    r: f64,
+    c: f64,
+    v_prev: f64,
+    v_m: f64,
+    i_prev: f64,
+    cf: Option<Coef>,
+) {
     let g_r = if r.is_finite() && r > 0.0 { 1.0 / r.max(R_MIN) } else { 0.0 };
     if g_r > 0.0 {
         sink.add_cond(a, b, g_r);
     }
-    if c > 0.0 && let Some(cf) = cf {
+    if c > 0.0
+        && let Some(cf) = cf
+    {
         let g_c = cf.a0 * c;
         let k = c * (cf.a1 * v_prev + cf.a2 * v_m) + cf.b1 * i_prev;
         sink.add_cond(a, b, g_c);
@@ -232,7 +240,8 @@ impl OpAmpModel {
     pub fn update_newton(&mut self, v_nodes: [f64; 5], v1: f64) {
         self.vid_op = v_nodes[0] - v_nodes[1];
         self.vout_op = v_nodes[2];
-        let (vdd, vss, _) = resolve_rails(v_nodes[3], v_nodes[4], self.params.rail_powered, self.params.vdd_nom, self.params.vss_nom);
+        let (vdd, vss, _) =
+            resolve_rails(v_nodes[3], v_nodes[4], self.params.rail_powered, self.params.vdd_nom, self.params.vss_nom);
         self.vdd_op = vdd;
         self.vss_op = vss;
         self.v1_op = v1;
@@ -405,7 +414,8 @@ impl OpAmpModel {
     pub fn commit(&mut self, v_nodes: [f64; 5], v1: f64, h: f64, cf: Coef, t_amb: f64) {
         self.update_newton(v_nodes, v1);
         let (cp, _, _, _) = self.params.pole_coeffs();
-        self.icin0 = self.params.cin * (cf.a0 * self.vid_op + cf.a1 * self.vid0 + cf.a2 * self.vidm) + cf.b1 * self.icin0;
+        self.icin0 =
+            self.params.cin * (cf.a0 * self.vid_op + cf.a1 * self.vid0 + cf.a2 * self.vidm) + cf.b1 * self.icin0;
         self.vidm = self.vid0;
         self.vid0 = self.vid_op;
 
@@ -421,7 +431,9 @@ impl OpAmpModel {
             let (i_src, _) = softplus_val_der(i_out, 1e-4);
             let i_sink = i_src - i_out;
             let iq_eff = self.params.iq.max(0.0) * (1.0 - (-dv_rail / 0.5).exp());
-            (self.vdd_op - self.vout_op).max(0.0) * i_src + (self.vout_op - self.vss_op).max(0.0) * i_sink + dv_rail * iq_eff
+            (self.vdd_op - self.vout_op).max(0.0) * i_src
+                + (self.vout_op - self.vss_op).max(0.0) * i_sink
+                + dv_rail * iq_eff
         } else {
             ((v_clamp - self.vout_op).powi(2) / self.params.rout.max(R_MIN)).max(0.0)
         };
@@ -560,12 +572,16 @@ impl ComparatorModel {
         let dt = if self.od_on && self.high {
             // Heading high (y = 1): crosses s = 0.5 when (1 - s0) * exp(-dt / tau) = 0.5
             let num = 2.0 * (1.0 - self.s0);
-            if num <= 1.0 { return None; }
+            if num <= 1.0 {
+                return None;
+            }
             tau * num.ln()
         } else if !self.od_on && !self.high {
             // Heading low (y = 0): crosses s = 0.5 when s0 * exp(-dt / tau) = 0.5
             let num = 2.0 * self.s0;
-            if num <= 1.0 { return None; }
+            if num <= 1.0 {
+                return None;
+            }
             tau * num.ln()
         } else {
             return None;
@@ -582,11 +598,7 @@ impl ComparatorModel {
         }
         let y = if self.high { 1.0 } else { 0.0 };
         let tau = self.tpd.max(0.0) / LN2;
-        let s_mid = if tau > 1e-18 && h > 0.0 {
-            y + (self.s0 - y) * (-0.5 * h / tau).exp()
-        } else {
-            y
-        };
+        let s_mid = if tau > 1e-18 && h > 0.0 { y + (self.s0 - y) * (-0.5 * h / tau).exp() } else { y };
         let next_od = s_mid < 0.5;
         if next_od != self.od_on {
             self.od_on = next_od;
@@ -600,11 +612,7 @@ impl ComparatorModel {
     pub fn prepare_step(&mut self, h: f64) {
         let y = if self.high { 1.0 } else { 0.0 };
         let tau = self.tpd.max(0.0) / LN2;
-        self.s = if tau > 1e-18 && h > 0.0 {
-            y + (self.s0 - y) * (-h / tau).exp()
-        } else {
-            y
-        };
+        self.s = if tau > 1e-18 && h > 0.0 { y + (self.s0 - y) * (-h / tau).exp() } else { y };
     }
 
     /// Resolves DC state (`high = vd >= 0`, `s = y`, `od_on = !high`).
@@ -705,7 +713,19 @@ pub struct SchmittModel {
 }
 
 impl SchmittModel {
-    pub fn new(inverting: bool, vtp_frac: f64, vtn_frac: f64, tpd: f64, rout: f64, cin: f64, cout: f64, in_pin: Node, out: Node, vdd: Node, vss: Node) -> Self {
+    pub fn new(
+        inverting: bool,
+        vtp_frac: f64,
+        vtn_frac: f64,
+        tpd: f64,
+        rout: f64,
+        cin: f64,
+        cout: f64,
+        in_pin: Node,
+        out: Node,
+        vdd: Node,
+        vss: Node,
+    ) -> Self {
         let s_init = if inverting { 1.0 } else { 0.0 };
         Self {
             inverting,
@@ -768,11 +788,7 @@ impl SchmittModel {
     pub fn prepare_step(&mut self, h: f64) {
         let y = if self.target_high() { 1.0 } else { 0.0 };
         let tau = self.tpd.max(0.0) / LN2;
-        self.s = if tau > 1e-18 && h > 0.0 {
-            y + (self.s0 - y) * (-h / tau).exp()
-        } else {
-            y
-        };
+        self.s = if tau > 1e-18 && h > 0.0 { y + (self.s0 - y) * (-h / tau).exp() } else { y };
     }
 
     pub fn stamp<S: MnaSink>(&self, sink: &mut S, vdd_pin: f64, vss_pin: f64, cf: Option<Coef>) {
@@ -978,7 +994,13 @@ impl LogicGateModel {
             GateFunc::Nor => !b[..n].iter().any(|&x| x),
             GateFunc::Xor => b[..n].iter().filter(|&&x| x).count() % 2 == 1,
             GateFunc::Xnor => b[..n].iter().filter(|&&x| x).count() % 2 == 0,
-            GateFunc::Mux2 => if b[2] { b[1] } else { b[0] },
+            GateFunc::Mux2 => {
+                if b[2] {
+                    b[1]
+                } else {
+                    b[0]
+                }
+            }
         };
         (out, en)
     }
@@ -1000,16 +1022,8 @@ impl LogicGateModel {
         let (y_bool, en_bool) = self.eval_bool(v_in, v_en, vdd_pin, vss_pin);
         let y_tgt = if y_bool { 1.0 } else { 0.0 };
         let en_tgt = if en_bool { 1.0 } else { 0.0 };
-        let tau = if y_tgt > self.s0 {
-            self.tp_lh.max(0.0) / LN2
-        } else {
-            self.tp_hl.max(0.0) / LN2
-        };
-        self.s = if tau > 1e-18 && h > 0.0 {
-            y_tgt + (self.s0 - y_tgt) * (-h / tau).exp()
-        } else {
-            y_tgt
-        };
+        let tau = if y_tgt > self.s0 { self.tp_lh.max(0.0) / LN2 } else { self.tp_hl.max(0.0) / LN2 };
+        self.s = if tau > 1e-18 && h > 0.0 { y_tgt + (self.s0 - y_tgt) * (-h / tau).exp() } else { y_tgt };
         let tau_en = 0.5 * (self.tp_lh + self.tp_hl).max(0.0) / LN2;
         self.s_en = if self.func == GateFunc::Tri && tau_en > 1e-18 && h > 0.0 {
             en_tgt + (self.s_en0 - en_tgt) * (-h / tau_en).exp()
@@ -1064,19 +1078,31 @@ impl LogicGateModel {
         }
     }
 
-    pub fn commit(&mut self, v_in: [f64; 4], v_en: f64, v_out: f64, vdd_pin: f64, vss_pin: f64, h: f64, cf: Coef, t_amb: f64) {
+    pub fn commit(
+        &mut self,
+        v_in: [f64; 4],
+        v_en: f64,
+        v_out: f64,
+        vdd_pin: f64,
+        vss_pin: f64,
+        h: f64,
+        cf: Coef,
+        t_amb: f64,
+    ) {
         let (vdd, vss, dv) = resolve_rails(vdd_pin, vss_pin, !self.internal_rails, self.vdd_nom, self.vss_nom);
         let v_ref_val = if self.internal_rails { 0.0 } else { vss };
         let n = self.n_in.clamp(1, 4);
         for k in 0..n {
             let vi = v_in[k] - v_ref_val;
-            self.icin0[k] = self.cin * (cf.a0 * vi + cf.a1 * self.vin0[k] + cf.a2 * self.vinm[k]) + cf.b1 * self.icin0[k];
+            self.icin0[k] =
+                self.cin * (cf.a0 * vi + cf.a1 * self.vin0[k] + cf.a2 * self.vinm[k]) + cf.b1 * self.icin0[k];
             self.vinm[k] = self.vin0[k];
             self.vin0[k] = vi;
         }
         if self.func == GateFunc::Tri {
             let vi = v_en - v_ref_val;
-            self.icin0[4] = self.cin * (cf.a0 * vi + cf.a1 * self.vin0[4] + cf.a2 * self.vinm[4]) + cf.b1 * self.icin0[4];
+            self.icin0[4] =
+                self.cin * (cf.a0 * vi + cf.a1 * self.vin0[4] + cf.a2 * self.vinm[4]) + cf.b1 * self.icin0[4];
             self.vinm[4] = self.vin0[4];
             self.vin0[4] = vi;
         }
@@ -1090,11 +1116,7 @@ impl LogicGateModel {
         let (gp, gn) = self.output_conductances(dv);
         let ip = gp * (vdd - v_out);
         let in_ = gn * (v_out - vss);
-        let p = if dv > 1e-6 {
-            ((vdd - v_out) * ip + (v_out - vss) * in_).max(0.0)
-        } else {
-            0.0
-        };
+        let p = if dv > 1e-6 { ((vdd - v_out) * ip + (v_out - vss) * in_).max(0.0) } else { 0.0 };
         self.i_vdd = if dv > 1e-6 { ip } else { 0.0 };
         self.p_gate = p;
         self.e_gate += p * h;
@@ -1179,8 +1201,19 @@ pub struct DffModel {
 }
 
 impl DffModel {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(edge: EdgeKind, reset_mode: ResetMode, init_q: bool, d: Node, clk: Node, rst: Node, set: Node, q: Node, qn: Node, vdd: Node, vss: Node) -> Self {
+    pub fn new(
+        edge: EdgeKind,
+        reset_mode: ResetMode,
+        init_q: bool,
+        d: Node,
+        clk: Node,
+        rst: Node,
+        set: Node,
+        q: Node,
+        qn: Node,
+        vdd: Node,
+        vss: Node,
+    ) -> Self {
         let sq = if init_q { 1.0 } else { 0.0 };
         Self {
             edge,
@@ -1307,11 +1340,7 @@ impl DffModel {
     pub fn prepare_step(&mut self, h: f64) {
         let y = if self.logic_q { 1.0 } else { 0.0 };
         let tau = self.tp_cq.max(0.0) / LN2;
-        self.s_q = if tau > 1e-18 && h > 0.0 {
-            y + (self.s_q0 - y) * (-h / tau).exp()
-        } else {
-            y
-        };
+        self.s_q = if tau > 1e-18 && h > 0.0 { y + (self.s_q0 - y) * (-h / tau).exp() } else { y };
     }
 
     pub fn stamp<S: MnaSink>(&self, sink: &mut S, vdd_pin: f64, vss_pin: f64, cf: Option<Coef>) {
@@ -1346,14 +1375,24 @@ impl DffModel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit(&mut self, t1: f64, v_in: [f64; 4], v_out: [f64; 2], vdd_pin: f64, vss_pin: f64, h: f64, cf: Coef, t_amb: f64) {
+    pub fn commit(
+        &mut self,
+        t1: f64,
+        v_in: [f64; 4],
+        v_out: [f64; 2],
+        vdd_pin: f64,
+        vss_pin: f64,
+        h: f64,
+        cf: Coef,
+        t_amb: f64,
+    ) {
         self.step_logic(t1, v_in[0], v_in[1], v_in[2], v_in[3], vdd_pin, vss_pin);
         let (vdd, vss, dv, _) = self.mid_thresh(vdd_pin, vss_pin);
         let v_ref = if self.internal_rails { 0.0 } else { vss };
         for k in 0..4 {
             let vi = v_in[k] - v_ref;
-            self.i_in0[k] = self.cin * (cf.a0 * vi + cf.a1 * self.v_in0[k] + cf.a2 * self.v_inm[k]) + cf.b1 * self.i_in0[k];
+            self.i_in0[k] =
+                self.cin * (cf.a0 * vi + cf.a1 * self.v_in0[k] + cf.a2 * self.v_inm[k]) + cf.b1 * self.i_in0[k];
             self.v_inm[k] = self.v_in0[k];
             self.v_in0[k] = vi;
         }
@@ -1361,7 +1400,8 @@ impl DffModel {
         let drives = [self.s_q, 1.0 - self.s_q];
         for (k, (&vo_raw, &s)) in v_out.iter().zip(&drives).enumerate() {
             let vo = vo_raw - v_ref;
-            self.i_out0[k] = self.cout * (cf.a0 * vo + cf.a1 * self.v_out0[k] + cf.a2 * self.v_outm[k]) + cf.b1 * self.i_out0[k];
+            self.i_out0[k] =
+                self.cout * (cf.a0 * vo + cf.a1 * self.v_out0[k] + cf.a2 * self.v_outm[k]) + cf.b1 * self.i_out0[k];
             self.v_outm[k] = self.v_out0[k];
             self.v_out0[k] = vo;
             if dv > 1e-6 {
@@ -1416,7 +1456,17 @@ pub struct DLatchModel {
 }
 
 impl DLatchModel {
-    pub fn new(active_high: bool, init_q: bool, d: Node, en: Node, rst: Node, q: Node, qn: Node, vdd: Node, vss: Node) -> Self {
+    pub fn new(
+        active_high: bool,
+        init_q: bool,
+        d: Node,
+        en: Node,
+        rst: Node,
+        q: Node,
+        qn: Node,
+        vdd: Node,
+        vss: Node,
+    ) -> Self {
         let sq = if init_q { 1.0 } else { 0.0 };
         Self {
             active_high,
@@ -1468,11 +1518,7 @@ impl DLatchModel {
         let y = if self.logic_q { 1.0 } else { 0.0 };
         let tpd = if en_active { self.tp_dq.max(self.tp_enq) } else { self.tp_dq };
         let tau = tpd.max(0.0) / LN2;
-        self.s_q = if tau > 1e-18 && h > 0.0 {
-            y + (self.s_q0 - y) * (-h / tau).exp()
-        } else {
-            y
-        };
+        self.s_q = if tau > 1e-18 && h > 0.0 { y + (self.s_q0 - y) * (-h / tau).exp() } else { y };
     }
 
     pub fn stamp<S: MnaSink>(&self, sink: &mut S, vdd_pin: f64, vss_pin: f64, cf: Option<Coef>) {
@@ -1504,20 +1550,30 @@ impl DLatchModel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit(&mut self, v_in: [f64; 3], v_out: [f64; 2], vdd_pin: f64, vss_pin: f64, h: f64, cf: Coef, t_amb: f64) {
+    pub fn commit(
+        &mut self,
+        v_in: [f64; 3],
+        v_out: [f64; 2],
+        vdd_pin: f64,
+        vss_pin: f64,
+        h: f64,
+        cf: Coef,
+        t_amb: f64,
+    ) {
         let (vdd, vss, dv) = resolve_rails(vdd_pin, vss_pin, !self.internal_rails, self.vdd_nom, self.vss_nom);
         let v_ref = if self.internal_rails { 0.0 } else { vss };
         for k in 0..3 {
             let vi = v_in[k] - v_ref;
-            self.i_in0[k] = self.cin * (cf.a0 * vi + cf.a1 * self.v_in0[k] + cf.a2 * self.v_inm[k]) + cf.b1 * self.i_in0[k];
+            self.i_in0[k] =
+                self.cin * (cf.a0 * vi + cf.a1 * self.v_in0[k] + cf.a2 * self.v_inm[k]) + cf.b1 * self.i_in0[k];
             self.v_inm[k] = self.v_in0[k];
             self.v_in0[k] = vi;
         }
         let mut p_tot = 0.0;
         for (k, (&vo_raw, &s)) in v_out.iter().zip(&[self.s_q, 1.0 - self.s_q]).enumerate() {
             let vo = vo_raw - v_ref;
-            self.i_out0[k] = self.cout * (cf.a0 * vo + cf.a1 * self.v_out0[k] + cf.a2 * self.v_outm[k]) + cf.b1 * self.i_out0[k];
+            self.i_out0[k] =
+                self.cout * (cf.a0 * vo + cf.a1 * self.v_out0[k] + cf.a2 * self.v_outm[k]) + cf.b1 * self.i_out0[k];
             self.v_outm[k] = self.v_out0[k];
             self.v_out0[k] = vo;
             if dv > 1e-6 {
@@ -1749,7 +1805,14 @@ pub struct PatternGen {
 }
 
 impl PatternGen {
-    pub fn from_str(width: usize, f_bit: f64, pattern: &str, repeat: bool, pins: [Node; 8], vss: Node) -> Result<Self, String> {
+    pub fn from_str(
+        width: usize,
+        f_bit: f64,
+        pattern: &str,
+        repeat: bool,
+        pins: [Node; 8],
+        vss: Node,
+    ) -> Result<Self, String> {
         let w = width.clamp(1, 8);
         let words = parse_pattern(pattern, w)?;
         Ok(Self {
@@ -1805,18 +1868,10 @@ impl PatternGen {
                 if cur { self.v_hi } else { self.v_lo }
             } else if cur {
                 let tr = self.tr.max(0.0);
-                if tr > 0.0 && tau < tr {
-                    self.v_lo + (self.v_hi - self.v_lo) * (tau / tr)
-                } else {
-                    self.v_hi
-                }
+                if tr > 0.0 && tau < tr { self.v_lo + (self.v_hi - self.v_lo) * (tau / tr) } else { self.v_hi }
             } else {
                 let tf = self.tf.max(0.0);
-                if tf > 0.0 && tau < tf {
-                    self.v_hi + (self.v_lo - self.v_hi) * (tau / tf)
-                } else {
-                    self.v_lo
-                }
+                if tf > 0.0 && tau < tf { self.v_hi + (self.v_lo - self.v_hi) * (tau / tf) } else { self.v_lo }
             };
         }
         out
@@ -1965,11 +2020,8 @@ impl AdcModel {
         let tau = self.tr.max(0.0) / LN9;
         for b in 0..self.bits as usize {
             let tgt = if ((self.code >> b) & 1) == 1 { 1.0 } else { 0.0 };
-            self.s_bits[b] = if tau > 1e-18 && h > 0.0 {
-                tgt + (self.s_bits0[b] - tgt) * (-h / tau).exp()
-            } else {
-                tgt
-            };
+            self.s_bits[b] =
+                if tau > 1e-18 && h > 0.0 { tgt + (self.s_bits0[b] - tgt) * (-h / tau).exp() } else { tgt };
         }
     }
 
@@ -2156,7 +2208,7 @@ mod tests {
 
     #[test]
     fn adc_dac_round_trip() {
-        let mut adc = AdcModel::new(8, 1.8, 1, 0, 2, [0; 12]);
+        let adc = AdcModel::new(8, 1.8, 1, 0, 2, [0; 12]);
         let mut dac = DacModel::new(8, 1.8, [0; 12], 3, 0);
         dac.full_scale_max = true;
         let (code, norm) = adc.quantize(0.9, 0.0);

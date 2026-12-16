@@ -10,19 +10,17 @@
 
 use std::f64::consts::PI;
 
-use crate::assemble::P;
+use super::{LifeCrackParams, LifeGearParams, LifeWearParams};
 use crate::gears::involute::InvoluteGearPair;
 use crate::gears::iso6336::{
-    ev_helical_input_stage_preset, fzg_type_c_preset, gear_fatigue_life_from_duty, rate_gear_pair,
-    RatingOptions,
+    RatingOptions, ev_helical_input_stage_preset, fzg_type_c_preset, gear_fatigue_life_from_duty, rate_gear_pair,
 };
-use crate::life::monitor::{find_channel, series, to_kelvin, Report};
+use crate::life::monitor::{Report, find_channel, series, to_kelvin};
 use crate::life::presets::resolve_creep_preset;
-use crate::life::project::{
-    emit_projection, project_from_life_h, project_life, select_window, ProjectionSpec,
-};
+use crate::life::project::{ProjectionSpec, emit_projection, project_from_life_h, project_life, select_window};
 use crate::life::rainflow;
 use crate::life::sn::SnCurve;
+use crate::params::P;
 use crate::run::CaseResult;
 
 // ============================================================================
@@ -30,18 +28,12 @@ use crate::run::CaseResult;
 // ============================================================================
 
 /// Creep rupture model choices for `ctl_life_creep`.
-pub const CREEP_MODELS: &[&str] = &[
-    "Larson-Miller (Robinson life-fraction)",
-    "Norton-Bailey + Monkman-Grant (strain & rupture)",
-];
+pub const CREEP_MODELS: &[&str] =
+    &["Larson-Miller (Robinson life-fraction)", "Norton-Bailey + Monkman-Grant (strain & rupture)"];
 
 /// Creep alloy presets for `ctl_life_creep` (Larson–Miller & Norton–Bailey open-literature fits).
-pub const CREEP_ALLOYS: &[&str] = &[
-    "316 Stainless Steel",
-    "P91 Cr-Mo Ferritic Steel",
-    "Inconel-class Ni Superalloy",
-    "Custom",
-];
+pub const CREEP_ALLOYS: &[&str] =
+    &["316 Stainless Steel", "P91 Cr-Mo Ferritic Steel", "Inconel-class Ni Superalloy", "Custom"];
 
 /// Larson–Miller creep rupture time $t_r(\sigma, T)$ [h] (Larson & Miller 1952, *Trans. ASME* 74, 765):
 /// $$\text{LMP}(\sigma) = a_0 - a_1 \log_{10}(\sigma / \text{MPa}), \qquad
@@ -199,21 +191,13 @@ pub fn evaluate_creep(p: &P, res: &CaseResult) -> Result<Report, String> {
         let sf = p.num("sf")?;
         let b = p.num("b")?;
         let curve = SnCurve::basquin(sf, b);
-        let cyc = if win.periodic {
-            rainflow::rainflow_periodic(sig, 0.0)
-        } else {
-            rainflow::rainflow(sig, 0.0)
-        };
+        let cyc = if win.periodic { rainflow::rainflow_periodic(sig, 0.0) } else { rainflow::rainflow(sig, 0.0) };
         curve.miner(&cyc)
     } else {
         0.0
     };
     let (df0, dc0) = (p.num("cf_df0")?, p.num("cf_dc0")?);
-    let d_eff = if include_fat {
-        bilinear_creep_fatigue_damage(d_fat, d_creep, df0, dc0)
-    } else {
-        d_creep
-    };
+    let d_eff = if include_fat { bilinear_creep_fatigue_damage(d_fat, d_creep, df0, dc0) } else { d_creep };
 
     let mut r = Report {
         hist_name: "creep damage".into(),
@@ -241,11 +225,7 @@ pub fn evaluate_creep(p: &P, res: &CaseResult) -> Result<Report, String> {
 // ============================================================================
 
 /// Crack-growth law choices for `ctl_life_crack`.
-pub const CRACK_LAWS: &[&str] = &[
-    "Paris-Erdogan",
-    "Walker (R-ratio)",
-    "Forman (near K_Ic)",
-];
+pub const CRACK_LAWS: &[&str] = &["Paris-Erdogan", "Walker (R-ratio)", "Forman (near K_Ic)"];
 
 /// Crack geometry factor $Y(a/W)$ presets for `ctl_life_crack`.
 pub const CRACK_GEOMS: &[&str] = &[
@@ -257,10 +237,7 @@ pub const CRACK_GEOMS: &[&str] = &[
 ];
 
 /// Input channel type for `ctl_life_crack`.
-pub const CRACK_INPUTS: &[&str] = &[
-    "Far-field stress [Pa]",
-    "Direct ΔK [MPa·√m]",
-];
+pub const CRACK_INPUTS: &[&str] = &["Far-field stress [Pa]", "Direct ΔK [MPa·√m]"];
 
 /// LEFM geometry correction factor $Y(a/W)$ (Tada–Paris–Irwin / Feddersen).
 pub fn geometry_factor_y(geom: &str, a_m: f64, width_m: f64, y_custom: f64) -> f64 {
@@ -322,10 +299,11 @@ pub fn crack_dadn(
 
 /// Evaluate `ctl_life_crack` monitor on a finished simulation result.
 pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
-    let t_skip = p.num("t_skip")?;
-    let (_, _, vals) = find_channel(res, &p.text("meas"))?;
+    let cp = LifeCrackParams::try_read(p)?;
+    let t_skip = cp.t_skip;
+    let (_, _, vals) = find_channel(res, &cp.meas)?;
     let (off, t_all, y_all) = series(&res.time, vals, t_skip)?;
-    let (scale, offset) = (p.num("scale")?, p.num("offset")?);
+    let (scale, offset) = (cp.scale, cp.offset);
     let sig_all: Vec<f64> = y_all.iter().map(|v| v * scale + offset).collect();
 
     let spec = ProjectionSpec::from_p(p, 3.0, 0.50);
@@ -338,31 +316,27 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
         return Err("crack growth monitor needs a positive evaluation window".into());
     }
 
-    let law = p.choice("law");
-    let geom = p.choice("geometry");
-    let input_mode = p.choice("input_mode");
+    let law = cp.law;
+    let geom = cp.geometry;
+    let input_mode = cp.input_mode;
     let direct_dk = input_mode == CRACK_INPUTS[1];
 
-    let a0 = p.num("a0_m")?;
-    let a_max = p.num("a_max_m")?;
-    let width = p.num("width_m")?;
-    let y_custom = p.num("y_const")?;
-    let c_paris = p.num("c_paris")?;
-    let m_exp = p.num("m_exp")?;
-    let dk_th = p.num("dk_th")?.max(0.0);
-    let k_ic = p.num("k_ic")?;
-    let w_gamma = p.num("walker_gamma")?;
-    let gate = p.num("gate")?.max(0.0);
+    let a0 = cp.a0_m;
+    let a_max = cp.a_max_m;
+    let width = cp.width_m;
+    let y_custom = cp.y_const;
+    let c_paris = cp.c_paris;
+    let m_exp = cp.m_exp;
+    let dk_th = cp.dk_th.max(0.0);
+    let k_ic = cp.k_ic;
+    let w_gamma = cp.walker_gamma;
+    let gate = cp.gate.max(0.0);
 
     if !(a0 > 0.0) || !(a_max > a0) {
         return Err("initial crack length a0 must be positive and smaller than a_max".into());
     }
 
-    let cycles = if win.periodic {
-        rainflow::rainflow_periodic(sig, gate)
-    } else {
-        rainflow::rainflow(sig, gate)
-    };
+    let cycles = if win.periodic { rainflow::rainflow_periodic(sig, gate) } else { rainflow::rainflow(sig, gate) };
     let total_c = rainflow::total_count(&cycles);
 
     // Helper: advance crack length over one pass of the rainflow cycles
@@ -505,11 +479,7 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
         repeats_to_fail = f64::INFINITY;
     }
 
-    let life_h = if repeats_to_fail.is_finite() {
-        repeats_to_fail * (span_s / 3600.0)
-    } else {
-        f64::INFINITY
-    };
+    let life_h = if repeats_to_fail.is_finite() { repeats_to_fail * (span_s / 3600.0) } else { f64::INFINITY };
     let dmg = if repeats_to_fail.is_finite() && repeats_to_fail > 0.0 {
         1.0 / repeats_to_fail
     } else if fractured_in_run {
@@ -517,11 +487,7 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
     } else {
         0.0
     };
-    let cycles_to_fracture = if repeats_to_fail.is_finite() {
-        repeats_to_fail * total_c
-    } else {
-        f64::INFINITY
-    };
+    let cycles_to_fracture = if repeats_to_fail.is_finite() { repeats_to_fail * total_c } else { f64::INFINITY };
 
     let mut r = Report {
         hist_name: "crack length".into(),
@@ -530,7 +496,14 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
         hist,
         ..Default::default()
     };
-    let proj = project_from_life_h(dmg, span_s, life_h, repeats_to_fail, if total_c > 0.0 { Some(total_c) } else { None }, &spec);
+    let proj = project_from_life_h(
+        dmg,
+        span_s,
+        life_h,
+        repeats_to_fail,
+        if total_c > 0.0 { Some(total_c) } else { None },
+        &spec,
+    );
     emit_projection(&mut r, &proj, span_s, true);
     r.m("final crack length", a_run, "m");
     r.m("crack growth in run", (a_run - a0).max(0.0), "m");
@@ -549,29 +522,26 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
 // ============================================================================
 
 /// Gear geometry presets for `ctl_life_gear`.
-pub const GEAR_PRESETS: &[&str] = &[
-    "FZG Type-C Spur",
-    "EV Helical Input Stage",
-    "Custom",
-];
+pub const GEAR_PRESETS: &[&str] = &["FZG Type-C Spur", "EV Helical Input Stage", "Custom"];
 
 /// Evaluate `ctl_life_gear` monitor wrapping [`crate::gears::iso6336::gear_fatigue_life_from_duty`].
 pub fn evaluate_gear(p: &P, res: &CaseResult) -> Result<Report, String> {
-    let t_skip = p.num("t_skip")?;
-    let (_, _, tv) = find_channel(res, &p.text("meas"))?;
+    let gp = LifeGearParams::try_read(p)?;
+    let t_skip = gp.t_skip;
+    let (_, _, tv) = find_channel(res, &gp.meas)?;
     let (off, t_all, yt) = series(&res.time, tv, t_skip)?;
     let n_all = t_all.len();
-    let t_scale = p.num("torque_scale")?;
+    let t_scale = gp.torque_scale;
     let torque_all: Vec<f64> = yt.iter().map(|v| v * t_scale).collect();
 
-    let sp_q = p.text("speed_meas");
+    let sp_q = gp.speed_meas;
     let rpm_all: Vec<f64> = if !sp_q.trim().is_empty() {
         let (_, _, sv) = find_channel(res, &sp_q)?;
         let (_, _, ys) = series(&res.time, sv, t_skip)?;
-        let k = p.num("speed_scale")?;
+        let k = gp.speed_scale;
         ys.iter().map(|v| v * k).collect()
     } else {
-        vec![p.num("rpm")?; n_all]
+        vec![gp.rpm; n_all]
     };
 
     let spec = ProjectionSpec::from_p(p, 2.5, 0.01); // ISO 6336 ratings correspond to ~1% failure probability (99% reliability)
@@ -586,32 +556,32 @@ pub fn evaluate_gear(p: &P, res: &CaseResult) -> Result<Report, String> {
     }
     let dt_s = span_s / (n - 1) as f64;
 
-    let preset = p.choice("preset");
+    let preset = gp.preset;
     let pair = if preset == GEAR_PRESETS[0] {
         fzg_type_c_preset()
     } else if preset == GEAR_PRESETS[1] {
         ev_helical_input_stage_preset()
     } else {
-        let z1 = p.int("z1")?.max(6) as u32;
-        let z2 = p.int("z2")?.max(6) as u32;
-        let mn_m = (p.num("mn_mm")? * 1e-3).max(1e-4);
-        let beta_deg = p.num("helix_deg")?;
-        let width_m = (p.num("face_width_mm")? * 1e-3).max(1e-3);
+        let z1 = gp.z1.max(6) as u32;
+        let z2 = gp.z2.max(6) as u32;
+        let mn_m = (gp.mn_mm * 1e-3).max(1e-4);
+        let beta_deg = gp.helix_deg;
+        let width_m = (gp.face_width_mm * 1e-3).max(1e-3);
         let mut g = if beta_deg.abs() > 1e-6 {
             InvoluteGearPair::helical(z1, z2, mn_m, beta_deg, width_m)
         } else {
             InvoluteGearPair::spur(z1, z2, mn_m, width_m)
         };
-        g.mat1.sigma_fp_pa = p.num("sigma_fp_mpa")?.max(50.0) * 1e6;
-        g.mat1.sigma_hp_pa = p.num("sigma_hp_mpa")?.max(100.0) * 1e6;
+        g.mat1.sigma_fp_pa = gp.sigma_fp_mpa.max(50.0) * 1e6;
+        g.mat1.sigma_hp_pa = gp.sigma_hp_mpa.max(100.0) * 1e6;
         g.mat2.sigma_fp_pa = g.mat1.sigma_fp_pa;
         g.mat2.sigma_hp_pa = g.mat1.sigma_hp_pa;
         g
     };
 
     let opts = RatingOptions {
-        k_a: p.num("k_a")?.max(1.0),
-        accuracy_grade: p.int("accuracy_grade")?.clamp(3, 12) as u8,
+        k_a: gp.k_a.max(1.0),
+        accuracy_grade: gp.accuracy_grade.clamp(3, 12) as u8,
         ..RatingOptions::default()
     };
 
@@ -650,8 +620,7 @@ pub fn evaluate_gear(p: &P, res: &CaseResult) -> Result<Report, String> {
     r.m("pinion cycles", gf.pinion_cycles, "-");
     r.note = format!(
         "{preset}: governing = {gov_mode}, S_F = {:.2}, S_H = {:.2}",
-        peak_rating.bending_pinion.safety_factor_sf,
-        peak_rating.safety_factor_sh1
+        peak_rating.bending_pinion.safety_factor_sf, peak_rating.safety_factor_sh1
     );
     Ok(r)
 }
@@ -661,10 +630,7 @@ pub fn evaluate_gear(p: &P, res: &CaseResult) -> Result<Report, String> {
 // ============================================================================
 
 /// Wear / erosion model choices for `ctl_life_wear`.
-pub const WEAR_MODELS: &[&str] = &[
-    "Archard sliding wear",
-    "Cavitation erosion (Knapp / Franc-Michel)",
-];
+pub const WEAR_MODELS: &[&str] = &["Archard sliding wear", "Cavitation erosion (Knapp / Franc-Michel)"];
 
 /// Water saturation vapor pressure $p_v(T)$ [Pa] via Antoine/Buck correlation for $T \in [273, 473]\text{ K}$.
 pub fn water_vapor_pressure_pa(t_k: f64) -> f64 {
@@ -675,23 +641,24 @@ pub fn water_vapor_pressure_pa(t_k: f64) -> f64 {
 
 /// Evaluate `ctl_life_wear` monitor on a finished simulation result.
 pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
-    let model = p.choice("model");
-    let t_skip = p.num("t_skip")?;
-    let (_, _, mv) = find_channel(res, &p.text("meas"))?;
+    let wp = LifeWearParams::try_read(p)?;
+    let model = wp.model;
+    let t_skip = wp.t_skip;
+    let (_, _, mv) = find_channel(res, &wp.meas)?;
     let (off, t_all, y_main) = series(&res.time, mv, t_skip)?;
     let n_all = t_all.len();
-    let (scale, offset) = (p.num("scale")?, p.num("offset")?);
+    let (scale, offset) = (wp.scale, wp.offset);
     let main_all: Vec<f64> = y_main.iter().map(|v| v * scale + offset).collect();
 
     // Optional velocity channel (sliding speed for Archard; flow velocity for cavitation)
-    let v_q = p.text("vel_meas");
+    let v_q = wp.vel_meas;
     let vel_all: Vec<f64> = if !v_q.trim().is_empty() {
         let (_, _, vv) = find_channel(res, &v_q)?;
         let (_, _, yv) = series(&res.time, vv, t_skip)?;
-        let k = p.num("vel_scale")?;
+        let k = wp.vel_scale;
         yv.iter().map(|v| (v * k).abs()).collect()
     } else {
-        vec![p.num("v_const")?.abs(); n_all]
+        vec![wp.v_const.abs(); n_all]
     };
 
     let spec = ProjectionSpec::from_p(p, 2.5, 0.50);
@@ -705,16 +672,16 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
         return Err("wear monitor needs a positive evaluation window".into());
     }
 
-    let h_lim = p.num("wear_limit_m")?;
+    let h_lim = wp.wear_limit_m;
     if !(h_lim > 0.0) {
         return Err("allowable wear / erosion depth limit must be positive".into());
     }
 
     if model == WEAR_MODELS[0] {
         // Archard (1953) sliding wear: V = (K / H) * int |F_n| * |v_s| dt, h = V / A
-        let k_arch = p.num("archard_k")?;
-        let hardness = p.num("hardness_pa")?;
-        let area = p.num("contact_area_m2")?;
+        let k_arch = wp.archard_k;
+        let hardness = wp.hardness_pa;
+        let area = wp.contact_area_m2;
         if !(hardness > 0.0) || !(area > 0.0) {
             return Err("Archard wear needs positive hardness H and contact area A".into());
         }
@@ -750,21 +717,21 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
     }
 
     // Hydraulic cavitation erosion (Knapp v^6 / Franc-Michel)
-    let t_q = p.text("t_meas");
-    let t_unit = p.choice("t_unit");
+    let t_q = wp.t_meas;
+    let t_unit = wp.t_unit;
     let pv_all: Vec<f64> = if !t_q.trim().is_empty() {
         let (_, mt, tv) = find_channel(res, &t_q)?;
         let (_, _, yt) = series(&res.time, tv, t_skip)?;
         let tk = to_kelvin(&yt, &mt.unit, &t_unit);
         tk.iter().map(|&x| water_vapor_pressure_pa(x)).collect()
     } else {
-        vec![p.num("p_vapor_pa")?; n_all]
+        vec![wp.p_vapor_pa; n_all]
     };
     let pv = &pv_all[win.start..win.end];
-    let h_dot_ref = p.num("cav_rate_ref")?; // [m/s]
-    let v_ref = p.num("cav_v_ref")?.max(0.1);
-    let n_cav = p.num("cav_vel_exp")?;
-    let dp_ref = p.num("cav_dp_ref")?.max(1.0);
+    let h_dot_ref = wp.cav_rate_ref; // [m/s]
+    let v_ref = wp.cav_v_ref.max(0.1);
+    let n_cav = wp.cav_vel_exp;
+    let dp_ref = wp.cav_dp_ref.max(1.0);
 
     let mut depth = 0.0;
     let mut cav_time_s = 0.0;
@@ -772,11 +739,7 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
     let mut hist = vec![0.0; n];
     let rate_at = |i: usize| -> f64 {
         let under = (pv[i] - main_sig[i]).max(0.0);
-        if under > 0.0 {
-            h_dot_ref * (vel[i] / v_ref).powf(n_cav) * (under / dp_ref)
-        } else {
-            0.0
-        }
+        if under > 0.0 { h_dot_ref * (vel[i] / v_ref).powf(n_cav) * (under / dp_ref) } else { 0.0 }
     };
     let mut r_prev = rate_at(0);
     peak_under_p = peak_under_p.max((pv[0] - main_sig[0]).max(0.0));

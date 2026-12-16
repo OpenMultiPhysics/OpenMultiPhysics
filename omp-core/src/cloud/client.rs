@@ -35,7 +35,11 @@ impl HttpReply {
     /// The `error.message` of a JSON error body, or the start of the text.
     pub fn error_text(&self) -> String {
         match serde_json::from_slice::<Json>(&self.body) {
-            Ok(v) => v["error"]["message"].as_str().or_else(|| v["message"].as_str()).map(str::to_string).unwrap_or_else(|| self.text()),
+            Ok(v) => v["error"]["message"]
+                .as_str()
+                .or_else(|| v["message"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| self.text()),
             Err(_) => self.text().chars().take(300).collect(),
         }
     }
@@ -43,10 +47,7 @@ impl HttpReply {
 
 /// Returns true when `url` targets a local loopback host (`127.0.0.1`, `localhost`, or `[::1]`).
 fn is_loopback_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or(url);
     let authority = rest.split('/').next().unwrap_or("");
     let host = if let Some(after_at) = authority.rsplit_once('@') { after_at.1 } else { authority };
     if host.starts_with("[::1]") {
@@ -63,16 +64,18 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
 
 /// An agent configured like [`agent`] but bypassing environment HTTP proxies (for loopback endpoints).
 fn loopback_agent(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(timeout)
-        .http_status_as_error(false)
-        .proxy(None)
-        .build()
-        .into()
+    ureq::Agent::config_builder().timeout_global(timeout).http_status_as_error(false).proxy(None).build().into()
 }
 
 /// One blocking HTTP request. `body` is sent for POST / PUT; replies larger than `max_body` bytes are an error.
-pub fn http_request(agent: &ureq::Agent, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>, max_body: u64) -> Result<HttpReply, String> {
+pub fn http_request(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    max_body: u64,
+) -> Result<HttpReply, String> {
     let local_agent;
     let client = if is_loopback_url(url) {
         local_agent = loopback_agent(agent.config().timeouts().global);
@@ -100,8 +103,20 @@ pub fn http_request(agent: &ureq::Agent, method: &str, url: &str, headers: &[(St
         other => return Err(format!("unsupported method {other}")),
     };
     let status = resp.status().as_u16();
-    let hs: Vec<(String, String)> = resp.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or("").to_string())).collect();
-    let body = if method == "HEAD" { vec![] } else { resp.body_mut().with_config().limit(max_body).read_to_vec().map_err(|e| format!("{method} {url}: reading the reply failed: {e}"))? };
+    let hs: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let body = if method == "HEAD" {
+        vec![]
+    } else {
+        resp.body_mut()
+            .with_config()
+            .limit(max_body)
+            .read_to_vec()
+            .map_err(|e| format!("{method} {url}: reading the reply failed: {e}"))?
+    };
     Ok(HttpReply { status, headers: hs, body })
 }
 
@@ -161,14 +176,20 @@ impl RemotePool {
     /// The pool named by `OMP_REMOTE_WORKERS` (comma / semicolon / space separated URLs; `OMP_REMOTE_TOKEN` the bearer
     /// token), else by `<config dir>/cloud/workers.json` (`{"workers":[...],"token":"..."}`). `None` when no workers are set.
     pub fn from_settings() -> Option<RemotePool> {
-        let mut urls: Vec<String> = std::env::var("OMP_REMOTE_WORKERS").ok().map(|s| s.split([',', ';', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        let mut urls: Vec<String> = std::env::var("OMP_REMOTE_WORKERS")
+            .ok()
+            .map(|s| s.split([',', ';', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
         let mut token = std::env::var("OMP_REMOTE_TOKEN").ok().filter(|s| !s.is_empty());
         if urls.is_empty() {
             let f = crate::platform::config_dir().join("cloud").join("workers.json");
             if let Ok(s) = std::fs::read_to_string(&f)
                 && let Ok(v) = serde_json::from_str::<Json>(&s)
             {
-                urls = v["workers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                urls = v["workers"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
                 if token.is_none() {
                     token = v["token"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                 }
@@ -200,7 +221,11 @@ impl RemotePool {
 
     /// Jobs the healthy workers run at the same time (0 when none is reachable).
     pub fn capacity(&self) -> usize {
-        self.workers.iter().filter(|w| w.healthy.load(Ordering::Relaxed)).map(|w| w.capacity.load(Ordering::Relaxed)).sum()
+        self.workers
+            .iter()
+            .filter(|w| w.healthy.load(Ordering::Relaxed))
+            .map(|w| w.capacity.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// State of the pool for `GET /api/v1/pool`.
@@ -210,7 +235,17 @@ impl RemotePool {
             .iter()
             .map(|w| {
                 self.reprobe_if_due(w);
-                let h = http_request(&agent(Duration::from_secs(3)), "GET", &format!("{}/v1/health", w.url), &[], None, 1 << 20).ok().filter(|r| r.status == 200).and_then(|r| serde_json::from_slice::<Json>(&r.body).ok());
+                let h = http_request(
+                    &agent(Duration::from_secs(3)),
+                    "GET",
+                    &format!("{}/v1/health", w.url),
+                    &[],
+                    None,
+                    1 << 20,
+                )
+                .ok()
+                .filter(|r| r.status == 200)
+                .and_then(|r| serde_json::from_slice::<Json>(&r.body).ok());
                 json!({
                     "url": w.url,
                     "healthy": w.healthy.load(Ordering::Relaxed),
@@ -282,7 +317,8 @@ impl RemotePool {
         if head.status != 200 {
             let mut hh = h.clone();
             hh.push(("Content-Type".into(), "application/json".into()));
-            let put = http_request(&self.agent, "PUT", &format!("{}/v1/models/{sha}", w.url), &hh, Some(bytes), 1 << 20)?;
+            let put =
+                http_request(&self.agent, "PUT", &format!("{}/v1/models/{sha}", w.url), &hh, Some(bytes), 1 << 20)?;
             if put.status != 204 && put.status != 200 {
                 return Err(format!("{} refused the model: {}", w.url, put.error_text()));
             }
@@ -322,13 +358,28 @@ impl RemotePool {
         Err(last_err)
     }
 
-    fn run_on(&self, w: &WorkerEndpoint, sha: &str, bytes: &[u8], job: &Json, project: &Project, cancel: &AtomicBool) -> Result<Vec<CaseResult>, String> {
+    fn run_on(
+        &self,
+        w: &WorkerEndpoint,
+        sha: &str,
+        bytes: &[u8],
+        job: &Json,
+        project: &Project,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CaseResult>, String> {
         self.ensure_model(w, sha, bytes)?;
         let mut body = job.clone();
         body["model_id"] = json!(sha);
         let mut h = self.headers();
         h.push(("Content-Type".into(), "application/json".into()));
-        let post = http_request(&self.agent, "POST", &format!("{}/v1/jobs", w.url), &h, Some(&serde_json::to_vec(&body).map_err(|e| e.to_string())?), 1 << 20)?;
+        let post = http_request(
+            &self.agent,
+            "POST",
+            &format!("{}/v1/jobs", w.url),
+            &h,
+            Some(&serde_json::to_vec(&body).map_err(|e| e.to_string())?),
+            1 << 20,
+        )?;
         if post.status == 400 || post.status == 422 {
             // a model the worker cannot read is the model's problem, not the worker's: report it as a failed case
             let mut r = crate::run::empty_result(project, 0);
@@ -342,14 +393,31 @@ impl RemotePool {
         if post.status != 202 && post.status != 200 {
             return Err(format!("HTTP {}: {}", post.status, post.error_text()));
         }
-        let id = serde_json::from_slice::<Json>(&post.body).ok().and_then(|v| v["id"].as_str().map(str::to_string)).ok_or("no job id in the reply")?;
+        let id = serde_json::from_slice::<Json>(&post.body)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            .ok_or("no job id in the reply")?;
         let mut cancelled = false;
         loop {
             if cancel.load(Ordering::Relaxed) && !cancelled {
                 cancelled = true;
-                let _ = http_request(&self.agent, "DELETE", &format!("{}/v1/jobs/{id}", w.url), &self.headers(), None, 1 << 20);
+                let _ = http_request(
+                    &self.agent,
+                    "DELETE",
+                    &format!("{}/v1/jobs/{id}", w.url),
+                    &self.headers(),
+                    None,
+                    1 << 20,
+                );
             }
-            let st = http_request(&self.agent, "GET", &format!("{}/v1/jobs/{id}?wait=20", w.url), &self.headers(), None, 16 << 20)?;
+            let st = http_request(
+                &self.agent,
+                "GET",
+                &format!("{}/v1/jobs/{id}?wait=20", w.url),
+                &self.headers(),
+                None,
+                16 << 20,
+            )?;
             if st.status != 200 {
                 return Err(format!("HTTP {}: {}", st.status, st.error_text()));
             }
@@ -358,18 +426,33 @@ impl RemotePool {
                 break;
             }
         }
-        let res = http_request(&self.agent, "GET", &format!("{}/v1/jobs/{id}/result", w.url), &self.headers(), None, 4 << 30)?;
+        let res = http_request(
+            &self.agent,
+            "GET",
+            &format!("{}/v1/jobs/{id}/result", w.url),
+            &self.headers(),
+            None,
+            4 << 30,
+        )?;
         let _ = http_request(&self.agent, "DELETE", &format!("{}/v1/jobs/{id}", w.url), &self.headers(), None, 1 << 20);
         if res.status != 200 {
             return Err(format!("HTTP {}: {}", res.status, res.error_text()));
         }
         let v: Json = serde_json::from_slice(&res.body).map_err(|e| e.to_string())?;
-        serde_json::from_value::<Vec<CaseResult>>(v["results"].clone()).map_err(|e| format!("cannot read the results: {e}"))
+        serde_json::from_value::<Vec<CaseResult>>(v["results"].clone())
+            .map_err(|e| format!("cannot read the results: {e}"))
     }
 
     /// One study evaluation on a worker: case `base_case` with `overrides` applied, as case 0 (see
     /// `run::EvalRequest`). `Err` when no worker could be used.
-    pub fn eval(&self, project: &Project, base_case: usize, overrides: &[(String, f64)], mode: EvalMode, cancel: &AtomicBool) -> Result<CaseResult, String> {
+    pub fn eval(
+        &self,
+        project: &Project,
+        base_case: usize,
+        overrides: &[(String, f64)],
+        mode: EvalMode,
+        cancel: &AtomicBool,
+    ) -> Result<CaseResult, String> {
         let job = json!({
             "overrides": overrides,
             "base_case": base_case,
@@ -381,7 +464,12 @@ impl RemotePool {
     }
 
     /// The given `cases` of the model on a worker (one job). `Err` when no worker could be used.
-    pub fn run_cases(&self, project: &Project, cases: &[usize], cancel: &AtomicBool) -> Result<Vec<CaseResult>, String> {
+    pub fn run_cases(
+        &self,
+        project: &Project,
+        cases: &[usize],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CaseResult>, String> {
         self.run_job(project, json!({"cases": cases, "outputs": ["results"]}), cancel)
     }
 }

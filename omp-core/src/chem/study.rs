@@ -1,15 +1,18 @@
 //! The chemistry studies: parsing of the attributes (shared by the model check and the run) and the sweeps.
 
-use super::reactor::{heat_wired, Reactor, ReactorKind};
+use super::reactor::{Reactor, ReactorKind, heat_wired};
 use super::*;
-use crate::assemble::P;
+use crate::exec::STOPPED;
 use crate::gas::cantera::{self, Gas};
 use crate::gas::thermo::{self, Mech};
+use crate::issue::Issue;
 use crate::model::Component;
-use crate::run::{CaseResult, Curve, CurveDomain, STOPPED};
+use crate::params::P;
+use crate::result::{Curve, CurveDomain};
+use crate::run::CaseResult;
 use crate::validate::analysis_map;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const NEEDS_CANTERA: &str = "needs Cantera (run scripts/build_cantera.sh and rebuild)";
 
@@ -85,9 +88,7 @@ pub(super) fn mixture(p: &P) -> Result<Mixture, String> {
     // parametric case sweep); an unwired Gas Setup supplies a fallback when T0 / p0 is still at
     // its library default and Gas Setup carries a non-default T_amb / p_amb.
     if has(p, "T0") && !analysis_map::is_param_driven(p.comp, "T0") {
-        let t_wired = wired_gas
-            .iter()
-            .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c));
+        let t_wired = wired_gas.iter().find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c));
         if let Some(tg) = t_wired {
             t = tg;
         } else if !analysis_map::has_non_default_param(p.comp, "T0")
@@ -109,8 +110,7 @@ pub(super) fn mixture(p: &P) -> Result<Mixture, String> {
         } else if !analysis_map::has_non_default_param(p.comp, "p0")
             && let Some(gs) = gas_setup_comp
             && analysis_map::has_non_default_param(gs, "p_amb")
-            && let Some(pv) = analysis_map::eval_explicit_num(p.project, p.case, gs, "p_amb")
-                .filter(|&v| v > 0.0)
+            && let Some(pv) = analysis_map::eval_explicit_num(p.project, p.case, gs, "p_amb").filter(|&v| v > 0.0)
         {
             pr = pv;
         }
@@ -122,7 +122,18 @@ pub(super) fn mixture(p: &P) -> Result<Mixture, String> {
     if !(phi > 0.0) {
         return Err(format!("{name}: the equivalence ratio must be positive"));
     }
-    let mx = Mixture { file, phase, mech, comp: p.choice("comp"), fuel: p.text("fuel"), oxidizer: p.text("oxidizer"), x: p.text("x"), phi, t, p: pr };
+    let mx = Mixture {
+        file,
+        phase,
+        mech,
+        comp: p.choice("comp"),
+        fuel: p.text("fuel"),
+        oxidizer: p.text("oxidizer"),
+        x: p.text("x"),
+        phi,
+        t,
+        p: pr,
+    };
     mx.y(phi).map_err(|e| format!("{name}: {e}"))?;
     Ok(mx)
 }
@@ -134,7 +145,9 @@ impl Mixture {
         match self.comp.as_str() {
             c if c == COMP_MODES[0] => m.fuel_air(&self.fuel, &self.oxidizer, phi),
             c if c == COMP_MODES[1] => m.y_of_x(&self.oxidizer),
-            c if c == COMP_MODES[2] => m.fuel_air(&self.fuel, &self.oxidizer, phi).and_then(|y| m.complete_combustion(&y)),
+            c if c == COMP_MODES[2] => {
+                m.fuel_air(&self.fuel, &self.oxidizer, phi).and_then(|y| m.complete_combustion(&y))
+            }
             c if c == COMP_MODES[3] => m.y_of_x(&self.x),
             _ => m.y_of_y(&self.x),
         }
@@ -153,20 +166,36 @@ impl Mixture {
     }
     pub(super) fn cantera_species(&self, g: &Gas) -> Result<(), String> {
         if g.n_species() != self.mech.n() {
-            return Err(format!("{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ", self.file, self.mech.n(), g.n_species()));
+            return Err(format!(
+                "{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ",
+                self.file,
+                self.mech.n(),
+                g.n_species()
+            ));
         }
         // compositions are passed to Cantera by index: the species order must agree
         if let Some((a, b)) = self.mech.names().iter().zip(g.species_names()).find(|(a, b)| **a != *b) {
-            return Err(format!("{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file", self.file));
+            return Err(format!(
+                "{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file",
+                self.file
+            ));
         }
         Ok(())
     }
     pub(super) fn cantera_kinetics_species(&self, kg: &KineticsGas) -> Result<(), String> {
         if kg.n_species() != self.mech.n() {
-            return Err(format!("{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ", self.file, self.mech.n(), kg.n_species()));
+            return Err(format!(
+                "{}: the species of the thermodynamic data ({}) and of Cantera ({}) differ",
+                self.file,
+                self.mech.n(),
+                kg.n_species()
+            ));
         }
         if let Some((a, b)) = self.mech.names().iter().zip(kg.species_names()).find(|(a, b)| **a != *b) {
-            return Err(format!("{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file", self.file));
+            return Err(format!(
+                "{}: the species order of the thermodynamic data ({a}) and of Cantera ({b}) differ; list the phase's species explicitly in the mechanism file",
+                self.file
+            ));
         }
         Ok(())
     }
@@ -256,13 +285,17 @@ impl Sweep {
 
 /// Model check of the chemistry components: attribute errors (found by parsing exactly as the run does) and
 /// missing Cantera.
-pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
+pub fn check(project: &Project, out: &mut Vec<Issue>) {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_chem(&c.kind)).collect();
     if comps.is_empty() {
         return;
     }
-    let err = |out: &mut Vec<crate::validate::Issue>, id: Option<u32>, m: String| out.push(crate::validate::Issue { error: true, comp: id, conn: None, msg: m });
-    let warn = |out: &mut Vec<crate::validate::Issue>, id: Option<u32>, m: String| out.push(crate::validate::Issue { error: false, comp: id, conn: None, msg: m });
+    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: true, comp: id, conn: None, msg: m })
+    };
+    let warn = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: false, comp: id, conn: None, msg: m })
+    };
     // heat transfer components (th_*) and gas supply / setup items wired to chem_* may accompany chemistry studies
     if let Some(c) = project.components.iter().find(|c| {
         !is_chem(&c.kind)
@@ -273,7 +306,11 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
         err(out, Some(c.id), "chemistry components (chem_*) can only be combined with heat transfer components (th_*) or gas supply/setup components wired to them on the model map".into());
     }
     if comps.iter().filter(|c| c.kind == "chem_reactor").count() > 1 {
-        err(out, comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id), "only one Reactor Time History per model (its time histories are the model's channels)".into());
+        err(
+            out,
+            comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id),
+            "only one Reactor Time History per model (its time histories are the model's channels)".into(),
+        );
     }
 
     let cs = &project.study.chem;
@@ -415,7 +452,14 @@ impl Ctx<'_> {
 }
 
 /// Runs the chemistry components of the project (curves, channels and metrics go to `res`).
-pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_chem(&c.kind)).collect();
     let n = comps.len().max(1) as f32;
     for (i, c) in comps.iter().enumerate() {
@@ -434,18 +478,48 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
             "chem_reactor" => {
                 let rx = Reactor::parse(&p)?;
                 // with the 'heat' interface wired the reactor runs together with the thermal network
-                if heat_wired(project, c.id) { rx.run_coupled(project, case, c.id, &mut cx, res)? } else { rx.run(&mut cx, res)? }
+                if heat_wired(project, c.id) {
+                    rx.run_coupled(project, case, c.id, &mut cx, res)?
+                } else {
+                    rx.run(&mut cx, res)?
+                }
             }
             k => return Err(format!("unknown chemistry component '{k}'")),
         }
-        cx.say(format!("{}: done in {:.2} s ({} curves)", c.name, t0.elapsed().as_secs_f64(), res.curves.len() - before));
+        cx.say(format!(
+            "{}: done in {:.2} s ({} curves)",
+            c.name,
+            t0.elapsed().as_secs_f64(),
+            res.curves.len() - before
+        ));
     }
     progress(1.0);
     Ok(())
 }
 
-fn curve(res: &mut CaseResult, comp: &str, name: &str, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool) {
-    res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y, domain: CurveDomain::Chemistry });
+fn curve(
+    res: &mut CaseResult,
+    comp: &str,
+    name: &str,
+    x_name: &str,
+    x_unit: &str,
+    unit: &str,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    log_y: bool,
+) {
+    res.curves.push(Curve {
+        comp: comp.into(),
+        name: name.into(),
+        x_name: x_name.into(),
+        x_unit: x_unit.into(),
+        unit: unit.into(),
+        x,
+        y,
+        log_x: false,
+        log_y,
+        domain: CurveDomain::Chemistry,
+    });
 }
 
 pub(super) fn metric(res: &mut CaseResult, comp: &str, name: &str, v: f64, unit: &str) {
@@ -464,7 +538,11 @@ fn point(m: &Mixture, var: Var, v: f64) -> Result<(Vec<f64>, f64, f64), String> 
 
 /// Last point of the curve with the largest y: (x, y).
 fn peak(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
-    x.iter().zip(y).filter(|(_, b)| b.is_finite()).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|(a, b)| (*a, *b))
+    x.iter()
+        .zip(y)
+        .filter(|(_, b)| b.is_finite())
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(a, b)| (*a, *b))
 }
 
 // ---- equilibrium --------------------------------------------------------------------------------------------------
@@ -482,7 +560,10 @@ impl Equilibrium {
         let m = mixture(p)?;
         let sw = Sweep::parse(p, true)?;
         if sw.var == Var::Phi && !m.fuel_air() {
-            return Err(format!("{}: sweeping the equivalence ratio needs the composition 'Fuel–air mixture' (or its burned mixture)", p.comp.name));
+            return Err(format!(
+                "{}: sweeping the equivalence ratio needs the composition 'Fuel–air mixture' (or its burned mixture)",
+                p.comp.name
+            ));
         }
         let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;
         Ok(Equilibrium { name: p.comp.name.clone(), mode: p.choice("mode"), m, sw, sp })
@@ -494,7 +575,9 @@ impl Equilibrium {
         if let Some(g) = &gas {
             m.cantera_species(g)?;
         } else {
-            cx.say(format!("{name}: Cantera is not available: complete combustion without dissociation replaces the equilibrium"));
+            cx.say(format!(
+                "{name}: Cantera is not available: complete combustion without dissociation replaces the equilibrium"
+            ));
         }
         let n = sw.vals.len();
         let mut tt = vec![];
@@ -512,7 +595,8 @@ impl Equilibrium {
                     } else {
                         ("UV", g.props(t, p, &y)?.rho)
                     };
-                    g.equilibrate(mname, t, second, &y).map_err(|e| format!("{name}: equilibrium at {} = {} failed: {e}", sw.var.name(), v))?
+                    g.equilibrate(mname, t, second, &y)
+                        .map_err(|e| format!("{name}: equilibrium at {} = {} failed: {e}", sw.var.name(), v))?
                 }
                 None => {
                     let yb = m.mech.complete_combustion(&y)?;
@@ -601,7 +685,11 @@ impl Properties {
             cx.stop()?;
             let row: [f64; 9] = match &gas {
                 Some(g) => {
-                    let eqy = |t: f64| -> Result<Vec<f64>, String> { Ok(g.equilibrate("TP", t, m.p, &y0).map_err(|e| format!("{name}: equilibrium at {t} K failed: {e}"))?.1) };
+                    let eqy = |t: f64| -> Result<Vec<f64>, String> {
+                        Ok(g.equilibrate("TP", t, m.p, &y0)
+                            .map_err(|e| format!("{name}: equilibrium at {t} K failed: {e}"))?
+                            .1)
+                    };
                     let y = if equilibrium { eqy(t)? } else { y0.clone() };
                     let pr = g.props(t, m.p, &y)?;
                     let mut cp = pr.cp;
@@ -735,7 +823,14 @@ impl Ignition {
         if !(t_max > 0.0) {
             return Err(format!("{}: the longest time must be positive", p.comp.name));
         }
-        Ok(Ignition { name: p.comp.name.clone(), m, sw, constant_p: p.choice("reactor") == R_CP, t_max, arrhenius: p.choice("xaxis") == X_ARR })
+        Ok(Ignition {
+            name: p.comp.name.clone(),
+            m,
+            sw,
+            constant_p: p.choice("reactor") == R_CP,
+            t_max,
+            arrhenius: p.choice("xaxis") == X_ARR,
+        })
     }
 
     fn run(self, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
@@ -747,7 +842,10 @@ impl Ignition {
         let mut pts: Vec<(f64, f64)> = vec![];
         for (i, &t) in sw.vals.iter().enumerate() {
             cx.stop()?;
-            match g.ignition_delay_mode(constant_p, t, m.p, &y, t_max, cx.set).map_err(|e| format!("{name}: ignition at {t} K failed: {e}"))? {
+            match g
+                .ignition_delay_mode(constant_p, t, m.p, &y, t_max, cx.set)
+                .map_err(|e| format!("{name}: ignition at {t} K failed: {e}"))?
+            {
                 Some(tau) => pts.push((t, tau)),
                 None => cx.say(format!("{name}: no ignition at {t:.0} K within {t_max} s")),
             }
@@ -778,7 +876,13 @@ impl Ignition {
                 cx.say(format!("{name}: apparent activation energy {ea:.1} kJ/mol"));
             }
         }
-        metric(res, &name, "τ_ign at the first temperature", pts.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap()).map(|p| p.1).unwrap_or(f64::NAN), "s");
+        metric(
+            res,
+            &name,
+            "τ_ign at the first temperature",
+            pts.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap()).map(|p| p.1).unwrap_or(f64::NAN),
+            "s",
+        );
         Ok(())
     }
 }
@@ -835,7 +939,9 @@ impl Flame {
             let scale_b = p.num("scale_b")?;
             let n = p.int("n")?;
             if !(width > 0.0) || !(t_ox > 0.0) || !(mdot_fuel > 0.0) || !(mdot_ox > 0.0) {
-                return Err(format!("{name}: counterflow gap width, oxidizer temperature, and nozzle fluxes must be positive"));
+                return Err(format!(
+                    "{name}: counterflow gap width, oxidizer temperature, and nozzle fluxes must be positive"
+                ));
             }
             if !(scale_a > 0.0) || !(scale_b > 0.0) || !(1..=200).contains(&n) {
                 return Err(format!("{name}: counterflow flux scales must be positive and points between 1 and 200"));
@@ -870,7 +976,14 @@ impl Flame {
         }
     }
 
-    fn run_free(name: String, m: Mixture, sw: Sweep, t_ad: bool, cx: &mut Ctx, res: &mut CaseResult) -> Result<(), String> {
+    fn run_free(
+        name: String,
+        m: Mixture,
+        sw: Sweep,
+        t_ad: bool,
+        cx: &mut Ctx,
+        res: &mut CaseResult,
+    ) -> Result<(), String> {
         let g = m.gas()?;
         m.cantera_species(&g)?;
         let n = sw.vals.len();
@@ -881,12 +994,22 @@ impl Flame {
             let t0 = std::time::Instant::now();
             match g.flame_speed(t, p, &y, cx.set) {
                 Ok(s) if s.is_finite() && s > 0.0 => {
-                    cx.say(format!("{name}: {} = {v:.4} {}: S_L = {:.4} m/s ({:.1} s)", sw.var.name(), sw.var.unit(), s, t0.elapsed().as_secs_f64()));
+                    cx.say(format!(
+                        "{name}: {} = {v:.4} {}: S_L = {:.4} m/s ({:.1} s)",
+                        sw.var.name(),
+                        sw.var.unit(),
+                        s,
+                        t0.elapsed().as_secs_f64()
+                    ));
                     xs.push(v);
                     sl.push(s);
                 }
                 Ok(s) => cx.say(format!("{name}: {} = {v:.4}: no flame (S_L = {s})", sw.var.name())),
-                Err(e) => cx.say(format!("{name}: {} = {v:.4}: the flame solver failed ({})", sw.var.name(), e.lines().next().unwrap_or(""))),
+                Err(e) => cx.say(format!(
+                    "{name}: {} = {v:.4}: the flame solver failed ({})",
+                    sw.var.name(),
+                    e.lines().next().unwrap_or("")
+                )),
             }
             if t_ad && let Ok((te, _)) = g.equilibrate("HP", t, p, &y) {
                 xt.push(v);
@@ -925,9 +1048,7 @@ impl Flame {
             "{name}: solving burner-stabilized 1D flame (T_b = {:.1} K, p = {:.0} Pa, ṁ″ = {:.4} kg/(m²·s), L = {:.3} m) …",
             m.t, m.p, mdot_flux, length
         ));
-        let bf = kg
-            .burner_flame(m.t, m.p, &y_in, mdot_flux, length, 512)
-            .map_err(|e| format!("{name}: {e}"))?;
+        let bf = kg.burner_flame(m.t, m.p, &y_in, mdot_flux, length, 512).map_err(|e| format!("{name}: {e}"))?;
         curve(res, &name, "T", "z", "m", "K", bf.z.clone(), bf.t.clone(), false);
         curve(res, &name, "HRR", "z", "m", "W/m³", bf.z.clone(), bf.hrr.clone(), false);
         for (sname, k) in &sp {
@@ -948,7 +1069,6 @@ impl Flame {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_counterflow(
         name: String,
         m: Mixture,
@@ -1046,7 +1166,6 @@ pub fn run_rop_study(file: &str, phase: &str, t: f64, p: f64, y: &[f64]) -> Resu
 }
 
 /// Direct CVODES normalized sensitivity entrypoint at `t_end` [s].
-#[allow(clippy::too_many_arguments)]
 pub fn run_sensitivity_study(
     file: &str,
     phase: &str,
@@ -1061,7 +1180,6 @@ pub fn run_sensitivity_study(
 }
 
 /// Direct single steady-PSR entrypoint.
-#[allow(clippy::too_many_arguments)]
 pub fn run_psr_study(
     file: &str,
     phase: &str,
@@ -1076,7 +1194,6 @@ pub fn run_psr_study(
 }
 
 /// Direct multi-reactor steady-PSR tear-stream network entrypoint.
-#[allow(clippy::too_many_arguments)]
 pub fn run_psr_network_study(
     file: &str,
     phase: &str,
@@ -1092,7 +1209,6 @@ pub fn run_psr_network_study(
 }
 
 /// Direct 1D burner-stabilized premixed flame entrypoint.
-#[allow(clippy::too_many_arguments)]
 pub fn run_burner_flame_study(
     file: &str,
     phase: &str,
@@ -1107,7 +1223,6 @@ pub fn run_burner_flame_study(
 }
 
 /// Direct counterflow diffusion flame & extinction S-curve entrypoint.
-#[allow(clippy::too_many_arguments)]
 pub fn run_counterflow_study(
     file: &str,
     phase: &str,
@@ -1191,9 +1306,8 @@ pub fn cli_sensitivity(args: &[String]) -> Result<String, String> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         return Err(USAGE.to_string());
     }
-    let flag = |name: &str| -> Option<String> {
-        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
-    };
+    let flag =
+        |name: &str| -> Option<String> { args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned() };
     let num_flag = |name: &str, default: f64| -> Result<f64, String> {
         match flag(name) {
             Some(s) => s.parse::<f64>().map_err(|_| format!("invalid number for {name}: '{s}'")),
@@ -1278,8 +1392,11 @@ pub fn cli_sensitivity(args: &[String]) -> Result<String, String> {
     let mut order: Vec<usize> = (0..n_rxn).collect();
     let top_arg = flag("--top").unwrap_or_else(|| "all".to_string());
     if !top_arg.eq_ignore_ascii_case("all") {
-        let k: usize = top_arg.parse().map_err(|_| format!("invalid --top value '{top_arg}' (expected integer or 'all')"))?;
-        order.sort_by(|&a, &b| sens.sens_t[b].abs().partial_cmp(&sens.sens_t[a].abs()).unwrap_or(std::cmp::Ordering::Equal));
+        let k: usize =
+            top_arg.parse().map_err(|_| format!("invalid --top value '{top_arg}' (expected integer or 'all')"))?;
+        order.sort_by(|&a, &b| {
+            sens.sens_t[b].abs().partial_cmp(&sens.sens_t[a].abs()).unwrap_or(std::cmp::Ordering::Equal)
+        });
         order.truncate(k);
     }
 
@@ -1325,7 +1442,13 @@ pub fn cli_sensitivity(args: &[String]) -> Result<String, String> {
         if let Some(sp) = &report.target_species {
             out.push_str(&format!("{:>5}  {:>14}  {:>14}  equation\n", "idx", "S_T", format!("S_{sp}")));
             for r in &report.reactions {
-                out.push_str(&format!("{:>5}  {:>+14.6e}  {:>+14.6e}  {}\n", r.index, r.sens_t, r.sens_y.unwrap_or(0.0), r.equation));
+                out.push_str(&format!(
+                    "{:>5}  {:>+14.6e}  {:>+14.6e}  {}\n",
+                    r.index,
+                    r.sens_t,
+                    r.sens_y.unwrap_or(0.0),
+                    r.equation
+                ));
             }
             out.push_str(&format!(
                 "sum:   {:>+14.6e}  {:>+14.6e}  (all {} reactions)\n",

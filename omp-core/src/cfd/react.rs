@@ -23,7 +23,11 @@ use crate::gas::chem::wd_data;
 use crate::gas::thermo::{Mech, RU};
 
 /// Choices of the domain attribute `reaction`.
-pub const REACTIONS: &[&str] = &["None (frozen mixing)", "Global one-step (Westbrook–Dryer)", "Global one-step (calibrated to Cantera ignition delay)"];
+pub const REACTIONS: &[&str] = &[
+    "None (frozen mixing)",
+    "Global one-step (Westbrook–Dryer)",
+    "Global one-step (calibrated to Cantera ignition delay)",
+];
 /// Reactions the helper holds per cell.
 pub const MAX_REACTIONS: usize = 4;
 /// Values of the temperature table T(θ).
@@ -88,7 +92,10 @@ pub struct Rate {
 fn chon(mech: &Mech, k: usize) -> Result<(f64, f64, f64, f64), String> {
     let s = &mech.species[k];
     if let Some((e, _)) = s.elems.iter().find(|(e, n)| *n > 0.0 && !matches!(e.as_str(), "C" | "H" | "O" | "N")) {
-        return Err(format!("{} contains {e}: the global one-step reaction handles fuels of C, H, O and N only", s.name));
+        return Err(format!(
+            "{} contains {e}: the global one-step reaction handles fuels of C, H, O and N only",
+            s.name
+        ));
     }
     Ok((s.atoms("C"), s.atoms("H"), s.atoms("O"), s.atoms("N")))
 }
@@ -101,13 +108,19 @@ pub fn fuels(mech: &Mech, list: &str, transported: &[usize]) -> Result<Vec<usize
     if names.is_empty() {
         out.extend(transported.iter().copied().filter(|k| mech.is_fuel(*k)));
         if out.is_empty() {
-            return Err("reactions in the flow need a fuel: list it in 'Fuels' or among the 'Transported species'".into());
+            return Err(
+                "reactions in the flow need a fuel: list it in 'Fuels' or among the 'Transported species'".into()
+            );
         }
     } else {
         for n in names {
-            let k = mech.index(n).ok_or_else(|| format!("fuel '{n}' is not in the mechanism {} of the Gas Setup", mech.file))?;
+            let k = mech
+                .index(n)
+                .ok_or_else(|| format!("fuel '{n}' is not in the mechanism {} of the Gas Setup", mech.file))?;
             if !mech.is_fuel(k) {
-                return Err(format!("'{n}' does not burn (no C or H, or a product): it cannot be a fuel of the reactions"));
+                return Err(format!(
+                    "'{n}' does not burn (no C or H, or a product): it cannot be a fuel of the reactions"
+                ));
             }
             if !out.contains(&k) {
                 out.push(k);
@@ -125,7 +138,11 @@ pub fn fuels(mech: &Mech, list: &str, transported: &[usize]) -> Result<Vec<usize
 
 /// The species the reactions need transported (mechanism names): the fuels, O2 and the products CO2 and H2O they form.
 pub fn species_needed(mech: &Mech, fuels: &[usize]) -> Result<Vec<String>, String> {
-    let need = |n: &str| mech.index(n).map(|k| mech.species[k].name.clone()).ok_or_else(|| format!("reactions in the flow need {n} in the mechanism {} of the Gas Setup", mech.file));
+    let need = |n: &str| {
+        mech.index(n)
+            .map(|k| mech.species[k].name.clone())
+            .ok_or_else(|| format!("reactions in the flow need {n} in the mechanism {} of the Gas Setup", mech.file))
+    };
     let mut out: Vec<String> = fuels.iter().map(|k| mech.species[*k].name.clone()).collect();
     out.push(need("O2")?);
     let (mut c, mut h) = (false, false);
@@ -149,8 +166,21 @@ impl Table {
     /// lumped rest of molar mass `w_rest`. `t0` [K], `cp` [J/(kg·K)], `t_scale` [K]: the fluid temperature, heat capacity and
     /// temperature scale of the domain; `heat`: the domain carries a temperature (else isothermal kinetics at T0);
     /// `p` [Pa]; `dts`: seconds per LBM step; `dt_cap`: temperature rise [K] of a reaction per chemistry substep.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(mech: &Mech, idx: &[usize], fuels: &[usize], y_amb: &[f64], w_rest: f64, rate: Rate, t0: f64, cp: f64, t_scale: f64, heat: bool, p: f64, dts: f64, dt_cap: f64) -> Result<Table, String> {
+    pub fn build(
+        mech: &Mech,
+        idx: &[usize],
+        fuels: &[usize],
+        y_amb: &[f64],
+        w_rest: f64,
+        rate: Rate,
+        t0: f64,
+        cp: f64,
+        t_scale: f64,
+        heat: bool,
+        p: f64,
+        dts: f64,
+        dt_cap: f64,
+    ) -> Result<Table, String> {
         let pos = |k: usize| idx.iter().position(|x| *x == k);
         let io2m = mech.index("O2").ok_or("reactions in the flow need O2 in the mechanism")?;
         let i_o = pos(io2m).ok_or("O2 must be a transported species")?;
@@ -173,7 +203,9 @@ impl Table {
                 if nu <= 0.0 {
                     continue;
                 }
-                let kp = mech.index(pn).ok_or_else(|| format!("reactions in the flow need {pn} in the mechanism {}", mech.file))?;
+                let kp = mech
+                    .index(pn)
+                    .ok_or_else(|| format!("reactions in the flow need {pn} in the mechanism {}", mech.file))?;
                 dh += nu * h_k(kp, t0);
                 if let Some(i) = pos(kp) {
                     s[i] += nu * mech.species[kp].w / w_f;
@@ -184,7 +216,21 @@ impl Table {
             let ea = rate.ea.unwrap_or(wd.ea * 4184.0);
             // Westbrook–Dryer: A in (cm³/mol)^(m+n−1)/s with concentrations in mol/cm³ = 10⁻³ kmol/m³, ω in mol/(cm³·s) = 10³ kmol/(m³·s)
             let ln_a = (rate.mult.max(1e-300) * wd.a).ln() + 1e3f64.ln() + (wd.m + wd.n) * 1e-3f64.ln();
-            steps.push(Step { fuel: mech.species[kf].name.clone(), i_f, i_o, ln_a, ta: ea / RU, m: wd.m, n: wd.n, w_f, w_o, s_o: nu_o * w_o / w_f, q, dth: if heat { q / (cp * t_scale) } else { 0.0 }, s });
+            steps.push(Step {
+                fuel: mech.species[kf].name.clone(),
+                i_f,
+                i_o,
+                ln_a,
+                ta: ea / RU,
+                m: wd.m,
+                n: wd.n,
+                w_f,
+                w_o,
+                s_o: nu_o * w_o / w_f,
+                q,
+                dth: if heat { q / (cp * t_scale) } else { 0.0 },
+                s,
+            });
         }
         // temperature of the lattice temperature: the ambient mixture at the enthalpy h(T0) + c_p·T_scale·θ
         let mix = mech.mix(y_amb);
@@ -192,7 +238,9 @@ impl Table {
         let t_lo = (t0 - 300.0).max(tlo_m.max(200.0));
         let t_hi = thi_m.min(3500.0);
         if t_hi < t0 + 100.0 {
-            return Err(format!("the fluid temperature {t0} K is too close to the upper end of the mechanism's thermodynamic data ({t_hi} K)"));
+            return Err(format!(
+                "the fluid temperature {t0} K is too close to the upper end of the mechanism's thermodynamic data ({t_hi} K)"
+            ));
         }
         let h0 = mix.h(t0);
         let th = |t: f64| (mix.h(t) - h0) / (cp * t_scale);
@@ -205,16 +253,43 @@ impl Table {
             t_tab.push(guess);
         }
         let winv = idx.iter().map(|k| 1.0 / mech.species[*k].w).collect();
-        Ok(Table { steps, t_tab, th_lo, th_hi, winv, winv_rest: 1.0 / w_rest.max(1e-3), p, dts, cap: dt_cap * mix.cp(t0) / (cp * t_scale), cp, t_scale, t0 })
+        Ok(Table {
+            steps,
+            t_tab,
+            th_lo,
+            th_hi,
+            winv,
+            winv_rest: 1.0 / w_rest.max(1e-3),
+            p,
+            dts,
+            cap: dt_cap * mix.cp(t0) / (cp * t_scale),
+            cp,
+            t_scale,
+            t0,
+        })
     }
 
     /// The REACT command line and its payload.
     pub fn command(&self) -> (String, Vec<f32>) {
-        let line = format!("REACT {} {:e} {:e} {:e} {:e} {:e} {:e} {}", self.steps.len(), self.p, self.dts, self.cap, self.th_lo, self.th_hi, self.winv_rest, MAX_SUBSTEPS);
+        let line = format!(
+            "REACT {} {:e} {:e} {:e} {:e} {:e} {:e} {}",
+            self.steps.len(),
+            self.p,
+            self.dts,
+            self.cap,
+            self.th_lo,
+            self.th_hi,
+            self.winv_rest,
+            MAX_SUBSTEPS
+        );
         let mut pay: Vec<f32> = self.t_tab.iter().map(|v| *v as f32).collect();
         pay.extend(self.winv.iter().map(|v| *v as f32));
         for s in &self.steps {
-            pay.extend([s.ln_a, s.ta, s.m, s.n, s.i_f as f64, s.i_o as f64, s.w_f, s.w_o, s.s_o, s.dth].iter().map(|v| *v as f32));
+            pay.extend(
+                [s.ln_a, s.ta, s.m, s.n, s.i_f as f64, s.i_o as f64, s.w_f, s.w_o, s.s_o, s.dth]
+                    .iter()
+                    .map(|v| *v as f32),
+            );
             pay.extend(s.s.iter().map(|v| *v as f32));
         }
         (line, pay)
@@ -253,7 +328,10 @@ impl Table {
         let yf = y[s.i_f].max(1e-12);
         let yo = y[s.i_o].max(1e-12 * s.s_o);
         let z = yf.min(yo / s.s_o);
-        let l = s.ln_a - s.ta / t.max(50.0) + s.m * (rho * yf / s.w_f).ln() + s.n * (rho * yo / s.w_o).ln() + (s.w_f / (rho * z)).ln();
+        let l = s.ln_a - s.ta / t.max(50.0)
+            + s.m * (rho * yf / s.w_f).ln()
+            + s.n * (rho * yo / s.w_o).ln()
+            + (s.w_f / (rho * z)).ln();
         l.min(69.0).exp()
     }
 
@@ -363,7 +441,22 @@ mod tests {
         let y_amb = m.y_of_x("H2:0.01, O2:0.2079, N2:0.7821").unwrap();
         let idx: Vec<usize> = ["H2", "O2", "H2O"].iter().map(|n| m.index(n).unwrap()).collect();
         let fu = fuels(&m, "", &idx).unwrap();
-        let tab = Table::build(&m, &idx, &fu, &y_amb, 28.0134, Rate { mult: 1.0, ea: None }, 900.0, 1121.0, 1.0, heat, 101325.0, 2e-5, 10.0).unwrap();
+        let tab = Table::build(
+            &m,
+            &idx,
+            &fu,
+            &y_amb,
+            28.0134,
+            Rate { mult: 1.0, ea: None },
+            900.0,
+            1121.0,
+            1.0,
+            heat,
+            101325.0,
+            2e-5,
+            10.0,
+        )
+        .unwrap();
         let y: Vec<f64> = idx.iter().map(|k| y_amb[*k]).collect();
         (tab, y)
     }
@@ -461,11 +554,29 @@ mod tests {
         let mut out = vec![];
         for list in ["CH4, H2", "H2, CH4"] {
             let fu = fuels(&m, list, &idx).unwrap();
-            let tab = Table::build(&m, &idx, &fu, &y_amb, 28.0134, Rate { mult: 1.0, ea: None }, 900.0, 1121.0, 1.0, true, 101325.0, 2e-5, 10.0).unwrap();
+            let tab = Table::build(
+                &m,
+                &idx,
+                &fu,
+                &y_amb,
+                28.0134,
+                Rate { mult: 1.0, ea: None },
+                900.0,
+                1121.0,
+                1.0,
+                true,
+                101325.0,
+                2e-5,
+                10.0,
+            )
+            .unwrap();
             let (mut y, mut th, mut b) = (y0.to_vec(), 600.0, vec![0.0; 2]);
             let it = tab.react_cell(&mut y, &mut th, 10.0, &mut b);
             assert!(y.iter().all(|v| *v >= 0.0), "{list}: {y:?}");
-            assert!(y[2] < 1e-12 && y[0] > 0.0 && y[1] > 0.0, "{list}: the O2 runs out first, both fuels are left: {y:?}");
+            assert!(
+                y[2] < 1e-12 && y[0] > 0.0 && y[1] > 0.0,
+                "{list}: the O2 runs out first, both fuels are left: {y:?}"
+            );
             for (j, (a0, a1)) in atoms(&y0[..]).iter().zip(atoms(&y)).enumerate() {
                 assert!((a1 - a0).abs() < 1e-12 * a0.max(1e-3), "{list}: element {j} {a0} → {a1}");
             }

@@ -27,27 +27,29 @@
 //!   sensitivity $\partial c / \partial \bar{x}_e = -p\bar{x}_e^{p-1}(E_0 - E_{\min})\mathbf{u}_e^T\hat{\mathbf{K}}_0\mathbf{u}_e$.
 
 use super::rf::{
-    Polarization, WR90_WIDTH_M, WaveguideConfig, WaveguideRegion, cutoff_frequency,
-    slab_fabry_perot_exact, solve_waveguide_single,
+    Polarization, WR90_WIDTH_M, WaveguideConfig, WaveguideRegion, cutoff_frequency, slab_fabry_perot_exact,
+    solve_waveguide_single,
 };
 use super::topopt::{
     PlaneMode, TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, elem_strain_energies,
     measure_non_discreteness, solve_topopt,
 };
-use crate::assemble::{P, TriSurf, Visual};
+use crate::assemble::Visual;
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Physics, Side, interface};
 use crate::geom::export_implicit::{Contour2D, extrude_contours_2d_to_mesh};
-use crate::library::{Cat, CompDef, Dim, Domain, Physics, Side, choice, int, interface, num, text};
+use crate::issue::Issue;
 use crate::model::{Component, Project, Value};
+use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain, Snapshot};
+use crate::scene::TriSurf;
 use crate::topopt::map_extract::{
     build_simp_problem_from_map, extract_solid_2d_from_map, find_connected_part, is_wired_to_topopt,
 };
 use crate::topopt::{
-    CadDomainMask2D, ConstraintMargin, TopOptAnnotation2D, TopOptCandidate, TopOptStudyResult,
-    TopologySnapshot, build_surface_mesh_preview, cad_assembly_to_domain_2d,
-    extract_density_contours_2d,
+    CadDomainMask2D, ConstraintMargin, TopOptAnnotation2D, TopOptCandidate, TopOptStudyResult, TopologySnapshot,
+    build_surface_mesh_preview, cad_assembly_to_domain_2d, extract_density_contours_2d,
 };
-use crate::validate::{Issue, analysis_map};
+use crate::validate::analysis_map;
 use crate::wbm_link::FieldResult;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -69,11 +71,7 @@ pub const TOPOPT_CASES: &[&str] = &[
     "L-Bracket",
     "CAD Assembly / Geometry",
 ];
-pub const TOPOPT_FILTERS: &[&str] = &[
-    "Cone density",
-    "Cone sensitivity",
-    "Helmholtz PDE density",
-];
+pub const TOPOPT_FILTERS: &[&str] = &["Cone density", "Cone sensitivity", "Helmholtz PDE density"];
 pub const TOPOPT_UPDATERS: &[&str] = &["OC (Optimality Criteria)", "MMA"];
 
 pub fn is_rf_topopt(kind: &str) -> bool {
@@ -102,17 +100,95 @@ pub fn physics(kind: &str) -> Vec<Physics> {
 /// Model-reference notes for `omp::docs`.
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        RF_WAVEGUIDE_2D => "2D frequency-domain electromagnetic rectangular waveguide solver with Uniaxial Perfectly Matched Layers (UPML) and Total-Field / Scattered-Field (TF/SF) wave-port excitation.\n\n\
+        RF_WAVEGUIDE_2D => {
+            "2D frequency-domain electromagnetic rectangular waveguide solver with Uniaxial Perfectly Matched Layers (UPML) and Total-Field / Scattered-Field (TF/SF) wave-port excitation.\n\n\
 - Modes: TE_m0 (E_z field, PEC side walls E_z = 0, m >= 1) and TM_m / TEM (H_z field, Neumann side walls, m >= 0).\n\
 - Discontinuity: optional centered dielectric / magnetic / lossy slab of permittivity eps_r, permeability mu_r, and conductivity sigma.\n\
 - Outputs: frequency-sweep curves of |S11| (dB), |S21| (dB), passivity sum |S11|^2 + |S21|^2, S21 phase (deg), analytical Fabry–Pérot comparison metrics, and a 2D mid-band complex field visualization.\n\
-- Runs standalone or wired via its 'domain' interface to 'topopt_wave' for RF waveguide inverse design.",
-        TOPOPT_SIMP_2D => "2D continuum structural compliance topology optimization using Solid Isotropic Material with Penalization (SIMP) on structured Q4 finite elements.\n\n\
+- Runs standalone or wired via its 'domain' interface to 'topopt_wave' for RF waveguide inverse design."
+        }
+        TOPOPT_SIMP_2D => {
+            "2D continuum structural compliance topology optimization using Solid Isotropic Material with Penalization (SIMP) on structured Q4 finite elements.\n\n\
 - Model-map workflow: wire 'part' to an FE Solid Part ('fe_solid') or FE Shell Part ('fe_shell') on the model map that has 'fixed_support' and 'force' (or 'pressure') components wired to its projected interfaces. Material properties (E, nu), part dimensions and out-of-plane thickness, CSG cutouts / CAD masks, supports, and loads are read directly from the connected part and its wired BCs/loads.\n\
 - Additional preset/CAD load cases: half-MBB beam (mirrored full-beam preview across x = 0), cantilever bracket, pin-loaded aerospace clevis bracket, L-bracket, and arbitrary CAD Assembly / Geometry domains (`cad_asset` or the connected part's CAD link), all inheriting material, dimensions, and wired load magnitude from the connected part.\n\
 - Regularization, projection & optimizers: radial cone density filter (Bourdin 2001), cone sensitivity filter (Sigmund 2001), or Helmholtz PDE density filter (Lazarov & Sigmund 2011), optional smoothed tanh Heaviside beta-continuation (Wang, Lazarov & Sigmund 2011), updated by Optimality Criteria (OC) or Svanberg (1987) MMA.\n\
-- Outputs: compliance iteration history, final volume fraction, grayness M_nd, morph timeline frames, 2D engineering annotations, displacement/strain-energy overlays, and watertight 3D extruded preview mesh.",
+- Outputs: compliance iteration history, final volume fraction, grayness M_nd, morph timeline frames, 2D engineering annotations, displacement/strain-energy overlays, and watertight 3D extruded preview mesh."
+        }
         _ => "",
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `rf_waveguide_2d`.
+    pub struct RfWaveguide2dParams {
+        width_a: num("Broad-wall width a", "Waveguide", "m", WR90_WIDTH_M)
+            .help("Default 0.02286 m is standard X-band WR-90 (TE10 cutoff 6.557 GHz)."),
+        length_l: num("Physical length L", "Waveguide", "m", 0.06)
+            .help("Axial propagation length L of the physical waveguide region between the UPML absorbing terminations [m]."),
+        polarization: choice("Polarization", "Waveguide", RF_POLS, RF_POLS[0])
+            .help("Wave polarization: TE (E_z field, PEC side walls E_z = 0, m ≥ 1) or TM / TEM (H_z field, Neumann side walls, m ≥ 0)."),
+        mode: int("Transverse mode index m", "Waveguide", 1)
+            .help("m >= 1 for TE (Ez); m >= 0 for TM / TEM (Hz)."),
+        slab_eps_r: num("Dielectric slab ε_r", "Dielectric Slab", "-", 4.0)
+            .help("Relative permittivity of centered full-height slab (1.0 = air-filled guide)."),
+        slab_mu_r: num("Dielectric slab μ_r", "Dielectric Slab", "-", 1.0)
+            .help("Relative magnetic permeability μ_r of the centered full-height slab (1.0 for non-magnetic dielectrics) [-]."),
+        slab_sigma: num("Slab conductivity σ", "Dielectric Slab", "S/m", 0.0)
+            .help("Electrical conductivity σ of the centered slab contributing ohmic loss ε_r,eff = ε_r − j σ/(ω ε₀) [S/m]."),
+        slab_length: num("Slab thickness d (0: empty)", "Dielectric Slab", "m", 0.010)
+            .help("Axial thickness d of the centered full-height dielectric slab (0 gives an empty guide; must be < 0.7 L for wave-port clearance) [m]."),
+        f_start: num("Sweep start frequency", "Frequency Sweep", "Hz", 8.0e9)
+            .help("Lowest frequency of the linear S-parameter sweep [Hz] (choose above cutoff f_c for propagating modes)."),
+        f_stop: num("Sweep stop frequency", "Frequency Sweep", "Hz", 12.0e9)
+            .help("Highest frequency of the linear S-parameter sweep (must exceed f_start) [Hz]."),
+        n_freq: int("Frequency points", "Frequency Sweep", 11)
+            .help("Number of uniformly spaced frequency samples from f_start to f_stop (clamped to [2, 200])."),
+        nx_phys: int("Axial elements (physical region)", "Mesh & UPML", 48)
+            .help("Number of quadrilateral finite elements along the physical waveguide length L (at least 16; aim for ≥ 10 elements per guided wavelength)."),
+        ny: int("Transverse elements", "Mesh & UPML", 12)
+            .help("Number of quadrilateral finite elements across the waveguide broad-wall width a (clamped to [4, 100])."),
+        pml_cells: int("UPML cells per end", "Mesh & UPML", 10)
+            .help("Number of Uniaxial Perfectly Matched Layer cells appended at each waveguide end to absorb outgoing waves (clamped to [4, 32])."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `topopt_simp_2d`.
+    pub struct TopoptSimp2dParams {
+        load_case: choice("Problem / load case", "Problem", TOPOPT_CASES, TOPOPT_CASES[0])
+            .help("'Connected Part (from map)' extracts domain geometry, cutouts, supports, and loads directly from the connected fe_solid/fe_shell part and its wired BCs; other choices run named benchmark or CAD mask cases using the connected part's material, dimensions, and wired load magnitude."),
+        cad_asset: text("CAD Assembly / Geometry ID", "Problem", "")
+            .help("Optional AssemblyAsset or GeometryAsset name/ID used as the domain when load_case is 'CAD Assembly / Geometry' (falls back to the connected part's CAD link when empty)."),
+        nx: int("Elements along x", "Domain & Mesh", 30)
+            .help("Number of structured Q4 finite elements along the horizontal x direction of the 2D design domain (at least 4)."),
+        ny: int("Elements along y", "Domain & Mesh", 10)
+            .help("Number of structured Q4 finite elements along the vertical y direction of the 2D design domain (at least 2)."),
+        hx: num("Element size hx", "Domain & Mesh", "m", 0.01)
+            .help("Fallback element pitch along x; automatically overridden by Lx / nx from the connected part on the model map."),
+        hy: num("Element size hy", "Domain & Mesh", "m", 0.01)
+            .help("Fallback element pitch along y; automatically overridden by Ly / ny from the connected part on the model map."),
+        thickness: num("Out-of-plane thickness", "Domain & Mesh", "m", 0.01)
+            .help("Fallback out-of-plane thickness; automatically overridden by the connected part on the model map."),
+        e0: num("Solid Young's modulus E0", "Material & Load", "Pa", 200.0e9)
+            .help("Fallback solid Young's modulus; automatically overridden by E from the connected part on the model map."),
+        nu: num("Poisson's ratio ν", "Material & Load", "-", 0.30)
+            .help("Fallback Poisson's ratio; automatically overridden by nu from the connected part on the model map."),
+        load_mag: num("Applied force magnitude", "Material & Load", "N", 1000.0)
+            .help("Fallback force magnitude; automatically overridden by wired force/pressure loads on the connected part."),
+        vol_frac: num("Target volume fraction", "SIMP Optimizer", "-", 0.50)
+            .help("Upper bound on the mean solid material volume fraction over the active design domain, in (0.02, 0.98) [-]."),
+        penal: num("SIMP penalization p", "SIMP Optimizer", "-", 3.0)
+            .help("Modified SIMP stiffness exponent p in E_e = E_min + x_e^p (E_0 − E_min), in [1, 10] [-]. Standard value p = 3 penalizes intermediate gray densities."),
+        r_min: num("Filter radius (elements)", "SIMP Optimizer", "-", 1.5)
+            .help("Minimum feature length-scale filter radius measured in element widths to prevent checkerboarding and mesh dependence [-]."),
+        heaviside_beta: num("Heaviside sharpness β_max (0: off)", "SIMP Optimizer", "-", 16.0)
+            .help("Maximum sharpness β for smoothed tanh Heaviside continuation (0 disables projection; 8–32 yields crisp 0/1 struts)."),
+        filter: choice("Regularization filter", "SIMP Optimizer", TOPOPT_FILTERS, TOPOPT_FILTERS[0])
+            .help("Spatial regularization scheme: radial cone density filter, cone sensitivity filter, or Helmholtz PDE density filter."),
+        updater: choice("Design updater", "SIMP Optimizer", TOPOPT_UPDATERS, TOPOPT_UPDATERS[0])
+            .help("Density update algorithm: Optimality Criteria (OC, fast for single-constraint compliance) or Svanberg's Method of Moving Asymptotes (MMA)."),
+        max_iter: int("Maximum iterations", "SIMP Optimizer", 40)
+            .help("Maximum number of SIMP topology optimization iterations (at least 2)."),
     }
 }
 
@@ -133,36 +209,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("port", Domain::Electric, false, Side::Bottom),
                 interface("domain", Domain::Magnetic, true, Side::Right),
             ],
-            params: vec![
-                num("width_a", "Broad-wall width a", "Waveguide", "m", WR90_WIDTH_M)
-                    .help("Default 0.02286 m is standard X-band WR-90 (TE10 cutoff 6.557 GHz)."),
-                num("length_l", "Physical length L", "Waveguide", "m", 0.06)
-                    .help("Axial propagation length L of the physical waveguide region between the UPML absorbing terminations [m]."),
-                choice("polarization", "Polarization", "Waveguide", RF_POLS, RF_POLS[0])
-                    .help("Wave polarization: TE (E_z field, PEC side walls E_z = 0, m ≥ 1) or TM / TEM (H_z field, Neumann side walls, m ≥ 0)."),
-                int("mode", "Transverse mode index m", "Waveguide", 1)
-                    .help("m >= 1 for TE (Ez); m >= 0 for TM / TEM (Hz)."),
-                num("slab_eps_r", "Dielectric slab ε_r", "Dielectric Slab", "-", 4.0)
-                    .help("Relative permittivity of centered full-height slab (1.0 = air-filled guide)."),
-                num("slab_mu_r", "Dielectric slab μ_r", "Dielectric Slab", "-", 1.0)
-                    .help("Relative magnetic permeability μ_r of the centered full-height slab (1.0 for non-magnetic dielectrics) [-]."),
-                num("slab_sigma", "Slab conductivity σ", "Dielectric Slab", "S/m", 0.0)
-                    .help("Electrical conductivity σ of the centered slab contributing ohmic loss ε_r,eff = ε_r − j σ/(ω ε₀) [S/m]."),
-                num("slab_length", "Slab thickness d (0: empty)", "Dielectric Slab", "m", 0.010)
-                    .help("Axial thickness d of the centered full-height dielectric slab (0 gives an empty guide; must be < 0.7 L for wave-port clearance) [m]."),
-                num("f_start", "Sweep start frequency", "Frequency Sweep", "Hz", 8.0e9)
-                    .help("Lowest frequency of the linear S-parameter sweep [Hz] (choose above cutoff f_c for propagating modes)."),
-                num("f_stop", "Sweep stop frequency", "Frequency Sweep", "Hz", 12.0e9)
-                    .help("Highest frequency of the linear S-parameter sweep (must exceed f_start) [Hz]."),
-                int("n_freq", "Frequency points", "Frequency Sweep", 11)
-                    .help("Number of uniformly spaced frequency samples from f_start to f_stop (clamped to [2, 200])."),
-                int("nx_phys", "Axial elements (physical region)", "Mesh & UPML", 48)
-                    .help("Number of quadrilateral finite elements along the physical waveguide length L (at least 16; aim for ≥ 10 elements per guided wavelength)."),
-                int("ny", "Transverse elements", "Mesh & UPML", 12)
-                    .help("Number of quadrilateral finite elements across the waveguide broad-wall width a (clamped to [4, 100])."),
-                int("pml_cells", "UPML cells per end", "Mesh & UPML", 10)
-                    .help("Number of Uniaxial Perfectly Matched Layer cells appended at each waveguide end to absorb outgoing waves (clamped to [4, 32])."),
-            ],
+            params: RfWaveguide2dParams::param_defs(),
         },
         CompDef {
             kind: TOPOPT_SIMP_2D,
@@ -174,42 +221,7 @@ pub fn defs() -> Vec<CompDef> {
             chrono: "PDE TopOpt: 2D Q4 SIMP compliance optimization (OC / MMA + Heaviside)",
             description: "2D continuum compliance topology optimization (SIMP) on structured Q4 elements. Wire 'part' to an FE Solid Part ('fe_solid') or FE Shell Part ('fe_shell') that has 'fixed_support' and 'force' (or 'pressure') components wired to its projected interfaces; material (E, nu), part dimensions/thickness, cutouts/CAD masks, supports, and loads are read directly from the connected part and its wired BCs/loads. Also supports preset benchmark and CAD Assembly / Geometry load cases, cone/Helmholtz filtering, smoothed Heaviside β-continuation, OC or MMA updaters, engineering annotations, and 3D extruded solid output.",
             interfaces: vec![interface("part", Domain::Mech, false, Side::Left)],
-            params: vec![
-                choice("load_case", "Problem / load case", "Problem", TOPOPT_CASES, TOPOPT_CASES[0])
-                    .help("'Connected Part (from map)' extracts domain geometry, cutouts, supports, and loads directly from the connected fe_solid/fe_shell part and its wired BCs; other choices run named benchmark or CAD mask cases using the connected part's material, dimensions, and wired load magnitude."),
-                text("cad_asset", "CAD Assembly / Geometry ID", "Problem", "")
-                    .help("Optional AssemblyAsset or GeometryAsset name/ID used as the domain when load_case is 'CAD Assembly / Geometry' (falls back to the connected part's CAD link when empty)."),
-                int("nx", "Elements along x", "Domain & Mesh", 30)
-                    .help("Number of structured Q4 finite elements along the horizontal x direction of the 2D design domain (at least 4)."),
-                int("ny", "Elements along y", "Domain & Mesh", 10)
-                    .help("Number of structured Q4 finite elements along the vertical y direction of the 2D design domain (at least 2)."),
-                num("hx", "Element size hx", "Domain & Mesh", "m", 0.01)
-                    .help("Fallback element pitch along x; automatically overridden by Lx / nx from the connected part on the model map."),
-                num("hy", "Element size hy", "Domain & Mesh", "m", 0.01)
-                    .help("Fallback element pitch along y; automatically overridden by Ly / ny from the connected part on the model map."),
-                num("thickness", "Out-of-plane thickness", "Domain & Mesh", "m", 0.01)
-                    .help("Fallback out-of-plane thickness; automatically overridden by the connected part on the model map."),
-                num("e0", "Solid Young's modulus E0", "Material & Load", "Pa", 200.0e9)
-                    .help("Fallback solid Young's modulus; automatically overridden by E from the connected part on the model map."),
-                num("nu", "Poisson's ratio ν", "Material & Load", "-", 0.30)
-                    .help("Fallback Poisson's ratio; automatically overridden by nu from the connected part on the model map."),
-                num("load_mag", "Applied force magnitude", "Material & Load", "N", 1000.0)
-                    .help("Fallback force magnitude; automatically overridden by wired force/pressure loads on the connected part."),
-                num("vol_frac", "Target volume fraction", "SIMP Optimizer", "-", 0.50)
-                    .help("Upper bound on the mean solid material volume fraction over the active design domain, in (0.02, 0.98) [-]."),
-                num("penal", "SIMP penalization p", "SIMP Optimizer", "-", 3.0)
-                    .help("Modified SIMP stiffness exponent p in E_e = E_min + x_e^p (E_0 − E_min), in [1, 10] [-]. Standard value p = 3 penalizes intermediate gray densities."),
-                num("r_min", "Filter radius (elements)", "SIMP Optimizer", "-", 1.5)
-                    .help("Minimum feature length-scale filter radius measured in element widths to prevent checkerboarding and mesh dependence [-]."),
-                num("heaviside_beta", "Heaviside sharpness β_max (0: off)", "SIMP Optimizer", "-", 16.0)
-                    .help("Maximum sharpness β for smoothed tanh Heaviside continuation (0 disables projection; 8–32 yields crisp 0/1 struts)."),
-                choice("filter", "Regularization filter", "SIMP Optimizer", TOPOPT_FILTERS, TOPOPT_FILTERS[0])
-                    .help("Spatial regularization scheme: radial cone density filter, cone sensitivity filter, or Helmholtz PDE density filter."),
-                choice("updater", "Design updater", "SIMP Optimizer", TOPOPT_UPDATERS, TOPOPT_UPDATERS[0])
-                    .help("Density update algorithm: Optimality Criteria (OC, fast for single-constraint compliance) or Svanberg's Method of Moving Asymptotes (MMA)."),
-                int("max_iter", "Maximum iterations", "SIMP Optimizer", 40)
-                    .help("Maximum number of SIMP topology optimization iterations (at least 2)."),
-            ],
+            params: TopoptSimp2dParams::param_defs(),
         },
     ]
 }
@@ -217,10 +229,7 @@ pub fn defs() -> Vec<CompDef> {
 // ------------------------------------------------------------------------------------ param helpers
 
 fn local_default(kind: &str, key: &str) -> Option<Value> {
-    defs()
-        .into_iter()
-        .find(|d| d.kind == kind)
-        .and_then(|d| d.param(key).map(|p| p.default.clone()))
+    defs().into_iter().find(|d| d.kind == kind).and_then(|d| d.param(key).map(|p| p.default.clone()))
 }
 
 fn p_num(p: &P<'_>, key: &str) -> Result<f64, String> {
@@ -242,18 +251,14 @@ fn p_choice(p: &P<'_>, key: &str) -> String {
     if p.comp.params.contains_key(key) {
         return p.choice(key);
     }
-    local_default(&p.comp.kind, key)
-        .map(|v| v.display())
-        .unwrap_or_default()
+    local_default(&p.comp.kind, key).map(|v| v.display()).unwrap_or_default()
 }
 
 fn p_text(p: &P<'_>, key: &str) -> String {
     if p.comp.params.contains_key(key) {
         return p.text(key).trim().to_string();
     }
-    local_default(&p.comp.kind, key)
-        .map(|v| v.display().trim().to_string())
-        .unwrap_or_default()
+    local_default(&p.comp.kind, key).map(|v| v.display().trim().to_string()).unwrap_or_default()
 }
 
 // ------------------------------------------------------------------------------------ validation
@@ -394,11 +399,8 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                     err(out, c.id, "'max_iter' must be at least 2".into());
                 }
                 let cad_id = p_text(&p, "cad_asset");
-                let part_has_cad = connected_part.is_some_and(|part| {
-                    part.cad_link
-                        .as_ref()
-                        .is_some_and(|l| !l.assembly_id.is_empty())
-                });
+                let part_has_cad = connected_part
+                    .is_some_and(|part| part.cad_link.as_ref().is_some_and(|l| !l.assembly_id.is_empty()));
                 if case_str.starts_with("CAD") && cad_id.is_empty() && !part_has_cad {
                     err(
                         out,
@@ -464,35 +466,24 @@ fn run_rf_waveguide(
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let mut width_a = p_num(p, "width_a")?;
-    let mut length_l = p_num(p, "length_l")?;
-    let pol = if p_choice(p, "polarization").starts_with("TM") {
-        Polarization::TmHz
-    } else {
-        Polarization::TeEz
-    };
-    let mode = p_int(p, "mode")?.max(0) as usize;
-    let mut slab_eps_r = p_num(p, "slab_eps_r")?;
-    let mut slab_mu_r = p_num(p, "slab_mu_r")?;
-    let mut slab_sigma = p_num(p, "slab_sigma")?;
-    let mut slab_len = p_num(p, "slab_length")?;
+    let rp = RfWaveguide2dParams::try_read(p)?;
+    let mut width_a = rp.width_a;
+    let mut length_l = rp.length_l;
+    let pol = if rp.polarization.starts_with("TM") { Polarization::TmHz } else { Polarization::TeEz };
+    let mode = rp.mode.max(0) as usize;
+    let mut slab_eps_r = rp.slab_eps_r;
+    let mut slab_mu_r = rp.slab_mu_r;
+    let mut slab_sigma = rp.slab_sigma;
+    let mut slab_len = rp.slab_length;
 
     // Extract waveguide and/or dielectric slab geometry & permittivity from connected parts on 'part'
-    let parts = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell", "body"],
-    );
+    let parts = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell", "body"]);
     // First pass: waveguide cavity geometry so `length_l` is settled before filtering dielectric slabs.
     let mut slab_parts = Vec::new();
     for part in &parts {
         let nm = part.name.to_ascii_lowercase();
-        let eps_opt = analysis_map::eval_part_material(p.project, p.case, part, "eps_r")
-            .filter(|v| *v > 0.0);
-        let is_slab = nm.contains("slab")
-            || nm.contains("dielectric")
-            || eps_opt.is_some_and(|e| e > 1.01);
+        let eps_opt = analysis_map::eval_part_material(p.project, p.case, part, "eps_r").filter(|v| *v > 0.0);
+        let is_slab = nm.contains("slab") || nm.contains("dielectric") || eps_opt.is_some_and(|e| e > 1.01);
         if is_slab {
             slab_parts.push((part, eps_opt));
         } else if let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, part) {
@@ -502,26 +493,22 @@ fn run_rf_waveguide(
             if !analysis_map::is_param_driven(p.comp, "width_a") && by > 1e-4 {
                 // Hollow metallic waveguide walls (outer Box minus inner bore Box) guide the wave
                 // inside the subtracted bore width rather than the outer metal shell width.
-                let bore_y = part
-                    .geom
-                    .as_ref()
-                    .and_then(|gr| p.project.geometry(gr.asset_id))
-                    .and_then(|asset| {
-                        let env = analysis_map::param_env(p.project, p.case);
-                        asset.features.iter().find_map(|f| {
-                            if f.enabled
-                                && matches!(f.op, crate::geom::BoolOpOrMod::Subtract)
-                                && let crate::geom::GeomOp::Box { size, .. } = &f.shape
-                                && let Ok(sy) = size[1].eval_unit(&env, "m")
-                                && sy.abs() > 1e-4
-                                && sy.abs() < by
-                            {
-                                Some(sy.abs())
-                            } else {
-                                None
-                            }
-                        })
-                    });
+                let bore_y = part.geom.as_ref().and_then(|gr| p.project.geometry(gr.asset_id)).and_then(|asset| {
+                    let env = analysis_map::param_env(p.project, p.case);
+                    asset.features.iter().find_map(|f| {
+                        if f.enabled
+                            && matches!(f.op, crate::geom::BoolOpOrMod::Subtract)
+                            && let crate::geom::GeomOp::Box { size, .. } = &f.shape
+                            && let Ok(sy) = size[1].eval_unit(&env, "m")
+                            && sy.abs() > 1e-4
+                            && sy.abs() < by
+                        {
+                            Some(sy.abs())
+                        } else {
+                            None
+                        }
+                    })
+                });
                 width_a = bore_y.unwrap_or(by);
             }
         }
@@ -539,8 +526,7 @@ fn run_rf_waveguide(
             slab_mu_r = mr;
         }
         if !analysis_map::is_param_driven(p.comp, "slab_sigma")
-            && let Some(sg) =
-                analysis_map::eval_part_material(p.project, p.case, part, "sigma_el")
+            && let Some(sg) = analysis_map::eval_part_material(p.project, p.case, part, "sigma_el")
             && sg >= 0.0
         {
             slab_sigma = sg;
@@ -553,18 +539,16 @@ fn run_rf_waveguide(
             slab_len = bx;
         }
     }
-    let f_start = p_num(p, "f_start")?;
-    let f_stop = p_num(p, "f_stop")?;
-    let n_freq = p_int(p, "n_freq")?.clamp(2, 200) as usize;
-    let nx_phys = p_int(p, "nx_phys")?.clamp(16, 400) as usize;
-    let ny = p_int(p, "ny")?.clamp(4, 100) as usize;
-    let pml_cells = p_int(p, "pml_cells")?.clamp(4, 32) as usize;
+    let f_start = rp.f_start;
+    let f_stop = rp.f_stop;
+    let n_freq = rp.n_freq.clamp(2, 200) as usize;
+    let nx_phys = rp.nx_phys.clamp(16, 400) as usize;
+    let ny = rp.ny.clamp(4, 100) as usize;
+    let pml_cells = rp.pml_cells.clamp(4, 32) as usize;
 
     let mut regions = Vec::new();
-    let has_slab = slab_len > 0.0
-        && ((slab_eps_r - 1.0).abs() > 1e-12
-            || (slab_mu_r - 1.0).abs() > 1e-12
-            || slab_sigma > 0.0);
+    let has_slab =
+        slab_len > 0.0 && ((slab_eps_r - 1.0).abs() > 1e-12 || (slab_mu_r - 1.0).abs() > 1e-12 || slab_sigma > 0.0);
     if has_slab {
         let x0 = 0.5 * (length_l - slab_len);
         let x1 = 0.5 * (length_l + slab_len);
@@ -632,11 +616,7 @@ fn run_rf_waveguide(
     } else {
         (super::sparse::C64::new(0.0, 0.0), super::sparse::C64::new(1.0, 0.0))
     };
-    let s21_err = if slab_sigma == 0.0 {
-        (mid_s21_mag - exact_s21.norm()).abs()
-    } else {
-        0.0
-    };
+    let s21_err = if slab_sigma == 0.0 { (mid_s21_mag - exact_s21.norm()).abs() } else { 0.0 };
 
     push_curve(res, comp, "|S11| (dB)", "frequency", "Hz", "dB", freqs.clone(), s11_db.clone());
     push_curve(res, comp, "|S21| (dB)", "frequency", "Hz", "dB", freqs.clone(), s21_db.clone());
@@ -739,29 +719,17 @@ fn mirror_mbb_col_major(nx: usize, ny: usize, half_col: &[f64]) -> Vec<f64> {
     full
 }
 
-fn push_static_3d_visual(
-    res: &mut CaseResult,
-    comp_id: u32,
-    mesh: &crate::topopt::SurfaceMeshPreview,
-) {
+fn push_static_3d_visual(res: &mut CaseResult, comp_id: u32, mesh: &crate::topopt::SurfaceMeshPreview) {
     if mesh.verts.is_empty() || mesh.tris.is_empty() {
         return;
     }
-    let reach = mesh
-        .verts
-        .iter()
-        .map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt())
-        .fold(0.02_f64, f64::max);
+    let reach =
+        mesh.verts.iter().map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()).fold(0.02_f64, f64::max);
     if res.frames.is_empty() {
-        res.frames.push(Snapshot {
-            t: 0.0,
-            ..Default::default()
-        });
+        res.frames.push(Snapshot { t: 0.0, ..Default::default() });
     }
     let body_id = res.frames[0].bodies.len() as i32;
-    res.frames[0]
-        .bodies
-        .push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+    res.frames[0].bodies.push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
     res.visuals.push(Visual::Body {
         id: body_id,
         comp: comp_id,
@@ -770,10 +738,7 @@ fn push_static_3d_visual(
         offset: [0.0; 3],
         color: [mesh.color[0], mesh.color[1], mesh.color[2]],
         name: mesh.label.clone(),
-        surf: Some(Arc::new(TriSurf {
-            verts: mesh.verts.clone(),
-            tris: mesh.tris.clone(),
-        })),
+        surf: Some(Arc::new(TriSurf { verts: mesh.verts.clone(), tris: mesh.tris.clone() })),
     });
     let scene_extent = (2.2 * reach).max(0.05_f64);
     if res.visuals.len() == 1 {
@@ -812,11 +777,7 @@ fn build_annotations_2d(
     let h_mean = 0.5 * (hx + hy);
     let mut anns = Vec::new();
     if is_mbb {
-        anns.push(TopOptAnnotation2D::SymmetryAxis {
-            a: [0.0, 0.0],
-            b: [0.0, ly],
-            label: "Symmetry x = 0".into(),
-        });
+        anns.push(TopOptAnnotation2D::SymmetryAxis { a: [0.0, 0.0], b: [0.0, ly], label: "Symmetry x = 0".into() });
         anns.push(TopOptAnnotation2D::ForceArrow {
             origin: [0.0, ly],
             dir: [0.0, -1.0],
@@ -895,8 +856,7 @@ fn build_annotations_2d(
         });
     } else if let Some(mask) = cad_mask {
         if !mask.fixed_cells.is_empty() {
-            let (mut x0, mut y0, mut x1, mut y1) =
-                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for &(ix, iy) in &mask.fixed_cells {
                 x0 = x0.min(x_orig + ix as f64 * hx);
                 x1 = x1.max(x_orig + (ix + 1) as f64 * hx);
@@ -911,10 +871,8 @@ fn build_annotations_2d(
             });
         }
         if !mask.load_cells.is_empty() {
-            let cx = mask.load_cells.iter().map(|&(ix, _)| ix as f64 + 0.5).sum::<f64>()
-                / mask.load_cells.len() as f64;
-            let cy = mask.load_cells.iter().map(|&(_, iy)| iy as f64 + 0.5).sum::<f64>()
-                / mask.load_cells.len() as f64;
+            let cx = mask.load_cells.iter().map(|&(ix, _)| ix as f64 + 0.5).sum::<f64>() / mask.load_cells.len() as f64;
+            let cy = mask.load_cells.iter().map(|&(_, iy)| iy as f64 + 0.5).sum::<f64>() / mask.load_cells.len() as f64;
             anns.push(TopOptAnnotation2D::ForceArrow {
                 origin: [x_orig + cx * hx, y_orig + cy * hy],
                 dir: [0.0, -1.0],
@@ -971,43 +929,34 @@ fn push_quad_scalar_field(
     });
 }
 
-fn run_topopt_simp(
-    p: &P<'_>,
-    res: &mut CaseResult,
-    log: &mut dyn FnMut(String),
-) -> Result<(), String> {
+fn run_topopt_simp(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let comp = p.comp.name.as_str();
-    let case_str = p_choice(p, "load_case");
-    let cad_id = p_text(p, "cad_asset");
-    let nx_req = p_int(p, "nx")?.clamp(4, 240) as usize;
-    let ny_req = p_int(p, "ny")?.clamp(2, 120) as usize;
-    let mut hx = p_num(p, "hx")?;
-    let mut hy = p_num(p, "hy")?;
-    let mut hz = p_num(p, "thickness")?;
-    let mut e0 = p_num(p, "e0")?;
-    let mut nu = p_num(p, "nu")?;
-    let mut load_mag = p_num(p, "load_mag")?;
-    let vol_frac = p_num(p, "vol_frac")?;
-    let penal = p_num(p, "penal")?;
-    let r_min = p_num(p, "r_min")?;
-    let heaviside_beta = p_num(p, "heaviside_beta").unwrap_or(16.0).max(0.0);
-    let max_iter = p_int(p, "max_iter")?.clamp(2, 300) as usize;
+    let tp = TopoptSimp2dParams::try_read(p)?;
+    let case_str = tp.load_case;
+    let cad_id = tp.cad_asset.trim().to_string();
+    let nx_req = tp.nx.clamp(4, 240) as usize;
+    let ny_req = tp.ny.clamp(2, 120) as usize;
+    let mut hx = tp.hx;
+    let mut hy = tp.hy;
+    let mut hz = tp.thickness;
+    let mut e0 = tp.e0;
+    let mut nu = tp.nu;
+    let mut load_mag = tp.load_mag;
+    let vol_frac = tp.vol_frac;
+    let penal = tp.penal;
+    let r_min = tp.r_min;
+    let heaviside_beta = tp.heaviside_beta.max(0.0);
+    let max_iter = tp.max_iter.clamp(2, 300) as usize;
 
-    let filter = match p_choice(p, "filter").as_str() {
+    let filter = match tp.filter.as_str() {
         "Cone sensitivity" => TopOptFilter::ConeSensitivity,
         "Helmholtz PDE density" => TopOptFilter::HelmholtzDensity,
         _ => TopOptFilter::ConeDensity,
     };
-    let updater = if p_choice(p, "updater").starts_with("MMA") {
-        TopOptUpdater::Mma
-    } else {
-        TopOptUpdater::Oc
-    };
+    let updater = if tp.updater.starts_with("MMA") { TopOptUpdater::Mma } else { TopOptUpdater::Oc };
 
-    let connected_part =
-        find_connected_part(p.project, p.comp.id, "part", &["fe_solid", "fe_shell"]);
-    let extracted_opt = connected_part
-        .map(|part| extract_solid_2d_from_map(p.project, p.case, part, nx_req, ny_req));
+    let connected_part = find_connected_part(p.project, p.comp.id, "part", &["fe_solid", "fe_shell"]);
+    let extracted_opt = connected_part.map(|part| extract_solid_2d_from_map(p.project, p.case, part, nx_req, ny_req));
 
     if let Some(ext) = &extracted_opt {
         e0 = ext.e0;
@@ -1022,11 +971,7 @@ fn run_topopt_simp(
         let sup_summary = if ext.supports.is_empty() {
             "none".to_string()
         } else {
-            ext.supports
-                .iter()
-                .map(|s| format!("{}@{}", s.name, s.part_iface))
-                .collect::<Vec<_>>()
-                .join(", ")
+            ext.supports.iter().map(|s| format!("{}@{}", s.name, s.part_iface)).collect::<Vec<_>>().join(", ")
         };
         let frc_summary = if ext.forces.is_empty() {
             "none".to_string()
@@ -1053,63 +998,53 @@ fn run_topopt_simp(
     let mut cad_mask_opt: Option<CadDomainMask2D> = None;
     let mut cad_asset_resolved: Option<String> = None;
 
-    let (mut prob, x_orig, y_orig, hx_eff, hy_eff) =
-        if case_str == TOPOPT_CASES[0] || case_str.starts_with("Connected") {
-            let ext = extracted_opt.as_ref().ok_or_else(|| {
+    let (mut prob, x_orig, y_orig, hx_eff, hy_eff) = if case_str == TOPOPT_CASES[0] || case_str.starts_with("Connected")
+    {
+        let ext = extracted_opt.as_ref().ok_or_else(|| {
                 "load_case 'Connected Part (from map)' requires 'part' to be wired to an FE Solid Part or FE Shell Part on the model map".to_string()
             })?;
-            let pr = build_simp_problem_from_map(
-                ext,
-                vol_frac,
-                penal,
-                r_min,
-                heaviside_beta,
-                filter,
-                updater,
-                max_iter,
-            )?;
-            from_map = true;
-            mirror_x = ext.has_left_x_symmetry;
-            cad_asset_resolved = ext.cad_assembly_name.clone();
-            let (hx_m, hy_m) = (pr.h[0], pr.h[1]);
-            (pr, 0.0, 0.0, hx_m, hy_m)
-        } else if case_str.starts_with("CAD") {
-            let cad_eff = if !cad_id.is_empty() {
-                cad_id.clone()
-            } else {
-                extracted_opt
-                    .as_ref()
-                    .and_then(|e| e.cad_assembly_name.clone())
-                    .unwrap_or_default()
-            };
-            if cad_eff.is_empty() {
-                return Err("load_case 'CAD Assembly / Geometry' requires 'cad_asset' or a CAD-linked connected part".into());
-            }
-            let mask = cad_assembly_to_domain_2d(p.project, &cad_eff, nx_req, ny_req)?;
-            let mut pr = TopOptProblem::from_cad_mask_2d(&mask, vol_frac, r_min);
-            pr.h[2] = hz;
-            let (xo, yo, hx_m, hy_m) = (mask.bbox.0[0], mask.bbox.0[1], pr.h[0], pr.h[1]);
-            cad_mask_opt = Some(mask);
-            cad_asset_resolved = Some(cad_eff);
-            (pr, xo, yo, hx_m, hy_m)
-        } else if case_str.contains("Clevis") {
-            let mut pr = TopOptProblem::clevis_bracket_2d(nx_req, ny_req, vol_frac, r_min);
-            pr.h = [hx, hy, hz];
-            (pr, 0.0, 0.0, hx, hy)
-        } else if case_str.contains("L-Bracket") || case_str.contains("L-bracket") {
-            let mut pr = TopOptProblem::l_bracket_2d(nx_req, ny_req, vol_frac, r_min);
-            pr.h = [hx, hy, hz];
-            (pr, 0.0, 0.0, hx, hy)
-        } else if case_str.starts_with("Cantilever") {
-            let mut pr = TopOptProblem::cantilever_2d(nx_req, ny_req, vol_frac, r_min);
-            pr.h = [hx, hy, hz];
-            (pr, 0.0, 0.0, hx, hy)
+        let pr = build_simp_problem_from_map(ext, vol_frac, penal, r_min, heaviside_beta, filter, updater, max_iter)?;
+        from_map = true;
+        mirror_x = ext.has_left_x_symmetry;
+        cad_asset_resolved = ext.cad_assembly_name.clone();
+        let (hx_m, hy_m) = (pr.h[0], pr.h[1]);
+        (pr, 0.0, 0.0, hx_m, hy_m)
+    } else if case_str.starts_with("CAD") {
+        let cad_eff = if !cad_id.is_empty() {
+            cad_id.clone()
         } else {
-            mirror_x = true;
-            let mut pr = TopOptProblem::mbb_beam_2d(nx_req, ny_req, vol_frac, r_min);
-            pr.h = [hx, hy, hz];
-            (pr, 0.0, 0.0, hx, hy)
+            extracted_opt.as_ref().and_then(|e| e.cad_assembly_name.clone()).unwrap_or_default()
         };
+        if cad_eff.is_empty() {
+            return Err(
+                "load_case 'CAD Assembly / Geometry' requires 'cad_asset' or a CAD-linked connected part".into()
+            );
+        }
+        let mask = cad_assembly_to_domain_2d(p.project, &cad_eff, nx_req, ny_req)?;
+        let mut pr = TopOptProblem::from_cad_mask_2d(&mask, vol_frac, r_min);
+        pr.h[2] = hz;
+        let (xo, yo, hx_m, hy_m) = (mask.bbox.0[0], mask.bbox.0[1], pr.h[0], pr.h[1]);
+        cad_mask_opt = Some(mask);
+        cad_asset_resolved = Some(cad_eff);
+        (pr, xo, yo, hx_m, hy_m)
+    } else if case_str.contains("Clevis") {
+        let mut pr = TopOptProblem::clevis_bracket_2d(nx_req, ny_req, vol_frac, r_min);
+        pr.h = [hx, hy, hz];
+        (pr, 0.0, 0.0, hx, hy)
+    } else if case_str.contains("L-Bracket") || case_str.contains("L-bracket") {
+        let mut pr = TopOptProblem::l_bracket_2d(nx_req, ny_req, vol_frac, r_min);
+        pr.h = [hx, hy, hz];
+        (pr, 0.0, 0.0, hx, hy)
+    } else if case_str.starts_with("Cantilever") {
+        let mut pr = TopOptProblem::cantilever_2d(nx_req, ny_req, vol_frac, r_min);
+        pr.h = [hx, hy, hz];
+        (pr, 0.0, 0.0, hx, hy)
+    } else {
+        mirror_x = true;
+        let mut pr = TopOptProblem::mbb_beam_2d(nx_req, ny_req, vol_frac, r_min);
+        pr.h = [hx, hy, hz];
+        (pr, 0.0, 0.0, hx, hy)
+    };
 
     // Attach `cad_assembly_id` only when the active load case consumes the linked CAD domain, so
     // multi-case studies (e.g. MBB + Clevis + L-Bracket + CAD Bracket) keep analytic cases pure.
@@ -1169,8 +1104,7 @@ fn run_topopt_simp(
     let lx_f64 = nx as f64 * hx_eff;
     let ly_f64 = ny as f64 * hy_eff;
     let field_bbox = ([x_orig, y_orig], [x_orig + lx_f64, y_orig + ly_f64]);
-    let field_contours =
-        extract_density_contours_2d(field_bbox, nx, ny, &rho_col, 0.5, "structural_steel");
+    let field_contours = extract_density_contours_2d(field_bbox, nx, ny, &rho_col, 0.5, "structural_steel");
     let bx0 = field_bbox.0[0] as f32;
     let by0 = field_bbox.0[1] as f32;
     let bx1 = field_bbox.1[0] as f32;
@@ -1186,10 +1120,7 @@ fn run_topopt_simp(
             continue;
         }
         for w in poly.pts.windows(2) {
-            field_lines.push([
-                [w[0][0] as f32, w[0][1] as f32, 0.0],
-                [w[1][0] as f32, w[1][1] as f32, 0.0],
-            ]);
+            field_lines.push([[w[0][0] as f32, w[0][1] as f32, 0.0], [w[1][0] as f32, w[1][1] as f32, 0.0]]);
         }
         if poly.closed && poly.pts.len() >= 3 {
             let a = poly.pts[poly.pts.len() - 1];
@@ -1225,10 +1156,7 @@ fn run_topopt_simp(
                     prob.node_idx_2d(ix, iy + 1),
                 ];
                 let avg_m = 0.25
-                    * nodes
-                        .iter()
-                        .map(|&n| sol.displacements[2 * n].hypot(sol.displacements[2 * n + 1]))
-                        .sum::<f64>();
+                    * nodes.iter().map(|&n| sol.displacements[2 * n].hypot(sol.displacements[2 * n + 1])).sum::<f64>();
                 disp_col_mm[ix * ny + iy] = 1e3 * avg_m;
             }
         }
@@ -1247,33 +1175,17 @@ fn run_topopt_simp(
             field_lines,
         );
     }
-    let strain_e_col = if has_disp {
-        elem_strain_energies(&prob, &sol.x_phys, &sol.displacements)
-    } else {
-        Vec::new()
-    };
+    let strain_e_col = if has_disp { elem_strain_energies(&prob, &sol.x_phys, &sol.displacements) } else { Vec::new() };
 
     // Unified TopOptStudyResult geometry: mirror symmetric half-domains horizontally across x = 0 -> [-L, +L]
     let snap_nx = if mirror_x { 2 * nx } else { nx };
     let snap_ny = ny;
-    let snap_bbox = if mirror_x {
-        ([-lx_f64, 0.0], [lx_f64, ly_f64])
-    } else {
-        field_bbox
-    };
-    let to_snap_col = |src: &[f64]| -> Vec<f64> {
-        if mirror_x {
-            mirror_mbb_col_major(nx, ny, src)
-        } else {
-            src.to_vec()
-        }
-    };
+    let snap_bbox = if mirror_x { ([-lx_f64, 0.0], [lx_f64, ly_f64]) } else { field_bbox };
+    let to_snap_col =
+        |src: &[f64]| -> Vec<f64> { if mirror_x { mirror_mbb_col_major(nx, ny, src) } else { src.to_vec() } };
 
     let annotations_2d = if from_map {
-        extracted_opt
-            .as_ref()
-            .map(|e| e.annotations.clone())
-            .unwrap_or_default()
+        extracted_opt.as_ref().map(|e| e.annotations.clone()).unwrap_or_default()
     } else {
         build_annotations_2d(
             &case_str,
@@ -1289,50 +1201,31 @@ fn run_topopt_simp(
         )
     };
     let display_case = if from_map {
-        extracted_opt
-            .as_ref()
-            .map(|e| e.part_name.as_str())
-            .unwrap_or(case_str.as_str())
+        extracted_opt.as_ref().map(|e| e.part_name.as_str()).unwrap_or(case_str.as_str())
     } else {
         case_str.as_str()
     };
 
     let final_rho_col_snap = to_snap_col(&rho_col);
     let final_rho_rm_snap = col_to_row_major(snap_nx, snap_ny, &final_rho_col_snap);
-    let final_contours = extract_density_contours_2d(
-        snap_bbox,
-        snap_nx,
-        snap_ny,
-        &final_rho_col_snap,
-        0.5,
-        "structural_steel",
-    );
+    let final_contours =
+        extract_density_contours_2d(snap_bbox, snap_nx, snap_ny, &final_rho_col_snap, 0.5, "structural_steel");
 
     let mut overlays = BTreeMap::new();
     let mut max_disp_mm = 0.0_f64;
     if has_disp {
         let disp_col_snap = to_snap_col(&disp_col_mm);
         max_disp_mm = disp_col_snap.iter().copied().fold(0.0_f64, f64::max);
-        overlays.insert(
-            "displacement_mm".into(),
-            col_to_row_major(snap_nx, snap_ny, &disp_col_snap),
-        );
+        overlays.insert("displacement_mm".into(), col_to_row_major(snap_nx, snap_ny, &disp_col_snap));
         let se_col_snap = to_snap_col(&strain_e_col);
-        overlays.insert(
-            "strain_energy_j".into(),
-            col_to_row_major(snap_nx, snap_ny, &se_col_snap),
-        );
+        overlays.insert("strain_energy_j".into(), col_to_row_major(snap_nx, snap_ny, &se_col_snap));
     }
 
     // Nodal displacement magnitude [mm] on (snap_nx + 1) x (snap_ny + 1) for 3D vertex coloring
     let mut node_disp_mm = vec![0.0_f64; (snap_nx + 1) * (snap_ny + 1)];
     if has_disp {
         for ix_s in 0..=snap_nx {
-            let ix_h = if mirror_x {
-                if ix_s <= nx { nx - ix_s } else { ix_s - nx }
-            } else {
-                ix_s
-            };
+            let ix_h = if mirror_x { if ix_s <= nx { nx - ix_s } else { ix_s - nx } } else { ix_s };
             for iy in 0..=snap_ny {
                 let n = prob.node_idx_2d(ix_h, iy);
                 let umm = 1e3 * sol.displacements[2 * n].hypot(sol.displacements[2 * n + 1]);
@@ -1347,10 +1240,7 @@ fn run_topopt_simp(
     let c2d: Vec<Contour2D> = final_contours
         .iter()
         .filter(|c| c.pts.len() >= 3)
-        .map(|c| Contour2D {
-            points: c.pts.clone(),
-            closed: c.closed,
-        })
+        .map(|c| Contour2D { points: c.pts.clone(), closed: c.closed })
         .collect();
     let mut final_metrics = BTreeMap::from([
         ("compliance_j".into(), sol.compliance),
@@ -1384,10 +1274,8 @@ fn run_topopt_simp(
                     let s10 = node_disp_mm[(ix0 + 1) * stride + iy0];
                     let s01 = node_disp_mm[ix0 * stride + iy0 + 1];
                     let s11 = node_disp_mm[(ix0 + 1) * stride + iy0 + 1];
-                    let val = (1.0 - tx) * (1.0 - ty) * s00
-                        + tx * (1.0 - ty) * s10
-                        + (1.0 - tx) * ty * s01
-                        + tx * ty * s11;
+                    let val =
+                        (1.0 - tx) * (1.0 - ty) * s00 + tx * (1.0 - ty) * s10 + (1.0 - tx) * ty * s01 + tx * ty * s11;
                     v_sc.push(val as f32);
                 }
                 Some((v_sc, "Displacement |u|", "mm"))
@@ -1427,16 +1315,8 @@ fn run_topopt_simp(
         annotations_3d: Vec::new(),
     };
 
-    let constraints = vec![ConstraintMargin::le(
-        "volume_fraction",
-        sol.volume_fraction,
-        vol_frac + 1e-3,
-        "-",
-    )];
-    let max_viol = constraints
-        .iter()
-        .map(|c| c.violation)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let constraints = vec![ConstraintMargin::le("volume_fraction", sol.volume_fraction, vol_frac + 1e-3, "-")];
+    let max_viol = constraints.iter().map(|c| c.violation).fold(f64::NEG_INFINITY, f64::max);
     let max_violation = if max_viol.is_finite() { max_viol } else { 0.0 };
     let feasible = constraints.iter().all(ConstraintMargin::is_feasible);
 
@@ -1500,14 +1380,7 @@ fn run_topopt_simp(
                 primary_field: snap_rm,
                 primary_label: "physical_density".into(),
                 overlay_fields: BTreeMap::new(),
-                contours: extract_density_contours_2d(
-                    snap_bbox,
-                    snap_nx,
-                    snap_ny,
-                    &snap_col,
-                    0.5,
-                    "structural_steel",
-                ),
+                contours: extract_density_contours_2d(snap_bbox, snap_nx, snap_ny, &snap_col, 0.5, "structural_steel"),
                 summary_metrics: step_metrics.clone(),
                 mesh_3d: None,
                 annotations_2d: annotations_2d.clone(),
@@ -1516,11 +1389,7 @@ fn run_topopt_simp(
                 volume_field_3d: None,
                 annotations_3d: Vec::new(),
             };
-            let step_ms = if n_frames > 1 {
-                elapsed_ms * (idx as f64) / ((n_frames - 1) as f64)
-            } else {
-                0.0
-            };
+            let step_ms = if n_frames > 1 { elapsed_ms * (idx as f64) / ((n_frames - 1) as f64) } else { 0.0 };
             candidates.push(TopOptCandidate {
                 id: it_id,
                 theta: Vec::new(),
@@ -1538,8 +1407,7 @@ fn run_topopt_simp(
 
     let baseline_candidate = (candidates.len() >= 2).then(|| candidates[0].clone());
     let best_idx = candidates.len().saturating_sub(1);
-    let convergence_best_obj0: Vec<(usize, f64)> =
-        sol.history.iter().map(|&(it, c, _)| (it, c)).collect();
+    let convergence_best_obj0: Vec<(usize, f64)> = sol.history.iter().map(|&(it, c, _)| (it, c)).collect();
     let total_evals = sol.history.len().max(n_frames);
     res.topopt = Some(TopOptStudyResult {
         problem_name: format!("SIMP 2D ({display_case})"),
@@ -1579,11 +1447,7 @@ pub fn run_topopt_only(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let comps: Vec<&Component> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == TOPOPT_SIMP_2D)
-        .collect();
+    let comps: Vec<&Component> = project.components.iter().filter(|c| c.kind == TOPOPT_SIMP_2D).collect();
     let n = comps.len().max(1);
     for (i, comp) in comps.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {

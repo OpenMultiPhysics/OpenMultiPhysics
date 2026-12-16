@@ -51,17 +51,20 @@ pub enum CellKind {
 const TRI_EDGES: [(usize, usize); 3] = [(0, 1), (1, 2), (2, 0)];
 const QUAD_EDGES: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)];
 const TET_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
-const HEX_EDGES: [(usize, usize); 12] = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
+const HEX_EDGES: [(usize, usize); 12] =
+    [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
 const PRISM_EDGES: [(usize, usize); 9] = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5)];
 
 const TRI_FACE: [&[usize]; 1] = [&[0, 1, 2]];
 const QUAD_FACE: [&[usize]; 1] = [&[0, 1, 2, 3]];
 const TET_FACES: [&[usize]; 4] = [&[1, 2, 3], &[0, 3, 2], &[0, 1, 3], &[0, 2, 1]];
-const HEX_FACES: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+const HEX_FACES: [&[usize]; 6] =
+    [&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
 const PRISM_FACES: [&[usize]; 5] = [&[0, 2, 1], &[3, 4, 5], &[0, 1, 4, 3], &[1, 2, 5, 4], &[2, 0, 3, 5]];
 
 /// Corner and its three neighbours (right-handed) of a hexahedron.
-const HEX_CORNERS: [[usize; 4]; 8] = [[0, 1, 3, 4], [1, 2, 0, 5], [2, 3, 1, 6], [3, 0, 2, 7], [4, 7, 5, 0], [5, 4, 6, 1], [6, 5, 7, 2], [7, 6, 4, 3]];
+const HEX_CORNERS: [[usize; 4]; 8] =
+    [[0, 1, 3, 4], [1, 2, 0, 5], [2, 3, 1, 6], [3, 0, 2, 7], [4, 7, 5, 0], [5, 4, 6, 1], [6, 5, 7, 2], [7, 6, 4, 3]];
 
 impl CellKind {
     /// Cell kind of a mesh element shape (`None` for line elements).
@@ -171,7 +174,11 @@ fn unit_or(a: V3, fallback: V3) -> V3 {
 
 /// Unit normal of a 2D cell (counter-clockwise order).
 fn cell_normal(kind: CellKind, p: &[V3]) -> V3 {
-    let a = if kind == CellKind::Tri { cross(sub(p[1], p[0]), sub(p[2], p[0])) } else { cross(sub(p[2], p[0]), sub(p[3], p[1])) };
+    let a = if kind == CellKind::Tri {
+        cross(sub(p[1], p[0]), sub(p[2], p[0]))
+    } else {
+        cross(sub(p[2], p[0]), sub(p[3], p[1]))
+    };
     unit_or(a, [0.0, 0.0, 1.0])
 }
 
@@ -200,7 +207,10 @@ fn tet_circumradius(p: &[V3]) -> f64 {
     if det.abs() <= 1e-300 {
         return f64::INFINITY;
     }
-    let num = add(add(scale(cross(ca, da), dot(ba, ba)), scale(cross(da, ba), dot(ca, ca))), scale(cross(ba, ca), dot(da, da)));
+    let num = add(
+        add(scale(cross(ca, da), dot(ba, ba)), scale(cross(da, ba), dot(ca, ca))),
+        scale(cross(ba, ca), dot(da, da)),
+    );
     norm(num) / (2.0 * det.abs())
 }
 
@@ -373,7 +383,11 @@ fn elem_quality_nb(kind: CellKind, p: &[V3], ref_n: Option<V3>, nb: &[Option<V3>
     let (measure, aspect, skew_vol, warp) = match kind {
         CellKind::Tri => {
             let a = 0.5 * dot(n_ref, cross(sub(p[1], p[0]), sub(p[2], p[0])));
-            let ar = if a.abs() <= 1e-300 { f64::INFINITY } else { lmax * lens.iter().sum::<f64>() / (4.0 * 3f64.sqrt() * a.abs()) };
+            let ar = if a.abs() <= 1e-300 {
+                f64::INFINITY
+            } else {
+                lmax * lens.iter().sum::<f64>() / (4.0 * 3f64.sqrt() * a.abs())
+            };
             let r = tri_circumradius(p[0], p[1], p[2]);
             let sv = if r.is_finite() {
                 let aopt = 3.0 * 3f64.sqrt() / 4.0 * r * r;
@@ -433,7 +447,8 @@ fn elem_quality_nb(kind: CellKind, p: &[V3], ref_n: Option<V3>, nb: &[Option<V3>
     };
 
     let (raw, scaled) = corner_jacobians(kind, p, n_ref);
-    let (jmin, jmax) = (raw.iter().cloned().fold(f64::INFINITY, f64::min), raw.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    let (jmin, jmax) =
+        (raw.iter().cloned().fold(f64::INFINITY, f64::min), raw.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
     let jac_ratio = if kind == CellKind::Tet {
         if raw[0] > 0.0 { 1.0 } else { -1.0 }
     } else if jmax <= 0.0 {
@@ -443,11 +458,7 @@ fn elem_quality_nb(kind: CellKind, p: &[V3], ref_n: Option<V3>, nb: &[Option<V3>
     };
     let sj = scaled.iter().cloned().fold(f64::INFINITY, f64::min);
 
-    let (dmin, dmax) = if kind.dim() == 3 {
-        dihedral_range(kind, p)
-    } else {
-        (nan, nan)
-    };
+    let (dmin, dmax) = if kind.dim() == 3 { dihedral_range(kind, p) } else { (nan, nan) };
 
     ElemQuality {
         aspect_ratio: aspect,
@@ -487,15 +498,33 @@ struct MetricDef {
 const METRICS: [MetricDef; 11] = [
     MetricDef { key: "aspect_ratio", label: "aspect ratio", lo: 1.0, hi: 11.0, get: |q| q.aspect_ratio },
     MetricDef { key: "skewness", label: "skewness (equiangle)", lo: 0.0, hi: 1.0, get: |q| q.skew_equiangle },
-    MetricDef { key: "skewness_equivolume", label: "skewness (equivolume)", lo: 0.0, hi: 1.0, get: |q| q.skew_equivolume },
-    MetricDef { key: "orthogonal_quality", label: "orthogonal quality", lo: 0.0, hi: 1.0, get: |q| q.orthogonal_quality },
+    MetricDef {
+        key: "skewness_equivolume",
+        label: "skewness (equivolume)",
+        lo: 0.0,
+        hi: 1.0,
+        get: |q| q.skew_equivolume,
+    },
+    MetricDef {
+        key: "orthogonal_quality",
+        label: "orthogonal quality",
+        lo: 0.0,
+        hi: 1.0,
+        get: |q| q.orthogonal_quality,
+    },
     MetricDef { key: "jacobian_ratio", label: "jacobian ratio", lo: 0.0, hi: 1.0, get: |q| q.jacobian_ratio },
     MetricDef { key: "scaled_jacobian", label: "scaled jacobian", lo: 0.0, hi: 1.0, get: |q| q.scaled_jacobian },
     MetricDef { key: "warping_deg", label: "warping [deg]", lo: 0.0, hi: 45.0, get: |q| q.warping_deg },
     MetricDef { key: "min_angle_deg", label: "min angle [deg]", lo: 0.0, hi: 90.0, get: |q| q.min_angle_deg },
     MetricDef { key: "max_angle_deg", label: "max angle [deg]", lo: 60.0, hi: 180.0, get: |q| q.max_angle_deg },
     MetricDef { key: "min_dihedral_deg", label: "min dihedral [deg]", lo: 0.0, hi: 90.0, get: |q| q.min_dihedral_deg },
-    MetricDef { key: "max_dihedral_deg", label: "max dihedral [deg]", lo: 60.0, hi: 180.0, get: |q| q.max_dihedral_deg },
+    MetricDef {
+        key: "max_dihedral_deg",
+        label: "max dihedral [deg]",
+        lo: 60.0,
+        hi: 180.0,
+        get: |q| q.max_dihedral_deg,
+    },
 ];
 
 /// Minimum, maximum, mean and histogram of one metric over the elements of a mesh.
@@ -518,7 +547,18 @@ pub struct MetricStat {
 
 impl MetricStat {
     fn new(d: &MetricDef) -> MetricStat {
-        MetricStat { key: d.key, label: d.label, lo: d.lo, hi: d.hi, n: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, mean: 0.0, counts: [0; BINS], nfin: 0 }
+        MetricStat {
+            key: d.key,
+            label: d.label,
+            lo: d.lo,
+            hi: d.hi,
+            n: 0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            mean: 0.0,
+            counts: [0; BINS],
+            nfin: 0,
+        }
     }
     /// Adds a value (NaN is skipped).
     fn push(&mut self, v: f64) {
@@ -564,7 +604,16 @@ pub struct QualityReport {
 
 impl QualityReport {
     fn empty(mesh: &Mesh) -> QualityReport {
-        QualityReport { kind: None, n_nodes: mesh.nodes.len(), n_elems: mesh.elems.len(), stats: vec![], n_inverted: 0, n_skewed: 0, n_poor_orthogonal: 0, warnings: vec![] }
+        QualityReport {
+            kind: None,
+            n_nodes: mesh.nodes.len(),
+            n_elems: mesh.elems.len(),
+            stats: vec![],
+            n_inverted: 0,
+            n_skewed: 0,
+            n_poor_orthogonal: 0,
+            warnings: vec![],
+        }
     }
 
     pub fn stat(&self, key: &str) -> Option<&MetricStat> {
@@ -617,7 +666,16 @@ impl QualityReport {
             if s.n == 0 {
                 continue;
             }
-            out.push(format!("  {:<24}{:>10.4}{:>10.4}{:>10.4}  [{}] {} .. {}", s.label, s.min, s.mean, s.max, s.spark(), fmt_g(s.lo), fmt_g(s.hi)));
+            out.push(format!(
+                "  {:<24}{:>10.4}{:>10.4}{:>10.4}  [{}] {} .. {}",
+                s.label,
+                s.min,
+                s.mean,
+                s.max,
+                s.spark(),
+                fmt_g(s.lo),
+                fmt_g(s.hi)
+            ));
         }
         for w in &self.warnings {
             out.push(format!("  warning: {w}"));
@@ -672,7 +730,11 @@ fn reference_normal(mesh: &Mesh, kind: CellKind) -> V3 {
             continue;
         }
         let p: Vec<V3> = e[..kind.n_corners()].iter().map(|k| mesh.nodes[*k as usize]).collect();
-        let a = if kind == CellKind::Tri { cross(sub(p[1], p[0]), sub(p[2], p[0])) } else { cross(sub(p[2], p[0]), sub(p[3], p[1])) };
+        let a = if kind == CellKind::Tri {
+            cross(sub(p[1], p[0]), sub(p[2], p[0]))
+        } else {
+            cross(sub(p[2], p[0]), sub(p[3], p[1]))
+        };
         s = add(s, a);
     }
     unit_or(s, [0.0, 0.0, 1.0])
@@ -685,8 +747,22 @@ pub fn mesh_elem_qualities(mesh: &Mesh) -> Option<(CellKind, Vec<ElemQuality>)> 
     let nc = kind.n_corners();
     let ref_n = if kind.dim() == 2 { Some(reference_normal(mesh, kind)) } else { None };
     // element centroids and the element on the other side of every face / edge
-    let cents: Vec<V3> = mesh.elems.iter().map(|e| if e.len() >= nc { centroid(&e[..nc].iter().map(|k| mesh.nodes[*k as usize]).collect::<Vec<V3>>()) } else { [0.0; 3] }).collect();
-    let facets: Vec<Vec<usize>> = if kind.dim() == 3 { kind.faces().iter().map(|f| f.to_vec()).collect() } else { kind.edges().iter().map(|(a, b)| vec![*a, *b]).collect() };
+    let cents: Vec<V3> = mesh
+        .elems
+        .iter()
+        .map(|e| {
+            if e.len() >= nc {
+                centroid(&e[..nc].iter().map(|k| mesh.nodes[*k as usize]).collect::<Vec<V3>>())
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect();
+    let facets: Vec<Vec<usize>> = if kind.dim() == 3 {
+        kind.faces().iter().map(|f| f.to_vec()).collect()
+    } else {
+        kind.edges().iter().map(|(a, b)| vec![*a, *b]).collect()
+    };
     let key_of = |e: &Vec<u32>, f: &Vec<usize>| -> [u32; 4] {
         let mut k = [u32::MAX; 4];
         for (i, v) in f.iter().enumerate() {
@@ -773,7 +849,16 @@ pub fn report_of(kind: CellKind, n_nodes: usize, qs: &[ElemQuality]) -> QualityR
     if n_orth > 0 {
         warnings.push(format!("{n_orth} element(s) with orthogonal quality below 0.05"));
     }
-    QualityReport { kind: Some(kind), n_nodes, n_elems: qs.len(), stats, n_inverted: n_inv, n_skewed: n_skew, n_poor_orthogonal: n_orth, warnings }
+    QualityReport {
+        kind: Some(kind),
+        n_nodes,
+        n_elems: qs.len(),
+        stats,
+        n_inverted: n_inv,
+        n_skewed: n_skew,
+        n_poor_orthogonal: n_orth,
+        warnings,
+    }
 }
 
 /// Quality of explicit prism cells (`[bottom 0 1 2, top 3 4 5]` node indices into `nodes`).

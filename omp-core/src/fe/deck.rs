@@ -102,13 +102,34 @@ pub fn read(path: &str) -> Result<DeckModel, String> {
 /// Builds the mesh of the element type with the highest dimension (then the most elements) from
 /// deck nodes and elements, renumbering the used nodes in order of first use. Returns the mesh and
 /// the deck id of every mesh node.
-pub(crate) fn build_mesh(nodes: &HashMap<i64, V3>, elems: &[(ElemShape, Vec<i64>)], warnings: &mut Vec<String>) -> Result<(Mesh, Vec<i64>), String> {
-    let order = [ElemShape::Hex20, ElemShape::Tet10, ElemShape::Hex8, ElemShape::Tet4, ElemShape::Quad8, ElemShape::Tri6, ElemShape::Quad4, ElemShape::Tri3, ElemShape::Seg3, ElemShape::Seg2];
+pub(crate) fn build_mesh(
+    nodes: &HashMap<i64, V3>,
+    elems: &[(ElemShape, Vec<i64>)],
+    warnings: &mut Vec<String>,
+) -> Result<(Mesh, Vec<i64>), String> {
+    let order = [
+        ElemShape::Hex20,
+        ElemShape::Tet10,
+        ElemShape::Hex8,
+        ElemShape::Tet4,
+        ElemShape::Quad8,
+        ElemShape::Tri6,
+        ElemShape::Quad4,
+        ElemShape::Tri3,
+        ElemShape::Seg3,
+        ElemShape::Seg2,
+    ];
     let count = |s: ElemShape| elems.iter().filter(|e| e.0 == s).count();
-    let best = order.into_iter().filter(|s| count(*s) > 0).max_by_key(|s| (s.dim(), count(*s))).ok_or("no supported elements in the deck")?;
+    let best = order
+        .into_iter()
+        .filter(|s| count(*s) > 0)
+        .max_by_key(|s| (s.dim(), count(*s)))
+        .ok_or("no supported elements in the deck")?;
     let others: usize = elems.iter().filter(|e| e.0 != best).count();
     if others > 0 {
-        warnings.push(format!("{others} elements of other types than {best:?} are not part of the mesh (one element type per part)"));
+        warnings.push(format!(
+            "{others} elements of other types than {best:?} are not part of the mesh (one element type per part)"
+        ));
     }
     let mut index: HashMap<i64, u32> = HashMap::new();
     let mut ids: Vec<i64> = vec![];
@@ -259,21 +280,35 @@ fn deck_import_scale(project: &Project, part: u32) -> Option<f64> {
 }
 
 /// [`apply_deck`] with an explicit unit system.
-pub fn apply_deck_with_units(project: &mut Project, part: u32, deck: &DeckModel, units: &DeckUnits) -> Result<DeckApplied, String> {
+pub fn apply_deck_with_units(
+    project: &mut Project,
+    part: u32,
+    deck: &DeckModel,
+    units: &DeckUnits,
+) -> Result<DeckApplied, String> {
     let (asset_id, pos) = {
         let c = project.comp(part).ok_or_else(|| format!("no component with id {part}"))?;
         if !matches!(c.kind.as_str(), "fe_solid" | "fe_shell" | "fe_line") {
-            return Err(format!("a deck is applied to an FE part (fe_solid, fe_shell, fe_line), not to a '{}'", c.kind));
+            return Err(format!(
+                "a deck is applied to an FE part (fe_solid, fe_shell, fe_line), not to a '{}'",
+                c.kind
+            ));
         }
-        let asset_id = c.geom.as_ref().map(|g| g.asset_id).ok_or_else(|| format!("'{}' is not bound to a geometry asset: bind the geometry that imports the deck first", c.name))?;
+        let asset_id = c.geom.as_ref().map(|g| g.asset_id).ok_or_else(|| {
+            format!("'{}' is not bound to a geometry asset: bind the geometry that imports the deck first", c.name)
+        })?;
         (asset_id, c.pos)
     };
-    let dim = project.geometry(asset_id).ok_or_else(|| format!("geometry asset {asset_id} of the part is missing"))?.dim;
+    let dim =
+        project.geometry(asset_id).ok_or_else(|| format!("geometry asset {asset_id} of the part is missing"))?.dim;
     let mut out = DeckApplied { warnings: deck.warnings.clone(), ..Default::default() };
     let n_nodes = deck.mesh.nodes.len();
 
     // previous application
-    let old: Vec<String> = project.geometry(asset_id).map(|a| a.interfaces.iter().filter(|i| i.name.starts_with("deck_")).map(|i| i.name.clone()).collect()).unwrap_or_default();
+    let old: Vec<String> = project
+        .geometry(asset_id)
+        .map(|a| a.interfaces.iter().filter(|i| i.name.starts_with("deck_")).map(|i| i.name.clone()).collect())
+        .unwrap_or_default();
     if !old.is_empty() {
         let stale: Vec<u32> = project
             .connections
@@ -293,7 +328,9 @@ pub fn apply_deck_with_units(project: &mut Project, part: u32, deck: &DeckModel,
                 project.remove(id);
             }
         }
-        project.connections.retain(|c| !((c.a.comp == part && old.contains(&c.a.interface)) || (c.b.comp == part && old.contains(&c.b.interface))));
+        project.connections.retain(|c| {
+            !((c.a.comp == part && old.contains(&c.a.interface)) || (c.b.comp == part && old.contains(&c.b.interface)))
+        });
         if let Some(a) = project.geometry_mut(asset_id) {
             a.interfaces.retain(|i| !old.contains(&i.name));
             a.node_overrides.retain(|o| !old.contains(&o.interface_name));
@@ -305,7 +342,8 @@ pub fn apply_deck_with_units(project: &mut Project, part: u32, deck: &DeckModel,
         crate::geom::GeomDim::D2 => GeomEntityKind::Line,
         crate::geom::GeomDim::D1 => GeomEntityKind::Point,
     };
-    let mut taken: Vec<String> = project.geometry(asset_id).map(|a| a.interfaces.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
+    let mut taken: Vec<String> =
+        project.geometry(asset_id).map(|a| a.interfaces.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
     // (interface, kind, params, label) of the components to create
     struct New {
         iface: String,
@@ -339,14 +377,28 @@ pub fn apply_deck_with_units(project: &mut Project, part: u32, deck: &DeckModel,
             iface: name,
             kind: "fixed_support",
             name: format!("Deck {}", c.name),
-            params: vec![("cx", Value::Bool(has('1'))), ("cy", Value::Bool(has('2'))), ("cz", Value::Bool(has('3'))), ("crx", Value::Bool(has('4'))), ("cry", Value::Bool(has('5'))), ("crz", Value::Bool(has('6')))],
+            params: vec![
+                ("cx", Value::Bool(has('1'))),
+                ("cy", Value::Bool(has('2'))),
+                ("cz", Value::Bool(has('3'))),
+                ("crx", Value::Bool(has('4'))),
+                ("cry", Value::Bool(has('5'))),
+                ("crz", Value::Bool(has('6'))),
+            ],
         });
     }
 
     // nodal loads: one component per (load name, force, moment) vector, on the nodes that carry it
     let mut groups: Vec<(String, [u64; 6], V3, V3, Vec<u32>)> = vec![];
     for l in &deck.loads {
-        let key = [l.force[0].to_bits(), l.force[1].to_bits(), l.force[2].to_bits(), l.moment[0].to_bits(), l.moment[1].to_bits(), l.moment[2].to_bits()];
+        let key = [
+            l.force[0].to_bits(),
+            l.force[1].to_bits(),
+            l.force[2].to_bits(),
+            l.moment[0].to_bits(),
+            l.moment[1].to_bits(),
+            l.moment[2].to_bits(),
+        ];
         match groups.iter_mut().find(|g| g.0 == l.name && g.1 == key) {
             Some(g) => g.4.push(l.node),
             None => groups.push((l.name.clone(), key, l.force, l.moment, vec![l.node])),
@@ -368,7 +420,12 @@ pub fn apply_deck_with_units(project: &mut Project, part: u32, deck: &DeckModel,
                 iface: iface.clone(),
                 kind: "force",
                 name: format!("Deck {name}{}", if ty == "Moment" { " moment" } else { "" }),
-                params: vec![("type", Value::Choice(ty.into())), ("mode", Value::Choice("Direction × f(t)".into())), ("dir", Value::Vec3([v[0] * cnt * f, v[1] * cnt * f, v[2] * cnt * f])), ("distribute", Value::Choice("Total (split equally)".into()))],
+                params: vec![
+                    ("type", Value::Choice(ty.into())),
+                    ("mode", Value::Choice("Direction × f(t)".into())),
+                    ("dir", Value::Vec3([v[0] * cnt * f, v[1] * cnt * f, v[2] * cnt * f])),
+                    ("distribute", Value::Choice("Total (split equally)".into())),
+                ],
             });
         };
         emit("Force", force, units.force);
@@ -379,13 +436,31 @@ pub fn apply_deck_with_units(project: &mut Project, part: u32, deck: &DeckModel,
     let (length, offset) = deck_import_frame(project, part).unwrap_or((units.length, [0.0; 3]));
     if let Some(a) = project.geometry_mut(asset_id) {
         for (name, nodes) in &areas {
-            a.interfaces.push(GeomInterfaceDef { name: name.clone(), entity_kind, selectors: vec![], surface_only: false, frame_axis: None, default_domain: None });
+            a.interfaces.push(GeomInterfaceDef {
+                name: name.clone(),
+                entity_kind,
+                selectors: vec![],
+                surface_only: false,
+                frame_axis: None,
+                default_domain: None,
+            });
             // The override carries the node positions (part frame, SI), not a topology hash: the interface
             // resolver snaps stored positions onto the part's mesh, which holds for any remesh or re-import of the
             // deck, whereas ids alone are only trusted when the mesh hash matches exactly (and "had no stored
             // position" is reported otherwise).
-            let add_positions: Vec<[f64; 3]> = nodes.iter().map(|&k| deck.mesh.nodes[k as usize]).map(|p| [p[0] * length + offset[0], p[1] * length + offset[1], p[2] * length + offset[2]]).collect();
-            a.node_overrides.push(NodeOverride { interface_name: name.clone(), topology_hash: None, add_nodes: nodes.clone(), remove_nodes: vec![], add_positions, remove_positions: vec![] });
+            let add_positions: Vec<[f64; 3]> = nodes
+                .iter()
+                .map(|&k| deck.mesh.nodes[k as usize])
+                .map(|p| [p[0] * length + offset[0], p[1] * length + offset[1], p[2] * length + offset[2]])
+                .collect();
+            a.node_overrides.push(NodeOverride {
+                interface_name: name.clone(),
+                topology_hash: None,
+                add_nodes: nodes.clone(),
+                remove_nodes: vec![],
+                add_positions,
+                remove_positions: vec![],
+            });
         }
     }
     crate::geom::sync::sync_geometries(project);
@@ -447,7 +522,10 @@ mod tests {
 
     #[test]
     fn build_mesh_keeps_highest_dimension_and_maps_ids() {
-        let nodes: HashMap<i64, V3> = [(10, [0.0, 0.0, 0.0]), (20, [1.0, 0.0, 0.0]), (30, [0.0, 1.0, 0.0]), (40, [0.0, 0.0, 1.0])].into_iter().collect();
+        let nodes: HashMap<i64, V3> =
+            [(10, [0.0, 0.0, 0.0]), (20, [1.0, 0.0, 0.0]), (30, [0.0, 1.0, 0.0]), (40, [0.0, 0.0, 1.0])]
+                .into_iter()
+                .collect();
         let elems = vec![(ElemShape::Seg2, vec![10, 20]), (ElemShape::Tet4, vec![40, 10, 20, 30])];
         let mut w = vec![];
         let (m, ids) = build_mesh(&nodes, &elems, &mut w).unwrap();

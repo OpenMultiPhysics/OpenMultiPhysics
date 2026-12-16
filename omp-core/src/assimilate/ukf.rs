@@ -9,8 +9,8 @@
 //! `C = Σ Wᶜ ΔxΔyᵀ`, `K = C S⁻¹`, `x̄ = x̄⁻ + K(y − ŷ)`, `P = P⁻ − K S Kᵀ`.
 //! For a linear model the UKF equals the Kalman filter exactly.
 
-use super::{innovation, meas_cov, DMat, Filter, StateModel};
-use crate::rom::linalg::{cholesky, chol_solve_mat, sym_eig};
+use super::{DMat, Filter, StateModel, innovation, meas_cov};
+use crate::rom::linalg::{chol_solve_mat, cholesky, sym_eig};
 
 /// Sigma point scaling.
 #[derive(Clone, Copy, Debug, PartialEq)]

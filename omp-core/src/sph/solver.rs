@@ -26,13 +26,7 @@ pub enum SolverMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RheologyMode {
     Newtonian,
-    CarreauYasuda {
-        nu0: f64,
-        nu_inf: f64,
-        lambda: f64,
-        n: f64,
-        a: f64,
-    },
+    CarreauYasuda { nu0: f64, nu_inf: f64, lambda: f64, n: f64, a: f64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,11 +325,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -354,11 +344,7 @@ fn qrot3(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let t = cross3(qv, v);
     let t2 = [2.0 * t[0], 2.0 * t[1], 2.0 * t[2]];
     let c = cross3(qv, t2);
-    [
-        v[0] + q[0] * t2[0] + c[0],
-        v[1] + q[0] * t2[1] + c[1],
-        v[2] + q[0] * t2[2] + c[2],
-    ]
+    [v[0] + q[0] * t2[0] + c[0], v[1] + q[0] * t2[1] + c[1], v[2] + q[0] * t2[2] + c[2]]
 }
 
 /// Exact world-frame exponential map rotation `q(t + dt) = exp(0.5 * omega * dt) * q(t)`.
@@ -371,26 +357,16 @@ fn q_advance_world(q: [f64; 4], omega: [f64; 3], dt: f64) -> [f64; 4] {
     let w = w2.sqrt();
     let phi = w * dt;
     let half = 0.5 * phi;
-    let s_over_w = if phi < 1e-6 {
-        (0.5 - phi * phi / 48.0) * dt
-    } else {
-        half.sin() / w
-    };
+    let s_over_w = if phi < 1e-6 { (0.5 - phi * phi / 48.0) * dt } else { half.sin() / w };
     let q_inc = [half.cos(), omega[0] * s_over_w, omega[1] * s_over_w, omega[2] * s_over_w];
     let nq = qmul(q_inc, q);
-    let qn = (nq[0] * nq[0] + nq[1] * nq[1] + nq[2] * nq[2] + nq[3] * nq[3])
-        .sqrt()
-        .max(1e-12);
+    let qn = (nq[0] * nq[0] + nq[1] * nq[1] + nq[2] * nq[2] + nq[3] * nq[3]).sqrt().max(1e-12);
     [nq[0] / qn, nq[1] / qn, nq[2] / qn, nq[3] / qn]
 }
 
 pub fn ortho_basis(n_in: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let len = dot3(n_in, n_in).sqrt();
-    let d = if len > 1e-12 {
-        [n_in[0] / len, n_in[1] / len, n_in[2] / len]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
+    let d = if len > 1e-12 { [n_in[0] / len, n_in[1] / len, n_in[2] / len] } else { [1.0, 0.0, 0.0] };
     let up = if d[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
     let u = cross3(up, d);
     let ul = dot3(u, u).sqrt().max(1e-12);
@@ -483,23 +459,11 @@ fn accumulate_ft(ft: &mut [([f64; 3], [f64; 3])], b_idx: usize, f_b: [f64; 3], x
 impl SphSolver {
     pub fn new(mut p: SphParams, kind: KernelKind) -> Self {
         p.dx = p.dx.max(1e-6);
-        p.h_ratio = if p.h_ratio.is_finite() && p.h_ratio > 0.0 {
-            p.h_ratio.clamp(1.05, 2.0)
-        } else {
-            1.3
-        };
-        p.dfsph_tol = if p.dfsph_tol.is_finite() && p.dfsph_tol > 0.0 {
-            p.dfsph_tol.clamp(1e-6, 1e-2)
-        } else {
-            1e-4
-        };
+        p.h_ratio = if p.h_ratio.is_finite() && p.h_ratio > 0.0 { p.h_ratio.clamp(1.05, 2.0) } else { 1.3 };
+        p.dfsph_tol = if p.dfsph_tol.is_finite() && p.dfsph_tol > 0.0 { p.dfsph_tol.clamp(1e-6, 1e-2) } else { 1e-4 };
         let h = p.h_ratio * p.dx;
         let kern = Kernel::new(kind, p.dim3, h);
-        let mass = if p.dim3 {
-            p.rho0 * p.dx * p.dx * p.dx
-        } else {
-            p.rho0 * p.dx * p.dx
-        };
+        let mass = if p.dim3 { p.rho0 * p.dx * p.dx * p.dx } else { p.rho0 * p.dx * p.dx };
         let c_lat = kern.lattice_self_factor(p.dx);
         let grad_lat = kern.lattice_grad_factor(p.dx);
         let rho_ref = p.rho0 * c_lat;
@@ -509,11 +473,7 @@ impl SphSolver {
             max_span = max_span.max((p.bounds_max[a] - p.bounds_min[a]).abs());
         }
         let g_mag = dot3(p.gravity, p.gravity).sqrt();
-        let c0_eff = if p.c0 > 0.0 {
-            p.c0
-        } else {
-            (15.0 * (g_mag * max_span.max(p.dx)).sqrt()).clamp(10.0, 1500.0)
-        };
+        let c0_eff = if p.c0 > 0.0 { p.c0 } else { (15.0 * (g_mag * max_span.max(p.dx)).sqrt()).clamp(10.0, 1500.0) };
         let tait_b = p.rho0 * c0_eff * c0_eff / 7.0;
         let dx_min = p.dx;
 
@@ -645,13 +605,7 @@ impl SphSolver {
     }
 
     /// Push a fluid particle with explicit Lagrangian mass `m = rho0 * dx_local^d` [kg] (3D) or [kg/m] (2D).
-    pub fn push_fluid_particle_with_mass(
-        &mut self,
-        mut pos: [f64; 3],
-        mut vel: [f64; 3],
-        temp: f64,
-        mass: f64,
-    ) {
+    pub fn push_fluid_particle_with_mass(&mut self, mut pos: [f64; 3], mut vel: [f64; 3], temp: f64, mass: f64) {
         if self.pos.len() >= self.p.max_particles {
             return;
         }
@@ -660,19 +614,12 @@ impl SphSolver {
             vel[2] = 0.0;
         }
         let m_safe = mass.max(1e-18);
-        let dx_i = if self.p.dim3 {
-            (m_safe / self.p.rho0.max(1e-9)).cbrt()
-        } else {
-            (m_safe / self.p.rho0.max(1e-9)).sqrt()
-        };
+        let dx_i =
+            if self.p.dim3 { (m_safe / self.p.rho0.max(1e-9)).cbrt() } else { (m_safe / self.p.rho0.max(1e-9)).sqrt() };
         if dx_i.is_finite() && dx_i > 1e-6 {
             self.dx_min = self.dx_min.min(dx_i);
         }
-        let rho_init = if self.p.solver == SolverMode::DeltaWcsph {
-            self.p.rho0
-        } else {
-            self.rho_ref
-        };
+        let rho_init = if self.p.solver == SolverMode::DeltaWcsph { self.p.rho0 } else { self.rho_ref };
         self.pos.push(pos);
         self.vel.push(vel);
         self.p_mass.push(m_safe);
@@ -748,9 +695,7 @@ impl SphSolver {
             for jb in self.n_static_b..self.b_vel.len() {
                 u_max = u_max.max(dot3(self.b_vel[jb], self.b_vel[jb]).sqrt());
             }
-            self.c0_eff = (15.0 * (g_mag * max_span.max(self.p.dx)).sqrt())
-                .max(10.0 * u_max)
-                .clamp(10.0, 1500.0);
+            self.c0_eff = (15.0 * (g_mag * max_span.max(self.p.dx)).sqrt()).max(10.0 * u_max).clamp(10.0, 1500.0);
             self.tait_b = self.p.rho0 * self.c0_eff * self.c0_eff / 7.0;
         }
 
@@ -873,7 +818,14 @@ impl SphSolver {
         self.fluid_grid_dirty = true;
     }
 
-    pub fn update_body_kinematics(&mut self, body_idx: usize, pos: [f64; 3], quat: [f64; 4], vel: [f64; 3], omega: [f64; 3]) {
+    pub fn update_body_kinematics(
+        &mut self,
+        body_idx: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        vel: [f64; 3],
+        omega: [f64; 3],
+    ) {
         if let Some(b) = self.bodies.get_mut(body_idx) {
             b.pos = pos;
             b.quat = quat;
@@ -940,11 +892,7 @@ impl SphSolver {
 
     #[inline]
     fn par_nbr_fluid(&self, nf: usize) -> bool {
-        if self.p.dim3 {
-            nf >= PAR_MIN_3D
-        } else {
-            nf >= PAR_MIN_2D || (nf >= 256 && self.fnbr_j.len() >= 8192)
-        }
+        if self.p.dim3 { nf >= PAR_MIN_3D } else { nf >= PAR_MIN_2D || (nf >= 256 && self.fnbr_j.len() >= 8192) }
     }
 
     #[inline]
@@ -1219,11 +1167,8 @@ impl SphSolver {
                 b_dsts.push((bj, bmx, bmy, bmz, bw, bv));
             }
             let chunks_ref = &self.csr_chunks[..actual_chunks];
-            f_dsts
-                .into_par_iter()
-                .zip(b_dsts.into_par_iter())
-                .zip(chunks_ref.par_iter())
-                .for_each(|(((aj, amx, amy, amz, aw, av), (bj, bmx, bmy, bmz, bw, bv)), c)| {
+            f_dsts.into_par_iter().zip(b_dsts.into_par_iter()).zip(chunks_ref.par_iter()).for_each(
+                |(((aj, amx, amy, amz, aw, av), (bj, bmx, bmy, bmz, bw, bv)), c)| {
                     aj.copy_from_slice(&c.f_j);
                     amx.copy_from_slice(&c.f_mgw_x);
                     amy.copy_from_slice(&c.f_mgw_y);
@@ -1236,7 +1181,8 @@ impl SphSolver {
                     bmz.copy_from_slice(&c.b_pgw_z);
                     bw.copy_from_slice(&c.b_w);
                     bv.copy_from_slice(&c.b_m_visc);
-                });
+                },
+            );
         }
         self.neighbors_dirty = false;
     }
@@ -1343,27 +1289,24 @@ impl SphSolver {
                 let b_wet_map = &self.b_wet_map;
                 let p_mass = &self.p_mass;
                 let rho = &self.rho;
-                self.adami_bins[..actual_chunks]
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(ci, bins)| {
-                        let i0 = ci * chunk_sz;
-                        let i1 = (i0 + chunk_sz).min(nf);
-                        for i in i0..i1 {
-                            let s = bnbr_off[i] as usize;
-                            let e = bnbr_off[i + 1] as usize;
-                            if s == e {
-                                continue;
-                            }
-                            let vol_i = p_mass[i] / rho[i];
-                            for slot in s..e {
-                                let jb = bnbr_jb[slot] as usize;
-                                let k = b_wet_map[jb] as usize;
-                                let vw = vol_i * (bnbr_w[slot] as f64);
-                                bins[k / wets_per_part].push((k as u32, i as u32, vw));
-                            }
+                self.adami_bins[..actual_chunks].par_iter_mut().enumerate().for_each(|(ci, bins)| {
+                    let i0 = ci * chunk_sz;
+                    let i1 = (i0 + chunk_sz).min(nf);
+                    for i in i0..i1 {
+                        let s = bnbr_off[i] as usize;
+                        let e = bnbr_off[i + 1] as usize;
+                        if s == e {
+                            continue;
                         }
-                    });
+                        let vol_i = p_mass[i] / rho[i];
+                        for slot in s..e {
+                            let jb = bnbr_jb[slot] as usize;
+                            let k = b_wet_map[jb] as usize;
+                            let vw = vol_i * (bnbr_w[slot] as f64);
+                            bins[k / wets_per_part].push((k as u32, i as u32, vw));
+                        }
+                    }
+                });
             }
 
             // Stage 2: parallel deterministic scatter (chunk order 0..actual_chunks) + fused row normalization
@@ -1444,11 +1387,8 @@ impl SphSolver {
         // Reference kernel-scale mass m_kern = rho0 * (h / 1.3)^d guarantees spectral stability
         // (omega * rho(D^-1 A) < 2) for both locally refined regions and h_ratio > 1.3.
         let dx_kern_ref = h / 1.3;
-        let m_kern = if self.p.dim3 {
-            rho0 * dx_kern_ref * dx_kern_ref * dx_kern_ref
-        } else {
-            rho0 * dx_kern_ref * dx_kern_ref
-        };
+        let m_kern =
+            if self.p.dim3 { rho0 * dx_kern_ref * dx_kern_ref * dx_kern_ref } else { rho0 * dx_kern_ref * dx_kern_ref };
         let b_psi = &self.b_psi;
         let fnbr_off = &self.fnbr_off;
         let fnbr_j = &self.fnbr_j;
@@ -1784,9 +1724,8 @@ impl SphSolver {
                     let mut out = [[0.0f64; 3]; 3];
                     for r in 0..3 {
                         for c in 0..3 {
-                            out[r][c] = l_raw[r][0] * inv_m[0][c]
-                                + l_raw[r][1] * inv_m[1][c]
-                                + l_raw[r][2] * inv_m[2][c];
+                            out[r][c] =
+                                l_raw[r][0] * inv_m[0][c] + l_raw[r][1] * inv_m[1][c] + l_raw[r][2] * inv_m[2][c];
                         }
                     }
                     out
@@ -2160,11 +2099,7 @@ impl SphSolver {
         let use_par = self.par_nbr_wet(n_wet);
         self.wet_bk_scratch.resize(n_wet, 0.0);
         let hyd_scale = (self.rho_ref / self.p.rho0) / self.grad_lat;
-        let g = [
-            self.p.gravity[0] * hyd_scale,
-            self.p.gravity[1] * hyd_scale,
-            self.p.gravity[2] * hyd_scale,
-        ];
+        let g = [self.p.gravity[0] * hyd_scale, self.p.gravity[1] * hyd_scale, self.p.gravity[2] * hyd_scale];
         let rho_tgt = self.rho_ref;
         let pos = &self.pos;
         let b_pos = &self.b_pos;
@@ -2232,7 +2167,7 @@ impl SphSolver {
         let nf = self.pos.len();
         let use_par = self.par_nbr_fluid(nf);
         self.dk_over_rho.resize(nf, 0.0);
-        if nf >= DFSPH_PAR_MIN && crate::run::thread_budget() > 1 {
+        if nf >= DFSPH_PAR_MIN && crate::exec::thread_budget() > 1 {
             let rho = &self.rho;
             self.dk_over_rho
                 .par_iter_mut()
@@ -2291,12 +2226,7 @@ impl SphSolver {
                 .enumerate()
                 .for_each(work);
         } else {
-            self.vel_x
-                .iter_mut()
-                .zip(self.vel_y.iter_mut())
-                .zip(self.vel_z.iter_mut())
-                .enumerate()
-                .for_each(work);
+            self.vel_x.iter_mut().zip(self.vel_y.iter_mut()).zip(self.vel_z.iter_mut()).enumerate().for_each(work);
         }
     }
 
@@ -2334,11 +2264,7 @@ impl SphSolver {
                     continue;
                 }
                 let c = mi * (ki_over_ri + b_kappa[jb] * inv_rho_ref);
-                let f_b = [
-                    c * (bnbr_pgw_x[slot] as f64),
-                    c * (bnbr_pgw_y[slot] as f64),
-                    c * (bnbr_pgw_z[slot] as f64),
-                ];
+                let f_b = [c * (bnbr_pgw_x[slot] as f64), c * (bnbr_pgw_y[slot] as f64), c * (bnbr_pgw_z[slot] as f64)];
                 accumulate_ft(loc, b_idx, f_b, b_pos[jb], bodies[b_idx].pos);
             }
         };
@@ -2353,16 +2279,13 @@ impl SphSolver {
                 buf.resize(nbodies, ([0.0; 3], [0.0; 3]));
                 buf.fill(([0.0; 3], [0.0; 3]));
             }
-            self.ft_chunks[..actual_chunks]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(c_idx, loc)| {
-                    let start = c_idx * chunk_sz;
-                    let end = (start + chunk_sz).min(nf);
-                    for i in start..end {
-                        accum_i(i, loc.as_mut_slice());
-                    }
-                });
+            self.ft_chunks[..actual_chunks].par_iter_mut().enumerate().for_each(|(c_idx, loc)| {
+                let start = c_idx * chunk_sz;
+                let end = (start + chunk_sz).min(nf);
+                for i in start..end {
+                    accum_i(i, loc.as_mut_slice());
+                }
+            });
             for loc in &self.ft_chunks[..actual_chunks] {
                 for k in 0..nbodies {
                     for c in 0..3 {
@@ -2710,8 +2633,7 @@ impl SphSolver {
 
     #[inline]
     fn emitter_hash_unit(layer: u64, ia: isize, ib: isize, salt: u64) -> f64 {
-        let mut x = layer
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        let mut x = layer.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (ia as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
             ^ (ib as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
             ^ salt;
@@ -2760,17 +2682,10 @@ impl SphSolver {
                 continue;
             }
 
-            let vel = [
-                em.speed * em.dir[0],
-                em.speed * em.dir[1],
-                if dim3 { em.speed * em.dir[2] } else { 0.0 },
-            ];
+            let vel = [em.speed * em.dir[0], em.speed * em.dir[1], if dim3 { em.speed * em.dir[2] } else { 0.0 }];
             let pack = em.packing;
 
-            while em.phase >= step_d
-                && em.emitted < em.max_particles
-                && self.pos.len() + to_spawn.len() < max_total
-            {
+            while em.phase >= step_d && em.emitted < em.max_particles && self.pos.len() + to_spawn.len() < max_total {
                 em.phase -= step_d;
                 let offset = em.phase + 0.5 * step_d;
                 let base = [
@@ -2873,11 +2788,7 @@ impl SphSolver {
                             }
                         }
                         if !slots.is_empty() {
-                            let a_nozzle = if dim3 {
-                                std::f64::consts::PI * radius * radius
-                            } else {
-                                2.0 * radius
-                            };
+                            let a_nozzle = if dim3 { std::f64::consts::PI * radius * radius } else { 2.0 * radius };
                             let mass_e = rho0 * a_nozzle * step_d / (slots.len() as f64);
                             for p in slots {
                                 if em.emitted >= em.max_particles || self.pos.len() + to_spawn.len() >= max_total {
@@ -2956,11 +2867,7 @@ impl SphSolver {
         let l_scale = (self.p.h_ratio * dx_cfl).min(h);
         let dt_cfl = self.p.cfl * dx_cfl / vmax.max(0.5);
         let dt_acc = 0.25 * (l_scale / amax).sqrt();
-        let dt_visc = if numax > 1e-12 {
-            (0.125 * l_scale * l_scale / numax) * min_rho_ratio
-        } else {
-            1.0
-        };
+        let dt_visc = if numax > 1e-12 { (0.125 * l_scale * l_scale / numax) * min_rho_ratio } else { 1.0 };
         let dt_st = if self.p.surface_tension > 0.0 {
             0.25 * (self.p.rho0 * l_scale * l_scale * l_scale / (2.8 * self.p.surface_tension)).sqrt()
         } else {
@@ -2969,11 +2876,7 @@ impl SphSolver {
         let dt_th = if self.p.thermal && self.p.k_th > 0.0 {
             let max_hw = self.bodies.iter().map(|b| b.h_wall).fold(1.0, f64::max);
             let alpha_th = (self.p.k_th * max_hw) / (self.p.rho0 * self.p.cp.max(1e-6));
-            if alpha_th > 1e-12 {
-                (0.18 * l_scale * l_scale / alpha_th) * (min_rho_th * min_rho_th)
-            } else {
-                1.0
-            }
+            if alpha_th > 1e-12 { (0.18 * l_scale * l_scale / alpha_th) * (min_rho_th * min_rho_th) } else { 1.0 }
         } else {
             1.0
         };
@@ -3168,16 +3071,10 @@ impl SphSolver {
         self.max_speed = vmax2.sqrt();
 
         for (k, b) in self.bodies.iter_mut().enumerate() {
-            b.force_avg = [
-                self.sum_ft_buf[k].0[0] * inv_t,
-                self.sum_ft_buf[k].0[1] * inv_t,
-                self.sum_ft_buf[k].0[2] * inv_t,
-            ];
-            b.torque_avg = [
-                self.sum_ft_buf[k].1[0] * inv_t,
-                self.sum_ft_buf[k].1[1] * inv_t,
-                self.sum_ft_buf[k].1[2] * inv_t,
-            ];
+            b.force_avg =
+                [self.sum_ft_buf[k].0[0] * inv_t, self.sum_ft_buf[k].0[1] * inv_t, self.sum_ft_buf[k].0[2] * inv_t];
+            b.torque_avg =
+                [self.sum_ft_buf[k].1[0] * inv_t, self.sum_ft_buf[k].1[1] * inv_t, self.sum_ft_buf[k].1[2] * inv_t];
             b.heat_to_fluid_avg = self.sum_heat_buf[k] * inv_t;
             b.wall_conductance_avg = self.sum_g_wall_buf[k] * inv_t;
             b.contact_count = self.contact_counts[k];
@@ -3295,11 +3192,7 @@ impl SphSolver {
 
         let use_par = self.p.dim3 && nf >= PAR_MIN_3D || nf >= PAR_MIN_2D || (nf >= 256 && self.fnbr_j.len() >= 8192);
         let (sum_e, max_e) = if use_par {
-            self.drho_buf
-                .par_iter_mut()
-                .enumerate()
-                .map(work)
-                .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1.max(b.1)))
+            self.drho_buf.par_iter_mut().enumerate().map(work).reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1.max(b.1)))
         } else {
             let mut se = 0.0;
             let mut me = 0.0f64;
@@ -3361,19 +3254,12 @@ impl SphSolver {
         let rho_tgt = self.rho_ref;
         let inv_rho_ref = 1.0 / self.rho_ref;
         let hyd_scale = (self.rho_ref / self.p.rho0) / self.grad_lat;
-        let gravity_hyd = [
-            self.p.gravity[0] * hyd_scale,
-            self.p.gravity[1] * hyd_scale,
-            self.p.gravity[2] * hyd_scale,
-        ];
+        let gravity_hyd = [self.p.gravity[0] * hyd_scale, self.p.gravity[1] * hyd_scale, self.p.gravity[2] * hyd_scale];
         let mut omega_rho = 0.50;
         let dfsph_tol = self.p.dfsph_tol.clamp(1e-6, 1e-2);
         let max_guard = (25.0 * dfsph_tol).max(2.5e-3);
-        let warm_scale_rho = if self.dt_prev_dfsph > 0.0 {
-            (self.dt_prev_dfsph / dt).clamp(0.25, 1.5) * 0.75
-        } else {
-            0.0
-        };
+        let warm_scale_rho =
+            if self.dt_prev_dfsph > 0.0 { (self.dt_prev_dfsph / dt).clamp(0.25, 1.5) * 0.75 } else { 0.0 };
 
         let mut kr = std::mem::take(&mut self.kappa_rho);
         kr.resize(nf, 0.0);
@@ -3413,14 +3299,8 @@ impl SphSolver {
                 min_sup: if self.p.dim3 { 16 } else { 8 },
                 max_iters: 120,
             };
-            if super::gpu::solve_dfsph_density_gpu(
-                &mut self.gpu_work,
-                &inp,
-                &mut self.vel,
-                &mut kr,
-                &mut self.b_kappa,
-            )
-            .is_ok()
+            if super::gpu::solve_dfsph_density_gpu(&mut self.gpu_work, &inp, &mut self.vel, &mut kr, &mut self.b_kappa)
+                .is_ok()
             {
                 for &jb_u32 in &self.wet_b_list {
                     let jb = jb_u32 as usize;
@@ -3576,11 +3456,7 @@ impl SphSolver {
         let mut kv = std::mem::take(&mut self.kappa_v);
         kv.resize(nf, 0.0);
 
-        let warm_scale_div = if self.dt_prev_div > 0.0 {
-            (self.dt_prev_div / dt).clamp(0.25, 1.5) * 0.75
-        } else {
-            0.0
-        };
+        let warm_scale_div = if self.dt_prev_div > 0.0 { (self.dt_prev_div / dt).clamp(0.25, 1.5) * 0.75 } else { 0.0 };
         let mut gpu_div_ok = false;
         if super::gpu::should_use_gpu(nf) {
             let inp = super::gpu::DfsphGpuInput {
@@ -3616,14 +3492,7 @@ impl SphSolver {
                 min_sup,
                 max_iters: 60,
             };
-            if super::gpu::solve_dfsph_divergence_gpu(
-                &mut self.gpu_work,
-                &inp,
-                &mut self.vel,
-                &mut kv,
-            )
-            .is_ok()
-            {
+            if super::gpu::solve_dfsph_divergence_gpu(&mut self.gpu_work, &inp, &mut self.vel, &mut kv).is_ok() {
                 gpu_div_ok = true;
             }
         }
@@ -3639,15 +3508,11 @@ impl SphSolver {
                 if nf >= DFSPH_PAR_MIN {
                     let fnbr_off = &self.fnbr_off;
                     let bnbr_off = &self.bnbr_off;
-                    self.dk_buf
-                        .par_iter_mut()
-                        .zip(kv.par_iter())
-                        .enumerate()
-                        .for_each(|(i, (dk, &k))| {
-                            let nn = (fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i]);
-                            let w = k * sc;
-                            *dk = if nn >= 2 && w.is_finite() && w > 0.0 { w } else { 0.0 };
-                        });
+                    self.dk_buf.par_iter_mut().zip(kv.par_iter()).enumerate().for_each(|(i, (dk, &k))| {
+                        let nn = (fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i]);
+                        let w = k * sc;
+                        *dk = if nn >= 2 && w.is_finite() && w > 0.0 { w } else { 0.0 };
+                    });
                 } else {
                     for i in 0..nf {
                         let nn = (self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i]);
@@ -3693,30 +3558,27 @@ impl SphSolver {
                     let rho = &self.rho;
                     let drho = &self.drho_buf;
                     let alpha = &self.alpha;
-                    self.dk_buf
-                        .par_iter_mut()
-                        .zip(kv.par_iter_mut())
-                        .enumerate()
-                        .for_each(|(i, (dk, k))| {
-                            let nn = ((fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i])) as usize;
-                            if nn >= min_sup && rho[i] >= 0.95 * rho_tgt {
-                                // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
-                                let d = omega_v * drho[i] / dt * alpha[i];
-                                *dk = d;
-                                *k += d;
-                            } else if nn >= 2 && (drho[i] > 0.0 || *k > 0.0) {
-                                // Unilateral compression-only constraint on near-surface layers (>= 2 neighbors)
-                                let d_raw = omega_v * drho[i] / dt * alpha[i];
-                                let k_new = (*k + d_raw).max(0.0);
-                                *dk = k_new - *k;
-                                *k = k_new;
-                            } else {
-                                *dk = 0.0;
-                            }
-                        });
+                    self.dk_buf.par_iter_mut().zip(kv.par_iter_mut()).enumerate().for_each(|(i, (dk, k))| {
+                        let nn = ((fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i])) as usize;
+                        if nn >= min_sup && rho[i] >= 0.95 * rho_tgt {
+                            // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
+                            let d = omega_v * drho[i] / dt * alpha[i];
+                            *dk = d;
+                            *k += d;
+                        } else if nn >= 2 && (drho[i] > 0.0 || *k > 0.0) {
+                            // Unilateral compression-only constraint on near-surface layers (>= 2 neighbors)
+                            let d_raw = omega_v * drho[i] / dt * alpha[i];
+                            let k_new = (*k + d_raw).max(0.0);
+                            *dk = k_new - *k;
+                            *k = k_new;
+                        } else {
+                            *dk = 0.0;
+                        }
+                    });
                 } else {
                     for i in 0..nf {
-                        let nn = ((self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i])) as usize;
+                        let nn = ((self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i]))
+                            as usize;
                         if nn >= min_sup && self.rho[i] >= 0.95 * rho_tgt {
                             // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
                             let d = omega_v * self.drho_buf[i] / dt * self.alpha[i];
@@ -4102,7 +3964,8 @@ impl SphSolver {
                 [ax, ay, az]
             };
 
-            let use_par = self.p.dim3 && nf >= PAR_MIN_3D || nf >= PAR_MIN_2D || (nf >= 256 && self.fnbr_j.len() >= 8192);
+            let use_par =
+                self.p.dim3 && nf >= PAR_MIN_3D || nf >= PAR_MIN_2D || (nf >= 256 && self.fnbr_j.len() >= 8192);
             if nbodies == 0 {
                 if use_par {
                     self.acc_np.par_iter_mut().enumerate().for_each(|(i, a)| *a = calc_i(i, None));
@@ -4208,11 +4071,7 @@ impl SphSolver {
                         [0.0; 3]
                     }
                 } else if let Some(inv_m) = invert_2x2_spd(m_cor[0][0], m_cor[0][1], m_cor[1][1]) {
-                    [
-                        inv_m[0][0] * gr[0] + inv_m[0][1] * gr[1],
-                        inv_m[1][0] * gr[0] + inv_m[1][1] * gr[1],
-                        0.0,
-                    ]
+                    [inv_m[0][0] * gr[0] + inv_m[0][1] * gr[1], inv_m[1][0] * gr[0] + inv_m[1][1] * gr[1], 0.0]
                 } else {
                     [0.0; 3]
                 };
@@ -4299,19 +4158,11 @@ impl SphSolver {
     /// Shepard-normalized SPH interpolation at `q` with an adjustable kernel smoothing scale `radius_scale * h`
     /// (clamped to `[0.5, 3.0]`). Values `< 1` sharpen local peaks; values `> 1` smooth noisy splashes.
     pub fn sample_probe_scaled(&self, q: [f64; 3], radius_scale: f64) -> ProbeSample {
-        let mut s = ProbeSample {
-            pos: q,
-            temp: self.p.t0,
-            ..Default::default()
-        };
+        let mut s = ProbeSample { pos: q, temp: self.p.t0, ..Default::default() };
         if self.pos.is_empty() {
             return s;
         }
-        let scale = if radius_scale.is_finite() {
-            radius_scale.clamp(0.5, 3.0)
-        } else {
-            1.0
-        };
+        let scale = if radius_scale.is_finite() { radius_scale.clamp(0.5, 3.0) } else { 1.0 };
         let q = if self.p.dim3 { q } else { [q[0], q[1], 0.0] };
         let mut w_tot = 0.0;
         let mut vw_sum = 0.0;
@@ -4366,16 +4217,10 @@ impl SphSolver {
     }
 
     pub fn kinetic_energy(&self) -> f64 {
-        0.5 * self
-            .p_mass
-            .iter()
-            .zip(self.vel.iter())
-            .map(|(&m, v)| m * dot3(*v, *v))
-            .sum::<f64>()
+        0.5 * self.p_mass.iter().zip(self.vel.iter()).map(|(&m, v)| m * dot3(*v, *v)).sum::<f64>()
     }
 
     /// Splat fluid & solid fields onto a regular 2D slice (`w x h`) using Shepard-normalized SPH kernels.
-    #[allow(clippy::too_many_arguments)]
     pub fn splat_plane(
         &self,
         w: usize,
@@ -4409,17 +4254,7 @@ impl SphSolver {
         }
 
         let mut cache = self.splat_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let SplatCache {
-            plane_key,
-            plane_static_solid,
-            w_acc,
-            c0_acc,
-            c1_acc,
-            c2_acc,
-            p_acc,
-            t_acc,
-            ..
-        } = &mut *cache;
+        let SplatCache { plane_key, plane_static_solid, w_acc, c0_acc, c1_acc, c2_acc, p_acc, t_acc, .. } = &mut *cache;
 
         w_acc.resize(len, 0.0);
         w_acc.fill(0.0);
@@ -4444,11 +4279,7 @@ impl SphSolver {
         let slice_half_thick = if self.p.dim3 { r_splat } else { 1.0 };
         let dim3 = self.p.dim3;
 
-        let n_bands = if len >= PAR_MIN {
-            rayon::current_num_threads().max(1).min(h.max(1))
-        } else {
-            1
-        };
+        let n_bands = if len >= PAR_MIN { rayon::current_num_threads().max(1).min(h.max(1)) } else { 1 };
         let band_h = (h + n_bands - 1) / n_bands.max(1);
         let actual_bands = (h + band_h - 1) / band_h.max(1);
 
@@ -4712,7 +4543,6 @@ impl SphSolver {
     }
 
     /// Splat 3D fluid & solid fields onto a uniform voxel grid `n = [nx, ny, nz]`.
-    #[allow(clippy::too_many_arguments)]
     pub fn splat_volume(
         &self,
         n: [usize; 3],
@@ -4750,17 +4580,7 @@ impl SphSolver {
         let r_sup2 = skern.r_sup2;
 
         let mut cache = self.splat_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let SplatCache {
-            vol_key,
-            vol_static_solid,
-            w_acc,
-            c0_acc,
-            c1_acc,
-            c2_acc,
-            p_acc,
-            t_acc,
-            ..
-        } = &mut *cache;
+        let SplatCache { vol_key, vol_static_solid, w_acc, c0_acc, c1_acc, c2_acc, p_acc, t_acc, .. } = &mut *cache;
 
         w_acc.resize(len, 0.0);
         w_acc.fill(0.0);
@@ -4778,11 +4598,7 @@ impl SphSolver {
         }
 
         let nxy = n[0] * n[1];
-        let n_slabs = if len >= PAR_MIN {
-            rayon::current_num_threads().max(1).min(n[2].max(1))
-        } else {
-            1
-        };
+        let n_slabs = if len >= PAR_MIN { rayon::current_num_threads().max(1).min(n[2].max(1)) } else { 1 };
         let slab_z = (n[2] + n_slabs - 1) / n_slabs.max(1);
         let actual_slabs = (n[2] + slab_z - 1) / slab_z.max(1);
 
@@ -5149,10 +4965,7 @@ mod tests {
 
         let weight = m0 * 9.81;
         let fy_floor = -s.bodies[0].force_avg[1];
-        assert!(
-            (fy_floor - weight).abs() / weight < 0.08,
-            "floor reaction {fy_floor} vs weight {weight}"
-        );
+        assert!((fy_floor - weight).abs() / weight < 0.08, "floor reaction {fy_floor} vs weight {weight}");
         let mid_p: Vec<f64> = s
             .pos
             .iter()
@@ -5162,10 +4975,7 @@ mod tests {
             .collect();
         let p_mid_avg = mid_p.iter().sum::<f64>() / mid_p.len() as f64;
         let p_mid_exact = 1000.0 * 9.81 * 0.30;
-        assert!(
-            (p_mid_avg - p_mid_exact).abs() / p_mid_exact < 0.08,
-            "mid pressure {p_mid_avg} vs {p_mid_exact}"
-        );
+        assert!((p_mid_avg - p_mid_exact).abs() / p_mid_exact < 0.08, "mid pressure {p_mid_avg} vs {p_mid_exact}");
     }
 
     #[test]
@@ -5207,10 +5017,7 @@ mod tests {
         let v_disc = nc as f64 * dx * dx;
         let f_arch = 1000.0 * v_disc * 9.81;
         let f_meas = s.bodies[0].force_avg[1];
-        assert!(
-            (f_meas - f_arch).abs() / f_arch < 0.08,
-            "Archimedes force {f_meas} vs displaced weight {f_arch}"
-        );
+        assert!((f_meas - f_arch).abs() / f_arch < 0.08, "Archimedes force {f_meas} vs displaced weight {f_arch}");
     }
 
     #[test]
@@ -5316,13 +5123,7 @@ mod tests {
         let dx = 0.02;
         let mut p = base_params(dx, 0.2, 0.2);
         p.gravity = [0.0; 3];
-        p.rheology = RheologyMode::CarreauYasuda {
-            nu0: 1.0e-2,
-            nu_inf: 1.0e-4,
-            lambda: 0.5,
-            n: 0.5,
-            a: 2.0,
-        };
+        p.rheology = RheologyMode::CarreauYasuda { nu0: 1.0e-2, nu_inf: 1.0e-4, lambda: 0.5, n: 0.5, a: 2.0 };
         let mut s = SphSolver::new(p, KernelKind::WendlandC2);
         let gamma = 10.0;
         for ix in 0..8 {

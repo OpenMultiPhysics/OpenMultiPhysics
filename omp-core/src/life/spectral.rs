@@ -108,11 +108,7 @@ pub struct Psd {
 
 /// Largest power of two not above `n` (at least 1).
 fn prev_pow2(n: usize) -> usize {
-    if n < 2 {
-        1
-    } else {
-        1usize << (usize::BITS - 1 - n.leading_zeros())
-    }
+    if n < 2 { 1 } else { 1usize << (usize::BITS - 1 - n.leading_zeros()) }
 }
 
 /// Welch estimate (Hann window, 50 % overlap, segment mean removed) of the uniformly sampled signal
@@ -201,7 +197,11 @@ impl Moments {
         self.m0.sqrt()
     }
     fn valid(&self) -> bool {
-        self.m0 > 0.0 && self.m1 > 0.0 && self.m2 > 0.0 && self.m4 > 0.0 && [self.m0, self.m1, self.m2, self.m4].iter().all(|v| v.is_finite())
+        self.m0 > 0.0
+            && self.m1 > 0.0
+            && self.m2 > 0.0
+            && self.m4 > 0.0
+            && [self.m0, self.m1, self.m2, self.m4].iter().all(|v| v.is_finite())
     }
 }
 
@@ -240,13 +240,16 @@ pub fn dirlik_coef(m: &Moments) -> Option<DirlikCoef> {
 /// Dirlik probability density of the normalized range $Z = S / (2\sqrt{m_0})$ times $2\sqrt{m_0}$
 /// (a density in Z).
 pub fn dirlik_pdf_z(c: &DirlikCoef, z: f64) -> f64 {
-    c.d1 / c.q * (-z / c.q).exp() + c.d2 * z / (c.r * c.r) * (-z * z / (2.0 * c.r * c.r)).exp() + c.d3 * z * (-z * z / 2.0).exp()
+    c.d1 / c.q * (-z / c.q).exp()
+        + c.d2 * z / (c.r * c.r) * (-z * z / (2.0 * c.r * c.r)).exp()
+        + c.d3 * z * (-z * z / 2.0).exp()
 }
 
 /// $E[S^k]$ of the Dirlik range density.
 pub fn dirlik_range_moment(m: &Moments, c: &DirlikCoef, k: f64) -> f64 {
     (2.0 * m.sigma()).powf(k)
-        * (c.d1 * c.q.powf(k) * gamma(1.0 + k) + 2f64.sqrt().powf(k) * gamma(1.0 + 0.5 * k) * (c.d2 * c.r.abs().powf(k) + c.d3))
+        * (c.d1 * c.q.powf(k) * gamma(1.0 + k)
+            + 2f64.sqrt().powf(k) * gamma(1.0 + 0.5 * k) * (c.d2 * c.r.abs().powf(k) + c.d3))
 }
 
 /// $E[S^k]$ of Rayleigh-distributed ranges (narrow band).

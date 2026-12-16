@@ -76,7 +76,6 @@ pub fn williams(k1: f64, k2: f64, mu: f64, kappa: f64, r: f64, th: f64) -> ([f64
 
 /// J-integral and K_I / K_II over the annular domain r_in ≤ r ≤ r_out around the tip (q linear in r
 /// between them, interpolated with the element shape functions).
-#[allow(clippy::too_many_arguments)]
 pub fn domain_integrals(
     solid: &Solid2d,
     u: &[f64],

@@ -50,7 +50,9 @@ fn read_raw(path: &str) -> Result<RawSurface, String> {
     } else if lower.ends_with(".stl") {
         parse_stl_groups(&bytes)?
     } else {
-        return Err(format!("{path}: unsupported surface format (use .stl, .obj, or .step / .iges / .brep with OpenCASCADE)"));
+        return Err(format!(
+            "{path}: unsupported surface format (use .stl, .obj, or .step / .iges / .brep with OpenCASCADE)"
+        ));
     };
     Ok(RawSurface { verts: v, tris: t, cad_faces: None, groups: Some(g) })
 }
@@ -188,7 +190,8 @@ pub fn parse_obj_groups(text: &str) -> Result<(Vec<V3>, Vec<[u32; 3]>, Groups), 
                 cur = Some(group_index(&mut names, &name));
             }
             Some("f") => {
-                let idx: Vec<i64> = it.filter_map(|s| s.split('/').next().and_then(|x| x.parse::<i64>().ok())).collect();
+                let idx: Vec<i64> =
+                    it.filter_map(|s| s.split('/').next().and_then(|x| x.parse::<i64>().ok())).collect();
                 let n = v.len() as i64;
                 let idx: Vec<u32> = idx.iter().map(|&i| if i < 0 { (n + i) as u32 } else { (i - 1) as u32 }).collect();
                 for k in 1..idx.len().saturating_sub(1) {
@@ -232,7 +235,8 @@ pub fn parse_stl_groups(bytes: &[u8]) -> Result<(Vec<V3>, Vec<[u32; 3]>, Groups)
             (v.len() - 1) as u32
         })
     };
-    let is_ascii = bytes.starts_with(b"solid") && String::from_utf8_lossy(&bytes[..bytes.len().min(1000)]).contains("facet");
+    let is_ascii =
+        bytes.starts_with(b"solid") && String::from_utf8_lossy(&bytes[..bytes.len().min(1000)]).contains("facet");
     if is_ascii {
         let text = String::from_utf8_lossy(bytes);
         let mut cur: Vec<u32> = vec![];
@@ -285,7 +289,8 @@ pub fn parse_stl_groups(bytes: &[u8]) -> Result<(Vec<V3>, Vec<[u32; 3]>, Groups)
 /// Reads a CSV / text file of points (x, y, z per row).
 pub fn read_points(path: &str) -> Result<Vec<V3>, String> {
     let (_, rows) = crate::model::read_table(path)?;
-    let pts: Vec<V3> = rows.iter().filter(|r| r.len() >= 2).map(|r| [r[0], r[1], r.get(2).copied().unwrap_or(0.0)]).collect();
+    let pts: Vec<V3> =
+        rows.iter().filter(|r| r.len() >= 2).map(|r| [r[0], r[1], r.get(2).copied().unwrap_or(0.0)]).collect();
     if pts.len() < 2 {
         return Err(format!("{path}: need at least two points"));
     }
@@ -313,7 +318,8 @@ pub fn read_volume_mesh(path: &str) -> Result<Mesh, String> {
         if head.lines().take(6).any(|l| l.trim().eq_ignore_ascii_case("BINARY")) {
             return Err(format!("{path}: binary legacy VTK is not supported; export as ASCII .vtk or ASCII .vtu"));
         }
-        let text = String::from_utf8(bytes).map_err(|e| format!("{path}: invalid UTF-8 (binary VTK is not supported): {e}"))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("{path}: invalid UTF-8 (binary VTK is not supported): {e}"))?;
         parse_vtk(&text)?
     } else if lower.ends_with(".vtu") {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -337,16 +343,32 @@ pub fn read_volume_mesh(path: &str) -> Result<Mesh, String> {
     } else if super::deck::is_nastran(&lower) {
         super::nastran::read_mesh(path)?
     } else {
-        return Err(format!("{path}: unsupported volume mesh format (use Gmsh .msh, Abaqus .inp, Nastran .bdf/.nas/.dat, VTK .vtk/.vtu, or TetGen .node/.ele)"));
+        return Err(format!(
+            "{path}: unsupported volume mesh format (use Gmsh .msh, Abaqus .inp, Nastran .bdf/.nas/.dat, VTK .vtk/.vtu, or TetGen .node/.ele)"
+        ));
     };
     Ok(mesh)
 }
 
 fn finish(nodes: Vec<V3>, elems: Vec<(ElemShape, Vec<u32>)>) -> Result<Mesh, String> {
-    let best = [ElemShape::Hex20, ElemShape::Tet10, ElemShape::Hex8, ElemShape::Tet4, ElemShape::Quad8, ElemShape::Tri6, ElemShape::Quad4, ElemShape::Tri3, ElemShape::Seg3, ElemShape::Seg2]
-        .into_iter()
-        .max_by_key(|s| (s.dim() * 1000 + elems.iter().filter(|e| e.0 == *s).count().min(999)) * elems.iter().any(|e| e.0 == *s) as usize)
-        .unwrap();
+    let best = [
+        ElemShape::Hex20,
+        ElemShape::Tet10,
+        ElemShape::Hex8,
+        ElemShape::Tet4,
+        ElemShape::Quad8,
+        ElemShape::Tri6,
+        ElemShape::Quad4,
+        ElemShape::Tri3,
+        ElemShape::Seg3,
+        ElemShape::Seg2,
+    ]
+    .into_iter()
+    .max_by_key(|s| {
+        (s.dim() * 1000 + elems.iter().filter(|e| e.0 == *s).count().min(999))
+            * elems.iter().any(|e| e.0 == *s) as usize
+    })
+    .unwrap();
     let el: Vec<Vec<u32>> = elems.into_iter().filter(|e| e.0 == best).map(|e| e.1).collect();
     if el.is_empty() {
         return Err("no supported elements in the mesh file".into());
@@ -385,14 +407,21 @@ fn parse_gmsh(text: &str) -> Result<Mesh, String> {
     let reorder = |s: ElemShape, v: Vec<u32>| -> Vec<u32> {
         match s {
             ElemShape::Tet10 => vec![v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[9], v[8]],
-            ElemShape::Hex20 => vec![v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[11], v[13], v[9], v[16], v[18], v[19], v[17], v[10], v[12], v[14], v[15]],
+            ElemShape::Hex20 => vec![
+                v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[11], v[13], v[9], v[16], v[18], v[19], v[17],
+                v[10], v[12], v[14], v[15],
+            ],
             _ => v,
         }
     };
     while i < lines.len() {
         match lines[i].trim() {
             "$MeshFormat" => {
-                version = lines.get(i + 1).and_then(|l| l.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(2.2);
+                version = lines
+                    .get(i + 1)
+                    .and_then(|l| l.split_whitespace().next())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2.2);
                 i += 2;
             }
             "$Nodes" => {
@@ -413,7 +442,8 @@ fn parse_gmsh(text: &str) -> Result<Mesh, String> {
                         let n = b[3] as usize;
                         let tags: Vec<i64> = (0..n).map(|k| lines[j + 1 + k].trim().parse().unwrap_or(0)).collect();
                         for k in 0..n {
-                            let f: Vec<f64> = lines[j + 1 + n + k].split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                            let f: Vec<f64> =
+                                lines[j + 1 + n + k].split_whitespace().filter_map(|s| s.parse().ok()).collect();
                             id_map.insert(tags[k], nodes.len() as u32);
                             nodes.push([f[0], f[1], f[2]]);
                         }
@@ -443,7 +473,8 @@ fn parse_gmsh(text: &str) -> Result<Mesh, String> {
                         let s = shape_of(b[2]);
                         for k in 0..n {
                             if let Some(s) = s {
-                                let f: Vec<i64> = lines[j + 1 + k].split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                                let f: Vec<i64> =
+                                    lines[j + 1 + k].split_whitespace().filter_map(|x| x.parse().ok()).collect();
                                 let v: Vec<u32> = f[1..].iter().map(|t| *id_map.get(t).unwrap_or(&0)).collect();
                                 elems.push((s, reorder(s, v)));
                             }
@@ -477,7 +508,11 @@ fn parse_inp(text: &str) -> Result<Mesh, String> {
                 mode = 1;
             } else if up.starts_with("*ELEMENT") && !up.starts_with("*ELEMENT OUTPUT") {
                 mode = 2;
-                let ty = up.split("TYPE=").nth(1).map(|s| s.split(',').next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                let ty = up
+                    .split("TYPE=")
+                    .nth(1)
+                    .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+                    .unwrap_or_default();
                 shape = match ty.as_str() {
                     t if t.starts_with("C3D4") => Some(ElemShape::Tet4),
                     t if t.starts_with("C3D10") => Some(ElemShape::Tet10),
@@ -509,7 +544,8 @@ fn parse_inp(text: &str) -> Result<Mesh, String> {
                 if let Some(s) = shape {
                     pending.extend(f.iter().filter_map(|x| x.parse::<i64>().ok()));
                     if pending.len() > s.n_nodes() {
-                        let v: Vec<u32> = pending[1..=s.n_nodes()].iter().map(|t| *id_map.get(t).unwrap_or(&0)).collect();
+                        let v: Vec<u32> =
+                            pending[1..=s.n_nodes()].iter().map(|t| *id_map.get(t).unwrap_or(&0)).collect();
                         // Abaqus C3D10 edges: 01 12 20 03 13 23 (same as Chrono); C3D20: 01 12 23 30 45 56 67 74 04 15 26 37 (same)
                         elems.push((s, v));
                         pending.clear();
@@ -668,7 +704,12 @@ pub fn parse_vtk(text: &str) -> Result<Mesh, String> {
                 }
                 for (ci, w) in offsets.windows(2).enumerate() {
                     if w[0] > w[1] || w[1] > conn.len() {
-                        return Err(format!("VTK: invalid OFFSETS range {}..{} at cell {ci} (connectivity len {})", w[0], w[1], conn.len()));
+                        return Err(format!(
+                            "VTK: invalid OFFSETS range {}..{} at cell {ci} (connectivity len {})",
+                            w[0],
+                            w[1],
+                            conn.len()
+                        ));
                     }
                     raw_cells.push(conn[w[0]..w[1]].to_vec());
                 }
@@ -709,7 +750,11 @@ pub fn parse_vtk(text: &str) -> Result<Mesh, String> {
         return Err("VTK: missing CELLS or CELL_TYPES section".into());
     }
     if raw_cells.len() != cell_types.len() {
-        return Err(format!("VTK: CELLS count ({}) does not match CELL_TYPES count ({})", raw_cells.len(), cell_types.len()));
+        return Err(format!(
+            "VTK: CELLS count ({}) does not match CELL_TYPES count ({})",
+            raw_cells.len(),
+            cell_types.len()
+        ));
     }
 
     let mut elems: Vec<(ElemShape, Vec<u32>)> = Vec::with_capacity(raw_cells.len());
@@ -753,7 +798,12 @@ fn parse_xml_attrs(s: &str) -> Vec<(String, String)> {
             i += 1;
         }
         let k_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' && bytes[i] != b'>' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
             i += 1;
         }
         if i == k_start {
@@ -937,7 +987,9 @@ pub fn parse_vtu(text: &str) -> Result<Mesh, String> {
             let coords: Vec<f64> = pts_text
                 .split_whitespace()
                 .enumerate()
-                .map(|(k, s)| s.parse::<f64>().map_err(|_| format!("VTU: invalid Points coordinate '{s}' at index {k}")))
+                .map(|(k, s)| {
+                    s.parse::<f64>().map_err(|_| format!("VTU: invalid Points coordinate '{s}' at index {k}"))
+                })
                 .collect::<Result<_, _>>()?;
             if coords.len() % 3 != 0 {
                 return Err(format!("VTU: Points coordinate count ({}) is not a multiple of 3", coords.len()));
@@ -968,7 +1020,9 @@ pub fn parse_vtu(text: &str) -> Result<Mesh, String> {
                     if let Some(fmt) = xml_attr_ci(&arr_attrs, "format")
                         && !fmt.eq_ignore_ascii_case("ascii")
                     {
-                        return Err(format!("VTU: unsupported Cells '{name}' format '{fmt}' (only ASCII is supported)"));
+                        return Err(format!(
+                            "VTU: unsupported Cells '{name}' format '{fmt}' (only ASCII is supported)"
+                        ));
                     }
                     Ok(())
                 };
@@ -977,7 +1031,9 @@ pub fn parse_vtu(text: &str) -> Result<Mesh, String> {
                     let v: Vec<u32> = arr_text
                         .split_whitespace()
                         .enumerate()
-                        .map(|(k, s)| s.parse::<u32>().map_err(|_| format!("VTU: invalid connectivity '{s}' at index {k}")))
+                        .map(|(k, s)| {
+                            s.parse::<u32>().map_err(|_| format!("VTU: invalid connectivity '{s}' at index {k}"))
+                        })
                         .collect::<Result<_, _>>()?;
                     connectivity = Some(v);
                 } else if name.eq_ignore_ascii_case("offsets") {
@@ -993,7 +1049,9 @@ pub fn parse_vtu(text: &str) -> Result<Mesh, String> {
                     let v: Vec<u32> = arr_text
                         .split_whitespace()
                         .enumerate()
-                        .map(|(k, s)| s.parse::<u32>().map_err(|_| format!("VTU: invalid cell type '{s}' at index {k}")))
+                        .map(|(k, s)| {
+                            s.parse::<u32>().map_err(|_| format!("VTU: invalid cell type '{s}' at index {k}"))
+                        })
                         .collect::<Result<_, _>>()?;
                     types = Some(v);
                 }
@@ -1014,16 +1072,25 @@ pub fn parse_vtu(text: &str) -> Result<Mesh, String> {
             let mut prev = 0usize;
             for (ci, (&end, &ty)) in offsets.iter().zip(&types).enumerate() {
                 if end < prev || end > connectivity.len() {
-                    return Err(format!("VTU: invalid offset {end} at cell {ci} (prev={prev}, connectivity len={})", connectivity.len()));
+                    return Err(format!(
+                        "VTU: invalid offset {end} at cell {ci} (prev={prev}, connectivity len={})",
+                        connectivity.len()
+                    ));
                 }
                 let slice = &connectivity[prev..end];
                 prev = end;
                 let Some(shape) = vtk_shape(ty) else { continue };
                 if slice.len() != shape.n_nodes() {
-                    return Err(format!("VTU: cell {ci} (type {ty}) has {} nodes, expected {}", slice.len(), shape.n_nodes()));
+                    return Err(format!(
+                        "VTU: cell {ci} (type {ty}) has {} nodes, expected {}",
+                        slice.len(),
+                        shape.n_nodes()
+                    ));
                 }
                 if let Some(&bad) = slice.iter().find(|&&idx| (idx as usize) >= piece_n_pts) {
-                    return Err(format!("VTU: cell {ci} references out-of-range point {bad} (piece n_points = {piece_n_pts})"));
+                    return Err(format!(
+                        "VTU: cell {ci} references out-of-range point {bad} (piece n_points = {piece_n_pts})"
+                    ));
                 }
                 elems.push((shape, slice.iter().map(|&idx| idx + node_base).collect()));
             }
@@ -1218,7 +1285,16 @@ CELL_TYPES 1
 
         // Hex20 (type 25)
         let mut pts = String::new();
-        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
         for p in corners {
             pts.push_str(&format!("{} {} {}\n", p[0], p[1], p[2]));
         }

@@ -32,7 +32,10 @@ fn mkl_rt_dll() -> Option<String> {
         return None;
     }
     let root = PathBuf::from(env::var("MKLROOT").ok()?);
-    let lib = [root.join("lib/intel64"), root.join("lib"), root.join("lib/x64")].into_iter().map(|d| d.join("mkl_rt.lib")).find(|f| f.exists())?;
+    let lib = [root.join("lib/intel64"), root.join("lib"), root.join("lib/x64")]
+        .into_iter()
+        .map(|d| d.join("mkl_rt.lib"))
+        .find(|f| f.exists())?;
     // the import library holds the DLL name as an ASCII string
     if let Ok(bytes) = std::fs::read(&lib) {
         let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
@@ -40,7 +43,8 @@ fn mkl_rt_dll() -> Option<String> {
         while let Some(p) = lower[i..].windows(6).position(|w| w == b"mkl_rt") {
             let start = i + p;
             let mut end = start;
-            while end < lower.len() && (lower[end].is_ascii_alphanumeric() || matches!(lower[end], b'.' | b'_' | b'-')) {
+            while end < lower.len() && (lower[end].is_ascii_alphanumeric() || matches!(lower[end], b'.' | b'_' | b'-'))
+            {
                 end += 1;
             }
             let name = String::from_utf8_lossy(&lower[start..end]).to_string();
@@ -62,8 +66,6 @@ fn mkl_rt_dll() -> Option<String> {
     }
     panic!("MKL import library {} found, but the name of its DLL (mkl_rt*.dll) could not be determined", lib.display());
 }
-
-
 
 fn find_config(dir: &Path) -> Option<PathBuf> {
     ["cmake", "lib/cmake/Chrono", "lib/cmake/chrono", "share/chrono/cmake"]
@@ -98,6 +100,33 @@ fn lockfile_version(root: &Path, pkg: &str) -> Option<String> {
             in_pkg = true;
         } else if in_pkg && let Some(rest) = line.strip_prefix("version = \"") {
             return rest.strip_suffix('"').filter(|v| !v.is_empty()).map(str::to_string);
+        }
+    }
+    None
+}
+
+/// `[package].version` from a workspace crate manifest relative to the repository root.
+fn crate_pkg_version(root: &Path, rel_manifest: &str) -> Option<String> {
+    let path = root.join(rel_manifest);
+    println!("cargo:rerun-if-changed=../{rel_manifest}");
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.to_string();
+            continue;
+        }
+        if section == "[package]"
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "version"
+        {
+            let q = v.split('"').nth(1)?;
+            let ver = q.trim();
+            return (!ver.is_empty()).then(|| ver.to_string());
         }
     }
     None
@@ -199,7 +228,9 @@ fn chrono_ref(root: &Path) -> Option<String> {
 /// crate version is used. Keep in sync with the version lines of `scripts/package.sh`.
 fn omp_version(manifest: &Path, watch_git: bool) -> String {
     println!("cargo:rerun-if-env-changed=OMP_VERSION");
-    if let Some(v) = env::var("OMP_VERSION").ok().map(|v| v.trim().trim_start_matches('v').to_string()).filter(|v| !v.is_empty()) {
+    if let Some(v) =
+        env::var("OMP_VERSION").ok().map(|v| v.trim().trim_start_matches('v').to_string()).filter(|v| !v.is_empty())
+    {
         return v;
     }
     let git = |args: &[&str]| -> Option<String> {
@@ -219,9 +250,12 @@ fn omp_version(manifest: &Path, watch_git: bool) -> String {
         }
     }
     let tags_at_head = |pattern: &str| -> Vec<String> {
-        git(&["tag", "--points-at", "HEAD", "--list", pattern, "--sort=-v:refname"]).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
+        git(&["tag", "--points-at", "HEAD", "--list", pattern, "--sort=-v:refname"])
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
     };
-    let latest = git(&["tag", "--list", "v[0-9]*", "--sort=-v:refname"]).and_then(|s| s.lines().next().map(|t| t.trim_start_matches('v').to_string()));
+    let latest = git(&["tag", "--list", "v[0-9]*", "--sort=-v:refname"])
+        .and_then(|s| s.lines().next().map(|t| t.trim_start_matches('v').to_string()));
     // a commit on the rolling tag is a rolling build even when it also carries a version tag
     let release_here = if tags_at_head("rolling").is_empty() {
         tags_at_head("v[0-9]*").first().map(|t| t.trim_start_matches('v').to_string())
@@ -243,7 +277,8 @@ fn main() {
     // A build for distribution (the dist profile of the packages and CI, or OMP_PACKAGE=1) must not embed the data folders
     // of this machine as run-time fallbacks: packages find their data next to the executable. Local release builds keep
     // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out.
-    let package_build = env_flag("OMP_PACKAGE") || out_dir.ancestors().nth(3).and_then(|p| p.file_name()).is_some_and(|n| n == "dist");
+    let package_build =
+        env_flag("OMP_PACKAGE") || out_dir.ancestors().nth(3).and_then(|p| p.file_name()).is_some_and(|n| n == "dist");
     // Only watch `.git/*` and `../Cargo.lock` when packaging or running in CI so local commits and unrelated lockfile
     // edits do not force bridge CMake + full `omp` rebuilds.
     let watch_release_meta = package_build || env::var_os("CI").is_some();
@@ -256,10 +291,16 @@ fn main() {
         println!("cargo:rerun-if-changed=../Cargo.lock");
     }
     let (lbm_ver, cubecl_ver) = lbm_versions(&root);
+    let mpm_ver = crate_pkg_version(&root, "mpm/Cargo.toml");
+    let vbd_ver = crate_pkg_version(&root, "vbd/Cargo.toml");
+    let gpu_ver = crate_pkg_version(&root, "omp-gpu/Cargo.toml");
     let cubecl_ver = lockfile_version(&root, "cubecl").or(cubecl_ver);
     let wgpu_ver = lockfile_version(&root, "wgpu");
     for (name, v) in [
         ("OMP_LBM_VERSION", lbm_ver),
+        ("OMP_MPM_VERSION", mpm_ver),
+        ("OMP_VBD_VERSION", vbd_ver),
+        ("OMP_GPU_VERSION", gpu_ver),
         ("OMP_CUBECL_VERSION", cubecl_ver),
         ("OMP_WGPU_VERSION", wgpu_ver),
         ("OMP_MKL_VERSION", mkl_version()),
@@ -275,7 +316,24 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
-    for f in ["../omp/bridge/omp_cantera.cpp", "../omp/bridge/omp_chrono.cpp", "../omp/bridge/omp_bodies.cpp", "../omp/bridge/omp_links.cpp", "../omp/bridge/omp_fea.cpp", "../omp/bridge/omp_solvers.cpp", "../omp/bridge/omp_modal_freq.cpp", "../omp/bridge/omp_chrono_c1.cpp", "../omp/bridge/omp_vehicle.cpp", "../omp/bridge/omp_cad.cpp", "../omp/bridge/omp_peri.cpp", "../omp/bridge/omp_accel.cpp", "../omp/bridge/omp_fea_ext.cpp", "../omp/bridge/omp_internal.h", "../omp/bridge/omp_chrono.h", "../omp/bridge/CMakeLists.txt"] {
+    for f in [
+        "../omp/bridge/omp_cantera.cpp",
+        "../omp/bridge/omp_chrono.cpp",
+        "../omp/bridge/omp_bodies.cpp",
+        "../omp/bridge/omp_links.cpp",
+        "../omp/bridge/omp_fea.cpp",
+        "../omp/bridge/omp_solvers.cpp",
+        "../omp/bridge/omp_modal_freq.cpp",
+        "../omp/bridge/omp_chrono_c1.cpp",
+        "../omp/bridge/omp_vehicle.cpp",
+        "../omp/bridge/omp_cad.cpp",
+        "../omp/bridge/omp_peri.cpp",
+        "../omp/bridge/omp_accel.cpp",
+        "../omp/bridge/omp_fea_ext.cpp",
+        "../omp/bridge/omp_internal.h",
+        "../omp/bridge/omp_chrono.h",
+        "../omp/bridge/CMakeLists.txt",
+    ] {
         println!("cargo:rerun-if-changed={f}");
     }
     for f in ["../cantera/data/gri30.yaml", "../cantera/data/h2o2.yaml"] {
@@ -300,6 +358,8 @@ fn main() {
         "include/chrono_pardisomkl",
         "include/chrono_multicore",
         "include/chrono_fsi",
+        "include/chrono_sensor",
+        "include/chrono_fmi",
     ] {
         let _ = std::fs::create_dir_all(chrono_dir.join(d));
     }
@@ -316,14 +376,22 @@ fn main() {
     // The build script must run again when Cantera appears, changes or vanishes: the path is usually the same
     // (build/cantera) while a restored build cache still holds the stub library from a run without it.
     if let Some(d) = &cantera_dir {
-        for f in ["conda-meta", "include/cantera/base/ct_defs.h", "Library/include/cantera/base/ct_defs.h", "lib", "Library/lib"] {
+        for f in [
+            "conda-meta",
+            "include/cantera/base/ct_defs.h",
+            "Library/include/cantera/base/ct_defs.h",
+            "lib",
+            "Library/lib",
+        ] {
             if d.join(f).exists() {
                 println!("cargo:rerun-if-changed={}", d.join(f).display());
             }
         }
     }
     if require_cantera && cantera_dir.is_none() {
-        panic!("\n\nOMP_REQUIRE_CANTERA is set, but no Cantera was found (OMP_CANTERA_DIR / build/cantera: run scripts/fetch_cantera.sh).\n\n");
+        panic!(
+            "\n\nOMP_REQUIRE_CANTERA is set, but no Cantera was found (OMP_CANTERA_DIR / build/cantera: run scripts/fetch_cantera.sh).\n\n"
+        );
     }
     // mechanism files: the prefix's data directory, else the cantera submodule's
     let cantera_data = cantera_dir
@@ -338,7 +406,11 @@ fn main() {
     // mechanisms embedded into the binary (empty when neither the prefix nor the submodule has them)
     for name in ["gri30.yaml", "h2o2.yaml"] {
         let dst = out_dir.join(name);
-        let src = cantera_data.iter().map(|d| d.join(name)).chain(std::iter::once(root.join("cantera/data").join(name))).find(|p| p.is_file());
+        let src = cantera_data
+            .iter()
+            .map(|d| d.join(name))
+            .chain(std::iter::once(root.join("cantera/data").join(name)))
+            .find(|p| p.is_file());
         if let Some(src) = &src {
             println!("cargo:rerun-if-changed={}", src.display());
         }
@@ -370,13 +442,10 @@ fn main() {
         if let Some(d) = &cantera_dir {
             let hdf5_prefix = if d.join("Library").is_dir() { d.join("Library") } else { d.clone() };
             prefix_paths.push(hdf5_prefix.display().to_string());
-            let hdf5_cfg = [
-                hdf5_prefix.join("cmake"),
-                hdf5_prefix.join("lib/cmake/hdf5"),
-                hdf5_prefix.join("share/cmake/hdf5"),
-            ]
-            .into_iter()
-            .find(|p| p.join("hdf5-config.cmake").exists() || p.join("HDF5Config.cmake").exists());
+            let hdf5_cfg =
+                [hdf5_prefix.join("cmake"), hdf5_prefix.join("lib/cmake/hdf5"), hdf5_prefix.join("share/cmake/hdf5")]
+                    .into_iter()
+                    .find(|p| p.join("hdf5-config.cmake").exists() || p.join("HDF5Config.cmake").exists());
             if let Some(cfg_dir) = hdf5_cfg {
                 conf.arg(format!("-DHDF5_DIR={}", cfg_dir.display()));
             } else if hdf5_prefix.join("include/H5Cpp.h").exists() {
@@ -391,10 +460,13 @@ fn main() {
         conf.arg(format!("-DCMAKE_TOOLCHAIN_FILE={tc}"));
     }
     // always passed (empty without Cantera): a value cached in CMakeCache.txt by an earlier run must not survive
-    conf.arg(format!("-DOMP_CANTERA_DIR={}", cantera_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()));
+    conf.arg(format!(
+        "-DOMP_CANTERA_DIR={}",
+        cantera_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
+    ));
     conf.arg(format!("-DOMP_REQUIRE_CANTERA={}", if require_cantera { "ON" } else { "OFF" }));
     if package_build {
-        conf.arg("-DOMP_PACKAGE_BUILD=ON");   // no data folders of this machine in the libraries (bridge/CMakeLists.txt)
+        conf.arg("-DOMP_PACKAGE_BUILD=ON"); // no data folders of this machine in the libraries (bridge/CMakeLists.txt)
     }
     // optional OpenCASCADE (CAD import): OMP_OCC_DIR=<occt>/lib/cmake/opencascade
     if let Ok(d) = env::var("OMP_OCC_DIR") {
@@ -430,7 +502,8 @@ fn main() {
     let stamp = out.join("omp_configure_args.txt");
     let args: Vec<String> = conf.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let key = args.join("\n");
-    let configured = out.join("CMakeCache.txt").exists() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str());
+    let configured =
+        out.join("CMakeCache.txt").exists() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str());
     if !configured {
         if Command::new("ninja").arg("--version").output().is_ok() && !out.join("CMakeCache.txt").exists() {
             conf.arg("-G").arg("Ninja");
@@ -440,19 +513,28 @@ fn main() {
         assert!(st.success(), "configuring the Chrono bridge failed");
         let _ = std::fs::write(&stamp, &key);
     }
-    let st = Command::new("cmake").arg("--build").arg(&out).arg("--config").arg("Release").status().expect("cmake --build");
+    let st =
+        Command::new("cmake").arg("--build").arg(&out).arg("--config").arg("Release").status().expect("cmake --build");
     assert!(st.success(), "building the Chrono bridge failed");
 
     // Is Cantera really linked into omp_cantera? (CMake clears OMP_CANTERA_LIB when its link check fails)
     let cache = std::fs::read_to_string(out.join("CMakeCache.txt")).unwrap_or_default();
-    let ct_lib = cache.lines().find_map(|l| l.strip_prefix("OMP_CANTERA_LIB:")).and_then(|l| l.split_once('=')).map(|(_, v)| v.trim().to_string());
+    let ct_lib = cache
+        .lines()
+        .find_map(|l| l.strip_prefix("OMP_CANTERA_LIB:"))
+        .and_then(|l| l.split_once('='))
+        .map(|(_, v)| v.trim().to_string());
     let ct_linked = ct_lib.as_ref().is_some_and(|v| !v.is_empty() && !v.ends_with("NOTFOUND"));
     if ct_linked {
         // nothing to report (scripts/package.sh and `omp-cli info --require-cantera` check the result again)
     } else if require_cantera {
-        panic!("\n\nOMP_REQUIRE_CANTERA is set, but omp_cantera was built WITHOUT Cantera (stub library); see the CMake output above.\n\n");
+        panic!(
+            "\n\nOMP_REQUIRE_CANTERA is set, but omp_cantera was built WITHOUT Cantera (stub library); see the CMake output above.\n\n"
+        );
     } else {
-        println!("cargo:warning=omp_cantera: built WITHOUT Cantera (stub library): gas dynamics / chemistry use the built-in model only");
+        println!(
+            "cargo:warning=omp_cantera: built WITHOUT Cantera (stub library): gas dynamics / chemistry use the built-in model only"
+        );
     }
 
     let data_dir = if chrono_dir.join("data").is_dir() {
@@ -462,7 +544,10 @@ fn main() {
     } else {
         root.join("chrono/data")
     };
-    println!("cargo:rustc-env=OMP_CHRONO_DATA={}", if package_build { String::new() } else { data_dir.display().to_string() });
+    println!(
+        "cargo:rustc-env=OMP_CHRONO_DATA={}",
+        if package_build { String::new() } else { data_dir.display().to_string() }
+    );
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={}", out.join("Release").display());
     println!("cargo:rustc-link-lib=dylib=omp_chrono");
@@ -491,9 +576,10 @@ fn main() {
         // prebuilt Cantera (conda-forge): omp_cantera needs its newer libstdc++ and shared dependencies when the
         // executable is linked (their symbols are only resolved at link time through the library search path)
         if target_os == "linux"
-            && let Some(d) = cantera_dir.as_ref().filter(|d| d.join("conda-meta").is_dir()) {
-                println!("cargo:rustc-link-arg=-Wl,-rpath-link,{}", d.join("lib").display());
-            }
+            && let Some(d) = cantera_dir.as_ref().filter(|d| d.join("conda-meta").is_dir())
+        {
+            println!("cargo:rustc-link-arg=-Wl,-rpath-link,{}", d.join("lib").display());
+        }
     }
     if target_os == "windows" {
         let mkl_dll = mkl_rt_dll();

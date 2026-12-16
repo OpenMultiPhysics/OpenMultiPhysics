@@ -56,7 +56,14 @@ impl BilinearLaw {
     /// (d_trial = d_old > 0): `surface_loading` takes the softening (loading) tangent there, which the
     /// arc-length solver needs in its first iteration from a converged state (the secant tangent would
     /// make the dissipation constraint singular).
-    pub fn eval_ext(&self, delta: [f64; 2], d_old: f64, dv_old: f64, a: f64, surface_loading: bool) -> ([f64; 2], f64, f64, [[f64; 2]; 2]) {
+    pub fn eval_ext(
+        &self,
+        delta: [f64; 2],
+        d_old: f64,
+        dv_old: f64,
+        a: f64,
+        surface_loading: bool,
+    ) -> ([f64; 2], f64, f64, [[f64; 2]; 2]) {
         let k = self.k;
         let (dt, dn) = (delta[0], delta[1]);
         let dnp = dn.max(0.0);
@@ -69,7 +76,11 @@ impl BilinearLaw {
         let df = 2.0 * (self.g_ic + (self.g_iic - self.g_ic) * bh) / (k * d0);
         let df = df.max(d0 * (1.0 + 1e-9));
         let d_trial = if lam > d0 { (df * (lam - d0) / (lam * (df - d0))).min(1.0) } else { 0.0 };
-        let loading = if surface_loading { d_trial > 0.0 && d_trial >= d_old * (1.0 - 1e-12) && d_trial < 1.0 } else { d_trial > d_old && d_trial < 1.0 };
+        let loading = if surface_loading {
+            d_trial > 0.0 && d_trial >= d_old * (1.0 - 1e-12) && d_trial < 1.0
+        } else {
+            d_trial > d_old && d_trial < 1.0
+        };
         let d = d_old.max(d_trial);
         let dv = ((1.0 - a) * dv_old + a * d).clamp(0.0, 1.0);
         let kn = if dn > 0.0 { (1.0 - dv) * k } else { k };
@@ -143,7 +154,11 @@ impl CohesiveInterface {
     fn points(&self, nodes: &[[f64; 2]], el: &CohesiveElem) -> Vec<IPoint> {
         let k = el.bottom.len();
         let (s, w): (Vec<f64>, Vec<f64>) = if self.newton_cotes {
-            if k == 2 { (vec![-1.0, 1.0], vec![1.0, 1.0]) } else { (vec![-1.0, 0.0, 1.0], vec![1.0 / 3.0, 4.0 / 3.0, 1.0 / 3.0]) }
+            if k == 2 {
+                (vec![-1.0, 1.0], vec![1.0, 1.0])
+            } else {
+                (vec![-1.0, 0.0, 1.0], vec![1.0 / 3.0, 4.0 / 3.0, 1.0 / 3.0])
+            }
         } else {
             gauss_1d(k)
         };
@@ -172,13 +187,29 @@ impl CohesiveInterface {
     /// Internal force, tangent (triplets) and updated damage (rate-independent d and viscous d_v, one
     /// value per integration point) for the displacement `u`, the committed damage `d_old`, `dv_old`
     /// and the viscous blending factor `a` = Δτ / (η + Δτ) (1 without regularization).
-    pub fn assemble(&self, nodes: &[[f64; 2]], u: &[f64], d_old: &[f64], dv_old: &[f64], a: f64, ndof: usize) -> (Vec<f64>, Trips, Vec<f64>, Vec<f64>) {
+    pub fn assemble(
+        &self,
+        nodes: &[[f64; 2]],
+        u: &[f64],
+        d_old: &[f64],
+        dv_old: &[f64],
+        a: f64,
+        ndof: usize,
+    ) -> (Vec<f64>, Trips, Vec<f64>, Vec<f64>) {
         self.assemble_ext(nodes, u, d_old, dv_old, a, ndof, false)
     }
 
     /// [`Self::assemble`] with the tangent choice of [`BilinearLaw::eval_ext`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn assemble_ext(&self, nodes: &[[f64; 2]], u: &[f64], d_old: &[f64], dv_old: &[f64], a: f64, ndof: usize, surface_loading: bool) -> (Vec<f64>, Trips, Vec<f64>, Vec<f64>) {
+    pub fn assemble_ext(
+        &self,
+        nodes: &[[f64; 2]],
+        u: &[f64],
+        d_old: &[f64],
+        dv_old: &[f64],
+        a: f64,
+        ndof: usize,
+        surface_loading: bool,
+    ) -> (Vec<f64>, Trips, Vec<f64>, Vec<f64>) {
         let mut f = vec![0.0f64; ndof];
         let mut t: Trips = Vec::new();
         let mut d_new = Vec::with_capacity(d_old.len());
@@ -228,7 +259,12 @@ impl CohesiveInterface {
                         for i in 0..2 {
                             for j in 0..2 {
                                 let v = s * kg[i][j];
-                                let (bt, bb, tt, tb) = ((2 * a + i, 2 * b + j), (2 * a + i, 2 * (k + b) + j), (2 * (k + a) + i, 2 * (k + b) + j), (2 * (k + a) + i, 2 * b + j));
+                                let (bt, bb, tt, tb) = (
+                                    (2 * a + i, 2 * b + j),
+                                    (2 * a + i, 2 * (k + b) + j),
+                                    (2 * (k + a) + i, 2 * (k + b) + j),
+                                    (2 * (k + a) + i, 2 * b + j),
+                                );
                                 ke[bt.0 * nd + bt.1] += v;
                                 ke[tt.0 * nd + tt.1] += v;
                                 ke[bb.0 * nd + bb.1] -= v;
@@ -477,7 +513,18 @@ pub struct ArcLengthOptions {
 
 impl Default for ArcLengthOptions {
     fn default() -> Self {
-        ArcLengthOptions { dlambda0: 1.0, dtau0: 1.0e-3, dtau_max: 0.0, max_steps: 400, target_iter: 6, tol: 1e-8, max_iter: 25, max_cuts: 12, stop_load_ratio: 0.02, stop_crack: 0.0 }
+        ArcLengthOptions {
+            dlambda0: 1.0,
+            dtau0: 1.0e-3,
+            dtau_max: 0.0,
+            max_steps: 400,
+            target_iter: 6,
+            tol: 1e-8,
+            max_iter: 25,
+            max_cuts: 12,
+            stop_load_ratio: 0.02,
+            stop_crack: 0.0,
+        }
     }
 }
 
@@ -530,7 +577,13 @@ pub struct ArcResult {
 /// [`run_displacement_control`]) with the pseudo-time increment 2 Δτ / λ0 (the displacement change of
 /// a crack advance at constant load that dissipates Δτ), Δλ δ0 / λ0 under force control; the
 /// constraint then prescribes the dissipation of the regularized interface.
-pub fn run_arc_length(solid: &Solid2d, iface: &CohesiveInterface, fixed: &[usize], load: &[(usize, f64)], opt: ArcLengthOptions) -> Result<ArcResult, String> {
+pub fn run_arc_length(
+    solid: &Solid2d,
+    iface: &CohesiveInterface,
+    fixed: &[usize],
+    load: &[(usize, f64)],
+    opt: ArcLengthOptions,
+) -> Result<ArcResult, String> {
     let ndof = solid.ndof();
     let nodes = &solid.mesh.nodes;
     let kb = solid.stiffness();

@@ -97,7 +97,9 @@ impl Expr {
             return true;
         }
         match self {
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => a.any(p) || b.any(p),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+                a.any(p) || b.any(p)
+            }
             Expr::Neg(a) | Expr::Func(_, a) => a.any(p),
             _ => false,
         }
@@ -130,7 +132,9 @@ impl Expr {
             Expr::T => T::from(at.t),
             Expr::Normal(d) => T::from(normal[*d]),
             Expr::Coef(n) => coefs.get(n).ok_or_else(|| format!("weak form: unknown coefficient '{n}'"))?.at(at),
-            Expr::U | Expr::Du(_) | Expr::V | Expr::Dv(_) => return Err("weak form: trial or test function in a coefficient".into()),
+            Expr::U | Expr::Du(_) | Expr::V | Expr::Dv(_) => {
+                return Err("weak form: trial or test function in a coefficient".into());
+            }
             Expr::Add(a, b) => a.eval(at, normal, coefs)? + b.eval(at, normal, coefs)?,
             Expr::Sub(a, b) => a.eval(at, normal, coefs)? - b.eval(at, normal, coefs)?,
             Expr::Mul(a, b) => a.eval(at, normal, coefs)? * b.eval(at, normal, coefs)?,
@@ -240,7 +244,11 @@ fn binop(op: char, a: Val, b: Val) -> Result<Val, String> {
         }
         (Val::S(a), Val::V(b)) if op == '*' => Val::V(b.into_iter().map(|y| s(a.clone(), y)).collect()),
         (Val::V(a), Val::S(b)) if op == '*' || op == '/' => Val::V(a.into_iter().map(|x| s(x, b.clone())).collect()),
-        _ => return Err(format!("weak form: operator '{op}' is not defined for these operands (use dot() for vectors)")),
+        _ => {
+            return Err(format!(
+                "weak form: operator '{op}' is not defined for these operands (use dot() for vectors)"
+            ));
+        }
     })
 }
 
@@ -381,7 +389,8 @@ impl Parser {
                             match (f, b) {
                                 (Some(Val::V(x)), Some(Val::V(y))) => {
                                     let n = x.len().max(y.len());
-                                    let mut terms = pad(x, n).into_iter().zip(pad(y, n)).map(|(p, q)| Expr::Mul(bx(p), bx(q)));
+                                    let mut terms =
+                                        pad(x, n).into_iter().zip(pad(y, n)).map(|(p, q)| Expr::Mul(bx(p), bx(q)));
                                     let first = terms.next().ok_or("weak form: empty vector")?;
                                     Ok(Val::S(terms.fold(first, |acc, t| Expr::Add(bx(acc), bx(t)))))
                                 }
@@ -481,7 +490,11 @@ fn expand(e: &Expr) -> Result<Vec<Raw>, String> {
                     if x.test.is_some() && y.test.is_some() {
                         return Err("weak form: product of test functions".into());
                     }
-                    out.push(Raw { coef: Expr::Mul(bx(x.coef.clone()), bx(y.coef.clone())), trial: x.trial.or(y.trial), test: x.test.or(y.test) });
+                    out.push(Raw {
+                        coef: Expr::Mul(bx(x.coef.clone()), bx(y.coef.clone())),
+                        trial: x.trial.or(y.trial),
+                        test: x.test.or(y.test),
+                    });
                 }
             }
             out
@@ -552,7 +565,10 @@ impl WeakForm {
     /// Whether the bilinear part is symmetric by construction (every term pairs like factors, e.g. `u v`,
     /// `ux vx`).
     pub fn symmetric(&self) -> bool {
-        self.volume.iter().chain(self.boundary.iter().flat_map(|(_, t)| t.iter())).all(|t| t.trial.is_none() || t.trial == Some(t.test))
+        self.volume
+            .iter()
+            .chain(self.boundary.iter().flat_map(|(_, t)| t.iter()))
+            .all(|t| t.trial.is_none() || t.trial == Some(t.test))
     }
 }
 
@@ -564,7 +580,13 @@ fn factor_value(f: Factor, n: f64, g: &[f64; 3]) -> f64 {
 }
 
 /// Assembles a weak form on a Lagrange space at time `t`; `coefs` maps the coefficient names of the expressions.
-pub fn assemble_weak<T: FeScalar>(mesh: &SimplexMesh, space: &Space, form: &WeakForm, coefs: &HashMap<String, Coef<T>>, t: f64) -> Result<ScalarSystem<T>, String> {
+pub fn assemble_weak<T: FeScalar>(
+    mesh: &SimplexMesh,
+    space: &Space,
+    form: &WeakForm,
+    coefs: &HashMap<String, Coef<T>>,
+    t: f64,
+) -> Result<ScalarSystem<T>, String> {
     if !space.kind.is_lagrange() {
         return Err(format!("weak-form assembly needs a Lagrange space (got {})", space.kind.name()));
     }
@@ -573,7 +595,11 @@ pub fn assemble_weak<T: FeScalar>(mesh: &SimplexMesh, space: &Space, form: &Weak
     let n = space.ndof;
     let zero = T::from(0.0);
     let base_rule = cell_rule(mesh, order);
-    let rule = if form.extra_degree > 1 { quad::simplex(mesh.dim, 2 * order + form.extra_degree + if mesh.curved { 2 } else { 0 }) } else { base_rule };
+    let rule = if form.extra_degree > 1 {
+        quad::simplex(mesh.dim, 2 * order + form.extra_degree + if mesh.curved { 2 } else { 0 })
+    } else {
+        base_rule
+    };
     let mut sys = ScalarSystem {
         n,
         k: Vec::with_capacity(mesh.n_cells() * nl * nl),
@@ -645,14 +671,23 @@ pub fn assemble_weak<T: FeScalar>(mesh: &SimplexMesh, space: &Space, form: &Weak
             let d = dofs[l] as usize;
             if !sys.fixed[d] {
                 sys.fixed[d] = true;
-                sys.u_fixed[d] = val.eval(&At { x: local_dof_point(mesh, c, l), region: mesh.region[c], t }, [0.0; 3], coefs)?;
+                sys.u_fixed[d] =
+                    val.eval(&At { x: local_dof_point(mesh, c, l), region: mesh.region[c], t }, [0.0; 3], coefs)?;
             }
         }
     }
     Ok(sys)
 }
 
-fn accumulate<T: FeScalar>(terms: &[Term], vals: &[T], nb: &[f64; 10], g: &[[f64; 3]; 10], nl: usize, ke: &mut [Vec<T>], fe: &mut [T]) {
+fn accumulate<T: FeScalar>(
+    terms: &[Term],
+    vals: &[T],
+    nb: &[f64; 10],
+    g: &[[f64; 3]; 10],
+    nl: usize,
+    ke: &mut [Vec<T>],
+    fe: &mut [T],
+) {
     for (term, &cv) in terms.iter().zip(vals) {
         for i in 0..nl {
             let tv = factor_value(term.test, nb[i], &g[i]);

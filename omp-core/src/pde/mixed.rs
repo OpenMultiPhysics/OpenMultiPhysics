@@ -17,7 +17,7 @@ use super::assembly::Trip;
 use super::direct::DirectSolver;
 use super::mesh::SimplexMesh;
 use super::quad;
-use super::space::{rt0_basis, Space, SpaceKind};
+use super::space::{Space, SpaceKind, rt0_basis};
 use super::weakform::{At, Coef};
 
 /// Solution of the mixed problem.
@@ -31,7 +31,13 @@ pub struct MixedSolution {
 
 /// Solves the mixed diffusion problem. `dirichlet`: (tag, g) pairs; every other boundary tag is
 /// impermeable (σ·n = 0). `k`: conductivity, `f`: source.
-pub fn solve_mixed_poisson(mesh: &SimplexMesh, space: &Space, k: &Coef<f64>, f: &Coef<f64>, dirichlet: &[(u32, Coef<f64>)]) -> Result<MixedSolution, String> {
+pub fn solve_mixed_poisson(
+    mesh: &SimplexMesh,
+    space: &Space,
+    k: &Coef<f64>,
+    f: &Coef<f64>,
+    dirichlet: &[(u32, Coef<f64>)],
+) -> Result<MixedSolution, String> {
     if space.kind != SpaceKind::Rt0 {
         return Err("mixed Poisson needs the RT0 space".into());
     }
@@ -49,7 +55,11 @@ pub fn solve_mixed_poisson(mesh: &SimplexMesh, space: &Space, k: &Coef<f64>, f: 
         let nl = space.nloc;
         let mut ae = [[0.0; 4]; 4];
         for (xi, &w) in rule.pts.iter().zip(&rule.w) {
-            let lam = if dim == 2 { [1.0 - xi[0] - xi[1], xi[0], xi[1], 0.0] } else { [1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]] };
+            let lam = if dim == 2 {
+                [1.0 - xi[0] - xi[1], xi[0], xi[1], 0.0]
+            } else {
+                [1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]]
+            };
             let mut x = [0.0; 3];
             for v in 0..mesh.nv() {
                 for i in 0..3 {
@@ -65,7 +75,8 @@ pub fn solve_mixed_poisson(mesh: &SimplexMesh, space: &Space, k: &Coef<f64>, f: 
             let b = rt0_basis(mesh, space, c, x, meas);
             for i in 0..nl {
                 for j in 0..nl {
-                    ae[i][j] += wd / kv * (b.val[i][0] * b.val[j][0] + b.val[i][1] * b.val[j][1] + b.val[i][2] * b.val[j][2]);
+                    ae[i][j] +=
+                        wd / kv * (b.val[i][0] * b.val[j][0] + b.val[i][1] * b.val[j][1] + b.val[i][2] * b.val[j][2]);
                 }
             }
             // second block row with the sign flipped for symmetry: −(∇·σ, v) = −(f, v)
@@ -178,7 +189,13 @@ pub fn cell_outflow(mesh: &SimplexMesh, space: &Space, sol: &MixedSolution) -> V
 }
 
 /// L² errors ‖u − u_h‖, ‖σ − σ_h‖ and the centroid error (Σ |T| (u(x_T) − u_T)²)^½.
-pub fn mixed_errors(mesh: &SimplexMesh, space: &Space, sol: &MixedSolution, u_ex: &dyn Fn([f64; 3]) -> f64, sigma_ex: &dyn Fn([f64; 3]) -> [f64; 3]) -> (f64, f64, f64) {
+pub fn mixed_errors(
+    mesh: &SimplexMesh,
+    space: &Space,
+    sol: &MixedSolution,
+    u_ex: &dyn Fn([f64; 3]) -> f64,
+    sigma_ex: &dyn Fn([f64; 3]) -> [f64; 3],
+) -> (f64, f64, f64) {
     let rule = quad::simplex(mesh.dim, 4);
     let refm = if mesh.dim == 2 { 2.0 } else { 6.0 };
     let (mut eu, mut es, mut ec) = (0.0, 0.0, 0.0);
@@ -193,7 +210,11 @@ pub fn mixed_errors(mesh: &SimplexMesh, space: &Space, sol: &MixedSolution, u_ex
         }
         ec += meas * (u_ex(cen) - sol.u[c]).powi(2);
         for (xi, &w) in rule.pts.iter().zip(&rule.w) {
-            let lam = if mesh.dim == 2 { [1.0 - xi[0] - xi[1], xi[0], xi[1], 0.0] } else { [1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]] };
+            let lam = if mesh.dim == 2 {
+                [1.0 - xi[0] - xi[1], xi[0], xi[1], 0.0]
+            } else {
+                [1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]]
+            };
             let mut x = [0.0; 3];
             for v in 0..mesh.nv() {
                 for i in 0..3 {

@@ -174,9 +174,7 @@ pub fn resolve_quantities(res: &CaseResult, specs: &[String]) -> Result<HashSet<
         // 2. Short field name match (part after ':' in key) or exact label match
         for q in &avail {
             let short = q.key.rsplit_once(':').map(|(_, s)| s).unwrap_or(&q.key);
-            if short.eq_ignore_ascii_case(tok)
-                || norm_qty_token(short) == tok_norm
-                || q.label.eq_ignore_ascii_case(tok)
+            if short.eq_ignore_ascii_case(tok) || norm_qty_token(short) == tok_norm || q.label.eq_ignore_ascii_case(tok)
             {
                 selected.insert(q.key.clone());
                 matched = true;
@@ -200,14 +198,8 @@ pub fn resolve_quantities(res: &CaseResult, specs: &[String]) -> Result<HashSet<
                     "unknown result quantity '{tok}' (this case has no selectable field quantities; omit quantity filter for geometry only)"
                 ));
             }
-            let keys = avail
-                .iter()
-                .map(|q| q.key.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "unknown result quantity '{tok}' (available: {keys})"
-            ));
+            let keys = avail.iter().map(|q| q.key.as_str()).collect::<Vec<_>>().join(", ");
+            return Err(format!("unknown result quantity '{tok}' (available: {keys})"));
         }
     }
 
@@ -288,11 +280,7 @@ impl Html3dOptions {
             mode,
             animate: opts.animate,
             max_frames: opts.max_frames.max(2),
-            displacement_scale: if opts.displacement_scale.is_finite() {
-                opts.displacement_scale
-            } else {
-                1.0
-            },
+            displacement_scale: if opts.displacement_scale.is_finite() { opts.displacement_scale } else { 1.0 },
             colormap: colormap.into(),
             appearances: opts.appearances.clone(),
             texture_dir: opts.texture_dir.clone(),
@@ -312,11 +300,7 @@ impl Html3dOptions {
             frame: None,
             animate: self.animate,
             max_frames: self.max_frames.max(2),
-            displacement_scale: if self.displacement_scale.is_finite() {
-                self.displacement_scale
-            } else {
-                1.0
-            },
+            displacement_scale: if self.displacement_scale.is_finite() { self.displacement_scale } else { 1.0 },
             colormap,
             include_bodies: true,
             include_fe: true,
@@ -441,11 +425,8 @@ impl BinPacker {
     /// Compresses the accumulated binary buffer with fast gzip and encodes it as base64.
     pub(crate) fn finish_gzip_base64(self) -> Result<String, String> {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(&self.buf)
-            .map_err(|e| format!("gzip compression failed: {e}"))?;
-        let gz = enc
-            .finish()
-            .map_err(|e| format!("gzip finalization failed: {e}"))?;
+        enc.write_all(&self.buf).map_err(|e| format!("gzip compression failed: {e}"))?;
+        let gz = enc.finish().map_err(|e| format!("gzip finalization failed: {e}"))?;
         Ok(base64_encode(&gz))
     }
 }
@@ -456,54 +437,36 @@ impl BinPacker {
 /// exported to the interactive HTML 3D viewer.
 pub fn has_exportable_3d(r: &CaseResult) -> bool {
     if !r.visuals.is_empty()
-        && (!r.frames.is_empty()
-            || r.modes.iter().any(|m| !m.frames.is_empty())
-            || !r.harmonics.is_empty())
+        && (!r.frames.is_empty() || r.modes.iter().any(|m| !m.frames.is_empty()) || !r.harmonics.is_empty())
     {
         return true;
     }
-    if r.cfd
-        .as_ref()
-        .is_some_and(|c| c.domains.iter().any(|d| !d.frames.is_empty()))
-    {
+    if r.cfd.as_ref().is_some_and(|c| c.domains.iter().any(|d| !d.frames.is_empty())) {
         return true;
     }
-    if r.mag_3d
-        .as_ref()
-        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty() && !d.verts.is_empty()))
-    {
+    if r.mag_3d.as_ref().is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty() && !d.verts.is_empty())) {
         return true;
     }
     if r.mag.as_ref().is_some_and(|m| {
-        m.domains
-            .iter()
-            .any(|d| !d.frames.is_empty() && !d.nodes.is_empty())
-            || m.devices
-                .iter()
-                .any(|d| d.anchor_3d.is_some() && !d.frames.is_empty())
+        m.domains.iter().any(|d| !d.frames.is_empty() && !d.nodes.is_empty())
+            || m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty())
     }) {
         return true;
     }
-    if r.nozzle_fields
+    if r.nozzle_fields.iter().any(|f| !f.frames.is_empty() && !f.fields.is_empty() && f.ni > 0 && f.nj > 0) {
+        return true;
+    }
+    if r.fields
         .iter()
-        .any(|f| !f.frames.is_empty() && !f.fields.is_empty() && f.ni > 0 && f.nj > 0)
+        .any(|f| !f.verts.is_empty() && (!f.tris.is_empty() || !f.lines.is_empty() || !f.points.is_empty()))
     {
-        return true;
-    }
-    if r.fields.iter().any(|f| {
-        !f.verts.is_empty() && (!f.tris.is_empty() || !f.lines.is_empty() || !f.points.is_empty())
-    }) {
         return true;
     }
     false
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 /// Typed `#omp-config` payload embedded in the HTML 3D viewer document.
@@ -556,38 +519,22 @@ fn filter_case_for_offline(res: &CaseResult, opts: &Html3dOptions) -> (CaseResul
                 && !*scalar
             {
                 let remap = mp_remap.entry(m).or_insert_with(|| {
-                    let count = filtered
-                        .frames
-                        .iter()
-                        .filter_map(|s| s.mp.get(m).map(|v| v.len()))
-                        .max()
-                        .unwrap_or(0);
-                    let base = filtered
-                        .frames
-                        .iter()
-                        .map(|s| s.nodes.len())
-                        .max()
-                        .unwrap_or(0);
+                    let count = filtered.frames.iter().filter_map(|s| s.mp.get(m).map(|v| v.len())).max().unwrap_or(0);
+                    let base = filtered.frames.iter().map(|s| s.nodes.len()).max().unwrap_or(0);
                     for snap in &mut filtered.frames {
                         if snap.nodes.len() < base {
                             snap.nodes.resize(base, [0.0; 3]);
                         }
                         for idx in 0..count {
-                            let p = snap
-                                .mp
-                                .get(m)
-                                .and_then(|v| v.get(idx))
-                                .map(|q| [q[0], q[1], q[2]])
-                                .unwrap_or([0.0; 3]);
+                            let p =
+                                snap.mp.get(m).and_then(|v| v.get(idx)).map(|q| [q[0], q[1], q[2]]).unwrap_or([0.0; 3]);
                             snap.nodes.push(p);
                         }
                     }
                     (0..count).map(|i| (base + i) as i32).collect()
                 });
-                let new_nodes: Vec<i32> = nodes
-                    .iter()
-                    .map(|&id| remap.get(id.max(0) as usize).copied().unwrap_or(0))
-                    .collect();
+                let new_nodes: Vec<i32> =
+                    nodes.iter().map(|&id| remap.get(id.max(0) as usize).copied().unwrap_or(0)).collect();
                 *src = crate::assemble::NodeSrc::Global;
                 *nodes = std::sync::Arc::new(new_nodes);
             }
@@ -657,19 +604,11 @@ fn resolve_initial_field(res: &CaseResult, opts: &Html3dOptions) -> Option<Strin
         }
     }
     // Unrecognized custom key: only forward when no allow-list is active.
-    if opts.include_quantities.is_none() {
-        Some(raw.to_string())
-    } else {
-        None
-    }
+    if opts.include_quantities.is_none() { Some(raw.to_string()) } else { None }
 }
 
 /// Exports `res` to a self-contained interactive HTML 3D viewer string (`OMP3D v1`).
-pub fn export_case_to_html3d(
-    title: &str,
-    res: &CaseResult,
-    opts: &Html3dOptions,
-) -> Result<String, String> {
+pub fn export_case_to_html3d(title: &str, res: &CaseResult, opts: &Html3dOptions) -> Result<String, String> {
     if opts.mode == HtmlViewerMode::Offline {
         let glb = if opts.include_quantities.is_some() {
             let (filtered, glb_opts) = filter_case_for_offline(res, opts);
@@ -737,19 +676,13 @@ pub fn export_case_to_html3d(
 }
 
 /// Exports `res` to an HTML 3D viewer file at `path` (atomic write), returning bytes written.
-pub fn export_html3d_file(
-    path: &Path,
-    title: &str,
-    res: &CaseResult,
-    opts: &Html3dOptions,
-) -> Result<usize, String> {
+pub fn export_html3d_file(path: &Path, title: &str, res: &CaseResult, opts: &Html3dOptions) -> Result<usize, String> {
     let html = export_case_to_html3d(title, res, opts)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
     }
     write_atomic(path, html.as_bytes())?;
     Ok(html.len())

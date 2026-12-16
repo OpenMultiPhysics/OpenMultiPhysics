@@ -5,16 +5,16 @@
 OpenMultiPhysics spans five acoustic and vibroacoustic modeling layers plus audio playback and psychoacoustic evaluation:
 
 1. **Wave Based Method (WBM) in OMP (`wbm_acoustics`, `ac_*`)** — 2D/3D steady-state interior and exterior radiation/scattering, hybrid FE–WB near fields, multi-level obstacles, and CFD rotor tone scattering (full solver formulation in [`wbm/README.md`](../../../wbm/README.md)).
-2. **1D Duct Acoustics & Rayleigh Radiation (`omp/src/acoustics1d/`, `duct_*`, `rayl_radiator`)** — plane-wave transfer-matrix method (TMM) with mean flow, Kirchhoff and Zwikker–Kosten / Stinson thermoviscous losses, baffled-surface Rayleigh radiation with optional two-way modal fluid loading, plus airfoil self-noise (`bpm.rs`) and nonlinear Klippel transducers (`transducer.rs`).
+2. **1D Duct Acoustics & Rayleigh Radiation (`omp-core/src/acoustics1d/`, `duct_*`, `rayl_radiator`)** — plane-wave transfer-matrix method (TMM) with mean flow, Kirchhoff and Zwikker–Kosten / Stinson thermoviscous losses, baffled-surface Rayleigh radiation with optional two-way modal fluid loading, plus airfoil self-noise (`bpm.rs`) and nonlinear Klippel transducers (`transducer.rs`).
 3. **Two-Way Modal–FE Vibroacoustic Cavity (`vibroacoustic_cavity`)** — coupled structural-mode / P1–P2 tetrahedral acoustic-cavity eigenmodes and harmonic frequency response.
-4. **Audio Synthesis (`omp/src/audio.rs`, Audio tab, `omp-cli audio`)** — band-limited time-signal playback, rotor tone synthesis, minimum-phase filter excitation of spectra, optional realism synthesis, and WAV export.
-5. **Psychoacoustics, NVH DSP & Binaural HRTF (`omp/src/psychoacoustics.rs`)** — ISO 532-1 Zwicker loudness, DIN 45692 sharpness, roughness, fluctuation strength, tonality, 14 CFR Part 36 EPNL, tachometric order tracking, PWM sidebands, Welch FRF, and KEMAR binaural spatialization with Doppler.
+4. **Audio Synthesis (`omp-core/src/acoustics/audio.rs`, Audio tab, `omp-cli audio`)** — band-limited time-signal playback, rotor tone synthesis, minimum-phase filter excitation of spectra, optional realism synthesis, and WAV export.
+5. **Psychoacoustics, NVH DSP & Binaural HRTF (`omp-core/src/acoustics/psychoacoustics.rs`)** — ISO 532-1 Zwicker loudness, DIN 45692 sharpness, roughness, fluctuation strength, tonality, 14 CFR Part 36 EPNL, tachometric order tracking, PWM sidebands, Welch FRF, and KEMAR binaural spatialization with Doppler.
 
 ---
 
 ## 1. Wave Based Method (WBM) inside OpenMultiPhysics (`wbm_acoustics`, `ac_*`)
 
-See [`wbm/README.md`](../../../wbm/README.md) for the mathematical formulation of Trefftz wave functions, truncation rules, multi-level expansions, and hybrid FE–WB coupling. Inside OpenMultiPhysics (`omp/src/wbm/link.rs`, `map_model.rs`), the **Acoustics (WBM)** component (`wbm_acoustics`) runs after the Chrono or CFD study in four modes (`mode`):
+See [`wbm/README.md`](../../../wbm/README.md) for the mathematical formulation of Trefftz wave functions, truncation rules, multi-level expansions, and hybrid FE–WB coupling. Inside OpenMultiPhysics (`omp-core/src/wbm/link.rs`, `map_model.rs`), the **Acoustics (WBM)** component (`wbm_acoustics`) runs after the Chrono or CFD study in four modes (`mode`):
 
 * **Radiation of the connected body (rigid or FE solid):** Fourier-transforms translational and angular velocities (or FE surface velocities) from a **Transient** study over `[t_from, t_end]` (`Rectangular` or `Hann` window) and solves exterior hybrid FE–WB radiation at `n_freq` frequencies across `[f_min, f_max]`.
 * **Acoustic model built on the map:** Wires `ac_*` components to an **Acoustic Fluid Domain** (`ac_domain`, connected to `wbm_acoustics.model`):
@@ -28,7 +28,7 @@ See [`wbm/README.md`](../../../wbm/README.md) for the mathematical formulation o
 
 ---
 
-## 2. 1D duct acoustics & Rayleigh radiation (`omp/src/acoustics1d/`)
+## 2. 1D duct acoustics & Rayleigh radiation (`omp-core/src/acoustics1d/`)
 
 ### Plane-wave transfer-matrix method (`duct_*`, `tmm.rs`, `lns.rs`)
 
@@ -61,8 +61,8 @@ Computes half-space sound pressure $p(\mathbf{x}) = (j\omega\rho/2\pi)\int_S v_n
 
 ### Additional acoustic library modules (`bpm.rs`, `transducer.rs`)
 
-* **Airfoil broadband self-noise (`omp/src/acoustics1d/bpm.rs`):** Brooks–Pope–Marcolini semi-empirical model (NASA RP-1218, 1989) across 28 ANSI S1.11 1/3-octave bands (25 Hz–12.5 kHz): pressure/suction/separated turbulent trailing-edge noise, laminar boundary-layer vortex shedding (with `Untripped`/`LightTrip`/`HeavyTrip`), trailing-edge bluntness shedding, and rounded/square blade-tip vortex noise, feeding directly into ISO 532-1 loudness and 14 CFR Part 36 EPNL.
-* **Nonlinear electro-dynamic transducer (`omp/src/acoustics1d/transducer.rs`):** Klippel (2006) nonlinear loudspeaker / micro-speaker / LRA ODEs with polynomial $Bl(x)$, $K_{ms}(x)$, and $L_e(x, i)$ (exact co-energy reluctance force), passive 2-element Beranek time-domain and exact Rayleigh frequency-domain radiation coupling, THD/IMD distortion, piston polar directivity, and psychoacoustic/binaural rendering.
+* **Airfoil broadband self-noise (`omp-core/src/acoustics1d/bpm.rs`):** Brooks–Pope–Marcolini semi-empirical model (NASA RP-1218, 1989) across 28 ANSI S1.11 1/3-octave bands (25 Hz–12.5 kHz): pressure/suction/separated turbulent trailing-edge noise, laminar boundary-layer vortex shedding (with `Untripped`/`LightTrip`/`HeavyTrip`), trailing-edge bluntness shedding, and rounded/square blade-tip vortex noise, feeding directly into ISO 532-1 loudness and 14 CFR Part 36 EPNL.
+* **Nonlinear electro-dynamic transducer (`omp-core/src/acoustics1d/transducer.rs`):** Klippel (2006) nonlinear loudspeaker / micro-speaker / LRA ODEs with polynomial $Bl(x)$, $K_{ms}(x)$, and $L_e(x, i)$ (exact co-energy reluctance force), passive 2-element Beranek time-domain and exact Rayleigh frequency-domain radiation coupling, THD/IMD distortion, piston polar directivity, and psychoacoustic/binaural rendering.
 
 **Examples:** `ac1d_expansion_chamber_tl`, `ac1d_duct_terminations_input_impedance`, `ac1d_area_change_chamber_source_impedances`, `ac1d_side_branch_resonators`, `ac1d_extended_tube_perforated_silencers`, `ac1d_narrow_tube_lns_losses`, `ac1d_rectangular_duct_viscothermal_losses_cases`, `ac1d_conical_transition_viscothermal_losses_cases`, `ac1d_stub_chamber_viscothermal_losses`, `ac1d_open_flanged_side_tube_cases`, `ac1d_baffled_radiation`, `rayl_fe_shell_plate_radiation`.
 
@@ -70,7 +70,7 @@ Computes half-space sound pressure $p(\mathbf{x}) = (j\omega\rho/2\pi)\int_S v_n
 
 ## 3. Two-way modal–FE vibroacoustic cavity (`vibroacoustic_cavity`)
 
-The **Vibroacoustic Cavity (two-way)** component (`omp/src/pde/vibroacoustic_cavity.rs`, `vibroacoustic.rs`) couples a rectangular fluid cavity `origin + [0, lx] × [0, ly] × [0, lz]` meshed with `P1 (Tet4)` (~10 elements/$\lambda$) or `P2 (Tet10)` (~4 elements/$\lambda$) tetrahedra (up to 300 000 cells) to the in-vacuo modes of a Chrono FE shell or solid part wired to `body` (whose wetted surface lies on the selected `face`: `z max`, `z min`, `x min`, `x max`, `y min`, `y max`). Runs in the **Modal** study:
+The **Vibroacoustic Cavity (two-way)** component (`omp-core/src/pde/vibroacoustic_cavity.rs`, `vibroacoustic.rs`) couples a rectangular fluid cavity `origin + [0, lx] × [0, ly] × [0, lz]` meshed with `P1 (Tet4)` (~10 elements/$\lambda$) or `P2 (Tet10)` (~4 elements/$\lambda$) tetrahedra (up to 300 000 cells) to the in-vacuo modes of a Chrono FE shell or solid part wired to `body` (whose wetted surface lies on the selected `face`: `z max`, `z min`, `x min`, `x max`, `y min`, `y max`). Runs in the **Modal** study:
 
 * **Coupled eigenmodes (rigid walls):** Builds the interface coupling matrix $C_{nj} = \int_\Gamma \phi_n N_j\,d\Gamma$ and solves the symmetric modal–modal coupled eigenproblem (`n_cavity_modes` plus optional residual flexibility `residual` of truncated cavity modes), reporting in-vacuo structural frequencies, rigid-cavity frequencies, coupled natural frequencies (`coupled f n`), and structural kinetic energy share (`structural fraction n`) — capturing both trapped-air stiffening of breathing modes and fluid added mass.
 * **Monolithic frequency response (`excitation`):** Optionally sweeps `[f_min, f_max]` (`Linear` or `Logarithmic`) under a `Point force on the structure` or a `Point source in the cavity (volume velocity)`, supporting structural loss factor `eta` and rigid or locally reacting impedance walls ($p = \zeta \rho c v_n$) on the five non-interface faces. Reports probe SPL (`SPL at probe n`), pressure, drive-point velocity, and an interface power balance (input, structural dissipation, interface power, wall absorption, energy-balance error metric).
@@ -78,7 +78,7 @@ The **Vibroacoustic Cavity (two-way)** component (`omp/src/pde/vibroacoustic_cav
 
 ---
 
-## 4. Audio from acoustic results (`omp/src/audio.rs`)
+## 4. Audio from acoustic results (`omp-core/src/acoustics/audio.rs`)
 
 Every run with acoustics can be auditioned in the **Audio** tab or rendered headlessly via CLI:
 
@@ -98,7 +98,7 @@ omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seco
 
 ---
 
-## 5. Psychoacoustics, NVH DSP & binaural HRTF (`omp/src/psychoacoustics.rs`)
+## 5. Psychoacoustics, NVH DSP & binaural HRTF (`omp-core/src/acoustics/psychoacoustics.rs`)
 
 Pure-Rust acoustic post-processing and sound-quality library (built on `num_complex::Complex64`, reference $p_0 = 20\ \mu\text{Pa}$):
 

@@ -381,10 +381,7 @@ impl Footprint {
     pub fn bbox(&self) -> BBox2 {
         let hw = 0.5 * self.size_mm[0].max(0.5);
         let hh = 0.5 * self.size_mm[1].max(0.5);
-        let mut bb = BBox2::new(
-            [self.pos_mm[0] - hw, self.pos_mm[1] - hh],
-            [self.pos_mm[0] + hw, self.pos_mm[1] + hh],
-        );
+        let mut bb = BBox2::new([self.pos_mm[0] - hw, self.pos_mm[1] - hh], [self.pos_mm[0] + hw, self.pos_mm[1] + hh]);
         for pad in &self.pads {
             bb.expand([pad.pos_mm[0] - 0.5 * pad.size_mm[0], pad.pos_mm[1] - 0.5 * pad.size_mm[1]]);
             bb.expand([pad.pos_mm[0] + 0.5 * pad.size_mm[0], pad.pos_mm[1] + 0.5 * pad.size_mm[1]]);
@@ -495,11 +492,7 @@ fn default_plating() -> f64 {
 
 impl Via {
     pub fn effective_antipad_mm(&self) -> f64 {
-        if self.antipad_mm > self.size_mm {
-            self.antipad_mm
-        } else {
-            self.size_mm + 0.4
-        }
+        if self.antipad_mm > self.size_mm { self.antipad_mm } else { self.size_mm + 0.4 }
     }
 }
 
@@ -605,11 +598,7 @@ impl BoardModel {
     }
 
     pub fn board_area_mm2(&self) -> f64 {
-        let outer = if self.outline_mm.len() >= 3 {
-            poly_area(&self.outline_mm).abs()
-        } else {
-            self.bbox_mm().area()
-        };
+        let outer = if self.outline_mm.len() >= 3 { poly_area(&self.outline_mm).abs() } else { self.bbox_mm().area() };
         let holes: f64 = self.cutouts.iter().map(|c| poly_area(&c.polygon_mm).abs()).sum();
         (outer - holes).max(1.0)
     }
@@ -739,13 +728,7 @@ impl BoardModel {
             }
         }
         // Dedicated solid planes with no explicit zones default to 85 % copper fill.
-        if cu_area == 0.0
-            && self
-                .stackup
-                .layers
-                .iter()
-                .any(|l| l.name == layer_name && l.kind == LayerKind::Plane)
-        {
+        if cu_area == 0.0 && self.stackup.layers.iter().any(|l| l.name == layer_name && l.kind == LayerKind::Plane) {
             return 0.85;
         }
         (cu_area / board_area).clamp(0.02, 0.98)
@@ -755,10 +738,7 @@ impl BoardModel {
     pub fn net_geometry_hash(&self, net_name: &str) -> String {
         let mut buf = String::with_capacity(512);
         for l in &self.stackup.layers {
-            buf.push_str(&format!(
-                "L:{}:{:.4}:{:.4}:{:.4};",
-                l.name, l.thickness_mm, l.eps_r, l.tan_d
-            ));
+            buf.push_str(&format!("L:{}:{:.4}:{:.4}:{:.4};", l.name, l.thickness_mm, l.eps_r, l.tan_d));
         }
         for t in &self.tracks {
             if t.net == net_name {
@@ -824,17 +804,98 @@ impl BoardModel {
         let outline_mm = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 80.0], [0.0, 80.0]];
         let stackup = Stackup::standard_4layer();
         let nets = vec![
-            Net { id: 1, name: "GND".into(), class: "Power".into(), is_power: false, is_ground: true, is_analog: false, is_high_speed: false, diff_pair_partner: None },
-            Net { id: 2, name: "VDD_3V3".into(), class: "Power".into(), is_power: true, is_ground: false, is_analog: false, is_high_speed: false, diff_pair_partner: None },
-            Net { id: 3, name: "USB_DP".into(), class: "Diff90".into(), is_power: false, is_ground: false, is_analog: false, is_high_speed: true, diff_pair_partner: Some("USB_DN".into()) },
-            Net { id: 4, name: "USB_DN".into(), class: "Diff90".into(), is_power: false, is_ground: false, is_analog: false, is_high_speed: true, diff_pair_partner: Some("USB_DP".into()) },
-            Net { id: 5, name: "ADC_IN".into(), class: "Analog".into(), is_power: false, is_ground: false, is_analog: true, is_high_speed: false, diff_pair_partner: None },
-            Net { id: 6, name: "FPGA_CLK".into(), class: "HighSpeed".into(), is_power: false, is_ground: false, is_analog: false, is_high_speed: true, diff_pair_partner: None },
+            Net {
+                id: 1,
+                name: "GND".into(),
+                class: "Power".into(),
+                is_power: false,
+                is_ground: true,
+                is_analog: false,
+                is_high_speed: false,
+                diff_pair_partner: None,
+            },
+            Net {
+                id: 2,
+                name: "VDD_3V3".into(),
+                class: "Power".into(),
+                is_power: true,
+                is_ground: false,
+                is_analog: false,
+                is_high_speed: false,
+                diff_pair_partner: None,
+            },
+            Net {
+                id: 3,
+                name: "USB_DP".into(),
+                class: "Diff90".into(),
+                is_power: false,
+                is_ground: false,
+                is_analog: false,
+                is_high_speed: true,
+                diff_pair_partner: Some("USB_DN".into()),
+            },
+            Net {
+                id: 4,
+                name: "USB_DN".into(),
+                class: "Diff90".into(),
+                is_power: false,
+                is_ground: false,
+                is_analog: false,
+                is_high_speed: true,
+                diff_pair_partner: Some("USB_DP".into()),
+            },
+            Net {
+                id: 5,
+                name: "ADC_IN".into(),
+                class: "Analog".into(),
+                is_power: false,
+                is_ground: false,
+                is_analog: true,
+                is_high_speed: false,
+                diff_pair_partner: None,
+            },
+            Net {
+                id: 6,
+                name: "FPGA_CLK".into(),
+                class: "HighSpeed".into(),
+                is_power: false,
+                is_ground: false,
+                is_analog: false,
+                is_high_speed: true,
+                diff_pair_partner: None,
+            },
         ];
         let net_classes = vec![
-            NetClass { name: "Default".into(), trace_width_mm: 0.25, clearance_mm: 0.2, via_dia_mm: 0.6, via_drill_mm: 0.3, diff_pair_width_mm: None, diff_pair_gap_mm: None, nets: vec![] },
-            NetClass { name: "Power".into(), trace_width_mm: 0.8, clearance_mm: 0.25, via_dia_mm: 0.8, via_drill_mm: 0.4, diff_pair_width_mm: None, diff_pair_gap_mm: None, nets: vec!["GND".into(), "VDD_3V3".into()] },
-            NetClass { name: "Diff90".into(), trace_width_mm: 0.28, clearance_mm: 0.2, via_dia_mm: 0.5, via_drill_mm: 0.25, diff_pair_width_mm: Some(0.28), diff_pair_gap_mm: Some(0.18), nets: vec!["USB_DP".into(), "USB_DN".into()] },
+            NetClass {
+                name: "Default".into(),
+                trace_width_mm: 0.25,
+                clearance_mm: 0.2,
+                via_dia_mm: 0.6,
+                via_drill_mm: 0.3,
+                diff_pair_width_mm: None,
+                diff_pair_gap_mm: None,
+                nets: vec![],
+            },
+            NetClass {
+                name: "Power".into(),
+                trace_width_mm: 0.8,
+                clearance_mm: 0.25,
+                via_dia_mm: 0.8,
+                via_drill_mm: 0.4,
+                diff_pair_width_mm: None,
+                diff_pair_gap_mm: None,
+                nets: vec!["GND".into(), "VDD_3V3".into()],
+            },
+            NetClass {
+                name: "Diff90".into(),
+                trace_width_mm: 0.28,
+                clearance_mm: 0.2,
+                via_dia_mm: 0.5,
+                via_drill_mm: 0.25,
+                diff_pair_width_mm: Some(0.28),
+                diff_pair_gap_mm: Some(0.18),
+                nets: vec!["USB_DP".into(), "USB_DN".into()],
+            },
         ];
         let footprints = vec![
             Footprint {
@@ -847,10 +908,42 @@ impl BoardModel {
                 size_mm: [20.0, 20.0],
                 power_w: 3.5,
                 pads: vec![
-                    Pad { number: "1".into(), pos_mm: [46.0, 42.0], size_mm: [0.5, 0.5], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "VDD_3V3".into() },
-                    Pad { number: "2".into(), pos_mm: [55.0, 33.0], size_mm: [0.5, 0.5], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "USB_DP".into() },
-                    Pad { number: "3".into(), pos_mm: [55.5, 33.0], size_mm: [0.5, 0.5], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "USB_DN".into() },
-                    Pad { number: "4".into(), pos_mm: [64.0, 42.0], size_mm: [0.5, 0.5], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "FPGA_CLK".into() },
+                    Pad {
+                        number: "1".into(),
+                        pos_mm: [46.0, 42.0],
+                        size_mm: [0.5, 0.5],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "VDD_3V3".into(),
+                    },
+                    Pad {
+                        number: "2".into(),
+                        pos_mm: [55.0, 33.0],
+                        size_mm: [0.5, 0.5],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "USB_DP".into(),
+                    },
+                    Pad {
+                        number: "3".into(),
+                        pos_mm: [55.5, 33.0],
+                        size_mm: [0.5, 0.5],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "USB_DN".into(),
+                    },
+                    Pad {
+                        number: "4".into(),
+                        pos_mm: [64.0, 42.0],
+                        size_mm: [0.5, 0.5],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "FPGA_CLK".into(),
+                    },
                 ],
             },
             Footprint {
@@ -863,8 +956,24 @@ impl BoardModel {
                 size_mm: [6.0, 6.0],
                 power_w: 0.45,
                 pads: vec![
-                    Pad { number: "1".into(), pos_mm: [79.0, 58.0], size_mm: [0.4, 0.4], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "ADC_IN".into() },
-                    Pad { number: "2".into(), pos_mm: [82.0, 55.0], size_mm: [0.4, 0.4], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "VDD_3V3".into() },
+                    Pad {
+                        number: "1".into(),
+                        pos_mm: [79.0, 58.0],
+                        size_mm: [0.4, 0.4],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "ADC_IN".into(),
+                    },
+                    Pad {
+                        number: "2".into(),
+                        pos_mm: [82.0, 55.0],
+                        size_mm: [0.4, 0.4],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "VDD_3V3".into(),
+                    },
                 ],
             },
             Footprint {
@@ -877,8 +986,24 @@ impl BoardModel {
                 size_mm: [8.0, 8.0],
                 power_w: 1.8,
                 pads: vec![
-                    Pad { number: "1".into(), pos_mm: [22.0, 40.0], size_mm: [1.0, 1.0], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "VDD_3V3".into() },
-                    Pad { number: "2".into(), pos_mm: [18.0, 36.0], size_mm: [1.0, 1.0], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "GND".into() },
+                    Pad {
+                        number: "1".into(),
+                        pos_mm: [22.0, 40.0],
+                        size_mm: [1.0, 1.0],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "VDD_3V3".into(),
+                    },
+                    Pad {
+                        number: "2".into(),
+                        pos_mm: [18.0, 36.0],
+                        size_mm: [1.0, 1.0],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "GND".into(),
+                    },
                 ],
             },
             Footprint {
@@ -891,23 +1016,109 @@ impl BoardModel {
                 size_mm: [1.0, 0.5],
                 power_w: 0.0,
                 pads: vec![
-                    Pad { number: "1".into(), pos_mm: [42.5, 42.0], size_mm: [0.5, 0.5], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "VDD_3V3".into() },
-                    Pad { number: "2".into(), pos_mm: [43.5, 42.0], size_mm: [0.5, 0.5], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "GND".into() },
+                    Pad {
+                        number: "1".into(),
+                        pos_mm: [42.5, 42.0],
+                        size_mm: [0.5, 0.5],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "VDD_3V3".into(),
+                    },
+                    Pad {
+                        number: "2".into(),
+                        pos_mm: [43.5, 42.0],
+                        size_mm: [0.5, 0.5],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "GND".into(),
+                    },
                 ],
             },
         ];
         let tracks = vec![
-            Track { start_mm: [55.0, 33.0], end_mm: [55.0, 10.0], width_mm: 0.28, layer: "F.Cu".into(), net: "USB_DP".into() },
-            Track { start_mm: [55.46, 33.0], end_mm: [55.46, 10.0], width_mm: 0.28, layer: "F.Cu".into(), net: "USB_DN".into() },
-            Track { start_mm: [64.0, 42.0], end_mm: [78.0, 42.0], width_mm: 0.20, layer: "F.Cu".into(), net: "FPGA_CLK".into() },
-            Track { start_mm: [79.0, 58.0], end_mm: [92.0, 58.0], width_mm: 0.20, layer: "F.Cu".into(), net: "ADC_IN".into() },
-            Track { start_mm: [22.0, 40.0], end_mm: [46.0, 42.0], width_mm: 1.2, layer: "F.Cu".into(), net: "VDD_3V3".into() },
+            Track {
+                start_mm: [55.0, 33.0],
+                end_mm: [55.0, 10.0],
+                width_mm: 0.28,
+                layer: "F.Cu".into(),
+                net: "USB_DP".into(),
+            },
+            Track {
+                start_mm: [55.46, 33.0],
+                end_mm: [55.46, 10.0],
+                width_mm: 0.28,
+                layer: "F.Cu".into(),
+                net: "USB_DN".into(),
+            },
+            Track {
+                start_mm: [64.0, 42.0],
+                end_mm: [78.0, 42.0],
+                width_mm: 0.20,
+                layer: "F.Cu".into(),
+                net: "FPGA_CLK".into(),
+            },
+            Track {
+                start_mm: [79.0, 58.0],
+                end_mm: [92.0, 58.0],
+                width_mm: 0.20,
+                layer: "F.Cu".into(),
+                net: "ADC_IN".into(),
+            },
+            Track {
+                start_mm: [22.0, 40.0],
+                end_mm: [46.0, 42.0],
+                width_mm: 1.2,
+                layer: "F.Cu".into(),
+                net: "VDD_3V3".into(),
+            },
         ];
         let vias = vec![
-            Via { pos_mm: [43.8, 42.0], size_mm: 0.6, drill_mm: 0.3, plating_mm: 0.025, antipad_mm: 1.0, start_layer: "F.Cu".into(), end_layer: "B.Cu".into(), kind: ViaKind::Through, net: "GND".into() },
-            Via { pos_mm: [42.0, 42.0], size_mm: 0.6, drill_mm: 0.3, plating_mm: 0.025, antipad_mm: 1.0, start_layer: "F.Cu".into(), end_layer: "B.Cu".into(), kind: ViaKind::Through, net: "VDD_3V3".into() },
-            Via { pos_mm: [22.5, 40.0], size_mm: 0.8, drill_mm: 0.4, plating_mm: 0.025, antipad_mm: 1.2, start_layer: "F.Cu".into(), end_layer: "B.Cu".into(), kind: ViaKind::Through, net: "VDD_3V3".into() },
-            Via { pos_mm: [55.0, 42.0], size_mm: 0.6, drill_mm: 0.3, plating_mm: 0.025, antipad_mm: 1.0, start_layer: "F.Cu".into(), end_layer: "B.Cu".into(), kind: ViaKind::Through, net: "GND".into() },
+            Via {
+                pos_mm: [43.8, 42.0],
+                size_mm: 0.6,
+                drill_mm: 0.3,
+                plating_mm: 0.025,
+                antipad_mm: 1.0,
+                start_layer: "F.Cu".into(),
+                end_layer: "B.Cu".into(),
+                kind: ViaKind::Through,
+                net: "GND".into(),
+            },
+            Via {
+                pos_mm: [42.0, 42.0],
+                size_mm: 0.6,
+                drill_mm: 0.3,
+                plating_mm: 0.025,
+                antipad_mm: 1.0,
+                start_layer: "F.Cu".into(),
+                end_layer: "B.Cu".into(),
+                kind: ViaKind::Through,
+                net: "VDD_3V3".into(),
+            },
+            Via {
+                pos_mm: [22.5, 40.0],
+                size_mm: 0.8,
+                drill_mm: 0.4,
+                plating_mm: 0.025,
+                antipad_mm: 1.2,
+                start_layer: "F.Cu".into(),
+                end_layer: "B.Cu".into(),
+                kind: ViaKind::Through,
+                net: "VDD_3V3".into(),
+            },
+            Via {
+                pos_mm: [55.0, 42.0],
+                size_mm: 0.6,
+                drill_mm: 0.3,
+                plating_mm: 0.025,
+                antipad_mm: 1.0,
+                start_layer: "F.Cu".into(),
+                end_layer: "B.Cu".into(),
+                kind: ViaKind::Through,
+                net: "GND".into(),
+            },
         ];
         let zones = vec![
             Zone {
@@ -972,9 +1183,7 @@ pub fn point_in_poly(p: Point2, poly: &[Point2]) -> bool {
     for i in 0..n {
         let a = poly[i];
         let b = poly[j];
-        if (a[1] > p[1]) != (b[1] > p[1])
-            && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
             inside = !inside;
         }
         j = i;
@@ -998,12 +1207,7 @@ fn track_capsule_polygon(a: Point2, b: Point2, width_mm: f64) -> Option<Vec<Poin
     }
     let nx = -dy / len * hw;
     let ny = dx / len * hw;
-    Some(vec![
-        [a[0] + nx, a[1] + ny],
-        [b[0] + nx, b[1] + ny],
-        [b[0] - nx, b[1] - ny],
-        [a[0] - nx, a[1] - ny],
-    ])
+    Some(vec![[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]])
 }
 
 /// Shortest Euclidean distance between two 2D line segments `ab` and `cd`.
@@ -1023,11 +1227,7 @@ pub fn point_to_segment_distance(p: Point2, a: Point2, b: Point2) -> f64 {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-18 {
-        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let t = if l2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
     let proj = [a[0] + t * dx, a[1] + t * dy];
     (p[0] - proj[0]).hypot(p[1] - proj[1])
 }

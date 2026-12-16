@@ -28,41 +28,37 @@
 //!    efficiency, and Chen-Flynn FMEP running cleanly with RK4 at `dt = 1 ms`, and synthesizes a
 //!    strictly passive drive `rom_shaft` when compiled.
 
-use crate::assemble::P;
 use crate::cfd::defs::fluid_props;
+use crate::exec::run_with_budget;
 use crate::fe::{ElemShape, Mesh};
-use crate::geom::eval::eval_asset_cached;
-use crate::geom::mesh::{mesh_asset_with_spec, resolve_interfaces, ResolvedInterface};
 use crate::geom::ParamEnv;
+use crate::geom::eval::eval_asset_cached;
+use crate::geom::mesh::{ResolvedInterface, mesh_asset_with_spec, resolve_interfaces};
 use crate::mag::linalg::SparseRealCache;
-use crate::mag::link::{bake_sliding_motor_lut, BakedMotorLut};
+use crate::mag::link::{BakedMotorLut, bake_sliding_motor_lut};
 use crate::materials::{TableAsset, TableAxis, TableExtrap, TableInterp};
 use crate::model::{FnSpec, Project, Value};
 use crate::opt::schema::SurrogateKind;
 use crate::opt::surrogate::{RbfKernel, RbfSurrogate};
+use crate::params::P;
 use crate::rom::couple::{
-    heat_interface, INITS, PASSIVITY, ROM_HEAT_INTERFACES, ROM_SHAFT, ROM_THERMAL, SOURCES,
-    TORQUE_SENSES,
+    INITS, PASSIVITY, ROM_HEAT_INTERFACES, ROM_SHAFT, ROM_THERMAL, SOURCES, TORQUE_SENSES, heat_interface,
 };
 use crate::rom::field_rom::{FieldRom, FieldRomOptions};
-use crate::rom::interface::{passivity, scheme, Passivity};
+use crate::rom::interface::{Passivity, passivity, scheme};
 use crate::rom::io::RomFile;
-use crate::rom::linalg::{cholesky, sym_eig, DMat, Lu};
+use crate::rom::linalg::{DMat, Lu, cholesky, sym_eig};
 use crate::rom::opinf::{OutputMap, ReducedSystem, TimeMode};
 use crate::rom::pod::PodOptions;
 use crate::rom::snapshots::{FieldLocation, FieldMeta};
-use crate::run::run_with_budget;
 use crate::validate::analysis_map::param_env;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
-const THERMAL_PHYSICS: &[&str] = &[
-    "Thermal (multiphysics)",
-    "Thermo-elastic (multiphysics)",
-    "Scalar field: heat conduction (Tetra 4_P)",
-];
+const THERMAL_PHYSICS: &[&str] =
+    &["Thermal (multiphysics)", "Thermo-elastic (multiphysics)", "Scalar field: heat conduction (Tetra 4_P)"];
 
 /// Configuration for [`compile_for_realtime`].
 ///
@@ -171,8 +167,7 @@ pub fn inspect_rt_compile_candidates(project: &Project) -> Vec<RtCompileCandidat
                 estimated_speedup: 2000.0,
                 preserves_acoustics: true,
                 requires_opt_in: false,
-                notes: "Replaces per-step 2D FE solves with trilinear MachineLut (< 2 us/step)."
-                    .into(),
+                notes: "Replaces per-step 2D FE solves with trilinear MachineLut (< 2 us/step).".into(),
             });
         }
     }
@@ -192,8 +187,7 @@ pub fn inspect_rt_compile_candidates(project: &Project) -> Vec<RtCompileCandidat
                 estimated_speedup: 250.0,
                 preserves_acoustics: true,
                 requires_opt_in: false,
-                notes: "Passive SPD reduced thermal model coupled implicitly into thermal_net."
-                    .into(),
+                notes: "Passive SPD reduced thermal model coupled implicitly into thermal_net.".into(),
             });
         }
     }
@@ -223,10 +217,8 @@ pub fn inspect_rt_compile_candidates(project: &Project) -> Vec<RtCompileCandidat
     // 3. #10c LBM CFD domains with immersed bodies / rotors
     for c in proj.components.iter().filter(|c| c.kind == "cfd_domain") {
         let mut objs = cfd_domain_objects(proj, c.id);
-        let has_rotor_or_body = objs
-            .iter()
-            .filter_map(|&id| proj.comp(id))
-            .any(|o| matches!(o.kind.as_str(), "cfd_rotor" | "cfd_body"));
+        let has_rotor_or_body =
+            objs.iter().filter_map(|&id| proj.comp(id)).any(|o| matches!(o.kind.as_str(), "cfd_rotor" | "cfd_body"));
         if has_rotor_or_body {
             let mut ids = vec![c.id];
             ids.append(&mut objs);
@@ -239,8 +231,7 @@ pub fn inspect_rt_compile_candidates(project: &Project) -> Vec<RtCompileCandidat
                 estimated_speedup: 5000.0,
                 preserves_acoustics: true,
                 requires_opt_in: false,
-                notes: "Replaces unsteady LBM step with aerodynamic wrench RBF + Jacobian + 60 FPS FieldRom."
-                    .into(),
+                notes: "Replaces unsteady LBM step with aerodynamic wrench RBF + Jacobian + 60 FPS FieldRom.".into(),
             });
         }
     }
@@ -258,8 +249,7 @@ pub fn inspect_rt_compile_candidates(project: &Project) -> Vec<RtCompileCandidat
             component_ids: cluster,
             label,
             source_method: "1D compressible Euler pipes + cylinder + Cantera".into(),
-            target_method: "MvemEngineModel (Hendricks-Sorenson isothermal filling-emptying, dt=1 ms)"
-                .into(),
+            target_method: "MvemEngineModel (Hendricks-Sorenson isothermal filling-emptying, dt=1 ms)".into(),
             estimated_speedup: 50.0,
             preserves_acoustics: false,
             requires_opt_in: true,
@@ -273,10 +263,7 @@ pub fn inspect_rt_compile_candidates(project: &Project) -> Vec<RtCompileCandidat
 
 /// Explicitly compiles slow physical domains of `project` into real-time surrogates and ROMs,
 /// returning a cloned fast-fidelity [`Project`] without mutating the input `project`.
-pub fn compile_for_realtime(
-    project: &Project,
-    cfg: &RtCompileConfig,
-) -> Result<RtCompiledModel, String> {
+pub fn compile_for_realtime(project: &Project, cfg: &RtCompileConfig) -> Result<RtCompiledModel, String> {
     let mut compiled = project.rooted().into_owned();
     let mut validations: Vec<DomainValidation> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -288,12 +275,8 @@ pub fn compile_for_realtime(
     // #10a: Electric machines (mag_domain_2d sliding-band -> el_pmsm + MachineLut)
     // ---------------------------------------------------------------------
     if cfg.bake_motor_lut {
-        let dom_ids: Vec<u32> = compiled
-            .components
-            .iter()
-            .filter(|c| c.kind == "mag_domain_2d")
-            .map(|c| c.id)
-            .collect();
+        let dom_ids: Vec<u32> =
+            compiled.components.iter().filter(|c| c.kind == "mag_domain_2d").map(|c| c.id).collect();
         for dom_id in dom_ids {
             let cluster = magnetic_cluster_ids(&compiled, dom_id);
             let is_rot_sl = cluster.iter().any(|&cid| {
@@ -307,10 +290,7 @@ pub fn compile_for_realtime(
             if !is_rot_sl {
                 continue;
             }
-            let name = compiled
-                .comp(dom_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("Motor {dom_id}"));
+            let name = compiled.comp(dom_id).map(|c| c.name.clone()).unwrap_or_else(|| format!("Motor {dom_id}"));
             let baked = bake_motor_machine_lut(&compiled, dom_id, cfg)?;
             if baked.max_rel_error > cfg.max_rel_error {
                 warnings.push(format!(
@@ -353,15 +333,10 @@ pub fn compile_for_realtime(
             .map(|c| c.id)
             .collect();
         for sid in solid_ids {
-            let name = compiled
-                .comp(sid)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("FE Solid {sid}"));
+            let name = compiled.comp(sid).map(|c| c.name.clone()).unwrap_or_else(|| format!("FE Solid {sid}"));
             let wired_ifaces = connected_solid_heat_interfaces(&compiled, sid);
             if wired_ifaces.is_empty() {
-                warnings.push(format!(
-                    "Thermal FE solid '{name}' has no wired thermal interfaces; skipped"
-                ));
+                warnings.push(format!("Thermal FE solid '{name}' has no wired thermal interfaces; skipped"));
                 continue;
             }
             if wired_ifaces.len() > ROM_HEAT_INTERFACES {
@@ -413,31 +388,18 @@ pub fn compile_for_realtime(
     // #10c: CFD aerodynamic surrogate + 60 FPS FieldRom
     // ---------------------------------------------------------------------
     if cfg.bake_cfd_surrogate {
-        let cfd_ids: Vec<u32> = compiled
-            .components
-            .iter()
-            .filter(|c| c.kind == "cfd_domain")
-            .map(|c| c.id)
-            .collect();
+        let cfd_ids: Vec<u32> = compiled.components.iter().filter(|c| c.kind == "cfd_domain").map(|c| c.id).collect();
         for dom_id in cfd_ids {
             let objs = cfd_domain_objects(&compiled, dom_id);
-            let rotors: Vec<u32> = objs
-                .iter()
-                .copied()
-                .filter(|&id| compiled.comp(id).is_some_and(|c| c.kind == "cfd_rotor"))
-                .collect();
-            let bodies: Vec<u32> = objs
-                .iter()
-                .copied()
-                .filter(|&id| compiled.comp(id).is_some_and(|c| c.kind == "cfd_body"))
-                .collect();
+            let rotors: Vec<u32> =
+                objs.iter().copied().filter(|&id| compiled.comp(id).is_some_and(|c| c.kind == "cfd_rotor")).collect();
+            let bodies: Vec<u32> =
+                objs.iter().copied().filter(|&id| compiled.comp(id).is_some_and(|c| c.kind == "cfd_body")).collect();
             if rotors.is_empty() && bodies.is_empty() {
                 continue;
             }
-            let dom_name = compiled
-                .comp(dom_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("CFD Domain {dom_id}"));
+            let dom_name =
+                compiled.comp(dom_id).map(|c| c.name.clone()).unwrap_or_else(|| format!("CFD Domain {dom_id}"));
             let baked = bake_cfd_surrogate_for_domain(&compiled, dom_id, &rotors, &bodies, cfg)?;
             if let Some(table) = baked.aero_table.clone() {
                 compiled.tables.push(table);
@@ -463,14 +425,7 @@ pub fn compile_for_realtime(
                 });
                 if !has_free_mech_body && rotors.len() == 1 {
                     let rotor_mount_wired = has_wired_interface(&compiled, *rotor_id, "mount");
-                    replace_cfd_rotor_with_rom_shaft(
-                        &mut compiled,
-                        dom_id,
-                        &objs,
-                        *rotor_id,
-                        shaft_rom,
-                        cfg,
-                    )?;
+                    replace_cfd_rotor_with_rom_shaft(&mut compiled, dom_id, &objs, *rotor_id, shaft_rom, cfg)?;
                     if rotor_mount_wired {
                         warnings.push(format!(
                             "CFD rotor in '{dom_name}' had 'mount' thrust interface wired: replaced shaft load with rom_shaft; axial thrust omitted from 1D shaft element (retained in aerodynamic TableAsset)"
@@ -539,10 +494,7 @@ pub fn compile_for_realtime(
             )?;
             let passive = pas.passive() && pas.stable();
             if cfg.verify_passivity && !passive {
-                return Err(format!(
-                    "MVEM shaft ROM for '{label}' failed passivity verification: {}",
-                    pas.summary()
-                ));
+                return Err(format!("MVEM shaft ROM for '{label}' failed passivity verification: {}", pas.summary()));
             }
             if baked.mvem.max_rel_error > cfg.max_rel_error {
                 warnings.push(format!(
@@ -576,18 +528,10 @@ pub fn compile_for_realtime(
         }
     }
 
-    let estimated_total_speedup = if work_after > 0.0 && work_before > 0.0 {
-        (work_before / work_after).max(1.0)
-    } else {
-        1.0
-    };
+    let estimated_total_speedup =
+        if work_after > 0.0 && work_before > 0.0 { (work_before / work_after).max(1.0) } else { 1.0 };
 
-    Ok(RtCompiledModel {
-        project: compiled,
-        validations,
-        estimated_total_speedup,
-        warnings,
-    })
+    Ok(RtCompiledModel { project: compiled, validations, estimated_total_speedup, warnings })
 }
 
 // =========================================================================
@@ -615,12 +559,8 @@ pub fn bake_motor_machine_lut(
 fn magnetic_cluster_ids(project: &Project, domain_id: u32) -> Vec<u32> {
     let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
     for con in &project.connections {
-        let a_mag = project
-            .comp(con.a.comp)
-            .is_some_and(|c| crate::mag::is_magnetic(&c.kind));
-        let b_mag = project
-            .comp(con.b.comp)
-            .is_some_and(|c| crate::mag::is_magnetic(&c.kind));
+        let a_mag = project.comp(con.a.comp).is_some_and(|c| crate::mag::is_magnetic(&c.kind));
+        let b_mag = project.comp(con.b.comp).is_some_and(|c| crate::mag::is_magnetic(&c.kind));
         if a_mag && b_mag {
             adj.entry(con.a.comp).or_default().push(con.b.comp);
             adj.entry(con.b.comp).or_default().push(con.a.comp);
@@ -649,9 +589,7 @@ fn replace_sliding_motor_with_pmsm(
     baked: &BakedMotorLut,
 ) -> Result<(), String> {
     let cluster_set: HashSet<u32> = cluster.iter().copied().collect();
-    let dom = project
-        .comp(dom_id)
-        .ok_or_else(|| format!("missing mag_domain_2d component {dom_id}"))?;
+    let dom = project.comp(dom_id).ok_or_else(|| format!("missing mag_domain_2d component {dom_id}"))?;
     let pos = dom.pos;
     let base_name = dom.name.clone();
 
@@ -694,8 +632,7 @@ fn replace_sliding_motor_with_pmsm(
         }
     }
 
-    let lut_json = serde_json::to_string(&baked.lut)
-        .map_err(|e| format!("failed to serialize MachineLut: {e}"))?;
+    let lut_json = serde_json::to_string(&baked.lut).map_err(|e| format!("failed to serialize MachineLut: {e}"))?;
 
     let pmsm_id = project.add("el_pmsm", pos);
     project.rename(pmsm_id, &format!("{base_name} (LUT)"));
@@ -726,10 +663,7 @@ fn replace_sliding_motor_with_pmsm(
         // Synthesize star-connected 3-phase current sources so MNA branches (a, b, c) are valid.
         let gnd_id = project.add("el_ground", [pos[0] - 260.0, pos[1] + 80.0]);
         for (k, pin) in phase_pins.iter().enumerate() {
-            let src_id = project.add(
-                "el_isource",
-                [pos[0] - 140.0, pos[1] - 70.0 + 70.0 * (k as f32)],
-            );
+            let src_id = project.add("el_isource", [pos[0] - 140.0, pos[1] - 70.0 + 70.0 * (k as f32)]);
             project.set(src_id, "wave", Value::Choice("Function".into()));
             let fn_spec = phase_isrc[k].clone().unwrap_or(FnSpec::Const { v: 0.0 });
             project.set(src_id, "fn", Value::Func(fn_spec));
@@ -807,11 +741,7 @@ struct SparseThermalFom {
 /// and Schur-complement passivity on port feedthrough `D_hat` (`D_hat >= B_hat^T G_hat^-1 B_hat`)
 /// so the resulting thermal admittance realizes a passive positive-real continuous and backward-Euler
 /// transfer function (KYP dissipation inequality).
-pub fn enforce_spd_thermal_passivity(
-    g_hat: &mut DMat,
-    b_hat: &DMat,
-    d_hat: &mut DMat,
-) -> Result<(), String> {
+pub fn enforce_spd_thermal_passivity(g_hat: &mut DMat, b_hat: &DMat, d_hat: &mut DMat) -> Result<(), String> {
     let r = g_hat.rows;
     let m = b_hat.cols;
     if r != g_hat.cols || b_hat.rows != r || d_hat.rows != m || d_hat.cols != m {
@@ -871,10 +801,7 @@ pub fn enforce_spd_thermal_passivity(
 }
 
 /// Bakes a passive SPD reduced thermal model from a [`ThermalNetworkData`] full-order system.
-pub fn bake_passive_thermal_rom(
-    net: &ThermalNetworkData,
-    cfg: &RtCompileConfig,
-) -> Result<BakedThermalRom, String> {
+pub fn bake_passive_thermal_rom(net: &ThermalNetworkData, cfg: &RtCompileConfig) -> Result<BakedThermalRom, String> {
     let fom = build_sparse_fom_from_network(net)?;
     bake_thermal_from_sparse_fom(&fom, cfg)
 }
@@ -898,10 +825,7 @@ pub fn bake_passive_thermal_rom_for_solid(
     let t0 = p.num("T0")?;
     let t_amb = project.study.circuit.t_amb + 273.15;
 
-    let geom_ref = comp
-        .geom
-        .as_ref()
-        .ok_or_else(|| format!("{}: fe_solid has no bound GeometryAsset", comp.name))?;
+    let geom_ref = comp.geom.as_ref().ok_or_else(|| format!("{}: fe_solid has no bound GeometryAsset", comp.name))?;
     let asset = project
         .geometry(geom_ref.asset_id)
         .ok_or_else(|| format!("{}: missing GeometryAsset {}", comp.name, geom_ref.asset_id))?;
@@ -913,16 +837,7 @@ pub fn bake_passive_thermal_rom_for_solid(
     let mesh = mesh_asset_with_spec(asset, &spec, &env, Some(&project.geometries), None)?;
     let resolved = resolve_interfaces(&mesh, asset, Some(&outcome.preview))?;
 
-    let fom = assemble_thermal_fe_solid_fom(
-        &comp.name,
-        &mesh,
-        &resolved,
-        wired_ifaces,
-        k_th,
-        rho * cp,
-        t0,
-        t_amb,
-    )?;
+    let fom = assemble_thermal_fe_solid_fom(&comp.name, &mesh, &resolved, wired_ifaces, k_th, rho * cp, t0, t_amb)?;
     bake_thermal_from_sparse_fom(&fom, cfg)
 }
 
@@ -931,10 +846,7 @@ fn build_sparse_fom_from_network(net: &ThermalNetworkData) -> Result<SparseTherm
         return Err("ThermalNetworkData: empty or mismatched capacitance vector".into());
     }
     if net.ports.is_empty() || net.ports.len() > ROM_HEAT_INTERFACES {
-        return Err(format!(
-            "ThermalNetworkData: expected 1..={ROM_HEAT_INTERFACES} ports, got {}",
-            net.ports.len()
-        ));
+        return Err(format!("ThermalNetworkData: expected 1..={ROM_HEAT_INTERFACES} ports, got {}", net.ports.len()));
     }
     let n = net.n_nodes;
     let m_diag: Vec<f64> = net.cap.iter().map(|&c| c.max(1e-12)).collect();
@@ -986,9 +898,7 @@ fn build_sparse_fom_from_network(net: &ThermalNetworkData) -> Result<SparseTherm
     }
 
     let c_total: f64 = m_diag.iter().sum();
-    let g_avg = (g_tot / (net.cond_edges.len().max(1) as f64))
-        .max(port_g_sum.iter().sum::<f64>())
-        .max(1e-6);
+    let g_avg = (g_tot / (net.cond_edges.len().max(1) as f64)).max(port_g_sum.iter().sum::<f64>()).max(1e-6);
     let tau_diff = (c_total / g_avg).clamp(1e-3, 1e4);
 
     Ok(SparseThermalFom {
@@ -1007,7 +917,6 @@ fn build_sparse_fom_from_network(net: &ThermalNetworkData) -> Result<SparseTherm
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_thermal_fe_solid_fom(
     name: &str,
     mesh: &Mesh,
@@ -1035,9 +944,7 @@ fn assemble_thermal_fe_solid_fom(
         }
     }
     let span = [pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]];
-    let char_len = (span[0] * span[0] + span[1] * span[1] + span[2] * span[2])
-        .sqrt()
-        .max(1e-4);
+    let char_len = (span[0] * span[0] + span[1] * span[1] + span[2] * span[2]).sqrt().max(1e-4);
 
     match lin {
         ElemShape::Tet4 => {
@@ -1046,12 +953,7 @@ fn assemble_thermal_fe_solid_fom(
                     continue;
                 }
                 let idx = [el[0] as usize, el[1] as usize, el[2] as usize, el[3] as usize];
-                let p = [
-                    mesh.nodes[idx[0]],
-                    mesh.nodes[idx[1]],
-                    mesh.nodes[idx[2]],
-                    mesh.nodes[idx[3]],
-                ];
+                let p = [mesh.nodes[idx[0]], mesh.nodes[idx[1]], mesh.nodes[idx[2]], mesh.nodes[idx[3]]];
                 // Columns of J = [p1 - p0, p2 - p0, p3 - p0]
                 let j = [
                     [p[1][0] - p[0][0], p[2][0] - p[0][0], p[3][0] - p[0][0]],
@@ -1076,10 +978,8 @@ fn assemble_thermal_fe_solid_fom(
                 let kv = k_th * vol;
                 for a in 0..4 {
                     for b in 0..4 {
-                        let ke = kv
-                            * (grads[a][0] * grads[b][0]
-                                + grads[a][1] * grads[b][1]
-                                + grads[a][2] * grads[b][2]);
+                        let ke =
+                            kv * (grads[a][0] * grads[b][0] + grads[a][1] * grads[b][1] + grads[a][2] * grads[b][2]);
                         trips.push((idx[a], idx[b], ke));
                     }
                 }
@@ -1148,10 +1048,8 @@ fn assemble_thermal_fe_solid_fom(
                             let kdv = k_th * dv;
                             for a in 0..8 {
                                 for b in 0..8 {
-                                    ke_loc[a][b] += kdv
-                                        * (gx[a][0] * gx[b][0]
-                                            + gx[a][1] * gx[b][1]
-                                            + gx[a][2] * gx[b][2]);
+                                    ke_loc[a][b] +=
+                                        kdv * (gx[a][0] * gx[b][0] + gx[a][1] * gx[b][1] + gx[a][2] * gx[b][2]);
                                 }
                             }
                         }
@@ -1167,10 +1065,7 @@ fn assemble_thermal_fe_solid_fom(
             }
         }
         other => {
-            return Err(format!(
-                "{name}: unsupported 3D thermal FE element shape {:?} (expected Tet4 or Hex8)",
-                other
-            ));
+            return Err(format!("{name}: unsupported 3D thermal FE element shape {:?} (expected Tet4 or Hex8)", other));
         }
     }
 
@@ -1276,10 +1171,7 @@ fn assemble_thermal_fe_solid_fom(
     })
 }
 
-fn bake_thermal_from_sparse_fom(
-    fom: &SparseThermalFom,
-    cfg: &RtCompileConfig,
-) -> Result<BakedThermalRom, String> {
+fn bake_thermal_from_sparse_fom(fom: &SparseThermalFom, cfg: &RtCompileConfig) -> Result<BakedThermalRom, String> {
     let n = fom.n;
     let m = fom.port_b.len();
     let max_rank = cfg.rom_rank.max(m + 2).min(n);
@@ -1299,11 +1191,7 @@ fn bake_thermal_from_sparse_fom(
 
     // 2. Multi-rate Backward-Euler step trajectories excited sequentially on each port (zero initial
     //    temperature shift dT = T - T_0, quasi-static subtracted for clean dynamic POD enrichment).
-    let dts = [
-        0.002 * fom.tau_diff,
-        0.02 * fom.tau_diff,
-        0.2 * fom.tau_diff,
-    ];
+    let dts = [0.002 * fom.tau_diff, 0.02 * fom.tau_diff, 0.2 * fom.tau_diff];
     let steps_per_stage = 8usize;
     let mut dyn_snaps: Vec<Vec<f64>> = Vec::new();
     let mut sys_solver = SparseRealCache::default();
@@ -1510,9 +1398,7 @@ fn bake_thermal_from_sparse_fom(
                 .ok_or_else(|| "missing cached validation factorization".to_string())?
         };
         let bu_rom = sys.b.matvec(&u_vec);
-        let rhs_rom: Vec<f64> = (0..r)
-            .map(|i| x_rom[i] + val_dt * (sys.c[i] + bu_rom[i]))
-            .collect();
+        let rhs_rom: Vec<f64> = (0..r).map(|i| x_rom[i] + val_dt * (sys.c[i] + bu_rom[i])).collect();
         x_rom = rom_be_lu.solve(&rhs_rom);
         let q_rom = sys.output(&x_rom, &u_vec);
 
@@ -1563,18 +1449,9 @@ fn connected_solid_heat_interfaces(project: &Project, solid_id: u32) -> Vec<Stri
 }
 
 fn dense_lumped_thermal_clusters(project: &Project, min_nodes: usize) -> Vec<Vec<u32>> {
-    let mass_ids: HashSet<u32> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == "th_mass")
-        .map(|c| c.id)
-        .collect();
-    let cond_ids: HashSet<u32> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == "th_conduction")
-        .map(|c| c.id)
-        .collect();
+    let mass_ids: HashSet<u32> = project.components.iter().filter(|c| c.kind == "th_mass").map(|c| c.id).collect();
+    let cond_ids: HashSet<u32> =
+        project.components.iter().filter(|c| c.kind == "th_conduction").map(|c| c.id).collect();
     if mass_ids.len() < min_nodes {
         return Vec::new();
     }
@@ -1620,9 +1497,7 @@ fn replace_fe_solid_with_rom_thermal(
     baked: &BakedThermalRom,
     cfg: &RtCompileConfig,
 ) -> Result<(), String> {
-    let solid = project
-        .comp(solid_id)
-        .ok_or_else(|| format!("missing fe_solid {solid_id}"))?;
+    let solid = project.comp(solid_id).ok_or_else(|| format!("missing fe_solid {solid_id}"))?;
     let pos = solid.pos;
     let base_name = solid.name.clone();
 
@@ -1644,10 +1519,7 @@ fn replace_fe_solid_with_rom_thermal(
         if let Some(other) = project.comp_mut(other_id)
             && matches!(other.kind.as_str(), "th_convection" | "th_radiation")
         {
-            let explicit_positive = other
-                .params
-                .get("area")
-                .is_some_and(|v| matches!(v, Value::Num(a) if *a > 0.0));
+            let explicit_positive = other.params.get("area").is_some_and(|v| matches!(v, Value::Num(a) if *a > 0.0));
             if !explicit_positive {
                 other.params.insert("area".into(), Value::Num(port_area));
             }
@@ -1753,14 +1625,11 @@ fn aero_trend_basis(full: &[f64; 7], active_dims: &[usize]) -> Vec<f64> {
 impl AeroForceSurrogate {
     /// Fits `(F_aero, T_aero)` trend + RBF regressors across active (varying) input dimensions.
     pub fn fit(samples: &[AeroSample]) -> Result<Self, String> {
-        use faer::linalg::solvers::SolveLstsq;
         use faer::Mat;
+        use faer::linalg::solvers::SolveLstsq;
 
         if samples.len() < 4 {
-            return Err(format!(
-                "AeroForceSurrogate::fit needs at least 4 samples (got {})",
-                samples.len()
-            ));
+            return Err(format!("AeroForceSurrogate::fit needs at least 4 samples (got {})", samples.len()));
         }
         let mut bounds = [(f64::INFINITY, f64::NEG_INFINITY); 7];
         for s in samples {
@@ -1772,9 +1641,7 @@ impl AeroForceSurrogate {
         }
         let ref_point: [f64; 7] = std::array::from_fn(|j| 0.5 * (bounds[j].0 + bounds[j].1));
         // Detect varying columns so zero-span dimensions never rank-defeat RBF linear tails.
-        let active_dims: Vec<usize> = (0..7)
-            .filter(|&j| (bounds[j].1 - bounds[j].0) > 1e-12)
-            .collect();
+        let active_dims: Vec<usize> = (0..7).filter(|&j| (bounds[j].1 - bounds[j].0) > 1e-12).collect();
 
         let x_red: Vec<Vec<f64>> = samples
             .iter()
@@ -1794,15 +1661,9 @@ impl AeroForceSurrogate {
         let mut basis_rows: Vec<Vec<f64>> = Vec::new();
         let mut trend_qr = None;
         if use_trend {
-            basis_rows = samples
-                .iter()
-                .map(|s| aero_trend_basis(&s.feature_vec(), &active_dims))
-                .collect();
+            basis_rows = samples.iter().map(|s| aero_trend_basis(&s.feature_vec(), &active_dims)).collect();
             for j in 0..nb {
-                let sc = basis_rows
-                    .iter()
-                    .map(|r| r[j].abs())
-                    .fold(0.0_f64, f64::max);
+                let sc = basis_rows.iter().map(|r| r[j].abs()).fold(0.0_f64, f64::max);
                 trend_scales[j] = if sc > 1e-12 { sc } else { 1.0 };
             }
             let phi = Mat::<f64>::from_fn(n, nb, |i, j| basis_rows[i][j] / trend_scales[j]);
@@ -1817,10 +1678,8 @@ impl AeroForceSurrogate {
         let mut torque_models: [Option<RbfSurrogate>; 3] = [None, None, None];
 
         for c in 0..6 {
-            let y: Vec<f64> = samples
-                .iter()
-                .map(|s| if c < 3 { s.force_aero[c] } else { s.torque_aero[c - 3] })
-                .collect();
+            let y: Vec<f64> =
+                samples.iter().map(|s| if c < 3 { s.force_aero[c] } else { s.torque_aero[c - 3] }).collect();
             let y_mean = y.iter().sum::<f64>() / (y.len() as f64);
             let y_min = y.iter().copied().fold(f64::INFINITY, f64::min);
             let y_max = y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1843,9 +1702,7 @@ impl AeroForceSurrogate {
                 let mut res = Vec::with_capacity(n);
                 let mut res_max = 0.0_f64;
                 for i in 0..n {
-                    let pred: f64 = (0..nb)
-                        .map(|j| coeffs[j] * (basis_rows[i][j] / trend_scales[j]))
-                        .sum();
+                    let pred: f64 = (0..nb).map(|j| coeffs[j] * (basis_rows[i][j] / trend_scales[j])).sum();
                     let r = y[i] - pred;
                     res_max = res_max.max(r.abs());
                     res.push(r);
@@ -1890,8 +1747,7 @@ impl AeroForceSurrogate {
                     }
                 }
             }
-            let best = best
-                .ok_or_else(|| format!("AeroForceSurrogate::fit failed for wrench component {c}"))?;
+            let best = best.ok_or_else(|| format!("AeroForceSurrogate::fit failed for wrench component {c}"))?;
             let res_span = (r_max - r_min).max(1e-12);
             let phys_rmse = best.nrmse_loo * res_span;
             let orig_span = (y_max - y_min).max(1e-12);
@@ -1900,11 +1756,7 @@ impl AeroForceSurrogate {
                 best.q2_loo
             } else {
                 let ss_tot: f64 = y.iter().map(|&v| (v - y_mean).powi(2)).sum();
-                if ss_tot > 1e-30 {
-                    1.0 - (phys_rmse * phys_rmse * (n as f64)) / ss_tot
-                } else {
-                    1.0
-                }
+                if ss_tot > 1e-30 { 1.0 - (phys_rmse * phys_rmse * (n as f64)) / ss_tot } else { 1.0 }
             };
             if c < 3 {
                 force_models[c] = Some(best);
@@ -1935,20 +1787,12 @@ impl AeroForceSurrogate {
             );
         }
         let x: Vec<f64> = self.active_dims.iter().map(|&d| full[d]).collect();
-        let basis = if !self.trend_scales.is_empty() {
-            Some(aero_trend_basis(full, &self.active_dims))
-        } else {
-            None
-        };
+        let basis = if !self.trend_scales.is_empty() { Some(aero_trend_basis(full, &self.active_dims)) } else { None };
         let eval_comp = |c: usize, model: &Option<RbfSurrogate>| -> f64 {
             let coeffs = &self.trend_coeffs[c];
             if !coeffs.is_empty() {
                 let b = basis.as_ref().unwrap();
-                let trend: f64 = coeffs
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &cj)| cj * (b[j] / self.trend_scales[j]))
-                    .sum();
+                let trend: f64 = coeffs.iter().enumerate().map(|(j, &cj)| cj * (b[j] / self.trend_scales[j])).sum();
                 trend + model.as_ref().map_or(0.0, |m| m.predict(&x))
             } else {
                 model.as_ref().map_or(self.const_wrench[c], |m| m.predict(&x))
@@ -1960,52 +1804,21 @@ impl AeroForceSurrogate {
     }
 
     /// Evaluates surrogate aerodynamic wrench `(F_aero [N], T_aero [N*m])` at `(v_body, omega_body, rpm)`.
-    pub fn predict(
-        &self,
-        vel_body: [f64; 3],
-        omega_body: [f64; 3],
-        rpm: f64,
-    ) -> ([f64; 3], [f64; 3]) {
-        let full = [
-            vel_body[0],
-            vel_body[1],
-            vel_body[2],
-            omega_body[0],
-            omega_body[1],
-            omega_body[2],
-            rpm,
-        ];
+    pub fn predict(&self, vel_body: [f64; 3], omega_body: [f64; 3], rpm: f64) -> ([f64; 3], [f64; 3]) {
+        let full = [vel_body[0], vel_body[1], vel_body[2], omega_body[0], omega_body[1], omega_body[2], rpm];
         self.eval_at(&full)
     }
 
     /// Computes the aerodynamic velocity damping Jacobian `C_aero = dF_aero / dv_body` [N*s/m]
     /// via symmetric central finite differences (O(h^2)).
-    pub fn damping_jacobian(
-        &self,
-        vel_body: [f64; 3],
-        omega_body: [f64; 3],
-        rpm: f64,
-    ) -> [[f64; 3]; 3] {
+    pub fn damping_jacobian(&self, vel_body: [f64; 3], omega_body: [f64; 3], rpm: f64) -> [[f64; 3]; 3] {
         let w = self.wrench_jacobian(vel_body, omega_body, rpm);
         std::array::from_fn(|i| [w[i][0], w[i][1], w[i][2]])
     }
 
     /// Computes full 6x7 finite-difference aerodynamic Jacobian `d(F_aero, T_aero) / d(v, omega, rpm)`.
-    pub fn wrench_jacobian(
-        &self,
-        vel_body: [f64; 3],
-        omega_body: [f64; 3],
-        rpm: f64,
-    ) -> [[f64; 7]; 6] {
-        let base = [
-            vel_body[0],
-            vel_body[1],
-            vel_body[2],
-            omega_body[0],
-            omega_body[1],
-            omega_body[2],
-            rpm,
-        ];
+    pub fn wrench_jacobian(&self, vel_body: [f64; 3], omega_body: [f64; 3], rpm: f64) -> [[f64; 7]; 6] {
+        let base = [vel_body[0], vel_body[1], vel_body[2], omega_body[0], omega_body[1], omega_body[2], rpm];
         let mut jac = [[0.0_f64; 7]; 6];
         for &d in &self.active_dims {
             let span = (self.bounds[d].1 - self.bounds[d].0).abs();
@@ -2114,12 +1927,7 @@ pub fn bake_cfd_aero_surrogate(
     let (field_rom, field_rel_error) = if let Some((fparams, fields, pnames, meta)) = field_snapshots {
         let rank = cfg.rom_rank.clamp(2, fields.len().min(fields[0].len()).max(2));
         let opts = FieldRomOptions {
-            pod: PodOptions {
-                energy: 0.99999,
-                max_rank: rank,
-                center: true,
-                weights: None,
-            },
+            pod: PodOptions { energy: 0.99999, max_rank: rank, center: true, weights: None },
             kind: SurrogateKind::Rbf,
             ..Default::default()
         };
@@ -2178,14 +1986,10 @@ fn bake_cfd_surrogate_for_domain(
     bodies: &[u32],
     cfg: &RtCompileConfig,
 ) -> Result<BakedCfdDomain, String> {
-    let dom = project
-        .comp(dom_id)
-        .ok_or_else(|| format!("missing cfd_domain {dom_id}"))?;
+    let dom = project.comp(dom_id).ok_or_else(|| format!("missing cfd_domain {dom_id}"))?;
     let dp = P { comp: dom, project, case: 0 };
     let fluid = dp.choice("fluid");
-    let rho = fluid_props(&fluid)
-        .map(|f| f[0])
-        .unwrap_or_else(|| dp.num("rho").unwrap_or(1.204).max(1e-3));
+    let rho = fluid_props(&fluid).map(|f| f[0]).unwrap_or_else(|| dp.num("rho").unwrap_or(1.204).max(1e-3));
     let u_inf_nom = match dp.func("u_inf") {
         FnSpec::Const { v } => v.abs(),
         _ => 10.0,
@@ -2193,9 +1997,7 @@ fn bake_cfd_surrogate_for_domain(
     .max(5.0);
 
     if let Some(&rotor_id) = rotors.first() {
-        let rc = project
-            .comp(rotor_id)
-            .ok_or_else(|| format!("missing cfd_rotor {rotor_id}"))?;
+        let rc = project.comp(rotor_id).ok_or_else(|| format!("missing cfd_rotor {rotor_id}"))?;
         let rp = P { comp: rc, project, case: 0 };
         let blades = rp.int("blades").unwrap_or(2).max(1) as f64;
         let radius = (0.5 * rp.num("diameter").unwrap_or(0.254)).max(0.01);
@@ -2244,10 +2046,7 @@ fn bake_cfd_surrogate_for_domain(
                     let phi = u_a.atan2(u_t);
                     let (cl, _) = bet_blade_polar(beta - phi);
                     let f_tip = (2.0 / PI)
-                        * (-0.5 * blades * (radius - r) / (r * phi.sin().abs().max(0.05)))
-                            .exp()
-                            .clamp(0.0, 1.0)
-                            .acos();
+                        * (-0.5 * blades * (radius - r) / (r * phi.sin().abs().max(0.05))).exp().clamp(0.0, 1.0).acos();
                     let w2 = u_a * u_a + u_t * u_t;
                     let d_t = 0.5 * rho * w2 * chord * blades * cl * phi.cos() * f_tip.max(0.05) * dr;
                     let d_a = 2.0 * PI * r * dr;
@@ -2257,10 +2056,7 @@ fn bake_cfd_surrogate_for_domain(
                 let u_a = v_ax + v_ind;
                 let phi = u_a.atan2(u_t);
                 let f_tip = (2.0 / PI)
-                    * (-0.5 * blades * (radius - r) / (r * phi.sin().abs().max(0.05)))
-                        .exp()
-                        .clamp(0.0, 1.0)
-                        .acos();
+                    * (-0.5 * blades * (radius - r) / (r * phi.sin().abs().max(0.05))).exp().clamp(0.0, 1.0).acos();
                 let (cl, cd) = bet_blade_polar(beta - phi);
                 let w2 = u_a * u_a + u_t * u_t;
                 let c_th = cl * phi.cos() - cd * phi.sin();
@@ -2393,18 +2189,12 @@ fn bake_cfd_surrogate_for_domain(
             None
         };
 
-        return Ok(BakedCfdDomain {
-            bundle,
-            aero_table: Some(table),
-            shaft_rom,
-        });
+        return Ok(BakedCfdDomain { bundle, aero_table: Some(table), shaft_rom });
     }
 
     // Bluff-body drag sweep fallback when domain contains cfd_body without cfd_rotor.
     let bid = bodies[0];
-    let bc = project
-        .comp(bid)
-        .ok_or_else(|| format!("missing cfd_body {bid}"))?;
+    let bc = project.comp(bid).ok_or_else(|| format!("missing cfd_body {bid}"))?;
     let bp = P { comp: bc, project, case: 0 };
     let a_ref = bp.num("a_ref").unwrap_or(0.05).max(1e-4);
     let cd = 1.05;
@@ -2433,10 +2223,8 @@ fn bake_cfd_surrogate_for_domain(
             .collect()
     });
     let fparams: Vec<Vec<f64>> = speeds.iter().map(|&u| vec![u]).collect();
-    let ffields: Vec<Vec<f64>> = speeds
-        .iter()
-        .map(|&u| (0..16).map(|k| u * (1.0 - 0.5 / (1.0 + (k as f64) * 0.2))).collect())
-        .collect();
+    let ffields: Vec<Vec<f64>> =
+        speeds.iter().map(|&u| (0..16).map(|k| u * (1.0 - 0.5 / (1.0 + (k as f64) * 0.2))).collect()).collect();
     let meta = FieldMeta {
         name: format!("{} wake velocity", dom.name),
         unit: "m/s".into(),
@@ -2444,16 +2232,8 @@ fn bake_cfd_surrogate_for_domain(
         mesh: None,
         labels: (0..16).map(|k| format!("p_{k}")).collect(),
     };
-    let bundle = bake_cfd_aero_surrogate(
-        &samples,
-        Some((&fparams, &ffields, vec!["u_free".into()], meta)),
-        cfg,
-    )?;
-    Ok(BakedCfdDomain {
-        bundle,
-        aero_table: None,
-        shaft_rom: None,
-    })
+    let bundle = bake_cfd_aero_surrogate(&samples, Some((&fparams, &ffields, vec!["u_free".into()], meta)), cfg)?;
+    Ok(BakedCfdDomain { bundle, aero_table: None, shaft_rom: None })
 }
 
 fn u_ax_abs(v: f64) -> f64 {
@@ -2468,9 +2248,7 @@ fn replace_cfd_rotor_with_rom_shaft(
     shaft_rom: &ReducedSystem,
     cfg: &RtCompileConfig,
 ) -> Result<(), String> {
-    let dom = project
-        .comp(dom_id)
-        .ok_or_else(|| format!("missing cfd_domain {dom_id}"))?;
+    let dom = project.comp(dom_id).ok_or_else(|| format!("missing cfd_domain {dom_id}"))?;
     let pos = dom.pos;
     let name = dom.name.clone();
     let mut cluster: HashSet<u32> = objs.iter().copied().collect();
@@ -2617,11 +2395,7 @@ impl MvemEngineModel {
         let p_amb = g.p_amb_pa.max(1e3);
         let gam = g.gamma.max(1.05);
         let p_crit_ratio = (2.0 / (gam + 1.0)).powf(gam / (gam - 1.0));
-        let (p_hi, p_lo, sign) = if p_amb >= pm {
-            (p_amb, pm, 1.0)
-        } else {
-            (pm, p_amb, -1.0)
-        };
+        let (p_hi, p_lo, sign) = if p_amb >= pm { (p_amb, pm, 1.0) } else { (pm, p_amb, -1.0) };
         let pr = (p_lo / p_hi).clamp(1e-6, 1.0);
         let psi = if pr <= p_crit_ratio {
             (gam * (2.0 / (gam + 1.0)).powf((gam + 1.0) / (gam - 1.0))).sqrt()
@@ -2655,12 +2429,7 @@ impl MvemEngineModel {
     }
 
     /// Computes `(torque_ind [N*m], torque_fmep [N*m], torque_brake [N*m])` at `(rpm, p_m, phi)`.
-    pub fn indicated_and_friction_torque(
-        &self,
-        rpm: f64,
-        p_m_pa: f64,
-        phi: f64,
-    ) -> (f64, f64, f64) {
+    pub fn indicated_and_friction_torque(&self, rpm: f64, p_m_pa: f64, phi: f64) -> (f64, f64, f64) {
         let g = &self.geom;
         let n_rev = if g.strokes <= 2 { 1.0 } else { 2.0 };
         let rps = rpm.max(1.0) / 60.0;
@@ -2689,23 +2458,13 @@ impl MvemEngineModel {
     }
 
     /// Advances the MVEM state by `dt` [s] using 4th-order Runge-Kutta (stable at `dt = 1 ms`).
-    pub fn step(
-        &self,
-        state: &mut MvemState,
-        rpm: f64,
-        throttle_cmd: f64,
-        phi: f64,
-        dt: f64,
-    ) -> MvemStepResult {
+    pub fn step(&self, state: &mut MvemState, rpm: f64, throttle_cmd: f64, phi: f64, dt: f64) -> MvemStepResult {
         let u_cmd = throttle_cmd.clamp(0.0, 1.0);
         let n_sub = ((dt / 2.5e-3).ceil() as usize).max(1);
         let h = dt / (n_sub as f64);
         for _ in 0..n_sub {
-            let alpha_h = if self.geom.tau_throttle_s > 1e-6 {
-                1.0 - (-h / self.geom.tau_throttle_s).exp()
-            } else {
-                1.0
-            };
+            let alpha_h =
+                if self.geom.tau_throttle_s > 1e-6 { 1.0 - (-h / self.geom.tau_throttle_s).exp() } else { 1.0 };
             let u_mid = state.u_thr_eff + 0.5 * alpha_h * (u_cmd - state.u_thr_eff);
             let u_end = state.u_thr_eff + alpha_h * (u_cmd - state.u_thr_eff);
             let pm0 = state.p_m_pa.max(5e3);
@@ -2731,10 +2490,7 @@ impl MvemEngineModel {
     }
 
     /// Calibrates `eta_vol_poly` and `eta_ind_poly` from a sweep of steady engine operating points.
-    pub fn fit_from_sweep(
-        mut geom: MvemGeometry,
-        points: &[MvemCalibrationPoint],
-    ) -> Result<Self, String> {
+    pub fn fit_from_sweep(mut geom: MvemGeometry, points: &[MvemCalibrationPoint]) -> Result<Self, String> {
         if points.len() < 3 {
             return Err("MvemEngineModel::fit_from_sweep needs at least 3 operating points".into());
         }
@@ -2751,9 +2507,7 @@ impl MvemEngineModel {
             x_design.set(i, 2, pt.p_manifold_pa / geom.p_amb_pa.max(1.0));
 
             let rps = pt.rpm.max(1.0) / 60.0;
-            let ideal_m = pt.p_manifold_pa.max(1e3) * geom.vd_total_m3
-                / (geom.r_gas * geom.t_amb_k)
-                * (rps / n_rev);
+            let ideal_m = pt.p_manifold_pa.max(1e3) * geom.vd_total_m3 / (geom.r_gas * geom.t_amb_k) * (rps / n_rev);
             y_ev[i] = (pt.mdot_air_kg_s / ideal_m.max(1e-12)).clamp(0.10, 1.30);
 
             let (_, t_fmep, _) = base_model.indicated_and_friction_torque(pt.rpm, pt.p_manifold_pa, 1.0);
@@ -2787,11 +2541,7 @@ impl MvemEngineModel {
             sum_sq += 0.5 * (em * em + et * et);
         }
         let rms = (sum_sq / (k_pts as f64)).sqrt();
-        Ok(Self {
-            geom: fitted.geom,
-            max_rel_error: max_err,
-            rms_rel_error: rms,
-        })
+        Ok(Self { geom: fitted.geom, max_rel_error: max_err, rms_rel_error: rms })
     }
 
     /// Finds steady manifold equilibrium `p_m*` where `mdot_thr == mdot_port` by bisection.
@@ -2811,12 +2561,7 @@ impl MvemEngineModel {
 
     /// Exports a passive continuous-time linearized shaft-drive [`ReducedSystem`] (`rom_shaft`,
     /// `"Drive (turns the shaft)"`) around `(rpm_nom, throttle_frac)`.
-    pub fn to_shaft_rom(
-        &self,
-        rpm_nom: f64,
-        throttle_frac: f64,
-        phi: f64,
-    ) -> Result<ReducedSystem, String> {
+    pub fn to_shaft_rom(&self, rpm_nom: f64, throttle_frac: f64, phi: f64) -> Result<ReducedSystem, String> {
         let pm0 = self.steady_manifold_pressure(rpm_nom, throttle_frac);
         let omega0 = rpm_nom * PI / 30.0;
         let dp = 500.0;
@@ -2824,12 +2569,10 @@ impl MvemEngineModel {
         let domega = drpm * PI / 30.0;
 
         // Linearized manifold ODE: dx/dt = -a_m x + b_m (omega - omega0), a_m > 0, b_m < 0.
-        let a_m = (-(self.rhs_pm(pm0 + dp, rpm_nom, throttle_frac)
-            - self.rhs_pm(pm0 - dp, rpm_nom, throttle_frac))
+        let a_m = (-(self.rhs_pm(pm0 + dp, rpm_nom, throttle_frac) - self.rhs_pm(pm0 - dp, rpm_nom, throttle_frac))
             / (2.0 * dp))
             .max(0.5);
-        let b_m = ((self.rhs_pm(pm0, rpm_nom + drpm, throttle_frac)
-            - self.rhs_pm(pm0, rpm_nom - drpm, throttle_frac))
+        let b_m = ((self.rhs_pm(pm0, rpm_nom + drpm, throttle_frac) - self.rhs_pm(pm0, rpm_nom - drpm, throttle_frac))
             / (2.0 * domega))
             .min(-1e-3);
 
@@ -2881,7 +2624,7 @@ fn gas_engine_clusters(project: &Project) -> Vec<Vec<u32>> {
     let gas_ids: HashSet<u32> = project
         .components
         .iter()
-        .filter(|c| c.kind.starts_with("gas_") && c.kind != "gas_setup")
+        .filter(|c| crate::library::is_kind_family(&c.kind, "gas") && c.kind != "gas_setup")
         .map(|c| c.id)
         .collect();
     if gas_ids.is_empty() {
@@ -2915,10 +2658,7 @@ fn gas_engine_clusters(project: &Project) -> Vec<Vec<u32>> {
                 }
             }
         }
-        if comp_ids
-            .iter()
-            .any(|&id| project.comp(id).is_some_and(|c| c.kind == "gas_cylinder"))
-        {
+        if comp_ids.iter().any(|&id| project.comp(id).is_some_and(|c| c.kind == "gas_cylinder")) {
             comp_ids.sort_unstable();
             out.push(comp_ids);
         }
@@ -2927,11 +2667,7 @@ fn gas_engine_clusters(project: &Project) -> Vec<Vec<u32>> {
 }
 
 fn bake_mvem_for_cluster(project: &Project, cluster: &[u32]) -> Result<BakedMvem, String> {
-    let cyls: Vec<_> = cluster
-        .iter()
-        .filter_map(|&id| project.comp(id))
-        .filter(|c| c.kind == "gas_cylinder")
-        .collect();
+    let cyls: Vec<_> = cluster.iter().filter_map(|&id| project.comp(id)).filter(|c| c.kind == "gas_cylinder").collect();
     if cyls.is_empty() {
         return Err("gas cluster has no gas_cylinder".into());
     }
@@ -2943,11 +2679,8 @@ fn bake_mvem_for_cluster(project: &Project, cluster: &[u32]) -> Result<BakedMvem
     let strokes = if p0.choice("strokes").starts_with('2') { 2 } else { 4 };
     let eta_comb = p0.num("eta_c").unwrap_or(0.98).clamp(0.5, 1.0);
     let rpm_nom = p0.num("rpm").unwrap_or(2500.0).clamp(600.0, 9000.0);
-    let fric_mult = if p0.choice("friction").contains("Chen") {
-        p0.num("fric_mult").unwrap_or(1.0).max(0.0)
-    } else {
-        0.0
-    };
+    let fric_mult =
+        if p0.choice("friction").contains("Chen") { p0.num("fric_mult").unwrap_or(1.0).max(0.0) } else { 0.0 };
     let vd_one = 0.25 * PI * bore * bore * stroke;
     let vd_total = vd_one * (cyls.len() as f64);
 
@@ -2963,11 +2696,7 @@ fn bake_mvem_for_cluster(project: &Project, cluster: &[u32]) -> Result<BakedMvem
         ..Default::default()
     };
 
-    if let Some(thr) = cluster
-        .iter()
-        .filter_map(|&id| project.comp(id))
-        .find(|c| c.kind == "gas_throttle")
-    {
+    if let Some(thr) = cluster.iter().filter_map(|&id| project.comp(id)).find(|c| c.kind == "gas_throttle") {
         let pt = P { comp: thr, project, case: 0 };
         geom.d_throttle_m = pt.num("d").unwrap_or(geom.d_throttle_m).max(0.005);
         geom.cd_throttle = pt.num("cd").unwrap_or(0.85).clamp(0.1, 1.0);
@@ -2976,11 +2705,7 @@ fn bake_mvem_for_cluster(project: &Project, cluster: &[u32]) -> Result<BakedMvem
         geom.tau_throttle_s = pt.num("tau").unwrap_or(0.02).max(0.0);
     }
 
-    if let Some(vol) = cluster
-        .iter()
-        .filter_map(|&id| project.comp(id))
-        .find(|c| c.kind == "gas_volume")
-    {
+    if let Some(vol) = cluster.iter().filter_map(|&id| project.comp(id)).find(|c| c.kind == "gas_volume") {
         let pv = P { comp: vol, project, case: 0 };
         geom.vm_m3 = pv.num("v").unwrap_or(geom.vm_m3).max(1e-4);
     }
@@ -3009,13 +2734,7 @@ fn bake_mvem_for_cluster(project: &Project, cluster: &[u32]) -> Result<BakedMvem
         crank_targets.extend(external_neighbors(project, cid.id, "crank", &cluster_set));
     }
 
-    Ok(BakedMvem {
-        mvem,
-        shaft_rom,
-        omega_nom_rad_s: rpm_nom * PI / 30.0,
-        crank_targets,
-        crank_pos: c0.pos,
-    })
+    Ok(BakedMvem { mvem, shaft_rom, omega_nom_rad_s: rpm_nom * PI / 30.0, crank_targets, crank_pos: c0.pos })
 }
 
 struct SelfRefCycle {
@@ -3035,9 +2754,8 @@ impl SelfRefCycle {
         // Otto-Wiebe theoretical efficiency adjusted by finite burn duration and intake Mach factor.
         let eta_otto = 1.0 - g.cr.powf(-(g.gamma - 1.0));
         let eta_ind = (0.76 * eta_otto * (0.94 + 0.04 * (p_m_pa / g.p_amb_pa))).clamp(0.15, 0.55);
-        let eta_vol = (0.82 + 0.02 * (rpm / 2000.0) - 0.06 * ((rpm / 6000.0).powi(2))
-            + 0.08 * (p_m_pa / g.p_amb_pa))
-        .clamp(0.25, 1.10);
+        let eta_vol = (0.82 + 0.02 * (rpm / 2000.0) - 0.06 * ((rpm / 6000.0).powi(2)) + 0.08 * (p_m_pa / g.p_amb_pa))
+            .clamp(0.25, 1.10);
         let mdot = eta_vol * p_m_pa * g.vd_total_m3 / (g.r_gas * g.t_amb_k) * (rps / n_rev);
         let q_fuel_w = (mdot / g.afr_stoich) * g.q_lhv_j_kg * g.eta_comb;
         let p_ind_w = eta_ind * q_fuel_w + (p_m_pa - g.p_exh_pa) * g.vd_total_m3 * (rps / n_rev);
@@ -3076,17 +2794,10 @@ fn replace_gas_cluster_with_mvem(
         project.remove(old_id);
     }
     // Remove orphan gas_setup if no remaining gas_* components exist.
-    let any_gas_left = project
-        .components
-        .iter()
-        .any(|c| c.kind.starts_with("gas_") && c.kind != "gas_setup");
+    let any_gas_left =
+        project.components.iter().any(|c| crate::library::is_kind_family(&c.kind, "gas") && c.kind != "gas_setup");
     if !any_gas_left {
-        let setup_ids: Vec<u32> = project
-            .components
-            .iter()
-            .filter(|c| c.kind == "gas_setup")
-            .map(|c| c.id)
-            .collect();
+        let setup_ids: Vec<u32> = project.components.iter().filter(|c| c.kind == "gas_setup").map(|c| c.id).collect();
         for sid in setup_ids {
             project.remove(sid);
         }
@@ -3102,20 +2813,12 @@ fn replace_gas_cluster_with_mvem(
 // Shared Linear Algebra & Graph Helpers
 // =========================================================================
 
-fn external_neighbors(
-    project: &Project,
-    comp_id: u32,
-    iface: &str,
-    excluded: &HashSet<u32>,
-) -> Vec<(u32, String)> {
+fn external_neighbors(project: &Project, comp_id: u32, iface: &str, excluded: &HashSet<u32>) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     for con in &project.connections {
         if con.a.comp == comp_id && con.a.interface == iface && !excluded.contains(&con.b.comp) {
             out.push((con.b.comp, con.b.interface.clone()));
-        } else if con.b.comp == comp_id
-            && con.b.interface == iface
-            && !excluded.contains(&con.a.comp)
-        {
+        } else if con.b.comp == comp_id && con.b.interface == iface && !excluded.contains(&con.a.comp) {
             out.push((con.a.comp, con.a.interface.clone()));
         }
     }
@@ -3123,10 +2826,10 @@ fn external_neighbors(
 }
 
 fn has_wired_interface(project: &Project, comp_id: u32, iface: &str) -> bool {
-    project.connections.iter().any(|c| {
-        (c.a.comp == comp_id && c.a.interface == iface)
-            || (c.b.comp == comp_id && c.b.interface == iface)
-    })
+    project
+        .connections
+        .iter()
+        .any(|c| (c.a.comp == comp_id && c.a.interface == iface) || (c.b.comp == comp_id && c.b.interface == iface))
 }
 
 fn inv_3x3(m: [[f64; 3]; 3]) -> Option<([[f64; 3]; 3], f64)> {
@@ -3161,10 +2864,7 @@ fn merge_triplets(n: usize, trips: &[(usize, usize, f64)]) -> Vec<(usize, usize,
             *map.entry((j, i)).or_insert(0.0) += v;
         }
     }
-    map.into_iter()
-        .filter(|(_, v)| v.abs() > 0.0)
-        .map(|((j, i), v)| (i, j, v))
-        .collect()
+    map.into_iter().filter(|(_, v)| v.abs() > 0.0).map(|((j, i), v)| (i, j, v)).collect()
 }
 
 fn sparse_matvec(trips: &[(usize, usize, f64)], x: &[f64], y: &mut [f64]) {
@@ -3183,12 +2883,7 @@ fn m_dot(a: &[f64], b: &[f64], m_diag: &[f64]) -> f64 {
 }
 
 /// Two-pass M-weighted modified Gram-Schmidt appending `v` to `basis` if linearly independent.
-fn add_m_orthonormal_col(
-    basis: &mut Vec<Vec<f64>>,
-    v: &[f64],
-    m_diag: &[f64],
-    tol: f64,
-) {
+fn add_m_orthonormal_col(basis: &mut Vec<Vec<f64>>, v: &[f64], m_diag: &[f64], tol: f64) {
     let norm0 = m_dot(v, v, m_diag).max(0.0).sqrt();
     if norm0 <= 1e-30 {
         return;
@@ -3212,11 +2907,7 @@ fn add_m_orthonormal_col(
     }
 }
 
-fn compute_m_weighted_pod(
-    snaps: &[Vec<f64>],
-    m_diag: &[f64],
-    max_modes: usize,
-) -> Result<Vec<Vec<f64>>, String> {
+fn compute_m_weighted_pod(snaps: &[Vec<f64>], m_diag: &[f64], max_modes: usize) -> Result<Vec<Vec<f64>>, String> {
     let k = snaps.len();
     if k == 0 || max_modes == 0 {
         return Ok(Vec::new());
@@ -3375,11 +3066,7 @@ mod tests {
             "adiabatic uniform-temperature leak too large: {}",
             baked.equilibrium_leak_w
         );
-        assert!(
-            baked.max_rel_error < 0.03,
-            "held-out step max rel error {} exceeded 0.03",
-            baked.max_rel_error
-        );
+        assert!(baked.max_rel_error < 0.03, "held-out step max rel error {} exceeded 0.03", baked.max_rel_error);
 
         // Also explicitly verify SPD passivity repair on a deliberately corrupted indefinite matrix.
         let mut g_bad = DMat::from_rows(&[vec![2.0, 0.3], vec![-0.1, -0.5]]).unwrap();
@@ -3424,11 +3111,7 @@ mod tests {
         let drag_fn = |v: [f64; 3]| -> ([f64; 3], [f64; 3]) {
             let nm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             let f = [-k * nm * v[0], -k * nm * v[1], -k * nm * v[2]];
-            let t = [
-                r_cp[1] * f[2] - r_cp[2] * f[1],
-                r_cp[2] * f[0] - r_cp[0] * f[2],
-                r_cp[0] * f[1] - r_cp[1] * f[0],
-            ];
+            let t = [r_cp[1] * f[2] - r_cp[2] * f[1], r_cp[2] * f[0] - r_cp[0] * f[2], r_cp[0] * f[1] - r_cp[1] * f[0]];
             (f, t)
         };
 
@@ -3456,19 +3139,17 @@ mod tests {
         let (f_true, t_true) = drag_fn(v_test);
         let (f_pred, t_pred) = surr.predict(v_test, [0.0; 3], 0.0);
         let f_norm = (f_true[0].powi(2) + f_true[1].powi(2) + f_true[2].powi(2)).sqrt();
-        let f_err = ((f_pred[0] - f_true[0]).powi(2)
-            + (f_pred[1] - f_true[1]).powi(2)
-            + (f_pred[2] - f_true[2]).powi(2))
-        .sqrt()
-            / f_norm;
+        let f_err =
+            ((f_pred[0] - f_true[0]).powi(2) + (f_pred[1] - f_true[1]).powi(2) + (f_pred[2] - f_true[2]).powi(2))
+                .sqrt()
+                / f_norm;
         assert!(f_err < 0.01, "aero drag force rel error {f_err} too large");
 
         let t_norm = (t_true[0].powi(2) + t_true[1].powi(2) + t_true[2].powi(2)).sqrt();
-        let t_err = ((t_pred[0] - t_true[0]).powi(2)
-            + (t_pred[1] - t_true[1]).powi(2)
-            + (t_pred[2] - t_true[2]).powi(2))
-        .sqrt()
-            / t_norm;
+        let t_err =
+            ((t_pred[0] - t_true[0]).powi(2) + (t_pred[1] - t_true[1]).powi(2) + (t_pred[2] - t_true[2]).powi(2))
+                .sqrt()
+                / t_norm;
         assert!(t_err < 0.01, "aero torque rel error {t_err} too large");
 
         // Compare FD damping Jacobian C_aero = dF/dv against analytic quadratic-drag Jacobian.
@@ -3485,10 +3166,7 @@ mod tests {
             }
         }
         let jac_rel_err = (fro_err2 / fro_ref2).sqrt();
-        assert!(
-            jac_rel_err < 0.02,
-            "aerodynamic damping Jacobian rel error {jac_rel_err} exceeded 0.02"
-        );
+        assert!(jac_rel_err < 0.02, "aerodynamic damping Jacobian rel error {jac_rel_err} exceeded 0.02");
     }
 
     #[test]
@@ -3528,12 +3206,8 @@ mod tests {
             out = fitted.step(&mut st, 3000.0, 0.35, 1.0, 1e-3);
         }
 
-        let m_rel_balance =
-            (out.mdot_thr_kg_s - out.mdot_port_kg_s).abs() / out.mdot_port_kg_s.max(1e-9);
-        assert!(
-            m_rel_balance < 1e-6,
-            "filling-emptying steady mass mismatch {m_rel_balance}"
-        );
+        let m_rel_balance = (out.mdot_thr_kg_s - out.mdot_port_kg_s).abs() / out.mdot_port_kg_s.max(1e-9);
+        assert!(m_rel_balance < 1e-6, "filling-emptying steady mass mismatch {m_rel_balance}");
         let pm_expected = true_model.steady_manifold_pressure(3000.0, 0.35);
         let pm_err = (out.p_m_pa - pm_expected).abs() / pm_expected;
         assert!(pm_err < 1e-5, "steady manifold pressure mismatch {pm_err}");
@@ -3544,14 +3218,8 @@ mod tests {
 
         // Linearized drive ROM must be strictly passive on shaft-drive interface (sign = -1.0).
         let shaft_rom = fitted.to_shaft_rom(3000.0, 0.35, 1.0).unwrap();
-        let pas = passivity(
-            &shaft_rom,
-            &shaft_rom.x0,
-            &[3000.0 * PI / 30.0],
-            scheme(&shaft_rom, 1e-3, 0.0),
-            -1.0,
-        )
-        .unwrap();
+        let pas =
+            passivity(&shaft_rom, &shaft_rom.x0, &[3000.0 * PI / 30.0], scheme(&shaft_rom, 1e-3, 0.0), -1.0).unwrap();
         assert!(pas.passive() && pas.stable(), "MVEM drive ROM must be passive");
     }
 
@@ -3574,11 +3242,7 @@ mod tests {
                     torque_aero: [0.0, 0.0, -torque],
                 });
                 fparams.push(vec![u, rpm]);
-                ffields.push(
-                    (0..12)
-                        .map(|k| u + 0.004 * omega * (1.0 - (k as f64) * 0.06))
-                        .collect(),
-                );
+                ffields.push((0..12).map(|k| u + 0.004 * omega * (1.0 - (k as f64) * 0.06)).collect());
             }
         }
         let meta = FieldMeta {
@@ -3610,37 +3274,15 @@ mod tests {
 
         let default_res = compile_for_realtime(&proj, &cfg_default).expect("default compile");
         assert_eq!(proj.study.dt, 2.0e-5);
-        assert!(default_res
-            .project
-            .components
-            .iter()
-            .any(|c| c.kind == "gas_cylinder"));
-        assert!(default_res
-            .warnings
-            .iter()
-            .any(|w| w.contains("allow_mvem_gas=false")));
+        assert!(default_res.project.components.iter().any(|c| c.kind == "gas_cylinder"));
+        assert!(default_res.warnings.iter().any(|w| w.contains("allow_mvem_gas=false")));
 
         let cfg_mvem = RtCompileConfig { allow_mvem_gas: true, ..Default::default() };
         let mvem_res = compile_for_realtime(&proj, &cfg_mvem).expect("mvem opt-in compile");
         assert_eq!(proj.study.dt, 2.0e-5, "source project must remain unmodified");
-        assert!(
-            mvem_res.project.study.dt >= 1e-3,
-            "MVEM must allow dt >= 1 ms (got {})",
-            mvem_res.project.study.dt
-        );
-        assert!(!mvem_res
-            .project
-            .components
-            .iter()
-            .any(|c| c.kind == "gas_cylinder"));
-        assert!(mvem_res
-            .project
-            .components
-            .iter()
-            .any(|c| c.kind == ROM_SHAFT));
-        assert!(mvem_res
-            .validations
-            .iter()
-            .any(|v| v.domain == "gas" && v.passive));
+        assert!(mvem_res.project.study.dt >= 1e-3, "MVEM must allow dt >= 1 ms (got {})", mvem_res.project.study.dt);
+        assert!(!mvem_res.project.components.iter().any(|c| c.kind == "gas_cylinder"));
+        assert!(mvem_res.project.components.iter().any(|c| c.kind == ROM_SHAFT));
+        assert!(mvem_res.validations.iter().any(|v| v.domain == "gas" && v.passive));
     }
 }

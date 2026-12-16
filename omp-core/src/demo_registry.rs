@@ -28,10 +28,7 @@ pub fn build_demo(id_or_index: &str) -> Result<Project, String> {
 }
 
 pub fn list_examples_json(q: Option<&str>, dim: Option<&str>, physics: Option<Physics>) -> Vec<Value> {
-    DEMO_PROVIDER
-        .get()
-        .map(|p| (p.list_examples_json)(q, dim, physics))
-        .unwrap_or_default()
+    DEMO_PROVIDER.get().map(|p| (p.list_examples_json)(q, dim, physics)).unwrap_or_default()
 }
 
 pub fn example_meta(id_or_index: &str) -> Option<(usize, &'static str, &'static str, &'static str)> {
@@ -50,7 +47,10 @@ pub fn register_usdz_hooks(hooks: UsdzHooks) {
     let _ = USDZ_HOOKS.set(hooks);
 }
 
-pub fn run_usdz_scene_hook(project: &Project, res: &CaseResult) -> Option<Result<(usize, Vec<String>, Vec<(String, Vec<u8>)>), String>> {
+pub fn run_usdz_scene_hook(
+    project: &Project,
+    res: &CaseResult,
+) -> Option<Result<(usize, Vec<String>, Vec<(String, Vec<u8>)>), String>> {
     USDZ_HOOKS.get().map(|h| (h.scene_export)(project, res))
 }
 

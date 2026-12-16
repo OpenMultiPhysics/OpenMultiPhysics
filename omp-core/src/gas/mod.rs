@@ -9,14 +9,23 @@ pub mod acoustic;
 pub mod cantera;
 pub mod chem;
 pub mod defs;
+pub mod docs;
 pub mod engine;
 pub mod equil;
 pub mod link;
 pub mod net;
 pub mod nozzle;
 pub mod nozzle_fv;
+pub mod params;
 pub mod rotary;
 pub mod thermo;
 pub mod viz;
 
 pub use defs::{defs, is_gas, notes};
+pub use docs::{channel_notes, specific_help};
+
+/// Unified model validation hook for the gas domain (gas network and rocket nozzles).
+pub fn validate(p: &crate::model::Project, issues: &mut Vec<crate::issue::Issue>) {
+    link::validate(p, issues);
+    nozzle::validate(p, issues);
+}

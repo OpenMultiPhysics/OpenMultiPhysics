@@ -2,7 +2,7 @@
 
 # Optimization, Surrogates, UQ, Reliability, ROM & Data Assimilation
 
-OpenMultiPhysics provides pure-Rust engines for parametric optimization and DOE (`omp/src/opt/`), forward-mode automatic differentiation and Tier-A discrete adjoints, surrogate modeling and Physics-Informed Neural Networks (PINNs) with optional ONNX/NPU inference, Monte Carlo UQ, structural reliability (FORM/SORM/Subset) and Karhunen–Loève random fields, guided test-data calibration (`calibrate.rs`), model-order reduction (`omp/src/rom/`), and sequential data assimilation for live digital twins (`omp/src/assimilate/`, `omp-stream`).
+OpenMultiPhysics provides pure-Rust engines for parametric optimization and DOE (`omp-core/src/opt/`), forward-mode automatic differentiation and Tier-A discrete adjoints, surrogate modeling and Physics-Informed Neural Networks (PINNs) with optional ONNX/NPU inference, Monte Carlo UQ, structural reliability (FORM/SORM/Subset) and Karhunen–Loève random fields, guided test-data calibration (`calibrate.rs`), model-order reduction (`omp-core/src/rom/`), and sequential data assimilation for live digital twins (`omp-core/src/assimilate/`, `omp-stream`).
 
 ---
 
@@ -39,7 +39,7 @@ OpenMultiPhysics provides pure-Rust engines for parametric optimization and DOE 
 
 ---
 
-## `MeasurementExpr` KPI & Constraint Language (`omp/src/opt/kpi.rs`)
+## `MeasurementExpr` KPI & Constraint Language (`omp-core/src/opt/kpi.rs`)
 
 Objectives, constraints, and Monte Carlo KPIs are evaluated on each `CaseResult` using `MeasurementExpr`, extending `crate::expr` with double-quoted channel/metric names, `[unit]` annotations, `pi`, bare parameter names, scalar math/conditional functions (`sqrt`, `abs`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `atan2`, `exp`, `ln`, `log10`, `floor`, `ceil`, `round`, `sign`, `min`/`max` multi-arg, `pow`, `hypot`, `eq`, `ne`, `lt`, `gt`, `le`, `ge`, `if`), and result-reduction functions:
 
@@ -69,13 +69,13 @@ Concrete examples used in built-in models:
 
 ## Forward-Mode AD & Tier-A Discrete Adjoints
 
-* **Forward-mode AD (`omp/src/opt/ad.rs`)**: stack-allocated real `Dual64<N>` and complex `DualC64<N>` dual numbers with exact elementary, transcendental, and `atan2`/`hypot`/`pow_dual` derivatives, plus the `GradProvider` trait consumed by `optimize_fn_grad` and `optimize_grad_provider`.
-* **Automatic Tier-A discrete adjoints (`omp/src/opt/adjoint_dispatch.rs`)**: `run_optimization` automatically dispatches eligible single-domain models to exact discrete adjoints (single LU / complex-LU factorization reuse, chained through unit-cube coordinates `u ∈ [0, 1]^d`, `CaseParam` unit conversions, and `MeasurementExpr` derivatives):
-  * **Thermal networks (`omp/src/thermal_net.rs`)**: steady-state (`steady_adjoint` / `steady_param_grads`, $J_T^T\lambda = \partial J/\partial T$) and discrete-in-time backward-Euler transient (`transient_param_grads`) over conductances, radiation factors, coolant flows, constant heat sources, and fixed temperatures.
-  * **Electrical circuits (`omp/src/circuit/engine.rs`)**: converged nonlinear DC operating points (`dc_adjoint` / `dc_param_grads`, including `Diode` and `Pv`) and small-signal frequency-domain AC sweeps (`ac_solve_with_adjoint`, $Y^T\lambda = (\partial J/\partial v)^T$ with Wirtinger parameter sensitivities for voltages, currents, powers, dB/phase, and impedance probes).
-  * **Gas acoustic networks (`omp/src/gas/acoustic.rs`)**: `solve_freq_adjoint` solving $Yp = q$ and $Y^T\lambda = (\partial J/\partial p)^T$ to return `AcousticGrads` (`duct_len`, `duct_area`, `volume`, `neck_r`, `neck_l`, `neck_area`, `source_q`), including explicit $\partial\mathrm{TL}/\partial q_{\text{source}}$.
+* **Forward-mode AD (`omp-core/src/opt/ad.rs`)**: stack-allocated real `Dual64<N>` and complex `DualC64<N>` dual numbers with exact elementary, transcendental, and `atan2`/`hypot`/`pow_dual` derivatives, plus the `GradProvider` trait consumed by `optimize_fn_grad` and `optimize_grad_provider`.
+* **Automatic Tier-A discrete adjoints (`omp-core/src/opt/adjoint_dispatch.rs`)**: `run_optimization` automatically dispatches eligible single-domain models to exact discrete adjoints (single LU / complex-LU factorization reuse, chained through unit-cube coordinates `u ∈ [0, 1]^d`, `CaseParam` unit conversions, and `MeasurementExpr` derivatives):
+  * **Thermal networks (`omp-core/src/thermal/net.rs`)**: steady-state (`steady_adjoint` / `steady_param_grads`, $J_T^T\lambda = \partial J/\partial T$) and discrete-in-time backward-Euler transient (`transient_param_grads`) over conductances, radiation factors, coolant flows, constant heat sources, and fixed temperatures.
+  * **Electrical circuits (`omp-core/src/circuit/engine/`)**: converged nonlinear DC operating points (`dc_adjoint` / `dc_param_grads`, including `Diode` and `Pv`) and small-signal frequency-domain AC sweeps (`ac_solve_with_adjoint`, $Y^T\lambda = (\partial J/\partial v)^T$ with Wirtinger parameter sensitivities for voltages, currents, powers, dB/phase, and impedance probes).
+  * **Gas acoustic networks (`omp-core/src/gas/acoustic.rs`)**: `solve_freq_adjoint` solving $Yp = q$ and $Y^T\lambda = (\partial J/\partial p)^T$ to return `AcousticGrads` (`duct_len`, `duct_area`, `volume`, `neck_r`, `neck_l`, `neck_area`, `source_q`), including explicit $\partial\mathrm{TL}/\partial q_{\text{source}}$.
   * **Wave Based Method acoustics (`wbm/src/solver.rs`)**: `solve_with_adjoint` / `AdjointSolver` ($A^T\lambda = g$ with equilibrated LU factors, `spl_grad_w` Wirtinger $\partial\mathrm{SPL}/\partial w$, `face_bc_sensitivity`, `source_sensitivity`, and zero-solve single-face boundary sensitivities).
-  * **2D FVM flow shape (`omp/src/pde/fvm/shape_adjoint`)**: steady laminar `fvm_flow_2d` with RBF bump shape parameterization chaining discrete shape derivatives with attribute expressions.
+  * **2D FVM flow shape (`omp-core/src/pde/fvm/shape_adjoint.rs`)**: steady laminar `fvm_flow_2d` with RBF bump shape parameterization chaining discrete shape derivatives with attribute expressions.
   * Complex frequency-domain adjoints under $e^{+j\omega t}$ follow the Wirtinger identity $\delta J = \partial J/\partial p|_x\,\delta p + 2\,\mathrm{Re}(\lambda^T(\partial z/\partial p - (\partial A/\partial p)\,x))\,\delta p$.
 
 ---
@@ -83,11 +83,11 @@ Concrete examples used in built-in models:
 ## Pure-Rust Surrogates, Surrogate Tournament (`Mop`) & ONNX NPU Export
 
 * **Surrogate families (`gp.rs`, `pce.rs`, `surrogate.rs`, `pinn.rs`)**: `GaussianProcess` (`GpMatern52`), `Pce`, `RbfSurrogate`, `CoKriging` (Kennedy & O'Hagan 2000), and `MlpPinn`, unified by `SurrogateModel` and QMC `screen_surrogate` (`SurrogateDiagnostics` warns when LOO $Q^2 < 0.95$).
-* **Surrogate tournament (`omp/src/opt/mop.rs`, Most & Will 2008, 2011)**: `Mop` / `run_mop_with_setup` runs a $k$-fold cross-validated tournament across nine `MopModelKind` classes (`Linear`, `Quadratic`, `Cubic`, `Mls`, `Pce`, `RbfTps`, `RbfGaussian`, `Kriging`, `Gp`) on shared folds, scoring each by $\text{CV } R^2 = 1 - \text{SSE}_{\text{cv}}/\text{SST}$. Optional forward input selection drops uninformative inputs below `min_gain`, and per-input $\text{CV } R^2$ importance measures $\text{CV } R^2(S) - \text{CV } R^2(S \setminus \{i\})$.
-* **ONNX protobuf export & runtime NPU inference (`omp/src/opt/onnx_npu.rs`)**:
+* **Surrogate tournament (`omp-core/src/opt/mop.rs`, Most & Will 2008, 2011)**: `Mop` / `run_mop_with_setup` runs a $k$-fold cross-validated tournament across nine `MopModelKind` classes (`Linear`, `Quadratic`, `Cubic`, `Mls`, `Pce`, `RbfTps`, `RbfGaussian`, `Kriging`, `Gp`) on shared folds, scoring each by $\text{CV } R^2 = 1 - \text{SSE}_{\text{cv}}/\text{SST}$. Optional forward input selection drops uninformative inputs below `min_gain`, and per-input $\text{CV } R^2$ importance measures $\text{CV } R^2(S) - \text{CV } R^2(S \setminus \{i\})$.
+* **ONNX protobuf export & runtime NPU inference (`omp-core/src/opt/onnx_npu.rs`)**:
   * Zero external protobuf crates and zero compile-time binary downloads: `encode_mlp_pinn_onnx` emits an IR v8, opset 17 float32 ONNX `ModelProto` folding `y_mean`/`y_std` into the final `Gemm`.
   * Dynamically loads ONNX Runtime at runtime via `libloading` (`OMP_ONNXRUNTIME_LIB` or standard platform search paths), supporting `InferenceBackend::{Auto, Npu, CoreMl, OpenVinoNpu, DirectMl, Qnn, OnnxCpu, RustCpu}` (Apple CoreML/ANE, Intel OpenVINO NPU, Windows DirectML, Qualcomm QNN HTP, CPU), and seamlessly falling back to pure-Rust `faer::Mat<f64>` batched GEMM when ONNX Runtime is absent.
-* **Guided calibration bench (`omp/src/opt/calibrate.rs`)**: fits project `CaseParam` values (or `TableAsset` LUTs) to measured `daq` waveforms (NI TDMS, ASAM MDF4, HDF5, CSV) using weighted normalized RMSE with optional cross-correlation lag alignment $\tau$, supporting `NelderMead`, `LbfgsB`, `BayesOpt`, `Adjoint`, `LevenbergMarquardt`, and `Auto`, plus local Jacobian covariance and two-sided 95 % confidence intervals.
+* **Guided calibration bench (`omp-core/src/opt/calibrate.rs`)**: fits project `CaseParam` values (or `TableAsset` LUTs) to measured `daq` waveforms (NI TDMS, ASAM MDF4, HDF5, CSV) using weighted normalized RMSE with optional cross-correlation lag alignment $\tau$, supporting `NelderMead`, `LbfgsB`, `BayesOpt`, `Adjoint`, `LevenbergMarquardt`, and `Auto`, plus local Jacobian covariance and two-sided 95 % confidence intervals.
 
 ---
 
@@ -100,7 +100,7 @@ Concrete examples used in built-in models:
 * **Surrogate acceleration & sensitivity analysis**: `use_surrogate = true` trains surrogates on `surrogate_train_samples` (default `64`) physics runs and evaluates `n_samples` on `Pce` (default, analytical Sudret 2008 Sobol indices), `GpMatern52`, `Rbf`, or `MlpPinn`. When `compute_sobol = true` (default), non-PCE surrogates and direct runs use centered Saltelli (2010) / Jansen (1999) $(d + 2) n_b$ blocks (`(yb[k] - mean) * (yab[k] - ya[k])`) to avoid DC-offset variance blowup. Every `KpiStats` also reports `pearson_r`, `spearman_rho`, and `prcc`.
 * **Reliability, capability & waveform bands**: failure probability $P_f$ (`pf`) with exact Clopper–Pearson 95 % CI (`pf_ci95`), Hasofer–Lind index $\beta = -\Phi^{-1}(P_f)$ (`reliability_beta`), per-KPI quantiles (`p1`–`p99`), skewness, excess kurtosis, histograms, $C_p / C_{pk}$ when `lsl`/`usl` are given, and streaming `PercentileBandAccumulator` (`p5`, `p25`, `p50`, `p75`, `p95`) over `McSettings::tracked_channels`.
 
-### Structural reliability (`omp/src/opt/reliability.rs`)
+### Structural reliability (`omp-core/src/opt/reliability.rs`)
 
 For limit state $G(x) \le 0$ (failure) mapped via the Nataf standard-normal transformation (`StdNormalMap`, tail accuracy $|\!u\!| \lesssim 7.5$ in IEEE 754 `f64`), `run_reliability_with_setup` supports:
 
@@ -108,7 +108,7 @@ For limit state $G(x) \le 0$ (failure) mapped via the Nataf standard-normal tran
 * **SORM**: principal limit-state curvatures $\kappa_i$ from the tangent-plane Hessian at $u^*$ evaluated with Breitung (1984), Hohenbichler–Rackwitz (1988), and Tvedt (1990) three-term corrections.
 * **Variance-reduced & rare-event sampling**: ISPUD line sampling along $\alpha$ (Harbitz 1986), design-point importance sampling, directional sampling, adaptive Subset Simulation (Au & Beck modified Metropolis–Hastings with CoV estimate), and crude MC reference.
 
-### Karhunen–Loève random fields (`omp/src/opt/random_field.rs`)
+### Karhunen–Loève random fields (`omp-core/src/opt/random_field.rs`)
 
 * Discretizes stationary Gaussian random fields on FE mesh elements, regions, or grids (`FieldDomain`) with anisotropic correlation lengths $(l_x, l_y, l_z)$ and four `CovKernel` families: `Exponential` ($e^{-r}$), `SquaredExponential` ($e^{-r^2/2}$), `Matern32`, and `Matern52`.
 * Solves the weighted Nyström eigenproblem $W^{1/2} C W^{1/2}$ via `faer` dense eigendecomposition to truncate $G(x_i) = \sum_k \sqrt{\lambda_k}\,\xi_k \phi_k(x_i)$ ($\xi_k \sim \mathcal{N}(0,1)$) at a target variance fraction, with Nyström interpolation onto finer meshes and Ghanem–Spanos 1D exponential analytical reference (`exponential_kl_eigenvalues_1d`).
@@ -116,9 +116,9 @@ For limit state $G(x) \le 0$ (failure) mapped via the Nataf standard-normal tran
 
 ---
 
-## Model-Order Reduction (`omp/src/rom/`)
+## Model-Order Reduction (`omp-core/src/rom/`)
 
-`omp/src/rom/` builds, embeds, couples, and exports reduced-order models from saved `.ompr` runs:
+`omp-core/src/rom/` builds, embeds, couples, and exports reduced-order models from saved `.ompr` runs:
 
 * **Snapshot collection & compression (`snapshots.rs`, `pod.rs`, `dmd.rs`, `opinf.rs`, `field_rom.rs`)**:
   * *POD (`Pod`)*: thin-SVD basis with energy truncation and diagonal mass/area inner product, fast GEMV reconstruction.
@@ -143,9 +143,9 @@ For limit state $G(x) \le 0$ (failure) mapped via the Nataf standard-normal tran
 
 ---
 
-## Sequential Data Assimilation & Live Digital Twins (`omp/src/assimilate/`, `omp-stream`)
+## Sequential Data Assimilation & Live Digital Twins (`omp-core/src/assimilate/`, `omp-stream`)
 
-* **Filters (`omp/src/assimilate/`)**: every filter implements `Filter` (`predict(dt)`, `update(y, R)`) over a `StateModel` (`FnModel` from closures or discrete `LinearModel`, with angular-measurement wrapping and diagonal or full $n_y \times n_y$ measurement covariance $R$):
+* **Filters (`omp-core/src/assimilate/`)**: every filter implements `Filter` (`predict(dt)`, `update(y, R)`) over a `StateModel` (`FnModel` from closures or discrete `LinearModel`, with angular-measurement wrapping and diagonal or full $n_y \times n_y$ measurement covariance $R$):
   * `Kalman` (`kf.rs`): linear Kalman filter with numerically stable Joseph-form covariance update.
   * `EnKf` (`enkf.rs`): stochastic perturbed-observation EnKF (Burgers, van Leeuwen & Evensen 1998) or deterministic square-root ETKF (Bishop, Etherton & Majumdar 2001; symmetric form of Hunt, Kostelich & Szunyogh 2007), with multiplicative inflation and Gaspari–Cohn localization (covariance localization for stochastic EnKF; $R$-localization / LETKF for ETKF).
   * `Ukf` (`ukf.rs`): Unscented Kalman Filter with scaled van der Merwe sigma points (Wan & van der Merwe 2000; Julier 2002) and additive process/measurement noise.
@@ -166,7 +166,7 @@ For limit state $G(x) \le 0$ (failure) mapped via the Nataf standard-normal tran
    cargo run --release -p omp --bin omp-cli -- mc  mc_tolerance_stackup_circuit_thermal --out mc.ompr
    cargo run --release -p omp --bin omp-cli -- show opt.ompr
    ```
-6. **Built-in optimization, UQ, reliability, PINN & ROM examples (`omp/src/demos/`)**:
+6. **Built-in optimization, UQ, reliability, PINN & ROM examples (`omp-demos/src/`)**:
 
 | Example ID | Domain | Solver / Method | Objective(s) & Constraints |
 |---|---|---|---|

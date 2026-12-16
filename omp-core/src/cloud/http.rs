@@ -187,7 +187,12 @@ impl Server {
             }
             let Ok(stream) = conn else { continue };
             if active.load(Ordering::Relaxed) >= opts.max_connections {
-                let _ = write_response(&stream, &Response::error("busy", "too many connections").with_header("Retry-After", "1"), false, None);
+                let _ = write_response(
+                    &stream,
+                    &Response::error("busy", "too many connections").with_header("Retry-After", "1"),
+                    false,
+                    None,
+                );
                 continue;
             }
             active.fetch_add(1, Ordering::Relaxed);
@@ -204,7 +209,10 @@ impl Server {
 }
 
 /// Binds and serves in a background thread; returns the address and the stop flag. For tests and embedding.
-pub fn spawn(opts: ServerOptions, handler: Arc<Handler>) -> std::io::Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>)> {
+pub fn spawn(
+    opts: ServerOptions,
+    handler: Arc<Handler>,
+) -> std::io::Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>)> {
     let server = Server::bind(opts)?;
     let addr = server.local_addr()?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -243,7 +251,11 @@ fn handle_connection(stream: TcpStream, opts: &ServerOptions, handler: &Handler)
 
 fn read_line_limited(r: &mut impl BufRead) -> Result<Option<String>, (u16, String)> {
     let mut buf = Vec::new();
-    let n = r.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).map_err(|e| (400, format!("read error: {e}")))?;
+    let n = r
+        .by_ref()
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| (400, format!("read error: {e}")))?;
     if n == 0 {
         return Ok(None);
     }
@@ -256,7 +268,12 @@ fn read_line_limited(r: &mut impl BufRead) -> Result<Option<String>, (u16, Strin
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-fn read_request(r: &mut BufReader<TcpStream>, stream: &TcpStream, max_body: usize, peer: Option<SocketAddr>) -> Result<Option<Request>, (u16, String)> {
+fn read_request(
+    r: &mut BufReader<TcpStream>,
+    stream: &TcpStream,
+    max_body: usize,
+    peer: Option<SocketAddr>,
+) -> Result<Option<Request>, (u16, String)> {
     let Some(line) = read_line_limited(r)? else { return Ok(None) };
     if line.is_empty() {
         return Ok(None);
@@ -369,7 +386,9 @@ fn write_response(mut stream: &TcpStream, r: &Response, head_only: bool, cors: O
     if let Some(o) = cors {
         out.extend_from_slice(format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n").as_bytes());
     }
-    out.extend_from_slice(format!("Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", r.body.len()).as_bytes());
+    out.extend_from_slice(
+        format!("Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", r.body.len()).as_bytes(),
+    );
     if !head_only {
         out.extend_from_slice(&r.body);
     }
@@ -391,7 +410,9 @@ pub fn check_token(req: &Request, token: Option<&str>) -> Option<Response> {
     let want = token?;
     match req.token() {
         Some(t) if secrets_equal(&t, want) => None,
-        _ => Some(Response::error("unauthorized", "missing or wrong bearer token").with_header("WWW-Authenticate", "Bearer")),
+        _ => Some(
+            Response::error("unauthorized", "missing or wrong bearer token").with_header("WWW-Authenticate", "Bearer"),
+        ),
     }
 }
 

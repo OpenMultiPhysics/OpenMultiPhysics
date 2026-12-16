@@ -2,11 +2,13 @@
 //! preview while editing draws it at the initial poses, the 3D animation of the results (`app/cfd3d.rs`) uses the same
 //! colors and line sets for the box outline and the actuator disks, so that preview and animation look alike.
 
-use super::defs::{BCS, BODY_SOURCES, FSI_MODES, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLES, PARTICLE_MODES, ROTOR_MODELS};
-use super::geom::{self, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit, Tri, V3};
-use super::link::{asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions, InletOpening};
-use super::viz::{weld, ObjKind};
-use crate::assemble::{TriSurf, P};
+use super::defs::{
+    BCS, BODY_SOURCES, FSI_MODES, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, ROTOR_MODELS,
+};
+use super::geom::{self, Tri, V3, add, cross, norm, qaxis, qmul, qrot, scale, sub, unit};
+use super::link::{InletOpening, asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions};
+use super::viz::{ObjKind, weld};
+use crate::assemble::{P, TriSurf};
 use crate::model::Project;
 use std::sync::Arc;
 
@@ -45,8 +47,15 @@ pub fn hub_surf(r: f64, l: f64) -> TriSurf {
 
 /// The 12 edges of the box with lower corner `lo` and size `s`.
 pub fn box_edges(lo: V3, s: V3) -> [(V3, V3); 12] {
-    let c = |i: usize| [lo[0] + if i & 1 != 0 { s[0] } else { 0.0 }, lo[1] + if i & 2 != 0 { s[1] } else { 0.0 }, lo[2] + if i & 4 != 0 { s[2] } else { 0.0 }];
-    [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)].map(|(i, j)| (c(i), c(j)))
+    let c = |i: usize| {
+        [
+            lo[0] + if i & 1 != 0 { s[0] } else { 0.0 },
+            lo[1] + if i & 2 != 0 { s[1] } else { 0.0 },
+            lo[2] + if i & 4 != 0 { s[2] } else { 0.0 },
+        ]
+    };
+    [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+        .map(|(i, j)| (c(i), c(j)))
 }
 
 /// Circular swept-disk rim segments of tip radius `radius` at center `c` and orientation `q` (in the local x–y plane).
@@ -161,11 +170,7 @@ fn primary_body_pose(
     body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>,
 ) -> Option<(V3, [f64; 4])> {
     let group = mech_group_ids(project, comp, interface);
-    project
-        .components
-        .iter()
-        .filter(|c| group.contains(&c.id))
-        .find_map(|c| body_pose(c.id))
+    project.components.iter().filter(|c| group.contains(&c.id)).find_map(|c| body_pose(c.id))
 }
 
 fn yaw(q: [f64; 4]) -> f64 {
@@ -204,8 +209,14 @@ pub fn scene(project: &Project, case: usize, body_pose: &dyn Fn(u32) -> Option<(
 /// revolution with its meridional outline, and the outline of the external region when the domain has one. The nozzle
 /// axis on the mount body is −`dir`, the azimuth is measured from `side`, the throat center sits at `pos` (body frame);
 /// without a mount body the model frame is used. Quasi-1D nozzles have no placement and are not drawn.
-fn nozzle(project: &Project, case: usize, c: &crate::model::Component, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>, out: &mut Scene) -> Result<(), String> {
-    use crate::gas::nozzle::{contour_of, DOMAIN_EXT, MODEL_Q1D};
+fn nozzle(
+    project: &Project,
+    case: usize,
+    c: &crate::model::Component,
+    body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>,
+    out: &mut Scene,
+) -> Result<(), String> {
+    use crate::gas::nozzle::{DOMAIN_EXT, MODEL_Q1D, contour_of};
     let p = P { comp: c, project, case };
     if p.choice("model") == MODEL_Q1D {
         return Ok(());
@@ -302,7 +313,13 @@ fn nozzle(project: &Project, case: usize, c: &crate::model::Component, body_pose
     Ok(())
 }
 
-fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>, out: &mut Scene) -> Result<(), String> {
+fn domain(
+    project: &Project,
+    case: usize,
+    d: &crate::model::Component,
+    body_pose: &dyn Fn(u32) -> Option<(V3, [f64; 4])>,
+    out: &mut Scene,
+) -> Result<(), String> {
     let dp = P { comp: d, project, case };
     let dim3 = super::defs::is_dim3(&dp.choice("dim"));
     let (mut center, size) = domain_bounds(project, case, d, dim3)?;
@@ -312,7 +329,11 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
     let cells = dp.int("cells")?.max(8) as f64;
     let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
     let dx = longest / cells;
-    let n = [(size[0] / dx).round().max(4.0), (size[1] / dx).round().max(4.0), if dim3 { (size[2] / dx).round().max(4.0) } else { 1.0 }];
+    let n = [
+        (size[0] / dx).round().max(4.0),
+        (size[1] / dx).round().max(4.0),
+        if dim3 { (size[2] / dx).round().max(4.0) } else { 1.0 },
+    ];
     let bsize = [n[0] * dx, n[1] * dx, n[2] * dx];
     if let Some((p, _)) = primary_body_pose(project, d.id, "follow", body_pose) {
         center = add(p, center);
@@ -363,13 +384,27 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
         }
     }
     // objects
-    let members: Vec<&crate::model::Component> = project.components.iter().filter(|c| super::is_cfd(&c.kind) && c.kind != "cfd_domain" && connected(project, c.id, "domain").contains(&d.id)).collect();
+    let members: Vec<&crate::model::Component> = project
+        .components
+        .iter()
+        .filter(|c| {
+            super::is_cfd(&c.kind) && c.kind != "cfd_domain" && connected(project, c.id, "domain").contains(&d.id)
+        })
+        .collect();
     for m in members {
         let mp = P { comp: m, project, case };
         match m.kind.as_str() {
             "cfd_probe" => {
                 if let Ok(pos) = mp.vec3("pos") {
-                    out.bodies.push(SceneBody { comp: m.id, name: m.name.clone(), kind: ObjKind::Body, surf: None, reach: 0.0, pose: [pos[0], pos[1], pos[2], 1.0, 0.0, 0.0, 0.0], probe: true });
+                    out.bodies.push(SceneBody {
+                        comp: m.id,
+                        name: m.name.clone(),
+                        kind: ObjKind::Body,
+                        surf: None,
+                        reach: 0.0,
+                        pose: [pos[0], pos[1], pos[2], 1.0, 0.0, 0.0, 0.0],
+                        probe: true,
+                    });
                     // FW-H surface: three great circles of the sphere
                     if dim3 && mp.choice("mode") == super::defs::PROBE_MODES[1] {
                         let r = mp.num("fwh_radius").unwrap_or(0.0);
@@ -417,8 +452,15 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                     InletOpening::Circle { u, v, r } => {
                         if dim3 {
                             for k in 0..32 {
-                                let (t0, t1) = (std::f64::consts::TAU * k as f64 / 32.0, std::f64::consts::TAU * (k + 1) as f64 / 32.0);
-                                out.lines.push((to_3d(u + r * t0.cos(), v + r * t0.sin()), to_3d(u + r * t1.cos(), v + r * t1.sin()), col));
+                                let (t0, t1) = (
+                                    std::f64::consts::TAU * k as f64 / 32.0,
+                                    std::f64::consts::TAU * (k + 1) as f64 / 32.0,
+                                );
+                                out.lines.push((
+                                    to_3d(u + r * t0.cos(), v + r * t0.sin()),
+                                    to_3d(u + r * t1.cos(), v + r * t1.sin()),
+                                    col,
+                                ));
                             }
                         } else {
                             out.lines.push((to_3d(u - r, 0.0), to_3d(u + r, 0.0), col));
@@ -426,7 +468,12 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                     }
                     InletOpening::Rect { u, v, hw, hh } => {
                         if dim3 {
-                            let q = [to_3d(u - hw, v - hh), to_3d(u + hw, v - hh), to_3d(u + hw, v + hh), to_3d(u - hw, v + hh)];
+                            let q = [
+                                to_3d(u - hw, v - hh),
+                                to_3d(u + hw, v - hh),
+                                to_3d(u + hw, v + hh),
+                                to_3d(u - hw, v + hh),
+                            ];
                             for k in 0..4 {
                                 out.lines.push((q[k], q[(k + 1) % 4], col));
                             }
@@ -493,16 +540,22 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 let body = project.components.iter().filter(|c| group.contains(&c.id)).find_map(|c| body_pose(c.id));
                 // an FE part wired to the body interface: its own surface is drawn
                 let flex = body.is_none()
-                    && group
-                        .iter()
-                        .any(|id| project.comp(*id).is_some_and(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")));
+                    && group.iter().any(|id| {
+                        project
+                            .comp(*id)
+                            .is_some_and(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid"))
+                    });
                 let (bp, bq) = body.unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
                 let off = if rotor { mp.vec3("pos").unwrap_or([0.0; 3]) } else { [0.0; 3] };
                 let (surf, kind, q_off, reach_r) = if rotor {
                     if !dim3 {
                         continue;
                     }
-                    let (Ok(dia), Ok(hubd), Ok(blades), Ok(axis)) = (mp.num("diameter"), mp.num("hub"), mp.int("blades"), mp.vec3("axis")) else { continue };
+                    let (Ok(dia), Ok(hubd), Ok(blades), Ok(axis)) =
+                        (mp.num("diameter"), mp.num("hub"), mp.int("blades"), mp.vec3("axis"))
+                    else {
+                        continue;
+                    };
                     if dia <= 0.0 {
                         continue;
                     }
@@ -525,7 +578,11 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                     {
                         m3
                     } else {
-                        let (Ok(cr), Ok(ct), Ok(pitch), Ok(tc)) = (mp.num("chord_root"), mp.num("chord_tip"), mp.num("pitch"), mp.num("tc")) else { continue };
+                        let (Ok(cr), Ok(ct), Ok(pitch), Ok(tc)) =
+                            (mp.num("chord_root"), mp.num("chord_tip"), mp.num("pitch"), mp.num("tc"))
+                        else {
+                            continue;
+                        };
                         let ccw = mp.choice("sense") == super::defs::SENSES[0];
                         geom::propeller(blades, dia, hubd, cr, ct, pitch, tc.clamp(0.04, 0.3), ccw, 0.0)
                     };
@@ -549,7 +606,8 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                         let mut d3 = if dim3 { fdir } else { [fdir[0], fdir[1], 0.0] };
                         if norm(d3) > 1e-9 {
                             d3 = scale(unit(d3), if dp0 >= 0.0 { 1.0 } else { -1.0 });
-                            let span_l = 0.35 * sz[0].min(sz[1]).min(if dim3 { sz[2] } else { sz[0] }).max(0.05 * longest);
+                            let span_l =
+                                0.35 * sz[0].min(sz[1]).min(if dim3 { sz[2] } else { sz[0] }).max(0.05 * longest);
                             out.lines.push((sub(c, scale(d3, span_l)), add(c, scale(d3, span_l)), [235, 185, 90, 240]));
                         }
                     }
@@ -582,10 +640,19 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 let c = add(bp, qrot(bq, off));
                 let q = qmul(bq, q_off);
                 // a 2D lattice sees the object in the plane, turned about z only
-                let (c, q) = if dim3 { (c, q) } else { ([c[0], c[1], lo[2] + 0.5 * dx], qaxis([0.0, 0.0, 1.0], yaw(q))) };
+                let (c, q) =
+                    if dim3 { (c, q) } else { ([c[0], c[1], lo[2] + 0.5 * dx], qaxis([0.0, 0.0, 1.0], yaw(q))) };
                 let surf = surf.map(Arc::new);
                 let reach = surf.as_ref().map(|s| reach_of(s)).unwrap_or(0.0).max(reach_r);
-                out.bodies.push(SceneBody { comp: m.id, name: m.name.clone(), kind, surf, reach, pose: [c[0], c[1], c[2], q[0], q[1], q[2], q[3]], probe: false });
+                out.bodies.push(SceneBody {
+                    comp: m.id,
+                    name: m.name.clone(),
+                    kind,
+                    surf,
+                    reach,
+                    pose: [c[0], c[1], c[2], q[0], q[1], q[2], q[3]],
+                    probe: false,
+                });
                 if kind == ObjKind::Disk {
                     let rim_c = [195, 158, 80, 135];
                     for (a, b) in disk_rim(c, q, reach_r) {
@@ -611,7 +678,8 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                     if dim3 {
                         geom::sphere_mesh(rad, 16).into_iter().map(|t| t.map(|p| add(p, c))).collect()
                     } else {
-                        let poly: Vec<[f64; 2]> = geom::circle(rad, 32).into_iter().map(|p| [c[0] + p[0], c[1] + p[1]]).collect();
+                        let poly: Vec<[f64; 2]> =
+                            geom::circle(rad, 32).into_iter().map(|p| [c[0] + p[0], c[1] + p[1]]).collect();
                         let cz = lo[2] + 0.5 * dx;
                         geom::extrude(&poly, 0.08 * size[0].min(size[1]))
                             .into_iter()
@@ -649,7 +717,9 @@ fn domain(project: &Project, case: usize, d: &crate::model::Component, body_pose
                 out.faces.push((verts, surf.tris, cols));
             }
             k if k == PARTICLES => {
-                let Ok(pts) = seed_particle_positions(project, case, m, dim3, lo[2] + 0.5 * dx, Some(400)) else { continue };
+                let Ok(pts) = seed_particle_positions(project, case, m, dim3, lo[2] + 0.5 * dx, Some(400)) else {
+                    continue;
+                };
                 let coupled = mp.choice("mode") == PARTICLE_MODES[1];
                 let col = if coupled { [245, 195, 65, 225] } else { [105, 225, 175, 225] };
                 let r = 0.008 * longest;

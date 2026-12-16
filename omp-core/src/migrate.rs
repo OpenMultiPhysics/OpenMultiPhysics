@@ -12,13 +12,22 @@
 //!   legacy `beam` / `cable` / `plate` / `ac_cutout` components, and inline component shape attributes.
 //! * choice labels renamed within format 4 (`renamed_choice_labels`): they are applied to files of every format,
 //!   idempotently, because a label change does not need a format bump.
+//! * format 3 → 4: project-level unified materials (`Project::materials`), 1D/2D/3D lookup tables
+//!   (`Project::tables`), and versioned `physics_flags.baseline_version` were added (older models
+//!   without a baseline stamp receive `"0.4.0-legacy"`).
+//!
+//! # Maintenance rule for `FORMAT` bumps
+//!
+//! Every increment of [`crate::model::FORMAT`] must add a frozen fixture of the previous format
+//! under `omp/tests/core/fixtures/format<prev>_*.json` and register a round-trip, closed-form
+//! simulation, and migration-idempotency test in `omp/tests/core/`.
 
-use crate::fe::{Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape};
 use crate::fe::select::DEFAULT_CREASE_ANGLE;
+use crate::fe::{Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape};
 use crate::geom::convert::{box_face_interfaces, from_fe_part, from_geom2d, rect_edge_interfaces};
 use crate::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp,
-    GeomRef, GeomSelector, GeometryAsset, ImportSource, MeshSpec, ParamNum, ParamV3, v2_num, v3_num,
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomRef, GeomSelector,
+    GeometryAsset, ImportSource, MeshSpec, ParamNum, ParamV3, v2_num, v3_num,
 };
 use crate::library::Domain;
 use crate::model::{Component, FnSpec, Project, Value};
@@ -95,9 +104,7 @@ fn param_add(a: ParamNum, b: ParamNum) -> ParamNum {
                 ParamNum::Expr(format!("({}) + {}", t.trim(), crate::model::fmt_num(y)))
             }
         }
-        (ParamNum::Expr(ta), ParamNum::Expr(tb)) => {
-            ParamNum::Expr(format!("({}) + ({})", ta.trim(), tb.trim()))
-        }
+        (ParamNum::Expr(ta), ParamNum::Expr(tb)) => ParamNum::Expr(format!("({}) + ({})", ta.trim(), tb.trim())),
     }
 }
 
@@ -129,9 +136,7 @@ fn param_span(lo: ParamNum, hi: ParamNum, min_abs: f64) -> ParamNum {
 fn param_clamp_min(p: ParamNum, min_val: f64) -> ParamNum {
     match p {
         ParamNum::Num(v) => ParamNum::Num(v.max(min_val)),
-        ParamNum::Expr(t) => {
-            ParamNum::Expr(format!("max(({}), {})", t.trim(), crate::model::fmt_num(min_val)))
-        }
+        ParamNum::Expr(t) => ParamNum::Expr(format!("max(({}), {})", t.trim(), crate::model::fmt_num(min_val))),
     }
 }
 
@@ -144,11 +149,7 @@ fn param_v3_add(a: &ParamV3, b: &ParamV3) -> ParamV3 {
 }
 
 fn param_v3_scale(a: &ParamV3, k: f64) -> ParamV3 {
-    [
-        param_scale(a[0].clone(), k),
-        param_scale(a[1].clone(), k),
-        param_scale(a[2].clone(), k),
-    ]
+    [param_scale(a[0].clone(), k), param_scale(a[1].clone(), k), param_scale(a[2].clone(), k)]
 }
 
 fn param_v3_midpoint(a: &ParamV3, b: &ParamV3) -> ParamV3 {
@@ -181,9 +182,7 @@ fn eval_or_default_log(
         Some(Value::Int(i)) => *i as f64,
         Some(Value::Param(t)) => match p.cases.eval(t, 0) {
             Ok(val) if val.is_finite() => {
-                log.push(format!(
-                    "{comp_name}: '{attr}' expression [{t}] evaluated at Case 1 ({val}) for {reason}"
-                ));
+                log.push(format!("{comp_name}: '{attr}' expression [{t}] evaluated at Case 1 ({val}) for {reason}"));
                 val
             }
             Ok(_) => {
@@ -216,9 +215,7 @@ fn eval_param_num_log(
         ParamNum::Num(x) => *x,
         ParamNum::Expr(t) => match p.cases.eval(t, 0) {
             Ok(val) if val.is_finite() => {
-                log.push(format!(
-                    "{comp_name}: '{attr}' expression [{t}] evaluated at Case 1 ({val}) for {reason}"
-                ));
+                log.push(format!("{comp_name}: '{attr}' expression [{t}] evaluated at Case 1 ({val}) for {reason}"));
                 val
             }
             Ok(_) => {
@@ -324,22 +321,14 @@ fn half_param_pair(v: Option<Value>, default_len: f64) -> (ParamNum, ParamNum) {
         ParamNum::Num(l) => (ParamNum::Num(-0.5 * l), ParamNum::Num(0.5 * l)),
         ParamNum::Expr(t) => {
             let t = t.trim();
-            (
-                ParamNum::Expr(format!("-0.5 * ({t})")),
-                ParamNum::Expr(format!("0.5 * ({t})")),
-            )
+            (ParamNum::Expr(format!("-0.5 * ({t})")), ParamNum::Expr(format!("0.5 * ({t})")))
         }
     }
 }
 
 fn attach_asset(p: &mut Project, c: &mut Component, asset: GeometryAsset, profile: Option<String>) {
     let asset_id = p.add_geometry(asset);
-    c.geom = Some(GeomRef {
-        asset_id,
-        region: None,
-        profile,
-        interfaces: Vec::new(),
-    });
+    c.geom = Some(GeomRef { asset_id, region: None, profile, interfaces: Vec::new() });
 }
 
 fn make_box_asset_param(name: impl Into<String>, center: ParamV3, size: ParamV3, rot_deg: ParamV3) -> GeometryAsset {
@@ -376,14 +365,7 @@ fn hex_obj_bytes(corners: &[[f64; 3]]) -> Vec<u8> {
         out.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
     }
     // 6 quad faces matching ac_block / WALL_FACES numbering (1-based)
-    const QUADS: [[usize; 4]; 6] = [
-        [1, 2, 3, 4],
-        [5, 6, 7, 8],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 4, 8, 7],
-        [4, 1, 5, 8],
-    ];
+    const QUADS: [[usize; 4]; 6] = [[1, 2, 3, 4], [5, 6, 7, 8], [1, 2, 6, 5], [2, 3, 7, 6], [3, 4, 8, 7], [4, 1, 5, 8]];
     for (fi, q) in QUADS.iter().enumerate() {
         out.push_str(&format!("g face_{}\n", fi + 1));
         out.push_str(&format!("f {} {} {}\n", q[0], q[1], q[2]));
@@ -406,20 +388,12 @@ fn hex_face_interfaces(corners: &[[f64; 3]]) -> Vec<GeomInterfaceDef> {
         let pts = [corners[idx[0]], corners[idx[1]], corners[idx[2]], corners[idx[3]]];
         let u = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]];
         let v = [pts[3][0] - pts[0][0], pts[3][1] - pts[0][1], pts[3][2] - pts[0][2]];
-        let nrm = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
+        let nrm = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
         let span = pts.iter().map(|p| p[0].abs().max(p[1].abs()).max(p[2].abs())).fold(1.0, f64::max);
         out.push(GeomInterfaceDef {
             name: name.to_string(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: pts[0],
-                normal: nrm,
-                tol: 1e-5 * span,
-            }],
+            selectors: vec![GeomSelector::Plane { point: pts[0], normal: nrm, tol: 1e-5 * span }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Acoustic),
@@ -446,11 +420,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     format_independent_upgrades(p, &mut log);
     if p.format == crate::model::FORMAT {
         if p.physics_flags.baseline_version.is_empty() {
-            p.physics_flags.baseline_version = if p.components.is_empty() {
-                crate::VERSION.to_string()
-            } else {
-                "0.4.0-legacy".to_string()
-            };
+            p.physics_flags.baseline_version =
+                if p.components.is_empty() { crate::VERSION.to_string() } else { "0.4.0-legacy".to_string() };
         }
         crate::geom::sync::sync_geometries(p);
         crate::subassembly::sync_instances(p);
@@ -472,9 +443,14 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         let mut c = c;
         let mut new_bcs: Vec<PendingBcSpec> = vec![]; // (kind, params, interface on c, offset)
         match c.kind.as_str() {
-            "wbm_acoustics" if matches!(c.params.get("mode"), Some(Value::Choice(m)) if m == "Radiation of the connected rigid body") => {
-                c.params.insert("mode".into(), Value::Choice("Radiation of the connected body (rigid or FE solid)".into()));
-                log.push(format!("{}: analysis mode renamed to 'Radiation of the connected body (rigid or FE solid)'", c.name));
+            "wbm_acoustics" if matches!(c.params.get("mode"), Some(Value::Choice(m)) if m == "Radiation of the connected rigid body") =>
+            {
+                c.params
+                    .insert("mode".into(), Value::Choice("Radiation of the connected body (rigid or FE solid)".into()));
+                log.push(format!(
+                    "{}: analysis mode renamed to 'Radiation of the connected body (rigid or FE solid)'",
+                    c.name
+                ));
             }
             "body" => {
                 match c.params.get("size").cloned() {
@@ -508,9 +484,11 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     _ => {}
                 }
                 if let Some(Value::Num(m)) = c.params.get("mass").cloned()
-                    && m > 0.0 && !c.params.contains_key("mass_mode") {
-                        c.params.insert("mass_mode".into(), Value::Choice("Given mass (scaled inertia)".into()));
-                    }
+                    && m > 0.0
+                    && !c.params.contains_key("mass_mode")
+                {
+                    c.params.insert("mass_mode".into(), Value::Choice("Given mass (scaled inertia)".into()));
+                }
                 // "fixed" (an immovable body) used to become a Fixed Support component; it is a body
                 // attribute again with the same meaning (ChBody::SetFixed), so it stays as it is
                 if c.geom.is_none()
@@ -549,10 +527,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         c.params.insert("mass_mode".into(), Value::Choice("Point mass".into()));
                     } else {
                         let feat_op = match shape_kind {
-                            "Sphere" => GeomOp::Sphere {
-                                center: v3_num([0.0; 3]),
-                                radius: to_param_num(rad_v, 0.1),
-                            },
+                            "Sphere" => GeomOp::Sphere { center: v3_num([0.0; 3]), radius: to_param_num(rad_v, 0.1) },
                             "Cylinder" => {
                                 let (lo, hi) = half_param_pair(len_v, 0.2);
                                 let z = ParamNum::Num(0.0);
@@ -561,29 +536,17 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     "Y" => ([z.clone(), lo, z.clone()], [z.clone(), hi, z]),
                                     _ => ([z.clone(), z.clone(), lo], [z.clone(), z, hi]),
                                 };
-                                GeomOp::Cylinder {
-                                    a,
-                                    b,
-                                    radius: to_param_num(rad_v, 0.1),
-                                }
+                                GeomOp::Cylinder { a, b, radius: to_param_num(rad_v, 0.1) }
                             }
                             "Ellipsoid" => GeomOp::Ellipsoid {
                                 center: v3_num([0.0; 3]),
                                 semi: to_param_v3(semi_v, [0.2, 0.1, 0.1]),
                             },
                             "Mesh (OBJ)" => GeomOp::SurfaceImport {
-                                src: ImportSource {
-                                    path: file_path,
-                                    scale: file_scale,
-                                    ..Default::default()
-                                },
+                                src: ImportSource { path: file_path, scale: file_scale, ..Default::default() },
                             },
                             "Convex hull (points file)" => GeomOp::PointsCsv {
-                                src: ImportSource {
-                                    path: file_path,
-                                    scale: file_scale,
-                                    ..Default::default()
-                                },
+                                src: ImportSource { path: file_path, scale: file_scale, ..Default::default() },
                             },
                             _ => GeomOp::Box {
                                 center: v3_num([0.0; 3]),
@@ -616,8 +579,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                            cad_link: None,
+                            external_script: None,
                         };
                         attach_asset(p, &mut c, asset, None);
                     }
@@ -642,15 +605,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         [span_p.clone(), span_p, ParamNum::Num(0.2)],
                         v3_num([0.0; 3]),
                     );
-                    let h_num = eval_param_num_log(
-                        p,
-                        &h_p,
-                        0.0,
-                        &c.name,
-                        "height",
-                        "GeomSelector::Nearest",
-                        &mut log,
-                    );
+                    let h_num = eval_param_num_log(p, &h_p, 0.0, &c.name, "height", "GeomSelector::Nearest", &mut log);
                     asset.interfaces.push(GeomInterfaceDef {
                         name: "frame".into(),
                         entity_kind: GeomEntityKind::Point,
@@ -715,10 +670,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         &mut log,
                     );
                     let feat_op = if shape_name == "Sphere" {
-                        GeomOp::Sphere {
-                            center: v3_num([0.0; 3]),
-                            radius: to_param_num(rad_v, 1.0),
-                        }
+                        GeomOp::Sphere { center: v3_num([0.0; 3]), radius: to_param_num(rad_v, 1.0) }
                     } else {
                         GeomOp::Box {
                             center: v3_num([0.0; 3]),
@@ -751,8 +703,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         mesh_spec: None,
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                        cad_link: None,
+                        external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
                 }
@@ -842,16 +794,12 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                            cad_link: None,
+                            external_script: None,
                         }
                     } else {
-                        let mut a = make_box_asset_param(
-                            format!("{} Domain", c.name),
-                            center_p,
-                            size_p,
-                            v3_num([0.0; 3]),
-                        );
+                        let mut a =
+                            make_box_asset_param(format!("{} Domain", c.name), center_p, size_p, v3_num([0.0; 3]));
                         a.interfaces = box_face_interfaces(
                             center_num,
                             size_num,
@@ -890,11 +838,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     enabled: true,
                                     op: BoolOpOrMod::Union,
                                     region: None,
-                                    shape: GeomOp::Box {
-                                        center: pos_p,
-                                        size: sz_p,
-                                        rot_deg: rot_p,
-                                    },
+                                    shape: GeomOp::Box { center: pos_p, size: sz_p, rot_deg: rot_p },
                                 }],
                             )
                         }
@@ -908,10 +852,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     enabled: true,
                                     op: BoolOpOrMod::Union,
                                     region: None,
-                                    shape: GeomOp::Sphere {
-                                        center: pos_p,
-                                        radius: r_p,
-                                    },
+                                    shape: GeomOp::Sphere { center: pos_p, radius: r_p },
                                 }],
                             )
                         }
@@ -968,11 +909,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 },
                             };
                             let half_neg = param_scale(span_p.clone(), -0.5);
-                            let origin = [
-                                pos_p[0].clone(),
-                                pos_p[1].clone(),
-                                param_add(pos_p[2].clone(), half_neg),
-                            ];
+                            let origin = [pos_p[0].clone(), pos_p[1].clone(), param_add(pos_p[2].clone(), half_neg)];
                             (
                                 GeomDim::D3,
                                 vec![GeomFeature {
@@ -1018,12 +955,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 op: BoolOpOrMod::Union,
                                 region: None,
                                 shape: GeomOp::SurfaceImport {
-                                    src: ImportSource {
-                                        path,
-                                        scale,
-                                        offset,
-                                        ..Default::default()
-                                    },
+                                    src: ImportSource { path, scale, offset, ..Default::default() },
                                 },
                             }];
                             if pos_has_expr || rot_p != v3_num([0.0; 3]) {
@@ -1056,9 +988,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     enabled: true,
                                     op: BoolOpOrMod::Union,
                                     region: None,
-                                    shape: GeomOp::Polygon {
-                                        pts: pts.into_iter().map(v2_num).collect(),
-                                    },
+                                    shape: GeomOp::Polygon { pts: pts.into_iter().map(v2_num).collect() },
                                 }],
                             )
                         }
@@ -1076,8 +1006,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                            cad_link: None,
+                            external_script: None,
                         };
                         attach_asset(p, &mut c, asset, None);
                     }
@@ -1141,8 +1071,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         mesh_spec: None,
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                        cad_link: None,
+                        external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
                 }
@@ -1161,15 +1091,87 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     if maybe_asset.is_none() {
                         let mut spec = crate::gas::nozzle::BellSpec::default();
                         spec.conical = s(&c.params.get("shape").cloned()) == crate::gas::nozzle::SHAPE_CONE;
-                        spec.rt = eval_or_default_log(p, c.params.get("r_t"), spec.rt, &c.name, "r_t", "nozzle BellSpec", &mut log);
-                        spec.eps = eval_or_default_log(p, c.params.get("eps"), spec.eps, &c.name, "eps", "nozzle BellSpec", &mut log);
-                        spec.cr = eval_or_default_log(p, c.params.get("cr"), spec.cr, &c.name, "cr", "nozzle BellSpec", &mut log);
-                        spec.theta_c = eval_or_default_log(p, c.params.get("theta_c"), spec.theta_c, &c.name, "theta_c", "nozzle BellSpec", &mut log);
-                        spec.l_cyl = eval_or_default_log(p, c.params.get("l_cyl"), spec.l_cyl, &c.name, "l_cyl", "nozzle BellSpec", &mut log);
-                        spec.l_frac = eval_or_default_log(p, c.params.get("l_frac"), spec.l_frac, &c.name, "l_frac", "nozzle BellSpec", &mut log);
-                        spec.theta_n = eval_or_default_log(p, c.params.get("theta_n"), spec.theta_n, &c.name, "theta_n", "nozzle BellSpec", &mut log);
-                        spec.theta_e = eval_or_default_log(p, c.params.get("theta_e"), spec.theta_e, &c.name, "theta_e", "nozzle BellSpec", &mut log);
-                        spec.half = eval_or_default_log(p, c.params.get("half"), spec.half, &c.name, "half", "nozzle BellSpec", &mut log);
+                        spec.rt = eval_or_default_log(
+                            p,
+                            c.params.get("r_t"),
+                            spec.rt,
+                            &c.name,
+                            "r_t",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.eps = eval_or_default_log(
+                            p,
+                            c.params.get("eps"),
+                            spec.eps,
+                            &c.name,
+                            "eps",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.cr = eval_or_default_log(
+                            p,
+                            c.params.get("cr"),
+                            spec.cr,
+                            &c.name,
+                            "cr",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.theta_c = eval_or_default_log(
+                            p,
+                            c.params.get("theta_c"),
+                            spec.theta_c,
+                            &c.name,
+                            "theta_c",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.l_cyl = eval_or_default_log(
+                            p,
+                            c.params.get("l_cyl"),
+                            spec.l_cyl,
+                            &c.name,
+                            "l_cyl",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.l_frac = eval_or_default_log(
+                            p,
+                            c.params.get("l_frac"),
+                            spec.l_frac,
+                            &c.name,
+                            "l_frac",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.theta_n = eval_or_default_log(
+                            p,
+                            c.params.get("theta_n"),
+                            spec.theta_n,
+                            &c.name,
+                            "theta_n",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.theta_e = eval_or_default_log(
+                            p,
+                            c.params.get("theta_e"),
+                            spec.theta_e,
+                            &c.name,
+                            "theta_e",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
+                        spec.half = eval_or_default_log(
+                            p,
+                            c.params.get("half"),
+                            spec.half,
+                            &c.name,
+                            "half",
+                            "nozzle BellSpec",
+                            &mut log,
+                        );
                         if let Ok(g2) = crate::gas::nozzle::bell_geom(&spec) {
                             maybe_asset = Some(from_geom2d(&g2, format!("{} Wall", c.name)));
                         }
@@ -1198,9 +1200,26 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         let asset = if dim3 {
                             let ctr_p = param_v3_midpoint(&lo_p, &hi_p);
                             let sz_p = param_v3_span(&lo_p, &hi_p, 1e-6);
-                            let ctr_num = eval_param_v3_log(p, &ctr_p, [0.5, 0.5, 0.5], &c.name, "lo/hi", "cavity face interfaces", &mut log);
-                            let sz_num = eval_param_v3_log(p, &sz_p, [1.0, 1.0, 1.0], &c.name, "lo/hi", "cavity face interfaces", &mut log);
-                            let mut a = make_box_asset_param(format!("{} Cavity", c.name), ctr_p, sz_p, v3_num([0.0; 3]));
+                            let ctr_num = eval_param_v3_log(
+                                p,
+                                &ctr_p,
+                                [0.5, 0.5, 0.5],
+                                &c.name,
+                                "lo/hi",
+                                "cavity face interfaces",
+                                &mut log,
+                            );
+                            let sz_num = eval_param_v3_log(
+                                p,
+                                &sz_p,
+                                [1.0, 1.0, 1.0],
+                                &c.name,
+                                "lo/hi",
+                                "cavity face interfaces",
+                                &mut log,
+                            );
+                            let mut a =
+                                make_box_asset_param(format!("{} Cavity", c.name), ctr_p, sz_p, v3_num([0.0; 3]));
                             a.interfaces = box_face_interfaces(
                                 ctr_num,
                                 sz_num,
@@ -1217,8 +1236,24 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 param_span(lo_p[0].clone(), hi_p[0].clone(), 1e-6),
                                 param_span(lo_p[1].clone(), hi_p[1].clone(), 1e-6),
                             ];
-                            let ctr_num = eval_param_v2_log(p, &ctr2_p, [0.5, 0.5], &c.name, "lo/hi", "cavity edge interfaces", &mut log);
-                            let sz_num = eval_param_v2_log(p, &sz2_p, [1.0, 1.0], &c.name, "lo/hi", "cavity edge interfaces", &mut log);
+                            let ctr_num = eval_param_v2_log(
+                                p,
+                                &ctr2_p,
+                                [0.5, 0.5],
+                                &c.name,
+                                "lo/hi",
+                                "cavity edge interfaces",
+                                &mut log,
+                            );
+                            let sz_num = eval_param_v2_log(
+                                p,
+                                &sz2_p,
+                                [1.0, 1.0],
+                                &c.name,
+                                "lo/hi",
+                                "cavity edge interfaces",
+                                &mut log,
+                            );
                             GeometryAsset {
                                 id: 1,
                                 name: format!("{} Cavity", c.name),
@@ -1230,11 +1265,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     enabled: true,
                                     op: BoolOpOrMod::Union,
                                     region: None,
-                                    shape: GeomOp::Rect {
-                                        center: ctr2_p,
-                                        size: sz2_p,
-                                        angle_deg: ParamNum::Num(0.0),
-                                    },
+                                    shape: GeomOp::Rect { center: ctr2_p, size: sz2_p, angle_deg: ParamNum::Num(0.0) },
                                 }],
                                 regions: Vec::new(),
                                 interfaces: rect_edge_interfaces(
@@ -1247,15 +1278,16 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                                cad_link: None,
+                                external_script: None,
                             }
                         };
                         attach_asset(p, &mut c, asset, None);
                     } else {
                         let ctr_p = to_param_v3(ctr_v, [0.0; 3]);
                         let r_p = to_param_num(r_v, 0.0);
-                        let r_num = eval_param_num_log(p, &r_p, 0.0, &c.name, "radius", "unbounded truncation asset", &mut log);
+                        let r_num =
+                            eval_param_num_log(p, &r_p, 0.0, &c.name, "radius", "unbounded truncation asset", &mut log);
                         let fe_core_p = to_param_v3(c.params.get("fe_core").cloned(), [0.5, 0.5, 0.5]);
                         let asset = if r_num > 0.0 {
                             GeometryAsset {
@@ -1280,8 +1312,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                                cad_link: None,
+                                external_script: None,
                             }
                         } else if dim3 {
                             make_box_asset_param(
@@ -1312,8 +1344,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                                cad_link: None,
+                                external_script: None,
                             }
                         };
                         attach_asset(p, &mut c, asset, None);
@@ -1349,12 +1381,33 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     let (dim, shape, ifaces) = if dim3 {
                         match sh.as_str() {
                             "Rectangle / box" => {
-                                let ctr_num = eval_param_v3_log(p, &ctr_p, [0.0; 3], &c.name, "center", "obstacle box interfaces", &mut log);
-                                let sz_num = eval_param_v3_log(p, &sz_p, [0.5, 0.5, 0.5], &c.name, "size", "obstacle box interfaces", &mut log);
+                                let ctr_num = eval_param_v3_log(
+                                    p,
+                                    &ctr_p,
+                                    [0.0; 3],
+                                    &c.name,
+                                    "center",
+                                    "obstacle box interfaces",
+                                    &mut log,
+                                );
+                                let sz_num = eval_param_v3_log(
+                                    p,
+                                    &sz_p,
+                                    [0.5, 0.5, 0.5],
+                                    &c.name,
+                                    "size",
+                                    "obstacle box interfaces",
+                                    &mut log,
+                                );
                                 (
                                     GeomDim::D3,
                                     GeomOp::Box { center: ctr_p, size: sz_p, rot_deg: v3_num([0.0; 3]) },
-                                    box_face_interfaces(ctr_num, sz_num, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic)),
+                                    box_face_interfaces(
+                                        ctr_num,
+                                        sz_num,
+                                        ["x min", "x max", "y min", "y max", "z min", "z max"],
+                                        Some(Domain::Acoustic),
+                                    ),
                                 )
                             }
                             _ => (
@@ -1375,12 +1428,34 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             "Rectangle / box" => {
                                 let ctr2_p = [ctr_p[0].clone(), ctr_p[1].clone()];
                                 let sz2_p = [sz_p[0].clone(), sz_p[1].clone()];
-                                let ctr_num = eval_param_v2_log(p, &ctr2_p, [0.0, 0.0], &c.name, "center", "obstacle edge interfaces", &mut log);
-                                let sz_num = eval_param_v2_log(p, &sz2_p, [0.5, 0.5], &c.name, "size", "obstacle edge interfaces", &mut log);
+                                let ctr_num = eval_param_v2_log(
+                                    p,
+                                    &ctr2_p,
+                                    [0.0, 0.0],
+                                    &c.name,
+                                    "center",
+                                    "obstacle edge interfaces",
+                                    &mut log,
+                                );
+                                let sz_num = eval_param_v2_log(
+                                    p,
+                                    &sz2_p,
+                                    [0.5, 0.5],
+                                    &c.name,
+                                    "size",
+                                    "obstacle edge interfaces",
+                                    &mut log,
+                                );
                                 (
                                     GeomDim::D2,
                                     GeomOp::Rect { center: ctr2_p, size: sz2_p, angle_deg: ParamNum::Num(0.0) },
-                                    rect_edge_interfaces(ctr_num, sz_num, 0.0, ["x min", "x max", "y min", "y max"], Some(Domain::Acoustic)),
+                                    rect_edge_interfaces(
+                                        ctr_num,
+                                        sz_num,
+                                        0.0,
+                                        ["x min", "x max", "y min", "y max"],
+                                        Some(Domain::Acoustic),
+                                    ),
                                 )
                             }
                             "Regular polygon (2D)" => (
@@ -1404,10 +1479,12 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 let pts: Vec<_> = verts
                                     .into_iter()
                                     .filter(|r| r.len() >= 2)
-                                    .map(|r| [
-                                        param_add(ctr_p[0].clone(), ParamNum::Num(r[0])),
-                                        param_add(ctr_p[1].clone(), ParamNum::Num(r[1])),
-                                    ])
+                                    .map(|r| {
+                                        [
+                                            param_add(ctr_p[0].clone(), ParamNum::Num(r[0])),
+                                            param_add(ctr_p[1].clone(), ParamNum::Num(r[1])),
+                                        ]
+                                    })
                                     .collect();
                                 (
                                     GeomDim::D2,
@@ -1454,8 +1531,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         mesh_spec: None,
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                        cad_link: None,
+                        external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
                 }
@@ -1492,8 +1569,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                                cad_link: None,
+                                external_script: None,
                             }
                         }
                         "Hexahedron (8 corners, 3D)" => {
@@ -1523,8 +1600,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     mesh_spec: None,
                                     node_overrides: Vec::new(),
                                     next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                                    cad_link: None,
+                                    external_script: None,
                                 }
                             } else {
                                 make_box_asset(format!("{} Block", c.name), [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [0.0; 3])
@@ -1535,10 +1612,32 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             let hi_p = to_param_v3(hi_v, [1.0, 1.0, 1.0]);
                             let ctr_p = param_v3_midpoint(&lo_p, &hi_p);
                             let sz_p = param_v3_span(&lo_p, &hi_p, 1e-6);
-                            let ctr_num = eval_param_v3_log(p, &ctr_p, [0.5, 0.5, 0.5], &c.name, "lo/hi", "block face interfaces", &mut log);
-                            let sz_num = eval_param_v3_log(p, &sz_p, [1.0, 1.0, 1.0], &c.name, "lo/hi", "block face interfaces", &mut log);
-                            let mut a = make_box_asset_param(format!("{} Block", c.name), ctr_p, sz_p, v3_num([0.0; 3]));
-                            a.interfaces = box_face_interfaces(ctr_num, sz_num, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic));
+                            let ctr_num = eval_param_v3_log(
+                                p,
+                                &ctr_p,
+                                [0.5, 0.5, 0.5],
+                                &c.name,
+                                "lo/hi",
+                                "block face interfaces",
+                                &mut log,
+                            );
+                            let sz_num = eval_param_v3_log(
+                                p,
+                                &sz_p,
+                                [1.0, 1.0, 1.0],
+                                &c.name,
+                                "lo/hi",
+                                "block face interfaces",
+                                &mut log,
+                            );
+                            let mut a =
+                                make_box_asset_param(format!("{} Block", c.name), ctr_p, sz_p, v3_num([0.0; 3]));
+                            a.interfaces = box_face_interfaces(
+                                ctr_num,
+                                sz_num,
+                                ["x min", "x max", "y min", "y max", "z min", "z max"],
+                                Some(Domain::Acoustic),
+                            );
                             a
                         }
                     };
@@ -1570,17 +1669,15 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 enabled: true,
                                 op: BoolOpOrMod::Union,
                                 region: None,
-                                shape: GeomOp::SurfaceImport {
-                                    src: ImportSource::from_path(file),
-                                },
+                                shape: GeomOp::SurfaceImport { src: ImportSource::from_path(file) },
                             }],
                             regions: Vec::new(),
                             interfaces: Vec::new(),
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                            cad_link: None,
+                            external_script: None,
                         }),
                         _ => None,
                     };
@@ -1605,8 +1702,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     Some(Value::Param(t)) => !t.trim().is_empty(),
                     _ => false,
                 };
-                if has_tip_load {
-                    let mut prm = vec![("dir".to_string(), tip_load.unwrap())];
+                if has_tip_load && let Some(tip_load) = tip_load {
+                    let mut prm = vec![("dir".to_string(), tip_load)];
                     if let Some(f) = f {
                         prm.push(("fn".into(), f));
                     }
@@ -1616,10 +1713,30 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 let b_val = take(&mut c, "b");
                 let a_p = to_param_v3(a_val, [0.0; 3]);
                 let b_p = to_param_v3(b_val, [1.0, 0.0, 0.0]);
-                let a_num = eval_param_v3_log(p, &a_p, [0.0; 3], &c.name, "a", "endpoint interface & MeshSpec.size", &mut log);
-                let b_num = eval_param_v3_log(p, &b_p, [1.0, 0.0, 0.0], &c.name, "b", "endpoint interface & MeshSpec.size", &mut log);
-                let nel = eval_or_default_log(p, take(&mut c, "nel").as_ref(), 10.0, &c.name, "nel", "MeshSpec.size", &mut log).max(1.0);
-                let len = ((b_num[0] - a_num[0]).powi(2) + (b_num[1] - a_num[1]).powi(2) + (b_num[2] - a_num[2]).powi(2)).sqrt();
+                let a_num =
+                    eval_param_v3_log(p, &a_p, [0.0; 3], &c.name, "a", "endpoint interface & MeshSpec.size", &mut log);
+                let b_num = eval_param_v3_log(
+                    p,
+                    &b_p,
+                    [1.0, 0.0, 0.0],
+                    &c.name,
+                    "b",
+                    "endpoint interface & MeshSpec.size",
+                    &mut log,
+                );
+                let nel = eval_or_default_log(
+                    p,
+                    take(&mut c, "nel").as_ref(),
+                    10.0,
+                    &c.name,
+                    "nel",
+                    "MeshSpec.size",
+                    &mut log,
+                )
+                .max(1.0);
+                let len =
+                    ((b_num[0] - a_num[0]).powi(2) + (b_num[1] - a_num[1]).powi(2) + (b_num[2] - a_num[2]).powi(2))
+                        .sqrt();
                 let h = if len > 1e-9 { (len / nel).max(1e-6) } else { 0.1 };
                 let asset = GeometryAsset {
                     id: 1,
@@ -1674,8 +1791,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                    cad_link: None,
+                    external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
                 c.kind = "fe_line".into();
@@ -1687,10 +1804,30 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 let b_val = take(&mut c, "b");
                 let a_p = to_param_v3(a_val, [0.0; 3]);
                 let b_p = to_param_v3(b_val, [1.0, 0.0, 0.0]);
-                let a_num = eval_param_v3_log(p, &a_p, [0.0; 3], &c.name, "a", "endpoint interface & MeshSpec.size", &mut log);
-                let b_num = eval_param_v3_log(p, &b_p, [1.0, 0.0, 0.0], &c.name, "b", "endpoint interface & MeshSpec.size", &mut log);
-                let nel = eval_or_default_log(p, take(&mut c, "nel").as_ref(), 15.0, &c.name, "nel", "MeshSpec.size", &mut log).max(1.0);
-                let len = ((b_num[0] - a_num[0]).powi(2) + (b_num[1] - a_num[1]).powi(2) + (b_num[2] - a_num[2]).powi(2)).sqrt();
+                let a_num =
+                    eval_param_v3_log(p, &a_p, [0.0; 3], &c.name, "a", "endpoint interface & MeshSpec.size", &mut log);
+                let b_num = eval_param_v3_log(
+                    p,
+                    &b_p,
+                    [1.0, 0.0, 0.0],
+                    &c.name,
+                    "b",
+                    "endpoint interface & MeshSpec.size",
+                    &mut log,
+                );
+                let nel = eval_or_default_log(
+                    p,
+                    take(&mut c, "nel").as_ref(),
+                    15.0,
+                    &c.name,
+                    "nel",
+                    "MeshSpec.size",
+                    &mut log,
+                )
+                .max(1.0);
+                let len =
+                    ((b_num[0] - a_num[0]).powi(2) + (b_num[1] - a_num[1]).powi(2) + (b_num[2] - a_num[2]).powi(2))
+                        .sqrt();
                 let h = if len > 1e-9 { (len / nel).max(1e-6) } else { 0.066 };
                 if let Some(d) = take(&mut c, "damping") {
                     c.params.entry("beta".into()).or_insert(d);
@@ -1748,8 +1885,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                    cad_link: None,
+                    external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
                 c.kind = "fe_line".into();
@@ -1781,11 +1918,27 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 let orig_p = to_param_v3(take(&mut c, "origin"), [0.0; 3]);
                 let lx_p = to_param_num(take(&mut c, "lx"), 1.0);
                 let ly_p = to_param_num(take(&mut c, "ly"), 0.5);
-                let orig = eval_param_v3_log(p, &orig_p, [0.0; 3], &c.name, "origin", "plate plane & edge interfaces", &mut log);
-                let lx_n = eval_param_num_log(p, &lx_p, 1.0, &c.name, "lx", "plate edge interfaces & MeshSpec.size", &mut log).max(1e-6);
-                let ly_n = eval_param_num_log(p, &ly_p, 0.5, &c.name, "ly", "plate edge interfaces & MeshSpec.size", &mut log).max(1e-6);
-                let nx = eval_or_default_log(p, take(&mut c, "nx").as_ref(), 12.0, &c.name, "nx", "MeshSpec.size", &mut log).max(1.0);
-                let ny = eval_or_default_log(p, take(&mut c, "ny").as_ref(), 6.0, &c.name, "ny", "MeshSpec.size", &mut log).max(1.0);
+                let orig = eval_param_v3_log(
+                    p,
+                    &orig_p,
+                    [0.0; 3],
+                    &c.name,
+                    "origin",
+                    "plate plane & edge interfaces",
+                    &mut log,
+                );
+                let lx_n =
+                    eval_param_num_log(p, &lx_p, 1.0, &c.name, "lx", "plate edge interfaces & MeshSpec.size", &mut log)
+                        .max(1e-6);
+                let ly_n =
+                    eval_param_num_log(p, &ly_p, 0.5, &c.name, "ly", "plate edge interfaces & MeshSpec.size", &mut log)
+                        .max(1e-6);
+                let nx =
+                    eval_or_default_log(p, take(&mut c, "nx").as_ref(), 12.0, &c.name, "nx", "MeshSpec.size", &mut log)
+                        .max(1.0);
+                let ny =
+                    eval_or_default_log(p, take(&mut c, "ny").as_ref(), 6.0, &c.name, "ny", "MeshSpec.size", &mut log)
+                        .max(1.0);
                 let h = (lx_n / nx).min(ly_n / ny).max(1e-6);
                 if let Some(d) = take(&mut c, "damping") {
                     c.params.entry("beta".into()).or_insert(d);
@@ -1842,8 +1995,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
-        cad_link: None,
-        external_script: None,
+                    cad_link: None,
+                    external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
                 c.kind = "fe_shell".into();
@@ -1859,23 +2012,43 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         PartDim::Shell => 0.05,
                         PartDim::Solid => 0.02,
                     };
-                    let sz = eval_or_default_log(p, take(&mut c, "size").as_ref(), def_sz, &c.name, "size", "MeshSpec.size", &mut log).max(1e-6);
-                    let msz = eval_or_default_log(p, take(&mut c, "min_size").as_ref(), sz, &c.name, "min_size", "MeshSpec.min_size", &mut log).max(1e-7);
-                    let gr = eval_or_default_log(p, take(&mut c, "growth").as_ref(), 1.3, &c.name, "growth", "MeshSpec.growth", &mut log).max(1.0);
+                    let sz = eval_or_default_log(
+                        p,
+                        take(&mut c, "size").as_ref(),
+                        def_sz,
+                        &c.name,
+                        "size",
+                        "MeshSpec.size",
+                        &mut log,
+                    )
+                    .max(1e-6);
+                    let msz = eval_or_default_log(
+                        p,
+                        take(&mut c, "min_size").as_ref(),
+                        sz,
+                        &c.name,
+                        "min_size",
+                        "MeshSpec.min_size",
+                        &mut log,
+                    )
+                    .max(1e-7);
+                    let gr = eval_or_default_log(
+                        p,
+                        take(&mut c, "growth").as_ref(),
+                        1.3,
+                        &c.name,
+                        "growth",
+                        "MeshSpec.growth",
+                        &mut log,
+                    )
+                    .max(1.0);
                     let el = s(&c.params.get("element").cloned());
-                    let shape = crate::fe::elem_info(&el)
-                        .map(|e| e.shape)
-                        .unwrap_or(match fe_part.dim {
-                            PartDim::Line => ElemShape::Seg2,
-                            PartDim::Shell => ElemShape::Quad4,
-                            PartDim::Solid => ElemShape::Tet4,
-                        });
-                    let mp = MeshParams {
-                        shape,
-                        size: sz,
-                        min_size: msz,
-                        growth: gr,
-                    };
+                    let shape = crate::fe::elem_info(&el).map(|e| e.shape).unwrap_or(match fe_part.dim {
+                        PartDim::Line => ElemShape::Seg2,
+                        PartDim::Shell => ElemShape::Quad4,
+                        PartDim::Solid => ElemShape::Tet4,
+                    });
+                    let mp = MeshParams { shape, size: sz, min_size: msz, growth: gr };
                     let mut asset = from_fe_part(&fe_part, &mp, format!("{} Geometry", c.name));
                     if fe_part.dim == PartDim::Solid {
                         for (area, gi) in fe_part.areas.iter().zip(asset.interfaces.iter_mut()) {
@@ -1896,7 +2069,15 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 let sz_p = to_param_v3(take(&mut c, "size"), [1.0, 0.1, 0.1]);
                 let n_p = to_param_v3(take(&mut c, "n"), [10.0, 2.0, 2.0]);
                 let o = eval_param_v3_log(p, &o_p, [0.0; 3], &c.name, "origin", "face interface selectors", &mut log);
-                let sz = eval_param_v3_log(p, &sz_p, [1.0, 0.1, 0.1], &c.name, "size", "face interface selectors & MeshSpec.size", &mut log);
+                let sz = eval_param_v3_log(
+                    p,
+                    &sz_p,
+                    [1.0, 0.1, 0.1],
+                    &c.name,
+                    "size",
+                    "face interface selectors & MeshSpec.size",
+                    &mut log,
+                );
                 let nv = eval_param_v3_log(p, &n_p, [10.0, 2.0, 2.0], &c.name, "n", "MeshSpec.size", &mut log);
                 let h = (0..3).map(|k| sz[k] / nv[k].max(1.0)).fold(f64::INFINITY, f64::min).max(1e-6);
                 let mut areas = vec![];
@@ -1908,12 +2089,19 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }
                     let mut nrm = [0.0; 3];
                     nrm[ax] = 1.0;
-                    areas.push(Area { name: format!("face {f}"), sel: vec![Selector::Plane { point: pt, normal: nrm, tol: 1e-6 * (1.0 + sz[ax]) }], surface_only: true });
+                    areas.push(Area {
+                        name: format!("face {f}"),
+                        sel: vec![Selector::Plane { point: pt, normal: nrm, tol: 1e-6 * (1.0 + sz[ax]) }],
+                        surface_only: true,
+                    });
                 }
                 let center = [o[0] + sz[0] / 2.0, o[1] + sz[1] / 2.0, o[2] + sz[2] / 2.0];
                 let mut fe_part = FePart {
                     dim: PartDim::Solid,
-                    features: vec![Feature { op: BoolOp::Union, shape: Shape::Box { center, size: sz, rot: [0.0; 3] } }],
+                    features: vec![Feature {
+                        op: BoolOp::Union,
+                        shape: Shape::Box { center, size: sz, rot: [0.0; 3] },
+                    }],
                     plane: Plane::default(),
                     areas,
                 };
@@ -1941,21 +2129,75 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }
                     match bc.as_str() {
                         "Temperature" | "Fixed + Temperature" => {
-                            let val = eval_or_default_log(p, v1.as_ref(), 0.0, &c.name, &format!("v1_{f}"), "temperature_bc.T", &mut log);
-                            new_bcs.push(("temperature_bc".into(), vec![("T".into(), Value::Func(FnSpec::Const { v: val }))], interface.clone(), [-90.0, 70.0]));
+                            let val = eval_or_default_log(
+                                p,
+                                v1.as_ref(),
+                                0.0,
+                                &c.name,
+                                &format!("v1_{f}"),
+                                "temperature_bc.T",
+                                &mut log,
+                            );
+                            new_bcs.push((
+                                "temperature_bc".into(),
+                                vec![("T".into(), Value::Func(FnSpec::Const { v: val }))],
+                                interface.clone(),
+                                [-90.0, 70.0],
+                            ));
                         }
                         "Heat flux" => {
-                            let val = eval_or_default_log(p, v1.as_ref(), 0.0, &c.name, &format!("v1_{f}"), "heat_flux_bc.q", &mut log);
-                            new_bcs.push(("heat_flux_bc".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: val }))], interface.clone(), [90.0, 0.0]));
+                            let val = eval_or_default_log(
+                                p,
+                                v1.as_ref(),
+                                0.0,
+                                &c.name,
+                                &format!("v1_{f}"),
+                                "heat_flux_bc.q",
+                                &mut log,
+                            );
+                            new_bcs.push((
+                                "heat_flux_bc".into(),
+                                vec![("q".into(), Value::Func(FnSpec::Const { v: val }))],
+                                interface.clone(),
+                                [90.0, 0.0],
+                            ));
                         }
                         "Convection" => {
-                            let h_val = v1.filter(|v| matches!(v, Value::Num(_) | Value::Int(_) | Value::Param(_))).unwrap_or(Value::Num(0.0));
-                            let t_val = eval_or_default_log(p, v2.as_ref(), 0.0, &c.name, &format!("v2_{f}"), "convection_bc.Tinf", &mut log);
-                            new_bcs.push(("convection_bc".into(), vec![("h".into(), h_val), ("Tinf".into(), Value::Func(FnSpec::Const { v: t_val }))], interface.clone(), [90.0, 70.0]));
+                            let h_val = v1
+                                .filter(|v| matches!(v, Value::Num(_) | Value::Int(_) | Value::Param(_)))
+                                .unwrap_or(Value::Num(0.0));
+                            let t_val = eval_or_default_log(
+                                p,
+                                v2.as_ref(),
+                                0.0,
+                                &c.name,
+                                &format!("v2_{f}"),
+                                "convection_bc.Tinf",
+                                &mut log,
+                            );
+                            new_bcs.push((
+                                "convection_bc".into(),
+                                vec![("h".into(), h_val), ("Tinf".into(), Value::Func(FnSpec::Const { v: t_val }))],
+                                interface.clone(),
+                                [90.0, 70.0],
+                            ));
                         }
                         "Radiation" => {
-                            let val = eval_or_default_log(p, v1.as_ref(), 0.0, &c.name, &format!("v1_{f}"), "radiation_bc.Tenv", &mut log);
-                            new_bcs.push(("radiation_bc".into(), vec![("Tenv".into(), Value::Func(FnSpec::Const { v: val }))], interface.clone(), [90.0, -70.0]));
+                            let val = eval_or_default_log(
+                                p,
+                                v1.as_ref(),
+                                0.0,
+                                &c.name,
+                                &format!("v1_{f}"),
+                                "radiation_bc.Tenv",
+                                &mut log,
+                            );
+                            new_bcs.push((
+                                "radiation_bc".into(),
+                                vec![("Tenv".into(), Value::Func(FnSpec::Const { v: val }))],
+                                interface.clone(),
+                                [90.0, -70.0],
+                            ));
                         }
                         _ => {}
                     }
@@ -1963,8 +2205,17 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 if let Some(qv) = take(&mut c, "q_vol") {
                     let q = eval_or_default_log(p, Some(&qv), 0.0, &c.name, "q_vol", "heat_source.q", &mut log);
                     if q != 0.0 {
-                        fe_part.areas.push(Area { name: "volume".into(), sel: vec![Selector::All], surface_only: false });
-                        new_bcs.push(("heat_source".into(), vec![("q".into(), Value::Func(FnSpec::Const { v: q }))], "volume".into(), [0.0, 110.0]));
+                        fe_part.areas.push(Area {
+                            name: "volume".into(),
+                            sel: vec![Selector::All],
+                            surface_only: false,
+                        });
+                        new_bcs.push((
+                            "heat_source".into(),
+                            vec![("q".into(), Value::Func(FnSpec::Const { v: q }))],
+                            "volume".into(),
+                            [0.0, 110.0],
+                        ));
                     }
                 }
                 let lf = s(&take(&mut c, "load_face"));
@@ -1981,12 +2232,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }
                     new_bcs.push(("force".into(), prm, format!("face {lf}"), [90.0, -40.0]));
                 }
-                let mp = MeshParams {
-                    shape: ElemShape::Hex8,
-                    size: h,
-                    min_size: h,
-                    growth: 1.3,
-                };
+                let mp = MeshParams { shape: ElemShape::Hex8, size: h, min_size: h, growth: 1.3 };
                 let mut asset = from_fe_part(&fe_part, &mp, format!("{} Geometry", c.name));
                 if let Some(feat) = asset.features.first_mut() {
                     feat.shape = GeomOp::Box {
@@ -2005,14 +2251,16 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                 c.kind = "fe_solid".into();
             }
             k if crate::library::def(k).map(|d| d.has_location()).unwrap_or(false)
-                && c.params.contains_key("pos") && !c.params.contains_key("loc_mode") => {
-                    c.params.insert("loc_mode".into(), Value::Choice("Absolute".into()));
-                }
+                && c.params.contains_key("pos")
+                && !c.params.contains_key("loc_mode") =>
+            {
+                c.params.insert("loc_mode".into(), Value::Choice("Absolute".into()));
+            }
             _ => {}
         }
         let changed = p.comp(id) != Some(&c);
-        if changed {
-            *p.comp_mut(id).unwrap() = c.clone();
+        if changed && let Some(slot) = p.comp_mut(id) {
+            *slot = c.clone();
         }
         for (k, prm, interface, off) in new_bcs {
             let nid = p.add(&k, [c.pos[0] + off[0], c.pos[1] + off[1]]);
@@ -2021,7 +2269,11 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
             }
             let to = crate::library::def(&k).map(|d| d.interfaces[0].name.clone()).unwrap_or_default();
             p.connect((nid, &to), (id, &interface));
-            log.push(format!("{}: '{interface}' condition moved to a {} component", c.name, crate::library::def(&k).map(|d| d.name).unwrap_or(&k)));
+            log.push(format!(
+                "{}: '{interface}' condition moved to a {} component",
+                c.name,
+                crate::library::def(&k).map(|d| d.name).unwrap_or(&k)
+            ));
         }
     }
     cfd_inlet_postpass(p, &cfd_inlet_faces);
@@ -2077,17 +2329,14 @@ fn is_component_in_3d_acoustic_domain(p: &Project, comp_id: u32) -> bool {
 fn cfd_inlet_postpass(p: &mut Project, inlet_faces: &[(u32, String)]) {
     for (inlet_id, face_iface) in inlet_faces {
         for ci in 0..p.connections.len() {
-            let (dom_id, dom_iface_is_objects, dom_on_b) = if p.connections[ci].a.comp == *inlet_id
-                && p.connections[ci].a.interface == "domain"
-            {
-                (p.connections[ci].b.comp, p.connections[ci].b.interface == "objects", true)
-            } else if p.connections[ci].b.comp == *inlet_id
-                && p.connections[ci].b.interface == "domain"
-            {
-                (p.connections[ci].a.comp, p.connections[ci].a.interface == "objects", false)
-            } else {
-                continue;
-            };
+            let (dom_id, dom_iface_is_objects, dom_on_b) =
+                if p.connections[ci].a.comp == *inlet_id && p.connections[ci].a.interface == "domain" {
+                    (p.connections[ci].b.comp, p.connections[ci].b.interface == "objects", true)
+                } else if p.connections[ci].b.comp == *inlet_id && p.connections[ci].b.interface == "domain" {
+                    (p.connections[ci].a.comp, p.connections[ci].a.interface == "objects", false)
+                } else {
+                    continue;
+                };
             if !dom_iface_is_objects {
                 continue;
             }
@@ -2121,7 +2370,9 @@ fn asset_aabb(asset: &GeometryAsset) -> Option<([f64; 3], [f64; 3])> {
             hi[k] = hi[k].max(p_hi[k]);
         }
     };
-    for feat in asset.features.iter().filter(|f| f.enabled && !matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify)) {
+    for feat in
+        asset.features.iter().filter(|f| f.enabled && !matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify))
+    {
         match &feat.shape {
             GeomOp::Box { center, size, .. } => {
                 let c = [center[0].as_f64()?, center[1].as_f64()?, center[2].as_f64()?];
@@ -2187,11 +2438,17 @@ fn asset_aabb_eval(p: &Project, asset: &GeometryAsset) -> Option<([f64; 3], [f64
             hi[k] = hi[k].max(p_hi[k]);
         }
     };
-    for feat in asset.features.iter().filter(|f| f.enabled && !matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify)) {
+    for feat in
+        asset.features.iter().filter(|f| f.enabled && !matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify))
+    {
         match &feat.shape {
             GeomOp::Box { center, size, .. } => {
                 let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?, eval_pn_case0(p, &center[2])?];
-                let s = [eval_pn_case0(p, &size[0])?.abs(), eval_pn_case0(p, &size[1])?.abs(), eval_pn_case0(p, &size[2])?.abs()];
+                let s = [
+                    eval_pn_case0(p, &size[0])?.abs(),
+                    eval_pn_case0(p, &size[1])?.abs(),
+                    eval_pn_case0(p, &size[2])?.abs(),
+                ];
                 expand(
                     [c[0] - 0.5 * s[0], c[1] - 0.5 * s[1], c[2] - 0.5 * s[2]],
                     [c[0] + 0.5 * s[0], c[1] + 0.5 * s[1], c[2] + 0.5 * s[2]],
@@ -2213,7 +2470,11 @@ fn asset_aabb_eval(p: &Project, asset: &GeometryAsset) -> Option<([f64; 3], [f64
             }
             GeomOp::Ellipsoid { center, semi } => {
                 let c = [eval_pn_case0(p, &center[0])?, eval_pn_case0(p, &center[1])?, eval_pn_case0(p, &center[2])?];
-                let s = [eval_pn_case0(p, &semi[0])?.abs(), eval_pn_case0(p, &semi[1])?.abs(), eval_pn_case0(p, &semi[2])?.abs()];
+                let s = [
+                    eval_pn_case0(p, &semi[0])?.abs(),
+                    eval_pn_case0(p, &semi[1])?.abs(),
+                    eval_pn_case0(p, &semi[2])?.abs(),
+                ];
                 expand([c[0] - s[0], c[1] - s[1], c[2] - s[2]], [c[0] + s[0], c[1] + s[1], c[2] + s[2]]);
             }
             GeomOp::Rect { center, size, .. } => {
@@ -2242,12 +2503,7 @@ fn aabbs_overlap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
 fn acoustic_geometry_postpass(p: &mut Project, log: &mut Vec<String>) {
     // 1. Fold ac_cutout -> Subtract feature on overlapping connected ac_obstacle GeometryAsset(s),
     //    and always remove retired ac_cutout components.
-    let cutout_ids: Vec<u32> = p
-        .components
-        .iter()
-        .filter(|c| c.kind == "ac_cutout")
-        .map(|c| c.id)
-        .collect();
+    let cutout_ids: Vec<u32> = p.components.iter().filter(|c| c.kind == "ac_cutout").map(|c| c.id).collect();
     for cid in cutout_ids {
         let Some(cut) = p.comp(cid).cloned() else { continue };
         let ctr_p = to_param_v3(cut.params.get("center").cloned(), [0.3, 0.3, 0.3]);
@@ -2310,29 +2566,26 @@ fn acoustic_geometry_postpass(p: &mut Project, log: &mut Vec<String>) {
                     enabled: true,
                     op: BoolOpOrMod::Subtract,
                     region: None,
-                    shape: GeomOp::Box {
-                        center: ctr_p.clone(),
-                        size: sz_p.clone(),
-                        rot_deg: v3_num([0.0; 3]),
-                    },
+                    shape: GeomOp::Box { center: ctr_p.clone(), size: sz_p.clone(), rot_deg: v3_num([0.0; 3]) },
                 });
             }
         }
         p.remove(cid);
         if folded {
-            log.push(format!("{}: folded Mesh Cut-out as a Subtract feature on overlapping obstacle Geometry Asset(s)", cut.name));
+            log.push(format!(
+                "{}: folded Mesh Cut-out as a Subtract feature on overlapping obstacle Geometry Asset(s)",
+                cut.name
+            ));
         } else {
-            log.push(format!("{}: removed retired Mesh Cut-out (no overlapping acoustic obstacle in domain)", cut.name));
+            log.push(format!(
+                "{}: removed retired Mesh Cut-out (no overlapping acoustic obstacle in domain)",
+                cut.name
+            ));
         }
     }
 
     // 2. Rewire ac_wall face/edge selections to GeomInterfaceDefs on target GeometryAssets
-    let wall_ids: Vec<u32> = p
-        .components
-        .iter()
-        .filter(|c| c.kind == "ac_wall")
-        .map(|c| c.id)
-        .collect();
+    let wall_ids: Vec<u32> = p.components.iter().filter(|c| c.kind == "ac_wall").map(|c| c.id).collect();
     for wid in wall_ids {
         let Some(mut wall) = p.comp(wid).cloned() else { continue };
         let face = s(&take(&mut wall, "face"));
@@ -2348,20 +2601,27 @@ fn acoustic_geometry_postpass(p: &mut Project, log: &mut Vec<String>) {
             .round()
             .max(1.0) as usize;
         let edge_b = {
-            let b = eval_or_default_log(p, edge_last_v.as_ref(), 0.0, &wall.name, "edge_last", "Polygon edges selector", log)
-                .round() as isize;
+            let b = eval_or_default_log(
+                p,
+                edge_last_v.as_ref(),
+                0.0,
+                &wall.name,
+                "edge_last",
+                "Polygon edges selector",
+                log,
+            )
+            .round() as isize;
             if b <= 0 { edge_a } else { (b as usize).max(edge_a) }
         };
         for ci in 0..p.connections.len() {
-            let (target_id, target_iface, target_on_b) = if p.connections[ci].a.comp == wid
-                && p.connections[ci].a.interface == "domain"
-            {
-                (p.connections[ci].b.comp, p.connections[ci].b.interface.clone(), true)
-            } else if p.connections[ci].b.comp == wid && p.connections[ci].b.interface == "domain" {
-                (p.connections[ci].a.comp, p.connections[ci].a.interface.clone(), false)
-            } else {
-                continue;
-            };
+            let (target_id, target_iface, target_on_b) =
+                if p.connections[ci].a.comp == wid && p.connections[ci].a.interface == "domain" {
+                    (p.connections[ci].b.comp, p.connections[ci].b.interface.clone(), true)
+                } else if p.connections[ci].b.comp == wid && p.connections[ci].b.interface == "domain" {
+                    (p.connections[ci].a.comp, p.connections[ci].a.interface.clone(), false)
+                } else {
+                    continue;
+                };
             if target_iface != "walls" && target_iface != "boundaries" {
                 continue;
             }
@@ -2369,76 +2629,79 @@ fn acoustic_geometry_postpass(p: &mut Project, log: &mut Vec<String>) {
                 continue;
             };
             let new_iface_name = if face == "Polygon edges (2D)" {
-                if edge_b == edge_a {
-                    format!("edge {edge_a}")
-                } else {
-                    format!("edges {edge_a}..{edge_b}")
-                }
+                if edge_b == edge_a { format!("edge {edge_a}") } else { format!("edges {edge_a}..{edge_b}") }
             } else {
                 face.clone()
             };
             let aabb = p.geometry(asset_id).and_then(|a| asset_aabb_eval(p, a));
-            let need_iface = p
-                .geometry(asset_id)
-                .is_some_and(|a| !a.interfaces.iter().any(|i| i.name == new_iface_name));
+            let need_iface =
+                p.geometry(asset_id).is_some_and(|a| !a.interfaces.iter().any(|i| i.name == new_iface_name));
             if need_iface {
-                let (asset_dim, asset_name) = {
-                    let a = p.geometry(asset_id).unwrap();
-                    (a.dim, a.name.clone())
-                };
-                let idef = if face == "Polygon edges (2D)" {
-                    let asset_ref = p.geometry(asset_id).unwrap();
-                    polygon_edges_iface(asset_ref, &new_iface_name, edge_a, edge_b)
-                } else if matches!(face.as_str(), "x min" | "x max" | "y min" | "y max" | "z min" | "z max") {
-                    let selectors = if let Some((lo, hi)) = aabb {
-                        let cx = 0.5 * (lo[0] + hi[0]);
-                        let cy = 0.5 * (lo[1] + hi[1]);
-                        let cz = 0.5 * (lo[2] + hi[2]);
-                        let (point, normal, span) = match face.as_str() {
-                            "x min" => ([lo[0], cy, cz], [1.0, 0.0, 0.0], (hi[0] - lo[0]).abs()),
-                            "x max" => ([hi[0], cy, cz], [1.0, 0.0, 0.0], (hi[0] - lo[0]).abs()),
-                            "y min" => ([cx, lo[1], cz], [0.0, 1.0, 0.0], (hi[1] - lo[1]).abs()),
-                            "y max" => ([cx, hi[1], cz], [0.0, 1.0, 0.0], (hi[1] - lo[1]).abs()),
-                            "z min" => ([cx, cy, lo[2]], [0.0, 0.0, 1.0], (hi[2] - lo[2]).abs()),
-                            _ => ([cx, cy, hi[2]], [0.0, 0.0, 1.0], (hi[2] - lo[2]).abs()),
+                let idef = if let Some(asset_ref) = p.geometry(asset_id) {
+                    let asset_dim = asset_ref.dim;
+                    let asset_name = asset_ref.name.clone();
+                    let idef = if face == "Polygon edges (2D)" {
+                        polygon_edges_iface(asset_ref, &new_iface_name, edge_a, edge_b)
+                    } else if matches!(face.as_str(), "x min" | "x max" | "y min" | "y max" | "z min" | "z max") {
+                        let selectors = if let Some((lo, hi)) = aabb {
+                            let cx = 0.5 * (lo[0] + hi[0]);
+                            let cy = 0.5 * (lo[1] + hi[1]);
+                            let cz = 0.5 * (lo[2] + hi[2]);
+                            let (point, normal, span) = match face.as_str() {
+                                "x min" => ([lo[0], cy, cz], [1.0, 0.0, 0.0], (hi[0] - lo[0]).abs()),
+                                "x max" => ([hi[0], cy, cz], [1.0, 0.0, 0.0], (hi[0] - lo[0]).abs()),
+                                "y min" => ([cx, lo[1], cz], [0.0, 1.0, 0.0], (hi[1] - lo[1]).abs()),
+                                "y max" => ([cx, hi[1], cz], [0.0, 1.0, 0.0], (hi[1] - lo[1]).abs()),
+                                "z min" => ([cx, cy, lo[2]], [0.0, 0.0, 1.0], (hi[2] - lo[2]).abs()),
+                                _ => ([cx, cy, hi[2]], [0.0, 0.0, 1.0], (hi[2] - lo[2]).abs()),
+                            };
+                            vec![GeomSelector::Plane { point, normal, tol: 1e-6 * (1.0 + span) }]
+                        } else {
+                            log.push(format!(
+                                "{}: could not determine bounding box of '{}' for wall face '{}'; falling back to All",
+                                wall.name, asset_name, face
+                            ));
+                            vec![GeomSelector::All]
                         };
-                        vec![GeomSelector::Plane {
-                            point,
-                            normal,
-                            tol: 1e-6 * (1.0 + span),
-                        }]
+                        GeomInterfaceDef {
+                            name: new_iface_name.clone(),
+                            entity_kind: if asset_dim == GeomDim::D2 {
+                                GeomEntityKind::Line
+                            } else {
+                                GeomEntityKind::Face
+                            },
+                            selectors,
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Acoustic),
+                        }
                     } else {
-                        log.push(format!(
-                            "{}: could not determine bounding box of '{}' for wall face '{}'; falling back to All",
-                            wall.name, asset_name, face
-                        ));
-                        vec![GeomSelector::All]
+                        if !matches!(face.as_str(), "Surface" | "All") {
+                            log.push(format!(
+                                "{}: unrecognized wall face '{}' on '{}'; falling back to All",
+                                wall.name, face, asset_name
+                            ));
+                        }
+                        GeomInterfaceDef {
+                            name: new_iface_name.clone(),
+                            entity_kind: if asset_dim == GeomDim::D2 {
+                                GeomEntityKind::Line
+                            } else {
+                                GeomEntityKind::Face
+                            },
+                            selectors: vec![GeomSelector::All],
+                            surface_only: true,
+                            frame_axis: None,
+                            default_domain: Some(Domain::Acoustic),
+                        }
                     };
-                    GeomInterfaceDef {
-                        name: new_iface_name.clone(),
-                        entity_kind: if asset_dim == GeomDim::D2 { GeomEntityKind::Line } else { GeomEntityKind::Face },
-                        selectors,
-                        surface_only: true,
-                        frame_axis: None,
-                        default_domain: Some(Domain::Acoustic),
-                    }
+                    Some(idef)
                 } else {
-                    if !matches!(face.as_str(), "Surface" | "All") {
-                        log.push(format!(
-                            "{}: unrecognized wall face '{}' on '{}'; falling back to All",
-                            wall.name, face, asset_name
-                        ));
-                    }
-                    GeomInterfaceDef {
-                        name: new_iface_name.clone(),
-                        entity_kind: if asset_dim == GeomDim::D2 { GeomEntityKind::Line } else { GeomEntityKind::Face },
-                        selectors: vec![GeomSelector::All],
-                        surface_only: true,
-                        frame_axis: None,
-                        default_domain: Some(Domain::Acoustic),
-                    }
+                    None
                 };
-                if let Some(asset) = p.geometry_mut(asset_id) {
+                if let Some(idef) = idef
+                    && let Some(asset) = p.geometry_mut(asset_id)
+                {
                     asset.interfaces.push(idef);
                 }
             }
@@ -2457,17 +2720,13 @@ fn polygon_edges_iface(asset: &GeometryAsset, name: &str, edge_a: usize, edge_b:
     let mut selectors = Vec::new();
     for feat in &asset.features {
         let vals: Option<Vec<[f64; 2]>> = match &feat.shape {
-            GeomOp::Polygon { pts } if pts.len() >= 3 => pts
-                .iter()
-                .map(|p| Some([p[0].as_f64()?, p[1].as_f64()?]))
-                .collect(),
+            GeomOp::Polygon { pts } if pts.len() >= 3 => {
+                pts.iter().map(|p| Some([p[0].as_f64()?, p[1].as_f64()?])).collect()
+            }
             GeomOp::RegularPolygon { center, radius, sides, angle_deg } if *sides >= 3 => {
-                if let (Some(cx), Some(cy), Some(r), Some(a0)) = (
-                    center[0].as_f64(),
-                    center[1].as_f64(),
-                    radius.as_f64(),
-                    angle_deg.as_f64(),
-                ) {
+                if let (Some(cx), Some(cy), Some(r), Some(a0)) =
+                    (center[0].as_f64(), center[1].as_f64(), radius.as_f64(), angle_deg.as_f64())
+                {
                     let n = *sides;
                     let a0_rad = a0.to_radians();
                     Some(
@@ -2599,14 +2858,7 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
             })
             .collect(),
     };
-    let next_geom_id = f
-        .geometries
-        .iter()
-        .map(|g| g.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .max(1);
+    let next_geom_id = f.geometries.iter().map(|g| g.id).max().unwrap_or(0).saturating_add(1).max(1);
     let eff_format = if f.model_format == 0 { 2 } else { f.model_format };
     let mut tmp = Project {
         name: f.main.clone(),
@@ -2653,7 +2905,12 @@ const RENAMED_CHOICE_LABELS: &[(&str, &str, &str, &str)] = &[
 /// The (kind, attribute) pairs that attribute `key` of a component of kind `kind` (an instance of subassembly
 /// definition `sub` when that is set) stands for: the attribute itself, or the attributes inside the definition that
 /// the exposed parameter is bound to (followed through nested instances).
-fn attribute_targets(subs: &[crate::subassembly::SubDef], kind: &str, sub: &Option<crate::subassembly::SubRef>, key: &str) -> Vec<(String, String)> {
+fn attribute_targets(
+    subs: &[crate::subassembly::SubDef],
+    kind: &str,
+    sub: &Option<crate::subassembly::SubRef>,
+    key: &str,
+) -> Vec<(String, String)> {
     fn through(subs: &[crate::subassembly::SubDef], def: &str, key: &str, depth: u8, out: &mut Vec<(String, String)>) {
         if depth > 8 {
             return;
@@ -2682,7 +2939,9 @@ fn attribute_targets(subs: &[crate::subassembly::SubDef], kind: &str, sub: &Opti
 fn renamed_label(targets: &[(String, String)], value: &str) -> Option<&'static str> {
     RENAMED_CHOICE_LABELS
         .iter()
-        .find(|(kind, key, old, _)| *old == value && targets.iter().any(|(k, a)| k.as_str() == *kind && a.as_str() == *key))
+        .find(|(kind, key, old, _)| {
+            *old == value && targets.iter().any(|(k, a)| k.as_str() == *kind && a.as_str() == *key)
+        })
         .map(|e| e.3)
 }
 
@@ -2706,7 +2965,10 @@ fn rename_choice_labels(comps: &mut [Component], subs: &[crate::subassembly::Sub
 
 /// For every case parameter name used as `[name]` by a dropdown attribute of `comps` (and of the components of the
 /// definitions `subs`): the (kind, attribute) pairs it drives.
-fn case_param_targets(comps: &[Component], subs: &[crate::subassembly::SubDef]) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+fn case_param_targets(
+    comps: &[Component],
+    subs: &[crate::subassembly::SubDef],
+) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
     let mut out: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
     for c in comps.iter().chain(subs.iter().flat_map(|d| d.components.iter())) {
         for (key, v) in &c.params {
@@ -2847,7 +3109,10 @@ fn rename_param(p: &mut Project, kind: &str, old: &str, new: &str, scale: f64) -
     let all: Vec<String> = p.components.iter().filter(|c| c.kind == kind).map(|c| c.name.clone()).collect();
     for c in p.components.iter_mut().filter(|c| c.kind == "ctl_pid") {
         if let Some(Value::Text(t)) = c.params.get_mut("target") {
-            let renamed = t.split_once('|').filter(|(a, b)| b.trim() == old && all.iter().any(|n| n == a.trim())).map(|(a, _)| format!("{} | {new}", a.trim()));
+            let renamed = t
+                .split_once('|')
+                .filter(|(a, b)| b.trim() == old && all.iter().any(|n| n == a.trim()))
+                .map(|(a, _)| format!("{} | {new}", a.trim()));
             if let Some(r) = renamed {
                 *t = r;
             }
@@ -2963,7 +3228,9 @@ fn renames_v1(p: &mut Project, log: &mut Vec<String>) {
         n += rename_param(p, kind, old, new, *scale);
     }
     for (kind, old, new) in INTERFACES {
-        let wired = p.connections.iter().any(|k| [&k.a, &k.b].iter().any(|r| r.interface == *old && p.comp(r.comp).is_some_and(|c| c.kind == *kind)));
+        let wired = p.connections.iter().any(|k| {
+            [&k.a, &k.b].iter().any(|r| r.interface == *old && p.comp(r.comp).is_some_and(|c| c.kind == *kind))
+        });
         rename_interface(p, kind, old, new);
         n += wired as usize;
     }
@@ -3004,7 +3271,10 @@ fn ecu_speed_measurements(p: &mut Project) -> usize {
     let mut n = 0;
     for c in p.components.iter_mut().filter(|c| c.kind == "ctl_pid") {
         if let Some(Value::Text(t)) = c.params.get_mut("meas") {
-            let renamed = t.split_once('|').filter(|(a, b)| b.trim() == "engine speed" && ecus.iter().any(|e| e == a.trim())).map(|(a, _)| format!("{} | engine speed (rpm)", a.trim()));
+            let renamed = t
+                .split_once('|')
+                .filter(|(a, b)| b.trim() == "engine speed" && ecus.iter().any(|e| e == a.trim()))
+                .map(|(a, _)| format!("{} | engine speed (rpm)", a.trim()));
             if let Some(r) = renamed {
                 *t = r;
                 n += 1;
@@ -3048,7 +3318,13 @@ fn wbm_frequencies(p: &mut Project, log: &mut Vec<String>) {
                 _ => d,
             };
             let log_sp = matches!(c.params.get("spacing"), Some(Value::Choice(s)) if s == "Logarithmic");
-            sweep = Some((c.name.clone(), num("f_min", 50.0), num("f_max", 500.0), num("n_freq", 12.0).max(1.0) as usize, log_sp));
+            sweep = Some((
+                c.name.clone(),
+                num("f_min", 50.0),
+                num("f_max", 500.0),
+                num("n_freq", 12.0).max(1.0) as usize,
+                log_sp,
+            ));
         }
     }
     if !matches!(p.study.kind, StudyKind::Static | StudyKind::Modal) {
@@ -3110,8 +3386,9 @@ fn circuit_setup(p: &mut Project, log: &mut Vec<String>) {
 /// backward Euler, the trapezoidal rule (the former default) becomes the current default method.
 fn circuit_method(p: &mut Project, log: &mut Vec<String>) {
     if let Some(tr) = p.study.circuit.trapezoidal.take()
-        && !tr {
-            p.study.circuit.method = crate::model::CircuitMethod::BackwardEuler;
-            log.push("circuit settings: integration rule kept as backward Euler".to_string());
-        }
+        && !tr
+    {
+        p.study.circuit.method = crate::model::CircuitMethod::BackwardEuler;
+        log.push("circuit settings: integration rule kept as backward Euler".to_string());
+    }
 }

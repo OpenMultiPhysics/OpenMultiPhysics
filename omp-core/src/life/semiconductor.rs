@@ -38,10 +38,10 @@
 //!    for $V > C_1$ (0 otherwise), with barometric altitude neutron scaling
 //!    $f_{\text{alt}}(h) = \exp((1033 - 1033(1 - 2.25577\times 10^{-5} h)^{5.25588}) / 148)$.
 
-use crate::assemble::P;
-use crate::life::monitor::{find_channel, series, to_kelvin, Report};
-use crate::life::project::{emit_projection, project_from_life_h, project_life, select_window, ProjectionSpec};
-use crate::life::thermal::{arrhenius_life, KB_EV};
+use crate::life::monitor::{Report, find_channel, series, to_kelvin};
+use crate::life::project::{ProjectionSpec, emit_projection, project_from_life_h, project_life, select_window};
+use crate::life::thermal::{KB_EV, arrhenius_life};
+use crate::params::P;
 use crate::run::CaseResult;
 
 /// Semiconductor die-level wear-out model choices for `ctl_life_semiconductor`.
@@ -278,12 +278,8 @@ pub fn evaluate_semiconductor(p: &P, res: &CaseResult) -> Result<Report, String>
     let t_ref_k = p.num("t_ref_c")? + 273.15;
     let ea_ev = p.num("ea_ev")?;
 
-    let mut r = Report {
-        hist_name: "damage".into(),
-        hist_unit: "-".into(),
-        offset: off + win.start,
-        ..Default::default()
-    };
+    let mut r =
+        Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off + win.start, ..Default::default() };
 
     if model == SEMI_MODELS[0] || model == SEMI_MODELS[1] || model == SEMI_MODELS[2] {
         // TDDB: E-model, 1/E-model, or V-model
@@ -375,11 +371,7 @@ pub fn evaluate_semiconductor(p: &P, res: &CaseResult) -> Result<Report, String>
             }
         }
         let d_ac = (active_s / span_s).clamp(0.0, 1.0);
-        let f_ac = if d_ac > 0.0 {
-            1.0 - rec_alpha * (1.0 - d_ac)
-        } else {
-            0.0
-        };
+        let f_ac = if d_ac > 0.0 { 1.0 - rec_alpha * (1.0 - d_ac) } else { 0.0 };
 
         // Equivalent-time integration: dV(t) = K(V, T) * t_eq^{n_t}
         let mut dv = 0.0_f64;
@@ -410,7 +402,12 @@ pub fn evaluate_semiconductor(p: &P, res: &CaseResult) -> Result<Report, String>
         r.m("EOL threshold shift", dv_eol, "V");
         r.m("AC stress duty", d_ac, "-");
         r.m("AC recovery factor", f_ac, "-");
-        r.note = format!("NBTI/PBTI R-D: n_t = {n_t:.2}, duty = {:.1}%, ΔV_th = {:.3e} V / {:.3} V EOL", 100.0 * d_ac, dv, dv_eol);
+        r.note = format!(
+            "NBTI/PBTI R-D: n_t = {n_t:.2}, duty = {:.1}%, ΔV_th = {:.3e} V / {:.3} V EOL",
+            100.0 * d_ac,
+            dv,
+            dv_eol
+        );
         return Ok(r);
     }
 

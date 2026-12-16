@@ -31,10 +31,7 @@ impl FileStamp {
     /// Reads the current modification time and byte length of `path`.
     pub fn from_path(path: &str) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
-        Ok(Self {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-        })
+        Ok(Self { modified: meta.modified().ok(), len: meta.len() })
     }
 
     fn missing() -> Self {
@@ -56,18 +53,12 @@ pub struct WatchReloadEvent {
 impl WatchReloadEvent {
     /// Formats a compact status message for UI badges, toasts, and logs.
     pub fn summary(&self) -> String {
-        let fname = Path::new(&self.path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.path);
+        let fname =
+            Path::new(&self.path).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or(&self.path);
         if let Some(ref err) = self.error {
             format!("Reload failed for {fname}: {err}")
         } else if self.interfaces_total > 0 {
-            format!(
-                "Reloaded {fname} ({}/{} interfaces preserved)",
-                self.interfaces_resolved, self.interfaces_total
-            )
+            format!("Reloaded {fname} ({}/{} interfaces preserved)", self.interfaces_resolved, self.interfaces_total)
         } else {
             format!("Reloaded {fname}")
         }
@@ -119,11 +110,7 @@ pub fn collect_external_paths(asset: &GeometryAsset) -> Vec<String> {
     out
 }
 
-fn collect_paths_in_features(
-    feats: &[GeomFeature],
-    seen: &mut HashSet<String>,
-    out: &mut Vec<String>,
-) {
+fn collect_paths_in_features(feats: &[GeomFeature], seen: &mut HashSet<String>, out: &mut Vec<String>) {
     for f in feats {
         if !f.enabled {
             continue;
@@ -150,11 +137,7 @@ fn collect_paths_in_features(
 
 /// Counts total `(asset_id, external_path)` references across all [`GeometryAsset`]s in `project`.
 pub fn count_watched_files(project: &Project) -> usize {
-    project
-        .geometries
-        .iter()
-        .map(|a| collect_external_paths(a).len())
-        .sum()
+    project.geometries.iter().map(|a| collect_external_paths(a).len()).sum()
 }
 
 /// Initializes baseline file stamps for all external geometry sources in `project` without
@@ -228,12 +211,7 @@ fn has_embedded_ref_in_features(feats: &[GeomFeature], path: &str) -> bool {
 fn preview_diag(preview: &PreviewMesh) -> f64 {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    for p in preview
-        .verts
-        .iter()
-        .chain(&preview.edge_pts)
-        .chain(&preview.vertices)
-    {
+    for p in preview.verts.iter().chain(&preview.edge_pts).chain(&preview.vertices) {
         if p.iter().all(|v| v.is_finite()) {
             for k in 0..3 {
                 lo[k] = lo[k].min(p[k]);
@@ -241,29 +219,13 @@ fn preview_diag(preview: &PreviewMesh) -> f64 {
             }
         }
     }
-    if lo[0].is_finite() {
-        dist(lo, hi).max(1e-6)
-    } else {
-        1.0
-    }
+    if lo[0].is_finite() { dist(lo, hi).max(1e-6) } else { 1.0 }
 }
 
-fn selector_matches_preview(
-    sel: &GeomSelector,
-    preview: &PreviewMesh,
-    asset: &GeometryAsset,
-    diag: f64,
-) -> bool {
-    let has_any_pt = !preview.verts.is_empty()
-        || !preview.edge_pts.is_empty()
-        || !preview.vertices.is_empty();
+fn selector_matches_preview(sel: &GeomSelector, preview: &PreviewMesh, asset: &GeometryAsset, diag: f64) -> bool {
+    let has_any_pt = !preview.verts.is_empty() || !preview.edge_pts.is_empty() || !preview.vertices.is_empty();
     let any_pt_matches = |pred: &dyn Fn([f64; 3]) -> bool| -> bool {
-        preview
-            .verts
-            .iter()
-            .chain(&preview.edge_pts)
-            .chain(&preview.vertices)
-            .any(|&p| pred(p))
+        preview.verts.iter().chain(&preview.edge_pts).chain(&preview.vertices).any(|&p| pred(p))
     };
     match sel {
         GeomSelector::CadFace { face, .. } => preview.face_ids.contains(face),
@@ -279,12 +241,8 @@ fn selector_matches_preview(
         GeomSelector::Box { min, max } => {
             any_pt_matches(&|p| (0..3).all(|k| p[k] >= min[k] - 1e-12 && p[k] <= max[k] + 1e-12))
         }
-        GeomSelector::Sphere { center, radius } => {
-            any_pt_matches(&|p| dist(p, *center) <= *radius)
-        }
-        GeomSelector::Paint { pts, radius } => {
-            any_pt_matches(&|p| pts.iter().any(|&q| dist(p, q) <= *radius))
-        }
+        GeomSelector::Sphere { center, radius } => any_pt_matches(&|p| dist(p, *center) <= *radius),
+        GeomSelector::Paint { pts, radius } => any_pt_matches(&|p| pts.iter().any(|&q| dist(p, q) <= *radius)),
         GeomSelector::Nearest { .. } | GeomSelector::All => has_any_pt,
         GeomSelector::Region { name } => asset.region_index(Some(name)).is_some() && has_any_pt,
     }
@@ -295,12 +253,7 @@ fn count_resolved_on_preview(preview: &PreviewMesh, asset: &GeometryAsset) -> us
     asset
         .interfaces
         .iter()
-        .filter(|iface| {
-            iface
-                .selectors
-                .iter()
-                .any(|sel| selector_matches_preview(sel, preview, asset, diag))
-        })
+        .filter(|iface| iface.selectors.iter().any(|sel| selector_matches_preview(sel, preview, asset, diag)))
         .count()
 }
 
@@ -337,10 +290,7 @@ fn resolve_asset_interface_counts(
 /// refreshes embedded bytes if the import was embedded, re-evaluates the geometry, re-resolves
 /// all persistent [`GeomSelector`] interfaces, syncs component references, and returns the list
 /// of [`WatchReloadEvent`]s.
-pub fn poll_watched_geometries(
-    project: &mut Project,
-    state: &mut GeomWatchState,
-) -> Vec<WatchReloadEvent> {
+pub fn poll_watched_geometries(project: &mut Project, state: &mut GeomWatchState) -> Vec<WatchReloadEvent> {
     let mut active_keys: HashSet<(u32, String)> = HashSet::new();
     let mut asset_paths: Vec<(u32, Vec<String>)> = Vec::with_capacity(project.geometries.len());
     for asset in &project.geometries {
@@ -441,8 +391,7 @@ pub fn poll_watched_geometries(
         let eval_res = eval_asset_cached(asset, &env, Some(&all_assets));
         match eval_res {
             Ok(outcome) => {
-                let (total, resolved, res_err) =
-                    resolve_asset_interface_counts(asset, &outcome, &env, &all_assets);
+                let (total, resolved, res_err) = resolve_asset_interface_counts(asset, &outcome, &env, &all_assets);
                 for path in paths {
                     let error = read_errors.remove(&path).or_else(|| res_err.clone());
                     events.push(WatchReloadEvent {
@@ -481,21 +430,13 @@ pub fn poll_watched_geometries(
 mod tests {
     use super::*;
     use crate::fe::ElemShape;
-    use crate::geom::{
-        BoolOpOrMod, GeomDim, GeomEntityKind, GeomInterfaceDef, ImportSource, MeshSpec, v3_num,
-    };
+    use crate::geom::{BoolOpOrMod, GeomDim, GeomEntityKind, GeomInterfaceDef, ImportSource, MeshSpec, v3_num};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn unique_temp_path(stem: &str, ext: &str) -> std::path::PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "omp_watch_test_{}_{}_{}.{}",
-            stem,
-            std::process::id(),
-            id,
-            ext
-        ))
+        std::env::temp_dir().join(format!("omp_watch_test_{}_{}_{}.{}", stem, std::process::id(), id, ext))
     }
 
     fn ascii_stl_box(lx: f64, ly: f64, lz: f64) -> String {
@@ -525,10 +466,7 @@ mod tests {
         ];
         let mut s = String::from("solid box\n");
         for (n, t) in tris {
-            s.push_str(&format!(
-                "  facet normal {} {} {}\n    outer loop\n",
-                n[0], n[1], n[2]
-            ));
+            s.push_str(&format!("  facet normal {} {} {}\n    outer loop\n", n[0], n[1], n[2]));
             for idx in t {
                 let p = v[idx];
                 s.push_str(&format!("      vertex {:.6} {:.6} {:.6}\n", p[0], p[1], p[2]));
@@ -552,9 +490,7 @@ mod tests {
                     enabled: true,
                     op: BoolOpOrMod::Union,
                     region: None,
-                    shape: GeomOp::SurfaceImport {
-                        src: ImportSource::from_path("/tmp/part.step"),
-                    },
+                    shape: GeomOp::SurfaceImport { src: ImportSource::from_path("/tmp/part.step") },
                 },
                 GeomFeature {
                     id: 2,
@@ -562,9 +498,7 @@ mod tests {
                     enabled: false,
                     op: BoolOpOrMod::Union,
                     region: None,
-                    shape: GeomOp::VolumeImport {
-                        src: ImportSource::from_path("/tmp/ignored.msh"),
-                    },
+                    shape: GeomOp::VolumeImport { src: ImportSource::from_path("/tmp/ignored.msh") },
                 },
                 GeomFeature {
                     id: 3,
@@ -581,9 +515,7 @@ mod tests {
                                     enabled: true,
                                     op: BoolOpOrMod::Union,
                                     region: None,
-                                    shape: GeomOp::ShellMeshImport {
-                                        src: ImportSource::from_path("/tmp/profile.msh"),
-                                    },
+                                    shape: GeomOp::ShellMeshImport { src: ImportSource::from_path("/tmp/profile.msh") },
                                 },
                                 GeomFeature {
                                     id: 2,
@@ -591,9 +523,7 @@ mod tests {
                                     enabled: true,
                                     op: BoolOpOrMod::Union,
                                     region: None,
-                                    shape: GeomOp::SurfaceImport {
-                                        src: ImportSource::from_path("/tmp/part.step"),
-                                    },
+                                    shape: GeomOp::SurfaceImport { src: ImportSource::from_path("/tmp/part.step") },
                                 },
                             ],
                         }),
@@ -605,10 +535,7 @@ mod tests {
             ],
             ..GeometryAsset::default()
         };
-        assert_eq!(
-            collect_external_paths(&asset),
-            vec!["/tmp/part.step".to_string(), "/tmp/profile.msh".to_string()]
-        );
+        assert_eq!(collect_external_paths(&asset), vec!["/tmp/part.step".to_string(), "/tmp/profile.msh".to_string()]);
     }
 
     #[test]
@@ -627,9 +554,7 @@ mod tests {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: None,
-                shape: GeomOp::PointsCsv {
-                    src: ImportSource::from_path(&path_str),
-                },
+                shape: GeomOp::PointsCsv { src: ImportSource::from_path(&path_str) },
             }],
             interfaces: vec![
                 GeomInterfaceDef {
@@ -643,11 +568,7 @@ mod tests {
                 GeomInterfaceDef {
                     name: "tip".into(),
                     entity_kind: GeomEntityKind::Point,
-                    selectors: vec![GeomSelector::Plane {
-                        point: [1.0, 0.0, 0.0],
-                        normal: [1.0, 0.0, 0.0],
-                        tol: 1e-3,
-                    }],
+                    selectors: vec![GeomSelector::Plane { point: [1.0, 0.0, 0.0], normal: [1.0, 0.0, 0.0], tol: 1e-3 }],
                     surface_only: false,
                     frame_axis: None,
                     default_domain: None,
@@ -669,11 +590,7 @@ mod tests {
         let mut project = Project::default();
         let asset_id = project.add_geometry(asset);
 
-        let mut state = GeomWatchState {
-            enabled: true,
-            poll_interval: Duration::ZERO,
-            ..GeomWatchState::default()
-        };
+        let mut state = GeomWatchState { enabled: true, poll_interval: Duration::ZERO, ..GeomWatchState::default() };
         sync_stamps(&project, &mut state);
         assert_eq!(state.watched_count, 1);
 
@@ -681,11 +598,7 @@ mod tests {
         assert!(poll_watched_geometries(&mut project, &mut state).is_empty());
 
         // Modify CSV on disk (additional intermediate control point -> different size + updated geometry).
-        std::fs::write(
-            &path,
-            "x,y,z\n0.0,0.0,0.0\n0.33,0.05,0.0\n0.67,0.05,0.0\n1.0,0.0,0.0\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "x,y,z\n0.0,0.0,0.0\n0.33,0.05,0.0\n0.67,0.05,0.0\n1.0,0.0,0.0\n").unwrap();
 
         let events = poll_watched_geometries(&mut project, &mut state);
         assert_eq!(events.len(), 1);
@@ -700,12 +613,7 @@ mod tests {
 
         // Verify re-evaluation picked up the modified 4-point curve.
         let env = case_env(&project.cases, 0);
-        let outcome = eval_asset_cached(
-            project.geometry(asset_id).unwrap(),
-            &env,
-            Some(&project.geometries),
-        )
-        .unwrap();
+        let outcome = eval_asset_cached(project.geometry(asset_id).unwrap(), &env, Some(&project.geometries)).unwrap();
         assert_eq!(outcome.curves_1d.len(), 1);
         assert_eq!(outcome.curves_1d[0].len(), 4);
 
@@ -753,11 +661,7 @@ mod tests {
                 GeomInterfaceDef {
                     name: "top".into(),
                     entity_kind: GeomEntityKind::Face,
-                    selectors: vec![GeomSelector::Plane {
-                        point: [0.0, 0.0, 1.0],
-                        normal: [0.0, 0.0, 1.0],
-                        tol: 1e-3,
-                    }],
+                    selectors: vec![GeomSelector::Plane { point: [0.0, 0.0, 1.0], normal: [0.0, 0.0, 1.0], tol: 1e-3 }],
                     surface_only: true,
                     frame_axis: None,
                     default_domain: None,
@@ -779,11 +683,7 @@ mod tests {
         let mut project = Project::default();
         let asset_id = project.add_geometry(asset);
 
-        let mut state = GeomWatchState {
-            enabled: true,
-            poll_interval: Duration::ZERO,
-            ..GeomWatchState::default()
-        };
+        let mut state = GeomWatchState { enabled: true, poll_interval: Duration::ZERO, ..GeomWatchState::default() };
         sync_stamps(&project, &mut state);
 
         // Extend X dimension from 1.0 to 1.25 m (changes length & volume while keeping z=0 and z=1 planes).
@@ -799,12 +699,7 @@ mod tests {
         assert_eq!(ev.interfaces_resolved, 2);
 
         let env = case_env(&project.cases, 0);
-        let outcome = eval_asset_cached(
-            project.geometry(asset_id).unwrap(),
-            &env,
-            Some(&project.geometries),
-        )
-        .unwrap();
+        let outcome = eval_asset_cached(project.geometry(asset_id).unwrap(), &env, Some(&project.geometries)).unwrap();
         assert!(
             (outcome.preview.props.volume - 1.25).abs() < 1e-3,
             "expected reloaded volume ~1.25, got {}",
@@ -830,9 +725,7 @@ mod tests {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: None,
-                shape: GeomOp::PointsCsv {
-                    src: ImportSource::from_path(&path_str),
-                },
+                shape: GeomOp::PointsCsv { src: ImportSource::from_path(&path_str) },
             }],
             ..GeometryAsset::default()
         };
@@ -853,11 +746,7 @@ mod tests {
         assert_eq!(first.len(), 1);
 
         // Immediate second edit within 500 ms interval is throttled until interval elapses.
-        std::fs::write(
-            &path,
-            "x,y,z\n0.0,0.0,0.0\n0.25,0.0,0.0\n0.75,0.0,0.0\n1.0,0.0,0.0\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "x,y,z\n0.0,0.0,0.0\n0.25,0.0,0.0\n0.75,0.0,0.0\n1.0,0.0,0.0\n").unwrap();
         assert!(poll_watched_geometries(&mut project, &mut state).is_empty());
 
         state.reset_throttle();

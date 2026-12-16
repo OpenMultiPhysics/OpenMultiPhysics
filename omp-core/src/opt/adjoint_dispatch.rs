@@ -54,7 +54,7 @@ use crate::opt::kpi::{KpiLeaf, MeasNode, eval_measurement_diff, parse_measuremen
 use crate::opt::samplers::DomainCodec;
 use crate::opt::schema::{Candidate, CmpOp, Constraint, EvalStatus, GradMode, Objective, OptGoal, OptSetup, VarKind};
 use crate::run::{CaseResult, ChannelMeta, empty_result};
-use crate::thermal_net::{self, End as ThEnd, Path as ThPath, Runtime as ThRuntime, ThermalGrads, K0, SIGMA};
+use crate::thermal_net::{self, End as ThEnd, K0, Path as ThPath, Runtime as ThRuntime, SIGMA, ThermalGrads};
 use crate::units;
 use crate::validate;
 use crate::wbm_link::{self, Spectrum};
@@ -63,13 +63,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use wbm::geom::V3;
-use wbm::solver::{AdjointSolver, Settings as WbmSettings, Solution as WbmSolution, solve_with_adjoint, spl as wbm_spl};
+use wbm::solver::{
+    AdjointSolver, Settings as WbmSettings, Solution as WbmSolution, solve_with_adjoint, spl as wbm_spl,
+};
 
 const R_MIN: f64 = 1e-9;
 
 /// Single-domain solver family supported by exact Tier-A discrete adjoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TierADomain {
+pub enum TierADomain {
     ThermalSteady,
     ThermalTransient,
     CircuitDc,
@@ -98,7 +100,7 @@ impl TierADomain {
 
 /// Reason an evaluation failed or required fallback to finite differences.
 #[derive(Clone, Debug)]
-pub(crate) enum AdjointEvalError {
+pub enum AdjointEvalError {
     /// Physical / numerical evaluation failure for this candidate (map to `EvalStatus::Failed`).
     Failed(String),
     /// Runtime construct encountered that is outside Tier-A adjoint coverage (triggers FD fallback).
@@ -107,7 +109,7 @@ pub(crate) enum AdjointEvalError {
 
 /// Result of evaluating a design point with optional exact gradients in unit coordinates `u`.
 #[derive(Clone, Debug)]
-pub(crate) struct AdjointEvalOut {
+pub struct AdjointEvalOut {
     pub candidate: Candidate,
     pub f_scalar: f64,
     pub grad_f_u: Vec<f64>,
@@ -115,7 +117,7 @@ pub(crate) struct AdjointEvalOut {
 }
 
 /// Prepared Tier-A discrete adjoint evaluator for a project and optimization setup.
-pub(crate) struct AdjointEvaluator {
+pub struct AdjointEvaluator {
     domain: TierADomain,
     eval_proj: Project,
     orig_proj: Project,
@@ -135,12 +137,11 @@ pub(crate) struct AdjointEvaluator {
 }
 
 impl AdjointEvaluator {
-    #[cfg(test)]
-    pub(crate) fn domain(&self) -> TierADomain {
+    pub fn domain(&self) -> TierADomain {
         self.domain
     }
 
-    pub(crate) fn domain_label(&self) -> &'static str {
+    pub fn domain_label(&self) -> &'static str {
         self.domain.label()
     }
 }
@@ -171,18 +172,12 @@ impl DualVec {
     }
 
     fn mul(&self, o: &Self) -> Self {
-        Self {
-            v: self.v * o.v,
-            g: self.g.iter().zip(&o.g).map(|(da, db)| da * o.v + self.v * db).collect(),
-        }
+        Self { v: self.v * o.v, g: self.g.iter().zip(&o.g).map(|(da, db)| da * o.v + self.v * db).collect() }
     }
 
     fn div(&self, o: &Self) -> Self {
         let inv2 = 1.0 / (o.v * o.v);
-        Self {
-            v: self.v / o.v,
-            g: self.g.iter().zip(&o.g).map(|(da, db)| (da * o.v - self.v * db) * inv2).collect(),
-        }
+        Self { v: self.v / o.v, g: self.g.iter().zip(&o.g).map(|(da, db)| (da * o.v - self.v * db) * inv2).collect() }
     }
 
     fn scale(&self, c: f64, offset: f64) -> Self {
@@ -206,10 +201,7 @@ impl DualVec {
         if a_active && !da.is_finite() {
             return Err("non-finite pow() derivative".into());
         }
-        Ok(Self {
-            v: val,
-            g: self.g.iter().zip(&o.g).map(|(&ga, &gb)| da * ga + db * gb).collect(),
-        })
+        Ok(Self { v: val, g: self.g.iter().zip(&o.g).map(|(&ga, &gb)| da * ga + db * gb).collect() })
     }
 
     fn has_active(&self) -> bool {
@@ -227,11 +219,8 @@ fn eval_expr_node_diff(
     match node {
         ExprNode::Num(v) | ExprNode::Const(v) => Ok(DualVec::constant(*v, d)),
         ExprNode::Var(name) => {
-            let p = cases
-                .params
-                .iter()
-                .find(|cp| cp.name == *name)
-                .ok_or_else(|| format!("unknown parameter '{name}'"))?;
+            let p =
+                cases.params.iter().find(|cp| cp.name == *name).ok_or_else(|| format!("unknown parameter '{name}'"))?;
             let val = p.values.first().copied().unwrap_or(0.0);
             let mut g = vec![0.0; d];
             let factor = if strict && !p.unit.trim().is_empty() {
@@ -295,7 +284,13 @@ fn eval_expr_node_diff(
                     Ok(DualVec { v: s, g: qs[0].g.iter().map(|&x| x * scale).collect() })
                 }
                 "abs" => {
-                    let sgn = if qs[0].v > 0.0 { 1.0 } else if qs[0].v < 0.0 { -1.0 } else { 0.0 };
+                    let sgn = if qs[0].v > 0.0 {
+                        1.0
+                    } else if qs[0].v < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
                     Ok(DualVec { v: qs[0].v.abs(), g: qs[0].g.iter().map(|&x| x * sgn).collect() })
                 }
                 "sin" => Ok(DualVec { v: qs[0].v.sin(), g: qs[0].g.iter().map(|&x| x * qs[0].v.cos()).collect() }),
@@ -341,7 +336,12 @@ fn eval_expr_node_diff(
                     } else {
                         Ok(DualVec {
                             v: h,
-                            g: qs[0].g.iter().zip(&qs[1].g).map(|(&ga, &gb)| (qs[0].v * ga + qs[1].v * gb) / h).collect(),
+                            g: qs[0]
+                                .g
+                                .iter()
+                                .zip(&qs[1].g)
+                                .map(|(&ga, &gb)| (qs[0].v * ga + qs[1].v * gb) / h)
+                                .collect(),
                         })
                     }
                 }
@@ -365,7 +365,15 @@ fn eval_scalar_expr_fn(name: &str, a: &[f64]) -> f64 {
         "floor" => a[0].floor(),
         "ceil" => a[0].ceil(),
         "round" => a[0].round(),
-        "sign" => if a[0] > 0.0 { 1.0 } else if a[0] < 0.0 { -1.0 } else { 0.0 },
+        "sign" => {
+            if a[0] > 0.0 {
+                1.0
+            } else if a[0] < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
         "eq" => b((a[0] - a[1]).abs() < 1e-9),
         "ne" => b((a[0] - a[1]).abs() >= 1e-9),
         "lt" => b(a[0] < a[1]),
@@ -386,16 +394,8 @@ fn eval_attr_text_diff(
     let node = expr::parse(text).map_err(|e| e.msg)?;
     let strict = expr::has_units(&node);
     let q = eval_expr_node_diff(&node, strict, cases, var_index, d)?;
-    let target = if target_unit.trim().is_empty() {
-        None
-    } else {
-        units::parse_unit(target_unit).ok()
-    };
-    if strict && let Some(t) = target {
-        Ok(q.scale(1.0 / t.factor, -t.offset / t.factor))
-    } else {
-        Ok(q)
-    }
+    let target = if target_unit.trim().is_empty() { None } else { units::parse_unit(target_unit).ok() };
+    if strict && let Some(t) = target { Ok(q.scale(1.0 / t.factor, -t.offset / t.factor)) } else { Ok(q) }
 }
 
 /// Evaluates scalar attribute `key` on `comp` returning `(value_in_attr_unit, ∂value/∂case_params)`.
@@ -580,13 +580,7 @@ fn case_unit_scale(project: &Project, param: &str, src_unit: &str) -> f64 {
     let Ok(uf) = units::parse_unit(from) else {
         return 1.0;
     };
-    let dst = project
-        .cases
-        .params
-        .iter()
-        .find(|p| p.name == param)
-        .map(|p| p.unit.trim())
-        .filter(|u| !u.is_empty());
+    let dst = project.cases.params.iter().find(|p| p.name == param).map(|p| p.unit.trim()).filter(|u| !u.is_empty());
     if let Some(to) = dst
         && let Ok(ut) = units::parse_unit(to)
         && uf.dim == ut.dim
@@ -600,9 +594,12 @@ fn case_unit_scale(project: &Project, param: &str, src_unit: &str) -> f64 {
     1.0
 }
 
-fn design_unit_to_case_scales(vars: &[crate::opt::schema::DesignVar], case_unit_scales: &[f64], phys: &[f64]) -> Vec<f64> {
-    vars
-        .iter()
+fn design_unit_to_case_scales(
+    vars: &[crate::opt::schema::DesignVar],
+    case_unit_scales: &[f64],
+    phys: &[f64],
+) -> Vec<f64> {
+    vars.iter()
         .enumerate()
         .map(|(j, v)| {
             let dx_du = match &v.kind {
@@ -623,7 +620,7 @@ fn design_unit_to_case_scales(vars: &[crate::opt::schema::DesignVar], case_unit_
 // ----------------------------------------------------------------------------- eligibility check & preparation
 
 /// Inspects `project` and `setup` to determine whether exact Tier-A discrete adjoints apply.
-pub(crate) fn try_prepare_adjoint(
+pub fn try_prepare_adjoint(
     project: &Project,
     setup: &OptSetup,
     codec: &DomainCodec,
@@ -670,7 +667,10 @@ pub(crate) fn try_prepare_adjoint(
     // Disallow design variables bound to dropdown choices.
     for site in base_proj.choice_param_sites() {
         if var_names.contains(&site.param_name) {
-            return Err(format!("design variable '{}' controls a discrete dropdown Choice '{}'", site.param_name, site.key));
+            return Err(format!(
+                "design variable '{}' controls a discrete dropdown Choice '{}'",
+                site.param_name, site.key
+            ));
         }
     }
 
@@ -682,14 +682,11 @@ pub(crate) fn try_prepare_adjoint(
             .any(|pname| var_names.contains(&pname))
     });
     let modifies_asm = eval_proj.assemblies.iter().any(|asm| {
-        asm.exposed_params
-            .iter()
-            .any(|ep| var_names.contains(&ep.name) || var_names.contains(&ep.param_name))
+        asm.exposed_params.iter().any(|ep| var_names.contains(&ep.name) || var_names.contains(&ep.param_name))
             || asm.parts.iter().any(|pt| {
                 pt.parameters.iter().any(|(pname, pdef)| {
                     pdef.exposed_to_omp
-                        && (var_names.contains(pname)
-                            || var_names.contains(&format!("{}_{}", pt.id, pname)))
+                        && (var_names.contains(pname) || var_names.contains(&format!("{}_{}", pt.id, pname)))
                 })
             })
     });
@@ -858,7 +855,7 @@ fn check_thermal_purity(p: &Project, transient: bool) -> Result<(), String> {
 
 fn check_circuit_purity(p: &Project, is_ac: bool) -> Result<(), String> {
     let assembled = assemble::assemble(p, 0)?;
-    let Some(rt) = assembled.circuit.as_ref() else {
+    let Some(rt) = assembled.circuit() else {
         return Err("circuit runtime missing".into());
     };
     if !rt.pure || !rt.links.is_empty() || !rt.electrodes.is_empty() || !rt.mag_ports.is_empty() {
@@ -876,11 +873,25 @@ fn check_circuit_purity(p: &Project, is_ac: bool) -> Result<(), String> {
             return Err("self-heating electro-thermal fixed point is excluded from DC adjoint".into());
         }
     }
-    if is_ac && rt.circuit.elems.iter().any(|e| !matches!(&e.kind,
-        Kind::R { .. } | Kind::C { .. } | Kind::Ind(_) | Kind::V(_) | Kind::I(_)
-        | Kind::Voltmeter(_) | Kind::Ammeter(_) | Kind::Vcvs { .. } | Kind::Vccs { .. }
-        | Kind::Ccvs { .. } | Kind::Cccs { .. } | Kind::Xfmr { .. }
-    )) {
+    if is_ac
+        && rt.circuit.elems.iter().any(|e| {
+            !matches!(
+                &e.kind,
+                Kind::R { .. }
+                    | Kind::C { .. }
+                    | Kind::Ind(_)
+                    | Kind::V(_)
+                    | Kind::I(_)
+                    | Kind::Voltmeter(_)
+                    | Kind::Ammeter(_)
+                    | Kind::Vcvs { .. }
+                    | Kind::Vccs { .. }
+                    | Kind::Ccvs { .. }
+                    | Kind::Cccs { .. }
+                    | Kind::Xfmr { .. }
+            )
+        })
+    {
         return Err("nonlinear / semiconductor small-signal AC operating-point bias sensitivity not supported".into());
     }
     Ok(())
@@ -891,7 +902,7 @@ fn check_gas_purity(p: &Project) -> Result<(), String> {
         return Err("gas acoustic model has no gas_source".into());
     }
     let assembled = assemble::assemble(p, 0)?;
-    let Some(g) = assembled.gas.as_ref() else {
+    let Some(g) = assembled.gas() else {
         return Err("gas runtime missing".into());
     };
     if !g.pure || !g.nozzles.is_empty() || !g.fv.is_empty() || !g.net.cyls.is_empty() || !g.net.shafts.is_empty() {
@@ -953,9 +964,7 @@ fn verify_param_sites(
                 TierADomain::ThermalSteady | TierADomain::ThermalTransient => {
                     matches!(
                         (comp.kind.as_str(), site.key.as_str(), field.as_str()),
-                        ("th_heat_source", "P", "v")
-                            | ("th_temperature", "T", "v")
-                            | ("th_flow", "speed", "v")
+                        ("th_heat_source", "P", "v") | ("th_temperature", "T", "v") | ("th_flow", "speed", "v")
                     ) && (comp.kind != "th_flow" || cp.text("same_as").trim().is_empty())
                 }
                 _ => false,
@@ -1008,7 +1017,9 @@ fn verify_param_sites(
             },
             TierADomain::GasAcoustic => match (comp.kind.as_str(), k) {
                 ("gas_muffler" | "gas_quarter_wave", "length" | "d") => {
-                    !(comp.kind == "gas_quarter_wave" && k == "d" && touches_gas_term_or_unsized_source(proj, comp.id, "node"))
+                    !(comp.kind == "gas_quarter_wave"
+                        && k == "d"
+                        && touches_gas_term_or_unsized_source(proj, comp.id, "node"))
                         && !(comp.kind == "gas_muffler"
                             && k == "d"
                             && (touches_gas_term_or_unsized_source(proj, comp.id, "in")
@@ -1022,12 +1033,10 @@ fn verify_param_sites(
                     uniform || cp.int("ncells").unwrap_or(0) > 0
                 }
                 ("gas_pipe", "d_a") => {
-                    cp.choice("profile") != "Area table A(x)"
-                        && !touches_gas_term_or_unsized_source(proj, comp.id, "a")
+                    cp.choice("profile") != "Area table A(x)" && !touches_gas_term_or_unsized_source(proj, comp.id, "a")
                 }
                 ("gas_pipe", "d_b") => {
-                    cp.choice("profile") != "Area table A(x)"
-                        && !touches_gas_term_or_unsized_source(proj, comp.id, "b")
+                    cp.choice("profile") != "Area table A(x)" && !touches_gas_term_or_unsized_source(proj, comp.id, "b")
                 }
                 ("gas_volume", "v") => true,
                 ("gas_helmholtz", "v" | "neck_l") => true,
@@ -1224,7 +1233,7 @@ impl AdjointEvaluator {
     }
 
     /// Evaluates primal (and exact adjoint gradients when `need_grad == true`) at unit vector `u`.
-    pub(crate) fn evaluate(&self, u: &[f64], need_grad: bool) -> Result<AdjointEvalOut, AdjointEvalError> {
+    pub fn evaluate(&self, u: &[f64], need_grad: bool) -> Result<AdjointEvalOut, AdjointEvalError> {
         let t0 = Instant::now();
         let phys = self.codec.decode(u);
         let overrides = super::engine::design_overrides(&self.orig_proj, &self.codec, &phys);
@@ -1235,7 +1244,9 @@ impl AdjointEvaluator {
 
         match self.domain {
             TierADomain::ThermalSteady => self.eval_thermal_steady(&ov_proj, phys, overrides, scales, need_grad, t0),
-            TierADomain::ThermalTransient => self.eval_thermal_transient(&ov_proj, phys, overrides, scales, need_grad, t0),
+            TierADomain::ThermalTransient => {
+                self.eval_thermal_transient(&ov_proj, phys, overrides, scales, need_grad, t0)
+            }
             TierADomain::CircuitDc => self.eval_circuit_dc(&ov_proj, phys, overrides, scales, need_grad, t0),
             TierADomain::CircuitAc => self.eval_circuit_ac(&ov_proj, phys, overrides, scales, need_grad, t0),
             TierADomain::GasAcoustic => self.eval_gas_acoustic(&ov_proj, phys, overrides, scales, need_grad, t0),
@@ -1254,7 +1265,8 @@ impl AdjointEvaluator {
         scales: &[f64],
         res: &CaseResult,
         need_grad: bool,
-    ) -> Result<(Candidate, f64, Vec<(Vec<(KpiLeaf, f64)>, f64)>, Vec<(Vec<(KpiLeaf, f64)>, f64)>), AdjointEvalError> {
+    ) -> Result<(Candidate, f64, Vec<(Vec<(KpiLeaf, f64)>, f64)>, Vec<(Vec<(KpiLeaf, f64)>, f64)>), AdjointEvalError>
+    {
         let d = self.codec.dim();
         let mut raw_objs = Vec::with_capacity(self.objectives.len());
         let mut obj_targets = Vec::with_capacity(self.objectives.len());
@@ -1264,10 +1276,8 @@ impl AdjointEvaluator {
             let ev_m = if need_grad {
                 eval_measurement_diff(&obj.expr, res, overrides, &obj.unit)
             } else {
-                crate::opt::kpi::eval_objective_raw(obj, res, overrides).map(|value| crate::opt::kpi::EvaluatedMeasurement {
-                    value,
-                    leaf_grads: vec![],
-                })
+                crate::opt::kpi::eval_objective_raw(obj, res, overrides)
+                    .map(|value| crate::opt::kpi::EvaluatedMeasurement { value, leaf_grads: vec![] })
             };
             match ev_m {
                 Ok(em) => {
@@ -1277,7 +1287,13 @@ impl AdjointEvaluator {
                         OptGoal::Maximize => (-obj.weight * raw, -obj.weight),
                         OptGoal::Target(t) => {
                             let diff = raw - t;
-                            let sg = if diff > 0.0 { 1.0 } else if diff < 0.0 { -1.0 } else { 0.0 };
+                            let sg = if diff > 0.0 {
+                                1.0
+                            } else if diff < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            };
                             (obj.weight * diff.abs(), obj.weight * sg)
                         }
                     };
@@ -1295,9 +1311,8 @@ impl AdjointEvaluator {
             let ev_m = if need_grad {
                 eval_measurement_diff(&con.expr, res, overrides, "")
             } else {
-                crate::opt::kpi::eval_measurement(&con.expr, res, overrides, "").map(|value| {
-                    crate::opt::kpi::EvaluatedMeasurement { value, leaf_grads: vec![] }
-                })
+                crate::opt::kpi::eval_measurement(&con.expr, res, overrides, "")
+                    .map(|value| crate::opt::kpi::EvaluatedMeasurement { value, leaf_grads: vec![] })
             };
             match ev_m {
                 Ok(em) => {
@@ -1307,7 +1322,13 @@ impl AdjointEvaluator {
                         CmpOp::Ge => ((con.limit - val) - con.tol, -1.0),
                         CmpOp::Eq => {
                             let diff = val - con.limit;
-                            let sg = if diff > 0.0 { 1.0 } else if diff < 0.0 { -1.0 } else { 0.0 };
+                            let sg = if diff > 0.0 {
+                                1.0
+                            } else if diff < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            };
                             (diff.abs() - con.tol, sg)
                         }
                     };
@@ -1360,7 +1381,6 @@ impl AdjointEvaluator {
     /// Uses central differences $\frac{J(\mathbf{u}+h\mathbf{e}_j) - J(\mathbf{u}-h\mathbf{e}_j)}{2h}$
     /// in the interior of $[0, 1]^d$, automatically falling back to one-sided differences near
     /// box boundaries or when one perturbed candidate hits an invalid B-rep rebuild.
-    #[allow(clippy::too_many_arguments)]
     fn eval_shape_fd(
         &self,
         ov_proj: &Project,
@@ -1392,12 +1412,7 @@ impl AdjointEvaluator {
         res0.wall_time = t0.elapsed().as_secs_f64();
         let (cand, f0, _, _) = self.finalize_eval(phys, &overrides, &scales, &res0, false)?;
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar: f0,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar: f0, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         let d = self.codec.dim();
@@ -1413,11 +1428,9 @@ impl AdjointEvaluator {
             let mut proj_pert = self.eval_proj.clone();
             proj_pert.cases = proj_pert.cases.with_overrides(0, &ov_pert);
             let r = run_one(&proj_pert)?;
-            let (c, fs, _, _) = self
-                .finalize_eval(p_pert, &ov_pert, &sc_pert, &r, false)
-                .map_err(|e| match e {
-                    AdjointEvalError::Failed(m) | AdjointEvalError::Unsupported(m) => m,
-                })?;
+            let (c, fs, _, _) = self.finalize_eval(p_pert, &ov_pert, &sc_pert, &r, false).map_err(|e| match e {
+                AdjointEvalError::Failed(m) | AdjointEvalError::Unsupported(m) => m,
+            })?;
             Ok((fs, c.constraints))
         };
 
@@ -1430,11 +1443,7 @@ impl AdjointEvaluator {
                 let mut up = u.to_vec();
                 up[j] = (u_j + hi_step).clamp(0.0, 1.0);
                 let du = up[j] - u_j;
-                if du.abs() > 1e-12 {
-                    eval_at_u(&up).ok().map(|v| (du, v))
-                } else {
-                    None
-                }
+                if du.abs() > 1e-12 { eval_at_u(&up).ok().map(|v| (du, v)) } else { None }
             } else {
                 None
             };
@@ -1443,11 +1452,7 @@ impl AdjointEvaluator {
                 let mut um = u.to_vec();
                 um[j] = (u_j - lo_step).clamp(0.0, 1.0);
                 let du = u_j - um[j];
-                if du.abs() > 1e-12 {
-                    eval_at_u(&um).ok().map(|v| (du, v))
-                } else {
-                    None
-                }
+                if du.abs() > 1e-12 { eval_at_u(&um).ok().map(|v| (du, v)) } else { None }
             } else {
                 None
             };
@@ -1482,12 +1487,7 @@ impl AdjointEvaluator {
 
         let mut cand_out = cand;
         cand_out.wall_time = t0.elapsed().as_secs_f64();
-        Ok(AdjointEvalOut {
-            candidate: cand_out,
-            f_scalar: f0,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand_out, f_scalar: f0, grad_f_u, jac_cons_u })
     }
 
     // ------------------------------------------------------------------------- Domain 5: FVM shape
@@ -1504,10 +1504,11 @@ impl AdjointEvaluator {
         need_grad: bool,
         t0: Instant,
     ) -> Result<AdjointEvalOut, AdjointEvalError> {
-        use crate::pde::fvm::shape_adjoint::{grad_metric, is_objective, SHAPE_KEYS};
+        use crate::pde::fvm::shape_adjoint::{SHAPE_KEYS, grad_metric, is_objective};
         let mut res = empty_result(ov_proj, 0);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        crate::pde::fvm::model::run(ov_proj, 0, &mut res, &cancel, &mut |_| {}, &mut |_| {}).map_err(AdjointEvalError::Failed)?;
+        crate::pde::fvm::model::run(ov_proj, 0, &mut res, &cancel, &mut |_| {}, &mut |_| {})
+            .map_err(AdjointEvalError::Failed)?;
         res.wall_time = t0.elapsed().as_secs_f64();
 
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
@@ -1521,10 +1522,12 @@ impl AdjointEvaluator {
         // ∂(shape attribute)/∂(case parameters)
         let mut dq: Vec<(&str, Vec<f64>)> = Vec::with_capacity(SHAPE_KEYS.len());
         for key in SHAPE_KEYS {
-            let dv = eval_comp_num_diff(comp, key, &ov_proj.cases, &self.var_index, d).map_err(AdjointEvalError::Failed)?;
+            let dv =
+                eval_comp_num_diff(comp, key, &ov_proj.cases, &self.var_index, d).map_err(AdjointEvalError::Failed)?;
             dq.push((key, dv.g));
         }
-        let metric_of = |name: &str| -> Option<f64> { res.metrics.iter().find(|m| m.0 == comp.name && m.1 == name).map(|m| m.2) };
+        let metric_of =
+            |name: &str| -> Option<f64> { res.metrics.iter().find(|m| m.0 == comp.name && m.1 == name).map(|m| m.2) };
         let solve_target = |leaves: &[(KpiLeaf, f64)], outer_w: f64| -> Result<Vec<f64>, AdjointEvalError> {
             let mut g_case = vec![0.0; d];
             self.accumulate_var_leaves(leaves, outer_w, &mut g_case);
@@ -1538,7 +1541,10 @@ impl AdjointEvaluator {
                     KpiLeaf::Metric { comp: mc, name } if *mc == comp.name && is_objective(name) => {
                         for (key, g) in &dq {
                             let Some(dj) = metric_of(&grad_metric(name, key)) else {
-                                return Err(AdjointEvalError::Unsupported(format!("metric '{}' missing (adjoint not run)", grad_metric(name, key))));
+                                return Err(AdjointEvalError::Unsupported(format!(
+                                    "metric '{}' missing (adjoint not run)",
+                                    grad_metric(name, key)
+                                )));
                             };
                             for (acc, gj) in g_case.iter_mut().zip(g) {
                                 *acc += w * dj * gj;
@@ -1547,7 +1553,8 @@ impl AdjointEvaluator {
                     }
                     _ => {
                         return Err(AdjointEvalError::Unsupported(
-                            "fvm_flow_2d: only the 'adjoint …' objective metrics have discrete-adjoint gradients".into(),
+                            "fvm_flow_2d: only the 'adjoint …' objective metrics have discrete-adjoint gradients"
+                                .into(),
                         ));
                     }
                 }
@@ -1580,11 +1587,13 @@ impl AdjointEvaluator {
         t0: Instant,
     ) -> Result<AdjointEvalOut, AdjointEvalError> {
         let mut built = assemble::assemble(ov_proj, 0).map_err(AdjointEvalError::Failed)?;
-        let Some(mut rt) = built.thermal.take() else {
+        let Some(mut rt) = built.domains.take_typed::<ThRuntime>().map(|b| *b) else {
             return Err(AdjointEvalError::Failed("thermal network missing after assembly".into()));
         };
         if !rt.pure || !rt.surfs.is_empty() || !rt.attach.is_empty() || !rt.ext.is_empty() || !rt.pumps.is_empty() {
-            return Err(AdjointEvalError::Unsupported("thermal network has coupled FE/circuit/CFD/pump elements".into()));
+            return Err(AdjointEvalError::Unsupported(
+                "thermal network has coupled FE/circuit/CFD/pump elements".into(),
+            ));
         }
 
         let mut res = empty_result(ov_proj, 0);
@@ -1606,12 +1615,7 @@ impl AdjointEvaluator {
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
         let d = self.codec.dim();
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         let attr_map = self.thermal_attr_jacobians(ov_proj, &rt)?;
@@ -1654,7 +1658,9 @@ impl AdjointEvaluator {
                         accum_thermal_metric_deriv(&rt, comp, name, w, &mut dj_dt, &mut exp_grads)?;
                     }
                     KpiLeaf::SpectrumSample { .. } => {
-                        return Err(AdjointEvalError::Unsupported("unexpected spectrum lookup in thermal study".into()));
+                        return Err(AdjointEvalError::Unsupported(
+                            "unexpected spectrum lookup in thermal study".into(),
+                        ));
                     }
                 }
             }
@@ -1676,12 +1682,7 @@ impl AdjointEvaluator {
             jac_cons_u.push(solve_target(leaves, *ow)?);
         }
 
-        Ok(AdjointEvalOut {
-            candidate: cand,
-            f_scalar,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 
     fn eval_thermal_transient(
@@ -1694,14 +1695,18 @@ impl AdjointEvaluator {
         t0: Instant,
     ) -> Result<AdjointEvalOut, AdjointEvalError> {
         let mut built = assemble::assemble(ov_proj, 0).map_err(AdjointEvalError::Failed)?;
-        let Some(mut rt) = built.thermal.take() else {
+        let Some(mut rt) = built.domains.take_typed::<ThRuntime>().map(|b| *b) else {
             return Err(AdjointEvalError::Failed("thermal network missing after assembly".into()));
         };
         if !rt.pure || !rt.surfs.is_empty() || !rt.attach.is_empty() || !rt.ext.is_empty() || !rt.pumps.is_empty() {
-            return Err(AdjointEvalError::Unsupported("thermal network has coupled FE/circuit/CFD/pump elements".into()));
+            return Err(AdjointEvalError::Unsupported(
+                "thermal network has coupled FE/circuit/CFD/pump elements".into(),
+            ));
         }
         if rt.sources.iter().any(|s| s.rx.is_some()) {
-            return Err(AdjointEvalError::Unsupported("reaction sources unsupported in transient thermal adjoint".into()));
+            return Err(AdjointEvalError::Unsupported(
+                "reaction sources unsupported in transient thermal adjoint".into(),
+            ));
         }
 
         let st = &ov_proj.study;
@@ -1740,12 +1745,7 @@ impl AdjointEvaluator {
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
         let d = self.codec.dim();
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         let rt_init = rt0.unwrap();
@@ -1785,9 +1785,8 @@ impl AdjointEvaluator {
                     _ => return Err(AdjointEvalError::Unsupported("unsupported transient thermal KPI leaf".into())),
                 }
             }
-            let adj_grads = rt_init
-                .transient_param_grads(0.0, dt, nsteps, &dj_dt_final)
-                .map_err(AdjointEvalError::Failed)?;
+            let adj_grads =
+                rt_init.transient_param_grads(0.0, dt, nsteps, &dj_dt_final).map_err(AdjointEvalError::Failed)?;
             apply_thermal_param_chain(&rt_init, &adj_grads, &exp_grads, &attr_map, &mut g_case)?;
             Ok(self.to_unit_grad(&g_case, &scales))
         };
@@ -1804,12 +1803,7 @@ impl AdjointEvaluator {
             jac_cons_u.push(solve_target(leaves, *ow)?);
         }
 
-        Ok(AdjointEvalOut {
-            candidate: cand,
-            f_scalar,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 
     /// Computes `∂(solver_param) / ∂(case_params)` for every thermal link, source, fixed temperature.
@@ -1827,12 +1821,10 @@ impl AdjointEvaluator {
         for h in &rt.hp {
             let li = h.link;
             let (ta, tb) = (rt.temp(rt.links[li].a, rt.t), rt.temp(rt.links[li].b, rt.t));
-            let op_ok = (0.5 * (ta + tb) >= h.t_min && 0.5 * (ta + tb) <= h.t_max)
-                && (h.g * (ta - tb).abs() < h.q_max);
+            let op_ok = (0.5 * (ta + tb) >= h.t_min && 0.5 * (ta + tb) <= h.t_max) && (h.g * (ta - tb).abs() < h.q_max);
             jac.hp_limited[li] = !op_ok;
         }
-        let by_name: HashMap<&str, &model::Component> =
-            proj.components.iter().map(|c| (c.name.as_str(), c)).collect();
+        let by_name: HashMap<&str, &model::Component> = proj.components.iter().map(|c| (c.name.as_str(), c)).collect();
 
         for (li, l) in rt.links.iter().enumerate() {
             let Some(&c) = by_name.get(l.comp.as_str()) else { continue };
@@ -1840,9 +1832,12 @@ impl AdjointEvaluator {
             match c.kind.as_str() {
                 "th_conduction" => match cp.choice("mode").as_str() {
                     "Geometry (k·A / L)" => {
-                        let k = eval_comp_num_diff(c, "k", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                        let area = eval_comp_num_diff(c, "area", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                        let len = eval_comp_num_diff(c, "length", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                        let k = eval_comp_num_diff(c, "k", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
+                        let area = eval_comp_num_diff(c, "area", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
+                        let len = eval_comp_num_diff(c, "length", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
                         let l_eff = len.v.max(1e-12);
                         let dl_scale = if len.v > 1e-12 { 1.0 } else { 0.0 };
                         for j in 0..d {
@@ -1851,11 +1846,13 @@ impl AdjointEvaluator {
                         }
                     }
                     "Thermal conductance" => {
-                        let g = eval_comp_num_diff(c, "g", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                        let g = eval_comp_num_diff(c, "g", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
                         jac.link_g[li] = g.g;
                     }
                     _ => {
-                        let r = eval_comp_num_diff(c, "r", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                        let r = eval_comp_num_diff(c, "r", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
                         let r_eff = r.v.max(1e-12);
                         let dr_scale = if r.v > 1e-12 { 1.0 } else { 0.0 };
                         for j in 0..d {
@@ -1864,32 +1861,39 @@ impl AdjointEvaluator {
                     }
                 },
                 "th_convection" => {
-                    let h = eval_comp_num_diff(c, "h", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                    let area = eval_comp_num_diff(c, "area", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let h = eval_comp_num_diff(c, "h", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
+                    let area = eval_comp_num_diff(c, "area", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     for j in 0..d {
                         jac.link_g[li][j] = h.g[j] * area.v + h.v * area.g[j];
                     }
                 }
                 "th_radiation" => {
-                    let eps = eval_comp_num_diff(c, "emissivity", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                    let view = eval_comp_num_diff(c, "view", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                    let area = eval_comp_num_diff(c, "area", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let eps = eval_comp_num_diff(c, "emissivity", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
+                    let view = eval_comp_num_diff(c, "view", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
+                    let area = eval_comp_num_diff(c, "area", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     for j in 0..d {
                         jac.link_rad[li][j] = SIGMA
-                            * (eps.g[j] * view.v * area.v
-                                + eps.v * view.g[j] * area.v
-                                + eps.v * view.v * area.g[j]);
+                            * (eps.g[j] * view.v * area.v + eps.v * view.g[j] * area.v + eps.v * view.v * area.g[j]);
                     }
                 }
                 "th_heat_pipe" => {
-                    let g = eval_comp_num_diff(c, "g", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let g = eval_comp_num_diff(c, "g", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.link_g[li] = g.g;
                 }
                 "th_flow" => {
                     if cp.text("same_as").trim().is_empty() {
-                        let q = eval_comp_num_diff(c, "q", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                        let rho = eval_comp_num_diff(c, "rho", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                        let cp_v = eval_comp_num_diff(c, "cp", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                        let q = eval_comp_num_diff(c, "q", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
+                        let rho = eval_comp_num_diff(c, "rho", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
+                        let cp_v = eval_comp_num_diff(c, "cp", &proj.cases, &self.var_index, d)
+                            .map_err(AdjointEvalError::Unsupported)?;
                         let q_pos = q.v.max(0.0);
                         let dq_pos = if q.v > 0.0 { 1.0 } else { 0.0 };
                         for j in 0..d {
@@ -1940,7 +1944,7 @@ impl AdjointEvaluator {
         t0: Instant,
     ) -> Result<AdjointEvalOut, AdjointEvalError> {
         let mut built = assemble::assemble(ov_proj, 0).map_err(AdjointEvalError::Failed)?;
-        let Some(mut crt) = built.circuit.take() else {
+        let Some(mut crt) = built.domains.take_typed::<crate::circuit::link::Runtime>().map(|b| *b) else {
             return Err(AdjointEvalError::Failed("circuit runtime missing".into()));
         };
         if !crt.pure || !crt.links.is_empty() || !crt.electrodes.is_empty() || !crt.mag_ports.is_empty() {
@@ -1970,12 +1974,7 @@ impl AdjointEvaluator {
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
         let d = self.codec.dim();
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         let dc_init = ov_proj.study.circuit.dc_init;
@@ -2044,12 +2043,7 @@ impl AdjointEvaluator {
             jac_cons_u.push(solve_target(leaves, *ow)?);
         }
 
-        Ok(AdjointEvalOut {
-            candidate: cand,
-            f_scalar,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 
     fn eval_circuit_ac(
@@ -2062,7 +2056,7 @@ impl AdjointEvaluator {
         t0: Instant,
     ) -> Result<AdjointEvalOut, AdjointEvalError> {
         let mut built = assemble::assemble(ov_proj, 0).map_err(AdjointEvalError::Failed)?;
-        let Some(mut crt) = built.circuit.take() else {
+        let Some(mut crt) = built.domains.take_typed::<crate::circuit::link::Runtime>().map(|b| *b) else {
             return Err(AdjointEvalError::Failed("circuit runtime missing".into()));
         };
         if !crt.pure || !crt.links.is_empty() || !crt.electrodes.is_empty() || !crt.mag_ports.is_empty() {
@@ -2109,7 +2103,13 @@ impl AdjointEvaluator {
                 crt.circuit.ac_emit(e, &x, f, |l, u, v| {
                     if fi == 0 {
                         let label = if e.tag.is_empty() { l.to_string() } else { format!("{} {l}", e.tag) };
-                        ac_keys.push(AcSeriesKey { elem_idx: ei, local_ch: local, comp: e.comp.clone(), label, unit: u.to_string() });
+                        ac_keys.push(AcSeriesKey {
+                            elem_idx: ei,
+                            local_ch: local,
+                            comp: e.comp.clone(),
+                            label,
+                            unit: u.to_string(),
+                        });
                         series.push(vec![]);
                     }
                     series[k].push(v);
@@ -2209,12 +2209,7 @@ impl AdjointEvaluator {
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
         let d = self.codec.dim();
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         let attr_map = self.circuit_attr_jacobians(ov_proj, &crt.circuit, true)?;
@@ -2274,16 +2269,15 @@ impl AdjointEvaluator {
                     | AcSpecKind::ElemDb { series_idx } = sk
                     {
                         let key = &ac_keys[series_idx];
-                        if matches!(&crt.circuit.elems[key.elem_idx].kind, Kind::R { .. } | Kind::C { .. }) && key.local_ch == 1 {
+                        if matches!(&crt.circuit.elems[key.elem_idx].kind, Kind::R { .. } | Kind::C { .. })
+                            && key.local_ch == 1
+                        {
                             need_x = true;
                         }
                     }
                 }
-                let x_f = if need_x {
-                    Some(crt.circuit.ac_solve(f, None).map_err(AdjointEvalError::Failed)?)
-                } else {
-                    None
-                };
+                let x_f =
+                    if need_x { Some(crt.circuit.ac_solve(f, None).map_err(AdjointEvalError::Failed)?) } else { None };
 
                 for &(_, sk, w) in &items {
                     let (si, mode_kind) = match sk {
@@ -2402,11 +2396,17 @@ impl AdjointEvaluator {
                         }
                     }
                 }
-                let (_, _, cgrads) = crt
-                    .circuit
-                    .ac_solve_with_adjoint(f, None, &dj_dv)
-                    .map_err(AdjointEvalError::Failed)?;
-                accum_circuit_grads_to_vecs(&cgrads, &mut tot_r, &mut tot_r2, &mut tot_c, &mut tot_l, &mut tot_v, &mut tot_i);
+                let (_, _, cgrads) =
+                    crt.circuit.ac_solve_with_adjoint(f, None, &dj_dv).map_err(AdjointEvalError::Failed)?;
+                accum_circuit_grads_to_vecs(
+                    &cgrads,
+                    &mut tot_r,
+                    &mut tot_r2,
+                    &mut tot_c,
+                    &mut tot_l,
+                    &mut tot_v,
+                    &mut tot_i,
+                );
             }
 
             for ((zprobe_idx, freq_idx), items) in by_zp {
@@ -2433,7 +2433,15 @@ impl AdjointEvaluator {
                     .circuit
                     .ac_solve_with_adjoint(f, Some((p_nd, n_nd)), &dj_dv)
                     .map_err(AdjointEvalError::Failed)?;
-                accum_circuit_grads_to_vecs(&cgrads, &mut tot_r, &mut tot_r2, &mut tot_c, &mut tot_l, &mut tot_v, &mut tot_i);
+                accum_circuit_grads_to_vecs(
+                    &cgrads,
+                    &mut tot_r,
+                    &mut tot_r2,
+                    &mut tot_c,
+                    &mut tot_l,
+                    &mut tot_v,
+                    &mut tot_i,
+                );
             }
 
             for ei in 0..n_elems {
@@ -2461,12 +2469,7 @@ impl AdjointEvaluator {
             jac_cons_u.push(solve_target(leaves, *ow)?);
         }
 
-        Ok(AdjointEvalOut {
-            candidate: cand,
-            f_scalar,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 
     fn circuit_attr_jacobians(
@@ -2485,41 +2488,48 @@ impl AdjointEvaluator {
             elem_v: vec![vec![0.0; d]; n],
             elem_i: vec![vec![0.0; d]; n],
         };
-        let by_name: HashMap<&str, &model::Component> =
-            proj.components.iter().map(|c| (c.name.as_str(), c)).collect();
+        let by_name: HashMap<&str, &model::Component> = proj.components.iter().map(|c| (c.name.as_str(), c)).collect();
 
         for (ei, e) in circ.elems.iter().enumerate() {
             let Some(&c) = by_name.get(e.comp.as_str()) else { continue };
             match (&e.kind, c.kind.as_str()) {
                 (Kind::R { .. }, "el_resistor") => {
-                    let r = eval_comp_num_diff(c, "r", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let r = eval_comp_num_diff(c, "r", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.elem_r[ei] = r.g;
                 }
                 (Kind::C { .. }, "el_capacitor") => {
-                    let cv = eval_comp_num_diff(c, "c", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let cv = eval_comp_num_diff(c, "c", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.elem_c[ei] = cv.g;
                 }
                 (Kind::Ind(l), "el_inductor") => {
                     let _ = l;
-                    let r = eval_comp_num_diff(c, "r", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                    let lv = eval_comp_num_diff(c, "l", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let r = eval_comp_num_diff(c, "r", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
+                    let lv = eval_comp_num_diff(c, "l", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.elem_r[ei] = r.g;
                     jac.elem_l[ei] = lv.g;
                 }
                 (Kind::Ind(_), "el_coupled_inductors" | "el_transformer") => {
-                    let r1 = eval_comp_num_diff(c, "r1", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
-                    let r2 = eval_comp_num_diff(c, "r2", &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let r1 = eval_comp_num_diff(c, "r1", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
+                    let r2 = eval_comp_num_diff(c, "r2", &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.elem_r[ei] = r1.g;
                     jac.elem_r2[ei] = r2.g;
                 }
                 (Kind::V(_), "el_vsource") => {
                     let key = if is_ac { "ac_mag" } else { "dc" };
-                    let v = eval_comp_num_diff(c, key, &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let v = eval_comp_num_diff(c, key, &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.elem_v[ei] = v.g;
                 }
                 (Kind::I(_), "el_isource") => {
                     let key = if is_ac { "ac_mag" } else { "dc" };
-                    let iv = eval_comp_num_diff(c, key, &proj.cases, &self.var_index, d).map_err(AdjointEvalError::Unsupported)?;
+                    let iv = eval_comp_num_diff(c, key, &proj.cases, &self.var_index, d)
+                        .map_err(AdjointEvalError::Unsupported)?;
                     jac.elem_i[ei] = iv.g;
                 }
                 _ => {}
@@ -2540,7 +2550,7 @@ impl AdjointEvaluator {
         t0: Instant,
     ) -> Result<AdjointEvalOut, AdjointEvalError> {
         let mut built = assemble::assemble(ov_proj, 0).map_err(AdjointEvalError::Failed)?;
-        let Some(g) = built.gas.take() else {
+        let Some(g) = built.domains.take_typed::<GasRt>().map(|b| *b) else {
             return Err(AdjointEvalError::Failed("gas runtime missing".into()));
         };
         if !g.pure {
@@ -2573,12 +2583,7 @@ impl AdjointEvaluator {
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
         let d = self.codec.dim();
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         let attr_map = self.gas_attr_jacobians(ov_proj, &net, &elem_meta)?;
@@ -2609,7 +2614,8 @@ impl AdjointEvaluator {
                 let omega = std::f64::consts::TAU * freq.max(GAS_F_MIN);
                 // First pass at `omega` to get nodal pressures `p` and output table
                 let zero_dj = vec![Complex64::new(0.0, 0.0); net.n_nodes];
-                let (p, _, _) = acoustic::solve_freq_adjoint(&net, omega, &zero_dj).map_err(AdjointEvalError::Failed)?;
+                let (p, _, _) =
+                    acoustic::solve_freq_adjoint(&net, omega, &zero_dj).map_err(AdjointEvalError::Failed)?;
                 let mut dj_dp = vec![Complex64::new(0.0, 0.0); net.n_nodes];
                 let entries = gas_outputs(&net, &p, omega, tl_src);
 
@@ -2632,7 +2638,8 @@ impl AdjointEvaluator {
                     )?;
                 }
 
-                let (_, _, f_grads) = acoustic::solve_freq_adjoint(&net, omega, &dj_dp).map_err(AdjointEvalError::Failed)?;
+                let (_, _, f_grads) =
+                    acoustic::solve_freq_adjoint(&net, omega, &dj_dp).map_err(AdjointEvalError::Failed)?;
                 acc_grads.add_solver_grads(&f_grads);
             }
 
@@ -2652,12 +2659,7 @@ impl AdjointEvaluator {
             jac_cons_u.push(solve_target(leaves, *ow)?);
         }
 
-        Ok(AdjointEvalOut {
-            candidate: cand,
-            f_scalar,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 
     fn gas_attr_jacobians(
@@ -2676,8 +2678,7 @@ impl AdjointEvaluator {
             neck_l: vec![vec![0.0; d]; net.elems.len()],
             source_q: vec![vec![0.0; d]; net.elems.len()],
         };
-        let by_name: HashMap<&str, &model::Component> =
-            proj.components.iter().map(|c| (c.name.as_str(), c)).collect();
+        let by_name: HashMap<&str, &model::Component> = proj.components.iter().map(|c| (c.name.as_str(), c)).collect();
 
         for (idx, (e, m)) in net.elems.iter().zip(meta).enumerate() {
             match e {
@@ -2847,11 +2848,7 @@ impl AdjointEvaluator {
         };
         let (model, mics_built) =
             wbm_link::build_model_with_sources(ov_proj, 0, wbm_comp, &ex, &[]).map_err(AdjointEvalError::Failed)?;
-        let mics = if !mics_built.is_empty() {
-            mics_built
-        } else {
-            parse_wbm_mics(&wp.text("mics"))
-        };
+        let mics = if !mics_built.is_empty() { mics_built } else { parse_wbm_mics(&wp.text("mics")) };
         if mics.is_empty() {
             return Err(AdjointEvalError::Unsupported("WBM model has no microphone probes".into()));
         }
@@ -2906,19 +2903,12 @@ impl AdjointEvaluator {
         let (cand, f_scalar, obj_t, con_t) = self.finalize_eval(phys, &overrides, &scales, &res, need_grad)?;
         let d = self.codec.dim();
         if !need_grad {
-            return Ok(AdjointEvalOut {
-                candidate: cand,
-                f_scalar,
-                grad_f_u: vec![],
-                jac_cons_u: vec![],
-            });
+            return Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u: vec![], jac_cons_u: vec![] });
         }
 
         // Precompute parameter Jacobians for `ac_source` and `ac_obstacle`/`ac_wall`.
-        let src_comps: Vec<&model::Component> = wbm_comps_in_order(ov_proj, wbm_comp)
-            .into_iter()
-            .filter(|c| c.kind == "ac_source")
-            .collect();
+        let src_comps: Vec<&model::Component> =
+            wbm_comps_in_order(ov_proj, wbm_comp).into_iter().filter(|c| c.kind == "ac_source").collect();
         let mut src_q_jac = Vec::with_capacity(src_comps.len());
         for c in &src_comps {
             let qv = eval_comp_num_diff(c, "strength", &ov_proj.cases, &self.var_index, d)
@@ -2948,11 +2938,10 @@ impl AdjointEvaluator {
                 if z.norm() <= 1e-18 {
                     return Err(AdjointEvalError::Failed(format!("{}: zero acoustic impedance", c.name)));
                 }
-                face_params.push((face_indices.clone(), WbmFaceKind::Impedance {
-                    d_zrel: zr.g,
-                    d_zim: zi.g,
-                    yn: Complex64::new(1.0, 0.0) / z,
-                }));
+                face_params.push((
+                    face_indices.clone(),
+                    WbmFaceKind::Impedance { d_zrel: zr.g, d_zim: zi.g, yn: Complex64::new(1.0, 0.0) / z },
+                ));
             }
         }
 
@@ -3052,12 +3041,7 @@ impl AdjointEvaluator {
             jac_cons_u.push(solve_target(leaves, *ow)?);
         }
 
-        Ok(AdjointEvalOut {
-            candidate: cand,
-            f_scalar,
-            grad_f_u,
-            jac_cons_u,
-        })
+        Ok(AdjointEvalOut { candidate: cand, f_scalar, grad_f_u, jac_cons_u })
     }
 }
 
@@ -3301,9 +3285,7 @@ fn accum_thermal_metric_deriv(
     {
         return accum_link_heat_deriv(rt, li, 0.0, w, dj_dt, exp);
     }
-    Err(AdjointEvalError::Unsupported(format!(
-        "thermal metric '{comp}.{name}' is not supported by Tier-A adjoint"
-    )))
+    Err(AdjointEvalError::Unsupported(format!("thermal metric '{comp}.{name}' is not supported by Tier-A adjoint")))
 }
 
 fn apply_thermal_param_chain(
@@ -3650,13 +3632,8 @@ struct GasElemMeta {
 
 fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
     let rt = &g.net;
-    let medium = |rho: f64, c: f64, t: f64, gamma: f64| Medium {
-        rho,
-        c,
-        nu: thermo::viscosity(t) / rho,
-        gamma,
-        pr: 0.7,
-    };
+    let medium =
+        |rho: f64, c: f64, t: f64, gamma: f64| Medium { rho, c, nu: thermo::viscosity(t) / rho, gamma, pr: 0.7 };
     let mut net = AcNet::default();
     let mut meta = Vec::new();
     let mut n_nodes = 0usize;
@@ -3705,7 +3682,9 @@ fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
     let area_at = |vi: usize| -> f64 {
         rt.pipes
             .iter()
-            .flat_map(|p| (0..2).filter(move |e| p.ends[*e] == GasEnd::Vol(vi)).map(move |e| p.af[if e == 0 { 0 } else { p.n }]))
+            .flat_map(|p| {
+                (0..2).filter(move |e| p.ends[*e] == GasEnd::Vol(vi)).map(move |e| p.af[if e == 0 { 0 } else { p.n }])
+            })
             .sum()
     };
     let mut term_of: HashMap<usize, usize> = HashMap::new();
@@ -3725,13 +3704,7 @@ fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
             let kind = if a <= 0.0 { TermKind::PressureRelease } else { kind };
             term_of.insert(vi, net.elems.len());
             meta.push(GasElemMeta { comp_name: v.comp.clone() });
-            net.elems.push(AcElem::Term {
-                comp: v.comp.clone(),
-                node: vnode[vi],
-                kind,
-                area: a.max(1e-9),
-                m,
-            });
+            net.elems.push(AcElem::Term { comp: v.comp.clone(), node: vnode[vi], kind, area: a.max(1e-9), m });
         } else {
             meta.push(GasElemMeta { comp_name: v.comp.clone() });
             net.elems.push(AcElem::Volume {
@@ -3763,9 +3736,13 @@ fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
             GasFlowKind::Valve { area, f: ff, cam, .. } => {
                 area * if cam.is_some() { 1.0 } else { ff.eval(0.0).clamp(0.0, 1.0) } * f.cd
             }
-            GasFlowKind::CylValve { .. } | GasFlowKind::Nozzle { .. } | GasFlowKind::Turbine { .. } | GasFlowKind::Compressor { .. } => 0.0,
+            GasFlowKind::CylValve { .. }
+            | GasFlowKind::Nozzle { .. }
+            | GasFlowKind::Turbine { .. }
+            | GasFlowKind::Compressor { .. } => 0.0,
             GasFlowKind::Source { .. } => {
-                let (_, q, anechoic, a) = g.sources.iter().find(|s| s.0 == fi).copied().unwrap_or((fi, 0.0, false, 0.0));
+                let (_, q, anechoic, a) =
+                    g.sources.iter().find(|s| s.0 == fi).copied().unwrap_or((fi, 0.0, false, 0.0));
                 let node = node_of(f.a);
                 let a = if a > 0.0 {
                     a
@@ -3776,14 +3753,7 @@ fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
                     }
                 };
                 meta.push(GasElemMeta { comp_name: f.comp.clone() });
-                net.elems.push(AcElem::Source {
-                    comp: f.comp.clone(),
-                    node,
-                    q,
-                    area: a,
-                    m: up(f.a),
-                    anechoic,
-                });
+                net.elems.push(AcElem::Source { comp: f.comp.clone(), node, q, area: a, m: up(f.a), anechoic });
                 continue;
             }
             GasFlowKind::Throttle(th) => th.area() * f.cd,
@@ -3807,12 +3777,7 @@ fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
     }
     for (mi, (name, _, r, half)) in g.mic_defs.iter().enumerate() {
         if let Some(&t) = g.mic_vol[mi].and_then(|v| term_of.get(&v)) {
-            net.mics.push(Mic {
-                comp: name.clone(),
-                term: t,
-                r: *r,
-                half_space: *half,
-            });
+            net.mics.push(Mic { comp: name.clone(), term: t, r: *r, half_space: *half });
         }
     }
     net.n_nodes = n_nodes;
@@ -3919,7 +3884,8 @@ fn accum_gas_output_deriv(
                         _ => {
                             if duct_varied.get(ei).copied().unwrap_or(false) {
                                 return Err(AdjointEvalError::Unsupported(
-                                    "volume velocity b amplitude on varied duct requires ABCD parameter derivative".into(),
+                                    "volume velocity b amplitude on varied duct requires ABCD parameter derivative"
+                                        .into(),
                                 ));
                             }
                             let t = duct_abcd(segs, m, *losses, omega);
@@ -4002,7 +3968,10 @@ fn accum_gas_output_deriv(
                             if w_tr > 1.0e-300 {
                                 let dtl_dwtr = -10.0 / (std::f64::consts::LN_10 * w_tr);
                                 for t in &net.elems {
-                                    if let AcElem::Term { node: tn, kind: TermKind::Anechoic, area: ta, m: tm, .. } = t {
+                                    if let AcElem::Term {
+                                        node: tn, kind: TermKind::Anechoic, area: ta, m: tm, ..
+                                    } = t
+                                    {
                                         dj_dp[*tn] += p[*tn].conj() * (w_outer * dtl_dwtr * ta / (2.0 * tm.rho * tm.c));
                                     }
                                 }
@@ -4066,10 +4035,7 @@ fn wbm_comps_in_order<'a>(project: &'a Project, wbm_comp: &model::Component) -> 
         }
     }
     while let Some(id) = stack.pop() {
-        if id == wbm_comp.id
-            || !project.comp(id).is_some_and(|c| wbm_link::is_acoustic(&c.kind))
-            || !seen.insert(id)
-        {
+        if id == wbm_comp.id || !project.comp(id).is_some_and(|c| wbm_link::is_acoustic(&c.kind)) || !seen.insert(id) {
             continue;
         }
         for con in &project.connections {
@@ -4174,16 +4140,23 @@ mod tests {
         proj.components = vec![
             comp(1, "th_heat_source", "Heater", vec![("P", Value::Num(25.0))]),
             comp(2, "th_mass", "Chip", vec![("c", Value::Num(50.0)), ("T0", Value::Num(298.15))]),
-            comp(3, "th_conduction", "TIM", vec![
-                ("mode", Value::Choice("Thermal resistance".into())),
-                ("r", Value::Param("r_tim".into())),
-            ]),
+            comp(
+                3,
+                "th_conduction",
+                "TIM",
+                vec![("mode", Value::Choice("Thermal resistance".into())), ("r", Value::Param("r_tim".into()))],
+            ),
             comp(4, "th_mass", "Sink", vec![("c", Value::Num(200.0)), ("T0", Value::Num(298.15))]),
-            comp(5, "th_convection", "Conv", vec![
-                ("h", Value::Param("h_conv".into())),
-                ("area", Value::Param("a_hs".into())),
-                ("Tf", Value::Num(298.15)),
-            ]),
+            comp(
+                5,
+                "th_convection",
+                "Conv",
+                vec![
+                    ("h", Value::Param("h_conv".into())),
+                    ("area", Value::Param("a_hs".into())),
+                    ("Tf", Value::Num(298.15)),
+                ],
+            ),
         ];
         proj.connections = vec![
             conn(1, "node", 2, "node"),
@@ -4199,9 +4172,24 @@ mod tests {
         ];
         let setup = OptSetup {
             vars: vec![
-                DesignVar { param: "r_tim".into(), kind: VarKind::Continuous { lo: 0.05, hi: 0.5, log_scale: true }, unit: "K/W".into(), initial: Some(0.2) },
-                DesignVar { param: "h_conv".into(), kind: VarKind::Continuous { lo: 10.0, hi: 60.0, log_scale: false }, unit: "W/(m²·K)".into(), initial: Some(25.0) },
-                DesignVar { param: "a_hs".into(), kind: VarKind::Continuous { lo: 0.04, hi: 0.25, log_scale: false }, unit: "m²".into(), initial: Some(0.1) },
+                DesignVar {
+                    param: "r_tim".into(),
+                    kind: VarKind::Continuous { lo: 0.05, hi: 0.5, log_scale: true },
+                    unit: "K/W".into(),
+                    initial: Some(0.2),
+                },
+                DesignVar {
+                    param: "h_conv".into(),
+                    kind: VarKind::Continuous { lo: 10.0, hi: 60.0, log_scale: false },
+                    unit: "W/(m²·K)".into(),
+                    initial: Some(25.0),
+                },
+                DesignVar {
+                    param: "a_hs".into(),
+                    kind: VarKind::Continuous { lo: 0.04, hi: 0.25, log_scale: false },
+                    unit: "m²".into(),
+                    initial: Some(0.1),
+                },
             ],
             objectives: vec![Objective {
                 name: "chip_temp".into(),
@@ -4240,7 +4228,12 @@ mod tests {
         proj.study.kind = StudyKind::Static;
         proj.components = vec![
             comp(1, "el_ground", "Gnd", vec![]),
-            comp(2, "el_vsource", "Vs", vec![("wave", Value::Choice("DC".into())), ("dc", Value::Num(10.0)), ("ac_mag", Value::Num(1.0))]),
+            comp(
+                2,
+                "el_vsource",
+                "Vs",
+                vec![("wave", Value::Choice("DC".into())), ("dc", Value::Num(10.0)), ("ac_mag", Value::Num(1.0))],
+            ),
             comp(3, "el_resistor", "R1", vec![("r", Value::Param("r1".into()))]),
             comp(4, "el_resistor", "R2", vec![("r", Value::Param("r2".into()))]),
             comp(5, "el_capacitor", "C1", vec![("c", Value::Param("c1".into()))]),
@@ -4263,8 +4256,18 @@ mod tests {
         // DC check (including explicit R.power)
         let setup_dc = OptSetup {
             vars: vec![
-                DesignVar { param: "r1".into(), kind: VarKind::Continuous { lo: 50.0, hi: 200.0, log_scale: true }, unit: "Ω".into(), initial: Some(100.0) },
-                DesignVar { param: "r2".into(), kind: VarKind::Continuous { lo: 50.0, hi: 400.0, log_scale: false }, unit: "Ω".into(), initial: Some(200.0) },
+                DesignVar {
+                    param: "r1".into(),
+                    kind: VarKind::Continuous { lo: 50.0, hi: 200.0, log_scale: true },
+                    unit: "Ω".into(),
+                    initial: Some(100.0),
+                },
+                DesignVar {
+                    param: "r2".into(),
+                    kind: VarKind::Continuous { lo: 50.0, hi: 400.0, log_scale: false },
+                    unit: "Ω".into(),
+                    initial: Some(200.0),
+                },
             ],
             objectives: vec![Objective {
                 name: "r2_pow".into(),
@@ -4294,8 +4297,18 @@ mod tests {
         proj.study.n_freq = 11;
         let setup_ac = OptSetup {
             vars: vec![
-                DesignVar { param: "r1".into(), kind: VarKind::Continuous { lo: 50.0, hi: 500.0, log_scale: true }, unit: "Ω".into(), initial: Some(100.0) },
-                DesignVar { param: "c1".into(), kind: VarKind::Continuous { lo: 0.2, hi: 5.0, log_scale: true }, unit: "uF".into(), initial: Some(1.0) },
+                DesignVar {
+                    param: "r1".into(),
+                    kind: VarKind::Continuous { lo: 50.0, hi: 500.0, log_scale: true },
+                    unit: "Ω".into(),
+                    initial: Some(100.0),
+                },
+                DesignVar {
+                    param: "c1".into(),
+                    kind: VarKind::Continuous { lo: 0.2, hi: 5.0, log_scale: true },
+                    unit: "uF".into(),
+                    initial: Some(1.0),
+                },
             ],
             objectives: vec![Objective {
                 name: "ac_db".into(),
@@ -4320,20 +4333,6 @@ mod tests {
     }
 
     #[test]
-    fn gas_muffler_adjoint_matches_fd() {
-        let proj = (crate::demos::demos()
-            .into_iter()
-            .find(|d| d.id == "pinn_muffler_acoustic_opt")
-            .expect("demo exists")
-            .build)();
-        let setup = proj.opt.clone().unwrap();
-        let codec = DomainCodec::new(setup.vars.clone()).unwrap();
-        let ev = try_prepare_adjoint(&proj, &setup, &codec, false).expect("gas muffler eligible");
-        assert_eq!(ev.domain(), TierADomain::GasAcoustic);
-        check_grad_vs_fd(&ev, &[0.45, 0.55], 1e-6, 1e-5, "GasAcoustic");
-    }
-
-    #[test]
     fn wbm_2d_baffle_adjoint_matches_fd() {
         let mut proj = Project::default();
         proj.study.kind = StudyKind::Frequency;
@@ -4341,41 +4340,71 @@ mod tests {
         proj.study.f_max = 600.0;
         proj.study.n_freq = 5;
         proj.components = vec![
-            comp(1, "ac_domain", "Fluid", vec![
-                ("adim", Value::Choice("2D".into())),
-                ("region", Value::Choice("Unbounded (radiation / scattering)".into())),
-                ("radius", Value::Num(1.5)),
-                ("c", Value::Num(340.0)),
-                ("rho", Value::Num(1.225)),
-            ]),
+            comp(
+                1,
+                "ac_domain",
+                "Fluid",
+                vec![
+                    ("adim", Value::Choice("2D".into())),
+                    ("region", Value::Choice("Unbounded (radiation / scattering)".into())),
+                    ("radius", Value::Num(1.5)),
+                    ("c", Value::Num(340.0)),
+                    ("rho", Value::Num(1.225)),
+                ],
+            ),
             comp(2, "ac_baffle", "Baffle", vec![("offset", Value::Num(0.0)), ("opening", Value::Num(0.0))]),
-            comp(3, "ac_wall", "VibStrip", vec![
-                ("s0", Value::Num(-0.3)),
-                ("s1", Value::Num(0.3)),
-                ("bc", Value::Choice("Normal velocity (vibrating)".into())),
-                ("vn", Value::Param("vn0".into())),
-            ]),
-            comp(4, "ac_wall", "ImpStrip", vec![
-                ("s0", Value::Num(0.4)),
-                ("s1", Value::Num(0.9)),
-                ("bc", Value::Choice("Impedance".into())),
-                ("z_rel", Value::Param("zr".into())),
-                ("z_im", Value::Param("zi".into())),
-            ]),
-            comp(5, "ac_source", "Src", vec![
-                ("pos", Value::Vec3([0.0, 0.35, 0.0])),
-                ("skind", Value::Choice("Volume velocity (m³/s)".into())),
-                ("strength", Value::Param("q0".into())),
-            ]),
-            comp(6, "ac_mic", "Mics", vec![
-                ("layout", Value::Choice("Point list".into())),
-                ("points", Value::Text("0.2 0.5 0; -0.4 0.7 0".into())),
-            ]),
-            comp(7, "wbm_acoustics", "Wbm", vec![
-                ("mode", Value::Choice("Acoustic model built on the map".into())),
-                ("n_trunc", Value::Num(1.5)),
-                ("store_fields", Value::Bool(false)),
-            ]),
+            comp(
+                3,
+                "ac_wall",
+                "VibStrip",
+                vec![
+                    ("s0", Value::Num(-0.3)),
+                    ("s1", Value::Num(0.3)),
+                    ("bc", Value::Choice("Normal velocity (vibrating)".into())),
+                    ("vn", Value::Param("vn0".into())),
+                ],
+            ),
+            comp(
+                4,
+                "ac_wall",
+                "ImpStrip",
+                vec![
+                    ("s0", Value::Num(0.4)),
+                    ("s1", Value::Num(0.9)),
+                    ("bc", Value::Choice("Impedance".into())),
+                    ("z_rel", Value::Param("zr".into())),
+                    ("z_im", Value::Param("zi".into())),
+                ],
+            ),
+            comp(
+                5,
+                "ac_source",
+                "Src",
+                vec![
+                    ("pos", Value::Vec3([0.0, 0.35, 0.0])),
+                    ("skind", Value::Choice("Volume velocity (m³/s)".into())),
+                    ("strength", Value::Param("q0".into())),
+                ],
+            ),
+            comp(
+                6,
+                "ac_mic",
+                "Mics",
+                vec![
+                    ("layout", Value::Choice("Point list".into())),
+                    ("points", Value::Text("0.2 0.5 0; -0.4 0.7 0".into())),
+                ],
+            ),
+            comp(
+                7,
+                "wbm_acoustics",
+                "Wbm",
+                vec![
+                    ("mode", Value::Choice("Acoustic model built on the map".into())),
+                    ("n_trunc", Value::Num(1.5)),
+                    ("store_fields", Value::Bool(false)),
+                ],
+            ),
         ];
         proj.connections = vec![
             conn(2, "domain", 1, "boundaries"),
@@ -4394,10 +4423,30 @@ mod tests {
         ];
         let setup = OptSetup {
             vars: vec![
-                DesignVar { param: "vn0".into(), kind: VarKind::Continuous { lo: 5e-4, hi: 5e-3, log_scale: true }, unit: "m/s".into(), initial: Some(2e-3) },
-                DesignVar { param: "zr".into(), kind: VarKind::Continuous { lo: 0.5, hi: 6.0, log_scale: false }, unit: "-".into(), initial: Some(2.5) },
-                DesignVar { param: "zi".into(), kind: VarKind::Continuous { lo: -3.0, hi: 3.0, log_scale: false }, unit: "-".into(), initial: Some(1.2) },
-                DesignVar { param: "q0".into(), kind: VarKind::Continuous { lo: 2e-4, hi: 3e-3, log_scale: false }, unit: "m³/s".into(), initial: Some(1e-3) },
+                DesignVar {
+                    param: "vn0".into(),
+                    kind: VarKind::Continuous { lo: 5e-4, hi: 5e-3, log_scale: true },
+                    unit: "m/s".into(),
+                    initial: Some(2e-3),
+                },
+                DesignVar {
+                    param: "zr".into(),
+                    kind: VarKind::Continuous { lo: 0.5, hi: 6.0, log_scale: false },
+                    unit: "-".into(),
+                    initial: Some(2.5),
+                },
+                DesignVar {
+                    param: "zi".into(),
+                    kind: VarKind::Continuous { lo: -3.0, hi: 3.0, log_scale: false },
+                    unit: "-".into(),
+                    initial: Some(1.2),
+                },
+                DesignVar {
+                    param: "q0".into(),
+                    kind: VarKind::Continuous { lo: 2e-4, hi: 3e-3, log_scale: false },
+                    unit: "m³/s".into(),
+                    initial: Some(1e-3),
+                },
             ],
             objectives: vec![Objective {
                 name: "spl_target".into(),
@@ -4427,17 +4476,24 @@ mod tests {
         proj.study.kind = StudyKind::Static;
         proj.components = vec![
             comp(1, "th_temperature", "Tamb", vec![("T", Value::Num(300.0))]),
-            comp(2, "th_conduction", "Cond", vec![("mode", Value::Choice("Thermal conductance".into())), ("g", Value::Param("g0".into()))]),
-            comp(3, "th_mass", "Chip", vec![("m", Value::Num(0.1)), ("cp", Value::Num(500.0)), ("T0", Value::Num(300.0))]),
+            comp(
+                2,
+                "th_conduction",
+                "Cond",
+                vec![("mode", Value::Choice("Thermal conductance".into())), ("g", Value::Param("g0".into()))],
+            ),
+            comp(
+                3,
+                "th_mass",
+                "Chip",
+                vec![("m", Value::Num(0.1)), ("cp", Value::Num(500.0)), ("T0", Value::Num(300.0))],
+            ),
             comp(4, "th_heat_source", "Heat", vec![("P", Value::Num(20.0))]),
         ];
-        proj.connections = vec![
-            conn(1, "node", 2, "a"),
-            conn(2, "b", 3, "node"),
-            conn(4, "node", 3, "node"),
-        ];
+        proj.connections = vec![conn(1, "node", 2, "a"), conn(2, "b", 3, "node"), conn(4, "node", 3, "node")];
         proj.cases.cases = vec![Case { name: "Base".into(), active: true }];
-        proj.cases.params = vec![CaseParam { name: "g0".into(), unit: "W/K".into(), description: "".into(), values: vec![1.0] }];
+        proj.cases.params =
+            vec![CaseParam { name: "g0".into(), unit: "W/K".into(), description: "".into(), values: vec![1.0] }];
 
         let base_setup = OptSetup {
             vars: vec![DesignVar {

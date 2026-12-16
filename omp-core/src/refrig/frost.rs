@@ -47,8 +47,8 @@
 //! is gone or after a time limit.
 
 use super::cycle::{Hx, Sec};
-use crate::assemble::P;
 use crate::model::FnSpec;
+use crate::params::P;
 use crate::psychro;
 
 /// Hayashi density of frost [kg/m³] at the surface temperature `t_fs` [K], within [rho_min, rho_max].
@@ -291,7 +291,12 @@ impl CoilRt {
         let m_air = if self.cp > 0.0 { c_air / self.cp } else { 0.0 };
         // representative surface temperature of the coil at the evaporating temperature
         if let (Some(out), true) = (hx.out, q_lat > 0.0) {
-            let m = Moist { w_in: self.w_in, p: self.p_atm, cp: self.cp, ua_fr: 1.0 / ((1.0 - self.air_frac) / self.ua0.max(1e-9) + self.r_frost()).max(1e-12) };
+            let m = Moist {
+                w_in: self.w_in,
+                p: self.p_atm,
+                cp: self.cp,
+                ua_fr: 1.0 / ((1.0 - self.air_frac) / self.ua0.max(1e-9) + self.r_frost()).max(1e-12),
+            };
             self.t_fs = m.wet(hx.t_sec, out.tsat, hx.g, 1.0).1;
         }
         let h_lat = Moist::h_lat(self.t_fs);

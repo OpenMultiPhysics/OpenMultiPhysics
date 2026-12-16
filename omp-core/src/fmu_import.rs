@@ -96,9 +96,14 @@ impl ModelDescription {
         } else if ver.starts_with("3.") {
             FmiVersion::V3
         } else {
-            return Err(format!("modelDescription.xml: unsupported fmiVersion '{ver}' (FMI 2.0 and 3.0 are supported)"));
+            return Err(format!(
+                "modelDescription.xml: unsupported fmiVersion '{ver}' (FMI 2.0 and 3.0 are supported)"
+            ));
         };
-        let guid = root.attribute(if version == FmiVersion::V2 { "guid" } else { "instantiationToken" }).unwrap_or("").to_string();
+        let guid = root
+            .attribute(if version == FmiVersion::V2 { "guid" } else { "instantiationToken" })
+            .unwrap_or("")
+            .to_string();
         let mut md = ModelDescription {
             version,
             model_name: root.attribute("modelName").unwrap_or("").to_string(),
@@ -136,7 +141,10 @@ impl ModelDescription {
                                 };
                                 md.variables.push(FmuVariable {
                                     name: v.attribute("name").unwrap_or("").to_string(),
-                                    vr: v.attribute("valueReference").and_then(|s| s.trim().parse().ok()).unwrap_or(u32::MAX),
+                                    vr: v
+                                        .attribute("valueReference")
+                                        .and_then(|s| s.trim().parse().ok())
+                                        .unwrap_or(u32::MAX),
                                     causality: v.attribute("causality").unwrap_or("local").to_string(),
                                     variability: v.attribute("variability").unwrap_or("continuous").to_string(),
                                     ty,
@@ -151,17 +159,24 @@ impl ModelDescription {
                                     "Int32" => FmuVarType::Integer,
                                     "Boolean" => FmuVarType::Boolean,
                                     "String" => FmuVarType::String,
-                                    "Float32" | "Int8" | "UInt8" | "Int16" | "UInt16" | "UInt32" | "Int64" | "UInt64" | "Binary" | "Enumeration" | "Clock" => FmuVarType::Other,
+                                    "Float32" | "Int8" | "UInt8" | "Int16" | "UInt16" | "UInt32" | "Int64"
+                                    | "UInt64" | "Binary" | "Enumeration" | "Clock" => FmuVarType::Other,
                                     _ => continue,
                                 };
                                 let start = if ty == FmuVarType::String {
-                                    v.children().find(|c| c.is_element() && c.tag_name().name() == "Start").and_then(|c| c.attribute("value")).map(|s| s.to_string())
+                                    v.children()
+                                        .find(|c| c.is_element() && c.tag_name().name() == "Start")
+                                        .and_then(|c| c.attribute("value"))
+                                        .map(|s| s.to_string())
                                 } else {
                                     v.attribute("start").map(|s| s.to_string())
                                 };
                                 md.variables.push(FmuVariable {
                                     name: v.attribute("name").unwrap_or("").to_string(),
-                                    vr: v.attribute("valueReference").and_then(|s| s.trim().parse().ok()).unwrap_or(u32::MAX),
+                                    vr: v
+                                        .attribute("valueReference")
+                                        .and_then(|s| s.trim().parse().ok())
+                                        .unwrap_or(u32::MAX),
                                     causality: v.attribute("causality").unwrap_or("local").to_string(),
                                     variability: v.attribute("variability").unwrap_or("continuous").to_string(),
                                     ty,
@@ -182,7 +197,10 @@ impl ModelDescription {
     /// The variable called `name` (exact, else ignoring case).
     pub fn variable(&self, name: &str) -> Option<&FmuVariable> {
         let t = name.trim();
-        self.variables.iter().find(|v| v.name == t).or_else(|| self.variables.iter().find(|v| v.name.eq_ignore_ascii_case(t)))
+        self.variables
+            .iter()
+            .find(|v| v.name == t)
+            .or_else(|| self.variables.iter().find(|v| v.name.eq_ignore_ascii_case(t)))
     }
 
     /// Names of the variables with `causality`.
@@ -260,15 +278,27 @@ pub fn file_uri_to_path(uri: &str) -> PathBuf {
     let s = String::from_utf8_lossy(&out).to_string();
     // "/C:/dir" is a Windows drive path
     let b = s.as_bytes();
-    if b.len() >= 3 && b[0] == b'/' && b[2] == b':' && b[1].is_ascii_alphabetic() { PathBuf::from(&s[1..]) } else { PathBuf::from(s) }
+    if b.len() >= 3 && b[0] == b'/' && b[2] == b':' && b[1].is_ascii_alphabetic() {
+        PathBuf::from(&s[1..])
+    } else {
+        PathBuf::from(s)
+    }
 }
 
-unsafe extern "C" fn log_fixed(_env: *mut c_void, name: *const c_char, status: c_int, category: *const c_char, message: *const c_char) {
+unsafe extern "C" fn log_fixed(
+    _env: *mut c_void,
+    name: *const c_char,
+    status: c_int,
+    category: *const c_char,
+    message: *const c_char,
+) {
     // the FMI logger is variadic (printf style); a fixed-argument function reads the named arguments, the format string stays unexpanded
     if std::env::var_os("OMP_FMU_LOG").is_none() {
         return;
     }
-    let s = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string() };
+    let s = |p: *const c_char| {
+        if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string() }
+    };
     eprintln!("[fmu {}] status {status} {}: {}", s(name), s(category), s(message));
 }
 
@@ -316,7 +346,15 @@ pub struct Fmi2CallbackFunctions {
 /// The `fmi2*` functions of a Co-Simulation FMU.
 #[derive(Clone, Copy)]
 pub struct Fmi2Api {
-    pub instantiate: unsafe extern "C" fn(*const c_char, c_int, *const c_char, *const c_char, *const Fmi2CallbackFunctions, c_int, c_int) -> *mut c_void,
+    pub instantiate: unsafe extern "C" fn(
+        *const c_char,
+        c_int,
+        *const c_char,
+        *const c_char,
+        *const Fmi2CallbackFunctions,
+        c_int,
+        c_int,
+    ) -> *mut c_void,
     pub free_instance: unsafe extern "C" fn(*mut c_void),
     pub setup_experiment: unsafe extern "C" fn(*mut c_void, c_int, f64, f64, c_int, f64) -> c_int,
     pub enter_initialization_mode: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -333,7 +371,8 @@ pub struct Fmi2Api {
 
 /// Resolves one exported symbol of `lib` (copying the function pointer: the library must stay loaded while it is used).
 fn symbol<T: Copy>(lib: &libloading::Library, name: &str) -> Result<T, String> {
-    let s: libloading::Symbol<T> = unsafe { lib.get(name.as_bytes()) }.map_err(|e| format!("the FMU library has no '{name}': {e}"))?;
+    let s: libloading::Symbol<T> =
+        unsafe { lib.get(name.as_bytes()) }.map_err(|e| format!("the FMU library has no '{name}': {e}"))?;
     Ok(*s)
 }
 
@@ -373,12 +412,34 @@ unsafe impl Send for Fmi2Slave {}
 
 impl Fmi2Slave {
     /// Instantiates a Co-Simulation instance through `api`. `resource_uri` is the `file:` URI of the FMU's `resources` folder.
-    pub fn new(api: Fmi2Api, lib: Option<libloading::Library>, instance_name: &str, guid: &str, resource_uri: &str) -> Result<Fmi2Slave, String> {
-        let cb = Box::new(Fmi2CallbackFunctions { logger: Some(log_fixed), allocate_memory: Some(alloc_mem), free_memory: Some(free_mem), step_finished: None, component_environment: std::ptr::null_mut() });
+    pub fn new(
+        api: Fmi2Api,
+        lib: Option<libloading::Library>,
+        instance_name: &str,
+        guid: &str,
+        resource_uri: &str,
+    ) -> Result<Fmi2Slave, String> {
+        let cb = Box::new(Fmi2CallbackFunctions {
+            logger: Some(log_fixed),
+            allocate_memory: Some(alloc_mem),
+            free_memory: Some(free_mem),
+            step_finished: None,
+            component_environment: std::ptr::null_mut(),
+        });
         let c_name = CString::new(instance_name).map_err(|_| "instance name contains a NUL byte".to_string())?;
         let c_guid = CString::new(guid).map_err(|_| "GUID contains a NUL byte".to_string())?;
         let c_res = CString::new(resource_uri).map_err(|_| "resource location contains a NUL byte".to_string())?;
-        let comp = unsafe { (api.instantiate)(c_name.as_ptr(), 1, c_guid.as_ptr(), c_res.as_ptr(), &*cb as *const Fmi2CallbackFunctions, 0, 0) };
+        let comp = unsafe {
+            (api.instantiate)(
+                c_name.as_ptr(),
+                1,
+                c_guid.as_ptr(),
+                c_res.as_ptr(),
+                &*cb as *const Fmi2CallbackFunctions,
+                0,
+                0,
+            )
+        };
         if comp.is_null() {
             return Err("fmi2Instantiate failed (set OMP_FMU_LOG=1 to see the messages of the FMU)".into());
         }
@@ -400,12 +461,24 @@ impl Drop for Fmi2Slave {
 }
 
 fn c_strings(values: &[String]) -> Result<Vec<CString>, String> {
-    values.iter().map(|v| CString::new(v.as_str()).map_err(|_| format!("string value '{v}' contains a NUL byte"))).collect()
+    values
+        .iter()
+        .map(|v| CString::new(v.as_str()).map_err(|_| format!("string value '{v}' contains a NUL byte")))
+        .collect()
 }
 
 impl FmuSlave for Fmi2Slave {
     fn setup_experiment(&mut self, start: f64, stop: Option<f64>, tolerance: Option<f64>) -> Result<(), String> {
-        let s = unsafe { (self.api.setup_experiment)(self.comp, tolerance.is_some() as c_int, tolerance.unwrap_or(0.0), start, stop.is_some() as c_int, stop.unwrap_or(0.0)) };
+        let s = unsafe {
+            (self.api.setup_experiment)(
+                self.comp,
+                tolerance.is_some() as c_int,
+                tolerance.unwrap_or(0.0),
+                start,
+                stop.is_some() as c_int,
+                stop.unwrap_or(0.0),
+            )
+        };
         status("fmi2SetupExperiment", s)
     }
     fn enter_initialization(&mut self) -> Result<(), String> {
@@ -444,7 +517,18 @@ impl FmuSlave for Fmi2Slave {
     fn get_string(&mut self, vr: &[u32]) -> Result<Vec<String>, String> {
         let mut ptrs: Vec<*const c_char> = vec![std::ptr::null(); vr.len()];
         status("fmi2GetString", unsafe { (self.api.get_string)(self.comp, vr.as_ptr(), vr.len(), ptrs.as_mut_ptr()) })?;
-        Ok(ptrs.iter().map(|p| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(*p) }.to_string_lossy().to_string() }).collect())
+        Ok(ptrs
+            .iter()
+            .map(
+                |p| {
+                    if p.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(*p) }.to_string_lossy().to_string()
+                    }
+                },
+            )
+            .collect())
     }
     fn do_step(&mut self, t: f64, h: f64) -> Result<(), String> {
         status("fmi2DoStep", unsafe { (self.api.do_step)(self.comp, t, h, 1) })
@@ -465,7 +549,20 @@ pub type Fmi3LogMessage = unsafe extern "C" fn(*mut c_void, c_int, *const c_char
 /// The `fmi3*` functions of a Co-Simulation FMU.
 #[derive(Clone, Copy)]
 pub struct Fmi3Api {
-    pub instantiate_co_simulation: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, bool, bool, bool, bool, *const u32, usize, *mut c_void, Option<Fmi3LogMessage>, Option<unsafe extern "C" fn()>) -> *mut c_void,
+    pub instantiate_co_simulation: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        bool,
+        bool,
+        bool,
+        bool,
+        *const u32,
+        usize,
+        *mut c_void,
+        Option<Fmi3LogMessage>,
+        Option<unsafe extern "C" fn()>,
+    ) -> *mut c_void,
     pub free_instance: unsafe extern "C" fn(*mut c_void),
     pub enter_initialization_mode: unsafe extern "C" fn(*mut c_void, bool, f64, f64, bool, f64) -> c_int,
     pub exit_initialization_mode: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -514,7 +611,13 @@ unsafe impl Send for Fmi3Slave {}
 
 impl Fmi3Slave {
     /// Instantiates a Co-Simulation instance through `api`. `resource_path` is the FMU's `resources` folder.
-    pub fn new(api: Fmi3Api, lib: Option<libloading::Library>, instance_name: &str, token: &str, resource_path: &str) -> Result<Fmi3Slave, String> {
+    pub fn new(
+        api: Fmi3Api,
+        lib: Option<libloading::Library>,
+        instance_name: &str,
+        token: &str,
+        resource_path: &str,
+    ) -> Result<Fmi3Slave, String> {
         let c_name = CString::new(instance_name).map_err(|_| "instance name contains a NUL byte".to_string())?;
         let c_tok = CString::new(token).map_err(|_| "instantiation token contains a NUL byte".to_string())?;
         let mut res = resource_path.replace('\\', "/");
@@ -523,7 +626,20 @@ impl Fmi3Slave {
         }
         let c_res = CString::new(res).map_err(|_| "resource path contains a NUL byte".to_string())?;
         let inst = unsafe {
-            (api.instantiate_co_simulation)(c_name.as_ptr(), c_tok.as_ptr(), c_res.as_ptr(), false, false, false, false, std::ptr::null(), 0, std::ptr::null_mut(), Some(log3), None)
+            (api.instantiate_co_simulation)(
+                c_name.as_ptr(),
+                c_tok.as_ptr(),
+                c_res.as_ptr(),
+                false,
+                false,
+                false,
+                false,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                Some(log3),
+                None,
+            )
         };
         if inst.is_null() {
             return Err("fmi3InstantiateCoSimulation failed (set OMP_FMU_LOG=1 to see the messages of the FMU)".into());
@@ -536,7 +652,9 @@ unsafe extern "C" fn log3(_env: *mut c_void, status: c_int, category: *const c_c
     if std::env::var_os("OMP_FMU_LOG").is_none() {
         return;
     }
-    let s = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string() };
+    let s = |p: *const c_char| {
+        if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string() }
+    };
     eprintln!("[fmu] status {status} {}: {}", s(category), s(message));
 }
 
@@ -560,7 +678,16 @@ impl FmuSlave for Fmi3Slave {
         Ok(())
     }
     fn enter_initialization(&mut self) -> Result<(), String> {
-        let s = unsafe { (self.api.enter_initialization_mode)(self.inst, self.tol.is_some(), self.tol.unwrap_or(0.0), self.start, self.stop.is_some(), self.stop.unwrap_or(0.0)) };
+        let s = unsafe {
+            (self.api.enter_initialization_mode)(
+                self.inst,
+                self.tol.is_some(),
+                self.tol.unwrap_or(0.0),
+                self.start,
+                self.stop.is_some(),
+                self.stop.unwrap_or(0.0),
+            )
+        };
         status("fmi3EnterInitializationMode", s)
     }
     fn exit_initialization(&mut self) -> Result<(), String> {
@@ -570,31 +697,54 @@ impl FmuSlave for Fmi3Slave {
         if vr.is_empty() {
             return Ok(());
         }
-        status("fmi3SetFloat64", unsafe { (self.api.set_float64)(self.inst, vr.as_ptr(), vr.len(), values.as_ptr(), values.len()) })
+        status("fmi3SetFloat64", unsafe {
+            (self.api.set_float64)(self.inst, vr.as_ptr(), vr.len(), values.as_ptr(), values.len())
+        })
     }
     fn get_real(&mut self, vr: &[u32]) -> Result<Vec<f64>, String> {
         let mut out = vec![0.0; vr.len()];
         if vr.is_empty() {
             return Ok(out);
         }
-        status("fmi3GetFloat64", unsafe { (self.api.get_float64)(self.inst, vr.as_ptr(), vr.len(), out.as_mut_ptr(), out.len()) })?;
+        status("fmi3GetFloat64", unsafe {
+            (self.api.get_float64)(self.inst, vr.as_ptr(), vr.len(), out.as_mut_ptr(), out.len())
+        })?;
         Ok(out)
     }
     fn set_integer(&mut self, vr: &[u32], values: &[i32]) -> Result<(), String> {
-        status("fmi3SetInt32", unsafe { (self.api.set_int32)(self.inst, vr.as_ptr(), vr.len(), values.as_ptr(), values.len()) })
+        status("fmi3SetInt32", unsafe {
+            (self.api.set_int32)(self.inst, vr.as_ptr(), vr.len(), values.as_ptr(), values.len())
+        })
     }
     fn set_boolean(&mut self, vr: &[u32], values: &[bool]) -> Result<(), String> {
-        status("fmi3SetBoolean", unsafe { (self.api.set_boolean)(self.inst, vr.as_ptr(), vr.len(), values.as_ptr(), values.len()) })
+        status("fmi3SetBoolean", unsafe {
+            (self.api.set_boolean)(self.inst, vr.as_ptr(), vr.len(), values.as_ptr(), values.len())
+        })
     }
     fn set_string(&mut self, vr: &[u32], values: &[String]) -> Result<(), String> {
         let owned = c_strings(values)?;
         let ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-        status("fmi3SetString", unsafe { (self.api.set_string)(self.inst, vr.as_ptr(), vr.len(), ptrs.as_ptr(), ptrs.len()) })
+        status("fmi3SetString", unsafe {
+            (self.api.set_string)(self.inst, vr.as_ptr(), vr.len(), ptrs.as_ptr(), ptrs.len())
+        })
     }
     fn get_string(&mut self, vr: &[u32]) -> Result<Vec<String>, String> {
         let mut ptrs: Vec<*const c_char> = vec![std::ptr::null(); vr.len()];
-        status("fmi3GetString", unsafe { (self.api.get_string)(self.inst, vr.as_ptr(), vr.len(), ptrs.as_mut_ptr(), ptrs.len()) })?;
-        Ok(ptrs.iter().map(|p| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(*p) }.to_string_lossy().to_string() }).collect())
+        status("fmi3GetString", unsafe {
+            (self.api.get_string)(self.inst, vr.as_ptr(), vr.len(), ptrs.as_mut_ptr(), ptrs.len())
+        })?;
+        Ok(ptrs
+            .iter()
+            .map(
+                |p| {
+                    if p.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(*p) }.to_string_lossy().to_string()
+                    }
+                },
+            )
+            .collect())
     }
     fn do_step(&mut self, t: f64, h: f64) -> Result<(), String> {
         let (mut event, mut terminate, mut early, mut last) = (false, false, false, 0.0f64);
@@ -636,16 +786,19 @@ const BUILTIN_VR_K: u32 = 3;
 const BUILTIN_VR_MODE: u32 = 4;
 
 fn builtin_description() -> ModelDescription {
-    let var = |name: &str, vr: u32, causality: &str, variability: &str, ty: FmuVarType, start: Option<&str>, unit: &str| FmuVariable {
-        name: name.into(),
-        vr,
-        causality: causality.into(),
-        variability: variability.into(),
-        ty,
-        start: start.map(|s| s.to_string()),
-        unit: unit.into(),
-        description: String::new(),
-    };
+    let var =
+        |name: &str, vr: u32, causality: &str, variability: &str, ty: FmuVarType, start: Option<&str>, unit: &str| {
+            FmuVariable {
+                name: name.into(),
+                vr,
+                causality: causality.into(),
+                variability: variability.into(),
+                ty,
+                start: start.map(|s| s.to_string()),
+                unit: unit.into(),
+                description: String::new(),
+            }
+        };
     ModelDescription {
         version: FmiVersion::V2,
         model_name: "OpenMultiPhysics built-in first-order lag".into(),
@@ -721,7 +874,15 @@ impl FmuSlave for BuiltinLag {
         Ok(())
     }
     fn get_string(&mut self, vr: &[u32]) -> Result<Vec<String>, String> {
-        vr.iter().map(|r| if *r == BUILTIN_VR_MODE { Ok(if self.passthrough { "passthrough" } else { "lag" }.to_string()) } else { Err(format!("builtin:lag1: no String variable {r}")) }).collect()
+        vr.iter()
+            .map(|r| {
+                if *r == BUILTIN_VR_MODE {
+                    Ok(if self.passthrough { "passthrough" } else { "lag" }.to_string())
+                } else {
+                    Err(format!("builtin:lag1: no String variable {r}"))
+                }
+            })
+            .collect()
     }
     fn do_step(&mut self, _t: f64, h: f64) -> Result<(), String> {
         if self.passthrough || self.tau <= 0.0 {
@@ -776,7 +937,8 @@ impl FmuPackage {
     /// Opens an `.fmu` archive (unpacked into a fresh temporary folder) or an already unpacked FMU folder.
     pub fn open(path: &Path) -> Result<FmuPackage, String> {
         if path.is_dir() {
-            let xml = std::fs::read_to_string(path.join("modelDescription.xml")).map_err(|e| format!("{}: {e}", path.join("modelDescription.xml").display()))?;
+            let xml = std::fs::read_to_string(path.join("modelDescription.xml"))
+                .map_err(|e| format!("{}: {e}", path.join("modelDescription.xml").display()))?;
             return Ok(FmuPackage { dir: path.to_path_buf(), md: ModelDescription::parse(&xml)?, owned: false });
         }
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read FMU {}: {e}", path.display()))?;
@@ -786,7 +948,12 @@ impl FmuPackage {
     /// Unpacks the archive `bytes` into a fresh temporary folder.
     pub fn from_bytes(bytes: &[u8]) -> Result<FmuPackage, String> {
         let entries = zipio::read_zip(bytes)?;
-        let dir = std::env::temp_dir().join(format!("omp_fmu_{}_{}_{:08x}", std::process::id(), UNPACK_SEQ.fetch_add(1, Ordering::Relaxed), zipio::crc32(bytes)));
+        let dir = std::env::temp_dir().join(format!(
+            "omp_fmu_{}_{}_{:08x}",
+            std::process::id(),
+            UNPACK_SEQ.fetch_add(1, Ordering::Relaxed),
+            zipio::crc32(bytes)
+        ));
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let r = (|| -> Result<ModelDescription, String> {
             for e in &entries {
@@ -807,7 +974,8 @@ impl FmuPackage {
                     }
                 }
             }
-            let xml = std::fs::read_to_string(dir.join("modelDescription.xml")).map_err(|_| "the archive has no modelDescription.xml (it is not an FMU)".to_string())?;
+            let xml = std::fs::read_to_string(dir.join("modelDescription.xml"))
+                .map_err(|_| "the archive has no modelDescription.xml (it is not an FMU)".to_string())?;
             ModelDescription::parse(&xml)
         })();
         match r {
@@ -821,13 +989,19 @@ impl FmuPackage {
 
     /// The shared library for this platform.
     pub fn binary_path(&self) -> Result<PathBuf, String> {
-        let id = self.md.cs_identifier.as_deref().ok_or("the FMU has no Co-Simulation interface (Model Exchange only FMUs are not supported by this block)")?;
+        let id = self.md.cs_identifier.as_deref().ok_or(
+            "the FMU has no Co-Simulation interface (Model Exchange only FMUs are not supported by this block)",
+        )?;
         let platform = platform_dir(self.md.version);
         let p = self.dir.join("binaries").join(platform).join(format!("{id}.{}", lib_ext()));
         if p.is_file() {
             Ok(p)
         } else {
-            Err(format!("the FMU has no binary for this platform ({}): expected binaries/{platform}/{id}.{}", std::env::consts::OS, lib_ext()))
+            Err(format!(
+                "the FMU has no binary for this platform ({}): expected binaries/{platform}/{id}.{}",
+                std::env::consts::OS,
+                lib_ext()
+            ))
         }
     }
 
@@ -873,16 +1047,29 @@ impl FmuUnit {
     /// Instantiates the Co-Simulation interface of an unpacked FMU.
     pub fn from_package(pkg: FmuPackage, instance_name: &str) -> Result<FmuUnit, String> {
         let bin = pkg.binary_path()?;
-        let lib = unsafe { libloading::Library::new(&bin) }.map_err(|e| format!("cannot load the FMU library {}: {e}", bin.display()))?;
+        let lib = unsafe { libloading::Library::new(&bin) }
+            .map_err(|e| format!("cannot load the FMU library {}: {e}", bin.display()))?;
         let md = pkg.md.clone();
         let slave: Box<dyn FmuSlave> = match md.version {
             FmiVersion::V2 => {
                 let api = Fmi2Api::load(&lib)?;
-                Box::new(Fmi2Slave::new(api, Some(lib), instance_name, &md.guid, &path_to_file_uri(&pkg.resources_dir()))?)
+                Box::new(Fmi2Slave::new(
+                    api,
+                    Some(lib),
+                    instance_name,
+                    &md.guid,
+                    &path_to_file_uri(&pkg.resources_dir()),
+                )?)
             }
             FmiVersion::V3 => {
                 let api = Fmi3Api::load(&lib)?;
-                Box::new(Fmi3Slave::new(api, Some(lib), instance_name, &md.guid, &pkg.resources_dir().to_string_lossy())?)
+                Box::new(Fmi3Slave::new(
+                    api,
+                    Some(lib),
+                    instance_name,
+                    &md.guid,
+                    &pkg.resources_dir().to_string_lossy(),
+                )?)
             }
         };
         Ok(FmuUnit { md, slave, _pkg: Some(pkg), in_init: false, initialized: false })
@@ -897,7 +1084,13 @@ impl FmuUnit {
     pub fn variable(&self, name: &str) -> Result<&FmuVariable, String> {
         self.md.variable(name).ok_or_else(|| {
             let some: Vec<&str> = self.md.variables.iter().take(12).map(|v| v.name.as_str()).collect();
-            format!("the FMU '{}' has no variable '{}'; it has: {}{}", self.md.model_name, name.trim(), some.join(", "), if self.md.variables.len() > 12 { ", ..." } else { "" })
+            format!(
+                "the FMU '{}' has no variable '{}'; it has: {}{}",
+                self.md.model_name,
+                name.trim(),
+                some.join(", "),
+                if self.md.variables.len() > 12 { ", ..." } else { "" }
+            )
         })
     }
 
@@ -938,7 +1131,8 @@ impl FmuUnit {
             if part.is_empty() {
                 continue;
             }
-            let (name, value) = part.split_once('=').ok_or_else(|| format!("start value '{part}' is not 'name=value'"))?;
+            let (name, value) =
+                part.split_once('=').ok_or_else(|| format!("start value '{part}' is not 'name=value'"))?;
             self.set_named(name.trim(), value.trim())?;
         }
         Ok(())
@@ -1005,7 +1199,10 @@ pub fn resolve_fmu_path(spec: &str) -> Result<PathBuf, String> {
             return Ok(q);
         }
     }
-    Err(format!("FMU file '{}' not found (a relative path is looked up in the working folder and in OMP_FMU_DIR)", spec.trim()))
+    Err(format!(
+        "FMU file '{}' not found (a relative path is looked up in the working folder and in OMP_FMU_DIR)",
+        spec.trim()
+    ))
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -1055,7 +1252,15 @@ impl FmuBlock {
     /// from the wired inputs `in1..`), `out_vars` (Real variables, read to the outputs `out1..`), `start_values`
     /// (`"name=value; ..."` applied before the initialization mode is left), the communication `step` [s] (0: every study
     /// step) and the relative tolerance `tol` (0: none).
-    pub fn new(fmu: &str, instance: &str, in_vars: &str, out_vars: &str, start_values: &str, step: f64, tol: f64) -> Result<FmuBlock, String> {
+    pub fn new(
+        fmu: &str,
+        instance: &str,
+        in_vars: &str,
+        out_vars: &str,
+        start_values: &str,
+        step: f64,
+        tol: f64,
+    ) -> Result<FmuBlock, String> {
         let in_names = split_names(in_vars);
         let out_names = split_names(out_vars);
         if in_names.len() > FMU_BLOCK_PORTS || out_names.len() > FMU_BLOCK_PORTS {
@@ -1064,13 +1269,28 @@ impl FmuBlock {
         let mut unit = FmuUnit::load(fmu, instance)?;
         let in_vrs: Vec<u32> = in_names.iter().map(|n| unit.real_vr(n)).collect::<Result<_, _>>()?;
         let out_vrs: Vec<u32> = out_names.iter().map(|n| unit.real_vr(n)).collect::<Result<_, _>>()?;
-        let out_units: Vec<String> = out_names.iter().map(|n| unit.variable(n).map(|v| v.unit.clone()).unwrap_or_default()).collect();
-        let (start_time, stop, tolerance) = (unit.md.start_time, unit.md.stop_time, if tol > 0.0 { Some(tol) } else { unit.md.tolerance });
+        let out_units: Vec<String> =
+            out_names.iter().map(|n| unit.variable(n).map(|v| v.unit.clone()).unwrap_or_default()).collect();
+        let (start_time, stop, tolerance) =
+            (unit.md.start_time, unit.md.stop_time, if tol > 0.0 { Some(tol) } else { unit.md.tolerance });
         unit.begin(start_time, stop, tolerance)?;
         unit.set_start_values(start_values)?;
         let n_out = out_vrs.len();
         Ok(FmuBlock {
-            inner: Arc::new(Mutex::new(BlockState { unit, in_vrs, out_vrs, t: start_time, acc: 0.0, step: step.max(0.0), started: false, y: vec![0.0; n_out], error: None, stop, tol: tolerance, start_time })),
+            inner: Arc::new(Mutex::new(BlockState {
+                unit,
+                in_vrs,
+                out_vrs,
+                t: start_time,
+                acc: 0.0,
+                step: step.max(0.0),
+                started: false,
+                y: vec![0.0; n_out],
+                error: None,
+                stop,
+                tol: tolerance,
+                start_time,
+            })),
             in_names,
             out_names,
             out_units,

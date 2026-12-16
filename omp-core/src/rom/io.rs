@@ -2,9 +2,9 @@
 
 use super::field_rom::FieldRomFile;
 use super::opinf::ReducedSystem;
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;

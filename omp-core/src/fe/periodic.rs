@@ -43,7 +43,9 @@ impl PeriodicTransform {
     pub fn inverse(&self) -> PeriodicTransform {
         match self {
             PeriodicTransform::Translation { d } => PeriodicTransform::Translation { d: scale(*d, -1.0) },
-            PeriodicTransform::Rotation { point, axis, angle_deg } => PeriodicTransform::Rotation { point: *point, axis: *axis, angle_deg: -angle_deg },
+            PeriodicTransform::Rotation { point, axis, angle_deg } => {
+                PeriodicTransform::Rotation { point: *point, axis: *axis, angle_deg: -angle_deg }
+            }
         }
     }
 }
@@ -74,7 +76,13 @@ pub struct PeriodicPairs {
 }
 
 /// Pairs the nodes `src` with the nodes `dst` under `tf` within `tol`.
-pub fn pair_nodes(mesh: &Mesh, src: &[u32], dst: &[u32], tf: &PeriodicTransform, tol: f64) -> Result<Vec<(u32, u32)>, String> {
+pub fn pair_nodes(
+    mesh: &Mesh,
+    src: &[u32],
+    dst: &[u32],
+    tf: &PeriodicTransform,
+    tol: f64,
+) -> Result<Vec<(u32, u32)>, String> {
     if src.len() != dst.len() {
         return Err(format!("periodic faces have {} and {} nodes", src.len(), dst.len()));
     }
@@ -104,7 +112,10 @@ pub fn pair_nodes(mesh: &Mesh, src: &[u32], dst: &[u32], tf: &PeriodicTransform,
         }
         let Some((_, d)) = best else {
             let p = mesh.nodes[*s as usize];
-            return Err(format!("no periodic partner for node {s} at ({:.6}, {:.6}, {:.6}): the faces do not match within {tol:.1e} m", p[0], p[1], p[2]));
+            return Err(format!(
+                "no periodic partner for node {s} at ({:.6}, {:.6}, {:.6}): the faces do not match within {tol:.1e} m",
+                p[0], p[1], p[2]
+            ));
         };
         if let Some(prev) = used.insert(d, *s) {
             return Err(format!("nodes {prev} and {s} both pair with node {d}: the faces do not match one to one"));
@@ -115,7 +126,12 @@ pub fn pair_nodes(mesh: &Mesh, src: &[u32], dst: &[u32], tf: &PeriodicTransform,
 }
 
 /// Pairs the boundary facets `src_f` with `dst_f` (indices into `bfaces`) through node pairs.
-pub fn pair_facets(mesh: &Mesh, src_f: &[usize], dst_f: &[usize], node_pairs: &[(u32, u32)]) -> Result<Vec<(usize, usize)>, String> {
+pub fn pair_facets(
+    mesh: &Mesh,
+    src_f: &[usize],
+    dst_f: &[usize],
+    node_pairs: &[(u32, u32)],
+) -> Result<Vec<(usize, usize)>, String> {
     let map: HashMap<u32, u32> = node_pairs.iter().copied().collect();
     let nc = mesh.facet_corners();
     let key = |nodes: &[u32]| {
@@ -130,7 +146,9 @@ pub fn pair_facets(mesh: &Mesh, src_f: &[usize], dst_f: &[usize], node_pairs: &[
     let mut out = Vec::with_capacity(src_f.len());
     for s in src_f {
         let mapped: Option<Vec<u32>> = mesh.bfaces[*s].nodes[..nc].iter().map(|n| map.get(n).copied()).collect();
-        let Some(m) = mapped else { return Err(format!("source facet {s} has a node that is not on the periodic face")) };
+        let Some(m) = mapped else {
+            return Err(format!("source facet {s} has a node that is not on the periodic face"));
+        };
         match dst.get(&key(&m)) {
             Some(d) => out.push((*s, *d)),
             None => return Err(format!("no periodic partner facet for facet {s}: the face meshes differ")),
@@ -143,13 +161,18 @@ pub fn pair_facets(mesh: &Mesh, src_f: &[usize], dst_f: &[usize], node_pairs: &[
 pub fn match_periodic(mesh: &Mesh, spec: &PeriodicSpec) -> Result<PeriodicPairs, String> {
     let dim = if mesh.shape.dim() == 2 { PartDim::Shell } else { PartDim::Solid };
     let tol = if spec.tol > 0.0 { spec.tol } else { 1e-6 * mesh.bbox().diag().max(1e-12) };
-    let (sn, sf) = mesh.select_area(&Area { name: format!("{} (source)", spec.name), sel: spec.src.clone(), surface_only: true }, dim);
-    let (dn, df) = mesh.select_area(&Area { name: format!("{} (target)", spec.name), sel: spec.dst.clone(), surface_only: true }, dim);
+    let (sn, sf) = mesh
+        .select_area(&Area { name: format!("{} (source)", spec.name), sel: spec.src.clone(), surface_only: true }, dim);
+    let (dn, df) = mesh
+        .select_area(&Area { name: format!("{} (target)", spec.name), sel: spec.dst.clone(), surface_only: true }, dim);
     if sn.is_empty() || dn.is_empty() {
         return Err(format!("periodic '{}': a face selects no nodes", spec.name));
     }
     let nodes = pair_nodes(mesh, &sn, &dn, &spec.transform, tol)?;
     let facets = pair_facets(mesh, &sf, &df, &nodes)?;
-    let max_error = nodes.iter().map(|(s, d)| dist(spec.transform.apply(mesh.nodes[*s as usize]), mesh.nodes[*d as usize])).fold(0.0, f64::max);
+    let max_error = nodes
+        .iter()
+        .map(|(s, d)| dist(spec.transform.apply(mesh.nodes[*s as usize]), mesh.nodes[*d as usize]))
+        .fold(0.0, f64::max);
     Ok(PeriodicPairs { nodes, facets, max_error })
 }

@@ -54,9 +54,9 @@
 
 use super::special::{j1, piston_impedance};
 use crate::psychoacoustics::{
-    AirProperties, FieldType, HrtfModel, ListenerPose, LoudnessResult, TonalityResult, Weighting,
-    analyze_tonality, equivalent_level, pa_to_db_spl, render_binaural_moving_source, rfft,
-    roughness, sharpness, write_stereo_wav, zwicker_loudness,
+    AirProperties, FieldType, HrtfModel, ListenerPose, LoudnessResult, TonalityResult, Weighting, analyze_tonality,
+    equivalent_level, pa_to_db_spl, render_binaural_moving_source, rfft, roughness, sharpness, write_stereo_wav,
+    zwicker_loudness,
 };
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
@@ -377,11 +377,7 @@ pub fn simulate_transducer(
         let f_em = bl * i + 0.5 * i * i * dle_dx;
         let acc = (f_em - drv.r_ms_ns_per_m * u - fk - f_rad) / drv.m_ms_kg.max(1e-12);
         let di_dt = (v_in - drv.re_ohm * i - (bl + i * dle_dx) * u) / l_inc;
-        let dvr_dt = if drv.acoustic_loading && m_ar > 1e-18 {
-            f_rad / m_ar
-        } else {
-            0.0
-        };
+        let dvr_dt = if drv.acoustic_loading && m_ar > 1e-18 { f_rad / m_ar } else { 0.0 };
         ([u, acc, di_dt, dvr_dt], acc)
     };
 
@@ -418,26 +414,13 @@ pub fn simulate_transducer(
                 let vb = v0 + (v1 - v0) * frac1;
 
                 let (k1, _) = deriv(y, va);
-                let y2 = [
-                    y[0] + 0.5 * h * k1[0],
-                    y[1] + 0.5 * h * k1[1],
-                    y[2] + 0.5 * h * k1[2],
-                    y[3] + 0.5 * h * k1[3],
-                ];
+                let y2 =
+                    [y[0] + 0.5 * h * k1[0], y[1] + 0.5 * h * k1[1], y[2] + 0.5 * h * k1[2], y[3] + 0.5 * h * k1[3]];
                 let (k2, _) = deriv(y2, vm);
-                let y3 = [
-                    y[0] + 0.5 * h * k2[0],
-                    y[1] + 0.5 * h * k2[1],
-                    y[2] + 0.5 * h * k2[2],
-                    y[3] + 0.5 * h * k2[3],
-                ];
+                let y3 =
+                    [y[0] + 0.5 * h * k2[0], y[1] + 0.5 * h * k2[1], y[2] + 0.5 * h * k2[2], y[3] + 0.5 * h * k2[3]];
                 let (k3, _) = deriv(y3, vm);
-                let y4 = [
-                    y[0] + h * k3[0],
-                    y[1] + h * k3[1],
-                    y[2] + h * k3[2],
-                    y[3] + h * k3[3],
-                ];
+                let y4 = [y[0] + h * k3[0], y[1] + h * k3[1], y[2] + h * k3[2], y[3] + h * k3[3]];
                 let (k4, _) = deriv(y4, vb);
                 for d in 0..4 {
                     y[d] += (h / 6.0) * (k1[d] + 2.0 * k2[d] + 2.0 * k3[d] + k4[d]);
@@ -505,11 +488,7 @@ pub fn compute_thd(samples: &[f64], fs_hz: f64, f0_hz: f64, max_order: usize) ->
     let mut sum_sq = 0.0;
     for k in 2..=k_max {
         let fk = f0_hz * k as f64;
-        let hk = if fk < 0.48 * fs_hz {
-            tone_amplitude_at(samples, fs_hz, fk)
-        } else {
-            0.0
-        };
+        let hk = if fk < 0.48 * fs_hz { tone_amplitude_at(samples, fs_hz, fk) } else { 0.0 };
         harmonic_amps.push(hk);
         sum_sq += hk * hk;
     }
@@ -630,11 +609,7 @@ pub fn baffled_piston_directivity(
 
     let eval_d = |th: f64| -> f64 {
         let x = ka * th.sin();
-        if x.abs() < 1e-8 {
-            1.0 - x * x / 8.0
-        } else {
-            (2.0 * j1(x) / x).abs()
-        }
+        if x.abs() < 1e-8 { 1.0 - x * x / 8.0 } else { (2.0 * j1(x) / x).abs() }
     };
 
     let mut beam_half_deg = 90.0_f64;
@@ -693,11 +668,7 @@ pub struct HapticBurstMetrics {
 }
 
 /// Evaluates tactile rise time, braking fall time, and peak acceleration [g] of an LRA burst.
-pub fn haptic_burst_metrics(
-    sim: &TransducerSimResult,
-    t_burst_start_s: f64,
-    t_drive_end_s: f64,
-) -> HapticBurstMetrics {
+pub fn haptic_burst_metrics(sim: &TransducerSimResult, t_burst_start_s: f64, t_drive_end_s: f64) -> HapticBurstMetrics {
     const G0: f64 = 9.80665;
     let n = sim.acceleration_mps2.len();
     if n < 4 {
@@ -799,14 +770,8 @@ pub fn analyze_transducer_psychoacoustics(
     let src = [r * el.cos() * az.cos(), r * el.cos() * az.sin(), r * el.sin()];
     let src_traj = vec![src; p.len()];
     let poses = vec![ListenerPose::default(); p.len()];
-    let (binaural_left, binaural_right) = render_binaural_moving_source(
-        p,
-        fs,
-        &src_traj,
-        &poses,
-        &HrtfModel::default(),
-        Some(AirProperties::default()),
-    )?;
+    let (binaural_left, binaural_right) =
+        render_binaural_moving_source(p, fs, &src_traj, &poses, &HrtfModel::default(), Some(AirProperties::default()))?;
     let wav_bytes = write_stereo_wav(&binaural_left, &binaural_right, fs.round() as u32);
 
     Ok(TransducerPsychoacoustics {

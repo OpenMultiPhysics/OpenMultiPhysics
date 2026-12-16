@@ -89,11 +89,7 @@ pub enum TableInterp {
 }
 
 impl TableInterp {
-    pub const ALL: [TableInterp; 3] = [
-        TableInterp::Linear,
-        TableInterp::Akima,
-        TableInterp::MonotonicCubic,
-    ];
+    pub const ALL: [TableInterp; 3] = [TableInterp::Linear, TableInterp::Akima, TableInterp::MonotonicCubic];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -176,11 +172,7 @@ impl TableAsset {
         let t = Self {
             name: name.into(),
             description: String::new(),
-            axes: vec![TableAxis {
-                name: axis_name.into(),
-                unit: axis_unit.into(),
-                coords: xs,
-            }],
+            axes: vec![TableAxis { name: axis_name.into(), unit: axis_unit.into(), coords: xs }],
             values,
             value_unit: value_unit.into(),
             interp,
@@ -191,7 +183,6 @@ impl TableAsset {
     }
 
     /// Creates and validates a 2D row-major lookup table (`values[i * ny + j]`).
-    #[allow(clippy::too_many_arguments)]
     pub fn new_2d(
         name: impl Into<String>,
         axis0: TableAxis,
@@ -215,7 +206,6 @@ impl TableAsset {
     }
 
     /// Creates and validates a 3D row-major lookup table (`values[(i * ny + j) * nz + k]`).
-    #[allow(clippy::too_many_arguments)]
     pub fn new_3d(
         name: impl Into<String>,
         axis0: TableAxis,
@@ -247,11 +237,7 @@ impl TableAsset {
     /// Validates dimensionality, strictly ascending axes, finiteness, and value buffer length.
     pub fn validate(&self) -> Result<(), String> {
         if self.axes.is_empty() || self.axes.len() > 3 {
-            return Err(format!(
-                "table '{}': expected 1..=3 axes, got {}",
-                self.name,
-                self.axes.len()
-            ));
+            return Err(format!("table '{}': expected 1..=3 axes, got {}", self.name, self.axes.len()));
         }
         let mut expected_len = 1usize;
         for (ai, ax) in self.axes.iter().enumerate() {
@@ -260,15 +246,15 @@ impl TableAsset {
             }
             for (k, &v) in ax.coords.iter().enumerate() {
                 if !v.is_finite() {
-                    return Err(format!(
-                        "table '{}': axis {ai} ('{}') coord[{k}] is not finite",
-                        self.name, ax.name
-                    ));
+                    return Err(format!("table '{}': axis {ai} ('{}') coord[{k}] is not finite", self.name, ax.name));
                 }
                 if k > 0 && v <= ax.coords[k - 1] {
                     return Err(format!(
                         "table '{}': axis {ai} ('{}') must be strictly ascending ({} <= {} at index {k})",
-                        self.name, ax.name, v, ax.coords[k - 1]
+                        self.name,
+                        ax.name,
+                        v,
+                        ax.coords[k - 1]
                     ));
                 }
             }
@@ -303,11 +289,7 @@ impl TableAsset {
     /// Evaluates a 1D table and its analytical derivative `(f(x), f'(x))`.
     pub fn eval_1d_with_deriv(&self, x: f64) -> Result<(f64, f64), String> {
         if self.axes.len() != 1 {
-            return Err(format!(
-                "table '{}': eval_1d requires a 1D table, got {}D",
-                self.name,
-                self.axes.len()
-            ));
+            return Err(format!("table '{}': eval_1d requires a 1D table, got {}D", self.name, self.axes.len()));
         }
         if !x.is_finite() {
             return Err(format!("table '{}': query x is not finite", self.name));
@@ -327,11 +309,7 @@ impl TableAsset {
     /// Evaluates a 2D table and its analytical gradient `(f(x, y), [∂f/∂x, ∂f/∂y])`.
     pub fn eval_2d_with_grad(&self, x: f64, y: f64) -> Result<(f64, [f64; 2]), String> {
         if self.axes.len() != 2 {
-            return Err(format!(
-                "table '{}': eval_2d requires a 2D table, got {}D",
-                self.name,
-                self.axes.len()
-            ));
+            return Err(format!("table '{}': eval_2d requires a 2D table, got {}D", self.name, self.axes.len()));
         }
         if !x.is_finite() || !y.is_finite() {
             return Err(format!("table '{}': query (x, y) is not finite", self.name));
@@ -353,11 +331,7 @@ impl TableAsset {
     /// Evaluates a 3D table and its analytical gradient `(f(x, y, z), [∂f/∂x, ∂f/∂y, ∂f/∂z])`.
     pub fn eval_3d_with_grad(&self, x: f64, y: f64, z: f64) -> Result<(f64, [f64; 3]), String> {
         if self.axes.len() != 3 {
-            return Err(format!(
-                "table '{}': eval_3d requires a 3D table, got {}D",
-                self.name,
-                self.axes.len()
-            ));
+            return Err(format!("table '{}': eval_3d requires a 3D table, got {}D", self.name, self.axes.len()));
         }
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return Err(format!("table '{}': query (x, y, z) is not finite", self.name));
@@ -414,12 +388,7 @@ impl TableAsset {
         if self.axes.len() != 1 || self.values.len() != self.axes[0].coords.len() {
             return None;
         }
-        let pts = self.axes[0]
-            .coords
-            .iter()
-            .zip(&self.values)
-            .map(|(&x, &y)| [x, y])
-            .collect();
+        let pts = self.axes[0].coords.iter().zip(&self.values).map(|(&x, &y)| [x, y]).collect();
         Some(FnSpec::Table { pts })
     }
 
@@ -437,12 +406,8 @@ impl TableAsset {
         let (headers, rows) = parse_delimited_numeric(text)?;
         let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(rows.len());
         for (ri, row) in rows.iter().enumerate() {
-            let x = *row
-                .get(x_col)
-                .ok_or_else(|| format!("row {ri}: missing x column {x_col}"))?;
-            let y = *row
-                .get(y_col)
-                .ok_or_else(|| format!("row {ri}: missing y column {y_col}"))?;
+            let x = *row.get(x_col).ok_or_else(|| format!("row {ri}: missing x column {x_col}"))?;
+            let y = *row.get(y_col).ok_or_else(|| format!("row {ri}: missing y column {y_col}"))?;
             if !x.is_finite() || !y.is_finite() {
                 return Err(format!("row {ri}: non-finite number"));
             }
@@ -457,14 +422,10 @@ impl TableAsset {
                 return Err(format!("duplicate x coordinate {} in 1D CSV", w[1].0));
             }
         }
-        let (ax_name, ax_unit) = headers
-            .get(x_col)
-            .map(|h| split_header_unit(h))
-            .unwrap_or_else(|| ("x".into(), String::new()));
-        let (_, val_unit) = headers
-            .get(y_col)
-            .map(|h| split_header_unit(h))
-            .unwrap_or_else(|| (String::new(), String::new()));
+        let (ax_name, ax_unit) =
+            headers.get(x_col).map(|h| split_header_unit(h)).unwrap_or_else(|| ("x".into(), String::new()));
+        let (_, val_unit) =
+            headers.get(y_col).map(|h| split_header_unit(h)).unwrap_or_else(|| (String::new(), String::new()));
         let xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
         let ys: Vec<f64> = pairs.iter().map(|p| p.1).collect();
         Self::new_1d(name, ax_name, ax_unit, xs, ys, val_unit, interp, TableExtrap::Clamp)
@@ -475,7 +436,6 @@ impl TableAsset {
     /// * Subsequent rows: axis-0 (row) coordinate followed by row values.
     ///
     /// Rows and columns are automatically sorted in ascending coordinate order.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_csv_2d_grid(
         name: impl Into<String>,
         text: &str,
@@ -486,10 +446,8 @@ impl TableAsset {
         value_unit: impl Into<String>,
         interp: TableInterp,
     ) -> Result<Self, String> {
-        let mut lines = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"));
+        let mut lines =
+            text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"));
         let header_line = lines.next().ok_or("2D CSV grid is empty")?;
         let header_fields = split_csv_fields(header_line);
         if header_fields.len() < 2 {
@@ -499,8 +457,7 @@ impl TableAsset {
             .iter()
             .enumerate()
             .map(|(j, s)| {
-                s.parse::<f64>()
-                    .map_err(|_| format!("2D CSV header column {} ('{s}') is not a number", j + 1))
+                s.parse::<f64>().map_err(|_| format!("2D CSV header column {} ('{s}') is not a number", j + 1))
             })
             .collect::<Result<_, _>>()?;
         let ny = raw_y.len();
@@ -523,9 +480,7 @@ impl TableAsset {
                 .iter()
                 .enumerate()
                 .map(|(j, s)| {
-                    s.parse::<f64>().map_err(|_| {
-                        format!("2D CSV row {} col {}: bad number '{s}'", ri + 1, j + 1)
-                    })
+                    s.parse::<f64>().map_err(|_| format!("2D CSV row {} col {}: bad number '{s}'", ri + 1, j + 1))
                 })
                 .collect::<Result<_, _>>()?;
             raw_rows.push((x, vals));
@@ -548,16 +503,8 @@ impl TableAsset {
         }
         Self::new_2d(
             name,
-            TableAxis {
-                name: axis0_name.into(),
-                unit: axis0_unit.into(),
-                coords: xs,
-            },
-            TableAxis {
-                name: axis1_name.into(),
-                unit: axis1_unit.into(),
-                coords: ys,
-            },
+            TableAxis { name: axis0_name.into(), unit: axis0_unit.into(), coords: xs },
+            TableAxis { name: axis1_name.into(), unit: axis1_unit.into(), coords: ys },
             values,
             value_unit,
             interp,
@@ -583,36 +530,23 @@ impl TableAsset {
         let mut axis_names = Vec::with_capacity(axis_cols.len());
         let mut axis_units = Vec::with_capacity(axis_cols.len());
         for (k, &col) in axis_cols.iter().enumerate() {
-            let (nm, un) = headers
-                .get(col)
-                .map(|h| split_header_unit(h))
-                .unwrap_or_else(|| (format!("x{k}"), String::new()));
+            let (nm, un) =
+                headers.get(col).map(|h| split_header_unit(h)).unwrap_or_else(|| (format!("x{k}"), String::new()));
             axis_names.push(nm);
             axis_units.push(un);
         }
         let v_unit = {
             let u = value_unit.into();
-            if u.is_empty() {
-                headers
-                    .get(val_col)
-                    .map(|h| split_header_unit(h).1)
-                    .unwrap_or_default()
-            } else {
-                u
-            }
+            if u.is_empty() { headers.get(val_col).map(|h| split_header_unit(h).1).unwrap_or_default() } else { u }
         };
         let mut samples = Vec::with_capacity(rows.len());
         for (ri, row) in rows.iter().enumerate() {
             let mut coords = Vec::with_capacity(axis_cols.len());
             for &col in axis_cols {
-                let c = *row
-                    .get(col)
-                    .ok_or_else(|| format!("row {ri}: missing axis column {col}"))?;
+                let c = *row.get(col).ok_or_else(|| format!("row {ri}: missing axis column {col}"))?;
                 coords.push(c);
             }
-            let val = *row
-                .get(val_col)
-                .ok_or_else(|| format!("row {ri}: missing value column {val_col}"))?;
+            let val = *row.get(val_col).ok_or_else(|| format!("row {ri}: missing value column {val_col}"))?;
             samples.push((coords, val));
         }
         let name_refs: Vec<&str> = axis_names.iter().map(String::as_str).collect();
@@ -628,11 +562,7 @@ impl TableAsset {
     pub fn to_csv(&self) -> String {
         let mut out = String::new();
         let fmt_hdr = |n: &str, u: &str| {
-            if u.is_empty() {
-                n.to_string()
-            } else {
-                format!("{n} [{u}]")
-            }
+            if u.is_empty() { n.to_string() } else { format!("{n} [{u}]") }
         };
         match self.axes.len() {
             1 => {
@@ -715,10 +645,7 @@ impl TableAsset {
         }
         for (si, (coords, val)) in samples.iter().enumerate() {
             if coords.len() != ndim {
-                return Err(format!(
-                    "DOE table '{name}': sample {si} has {} coords, expected {ndim}",
-                    coords.len()
-                ));
+                return Err(format!("DOE table '{name}': sample {si} has {} coords, expected {ndim}", coords.len()));
             }
             if !val.is_finite() || coords.iter().any(|c| !c.is_finite()) {
                 return Err(format!("DOE table '{name}': sample {si} contains non-finite values"));
@@ -731,10 +658,7 @@ impl TableAsset {
         for d in 0..ndim {
             let mut vals: Vec<f64> = samples.iter().map(|(c, _)| c[d]).collect();
             vals.sort_by(f64::total_cmp);
-            let span = (vals[vals.len() - 1] - vals[0])
-                .abs()
-                .max(vals[0].abs())
-                .max(1.0);
+            let span = (vals[vals.len() - 1] - vals[0]).abs().max(vals[0].abs()).max(1.0);
             let tol = 1e-9 * span;
             let mut unique: Vec<f64> = Vec::new();
             for v in vals {
@@ -744,11 +668,7 @@ impl TableAsset {
                 }
             }
             tols.push(tol);
-            axes.push(TableAxis {
-                name: axis_names[d].to_string(),
-                unit: axis_units[d].to_string(),
-                coords: unique,
-            });
+            axes.push(TableAxis { name: axis_names[d].to_string(), unit: axis_units[d].to_string(), coords: unique });
         }
 
         let total: usize = axes.iter().map(|a| a.coords.len()).product();
@@ -779,11 +699,7 @@ impl TableAsset {
             ));
         }
 
-        let values: Vec<f64> = sums
-            .into_iter()
-            .zip(counts)
-            .map(|(s, c)| s / c as f64)
-            .collect();
+        let values: Vec<f64> = sums.into_iter().zip(counts).map(|(s, c)| s / c as f64).collect();
 
         let table = Self {
             name,
@@ -954,18 +870,14 @@ fn axis_linear_basis(
         return Err("empty axis".into());
     }
     if n == 1 {
-        if extrap == TableExtrap::Error && (x - coords[0]).abs() > 1e-12 * coords[0].abs().max(1.0)
-        {
+        if extrap == TableExtrap::Error && (x - coords[0]).abs() > 1e-12 * coords[0].abs().max(1.0) {
             return Err(format!("coordinate {x} outside single-point axis [{}]", coords[0]));
         }
         return Ok((0, 0, [1.0, 0.0], [0.0, 0.0]));
     }
     if x < coords[0] {
         return match extrap {
-            TableExtrap::Error => Err(format!(
-                "coordinate {x} below table minimum {}",
-                coords[0]
-            )),
+            TableExtrap::Error => Err(format!("coordinate {x} below table minimum {}", coords[0])),
             TableExtrap::Clamp => Ok((0, 1, [1.0, 0.0], [0.0, 0.0])),
             TableExtrap::Linear => {
                 let h = coords[1] - coords[0];
@@ -976,10 +888,7 @@ fn axis_linear_basis(
     }
     if x > coords[n - 1] {
         return match extrap {
-            TableExtrap::Error => Err(format!(
-                "coordinate {x} above table maximum {}",
-                coords[n - 1]
-            )),
+            TableExtrap::Error => Err(format!("coordinate {x} above table maximum {}", coords[n - 1])),
             TableExtrap::Clamp => Ok((n - 2, n - 1, [0.0, 1.0], [0.0, 0.0])),
             TableExtrap::Linear => {
                 let h = coords[n - 1] - coords[n - 2];
@@ -1006,40 +915,23 @@ fn axis_hermite_basis(
         return Err("empty axis".into());
     }
     if n == 1 {
-        if extrap == TableExtrap::Error && (x - coords[0]).abs() > 1e-12 * coords[0].abs().max(1.0)
-        {
+        if extrap == TableExtrap::Error && (x - coords[0]).abs() > 1e-12 * coords[0].abs().max(1.0) {
             return Err(format!("coordinate {x} outside single-point axis [{}]", coords[0]));
         }
         return Ok((0, 0, [1.0, 0.0, 0.0, 0.0], [0.0; 4]));
     }
     if x < coords[0] {
         return match extrap {
-            TableExtrap::Error => Err(format!(
-                "coordinate {x} below table minimum {}",
-                coords[0]
-            )),
+            TableExtrap::Error => Err(format!("coordinate {x} below table minimum {}", coords[0])),
             TableExtrap::Clamp => Ok((0, 1, [1.0, 0.0, 0.0, 0.0], [0.0; 4])),
-            TableExtrap::Linear => Ok((
-                0,
-                1,
-                [1.0, 0.0, x - coords[0], 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            )),
+            TableExtrap::Linear => Ok((0, 1, [1.0, 0.0, x - coords[0], 0.0], [0.0, 0.0, 1.0, 0.0])),
         };
     }
     if x > coords[n - 1] {
         return match extrap {
-            TableExtrap::Error => Err(format!(
-                "coordinate {x} above table maximum {}",
-                coords[n - 1]
-            )),
+            TableExtrap::Error => Err(format!("coordinate {x} above table maximum {}", coords[n - 1])),
             TableExtrap::Clamp => Ok((n - 2, n - 1, [0.0, 1.0, 0.0, 0.0], [0.0; 4])),
-            TableExtrap::Linear => Ok((
-                n - 2,
-                n - 1,
-                [0.0, 1.0, 0.0, x - coords[n - 1]],
-                [0.0, 0.0, 0.0, 1.0],
-            )),
+            TableExtrap::Linear => Ok((n - 2, n - 1, [0.0, 1.0, 0.0, x - coords[n - 1]], [0.0, 0.0, 0.0, 1.0])),
         };
     }
     let idx = coords.partition_point(|&c| c <= x).clamp(1, n - 1);
@@ -1055,12 +947,7 @@ fn axis_hermite_basis(
     let dh01 = 6.0 * t * om;
     let dh10 = (3.0 * t - 1.0) * (t - 1.0);
     let dh11 = t * (3.0 * t - 2.0);
-    Ok((
-        i,
-        i + 1,
-        [h00, h01, h * h10, h * h11],
-        [dh00 / h, dh01 / h, dh10, dh11],
-    ))
+    Ok((i, i + 1, [h00, h01, h * h10, h * h11], [dh00 / h, dh01 / h, dh10, dh11]))
 }
 
 /// Evaluates a 1D slice with exact analytical derivative.
@@ -1191,7 +1078,6 @@ fn eval_2d_grid(
 }
 
 /// Evaluates a 3D row-major grid with exact analytical gradient `[∂f/∂x, ∂f/∂y, ∂f/∂z]`.
-#[allow(clippy::too_many_arguments)]
 fn eval_3d_grid(
     xs: &[f64],
     ys: &[f64],
@@ -1294,9 +1180,7 @@ fn eval_3d_grid(
         }
         out
     };
-    let avg2 = |a: &[f64], b: &[f64]| -> Vec<f64> {
-        a.iter().zip(b).map(|(&u, &v)| 0.5 * (u + v)).collect()
-    };
+    let avg2 = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(&u, &v)| 0.5 * (u + v)).collect() };
 
     let fx = deriv_x(&f);
     let fy = deriv_y(&f);
@@ -1346,15 +1230,9 @@ fn eval_3d_grid(
 
 fn split_csv_fields(line: &str) -> Vec<&str> {
     let has_delim = line.contains(',') || line.contains(';') || line.contains('\t');
-    let raw: Vec<&str> = if has_delim {
-        line.split([',', ';', '\t']).collect()
-    } else {
-        line.split_whitespace().collect()
-    };
-    raw.into_iter()
-        .map(|s| s.trim().trim_matches('"'))
-        .filter(|s| !s.is_empty())
-        .collect()
+    let raw: Vec<&str> =
+        if has_delim { line.split([',', ';', '\t']).collect() } else { line.split_whitespace().collect() };
+    raw.into_iter().map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect()
 }
 
 fn parse_delimited_numeric(text: &str) -> Result<(Vec<String>, Vec<Vec<f64>>), String> {
@@ -1440,10 +1318,7 @@ impl Default for MaterialState {
 impl MaterialState {
     /// Room-temperature state overridden to temperature `t_k` [K].
     pub fn at_temp_k(t_k: f64) -> Self {
-        Self {
-            t: t_k,
-            ..Self::default()
-        }
+        Self { t: t_k, ..Self::default() }
     }
 
     /// Room-temperature state overridden to temperature `t_c` [°C].
@@ -1485,11 +1360,7 @@ pub enum PropLaw {
         interp: TableInterp,
     },
     /// Reference to a project-level 2D [`TableAsset`] by name, queried at `(var_x, var_y)`.
-    Table2D {
-        table: String,
-        var_x: String,
-        var_y: String,
-    },
+    Table2D { table: String, var_x: String, var_y: String },
     /// Polynomial in temperature: $\sum_{k=0}^{n} c_k (T - T_{\text{ref}})^k$ ($T, T_{\text{ref}}$ in [K]).
     Poly { coeffs: Vec<f64>, t_ref: f64 },
     /// Expression evaluated via [`crate::expr::eval`] with [`MaterialState`] variables bound.
@@ -1525,19 +1396,12 @@ impl PropLaw {
     }
 
     /// Evaluates the property law at `state`, returning a descriptive error on failure.
-    pub fn eval_checked(
-        &self,
-        state: &MaterialState,
-        tables: &[TableAsset],
-    ) -> Result<f64, String> {
+    pub fn eval_checked(&self, state: &MaterialState, tables: &[TableAsset]) -> Result<f64, String> {
         match self {
             PropLaw::Const(v) => Ok(*v),
             PropLaw::Table1D { table, var } => {
-                let tbl = find_table(tables, table)
-                    .ok_or_else(|| format!("table '{table}' not found"))?;
-                let x = state
-                    .get_var(var)
-                    .ok_or_else(|| format!("state variable '{var}' not found"))?;
+                let tbl = find_table(tables, table).ok_or_else(|| format!("table '{table}' not found"))?;
+                let x = state.get_var(var).ok_or_else(|| format!("state variable '{var}' not found"))?;
                 tbl.eval_1d(x)
             }
             PropLaw::Inline1D { pts, interp } => {
@@ -1548,19 +1412,10 @@ impl PropLaw {
                 let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
                 eval_1d_slice(&xs, &ys, state.t, *interp, TableExtrap::Clamp).map(|(v, _)| v)
             }
-            PropLaw::Table2D {
-                table,
-                var_x,
-                var_y,
-            } => {
-                let tbl = find_table(tables, table)
-                    .ok_or_else(|| format!("table '{table}' not found"))?;
-                let x = state
-                    .get_var(var_x)
-                    .ok_or_else(|| format!("state variable '{var_x}' not found"))?;
-                let y = state
-                    .get_var(var_y)
-                    .ok_or_else(|| format!("state variable '{var_y}' not found"))?;
+            PropLaw::Table2D { table, var_x, var_y } => {
+                let tbl = find_table(tables, table).ok_or_else(|| format!("table '{table}' not found"))?;
+                let x = state.get_var(var_x).ok_or_else(|| format!("state variable '{var_x}' not found"))?;
+                let y = state.get_var(var_y).ok_or_else(|| format!("state variable '{var_y}' not found"))?;
                 tbl.eval_2d(x, y)
             }
             PropLaw::Poly { coeffs, t_ref } => {
@@ -1599,10 +1454,7 @@ impl PropLaw {
 /// Finds a [`TableAsset`] by exact or case-insensitive name.
 pub fn find_table<'a>(tables: &'a [TableAsset], name: &str) -> Option<&'a TableAsset> {
     let trimmed = name.trim();
-    tables
-        .iter()
-        .find(|t| t.name == trimmed)
-        .or_else(|| tables.iter().find(|t| t.name.eq_ignore_ascii_case(trimmed)))
+    tables.iter().find(|t| t.name == trimmed).or_else(|| tables.iter().find(|t| t.name.eq_ignore_ascii_case(trimmed)))
 }
 
 // =================================================================================================
@@ -1686,13 +1538,7 @@ pub struct ResolvedOrthotropicMech {
 impl ResolvedOrthotropicMech {
     /// Checks thermodynamic positive-definiteness of the 3D orthotropic compliance tensor.
     pub fn is_positive_definite(&self) -> bool {
-        if self.e1 <= 0.0
-            || self.e2 <= 0.0
-            || self.e3 <= 0.0
-            || self.g12 <= 0.0
-            || self.g23 <= 0.0
-            || self.g13 <= 0.0
-        {
+        if self.e1 <= 0.0 || self.e2 <= 0.0 || self.e3 <= 0.0 || self.g12 <= 0.0 || self.g23 <= 0.0 || self.g13 <= 0.0 {
             return false;
         }
         let nu21 = self.nu12 * self.e2 / self.e1;
@@ -1701,11 +1547,7 @@ impl ResolvedOrthotropicMech {
         let c12 = 1.0 - self.nu12 * nu21;
         let c23 = 1.0 - self.nu23 * nu32;
         let c13 = 1.0 - self.nu13 * nu31;
-        let det = 1.0
-            - self.nu12 * nu21
-            - self.nu23 * nu32
-            - self.nu13 * nu31
-            - 2.0 * nu21 * nu32 * self.nu13;
+        let det = 1.0 - self.nu12 * nu21 - self.nu23 * nu32 - self.nu13 * nu31 - 2.0 * nu21 * nu32 * self.nu13;
         c12 > 0.0 && c23 > 0.0 && c13 > 0.0 && det > 0.0
     }
 }
@@ -1782,17 +1624,7 @@ pub enum ConstitutiveParams {
 impl ConstitutiveParams {
     /// Evaluates Johnson–Cook flow stress [Pa] if this is `JohnsonCook`.
     pub fn eval_johnson_cook(&self, eps_p: f64, eps_dot: f64, t_k: f64) -> Option<f64> {
-        let ConstitutiveParams::JohnsonCook {
-            a,
-            b,
-            n,
-            c,
-            m,
-            t_ref,
-            t_melt,
-            eps0_dot,
-        } = *self
-        else {
+        let ConstitutiveParams::JohnsonCook { a, b, n, c, m, t_ref, t_melt, eps0_dot } = *self else {
             return None;
         };
         let ep = eps_p.max(0.0);
@@ -1808,25 +1640,12 @@ impl ConstitutiveParams {
     /// Evaluates Clausius–Clapeyron shifted Nitinol transformation stresses
     /// `(sigma_ms, sigma_mf, sigma_as, sigma_af)` [Pa] at temperature `t_k` [K].
     pub fn eval_nitinol_thresholds(&self, t_k: f64) -> Option<[f64; 4]> {
-        let ConstitutiveParams::NitinolSuperelastic {
-            sigma_ms,
-            sigma_mf,
-            sigma_as,
-            sigma_af,
-            c_m,
-            t0,
-            ..
-        } = *self
+        let ConstitutiveParams::NitinolSuperelastic { sigma_ms, sigma_mf, sigma_as, sigma_af, c_m, t0, .. } = *self
         else {
             return None;
         };
         let d = c_m * (t_k - t0);
-        Some([
-            (sigma_ms + d).max(0.0),
-            (sigma_mf + d).max(0.0),
-            (sigma_as + d).max(0.0),
-            (sigma_af + d).max(0.0),
-        ])
+        Some([(sigma_ms + d).max(0.0), (sigma_mf + d).max(0.0), (sigma_as + d).max(0.0), (sigma_af + d).max(0.0)])
     }
 
     /// Small-strain shear modulus $\mu_0$ [Pa] for hyperelastic variants.
@@ -1834,9 +1653,7 @@ impl ConstitutiveParams {
         match *self {
             ConstitutiveParams::MooneyRivlin { c10, c01, .. } => Some(2.0 * (c10 + c01)),
             ConstitutiveParams::NeoHookean { mu, .. } => Some(mu),
-            ConstitutiveParams::Ogden { mu, alpha, .. } => {
-                Some(0.5 * (0..3).map(|i| mu[i] * alpha[i]).sum::<f64>())
-            }
+            ConstitutiveParams::Ogden { mu, alpha, .. } => Some(0.5 * (0..3).map(|i| mu[i] * alpha[i]).sum::<f64>()),
             _ => None,
         }
     }
@@ -1852,13 +1669,10 @@ impl ConstitutiveParams {
             ConstitutiveParams::Ogden { mu, alpha, k_bulk } => {
                 Some(([[mu[0], alpha[0]], [mu[1], alpha[1]], [mu[2], alpha[2]]], k_bulk))
             }
-            ConstitutiveParams::MooneyRivlin { c10, c01, d1 } => Some((
-                [[2.0 * c10, 2.0], [-2.0 * c01, -2.0], [0.0, 1.0]],
-                if d1 > 0.0 { 2.0 / d1 } else { f64::NAN },
-            )),
-            ConstitutiveParams::NeoHookean { mu, k_bulk } => {
-                Some(([[mu, 2.0], [0.0, 1.0], [0.0, 1.0]], k_bulk))
+            ConstitutiveParams::MooneyRivlin { c10, c01, d1 } => {
+                Some(([[2.0 * c10, 2.0], [-2.0 * c01, -2.0], [0.0, 1.0]], if d1 > 0.0 { 2.0 / d1 } else { f64::NAN }))
             }
+            ConstitutiveParams::NeoHookean { mu, k_bulk } => Some(([[mu, 2.0], [0.0, 1.0], [0.0, 1.0]], k_bulk)),
             _ => None,
         }
     }
@@ -1871,9 +1685,7 @@ impl ConstitutiveParams {
                 Some((c10, c01, if d1 > 0.0 { 2.0 / d1 } else { f64::NAN }))
             }
             ConstitutiveParams::NeoHookean { mu, k_bulk } => Some((0.5 * mu, 0.0, k_bulk)),
-            ConstitutiveParams::Ogden { k_bulk, .. } => {
-                self.initial_shear_modulus().map(|g| (0.5 * g, 0.0, k_bulk))
-            }
+            ConstitutiveParams::Ogden { k_bulk, .. } => self.initial_shear_modulus().map(|g| (0.5 * g, 0.0, k_bulk)),
             _ => None,
         }
     }
@@ -1911,7 +1723,8 @@ impl ConstitutiveParams {
             let a: Vec<f64> = e.iter().zip(&w).map(|(x, wi)| x * wi).collect();
             let b: Vec<f64> = e.iter().zip(&w).map(|(x, wi)| (1.0 - (-delta * x).exp()) * wi).collect();
             let dot = |u: &[f64], v: &[f64]| u.iter().zip(v).map(|(x, y)| x * y).sum::<f64>();
-            let (aa, ab, bb, ad, bd, dd) = (dot(&a, &a), dot(&a, &b), dot(&b, &b), dot(&a, &d), dot(&b, &d), dot(&d, &d));
+            let (aa, ab, bb, ad, bd, dd) =
+                (dot(&a, &a), dot(&a, &b), dot(&b, &b), dot(&a, &d), dot(&b, &d), dot(&d, &d));
             // residual |h a + q b - d|^2 from the normal-equation sums
             let res = |h: f64, q: f64| dd - 2.0 * (h * ad + q * bd) + h * h * aa + 2.0 * h * q * ab + q * q * bb;
             let mut best = (res(0.0, 0.0), 0.0, 0.0);
@@ -2227,7 +2040,10 @@ pub struct TextureMaps {
 impl TextureMaps {
     /// True when no map is set.
     pub fn is_empty(&self) -> bool {
-        self.base_color.is_none() && self.normal.is_none() && self.roughness_metallic.is_none() && self.opacity.is_none()
+        self.base_color.is_none()
+            && self.normal.is_none()
+            && self.roughness_metallic.is_none()
+            && self.opacity.is_none()
     }
 }
 
@@ -2325,13 +2141,7 @@ pub fn default_appearance_for(id: &str, category: MaterialCategory) -> MaterialA
     let k = id.trim().to_ascii_lowercase();
     let mk = |r: u8, g: u8, b: u8, metallic: f32, roughness: f32, opacity: f32| {
         let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-        MaterialAppearance {
-            color: [r, g, b, a],
-            metallic,
-            roughness,
-            opacity,
-            ..Default::default()
-        }
+        MaterialAppearance { color: [r, g, b, a], metallic, roughness, opacity, ..Default::default() }
     };
     // a clear dielectric: refracts (transmission 1) with the index of refraction `ior`
     let clear = |mut a: MaterialAppearance, ior: f32| {
@@ -2386,7 +2196,12 @@ pub fn default_appearance_for(id: &str, category: MaterialCategory) -> MaterialA
     if k.contains("tim_") || k.contains("thermal_pad") {
         return mk(124, 156, 188, 0.0, 0.72, 1.0);
     }
-    if k.contains("rubber") || k.contains("elastomer") || k.contains("silicone") || k.contains("epdm") || k.contains("viton") {
+    if k.contains("rubber")
+        || k.contains("elastomer")
+        || k.contains("silicone")
+        || k.contains("epdm")
+        || k.contains("viton")
+    {
         return mk(54, 58, 64, 0.0, 0.82, 1.0);
     }
     // clear plastics (indices at 589 nm: PMMA 1.49, polycarbonate 1.585)
@@ -2535,21 +2350,14 @@ impl MaterialDef {
     /// Returns the explicit appearance override if set, otherwise the default appearance
     /// derived from this material's ID and category.
     pub fn effective_appearance(&self) -> MaterialAppearance {
-        self.appearance
-            .clone()
-            .unwrap_or_else(|| default_appearance_for(&self.id, self.category))
+        self.appearance.clone().unwrap_or_else(|| default_appearance_for(&self.id, self.category))
     }
 
     /// Evaluates the optical refractive index $n(\lambda, T)$ at `wavelength_nm` [nm] and `t_k` [K].
     ///
     /// Uses the 3-term Sellmeier dispersion equation when `sellmeier` is populated, falling back to
     /// `n_refractive`, and applies `dn_dt * (t_k - 293.15)` when present.
-    pub fn eval_refractive_index(
-        &self,
-        wavelength_nm: f64,
-        t_k: f64,
-        tables: &[TableAsset],
-    ) -> Option<f64> {
+    pub fn eval_refractive_index(&self, wavelength_nm: f64, t_k: f64, tables: &[TableAsset]) -> Option<f64> {
         if !wavelength_nm.is_finite() || wavelength_nm <= 0.0 || !t_k.is_finite() {
             return None;
         }
@@ -2570,21 +2378,13 @@ impl MaterialDef {
             return Some(n2.sqrt() + self.dn_dt.unwrap_or(0.0) * dt);
         }
         if let Some(law) = &self.n_refractive {
-            let st = MaterialState {
-                t: t_k,
-                wavelength_nm,
-                ..MaterialState::default()
-            };
+            let st = MaterialState { t: t_k, wavelength_nm, ..MaterialState::default() };
             let base = law.eval(&st, tables);
             if !base.is_finite() {
                 return None;
             }
             // Apply linear dn/dT only when base law is constant (avoid double-counting T-tables)
-            let shift = if matches!(law, PropLaw::Const(_)) {
-                self.dn_dt.unwrap_or(0.0) * dt
-            } else {
-                0.0
-            };
+            let shift = if matches!(law, PropLaw::Const(_)) { self.dn_dt.unwrap_or(0.0) * dt } else { 0.0 };
             return Some(base + shift);
         }
         None
@@ -2687,16 +2487,9 @@ impl MaterialDef {
         let rho = self.rho.eval(state, tables);
         let youngs = self.youngs.eval(state, tables);
         let poisson = self.poisson.eval(state, tables);
-        let shear_modulus = if (1.0 + poisson).abs() > 1e-12 {
-            youngs / (2.0 * (1.0 + poisson))
-        } else {
-            f64::NAN
-        };
-        let bulk_modulus = if (1.0 - 2.0 * poisson).abs() > 1e-12 {
-            youngs / (3.0 * (1.0 - 2.0 * poisson))
-        } else {
-            f64::INFINITY
-        };
+        let shear_modulus = if (1.0 + poisson).abs() > 1e-12 { youngs / (2.0 * (1.0 + poisson)) } else { f64::NAN };
+        let bulk_modulus =
+            if (1.0 - 2.0 * poisson).abs() > 1e-12 { youngs / (3.0 * (1.0 - 2.0 * poisson)) } else { f64::INFINITY };
         let yield_stress = self.yield_stress.as_ref().map(|l| l.eval(state, tables));
         let hardening_modulus = self.hardening_modulus.as_ref().map(|l| l.eval(state, tables));
         let orthotropic = self.orthotropic.as_ref().map(|o| ResolvedOrthotropicMech {
@@ -2711,13 +2504,10 @@ impl MaterialDef {
             nu13: o.nu13.eval(state, tables),
         });
         let k_th = self.eval_k_eff(state, tables);
-        let k_th_ortho = self.k_th_ortho.as_ref().map(|arr| {
-            [
-                arr[0].eval(state, tables),
-                arr[1].eval(state, tables),
-                arr[2].eval(state, tables),
-            ]
-        });
+        let k_th_ortho = self
+            .k_th_ortho
+            .as_ref()
+            .map(|arr| [arr[0].eval(state, tables), arr[1].eval(state, tables), arr[2].eval(state, tables)]);
         let cp = self.eval_cp_eff(state, tables);
         let alpha_cte = self.alpha_cte.eval(state, tables);
         let emissivity = self.emissivity.eval(state, tables);
@@ -2769,12 +2559,7 @@ impl MaterialDef {
     }
 
     /// Evaluates a single named property at `state` (backing `mat("name", "prop", T)` in expressions).
-    pub fn eval_prop(
-        &self,
-        prop: &str,
-        state: &MaterialState,
-        tables: &[TableAsset],
-    ) -> Result<f64, String> {
+    pub fn eval_prop(&self, prop: &str, state: &MaterialState, tables: &[TableAsset]) -> Result<f64, String> {
         let p = self.resolve(state, tables);
         let key = prop.trim().to_ascii_lowercase();
         let val = match key.as_str() {
@@ -2783,12 +2568,12 @@ impl MaterialDef {
             "nu" | "poisson" | "poisson_ratio" => p.poisson,
             "g" | "shear_modulus" => p.shear_modulus,
             "k_bulk" | "bulk_modulus" => p.bulk_modulus,
-            "yield" | "yield_stress" | "sigma_y" => p
-                .yield_stress
-                .ok_or_else(|| format!("material '{}' has no yield_stress", self.id))?,
-            "hardening" | "hardening_modulus" => p
-                .hardening_modulus
-                .ok_or_else(|| format!("material '{}' has no hardening_modulus", self.id))?,
+            "yield" | "yield_stress" | "sigma_y" => {
+                p.yield_stress.ok_or_else(|| format!("material '{}' has no yield_stress", self.id))?
+            }
+            "hardening" | "hardening_modulus" => {
+                p.hardening_modulus.ok_or_else(|| format!("material '{}' has no hardening_modulus", self.id))?
+            }
             "k" | "k_th" | "thermal_conductivity" => p.k_th,
             "kx" | "k1" | "k_xy" => p.k_th_ortho.map(|k| k[0]).unwrap_or(p.k_th),
             "ky" | "k2" => p.k_th_ortho.map(|k| k[1]).unwrap_or(p.k_th),
@@ -2809,12 +2594,12 @@ impl MaterialDef {
             "tan_delta" | "df" | "loss_tangent" => p.tan_delta,
             "mu_r" | "permeability_rel" => p.mu_r,
             "b" | "bh" => self.eval_bh(state.h_field, state.t, tables),
-            "br" | "br_remanence" | "remanence" => p
-                .br_remanence
-                .ok_or_else(|| format!("material '{}' has no remanence Br", self.id))?,
-            "n" | "n_refractive" | "refractive_index" => p
-                .n_refractive
-                .ok_or_else(|| format!("material '{}' has no optical refractive index", self.id))?,
+            "br" | "br_remanence" | "remanence" => {
+                p.br_remanence.ok_or_else(|| format!("material '{}' has no remanence Br", self.id))?
+            }
+            "n" | "n_refractive" | "refractive_index" => {
+                p.n_refractive.ok_or_else(|| format!("material '{}' has no optical refractive index", self.id))?
+            }
             "e1" | "ex" => p.orthotropic.map(|o| o.e1).unwrap_or(p.youngs),
             "e2" | "ey" => p.orthotropic.map(|o| o.e2).unwrap_or(p.youngs),
             "e3" | "ez" => p.orthotropic.map(|o| o.e3).unwrap_or(p.youngs),
@@ -2823,17 +2608,11 @@ impl MaterialDef {
             "g13" | "gxz" => p.orthotropic.map(|o| o.g13).unwrap_or(p.shear_modulus),
             "nu12" | "nuxy" => p.orthotropic.map(|o| o.nu12).unwrap_or(p.poisson),
             _ => {
-                return Err(format!(
-                    "unknown material property '{prop}' on material '{}'",
-                    self.id
-                ));
+                return Err(format!("unknown material property '{prop}' on material '{}'", self.id));
             }
         };
         if !val.is_finite() {
-            return Err(format!(
-                "property '{prop}' on material '{}' evaluated to non-finite value",
-                self.id
-            ));
+            return Err(format!("property '{prop}' on material '{}' evaluated to non-finite value", self.id));
         }
         Ok(val)
     }
@@ -2842,15 +2621,13 @@ impl MaterialDef {
     pub fn prop_unit(prop: &str) -> &'static str {
         match prop.trim().to_ascii_lowercase().as_str() {
             "rho" | "density" => "kg/m³",
-            "e" | "youngs" | "youngs_modulus" | "young" | "g" | "shear_modulus" | "k_bulk"
-            | "bulk_modulus" | "yield" | "yield_stress" | "sigma_y" | "hardening"
-            | "hardening_modulus" | "e1" | "ex" | "e2" | "ey" | "e3" | "ez" | "g12" | "gxy"
-            | "g23" | "gyz" | "g13" | "gxz" => "Pa",
-            "nu" | "poisson" | "poisson_ratio" | "nu12" | "nuxy" | "emissivity" | "eps_th"
-            | "eps_r" | "permittivity_rel" | "dk" | "tan_delta" | "df" | "loss_tangent"
-            | "mu_r" | "permeability_rel" | "n" | "n_refractive" | "refractive_index" => "-",
-            "k" | "k_th" | "thermal_conductivity" | "kx" | "k1" | "k_xy" | "ky" | "k2" | "kz"
-            | "k3" => "W/(m·K)",
+            "e" | "youngs" | "youngs_modulus" | "young" | "g" | "shear_modulus" | "k_bulk" | "bulk_modulus"
+            | "yield" | "yield_stress" | "sigma_y" | "hardening" | "hardening_modulus" | "e1" | "ex" | "e2" | "ey"
+            | "e3" | "ez" | "g12" | "gxy" | "g23" | "gyz" | "g13" | "gxz" => "Pa",
+            "nu" | "poisson" | "poisson_ratio" | "nu12" | "nuxy" | "emissivity" | "eps_th" | "eps_r"
+            | "permittivity_rel" | "dk" | "tan_delta" | "df" | "loss_tangent" | "mu_r" | "permeability_rel" | "n"
+            | "n_refractive" | "refractive_index" => "-",
+            "k" | "k_th" | "thermal_conductivity" | "kx" | "k1" | "k_xy" | "ky" | "k2" | "kz" | "k3" => "W/(m·K)",
             "cp" | "specific_heat" => "J/(kg·K)",
             "alpha" | "alpha_cte" | "cte" => "1/K",
             "sigma" | "sigma_el" | "conductivity" => "S/m",
@@ -2909,7 +2686,9 @@ fn apply_solid_constitutive(
     } else if physics.starts_with("Hyperelastic Mooney-Rivlin") {
         let (c10, c01, k) = match cp.and_then(|c| c.mooney_rivlin_terms()) {
             Some(t) => t,
-            None if p.shear_modulus.is_finite() && p.shear_modulus > 0.0 => (0.5 * p.shear_modulus, 0.0, k_iso.unwrap_or(f64::NAN)),
+            None if p.shear_modulus.is_finite() && p.shear_modulus > 0.0 => {
+                (0.5 * p.shear_modulus, 0.0, k_iso.unwrap_or(f64::NAN))
+            }
             None => return,
         };
         set("c10", c10);
@@ -2918,7 +2697,9 @@ fn apply_solid_constitutive(
     } else if physics.starts_with("Hyperelastic Ogden") {
         let (terms, k) = match cp.and_then(|c| c.ogden_terms()) {
             Some(t) => t,
-            None if p.shear_modulus.is_finite() && p.shear_modulus > 0.0 => ([[p.shear_modulus, 2.0], [0.0, 1.0], [0.0, 1.0]], k_iso.unwrap_or(f64::NAN)),
+            None if p.shear_modulus.is_finite() && p.shear_modulus > 0.0 => {
+                ([[p.shear_modulus, 2.0], [0.0, 1.0], [0.0, 1.0]], k_iso.unwrap_or(f64::NAN))
+            }
             None => return,
         };
         for (i, t) in terms.iter().enumerate() {
@@ -3029,10 +2810,7 @@ pub fn apply_material_to_component_params(
                 && pts.len() >= 2
             {
                 params.insert("material".into(), Value::Choice("Custom".into()));
-                params.insert(
-                    "bh_curve".into(),
-                    Value::Func(FnSpec::Table { pts: pts.clone() }),
-                );
+                params.insert("bh_curve".into(), Value::Func(FnSpec::Table { pts: pts.clone() }));
             }
             if let Some([ks, alpha, beta]) = mat.steinmetz {
                 set_num(params, "ks", ks);
@@ -3069,16 +2847,23 @@ pub const LAYUP_STRIDE: usize = 15;
 /// only the stiffness is meaningful).
 pub fn ply_material_by_name(name: &str) -> Result<crate::comp::PlyMaterial, String> {
     use crate::comp::{PlasticityKind, PlyMaterial};
-    let key: String = name.trim().to_lowercase().chars().map(|c| if matches!(c, '-' | '/' | ' ') { '_' } else { c }).collect();
+    let key: String =
+        name.trim().to_lowercase().chars().map(|c| if matches!(c, '-' | '/' | ' ') { '_' } else { c }).collect();
     match key.as_str() {
         "carbon_epoxy" | "as4_3501_6" | "carbon" => Ok(PlyMaterial::carbon_epoxy_as4_3501_6()),
         "e_glass_epoxy" | "glass_epoxy" | "glass" => Ok(PlyMaterial::e_glass_epoxy()),
         "nafems_r0031" | "nafems" => Ok(PlyMaterial::nafems_r0031()),
         _ => {
             let Some(rest) = key.strip_prefix("custom:") else {
-                return Err(format!("unknown ply material '{name}' (carbon_epoxy, e_glass_epoxy, nafems_r0031 or custom:E1:E2:G12:nu12:rho)"));
+                return Err(format!(
+                    "unknown ply material '{name}' (carbon_epoxy, e_glass_epoxy, nafems_r0031 or custom:E1:E2:G12:nu12:rho)"
+                ));
             };
-            let v: Vec<f64> = rest.split(':').map(|t| t.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("ply material '{name}': E1:E2:G12:nu12:rho must be numbers"))?;
+            let v: Vec<f64> = rest
+                .split(':')
+                .map(|t| t.trim().parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("ply material '{name}': E1:E2:G12:nu12:rho must be numbers"))?;
             let [e1, e2, g12, nu12, rho] = v[..] else {
                 return Err(format!("ply material '{name}': custom needs E1:E2:G12:nu12:rho (Pa, Pa, Pa, -, kg/m3)"));
             };
@@ -3142,9 +2927,12 @@ pub fn parse_layup(text: &str) -> Result<Vec<crate::comp::PlyLayer>, String> {
         _ => None,
     };
     let mut out = vec![];
-    for (k, row) in text.split(['\n', ';']).map(str::trim).filter(|r| !r.is_empty() && !r.starts_with('#')).enumerate() {
+    for (k, row) in text.split(['\n', ';']).map(str::trim).filter(|r| !r.is_empty() && !r.starts_with('#')).enumerate()
+    {
         let tok: Vec<&str> = row.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
-        let num = |t: &str, what: &str| t.parse::<f64>().map_err(|_| format!("layup row {} '{row}': {what} '{t}' is not a number", k + 1));
+        let num = |t: &str, what: &str| {
+            t.parse::<f64>().map_err(|_| format!("layup row {} '{row}': {what} '{t}' is not a number", k + 1))
+        };
         if row.starts_with('[') {
             // "[0/90]s material thickness [unit]"
             if tok.len() < 3 {
@@ -3170,7 +2958,8 @@ pub fn parse_layup(text: &str) -> Result<Vec<crate::comp::PlyLayer>, String> {
             t *= f;
             ai = 3;
         }
-        let angle = num(tok.get(ai).ok_or_else(|| format!("layup row {} '{row}': missing the ply angle", k + 1))?, "angle")?;
+        let angle =
+            num(tok.get(ai).ok_or_else(|| format!("layup row {} '{row}': missing the ply angle", k + 1))?, "angle")?;
         if !(t > 0.0 && t.is_finite()) {
             return Err(format!("layup row {} '{row}': the ply thickness must be positive", k + 1));
         }
@@ -3192,20 +2981,33 @@ pub fn layup_ply_table(plies: &[crate::comp::PlyLayer], damping: f64) -> Vec<f64
     let mut v = Vec::with_capacity(plies.len() * LAYUP_STRIDE);
     for l in plies {
         let m = &l.material;
-        v.extend_from_slice(&[l.thickness, 1.0, m.e1, m.nu12, m.e1, m.e2, m.nu12, m.g12, m.g13, m.g23, m.rho, damping, l.angle_deg, m.yield_stress.unwrap_or(0.0), m.hardening_modulus.unwrap_or(0.0)]);
+        v.extend_from_slice(&[
+            l.thickness,
+            1.0,
+            m.e1,
+            m.nu12,
+            m.e1,
+            m.e2,
+            m.nu12,
+            m.g12,
+            m.g13,
+            m.g23,
+            m.rho,
+            damping,
+            l.angle_deg,
+            m.yield_stress.unwrap_or(0.0),
+            m.hardening_modulus.unwrap_or(0.0),
+        ]);
     }
     v
 }
 
 // =================================================================================================
-// 4. Curated Engineering Material Preset Library (30 Materials)
+// 4. Curated Engineering Material Preset Library (54 Materials)
 // =================================================================================================
 
 fn pchip_t(pts: &[[f64; 2]]) -> PropLaw {
-    PropLaw::Inline1D {
-        pts: pts.to_vec(),
-        interp: TableInterp::MonotonicCubic,
-    }
+    PropLaw::Inline1D { pts: pts.to_vec(), interp: TableInterp::MonotonicCubic }
 }
 
 /// Retention factor of the Young's modulus of structural steel at temperature `theta` [°C]
@@ -3213,7 +3015,9 @@ fn pchip_t(pts: &[[f64; 2]]) -> PropLaw {
 /// *Structural Fire Protection*, ASCE Manual of Practice No. 78: valid for 20-1000 °C,
 /// `E/E20 = 1 + θ / (2000 ln(θ/1100))` up to 600 °C and `690 (1 - θ/1000) / (θ - 53.5)` above.
 fn steel_e_retention(theta: f64) -> f64 {
-    let raw = |t: f64| if t <= 600.0 { 1.0 + t / (2000.0 * (t / 1100.0).ln()) } else { 690.0 * (1.0 - t / 1000.0) / (t - 53.5) };
+    let raw = |t: f64| {
+        if t <= 600.0 { 1.0 + t / (2000.0 * (t / 1100.0).ln()) } else { 690.0 * (1.0 - t / 1000.0) / (t - 53.5) }
+    };
     raw(theta) / raw(20.0)
 }
 
@@ -3221,7 +3025,9 @@ fn steel_e_retention(theta: f64) -> f64 {
 /// relative to 20 °C, from the closed-form fit of Lie (1992), ASCE Manual of Practice No. 78:
 /// `σy/σy20 = 1 + θ / (900 ln(θ/1750))` up to 600 °C and `340 (1 - θ/1000) / (θ - 240)` above.
 fn steel_fy_retention(theta: f64) -> f64 {
-    let raw = |t: f64| if t <= 600.0 { 1.0 + t / (900.0 * (t / 1750.0).ln()) } else { 340.0 * (1.0 - t / 1000.0) / (t - 240.0) };
+    let raw = |t: f64| {
+        if t <= 600.0 { 1.0 + t / (900.0 * (t / 1750.0).ln()) } else { 340.0 * (1.0 - t / 1000.0) / (t - 240.0) }
+    };
     raw(theta) / raw(20.0)
 }
 
@@ -3237,36 +3043,22 @@ fn steel_retention_table(v20: f64, ratio: fn(f64) -> f64) -> PropLaw {
     pchip_t(&pts)
 }
 
-fn c(v: f64) -> PropLaw {
-    PropLaw::Const(v)
-}
-
 fn normalize_mat_key(s: &str) -> String {
-    s.chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect()
+    s.chars().filter(|ch| ch.is_ascii_alphanumeric()).map(|ch| ch.to_ascii_lowercase()).collect()
 }
 
 /// Finds a material in `project_materials` first, then falls back to [`find_builtin_material`].
-pub fn find_material(
-    project_materials: &[MaterialDef],
-    id_or_name: &str,
-) -> Option<MaterialDef> {
+pub fn find_material(project_materials: &[MaterialDef], id_or_name: &str) -> Option<MaterialDef> {
     let q = id_or_name.trim();
     if q.is_empty() {
         return None;
     }
-    if let Some(m) = project_materials
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q))
-    {
+    if let Some(m) = project_materials.iter().find(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q)) {
         return Some(m.clone());
     }
     let norm = normalize_mat_key(q);
-    if let Some(m) = project_materials
-        .iter()
-        .find(|m| normalize_mat_key(&m.id) == norm || normalize_mat_key(&m.name) == norm)
+    if let Some(m) =
+        project_materials.iter().find(|m| normalize_mat_key(&m.id) == norm || normalize_mat_key(&m.name) == norm)
     {
         return Some(m.clone());
     }
@@ -3339,10 +3131,7 @@ impl LibraryMaterials {
 
     /// The package (`name@version`) of the material with this id, `None` for a preset or an unknown id.
     pub fn package_of(&self, id: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|e| e.material.id.eq_ignore_ascii_case(id))
-            .and_then(|e| e.package.as_deref())
+        self.entries.iter().find(|e| e.material.id.eq_ignore_ascii_case(id)).and_then(|e| e.package.as_deref())
     }
 
     /// All tables of the package materials (a table name is listed once, the first one wins).
@@ -3357,10 +3146,36 @@ impl LibraryMaterials {
     }
 }
 
-/// The built-in presets, built once.
+/// Embedded JSON catalog of the 54 curated built-in engineering materials.
+const BUILTIN_MATERIALS_JSON: &str = include_str!("materials_data/builtin_materials.json");
+
+/// The built-in presets, deserialized once from [`BUILTIN_MATERIALS_JSON`].
 fn builtin_presets() -> &'static [MaterialDef] {
     static PRESETS: OnceLock<Vec<MaterialDef>> = OnceLock::new();
-    PRESETS.get_or_init(builtin_materials)
+    PRESETS.get_or_init(|| {
+        let mut mats: Vec<MaterialDef> = serde_json::from_str(BUILTIN_MATERIALS_JSON)
+            .expect("embedded materials_data/builtin_materials.json must parse as Vec<MaterialDef>");
+        // Populate analytically derived curves so they stay bit-for-bit synchronized with their
+        // closed-form equations and magnetic-library presets across platforms.
+        for m in &mut mats {
+            match m.id.as_str() {
+                "steel_s355" => {
+                    m.youngs = steel_retention_table(210e9, steel_e_retention);
+                    m.yield_stress = Some(steel_retention_table(355e6, steel_fy_retention));
+                }
+                "m19_silicon_steel" => {
+                    m.bh_inline = Some(
+                        crate::mag::materials::BhCurve::preset("Non-oriented electrical steel (M19-class)").points(),
+                    );
+                }
+                "ferrite_n87" => {
+                    m.bh_inline = Some(crate::mag::materials::BhCurve::preset("MnZn power ferrite").points());
+                }
+                _ => {}
+            }
+        }
+        mats
+    })
 }
 
 /// Prints a library clash to stderr once per process.
@@ -3382,11 +3197,8 @@ fn build_library() -> LibraryMaterials {
     // oldest install first: a later package replaces an earlier one with the same id, a preset is never replaced
     for (tag, lib) in crate::pkg::installed_material_packages() {
         for m in lib.materials {
-            let tables: Vec<TableAsset> = m
-                .referenced_tables()
-                .iter()
-                .filter_map(|n| find_table(&lib.tables, n).cloned())
-                .collect();
+            let tables: Vec<TableAsset> =
+                m.referenced_tables().iter().filter_map(|n| find_table(&lib.tables, n).cloned()).collect();
             let entry = LibraryEntry { material: m, package: Some(tag.clone()), tables };
             match entries.iter().position(|e| e.material.id.eq_ignore_ascii_case(&entry.material.id)) {
                 Some(i) if i < n_presets => report_library_clash(format!(
@@ -3465,7 +3277,11 @@ pub fn adopt_library_material(materials: &mut Vec<MaterialDef>, tables: &mut Vec
 /// For a material picked by `id_or_name` in a browsing list: when it comes from an installed package and the
 /// project does not have it, adds it with its tables ([`adopt_library_material`]). Built-in presets are resolved
 /// from the library by id and are not copied. Returns true when the project changed.
-pub fn adopt_package_material(materials: &mut Vec<MaterialDef>, tables: &mut Vec<TableAsset>, id_or_name: &str) -> bool {
+pub fn adopt_package_material(
+    materials: &mut Vec<MaterialDef>,
+    tables: &mut Vec<TableAsset>,
+    id_or_name: &str,
+) -> bool {
     let lib = library_materials();
     match lib.find(id_or_name) {
         Some(e) if e.package.is_some() => adopt_library_material(materials, tables, &e.material),
@@ -3473,2368 +3289,53 @@ pub fn adopt_package_material(materials: &mut Vec<MaterialDef>, tables: &mut Vec
     }
 }
 
-/// Curated library of 30 engineering materials with temperature- and physics-accurate
+/// Curated library of 54 engineering materials with temperature- and physics-accurate
 /// multiphysics properties across structural alloys, polymers, PCB/packaging, optical glasses,
-/// coolants, phase-change materials, magnetics, semiconductors, and composites.
+/// coolants, phase-change materials, magnetics, semiconductors, composites, glazing, and
+/// industrial-kit / emissive beacon presets.
+///
+/// The literal material definitions live in `materials_data/builtin_materials.json` (embedded via
+/// `include_str!` and deserialized once in [`builtin_presets`]). Analytically derived curves
+/// (`steel_s355` Lie 1992 retention tables; `m19_silicon_steel` and `ferrite_n87` B-H curves from
+/// `crate::mag::materials::BhCurve::preset`) are populated on first access so they remain
+/// synchronized with their closed-form equations.
+///
+/// # Open-Literature & Clean-Room Data Sources
+///
+/// * **Structural steel (`steel_s355`)**: temperature retention of Young's modulus and yield
+///   strength from Lie (1992), *Structural Fire Protection*, ASCE Manual of Practice No. 78.
+/// * **Ni-Cr-Fe superalloy (`inconel_718`)**: rounded, class-typical properties of
+///   precipitation-hardened 718-type superalloys (aged condition; handbook-level values for the
+///   alloy class, to be replaced by certified or measured data for design work).
+/// * **Microwave laminate (`rogers_ro4350b`)**: generic rounded class values for a woven-glass
+///   hydrocarbon/ceramic-filled microwave laminate (`eps_r ~ 3.5`, `tan(delta) ~ 0.004` at
+///   10 GHz; Pozar, *Microwave Engineering*, 4th ed., ch. 3; Coombs, *Printed Circuits Handbook*,
+///   6th ed.).
+/// * **Borosilicate crown glass (`nbk7`)**: Sellmeier coefficients of BK7-type borosilicate crown
+///   glass from the open refractive-index database refractiveindex.info (CC0, Polyanskiy);
+///   handbook-level bulk properties (Hecht, *Optics*, 5th ed.; Bass, *Handbook of Optics*).
+/// * **Paraffin-wax PCM (`paraffin_rt42`)**: generic rounded class values (`T_m ~ 42 °C`,
+///   `L_f ~ 165 kJ/kg`, `c_p ~ 2 kJ/(kg K)`, `k ~ 0.2 W/(m K)`, `rho_s ~ 880` / `rho_l ~ 765 kg/m³`;
+///   Zalba et al., *Appl. Therm. Eng.* 23, 251, 2003; Sharma et al., *Renew. Sustain. Energy Rev.*
+///   13, 318, 2009; Yaws, *Handbook of Thermodynamic Diagrams*).
+/// * **Non-oriented electrical steel (`m19_silicon_steel`)**: class-typical 0.35 mm (29-gauge,
+///   M19-class) 3% Si-Fe lamination; B-H from the analytic class curve of `mag::materials`
+///   (starting at the typical maximum permeability ~6000 without the low-field rise of real steel,
+///   with low-field `mu_r = 4000`), Curie point of 3% Si-Fe (Bozorth, *Ferromagnetism*, 1951;
+///   Coey, *Magnetism and Magnetic Materials*, 2010), Steinmetz constants of the order given by
+///   Bertotti (1998).
+/// * **Sintered NdFeB (`ndfeb_n42sh`)**: rounded class-typical N42 high-temperature variant
+///   (`B_r ~ 1.3 T`, `alpha_Br ~ -0.12 %/K`, `T_C ~ 310 °C`; Coey, *Magnetism and Magnetic
+///   Materials*, 2010, ch. 12; Gutfleisch et al., *Adv. Mater.* 23, 821, 2011).
+/// * **MnZn power ferrite (`ferrite_n87`)**: class-typical 25–500 kHz MnZn ferrite; B-H from
+///   the analytic class curve of `mag::materials` (`B_sat ~ 0.5 T` at 25 °C), `T_C ~ 210 °C`,
+///   Steinmetz parameters of the order reported in open literature (Steinmetz 1892; Albach et al.,
+///   PESC 1996).
+/// * **Unidirectional carbon/epoxy (`cfrp_t300_epoxy`)**: rounded class-typical ply constants with
+///   standard-modulus fiber at ~60% fiber volume (Daniel & Ishai, *Engineering Mechanics of
+///   Composite Materials*, 2nd ed.; Jones, *Mechanics of Composite Materials*, 2nd ed.).
 pub fn builtin_materials() -> Vec<MaterialDef> {
-    use MaterialCategory::*;
-    vec![
-        // =========================================================================
-        // Structural Alloys (7)
-        // =========================================================================
-        MaterialDef {
-            id: "steel_s355".into(),
-            name: "Structural Steel S355".into(),
-            category: StructuralAlloy,
-            description: "S355-class structural carbon steel (355 MPa yield) with temperature-dependent modulus and yield strength from the Lie (1992) fire-engineering equations and Johnson-Cook plasticity.".into(),
-            color: [148, 156, 166, 255],
-            appearance: None,
-            rho: c(7850.0),
-            youngs: steel_retention_table(210e9, steel_e_retention),
-            poisson: c(0.30),
-            yield_stress: Some(steel_retention_table(355e6, steel_fy_retention)),
-            hardening_modulus: Some(c(1.5e9)),
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::JohnsonCook {
-                a: 355e6,
-                b: 510e6,
-                n: 0.26,
-                c: 0.014,
-                m: 1.03,
-                t_ref: 293.15,
-                t_melt: 1793.15,
-                eps0_dot: 1.0,
-            }),
-            k_th: pchip_t(&[
-                [293.15, 53.3],
-                [473.15, 47.3],
-                [673.15, 40.7],
-                [873.15, 34.0],
-                [1073.15, 27.3],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 440.0],
-                [473.15, 530.0],
-                [673.15, 606.0],
-                [873.15, 760.0],
-                [1073.15, 803.0],
-            ]),
-            alpha_cte: c(1.2e-5),
-            emissivity: c(0.70),
-            pcm: None,
-            sigma_el: c(5.88e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(200.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: Some(1043.15),
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "steel_aisi304".into(),
-            name: "Stainless Steel AISI 304".into(),
-            category: StructuralAlloy,
-            description: "Austenitic 18Cr-8Ni stainless steel (non-magnetic, corrosion-resistant, temperature-dependent E, k, cp).".into(),
-            color: [188, 194, 200, 255],
-            appearance: None,
-            rho: c(8000.0),
-            youngs: pchip_t(&[
-                [293.15, 193e9],
-                [473.15, 183e9],
-                [673.15, 168e9],
-                [873.15, 150e9],
-                [1073.15, 128e9],
-            ]),
-            poisson: c(0.29),
-            yield_stress: Some(pchip_t(&[
-                [293.15, 215e6],
-                [473.15, 165e6],
-                [673.15, 140e6],
-                [873.15, 122e6],
-                [1073.15, 95e6],
-            ])),
-            hardening_modulus: Some(c(2.1e9)),
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::JohnsonCook {
-                a: 310e6,
-                b: 1000e6,
-                n: 0.65,
-                c: 0.07,
-                m: 1.0,
-                t_ref: 293.15,
-                t_melt: 1673.15,
-                eps0_dot: 1.0,
-            }),
-            k_th: pchip_t(&[
-                [293.15, 14.9],
-                [473.15, 17.5],
-                [673.15, 20.4],
-                [873.15, 23.2],
-                [1073.15, 25.9],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 500.0],
-                [473.15, 530.0],
-                [673.15, 560.0],
-                [873.15, 590.0],
-                [1073.15, 620.0],
-            ]),
-            alpha_cte: c(1.72e-5),
-            emissivity: c(0.35),
-            pcm: None,
-            sigma_el: c(1.39e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.02),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "al_6061_t6".into(),
-            name: "Aluminum 6061-T6".into(),
-            category: StructuralAlloy,
-            description: "Precipitation-hardened Al-Mg-Si structural alloy with temperature-dependent stiffness and Johnson-Cook flow stress.".into(),
-            color: [204, 210, 218, 255],
-            appearance: None,
-            rho: c(2700.0),
-            youngs: pchip_t(&[
-                [293.15, 68.9e9],
-                [373.15, 66.2e9],
-                [473.15, 60.5e9],
-                [573.15, 49.0e9],
-                [673.15, 31.0e9],
-            ]),
-            poisson: c(0.33),
-            yield_stress: Some(pchip_t(&[
-                [293.15, 276e6],
-                [373.15, 262e6],
-                [473.15, 215e6],
-                [533.15, 110e6],
-                [644.15, 18e6],
-            ])),
-            hardening_modulus: Some(c(680e6)),
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::JohnsonCook {
-                a: 324e6,
-                b: 114e6,
-                n: 0.42,
-                c: 0.002,
-                m: 1.34,
-                t_ref: 293.15,
-                t_melt: 925.15,
-                eps0_dot: 1.0,
-            }),
-            k_th: pchip_t(&[
-                [293.15, 167.0],
-                [373.15, 177.0],
-                [473.15, 192.0],
-                [573.15, 207.0],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 896.0],
-                [373.15, 938.0],
-                [473.15, 985.0],
-                [573.15, 1030.0],
-            ]),
-            alpha_cte: c(2.36e-5),
-            emissivity: c(0.15),
-            pcm: None,
-            sigma_el: c(2.50e7),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "ti_6al_4v".into(),
-            name: "Titanium Ti-6Al-4V (Grade 5)".into(),
-            category: StructuralAlloy,
-            description: "Aerospace alpha-beta titanium alloy with high strength-to-weight ratio, low thermal conductivity, and Johnson-Cook parameters.".into(),
-            color: [168, 166, 162, 255],
-            appearance: None,
-            rho: c(4430.0),
-            youngs: pchip_t(&[
-                [293.15, 113.8e9],
-                [473.15, 104.0e9],
-                [673.15, 91.0e9],
-                [873.15, 75.0e9],
-            ]),
-            poisson: c(0.342),
-            yield_stress: Some(pchip_t(&[
-                [293.15, 880e6],
-                [473.15, 710e6],
-                [673.15, 580e6],
-                [873.15, 380e6],
-            ])),
-            hardening_modulus: Some(c(1.25e9)),
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::JohnsonCook {
-                a: 862e6,
-                b: 331e6,
-                n: 0.34,
-                c: 0.012,
-                m: 0.80,
-                t_ref: 293.15,
-                t_melt: 1933.15,
-                eps0_dot: 1.0,
-            }),
-            k_th: pchip_t(&[
-                [293.15, 6.7],
-                [473.15, 8.6],
-                [673.15, 11.4],
-                [873.15, 14.3],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 526.0],
-                [473.15, 584.0],
-                [673.15, 651.0],
-                [873.15, 730.0],
-            ]),
-            alpha_cte: c(8.6e-6),
-            emissivity: c(0.45),
-            pcm: None,
-            sigma_el: c(5.62e5),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.00005),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "cu_c11000".into(),
-            name: "Copper C11000 (ETP)".into(),
-            category: StructuralAlloy,
-            description: "Electrolytic tough-pitch copper (100% IACS) with temperature-dependent electrical and thermal conductivity.".into(),
-            color: [198, 118, 76, 255],
-            appearance: None,
-            rho: c(8940.0),
-            youngs: pchip_t(&[
-                [293.15, 117e9],
-                [473.15, 110e9],
-                [673.15, 98e9],
-                [873.15, 82e9],
-            ]),
-            poisson: c(0.34),
-            yield_stress: Some(c(70e6)),
-            hardening_modulus: Some(c(900e6)),
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::JohnsonCook {
-                a: 90e6,
-                b: 292e6,
-                n: 0.31,
-                c: 0.025,
-                m: 1.09,
-                t_ref: 293.15,
-                t_melt: 1356.15,
-                eps0_dot: 1.0,
-            }),
-            k_th: pchip_t(&[
-                [293.15, 398.0],
-                [373.15, 393.0],
-                [573.15, 381.0],
-                [773.15, 368.0],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 385.0],
-                [473.15, 402.0],
-                [673.15, 419.0],
-                [873.15, 437.0],
-            ]),
-            alpha_cte: c(1.65e-5),
-            emissivity: c(0.10),
-            pcm: None,
-            sigma_el: PropLaw::Expr {
-                expr: "5.80e7 / (1 + 0.00393 * (T - 293.15))".into(),
-                unit: String::new(),
-            },
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(0.99999),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "inconel_718".into(),
-            // Rounded, class-typical properties of precipitation-hardened Ni-Cr-Fe superalloys of the
-            // 718 type (aged condition; handbook-level values for the alloy class, to be replaced by
-            // the user's certified or measured data for design work).
-            name: "Precipitation-hardened Ni-Cr superalloy (718-type)".into(),
-            category: StructuralAlloy,
-            description: "Precipitation-hardened Ni-Cr superalloy (718-type) retaining strength to 973 K for turbines, rockets, and high-temp fasteners. Rounded class-typical handbook values.".into(),
-            color: [142, 146, 152, 255],
-            appearance: None,
-            rho: c(8190.0),
-            youngs: pchip_t(&[
-                [293.15, 200e9],
-                [473.15, 190e9],
-                [673.15, 179e9],
-                [873.15, 167e9],
-                [1073.15, 154e9],
-            ]),
-            poisson: c(0.29),
-            yield_stress: Some(pchip_t(&[
-                [293.15, 1035e6],
-                [573.15, 960e6],
-                [873.15, 895e6],
-                [973.15, 760e6],
-                [1073.15, 490e6],
-            ])),
-            hardening_modulus: Some(c(2.4e9)),
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::JohnsonCook {
-                a: 1241e6,
-                b: 622e6,
-                n: 0.6522,
-                c: 0.0134,
-                m: 1.30,
-                t_ref: 293.15,
-                t_melt: 1570.15,
-                eps0_dot: 1.0,
-            }),
-            k_th: pchip_t(&[
-                [293.15, 11.4],
-                [473.15, 14.2],
-                [673.15, 17.3],
-                [873.15, 20.2],
-                [1073.15, 23.1],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 435.0],
-                [573.15, 492.0],
-                [873.15, 560.0],
-                [1073.15, 620.0],
-            ]),
-            alpha_cte: c(1.30e-5),
-            emissivity: c(0.65),
-            pcm: None,
-            sigma_el: c(8.0e5),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.001),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "brass_c360".into(),
-            name: "Brass C36000 (Free-Cutting)".into(),
-            category: StructuralAlloy,
-            description: "Machinable Cu-35Zn-3Pb brass alloy for fittings, bushings, valves, and electrical connectors.".into(),
-            color: [214, 184, 96, 255],
-            appearance: None,
-            rho: c(8500.0),
-            youngs: c(97e9),
-            poisson: c(0.31),
-            yield_stress: Some(c(310e6)),
-            hardening_modulus: Some(c(800e6)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(115.0),
-            k_th_ortho: None,
-            cp: c(380.0),
-            alpha_cte: c(2.05e-5),
-            emissivity: c(0.22),
-            pcm: None,
-            sigma_el: c(1.50e7),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-
-        // =========================================================================
-        // Polymers & Elastomers (4)
-        // =========================================================================
-        MaterialDef {
-            id: "peek".into(),
-            name: "PEEK (Unfilled)".into(),
-            category: Polymer,
-            description: "High-performance semi-crystalline thermoplastic (Tg = 143 °C, continuous use to 250 °C).".into(),
-            color: [186, 168, 138, 255],
-            appearance: None,
-            rho: c(1320.0),
-            youngs: pchip_t(&[
-                [293.15, 3.6e9],
-                [373.15, 3.3e9],
-                [416.15, 2.4e9],
-                [473.15, 0.55e9],
-                [523.15, 0.35e9],
-            ]),
-            poisson: c(0.40),
-            yield_stress: Some(c(100e6)),
-            hardening_modulus: Some(c(150e6)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.25),
-            k_th_ortho: None,
-            cp: c(1340.0),
-            alpha_cte: c(4.7e-5),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-14),
-            eps_r: c(3.3),
-            tan_delta: c(0.003),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "abs".into(),
-            name: "ABS Thermoplastic".into(),
-            category: Polymer,
-            description: "Acrylonitrile butadiene styrene general-purpose engineering polymer (Tg ≈ 105 °C).".into(),
-            color: [224, 224, 218, 255],
-            appearance: None,
-            rho: c(1050.0),
-            youngs: c(2.3e9),
-            poisson: c(0.35),
-            yield_stress: Some(c(42e6)),
-            hardening_modulus: Some(c(100e6)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.19),
-            k_th_ortho: None,
-            cp: c(1400.0),
-            alpha_cte: c(7.4e-5),
-            emissivity: c(0.92),
-            pcm: None,
-            sigma_el: c(1.0e-13),
-            eps_r: c(2.9),
-            tan_delta: c(0.008),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "nylon_66".into(),
-            name: "Nylon 6/6 (PA66, Dry)".into(),
-            category: Polymer,
-            description: "Polyamide 6/6 structural thermoplastic for gears, bearings, housings, and clips.".into(),
-            color: [232, 226, 210, 255],
-            appearance: None,
-            rho: c(1140.0),
-            youngs: c(2.9e9),
-            poisson: c(0.39),
-            yield_stress: Some(c(75e6)),
-            hardening_modulus: Some(c(120e6)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.25),
-            k_th_ortho: None,
-            cp: c(1700.0),
-            alpha_cte: c(8.0e-5),
-            emissivity: c(0.92),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(3.6),
-            tan_delta: c(0.020),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "silicone_elastomer".into(),
-            name: "Silicone Elastomer (Shore 50A)".into(),
-            category: Polymer,
-            description: "Hyperelastic polydimethylsiloxane elastomer (Mooney-Rivlin) for soft robotics, seals, and damping pads.".into(),
-            color: [210, 96, 86, 255],
-            appearance: None,
-            rho: c(1150.0),
-            youngs: c(2.4e6),
-            poisson: c(0.49),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::MooneyRivlin {
-                c10: 0.32e6,
-                c01: 0.08e6,
-                d1: 2.5e-8,
-            }),
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(1300.0),
-            alpha_cte: c(2.5e-4),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-14),
-            eps_r: c(3.1),
-            tan_delta: c(0.002),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-
-        // =========================================================================
-        // PCB & Electronics Packaging (8)
-        // =========================================================================
-        MaterialDef {
-            id: "fr4_tg170".into(),
-            name: "FR-4 High-Tg (170 °C) PCB Laminate".into(),
-            category: PcbPackaging,
-            description: "Woven E-glass/epoxy PCB substrate with orthotropic conductivity (k_xy = 0.8, k_z = 0.3 W/(m·K)), ε_r = 4.2, tan δ = 0.018.".into(),
-            color: [44, 118, 68, 255],
-            appearance: None,
-            rho: c(1850.0),
-            youngs: c(22.0e9),
-            poisson: c(0.14),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: Some(OrthotropicMech {
-                e1: c(22.0e9),
-                e2: c(20.0e9),
-                e3: c(10.0e9),
-                g12: c(4.5e9),
-                g23: c(3.5e9),
-                g13: c(3.5e9),
-                nu12: c(0.14),
-                nu23: c(0.38),
-                nu13: c(0.38),
-            }),
-            constitutive: None,
-            k_th: c(0.55),
-            k_th_ortho: Some([c(0.8), c(0.8), c(0.3)]),
-            cp: c(1100.0),
-            alpha_cte: c(1.4e-5),
-            emissivity: c(0.88),
-            pcm: None,
-            sigma_el: c(1.0e-13),
-            eps_r: c(4.2),
-            tan_delta: c(0.018),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "rogers_ro4350b".into(),
-            // Generic class values (rounded) for a woven-glass hydrocarbon/ceramic-filled microwave laminate:
-            // eps_r ~ 3.5, tan(delta) ~ 0.004 at 10 GHz (Pozar, Microwave Engineering, 4th ed., ch. 3
-            // and Coombs, Printed Circuits Handbook, 6th ed., on low-loss laminates). Not copied from a datasheet.
-            name: "High-Frequency Hydrocarbon/Ceramic PCB Laminate".into(),
-            category: PcbPackaging,
-            description: "Hydrocarbon ceramic-filled woven-glass high-frequency PCB laminate (class-typical ε_r = 3.5, tan δ = 0.004 at 10 GHz).".into(),
-            color: [226, 222, 206, 255],
-            appearance: None,
-            rho: c(1850.0),
-            youngs: c(17e9),
-            poisson: c(0.19),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.7),
-            k_th_ortho: Some([c(0.7), c(0.7), c(0.7)]),
-            cp: c(900.0),
-            alpha_cte: c(1.0e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(1.0e-14),
-            eps_r: c(3.5),
-            tan_delta: c(0.004),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "pcb_cu_ed".into(),
-            name: "PCB Copper (Electrodeposited)".into(),
-            category: PcbPackaging,
-            description: "Electrodeposited PCB foil/trace copper with temperature-dependent resistivity (α_R = 0.00393/K).".into(),
-            color: [208, 126, 78, 255],
-            appearance: None,
-            rho: c(8960.0),
-            youngs: c(115e9),
-            poisson: c(0.34),
-            yield_stress: Some(c(200e6)),
-            hardening_modulus: Some(c(1.0e9)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(385.0),
-            k_th_ortho: None,
-            cp: c(385.0),
-            alpha_cte: c(1.68e-5),
-            emissivity: c(0.15),
-            pcm: None,
-            sigma_el: PropLaw::Expr {
-                expr: "5.80e7 / (1 + 0.00393 * (T - 293.15))".into(),
-                unit: String::new(),
-            },
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "solder_sac305".into(),
-            name: "Solder SAC305 (Sn96.5Ag3.0Cu0.5)".into(),
-            category: PcbPackaging,
-            description: "Lead-free BGA/SMT solder alloy (solidus 217 °C) with temperature-dependent stiffness and yield stress.".into(),
-            color: [176, 180, 186, 255],
-            appearance: None,
-            rho: c(7380.0),
-            youngs: pchip_t(&[
-                [233.15, 56.0e9],
-                [293.15, 51.0e9],
-                [348.15, 43.0e9],
-                [398.15, 35.0e9],
-                [448.15, 26.0e9],
-            ]),
-            poisson: c(0.36),
-            yield_stress: Some(pchip_t(&[
-                [233.15, 54e6],
-                [293.15, 38e6],
-                [348.15, 24e6],
-                [398.15, 16e6],
-                [448.15, 9e6],
-            ])),
-            hardening_modulus: Some(c(250e6)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(58.7),
-            k_th_ortho: None,
-            cp: c(232.0),
-            alpha_cte: c(2.16e-5),
-            emissivity: c(0.25),
-            pcm: None,
-            sigma_el: c(7.6e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "tim_silicone_5w".into(),
-            name: "Thermal Interface Pad (Silicone 5 W/m·K)".into(),
-            category: PcbPackaging,
-            description: "Compliant ceramic-filled silicone gap filler / TIM pad with k = 5.0 W/(m·K).".into(),
-            color: [110, 162, 198, 255],
-            appearance: None,
-            rho: c(3100.0),
-            youngs: c(1.5e6),
-            poisson: c(0.48),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(5.0),
-            k_th_ortho: None,
-            cp: c(1000.0),
-            alpha_cte: c(1.8e-4),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(5.5),
-            tan_delta: c(0.010),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "aln_ceramic".into(),
-            name: "Aluminum Nitride (AlN) Ceramic".into(),
-            category: PcbPackaging,
-            description: "High-conductivity electrically insulating power-module DBC substrate ceramic (k = 180 W/(m·K) at 293 K).".into(),
-            color: [214, 212, 206, 255],
-            appearance: None,
-            rho: c(3260.0),
-            youngs: c(330e9),
-            poisson: c(0.24),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [293.15, 180.0],
-                [373.15, 145.0],
-                [473.15, 110.0],
-                [673.15, 72.0],
-            ]),
-            k_th_ortho: None,
-            cp: c(740.0),
-            alpha_cte: c(4.5e-6),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(8.9),
-            tan_delta: c(0.0005),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "silicon".into(),
-            name: "Silicon (Single-Crystal Die)".into(),
-            category: Semiconductor,
-            description: "Monocrystalline silicon IC/chiplet die with temperature-dependent thermal conductivity k(T).".into(),
-            color: [96, 104, 120, 255],
-            appearance: None,
-            rho: c(2329.0),
-            youngs: c(165e9),
-            poisson: c(0.22),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [250.0, 191.0],
-                [293.15, 148.0],
-                [373.15, 105.0],
-                [473.15, 80.0],
-                [673.15, 51.0],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [250.0, 650.0],
-                [293.15, 712.0],
-                [373.15, 765.0],
-                [473.15, 815.0],
-                [673.15, 868.0],
-            ]),
-            alpha_cte: c(2.6e-6),
-            emissivity: c(0.65),
-            pcm: None,
-            sigma_el: c(1.0e-3),
-            eps_r: c(11.7),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(3.48)),
-            sellmeier: None,
-            dn_dt: Some(1.86e-4),
-        },
-        MaterialDef {
-            id: "sic_4h".into(),
-            name: "Silicon Carbide (4H-SiC)".into(),
-            category: Semiconductor,
-            description: "Wide-bandgap 4H-SiC power semiconductor die with high thermal conductivity k(T) = 370 W/(m·K) at 293 K.".into(),
-            color: [86, 114, 108, 255],
-            appearance: None,
-            rho: c(3210.0),
-            youngs: c(450e9),
-            poisson: c(0.19),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [293.15, 370.0],
-                [373.15, 270.0],
-                [473.15, 195.0],
-                [673.15, 120.0],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [293.15, 690.0],
-                [373.15, 820.0],
-                [473.15, 930.0],
-                [673.15, 1050.0],
-            ]),
-            alpha_cte: c(4.0e-6),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(100.0),
-            eps_r: c(9.7),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(2.65)),
-            sellmeier: None,
-            dn_dt: Some(4.0e-5),
-        },
-
-        // =========================================================================
-        // Optical Glasses & Crystals (3)
-        // =========================================================================
-        MaterialDef {
-            id: "nbk7".into(),
-            // Sellmeier coefficients of borosilicate crown glass of the BK7 type as tabulated in the
-            // open refractive-index database refractiveindex.info (CC0, Polyanskiy); handbook-level bulk
-            // properties (Hecht, Optics, 5th ed.; Bass, Handbook of Optics).
-            name: "Borosilicate Crown Glass (BK7-type)".into(),
-            category: OpticalGlass,
-            description: "Standard borosilicate crown glass (BK7-type) with 3-term Sellmeier dispersion (n_d = 1.5168 at 587.56 nm, coefficients from refractiveindex.info, CC0) and dn/dT.".into(),
-            color: [188, 224, 240, 140],
-            appearance: None,
-            rho: c(2510.0),
-            youngs: c(82.0e9),
-            poisson: c(0.206),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(1.114),
-            k_th_ortho: None,
-            cp: c(858.0),
-            alpha_cte: c(7.1e-6),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-13),
-            eps_r: c(6.7),
-            tan_delta: c(0.004),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.51680)),
-            sellmeier: Some([
-                1.03961212,
-                0.231792344,
-                1.01046945,
-                0.00600069867,
-                0.0200179144,
-                103.560653,
-            ]),
-            dn_dt: Some(3.0e-6),
-        },
-        MaterialDef {
-            id: "fused_silica".into(),
-            name: "Fused Silica (UV-Grade SiO2)".into(),
-            category: OpticalGlass,
-            description: "Synthetic amorphous silica with ultra-low CTE (0.55 ppm/K) and exact Malitson (1965) Sellmeier dispersion (n_d = 1.45846).".into(),
-            color: [212, 236, 248, 128],
-            appearance: None,
-            rho: c(2203.0),
-            youngs: c(72.7e9),
-            poisson: c(0.165),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(1.38),
-            k_th_ortho: None,
-            cp: c(740.0),
-            alpha_cte: c(5.5e-7),
-            emissivity: c(0.88),
-            pcm: None,
-            sigma_el: c(1.0e-16),
-            eps_r: c(3.8),
-            tan_delta: c(0.0001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.45846)),
-            sellmeier: Some([
-                0.6961663,
-                0.4079426,
-                0.8974794,
-                0.00467914826,
-                0.0135120631,
-                97.9340025,
-            ]),
-            dn_dt: Some(1.0e-5),
-        },
-        MaterialDef {
-            id: "caf2".into(),
-            name: "Calcium Fluoride (CaF2)".into(),
-            category: OpticalGlass,
-            description: "UV-to-IR low-dispersion crystal with Malitson (1963) Sellmeier (n_d = 1.43385) and negative dn/dT for optical athermalization.".into(),
-            color: [218, 232, 250, 140],
-            appearance: None,
-            rho: c(3180.0),
-            youngs: c(75.8e9),
-            poisson: c(0.26),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(9.71),
-            k_th_ortho: None,
-            cp: c(854.0),
-            alpha_cte: c(1.89e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(1.0e-14),
-            eps_r: c(6.76),
-            tan_delta: c(0.0002),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.43385)),
-            sellmeier: Some([
-                0.5675888,
-                0.4710914,
-                3.8484723,
-                0.0025264300,
-                0.0100783328,
-                1200.55597,
-            ]),
-            dn_dt: Some(-1.06e-5),
-        },
-
-        // =========================================================================
-        // Coolants & Phase-Change Materials (5)
-        // =========================================================================
-        MaterialDef {
-            id: "water_liquid".into(),
-            name: "Liquid Water (1 atm)".into(),
-            category: CoolantFluid,
-            description: "Pure liquid water (273-373 K) with temperature-dependent density, thermal conductivity, and specific heat.".into(),
-            color: [66, 152, 224, 180],
-            appearance: None,
-            rho: pchip_t(&[
-                [273.15, 999.84],
-                [293.15, 998.21],
-                [313.15, 992.22],
-                [333.15, 983.20],
-                [353.15, 971.80],
-                [373.15, 958.37],
-            ]),
-            youngs: c(2.15e9),
-            poisson: c(0.499),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [273.15, 0.561],
-                [293.15, 0.598],
-                [313.15, 0.631],
-                [333.15, 0.654],
-                [353.15, 0.670],
-                [373.15, 0.679],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [273.15, 4217.0],
-                [293.15, 4184.0],
-                [313.15, 4179.0],
-                [333.15, 4185.0],
-                [353.15, 4196.0],
-                [373.15, 4216.0],
-            ]),
-            alpha_cte: c(2.07e-4),
-            emissivity: c(0.95),
-            pcm: None,
-            sigma_el: c(5.5e-6),
-            eps_r: c(80.1),
-            tan_delta: c(0.05),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.3330)),
-            sellmeier: None,
-            dn_dt: Some(-9.0e-5),
-        },
-        MaterialDef {
-            id: "eg_50_50".into(),
-            name: "50/50 Ethylene Glycol-Water".into(),
-            category: CoolantFluid,
-            description: "Automotive / EV battery 50 vol% ethylene glycol-water antifreeze coolant (-37 °C freeze point).".into(),
-            color: [56, 186, 134, 190],
-            appearance: None,
-            rho: pchip_t(&[
-                [253.15, 1094.0],
-                [273.15, 1084.0],
-                [293.15, 1072.0],
-                [333.15, 1046.0],
-                [373.15, 1015.0],
-            ]),
-            youngs: c(2.2e9),
-            poisson: c(0.499),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [253.15, 0.365],
-                [293.15, 0.382],
-                [333.15, 0.405],
-                [373.15, 0.420],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [253.15, 3100.0],
-                [293.15, 3280.0],
-                [333.15, 3470.0],
-                [373.15, 3640.0],
-            ]),
-            alpha_cte: c(5.5e-4),
-            emissivity: c(0.95),
-            pcm: None,
-            sigma_el: c(1.0e-4),
-            eps_r: c(60.0),
-            tan_delta: c(0.08),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.385)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "pg_30".into(),
-            name: "30% Propylene Glycol-Water".into(),
-            category: CoolantFluid,
-            description: "30 vol% propylene glycol-water heat-transfer coolant for liquid cooling loops.".into(),
-            color: [108, 178, 228, 190],
-            appearance: None,
-            rho: pchip_t(&[
-                [273.15, 1034.0],
-                [293.15, 1028.0],
-                [313.15, 1018.0],
-                [333.15, 1005.0],
-                [353.15, 991.0],
-            ]),
-            youngs: c(2.1e9),
-            poisson: c(0.499),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [273.15, 0.425],
-                [293.15, 0.440],
-                [313.15, 0.460],
-                [333.15, 0.478],
-                [353.15, 0.490],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [273.15, 3780.0],
-                [293.15, 3850.0],
-                [313.15, 3915.0],
-                [333.15, 3970.0],
-                [353.15, 4020.0],
-            ]),
-            alpha_cte: c(4.5e-4),
-            emissivity: c(0.95),
-            pcm: None,
-            sigma_el: c(2.0e-5),
-            eps_r: c(68.0),
-            tan_delta: c(0.06),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.366)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "paraffin_rt42".into(),
-            // Generic paraffin-wax PCM, rounded class values: T_m ~ 42 °C, L_f ~ 165 kJ/kg, c_p ~ 2 kJ/(kg K),
-            // k ~ 0.2 W/(m K), rho_s ~ 880 / rho_l ~ 765 kg/m3 (Zalba et al., Appl. Therm. Eng. 23, 251, 2003;
-            // Sharma et al., Renew. Sustain. Energy Rev. 13, 318, 2009; Yaws, Handbook of Thermodynamic Diagrams).
-            name: "Paraffin PCM (~42 °C melt)".into(),
-            category: PhaseChange,
-            description: "Organic paraffin phase-change thermal storage wax (T_m = 315.15 K, ΔT = 4 K, L_f = 165 kJ/kg); generic class values.".into(),
-            color: [240, 224, 172, 220],
-            appearance: None,
-            rho: pchip_t(&[
-                [293.15, 880.0],
-                [313.15, 870.0],
-                [317.15, 765.0],
-                [353.15, 750.0],
-            ]),
-            youngs: c(0.15e9),
-            poisson: c(0.42),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(2000.0),
-            alpha_cte: c(1.5e-4),
-            emissivity: c(0.90),
-            pcm: Some(PcmParams {
-                t_melt: 315.15,
-                dt_mushy: 4.0,
-                latent_heat: 165_000.0,
-                k_liquid: 0.20,
-                cp_liquid: 2000.0,
-            }),
-            sigma_el: c(1.0e-14),
-            eps_r: c(2.2),
-            tan_delta: c(0.0005),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "pao_dielectric".into(),
-            name: "PAO Synthetic Dielectric Coolant".into(),
-            category: CoolantFluid,
-            description: "Polyalphaolefin single-phase dielectric immersion fluid for AI servers, power electronics, and e-motor oil cooling.".into(),
-            color: [232, 206, 128, 175],
-            appearance: None,
-            rho: pchip_t(&[
-                [273.15, 824.0],
-                [293.15, 810.0],
-                [333.15, 784.0],
-                [373.15, 758.0],
-            ]),
-            youngs: c(1.4e9),
-            poisson: c(0.499),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: pchip_t(&[
-                [273.15, 0.149],
-                [293.15, 0.145],
-                [333.15, 0.139],
-                [373.15, 0.133],
-            ]),
-            k_th_ortho: None,
-            cp: pchip_t(&[
-                [273.15, 2070.0],
-                [293.15, 2150.0],
-                [333.15, 2310.0],
-                [373.15, 2470.0],
-            ]),
-            alpha_cte: c(7.8e-4),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(2.1),
-            tan_delta: c(0.0002),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.456)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-
-        // =========================================================================
-        // Magnetics (3)
-        // =========================================================================
-        MaterialDef {
-            id: "m19_silicon_steel".into(),
-            // Class-typical non-oriented electrical steel, 0.35 mm (29-gauge, M19-class) lamination:
-            // B-H from the analytic class curve of `mag::materials` (no manufacturer table), Curie
-            // point of 3% Si-Fe (Bozorth, Ferromagnetism, 1951; Coey, Magnetism and Magnetic
-            // Materials, 2010), Steinmetz constants of the order given by Bertotti (1998).
-            // mu_r = 4000 is the typical low-field relative permeability of the class; the B-H curve below is the
-            // analytic class curve, which starts at the typical maximum permeability (about 6000) without the
-            // low-field rise of real steel.
-            name: "Non-Oriented Electrical Steel (0.35 mm)".into(),
-            category: Magnetic,
-            description: "Non-oriented 3% Si electrical lamination steel (M19-class, 0.35 mm) with class-typical nonlinear B-H curve, Steinmetz core loss, and Curie transition at 1013 K.".into(),
-            color: [118, 126, 138, 255],
-            appearance: None,
-            rho: c(7650.0),
-            youngs: c(185e9),
-            poisson: c(0.30),
-            yield_stress: Some(c(350e6)),
-            hardening_modulus: Some(c(1.2e9)),
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(28.0),
-            k_th_ortho: Some([c(28.0), c(28.0), c(2.5)]),
-            cp: c(460.0),
-            alpha_cte: c(1.2e-5),
-            emissivity: c(0.55),
-            pcm: None,
-            sigma_el: c(2.0e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(4000.0),
-            bh_table: None,
-            bh_inline: Some(crate::mag::materials::BhCurve::preset("Non-oriented electrical steel (M19-class)").points()),
-            curie_temp: Some(1013.15),
-            br_remanence: None,
-            steinmetz: Some([12.0, 1.60, 2.00]),
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "ndfeb_n42sh".into(),
-            // Class-typical sintered NdFeB (N42 energy-product class, high-temperature variant):
-            // B_r ~ 1.3 T, alpha_Br ~ -0.12 %/K, T_C ~ 310 °C (Coey, Magnetism and Magnetic Materials,
-            // 2010, ch. 12; Gutfleisch et al., Adv. Mater. 23, 821, 2011). Rounded, not a datasheet.
-            name: "Sintered NdFeB Magnet (N42-class)".into(),
-            category: Magnetic,
-            description: "Sintered NdFeB magnet of the N42 grade class (B_r = 1.30 T at 25 °C, α_Br = -0.12%/K, T_C = 310 °C), e.g. for IPM traction motors; class-typical values.".into(),
-            color: [98, 112, 134, 255],
-            appearance: None,
-            rho: c(7500.0),
-            youngs: c(160e9),
-            poisson: c(0.24),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(9.0),
-            k_th_ortho: None,
-            cp: c(440.0),
-            alpha_cte: c(5.0e-6),
-            emissivity: c(0.30),
-            pcm: None,
-            sigma_el: c(6.9e5),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.05),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: Some(583.15),
-            br_remanence: Some(PropLaw::Poly {
-                coeffs: vec![1.30, -1.30 * 0.0012],
-                t_ref: 298.15,
-            }),
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "ferrite_n87".into(),
-            // Class-typical MnZn power ferrite (25-500 kHz): B-H from the analytic class curve of
-            // `mag::materials` (B_sat ~ 0.5 T at 25 °C), T_C ~ 210 °C, Steinmetz parameters of the
-            // order reported in the open literature (Steinmetz 1892; Albach et al., PESC 1996). No manufacturer table.
-            name: "MnZn Power Ferrite".into(),
-            category: Magnetic,
-            description: "MnZn soft ferrite for power transformers and inductors (25-500 kHz, class-typical nonlinear B-H, Steinmetz loss, T_C = 210 °C).".into(),
-            color: [72, 74, 80, 255],
-            appearance: None,
-            rho: c(4850.0),
-            youngs: c(150e9),
-            poisson: c(0.25),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(4.0),
-            k_th_ortho: None,
-            cp: c(750.0),
-            alpha_cte: c(1.0e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(0.1),
-            eps_r: c(12.0),
-            tan_delta: c(0.01),
-            mu_r: c(2200.0),
-            bh_table: None,
-            bh_inline: Some(crate::mag::materials::BhCurve::preset("MnZn power ferrite").points()),
-            curie_temp: Some(483.15),
-            br_remanence: None,
-            steinmetz: Some([9.5, 1.25, 2.35]),
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-
-        // =========================================================================
-        // Composites & Smart Alloys (2)
-        // =========================================================================
-        MaterialDef {
-            id: "cfrp_t300_epoxy".into(),
-            // Rounded class-typical ply constants of a unidirectional carbon/epoxy laminate with
-            // standard-modulus fiber, ~60 % fiber volume (Daniel & Ishai, Engineering Mechanics of
-            // Composite Materials, 2nd ed.; Jones, Mechanics of Composite Materials, 2nd ed.).
-            name: "Carbon/Epoxy UD Laminate (standard-modulus fiber)".into(),
-            category: Composite,
-            description: "Unidirectional standard-modulus carbon-fiber/epoxy composite (E1 = 135 GPa, E2 = 10 GPa, G12 = 5 GPa, ν12 = 0.30, orthotropic thermal conductivity); class-typical values.".into(),
-            color: [56, 58, 64, 255],
-            appearance: None,
-            rho: c(1580.0),
-            youngs: c(135e9),
-            poisson: c(0.30),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: Some(OrthotropicMech {
-                e1: c(135.0e9),
-                e2: c(10.0e9),
-                e3: c(10.0e9),
-                g12: c(5.0e9),
-                g23: c(3.5e9),
-                g13: c(5.0e9),
-                nu12: c(0.30),
-                nu23: c(0.40),
-                nu13: c(0.30),
-            }),
-            constitutive: None,
-            k_th: c(7.0),
-            k_th_ortho: Some([c(7.0), c(0.7), c(0.7)]),
-            cp: c(900.0),
-            alpha_cte: c(5.0e-7),
-            emissivity: c(0.88),
-            pcm: None,
-            sigma_el: c(2.0e4),
-            eps_r: c(4.5),
-            tan_delta: c(0.02),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "nitinol_superelastic".into(),
-            name: "Nitinol (Superelastic NiTi)".into(),
-            category: StructuralAlloy,
-            description: "Biomedical / compliant-mechanism superelastic Ni-55.8wt%Ti shape-memory alloy (body-temp T0 = 37 °C).".into(),
-            color: [164, 174, 184, 255],
-            appearance: None,
-            rho: c(6450.0),
-            youngs: c(75.0e9),
-            poisson: c(0.33),
-            yield_stress: Some(c(400e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::NitinolSuperelastic {
-                e_a: 75.0e9,
-                e_m: 35.0e9,
-                sigma_ms: 400.0e6,
-                sigma_mf: 480.0e6,
-                sigma_as: 220.0e6,
-                sigma_af: 150.0e6,
-                eps_l: 0.06,
-                c_m: 6.5e6,
-                t0: 310.15,
-            }),
-            k_th: c(18.0),
-            k_th_ortho: None,
-            cp: c(837.0),
-            alpha_cte: c(1.1e-5),
-            emissivity: c(0.40),
-            pcm: None,
-            sigma_el: c(1.22e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0002),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "natural_rubber_mr".into(),
-            name: "Natural Rubber (Mooney-Rivlin)".into(),
-            category: Polymer,
-            description: "Vulcanised natural rubber, two-parameter Mooney-Rivlin with initial shear modulus 0.4 MPa (C10 + C01 = 0.2 MPa) and C01/C10 = 0.2, the range of the Rivlin and Saunders (1951) fits to the Treloar (1944) data; nearly incompressible (K = 200 MPa).".into(),
-            color: [58, 52, 48, 255],
-            appearance: None,
-            rho: c(930.0),
-            youngs: c(1.267e6),
-            poisson: c(0.4995),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::MooneyRivlin {
-                c10: 0.1667e6,
-                c01: 0.0333e6,
-                d1: 1.0e-8,
-            }),
-            k_th: c(0.13),
-            k_th_ortho: None,
-            cp: c(1900.0),
-            alpha_cte: c(2.2e-4),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-14),
-            eps_r: c(2.5),
-            tan_delta: c(0.01),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "natural_rubber_ogden".into(),
-            name: "Natural Rubber (Ogden, Treloar)".into(),
-            category: Polymer,
-            description: "Vulcanised natural rubber, three-term Ogden fit to the Treloar (1944) uniaxial, equibiaxial and pure shear data with the coefficients of Ogden (1972, Proc. R. Soc. Lond. A 326): mu = 0.63, 0.0012, -0.01 MPa and alpha = 1.3, 5.0, -2.0 (initial shear modulus 0.42 MPa); nearly incompressible (K = 200 MPa).".into(),
-            color: [74, 60, 54, 255],
-            appearance: None,
-            rho: c(930.0),
-            youngs: c(1.267e6),
-            poisson: c(0.4995),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: Some(ConstitutiveParams::Ogden {
-                mu: [0.63e6, 1.2e3, -1.0e4],
-                alpha: [1.3, 5.0, -2.0],
-                k_bulk: 2.0e8,
-            }),
-            k_th: c(0.13),
-            k_th_ortho: None,
-            cp: c(1900.0),
-            alpha_cte: c(2.2e-4),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-14),
-            eps_r: c(2.5),
-            tan_delta: c(0.01),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-
-        // =========================================================================
-        // Transparent Glazing, Industrial Kit Structural & Emissive Beacon Presets
-        // =========================================================================
-        MaterialDef {
-            id: "polycarbonate".into(),
-            name: "Polycarbonate (PC) Safety Glazing".into(),
-            category: OpticalGlass,
-            description: "Impact-resistant bisphenol-A polycarbonate glazing (n_d = 1.585, Callister & Rethwisch).".into(),
-            color: [173, 214, 240, 82],
-            appearance: Some(MaterialAppearance {
-                color: [173, 214, 240, 82],
-                metallic: 0.0,
-                roughness: 0.06,
-                opacity: 0.32,
-                transmission: 0.88,
-                ior: 1.585,
-                ..Default::default()
-            }),
-            rho: c(1200.0),
-            youngs: c(2.3e9),
-            poisson: c(0.37),
-            yield_stress: Some(c(62.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(1200.0),
-            alpha_cte: c(6.8e-5),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-15),
-            eps_r: c(3.0),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.585)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "pmma_acrylic".into(),
-            name: "PMMA Acrylic Sheet".into(),
-            category: OpticalGlass,
-            description: "Optical-grade poly(methyl methacrylate) acrylic (n_d = 1.490, Callister & Rethwisch).".into(),
-            color: [226, 238, 244, 82],
-            appearance: Some(MaterialAppearance {
-                color: [226, 238, 244, 82],
-                metallic: 0.0,
-                roughness: 0.05,
-                opacity: 0.32,
-                transmission: 0.90,
-                ior: 1.49,
-                ..Default::default()
-            }),
-            rho: c(1180.0),
-            youngs: c(3.1e9),
-            poisson: c(0.37),
-            yield_stress: Some(c(65.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.19),
-            k_th_ortho: None,
-            cp: c(1470.0),
-            alpha_cte: c(7.0e-5),
-            emissivity: c(0.92),
-            pcm: None,
-            sigma_el: c(1.0e-15),
-            eps_r: c(3.2),
-            tan_delta: c(0.02),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.49)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "soda_lime_glass".into(),
-            name: "Soda-Lime Window Glass".into(),
-            category: OpticalGlass,
-            description: "Standard soda-lime silicate float glass (n_d = 1.52, E = 70 GPa, Incropera & DeWitt).".into(),
-            color: [202, 234, 246, 77],
-            appearance: Some(MaterialAppearance {
-                color: [202, 234, 246, 77],
-                metallic: 0.02,
-                roughness: 0.03,
-                opacity: 0.30,
-                transmission: 0.92,
-                ior: 1.52,
-                ..Default::default()
-            }),
-            rho: c(2500.0),
-            youngs: c(70.0e9),
-            poisson: c(0.23),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(1.05),
-            k_th_ortho: None,
-            cp: c(840.0),
-            alpha_cte: c(8.6e-6),
-            emissivity: c(0.92),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(7.0),
-            tan_delta: c(0.005),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.52)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "glass".into(),
-            name: "Window Glass".into(),
-            category: OpticalGlass,
-            description: "General clear window glass (soda-lime silicate, n_d = 1.52).".into(),
-            color: [202, 234, 246, 77],
-            appearance: Some(MaterialAppearance {
-                color: [202, 234, 246, 77],
-                metallic: 0.02,
-                roughness: 0.03,
-                opacity: 0.30,
-                transmission: 0.92,
-                ior: 1.52,
-                ..Default::default()
-            }),
-            rho: c(2500.0),
-            youngs: c(70.0e9),
-            poisson: c(0.23),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(1.05),
-            k_th_ortho: None,
-            cp: c(840.0),
-            alpha_cte: c(8.6e-6),
-            emissivity: c(0.92),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(7.0),
-            tan_delta: c(0.005),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.52)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "safety_mesh".into(),
-            name: "Safety Guard Wire Mesh".into(),
-            category: StructuralAlloy,
-            description: "Perforated industrial perimeter-guard steel wire mesh (effective bulk density 620 kg/m³, translucent visual screen).".into(),
-            color: [219, 173, 31, 107],
-            appearance: Some(MaterialAppearance {
-                color: [219, 173, 31, 107],
-                metallic: 0.25,
-                roughness: 0.45,
-                opacity: 0.42,
-                transmission: 0.55,
-                ior: 1.0,
-                ..Default::default()
-            }),
-            rho: c(620.0),
-            youngs: c(40.0e9),
-            poisson: c(0.30),
-            yield_stress: Some(c(250.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(15.0),
-            k_th_ortho: None,
-            cp: c(460.0),
-            alpha_cte: c(1.2e-5),
-            emissivity: c(0.65),
-            pcm: None,
-            sigma_el: c(1.0e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(10.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "cast_iron".into(),
-            name: "Gray Cast Iron (EN-GJL-250)".into(),
-            category: StructuralAlloy,
-            description: "Machine-tool grade gray cast iron for damped bases, beds, and columns (E = 110 GPa, rho = 7200 kg/m³).".into(),
-            color: [56, 61, 69, 255],
-            appearance: Some(MaterialAppearance {
-                color: [56, 61, 69, 255],
-                metallic: 0.72,
-                roughness: 0.52,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(7200.0),
-            youngs: c(110.0e9),
-            poisson: c(0.26),
-            yield_stress: Some(c(250.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(48.0),
-            k_th_ortho: None,
-            cp: c(460.0),
-            alpha_cte: c(1.05e-5),
-            emissivity: c(0.75),
-            pcm: None,
-            sigma_el: c(1.5e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(120.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "al_extrusion".into(),
-            name: "Aluminum T-Slot Extrusion (6063-T5)".into(),
-            category: StructuralAlloy,
-            description: "Anodized hollow aluminum structural framing profile (effective bulk density 1150 kg/m³).".into(),
-            color: [204, 209, 217, 255],
-            appearance: Some(MaterialAppearance {
-                color: [204, 209, 217, 255],
-                metallic: 0.88,
-                roughness: 0.30,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(1150.0),
-            youngs: c(69.0e9),
-            poisson: c(0.33),
-            yield_stress: Some(c(145.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(200.0),
-            k_th_ortho: None,
-            cp: c(900.0),
-            alpha_cte: c(2.34e-5),
-            emissivity: c(0.25),
-            pcm: None,
-            sigma_el: c(3.0e7),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "sheet_metal_enclosure".into(),
-            name: "Powder-Coated Steel Enclosure".into(),
-            category: StructuralAlloy,
-            description: "Light-gray powder-coated folded steel cabinet paneling (effective bulk density 1180 kg/m³).".into(),
-            color: [222, 227, 232, 255],
-            appearance: Some(MaterialAppearance {
-                color: [222, 227, 232, 255],
-                metallic: 0.20,
-                roughness: 0.42,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(1180.0),
-            youngs: c(200.0e9),
-            poisson: c(0.30),
-            yield_stress: Some(c(250.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(45.0),
-            k_th_ortho: None,
-            cp: c(470.0),
-            alpha_cte: c(1.2e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(5.0e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(100.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "sheet_metal_guard".into(),
-            name: "Powder-Coated Safety Guard Steel".into(),
-            category: StructuralAlloy,
-            description: "Industrial blue-slate powder-coated machine guard sheet metal (effective bulk density 950 kg/m³).".into(),
-            color: [51, 87, 122, 255],
-            appearance: Some(MaterialAppearance {
-                color: [51, 87, 122, 255],
-                metallic: 0.22,
-                roughness: 0.40,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(950.0),
-            youngs: c(200.0e9),
-            poisson: c(0.30),
-            yield_stress: Some(c(250.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(45.0),
-            k_th_ortho: None,
-            cp: c(470.0),
-            alpha_cte: c(1.2e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(5.0e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(100.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "motor_housing".into(),
-            name: "Cast Industrial Motor Housing".into(),
-            category: StructuralAlloy,
-            description: "Dark charcoal painted cast motor/actuator housing (effective bulk density 4200 kg/m³).".into(),
-            color: [46, 56, 71, 255],
-            appearance: Some(MaterialAppearance {
-                color: [46, 56, 71, 255],
-                metallic: 0.55,
-                roughness: 0.44,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(4200.0),
-            youngs: c(110.0e9),
-            poisson: c(0.28),
-            yield_stress: Some(c(220.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(45.0),
-            k_th_ortho: None,
-            cp: c(480.0),
-            alpha_cte: c(1.2e-5),
-            emissivity: c(0.82),
-            pcm: None,
-            sigma_el: c(2.0e6),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(50.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "electronics_bay".into(),
-            name: "Anodized Electronics Housing".into(),
-            category: PcbPackaging,
-            description: "Packaged industrial PLC/drive/sensor electronics module housing (effective bulk density 1450 kg/m³).".into(),
-            color: [71, 84, 97, 255],
-            appearance: Some(MaterialAppearance {
-                color: [71, 84, 97, 255],
-                metallic: 0.35,
-                roughness: 0.42,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(1450.0),
-            youngs: c(68.0e9),
-            poisson: c(0.33),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(35.0),
-            k_th_ortho: None,
-            cp: c(850.0),
-            alpha_cte: c(1.8e-5),
-            emissivity: c(0.84),
-            pcm: None,
-            sigma_el: c(1.0e5),
-            eps_r: c(3.5),
-            tan_delta: c(0.01),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "granite".into(),
-            name: "Metrology Surface-Plate Granite".into(),
-            category: Custom,
-            description: "Black diabase metrology granite for CMM surface plates (rho = 2950 kg/m³, E = 60 GPa).".into(),
-            color: [41, 43, 48, 255],
-            appearance: Some(MaterialAppearance {
-                color: [41, 43, 48, 255],
-                metallic: 0.0,
-                roughness: 0.32,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(2950.0),
-            youngs: c(60.0e9),
-            poisson: c(0.25),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(2.9),
-            k_th_ortho: None,
-            cp: c(790.0),
-            alpha_cte: c(6.5e-6),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-12),
-            eps_r: c(6.0),
-            tan_delta: c(0.01),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "belt_pvc".into(),
-            name: "PVC Conveyor Belting".into(),
-            category: Polymer,
-            description: "Matte industrial dark-green PVC conveyor belting (rho = 1150 kg/m³).".into(),
-            color: [38, 82, 66, 255],
-            appearance: Some(MaterialAppearance {
-                color: [38, 82, 66, 255],
-                metallic: 0.0,
-                roughness: 0.72,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(1150.0),
-            youngs: c(1.2e9),
-            poisson: c(0.42),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.18),
-            k_th_ortho: None,
-            cp: c(1050.0),
-            alpha_cte: c(7.0e-5),
-            emissivity: c(0.92),
-            pcm: None,
-            sigma_el: c(1.0e-13),
-            eps_r: c(3.2),
-            tan_delta: c(0.02),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "safety_yellow".into(),
-            name: "Safety Yellow Powder Coat".into(),
-            category: StructuralAlloy,
-            description: "High-visibility safety yellow powder-coated structural aluminum/steel (ISO 3864).".into(),
-            color: [240, 194, 26, 255],
-            appearance: Some(MaterialAppearance {
-                color: [240, 194, 26, 255],
-                metallic: 0.12,
-                roughness: 0.38,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(2700.0),
-            youngs: c(69.0e9),
-            poisson: c(0.33),
-            yield_stress: Some(c(240.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(160.0),
-            k_th_ortho: None,
-            cp: c(896.0),
-            alpha_cte: c(2.3e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(2.5e7),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "safety_orange".into(),
-            name: "Safety Orange Powder Coat".into(),
-            category: StructuralAlloy,
-            description: "High-visibility safety orange powder-coated industrial robot/guard finish.".into(),
-            color: [235, 107, 31, 255],
-            appearance: Some(MaterialAppearance {
-                color: [235, 107, 31, 255],
-                metallic: 0.12,
-                roughness: 0.38,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(2700.0),
-            youngs: c(69.0e9),
-            poisson: c(0.33),
-            yield_stress: Some(c(240.0e6)),
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(160.0),
-            k_th_ortho: None,
-            cp: c(896.0),
-            alpha_cte: c(2.3e-5),
-            emissivity: c(0.85),
-            pcm: None,
-            sigma_el: c(2.5e7),
-            eps_r: c(1.0),
-            tan_delta: c(0.0),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "battery_cell_nmc".into(),
-            name: "NMC Lithium-Ion Cell Pack".into(),
-            category: Custom,
-            description: "Prismatic aluminum-cased NMC lithium-ion battery module (homogenized bulk properties).".into(),
-            color: [56, 122, 173, 255],
-            appearance: Some(MaterialAppearance {
-                color: [56, 122, 173, 255],
-                metallic: 0.45,
-                roughness: 0.34,
-                opacity: 1.0,
-                ..Default::default()
-            }),
-            rho: c(2150.0),
-            youngs: c(15.0e9),
-            poisson: c(0.30),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(18.0),
-            k_th_ortho: None,
-            cp: c(1050.0),
-            alpha_cte: c(2.0e-5),
-            emissivity: c(0.70),
-            pcm: None,
-            sigma_el: c(1.0e4),
-            eps_r: c(4.0),
-            tan_delta: c(0.01),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: None,
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "led_red".into(),
-            name: "Andon LED Beacon (Red)".into(),
-            category: OpticalGlass,
-            description: "Translucent emissive polycarbonate red industrial status beacon lens.".into(),
-            color: [235, 36, 36, 166],
-            appearance: Some(MaterialAppearance {
-                color: [235, 36, 36, 166],
-                metallic: 0.0,
-                roughness: 0.14,
-                opacity: 0.65,
-                transmission: 0.45,
-                ior: 1.50,
-                emissive: [235, 36, 36],
-                emissive_strength: 1.8,
-                ..Default::default()
-            }),
-            rho: c(1200.0),
-            youngs: c(2.3e9),
-            poisson: c(0.37),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(1200.0),
-            alpha_cte: c(6.8e-5),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-15),
-            eps_r: c(3.0),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.50)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "led_amber".into(),
-            name: "Andon LED Beacon (Amber)".into(),
-            category: OpticalGlass,
-            description: "Translucent emissive polycarbonate amber industrial status beacon lens.".into(),
-            color: [245, 173, 26, 166],
-            appearance: Some(MaterialAppearance {
-                color: [245, 173, 26, 166],
-                metallic: 0.0,
-                roughness: 0.14,
-                opacity: 0.65,
-                transmission: 0.45,
-                ior: 1.50,
-                emissive: [245, 173, 26],
-                emissive_strength: 1.8,
-                ..Default::default()
-            }),
-            rho: c(1200.0),
-            youngs: c(2.3e9),
-            poisson: c(0.37),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(1200.0),
-            alpha_cte: c(6.8e-5),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-15),
-            eps_r: c(3.0),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.50)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "led_green".into(),
-            name: "Andon LED Beacon (Green)".into(),
-            category: OpticalGlass,
-            description: "Translucent emissive polycarbonate green industrial status beacon lens.".into(),
-            color: [36, 209, 71, 166],
-            appearance: Some(MaterialAppearance {
-                color: [36, 209, 71, 166],
-                metallic: 0.0,
-                roughness: 0.14,
-                opacity: 0.65,
-                transmission: 0.45,
-                ior: 1.50,
-                emissive: [36, 209, 71],
-                emissive_strength: 1.8,
-                ..Default::default()
-            }),
-            rho: c(1200.0),
-            youngs: c(2.3e9),
-            poisson: c(0.37),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(1200.0),
-            alpha_cte: c(6.8e-5),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-15),
-            eps_r: c(3.0),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.50)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-        MaterialDef {
-            id: "led_blue".into(),
-            name: "Andon LED Beacon (Blue)".into(),
-            category: OpticalGlass,
-            description: "Translucent emissive polycarbonate blue industrial status beacon lens.".into(),
-            color: [41, 122, 240, 166],
-            appearance: Some(MaterialAppearance {
-                color: [41, 122, 240, 166],
-                metallic: 0.0,
-                roughness: 0.14,
-                opacity: 0.65,
-                transmission: 0.45,
-                ior: 1.50,
-                emissive: [41, 122, 240],
-                emissive_strength: 1.8,
-                ..Default::default()
-            }),
-            rho: c(1200.0),
-            youngs: c(2.3e9),
-            poisson: c(0.37),
-            yield_stress: None,
-            hardening_modulus: None,
-            orthotropic: None,
-            constitutive: None,
-            k_th: c(0.20),
-            k_th_ortho: None,
-            cp: c(1200.0),
-            alpha_cte: c(6.8e-5),
-            emissivity: c(0.90),
-            pcm: None,
-            sigma_el: c(1.0e-15),
-            eps_r: c(3.0),
-            tan_delta: c(0.001),
-            mu_r: c(1.0),
-            bh_table: None,
-            bh_inline: None,
-            curie_temp: None,
-            br_remanence: None,
-            steinmetz: None,
-            n_refractive: Some(c(1.50)),
-            sellmeier: None,
-            dn_dt: None,
-        },
-    ]
+    builtin_presets().to_vec()
 }
 
 // =================================================================================================
@@ -6007,7 +3508,12 @@ impl MaterialDef {
             ("loss tangent", &self.tan_delta),
             ("relative permeability", &self.mu_r),
         ];
-        for (n, l) in [("yield stress", &self.yield_stress), ("hardening modulus", &self.hardening_modulus), ("remanence", &self.br_remanence), ("refractive index", &self.n_refractive)] {
+        for (n, l) in [
+            ("yield stress", &self.yield_stress),
+            ("hardening modulus", &self.hardening_modulus),
+            ("remanence", &self.br_remanence),
+            ("refractive index", &self.n_refractive),
+        ] {
             if let Some(l) = l {
                 laws.push((n, l));
             }
@@ -6035,7 +3541,9 @@ impl MaterialDef {
             &self.tan_delta,
             &self.mu_r,
         ];
-        for l in [&self.yield_stress, &self.hardening_modulus, &self.br_remanence, &self.n_refractive].into_iter().flatten() {
+        for l in
+            [&self.yield_stress, &self.hardening_modulus, &self.br_remanence, &self.n_refractive].into_iter().flatten()
+        {
             laws.push(l);
         }
         if let Some(a) = &self.k_th_ortho {
@@ -6072,10 +3580,7 @@ pub fn unique_material_id(existing: &[MaterialDef], base: &str) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    (2..)
-        .map(|k| format!("{base}_{k}"))
-        .find(|id| !taken(id))
-        .unwrap_or_else(|| base.to_string())
+    (2..).map(|k| format!("{base}_{k}")).find(|id| !taken(id)).unwrap_or_else(|| base.to_string())
 }
 
 /// A table name based on `base` that no table in `existing` uses.
@@ -6084,10 +3589,7 @@ pub fn unique_table_name(existing: &[TableAsset], base: &str) -> String {
     if find_table(existing, base).is_none() {
         return base.to_string();
     }
-    (2..)
-        .map(|k| format!("{base}_{k}"))
-        .find(|n| find_table(existing, n).is_none())
-        .unwrap_or_else(|| base.to_string())
+    (2..).map(|k| format!("{base}_{k}")).find(|n| find_table(existing, n).is_none()).unwrap_or_else(|| base.to_string())
 }
 
 /// A new user material (a copy of the first preset with a fresh id) for the "New material" button.
@@ -6126,11 +3628,8 @@ pub fn export_library_json(materials: &[MaterialDef], tables: &[TableAsset], all
             }
         }
     }
-    let tabs: Vec<TableAsset> = tables
-        .iter()
-        .filter(|t| all_tables || used.iter().any(|u| u.eq_ignore_ascii_case(&t.name)))
-        .cloned()
-        .collect();
+    let tabs: Vec<TableAsset> =
+        tables.iter().filter(|t| all_tables || used.iter().any(|u| u.eq_ignore_ascii_case(&t.name))).cloned().collect();
     let file = MaterialLibraryFile {
         kind: "omp-material-library".into(),
         format: 5,
@@ -6170,7 +3669,12 @@ pub fn parse_library_json(text: &str) -> Result<MaterialLibraryFile, String> {
 /// Merges a library file into a project. A material with an existing id is replaced when `overwrite`,
 /// otherwise it is added under a new id; tables are matched by name (kept when not `overwrite`).
 /// Returns `(added, replaced)` counts of materials.
-pub fn merge_library(materials: &mut Vec<MaterialDef>, tables: &mut Vec<TableAsset>, file: MaterialLibraryFile, overwrite: bool) -> (usize, usize) {
+pub fn merge_library(
+    materials: &mut Vec<MaterialDef>,
+    tables: &mut Vec<TableAsset>,
+    file: MaterialLibraryFile,
+    overwrite: bool,
+) -> (usize, usize) {
     for t in file.tables {
         match tables.iter().position(|x| x.name.eq_ignore_ascii_case(&t.name)) {
             Some(i) if overwrite => tables[i] = t,
@@ -6215,17 +3719,8 @@ mod tests {
     fn pchip_preserves_monotonicity_and_zero_overshoot_on_step() {
         let xs = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
         let ys = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let tbl = TableAsset::new_1d(
-            "step",
-            "x",
-            "-",
-            xs,
-            ys,
-            "-",
-            TableInterp::MonotonicCubic,
-            TableExtrap::Clamp,
-        )
-        .unwrap();
+        let tbl =
+            TableAsset::new_1d("step", "x", "-", xs, ys, "-", TableInterp::MonotonicCubic, TableExtrap::Clamp).unwrap();
 
         let mut prev = -1.0;
         for k in 0..=500 {
@@ -6251,37 +3746,16 @@ mod tests {
         let ys: Vec<f64> = xs.iter().map(|&x| f(x)).collect();
 
         for interp in [TableInterp::Akima, TableInterp::MonotonicCubic] {
-            let tbl = TableAsset::new_1d(
-                "smooth",
-                "x",
-                "m",
-                xs.clone(),
-                ys.clone(),
-                "N",
-                interp,
-                TableExtrap::Linear,
-            )
-            .unwrap();
+            let tbl = TableAsset::new_1d("smooth", "x", "m", xs.clone(), ys.clone(), "N", interp, TableExtrap::Linear)
+                .unwrap();
             for &xq in &[0.25, 1.13, 2.37, 3.81, 4.75] {
                 let (v, dv) = tbl.eval_1d_with_deriv(xq).unwrap();
-                assert!(
-                    approx(v, f(xq), 0.02),
-                    "{interp:?} value error at {xq}: got {v}, exact {}",
-                    f(xq)
-                );
+                assert!(approx(v, f(xq), 0.02), "{interp:?} value error at {xq}: got {v}, exact {}", f(xq));
                 // Analytical derivative must match centered finite difference of the spline itself
                 let eps = 1e-6;
-                let fd = (tbl.eval_1d(xq + eps).unwrap() - tbl.eval_1d(xq - eps).unwrap())
-                    / (2.0 * eps);
-                assert!(
-                    approx(dv, fd, 1e-7),
-                    "{interp:?} deriv mismatch vs FD at {xq}: analytic {dv}, fd {fd}"
-                );
-                assert!(
-                    approx(dv, df(xq), 0.15),
-                    "{interp:?} deriv vs exact f'({xq}): got {dv}, exact {}",
-                    df(xq)
-                );
+                let fd = (tbl.eval_1d(xq + eps).unwrap() - tbl.eval_1d(xq - eps).unwrap()) / (2.0 * eps);
+                assert!(approx(dv, fd, 1e-7), "{interp:?} deriv mismatch vs FD at {xq}: analytic {dv}, fd {fd}");
+                assert!(approx(dv, df(xq), 0.15), "{interp:?} deriv vs exact f'({xq}): got {dv}, exact {}", df(xq));
             }
             // Linear extrapolation C^1 continuity at right boundary
             let (v_end, dv_end) = tbl.eval_1d_with_deriv(5.0).unwrap();
@@ -6396,11 +3870,7 @@ mod tests {
                 qp[d] += h;
                 qm[d] -= h;
                 let fd = (t3.eval(&qp).unwrap() - t3.eval(&qm).unwrap()) / (2.0 * h);
-                assert!(
-                    approx(gr[d], fd, 1e-6),
-                    "3D {interp:?} grad[{d}] analytic={} fd={fd}",
-                    gr[d]
-                );
+                assert!(approx(gr[d], fd, 1e-6), "3D {interp:?} grad[{d}] analytic={} fd={fd}", gr[d]);
             }
         }
     }
@@ -6413,8 +3883,7 @@ mod tests {
         let mut samples = Vec::new();
         for &s in speeds.iter().rev() {
             for &tq in torques.iter().rev() {
-                let eff = 0.80 + 0.14 * (1.0 - ((s - 2200.0) / 2000.0).powi(2))
-                    - 0.04 * ((tq - 90.0) / 100.0).powi(2);
+                let eff = 0.80 + 0.14 * (1.0 - ((s - 2200.0) / 2000.0).powi(2)) - 0.04 * ((tq - 90.0) / 100.0).powi(2);
                 samples.push((vec![s + 1e-12, tq], eff));
             }
         }
@@ -6444,11 +3913,7 @@ mod tests {
             TableInterp::MonotonicCubic,
         )
         .unwrap();
-        assert!(approx(
-            parsed2.eval_2d(1500.0, 75.0).unwrap(),
-            map.eval_2d(1500.0, 75.0).unwrap(),
-            1e-12
-        ));
+        assert!(approx(parsed2.eval_2d(1500.0, 75.0).unwrap(), map.eval_2d(1500.0, 75.0).unwrap(), 1e-12));
 
         // 1D CSV + FnSpec interop
         let csv1 = "# comment\nTemperature [K],k [W/(m·K)]\n400, 150\n300, 200\n500, 120\n";

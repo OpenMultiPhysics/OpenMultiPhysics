@@ -114,20 +114,14 @@ pub fn cavity_z_rectangular_modal(
     for m in 0..=m_max {
         let kx = PI * (m as f64) / a;
         let chi_m = if m == 0 { 1.0 } else { 2.0 };
-        let fx: Vec<f64> = p_local
-            .iter()
-            .map(|&(px, _, pw)| (kx * px).cos() * sinc(0.5 * kx * pw))
-            .collect();
+        let fx: Vec<f64> = p_local.iter().map(|&(px, _, pw)| (kx * px).cos() * sinc(0.5 * kx * pw)).collect();
 
         for n in 0..=n_max {
             let ky = PI * (n as f64) / b;
             let chi_n = if n == 0 { 1.0 } else { 2.0 };
             let denom = C64::new(kx * kx + ky * ky, 0.0) - k_sq;
             let coeff = pref * (chi_m * chi_n) / denom;
-            let fy: Vec<f64> = p_local
-                .iter()
-                .map(|&(_, py, pw)| (ky * py).cos() * sinc(0.5 * ky * pw))
-                .collect();
+            let fy: Vec<f64> = p_local.iter().map(|&(_, py, pw)| (ky * py).cos() * sinc(0.5 * ky * pw)).collect();
 
             for i in 0..np {
                 let fi = fx[i] * fy[i];
@@ -248,10 +242,9 @@ pub fn cavity_z_fem(
 
     let a_mat = SparseColMat::<usize, C64>::try_new_from_triplets(n_unk, n_unk, &triplets)
         .map_err(|e| format!("cavity FEM assembly failed: {e:?}"))?;
-    let sym = SymbolicLu::try_new(a_mat.symbolic())
-        .map_err(|e| format!("cavity FEM symbolic LU failed: {e:?}"))?;
-    let lu = Lu::try_new_with_symbolic(sym, a_mat.as_ref())
-        .map_err(|e| format!("cavity FEM numeric LU failed: {e:?}"))?;
+    let sym = SymbolicLu::try_new(a_mat.symbolic()).map_err(|e| format!("cavity FEM symbolic LU failed: {e:?}"))?;
+    let lu =
+        Lu::try_new_with_symbolic(sym, a_mat.as_ref()).map_err(|e| format!("cavity FEM numeric LU failed: {e:?}"))?;
 
     // Map each port to its nearest active node(s) with unit total injected current.
     let mut port_weights: Vec<Vec<(usize, f64)>> = Vec::with_capacity(np);
@@ -335,9 +328,5 @@ pub fn sweep_cavity_impedance(
         };
         z_matrices.push(z.into_iter().map(|c| (c.re, c.im)).collect());
     }
-    Ok(CavityImpedanceSweep {
-        freqs_hz: freqs_hz.to_vec(),
-        n_ports: ports.len(),
-        z_matrices,
-    })
+    Ok(CavityImpedanceSweep { freqs_hz: freqs_hz.to_vec(), n_ports: ports.len(), z_matrices })
 }

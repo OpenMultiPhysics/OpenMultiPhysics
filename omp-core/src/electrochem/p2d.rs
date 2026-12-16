@@ -140,10 +140,7 @@ impl LiIonCellParams {
     /// Graphite open-circuit potential $U_n(\theta)$ [V] and entropic slope $dU_n/dT$ [V/K].
     pub fn ocp_anode(&self, theta: f64) -> (f64, f64) {
         let x = theta.clamp(1.0e-4, 0.9999);
-        let u = 0.7222
-            + 0.1387 * x
-            + 0.029 * x.sqrt()
-            - 0.0172 / x
+        let u = 0.7222 + 0.1387 * x + 0.029 * x.sqrt() - 0.0172 / x
             + 0.0019 / x.powf(1.5)
             + 0.2808 * (0.90 - 15.0 * x).exp()
             - 0.7984 * (0.4465 * x - 0.4108).exp();
@@ -156,11 +153,7 @@ impl LiIonCellParams {
         let x = theta.clamp(0.01, 0.9999);
         match self.chemistry {
             LiIonChemistry::GraphiteNmc => {
-                let u = 4.3452
-                    - 1.6518 * x
-                    + 1.6225 * x.powi(2)
-                    - 2.0843 * x.powi(3)
-                    + 3.5146 * x.powi(4)
+                let u = 4.3452 - 1.6518 * x + 1.6225 * x.powi(2) - 2.0843 * x.powi(3) + 3.5146 * x.powi(4)
                     - 2.2166 * x.powi(5)
                     - 0.5623e-4 * (109.451 * x - 100.006).exp();
                 let dudt = -0.15e-3 * (0.5 - x);
@@ -221,9 +214,7 @@ impl RadialOperator {
         for j in 0..=nr {
             r_f.push(r_p * j as f64 / nr as f64);
         }
-        let vol: Vec<f64> = (0..nr)
-            .map(|j| (4.0 / 3.0) * PI * (r_f[j + 1].powi(3) - r_f[j].powi(3)))
-            .collect();
+        let vol: Vec<f64> = (0..nr).map(|j| (4.0 / 3.0) * PI * (r_f[j + 1].powi(3) - r_f[j].powi(3))).collect();
         let vol_tot: f64 = vol.iter().sum();
         let mut m = vec![0.0; nr * nr];
         for j in 0..nr {
@@ -413,11 +404,7 @@ impl P2dBatterySolver {
         let eval_bv = |j_val: f64| -> (f64, f64, f64, f64) {
             let cs_s = (cs_free - gain * j_val).clamp(1.0e-3 * cs_max, 0.9999 * cs_max);
             let th = cs_s / cs_max;
-            let (u_eq, dudt) = if is_cathode {
-                self.p.ocp_cathode(th)
-            } else {
-                self.p.ocp_anode(th)
-            };
+            let (u_eq, dudt) = if is_cathode { self.p.ocp_cathode(th) } else { self.p.ocp_anode(th) };
             let eta = phi_s - phi_e - u_eq - FARADAY * r_film * j_val;
             let i0 = FARADAY * k_rxn * (ce_pos * cs_s * (cs_max - cs_s)).max(0.0).sqrt();
             let j_bv = (i0 / FARADAY) * 2.0 * smooth_sinh(coeff * eta);
@@ -431,11 +418,7 @@ impl P2dBatterySolver {
         } else {
             let (mut j_lo, mut j_hi) = if r0 < 0.0 {
                 let mut lo = 0.0;
-                let j_c = if gain > 1e-30 {
-                    ((cs_free - 1.0e-3 * cs_max) / gain).max(1e-6)
-                } else {
-                    1e-6
-                };
+                let j_c = if gain > 1e-30 { ((cs_free - 1.0e-3 * cs_max) / gain).max(1e-6) } else { 1e-6 };
                 let r_c = res_fn(j_c);
                 let mut hi = if r_c >= 0.0 {
                     j_c
@@ -453,11 +436,7 @@ impl P2dBatterySolver {
                 (lo, hi)
             } else {
                 let mut hi = 0.0;
-                let j_c = if gain > 1e-30 {
-                    ((cs_free - 0.9999 * cs_max) / gain).min(-1e-6)
-                } else {
-                    -1e-6
-                };
+                let j_c = if gain > 1e-30 { ((cs_free - 0.9999 * cs_max) / gain).min(-1e-6) } else { -1e-6 };
                 let r_c = res_fn(j_c);
                 let mut lo = if r_c <= 0.0 {
                     j_c
@@ -489,9 +468,7 @@ impl P2dBatterySolver {
                 if r_j.abs() <= tol || span <= tol {
                     break;
                 }
-                let dj = (1e-7 * cur.abs().max(1.0))
-                    .min(0.25 * span)
-                    .max(1e-15 * (1.0 + cur.abs()));
+                let dj = (1e-7 * cur.abs().max(1.0)).min(0.25 * span).max(1e-15 * (1.0 + cur.abs()));
                 let jp = (cur + dj).min(j_hi);
                 let jm = (cur - dj).max(j_lo);
                 let dr = if jp > jm { (res_fn(jp) - res_fn(jm)) / (jp - jm) } else { 0.0 };
@@ -553,7 +530,8 @@ impl P2dBatterySolver {
         }
         for k in 0..np {
             let idx = nn + ns + k;
-            let (j, et, du, _) = self.solve_jn_cell(true, psp[k], pe[idx], ce[idx], cs_free_p[k], rad_p.gain_surf, temp_k);
+            let (j, et, du, _) =
+                self.solve_jn_cell(true, psp[k], pe[idx], ce[idx], cs_free_p[k], rad_p.gain_surf, temp_k);
             jn[idx] = j;
             eta[idx] = et;
             dudt[idx] = du;
@@ -697,7 +675,19 @@ impl P2dBatterySolver {
         let mut last_max_res = f64::INFINITY;
         for _ in 0..40 {
             let (res, _, _, _) = self.eval_residual(
-                &z, &ce_old, &cs_free_n, &cs_free_p, &rad_n, &rad_p, &dx, &eps_e, &eps_s, &a_s, i_app_a_m2, dt, self.temp_k,
+                &z,
+                &ce_old,
+                &cs_free_n,
+                &cs_free_p,
+                &rad_n,
+                &rad_p,
+                &dx,
+                &eps_e,
+                &eps_s,
+                &a_s,
+                i_app_a_m2,
+                dt,
+                self.temp_k,
             );
             let max_res = res.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
             let l2_res = res.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -715,7 +705,19 @@ impl P2dBatterySolver {
                 let mut zp = z.clone();
                 zp[m] += dz;
                 let (rp, _, _, _) = self.eval_residual(
-                    &zp, &ce_old, &cs_free_n, &cs_free_p, &rad_n, &rad_p, &dx, &eps_e, &eps_s, &a_s, i_app_a_m2, dt, self.temp_k,
+                    &zp,
+                    &ce_old,
+                    &cs_free_n,
+                    &cs_free_p,
+                    &rad_n,
+                    &rad_p,
+                    &dx,
+                    &eps_e,
+                    &eps_s,
+                    &a_s,
+                    i_app_a_m2,
+                    dt,
+                    self.temp_k,
                 );
                 for r in 0..n_z {
                     let dr = (rp[r] - res[r]) / dz;
@@ -755,7 +757,19 @@ impl P2dBatterySolver {
                     }
                 }
                 let (r_try, _, _, _) = self.eval_residual(
-                    &z_try, &ce_old, &cs_free_n, &cs_free_p, &rad_n, &rad_p, &dx, &eps_e, &eps_s, &a_s, i_app_a_m2, dt, self.temp_k,
+                    &z_try,
+                    &ce_old,
+                    &cs_free_n,
+                    &cs_free_p,
+                    &rad_n,
+                    &rad_p,
+                    &dx,
+                    &eps_e,
+                    &eps_s,
+                    &a_s,
+                    i_app_a_m2,
+                    dt,
+                    self.temp_k,
                 );
                 let l2_try = r_try.iter().map(|v| v * v).sum::<f64>().sqrt();
                 let max_try = r_try.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
@@ -787,7 +801,19 @@ impl P2dBatterySolver {
         }
 
         let (_, jn, eta, dudt) = self.eval_residual(
-            &z, &ce_old, &cs_free_n, &cs_free_p, &rad_n, &rad_p, &dx, &eps_e, &eps_s, &a_s, i_app_a_m2, dt, self.temp_k,
+            &z,
+            &ce_old,
+            &cs_free_n,
+            &cs_free_p,
+            &rad_n,
+            &rad_p,
+            &dx,
+            &eps_e,
+            &eps_s,
+            &a_s,
+            i_app_a_m2,
+            dt,
+            self.temp_k,
         );
         for i in 0..nx {
             self.ce[i] = z[i].clamp(-60.0, 20.0).exp();
@@ -816,8 +842,7 @@ impl P2dBatterySolver {
         for i in 0..(nx - 1) {
             let dcx = 0.5 * (dx[i] + dx[i + 1]);
             let kh = 2.0 / (1.0 / ke_eff[i] + 1.0 / ke_eff[i + 1]);
-            let i_e = -kh * (self.phi_e[i + 1] - self.phi_e[i]) / dcx
-                + kh * kd_coeff * (z[i + 1] - z[i]) / dcx;
+            let i_e = -kh * (self.phi_e[i + 1] - self.phi_e[i]) / dcx + kh * kd_coeff * (z[i + 1] - z[i]) / dcx;
             q_ohm += i_e * i_e / kh * dcx;
         }
         let sig_n_eff = self.p.sigma_s_n * eps_s[0].powf(self.p.bruggeman);
@@ -875,11 +900,7 @@ impl P2dBatterySolver {
                 break;
             }
         }
-        Ok(P2dResult {
-            steps,
-            final_ce: self.ce.clone(),
-            final_phi_e: self.phi_e.clone(),
-        })
+        Ok(P2dResult { steps, final_ce: self.ce.clone(), final_phi_e: self.phi_e.clone() })
     }
 }
 
@@ -997,7 +1018,8 @@ impl SpmeBatterySolver {
         let th_n = rad_n.mean(&self.cs_n) / self.p.cs_max_n;
         let th_p = rad_p.mean(&self.cs_p) / self.p.cs_max_p;
         let e_li: f64 = (0..nx).map(|i| eps_e[i] * self.ce[i] * dx[i]).sum();
-        let s_li = rad_n.mean(&self.cs_n) * self.p.eps_s_n * self.p.l_n + rad_p.mean(&self.cs_p) * self.p.eps_s_p * self.p.l_p;
+        let s_li =
+            rad_n.mean(&self.cs_n) * self.p.eps_s_n * self.p.l_n + rad_p.mean(&self.cs_p) * self.p.eps_s_p * self.p.l_p;
 
         P2dStepOutput {
             time_s: self.time_s,

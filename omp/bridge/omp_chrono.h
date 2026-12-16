@@ -23,6 +23,10 @@
 extern "C" {
 #endif
 
+// Bridge ABI version. Increment on any breaking change to omp_chrono.h function
+// signatures, enum discriminants, or struct layouts.
+#define OMP_BRIDGE_ABI_VERSION 1
+
 typedef struct OmpSys OmpSys;
 
 enum { OMP_REF_GROUND = -1, OMP_REF_BODY = 0, OMP_REF_NODE = 1 };
@@ -137,6 +141,7 @@ void omp_set_multicore_envelope(OmpSys* s, double envelope);
 void omp_destroy(OmpSys* s);
 const char* omp_last_error(const OmpSys* s);
 const char* omp_chrono_version(void);
+int omp_bridge_abi_version(void);
 void omp_set_gravity(OmpSys* s, const double g[3]);
 // Chrono data directory (vehicle JSON files etc.)
 void omp_set_data_path(const char* path);

@@ -31,8 +31,8 @@
 //! is then nearly full, which is cheap for the few tens of volumes of a loop). Valve controllers act
 //! between sub-steps.
 
-use super::cycle::{Arr, Elem, Hx, Loop, Sec, VMode, HS};
-use super::fluid::{root, Fluid, State, NEAR_CRIT};
+use super::cycle::{Arr, Elem, HS, Hx, Loop, Sec, VMode};
+use super::fluid::{Fluid, NEAR_CRIT, State, root};
 use std::sync::Arc;
 
 /// Scale of the secondary temperature unknown [K].
@@ -306,8 +306,16 @@ pub struct ReversibleLineFlow {
 /// Evaluates a reversible pressure-driven refrigerant line element between ports `a` and `b`
 /// with resistance $R$ [m⁻⁴] ($\Delta p = R\,\dot{m}|\dot{m}|/\rho_{\text{up}}$) and linear-transition
 /// pressure scale `lin` [Pa].
-#[allow(clippy::too_many_arguments)]
-pub fn reversible_line_flow(pa: f64, pb: f64, rho_a: f64, h_a: f64, rho_b: f64, h_b: f64, r: f64, lin: f64) -> ReversibleLineFlow {
+pub fn reversible_line_flow(
+    pa: f64,
+    pb: f64,
+    rho_a: f64,
+    h_a: f64,
+    rho_b: f64,
+    h_b: f64,
+    r: f64,
+    lin: f64,
+) -> ReversibleLineFlow {
     let dp = pa - pb;
     let lin = lin.max(1e-6);
     let r = r.max(1e-30);
@@ -321,11 +329,7 @@ pub fn reversible_line_flow(pa: f64, pb: f64, rho_a: f64, h_a: f64, rho_b: f64, 
 /// Superheat of a state (negative inside the dome: enthalpy deficit over 2 kJ/(kg·K)).
 fn superheat(f: &Fluid, p: f64, h: f64) -> f64 {
     let sat = f.sat(p);
-    if h >= sat.hv {
-        f.state(p, h).t - sat.t
-    } else {
-        (h - sat.hv) / 2000.0
-    }
+    if h >= sat.hv { f.state(p, h).t - sat.t } else { (h - sat.hv) / 2000.0 }
 }
 
 /// Mass and internal energy per volume of a heat exchanger cell: two-phase states with the void
@@ -415,12 +419,21 @@ impl Dynamic {
                     if hx.vol <= 0.0 {
                         return Err(format!("{}: the dynamic model needs an internal volume above zero", hx.comp));
                     }
-                    let states: Vec<(f64, f64)> = (0..n).map(|k| (p, hx.path.get(k + 1).map(|x| x.1).unwrap_or(h))).collect();
+                    let states: Vec<(f64, f64)> =
+                        (0..n).map(|k| (p, hx.path.get(k + 1).map(|x| x.1).unwrap_or(h))).collect();
                     // harmonic mean: the drop of the design cycle equals the rated drop
                     let inv = states.iter().map(|(p, h)| f.state(*p, *h).v).sum::<f64>() / n as f64;
                     let r = resist(n, 1.0 / inv.max(1e-9));
                     for (k, st) in states.iter().enumerate() {
-                        nodes.push(Node { kind: Kind::Hx(i, k), vol: hx.vol / n as f64, cw: s.cw / n as f64, r, lin: lin(n), pair: None, z: s.z });
+                        nodes.push(Node {
+                            kind: Kind::Hx(i, k),
+                            vol: hx.vol / n as f64,
+                            cw: s.cw / n as f64,
+                            r,
+                            lin: lin(n),
+                            pair: None,
+                            z: s.z,
+                        });
                         init.push(*st);
                     }
                     hx_mass += hx.mass;
@@ -428,7 +441,10 @@ impl Dynamic {
                 }
                 Elem::Valve => {
                     if nodes.is_empty() {
-                        return Err(format!("{}: the dynamic model needs a volume (condenser, receiver, …) between the compressor and the valve", lp.valve.comp));
+                        return Err(format!(
+                            "{}: the dynamic model needs a volume (condenser, receiver, …) between the compressor and the valve",
+                            lp.valve.comp
+                        ));
                     }
                     valve_link = Some(nodes.len() - 1);
                     z_valve = s.z;
@@ -441,14 +457,30 @@ impl Dynamic {
                     let m = s.vol * (s.fill * rl + (1.0 - s.fill) * rv);
                     // mixture enthalpy at the design liquid fraction
                     let x = (1.0 - s.fill) * rv * s.vol / m.max(1e-12);
-                    nodes.push(Node { kind: Kind::Receiver(k), vol: s.vol, cw: s.cw, r: resist(1, rl), lin: lin(1), pair: None, z: s.z });
+                    nodes.push(Node {
+                        kind: Kind::Receiver(k),
+                        vol: s.vol,
+                        cw: s.cw,
+                        r: resist(1, rl),
+                        lin: lin(1),
+                        pair: None,
+                        z: s.z,
+                    });
                     init.push((p, sat.hl + x * (sat.hv - sat.hl)));
                     mass += m;
                     h = sat.hl;
                 }
                 Elem::Accum(k) => {
                     let sat = f.sat(p);
-                    nodes.push(Node { kind: Kind::Accum(k), vol: s.vol, cw: s.cw, r: resist(1, 1.0 / sat.vv), lin: lin(1), pair: None, z: s.z });
+                    nodes.push(Node {
+                        kind: Kind::Accum(k),
+                        vol: s.vol,
+                        cw: s.cw,
+                        r: resist(1, 1.0 / sat.vv),
+                        lin: lin(1),
+                        pair: None,
+                        z: s.z,
+                    });
                     init.push((p, sat.hv));
                     mass += s.vol / sat.vv;
                     h = sat.hv;
@@ -460,7 +492,15 @@ impl Dynamic {
                     for c in 0..IHX_CELLS {
                         let hc = h + dh * (c + 1) as f64 / IHX_CELLS as f64;
                         let v = s.vol.max(1e-7) / IHX_CELLS as f64;
-                        nodes.push(Node { kind: if hot { Kind::IhxHot(k, c) } else { Kind::IhxCold(k, c) }, vol: v, cw: s.cw / IHX_CELLS as f64, r, lin: lin(IHX_CELLS), pair: None, z: s.z });
+                        nodes.push(Node {
+                            kind: if hot { Kind::IhxHot(k, c) } else { Kind::IhxCold(k, c) },
+                            vol: v,
+                            cw: s.cw / IHX_CELLS as f64,
+                            r,
+                            lin: lin(IHX_CELLS),
+                            pair: None,
+                            z: s.z,
+                        });
                         init.push((p, hc));
                         mass += v * f.state(p, hc).rho();
                     }
@@ -470,12 +510,18 @@ impl Dynamic {
         }
         let valve_link = valve_link.ok_or("the loop has no expansion valve")?;
         if valve_link + 1 >= nodes.len() {
-            return Err(format!("{}: the dynamic model needs a volume (evaporator, …) between the valve and the compressor", lp.valve.comp));
+            return Err(format!(
+                "{}: the dynamic model needs a volume (evaporator, …) between the valve and the compressor",
+                lp.valve.comp
+            ));
         }
         // counter-flow pairs of the internal heat exchangers, and their conductances from the design cycle
         for i in 0..nodes.len() {
             if let Kind::IhxHot(k, c) = nodes[i].kind {
-                let j = nodes.iter().position(|n| n.kind == Kind::IhxCold(k, IHX_CELLS - 1 - c)).ok_or("internal heat exchanger without a cold side")?;
+                let j = nodes
+                    .iter()
+                    .position(|n| n.kind == Kind::IhxCold(k, IHX_CELLS - 1 - c))
+                    .ok_or("internal heat exchanger without a cold side")?;
                 nodes[i].pair = Some(j);
                 nodes[j].pair = Some(i);
             }
@@ -488,7 +534,11 @@ impl Dynamic {
                 let (th, tc) = (t(ix.hot_in.0, ix.hot_in.1), t(ix.cold_in.0, ix.cold_in.1));
                 let a = th - t(ix.cold_in.0, ix.cold_in.1 + ix.q / mdot_ref);
                 let b = t(ix.hot_in.0, ix.hot_in.1 - ix.q / mdot_ref) - tc;
-                let lmtd = if a > 0.1 && b > 0.1 { if (a - b).abs() < 1e-3 { a } else { (a - b) / (a / b).ln() } } else { 0.0 };
+                let lmtd = if a > 0.1 && b > 0.1 {
+                    if (a - b).abs() < 1e-3 { a } else { (a - b) / (a / b).ln() }
+                } else {
+                    0.0
+                };
                 if lmtd > 0.1 && ix.q > 0.0 {
                     ix.q / lmtd
                 } else {
@@ -508,7 +558,10 @@ impl Dynamic {
             _ => lp.valve.cda,
         };
         if area_ref <= 0.0 || !area_ref.is_finite() {
-            return Err(format!("{}: no flow area (check C_d·A, or that the design cycle has a pressure difference)", lp.valve.comp));
+            return Err(format!(
+                "{}: no flow area (check C_d·A, or that the design cycle has a pressure difference)",
+                lp.valve.comp
+            ));
         }
         if !spec.start_running {
             let v_hx: f64 = nodes.iter().filter(|n| matches!(n.kind, Kind::Hx(..))).map(|n| n.vol).sum();
@@ -535,11 +588,37 @@ impl Dynamic {
         let u = if spec.start_running { 1.0 } else { 0.0 };
         let eev_pos = match (&lp.valve.eev, spec.start_running) {
             (Some(ev), true) => ev.position_for(area_ref).ok_or_else(|| {
-                format!("{}: the design cycle needs C_d·A = {:.3} mm², more than the valve passes fully open ({:.3} mm²)", lp.valve.comp, area_ref * 1e6, ev.cda_max * 1e6)
+                format!(
+                    "{}: the design cycle needs C_d·A = {:.3} mm², more than the valve passes fully open ({:.3} mm²)",
+                    lp.valve.comp,
+                    area_ref * 1e6,
+                    ev.cda_max * 1e6
+                )
             })?,
             _ => 0.0,
         };
-        let mut d = Dynamic { spec, nodes, valve_link, z_valve, y, ihx_g, mdot_ref, area_ref, u, u_i: 1.0, sensed, h_cur: spec.h_max, was_running: spec.start_running, floored: false, charge, valve_mdot: 0.0, opening: u, eev_pos, ext: None, substeps: 0 };
+        let mut d = Dynamic {
+            spec,
+            nodes,
+            valve_link,
+            z_valve,
+            y,
+            ihx_g,
+            mdot_ref,
+            area_ref,
+            u,
+            u_i: 1.0,
+            sensed,
+            h_cur: spec.h_max,
+            was_running: spec.start_running,
+            floored: false,
+            charge,
+            valve_mdot: 0.0,
+            opening: u,
+            eev_pos,
+            ext: None,
+            substeps: 0,
+        };
         if lp.valve.eev.is_some() {
             d.opening = d.eev_pos;
         }
@@ -595,7 +674,9 @@ impl Dynamic {
     /// Heat into the refrigerant of volume `i` [W].
     fn heat(&self, i: usize, pr: &[Props]) -> f64 {
         match (self.nodes[i].kind, self.nodes[i].pair) {
-            (Kind::IhxHot(k, _), Some(j)) | (Kind::IhxCold(k, _), Some(j)) => self.ihx_g[k] / IHX_CELLS as f64 * (pr[j].st.t - pr[i].st.t),
+            (Kind::IhxHot(k, _), Some(j)) | (Kind::IhxCold(k, _), Some(j)) => {
+                self.ihx_g[k] / IHX_CELLS as f64 * (pr[j].st.t - pr[i].st.t)
+            }
             _ => pr[i].q,
         }
     }
@@ -678,7 +759,16 @@ impl Dynamic {
             r += 0.5 / (inp.area * inp.area).max(1e-30);
         }
         // bidirectional pressure-driven flow with smooth upwind density and enthalpy donor swapping
-        let fl = reversible_line_flow(a.st.p + ha, b.st.p + hb, a.rho_out, a.h_out, b.st.rho(), b.st.h, r, self.nodes[i].lin);
+        let fl = reversible_line_flow(
+            a.st.p + ha,
+            b.st.p + hb,
+            a.rho_out,
+            a.h_out,
+            b.st.rho(),
+            b.st.h,
+            r,
+            self.nodes[i].lin,
+        );
         Flow { mdot: fl.mdot, h_from: fl.h_upwind, h_to: fl.h_upwind }
     }
 
@@ -697,7 +787,11 @@ impl Dynamic {
                 match hx.sec {
                     Sec::Stream { c, arr } if arr != Arr::Cross && c * hx.fan_now > 1e-9 => {
                         // the stream enters at the refrigerant inlet (parallel) or outlet (counter)
-                        let up = if arr == Arr::Parallel { (k > 0).then(|| i - 1) } else { (k + 1 < hx.nseg).then(|| i + 1) };
+                        let up = if arr == Arr::Parallel {
+                            (k > 0).then(|| i - 1)
+                        } else {
+                            (k + 1 < hx.nseg).then(|| i + 1)
+                        };
                         let ts = up.map(|u| pr[u].ts - pr[u].q / (c * hx.fan_now)).unwrap_or(hx.t_sec);
                         (p.ts - ts) / TS
                     }
@@ -841,7 +935,8 @@ impl Dynamic {
                 lam *= 0.5;
             }
             let (yn, e, _) = best?;
-            let moved = yn.iter().zip(&y).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0, f64::max);
+            let moved =
+                yn.iter().zip(&y).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0, f64::max);
             y = yn;
             (pr, fl, r, nr) = e;
             if moved < 1e-9 && nr < 1e-4 {
@@ -863,11 +958,7 @@ impl Dynamic {
             cmd.clamp(0.0, 1.0)
         } else {
             self.control_law(lp, h);
-            if running {
-                ev.stroke(self.u * self.area_ref / ev.cda_max).clamp(ev.pos_min, 1.0)
-            } else {
-                0.0
-            }
+            if running { ev.stroke(self.u * self.area_ref / ev.cda_max).clamp(ev.pos_min, 1.0) } else { 0.0 }
         };
         self.eev_pos = ev.advance(self.eev_pos, target, h);
         let x = ev.quantize(self.eev_pos);
@@ -895,7 +986,9 @@ impl Dynamic {
             }
             VMode::Txv(set) => {
                 let Some(bulb) = lp.bulb else { return };
-                let Some(i) = self.nodes.iter().position(|n| n.kind == Kind::Hx(bulb, lp.hxs[bulb].nseg - 1)) else { return };
+                let Some(i) = self.nodes.iter().position(|n| n.kind == Kind::Hx(bulb, lp.hxs[bulb].nseg - 1)) else {
+                    return;
+                };
                 let sh = superheat(&lp.fluid, self.y[i][0].exp(), self.y[i][1] * HS);
                 self.sensed = sh + (self.sensed - sh) * lag(self.spec.tau);
                 self.sensed - set
@@ -940,7 +1033,10 @@ impl Dynamic {
             let Some((y, it)) = self.newton(lp, &inp, h) else {
                 self.h_cur = 0.5 * h;
                 if self.h_cur < 1e-7 {
-                    return Err(format!("{}: the dynamic refrigerant loop did not converge (time step below 1e-7 s); check the volumes, pressure drops and flow areas", lp.comp.comp));
+                    return Err(format!(
+                        "{}: the dynamic refrigerant loop did not converge (time step below 1e-7 s); check the volumes, pressure drops and flow areas",
+                        lp.comp.comp
+                    ));
                 }
                 continue;
             };
@@ -1156,11 +1252,7 @@ fn hx_heat(hx: &Hx, st: &State, ts: f64) -> (f64, f64, f64) {
         Sec::Wall => ua,
         Sec::Stream { c, arr } => {
             let c = c * hx.fan_now / if arr == Arr::Cross { n } else { 1.0 };
-            if c > 1e-9 {
-                c * (1.0 - (-ua / c).exp())
-            } else {
-                0.0
-            }
+            if c > 1e-9 { c * (1.0 - (-ua / c).exp()) } else { 0.0 }
         }
     };
     // moist air: the latent potential adds to the driving temperature difference

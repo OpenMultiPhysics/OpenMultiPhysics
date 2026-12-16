@@ -20,18 +20,23 @@
 //! obstacles, baffle (image) symmetry for semi-unbounded problems and the hybrid FE–WB model.
 //! Units are SI; angles of attributes are in degrees.
 
-use super::{LEVELS_MULTI, PARTITION_SECTORS, REGION_CAVITY, REGION_FE, acoustic_comps, mic_points};
-use crate::assemble::P;
+use super::{
+    AcBaffleParams, AcDomainParams, AcLevelParams, LEVELS_MULTI, PARTITION_SECTORS, REGION_CAVITY, REGION_FE,
+    acoustic_comps, mic_points,
+};
 use crate::geom::eval::{EvaluatedPrimitive, case_env, eval_asset_cached, eval_preview};
 use crate::geom::{BoolOpOrMod, GeomDim, GeomOp, GeomSelector, GeometryAsset, ParamEnv, PreviewMesh, eval_v2, eval_v3};
 use crate::model::{Component, Project};
+use crate::params::P;
 use num_complex::Complex64 as C64;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 use wbm::build2d::{self, Poly2, Region2, rect, regular_polygon};
 use wbm::build3d::{self, BoxSpec, ConvexObstacle};
 use wbm::geom::FaceGeom;
-use wbm::model::{Baffle, Bc, Defaults, Dim as WDim, Exterior, Face, Fluid, Model, PlaneWave, Source, SourceKind, Subdomain};
+use wbm::model::{
+    Baffle, Bc, Defaults, Dim as WDim, Exterior, Face, Fluid, Model, PlaneWave, Source, SourceKind, Subdomain,
+};
 
 /// Complex amplitude of an excitation attribute (`vn`, `strength`, `amp`) of a component.
 type Excite<'a> = &'a dyn Fn(&Component, &str) -> Result<C64, String>;
@@ -83,7 +88,8 @@ fn mark_2d_interfaces(subs: &mut [Subdomain]) {
             let (left, right) = subs.split_at_mut(j);
             for fa in left[i].faces.iter_mut() {
                 for fb in right[0].faces.iter_mut() {
-                    if let (FaceGeom::Segment { a: a0, b: a1 }, FaceGeom::Segment { a: b0, b: b1 }) = (&fa.geom, &fb.geom)
+                    if let (FaceGeom::Segment { a: a0, b: a1 }, FaceGeom::Segment { a: b0, b: b1 }) =
+                        (&fa.geom, &fb.geom)
                         && same_seg(*a0, *a1, *b0, *b1)
                     {
                         fa.bc = Bc::Interface;
@@ -141,14 +147,7 @@ fn box_face_loops(center: [f64; 3], size: [f64; 3], rot_deg: [f64; 3]) -> [Vec<[
         [center[0] + q[0], center[1] + q[1], center[2] + q[2]]
     });
     // Outward-oriented quads in order: x-, x+, y-, y+, z-, z+
-    const FACES: [[usize; 4]; 6] = [
-        [0, 4, 7, 3],
-        [1, 2, 6, 5],
-        [0, 1, 5, 4],
-        [3, 7, 6, 2],
-        [0, 3, 2, 1],
-        [4, 5, 6, 7],
-    ];
+    const FACES: [[usize; 4]; 6] = [[0, 4, 7, 3], [1, 2, 6, 5], [0, 1, 5, 4], [3, 7, 6, 2], [0, 3, 2, 1], [4, 5, 6, 7]];
     FACES.map(|f| f.iter().map(|&i| corners[i]).collect())
 }
 
@@ -187,7 +186,8 @@ fn extract_face_loops_from_preview(preview: &PreviewMesh) -> Vec<Vec<[f64; 3]>> 
             let max_steps = total_edges + 2;
             for _ in 0..max_steps {
                 loop_pts.push(preview.verts[cur as usize]);
-                let Some(next) = adj.get_mut(&cur).and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) }) else {
+                let Some(next) = adj.get_mut(&cur).and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) })
+                else {
                     break;
                 };
                 cur = next;
@@ -211,11 +211,7 @@ fn extract_face_loops_from_preview(preview: &PreviewMesh) -> Vec<Vec<[f64; 3]>> 
                 let c = preview.verts[t[2] as usize];
                 let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                 let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-                let cr = [
-                    ab[1] * ac[2] - ab[2] * ac[1],
-                    ab[2] * ac[0] - ab[0] * ac[2],
-                    ab[0] * ac[1] - ab[1] * ac[0],
-                ];
+                let cr = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
                 if cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] > 1e-24 {
                     loops.push(vec![a, b, c]);
                 }
@@ -352,10 +348,18 @@ fn match_2d_edge_iface(iface_name: &str, asset: &GeometryAsset, pts: &[[f64; 2]]
         }
         let tol = 1e-6 * (1.0 + (hi[0] - lo[0]).max(hi[1] - lo[1]));
         let idx = match iface_name {
-            "x min" => (0..4).filter(|&i| (pts[i][0] - lo[0]).abs() < tol && (pts[(i + 1) % 4][0] - lo[0]).abs() < tol).collect(),
-            "x max" => (0..4).filter(|&i| (pts[i][0] - hi[0]).abs() < tol && (pts[(i + 1) % 4][0] - hi[0]).abs() < tol).collect(),
-            "y min" => (0..4).filter(|&i| (pts[i][1] - lo[1]).abs() < tol && (pts[(i + 1) % 4][1] - lo[1]).abs() < tol).collect(),
-            "y max" => (0..4).filter(|&i| (pts[i][1] - hi[1]).abs() < tol && (pts[(i + 1) % 4][1] - hi[1]).abs() < tol).collect(),
+            "x min" => (0..4)
+                .filter(|&i| (pts[i][0] - lo[0]).abs() < tol && (pts[(i + 1) % 4][0] - lo[0]).abs() < tol)
+                .collect(),
+            "x max" => (0..4)
+                .filter(|&i| (pts[i][0] - hi[0]).abs() < tol && (pts[(i + 1) % 4][0] - hi[0]).abs() < tol)
+                .collect(),
+            "y min" => (0..4)
+                .filter(|&i| (pts[i][1] - lo[1]).abs() < tol && (pts[(i + 1) % 4][1] - lo[1]).abs() < tol)
+                .collect(),
+            "y max" => (0..4)
+                .filter(|&i| (pts[i][1] - hi[1]).abs() < tol && (pts[(i + 1) % 4][1] - hi[1]).abs() < tol)
+                .collect(),
             _ => Vec::new(),
         };
         return idx;
@@ -394,7 +398,8 @@ fn match_3d_face_iface(iface_name: &str, asset: &GeometryAsset, faces: &[Vec<[f6
                 GeomSelector::Sphere { center, radius } => {
                     for (fi, vs) in faces.iter().enumerate() {
                         let c = centroid(vs);
-                        let d = ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + (c[2] - center[2]).powi(2)).sqrt();
+                        let d = ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + (c[2] - center[2]).powi(2))
+                            .sqrt();
                         if d <= *radius {
                             out.push(fi);
                         }
@@ -423,7 +428,8 @@ fn match_3d_face_iface(iface_name: &str, asset: &GeometryAsset, faces: &[Vec<[f6
                     let mut cands = Vec::new();
                     for (fi, vs) in faces.iter().enumerate() {
                         let ok = vs.iter().all(|v| {
-                            let d = (v[0] - point[0]) * nrm[0] + (v[1] - point[1]) * nrm[1] + (v[2] - point[2]) * nrm[2];
+                            let d =
+                                (v[0] - point[0]) * nrm[0] + (v[1] - point[1]) * nrm[1] + (v[2] - point[2]) * nrm[2];
                             d.abs() <= *tol
                         });
                         if ok {
@@ -506,7 +512,8 @@ fn match_tri_against_iface(
             GeomSelector::All => true,
             GeomSelector::Box { min, max } => (0..3).all(|k| cen[k] >= min[k] && cen[k] <= max[k]),
             GeomSelector::Sphere { center, radius } => {
-                ((cen[0] - center[0]).powi(2) + (cen[1] - center[1]).powi(2) + (cen[2] - center[2]).powi(2)).sqrt() <= *radius
+                ((cen[0] - center[0]).powi(2) + (cen[1] - center[1]).powi(2) + (cen[2] - center[2]).powi(2)).sqrt()
+                    <= *radius
             }
             GeomSelector::Plane { point, normal, tol } => {
                 let nl = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
@@ -515,7 +522,8 @@ fn match_tri_against_iface(
                 } else {
                     let nrm = [normal[0] / nl, normal[1] / nl, normal[2] / nl];
                     [a, b, c].iter().all(|v| {
-                        ((v[0] - point[0]) * nrm[0] + (v[1] - point[1]) * nrm[1] + (v[2] - point[2]) * nrm[2]).abs() <= *tol
+                        ((v[0] - point[0]) * nrm[0] + (v[1] - point[1]) * nrm[1] + (v[2] - point[2]) * nrm[2]).abs()
+                            <= *tol
                     })
                 }
             }
@@ -552,10 +560,7 @@ impl<'a> Env<'a> {
     }
 
     fn asset_of(&self, c: &'a Component) -> Result<&'a GeometryAsset, String> {
-        let gr = c
-            .geom
-            .as_ref()
-            .ok_or_else(|| format!("{}: bind a Geometry Asset", c.name))?;
+        let gr = c.geom.as_ref().ok_or_else(|| format!("{}: bind a Geometry Asset", c.name))?;
         self.project
             .geometry(gr.asset_id)
             .ok_or_else(|| format!("{}: Geometry Asset #{} not found", c.name, gr.asset_id))
@@ -597,11 +602,7 @@ impl<'a> Env<'a> {
 
     /// The Acoustic Walls wired specifically to `interface` of `parent` (e.g. baffle `"walls"`).
     fn walls(&self, parent: &Component, interface: &str) -> Vec<&'a Component> {
-        self.wired_walls(parent)
-            .into_iter()
-            .filter(|(_, iface)| iface == interface)
-            .map(|(w, _)| w)
-            .collect()
+        self.wired_walls(parent).into_iter().filter(|(_, iface)| iface == interface).map(|(w, _)| w).collect()
     }
 
     /// Single-circle / single-sphere primitive if `asset` is one enabled Circle/Sphere with no walls.
@@ -614,9 +615,7 @@ impl<'a> Env<'a> {
             Some(EvaluatedPrimitive::Circle { center, radius }) if !self.dim3 => {
                 Ok(Some(([center[0], center[1], 0.0], radius)))
             }
-            Some(EvaluatedPrimitive::Sphere { center, radius }) if self.dim3 => {
-                Ok(Some((center, radius)))
-            }
+            Some(EvaluatedPrimitive::Sphere { center, radius }) if self.dim3 => Ok(Some((center, radius))),
             _ => Ok(None),
         }
     }
@@ -625,9 +624,7 @@ impl<'a> Env<'a> {
     fn single_box(&self, c: &'a Component) -> Result<Option<BoxRectSpec>, String> {
         let asset = self.asset_of(c)?;
         match asset.single_primitive(&self.geom_env)? {
-            Some(EvaluatedPrimitive::Box { center, size, rot_deg }) => {
-                Ok(Some((center, size, rot_deg)))
-            }
+            Some(EvaluatedPrimitive::Box { center, size, rot_deg }) => Ok(Some((center, size, rot_deg))),
             Some(EvaluatedPrimitive::Rect { center, size, angle_deg }) => {
                 Ok(Some(([center[0], center[1], 0.0], [size[0], size[1], 0.0], [0.0, 0.0, angle_deg])))
             }
@@ -695,10 +692,8 @@ impl<'a> Env<'a> {
                     return Ok(vec![build_poly(pts)?]);
                 }
                 GeomOp::Polygon { pts } => {
-                    let v: Vec<[f64; 2]> = pts
-                        .iter()
-                        .map(|p| eval_v2(p, &self.geom_env, "m"))
-                        .collect::<Result<_, _>>()?;
+                    let v: Vec<[f64; 2]> =
+                        pts.iter().map(|p| eval_v2(p, &self.geom_env, "m")).collect::<Result<_, _>>()?;
                     return Ok(vec![build_poly(v)?]);
                 }
                 GeomOp::Circle { center, radius } => {
@@ -712,10 +707,7 @@ impl<'a> Env<'a> {
         }
 
         let outcome = eval_asset_cached(asset, &self.geom_env, Some(&self.project.geometries))?;
-        let g2 = outcome
-            .geom2d
-            .as_ref()
-            .ok_or_else(|| format!("{}: failed to evaluate 2D geometry", c.name))?;
+        let g2 = outcome.geom2d.as_ref().ok_or_else(|| format!("{}: failed to evaluate 2D geometry", c.name))?;
         let tol = g2.auto_tol();
         let rings = g2.region(tol);
         if rings.is_empty() {
@@ -755,7 +747,10 @@ impl<'a> Env<'a> {
         let pts = if !preview.verts.is_empty() { &preview.verts } else { &preview.edge_pts };
         let mut r = 0.0f64;
         for p in pts {
-            let d = ((p[0] - ctr[0]).powi(2) + (p[1] - ctr[1]).powi(2) + if self.dim3 { (p[2] - ctr[2]).powi(2) } else { 0.0 }).sqrt();
+            let d = ((p[0] - ctr[0]).powi(2)
+                + (p[1] - ctr[1]).powi(2)
+                + if self.dim3 { (p[2] - ctr[2]).powi(2) } else { 0.0 })
+            .sqrt();
             r = r.max(d);
         }
         Ok((ctr, r))
@@ -798,18 +793,30 @@ impl<'a> Env<'a> {
             if let Ok(preview) = eval_preview(asset, &self.geom_env, Some(&self.project.geometries))
                 && let Some((lo, hi)) = preview_aabb(&preview)
             {
-                return Ok([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), if self.dim3 { 0.5 * (lo[2] + hi[2]) } else { 0.0 }]);
+                return Ok([
+                    0.5 * (lo[0] + hi[0]),
+                    0.5 * (lo[1] + hi[1]),
+                    if self.dim3 { 0.5 * (lo[2] + hi[2]) } else { 0.0 },
+                ]);
             }
         }
         dp.vec3("center")
     }
 
     /// Truncation radius of an unbounded domain: explicit `radius`, else 1.2 × max obstacle reach.
-    fn truncation(&self, d: &'a Component, obstacles: &[&'a Component], center: [f64; 3]) -> Result<(f64, f64), String> {
+    fn truncation(
+        &self,
+        d: &'a Component,
+        obstacles: &[&'a Component],
+        center: [f64; 3],
+    ) -> Result<(f64, f64), String> {
         let mut reach: f64 = 0.0;
         for o in obstacles {
             let (c, ext) = self.center_and_extent(o)?;
-            let dist = ((c[0] - center[0]).powi(2) + (c[1] - center[1]).powi(2) + if self.dim3 { (c[2] - center[2]).powi(2) } else { 0.0 }).sqrt();
+            let dist = ((c[0] - center[0]).powi(2)
+                + (c[1] - center[1]).powi(2)
+                + if self.dim3 { (c[2] - center[2]).powi(2) } else { 0.0 })
+            .sqrt();
             reach = reach.max(dist + ext);
         }
         let given = self.q(d).num("radius")?;
@@ -827,13 +834,24 @@ impl<'a> Env<'a> {
 /// complex excitation amplitudes given by `ex(component, attribute)` ("vn" of vibrating obstacles
 /// and walls, "strength" of sources, "amp" of plane waves); returns the model and the microphone
 /// positions.
-pub fn build_model_with(project: &Project, case: usize, comp: &Component, ex: Excite<'_>) -> Result<(Model, Vec<[f64; 3]>), String> {
+pub fn build_model_with(
+    project: &Project,
+    case: usize,
+    comp: &Component,
+    ex: Excite<'_>,
+) -> Result<(Model, Vec<[f64; 3]>), String> {
     build_model_with_sources(project, case, comp, ex, &[])
 }
 
 /// [`build_model_with`] plus point sources that do not come from components: the equivalent sources of a
 /// CFD rotor at one blade passing harmonic ([`crate::cfd::acoustic::RotorSource::equivalent_sources`]).
-pub fn build_model_with_sources(project: &Project, case: usize, comp: &Component, ex: Excite<'_>, extra: &[Source]) -> Result<(Model, Vec<[f64; 3]>), String> {
+pub fn build_model_with_sources(
+    project: &Project,
+    case: usize,
+    comp: &Component,
+    ex: Excite<'_>,
+    extra: &[Source],
+) -> Result<(Model, Vec<[f64; 3]>), String> {
     // deterministic order (component ids, i.e. creation order)
     let comps: Vec<&Component> = acoustic_comps(project, comp);
     let d = match of(&comps, "ac_domain").as_slice() {
@@ -842,24 +860,18 @@ pub fn build_model_with_sources(project: &Project, case: usize, comp: &Component
         _ => return Err("only one Acoustic Fluid Domain per model".into()),
     };
     let dp = pq(d, project, case);
-    let dim3 = dp.choice("adim") == "3D";
-    let c_snd = dp.num("c")?;
-    let rho_f = dp.num("rho")?;
+    let dpar = AcDomainParams::try_read(&dp)?;
+    let dim3 = dpar.adim == "3D";
+    let c_snd = dpar.c;
+    let rho_f = dpar.rho;
     if !(c_snd > 0.0 && c_snd.is_finite()) {
         return Err(format!("{}: acoustic speed of sound c must be > 0 (got {c_snd})", d.name));
     }
     if !(rho_f > 0.0 && rho_f.is_finite()) {
         return Err(format!("{}: acoustic fluid density rho must be > 0 (got {rho_f})", d.name));
     }
-    let fluid = Fluid { c: c_snd, rho: rho_f, eta: dp.num("eta")? };
-    let env = Env {
-        project,
-        case,
-        ex,
-        zc: fluid.c * fluid.rho,
-        dim3,
-        geom_env: case_env(&project.cases, case),
-    };
+    let fluid = Fluid { c: c_snd, rho: rho_f, eta: dpar.eta };
+    let env = Env { project, case, ex, zc: fluid.c * fluid.rho, dim3, geom_env: case_env(&project.cases, case) };
     let mut m = Model {
         name: d.name.clone(),
         description: String::new(),
@@ -876,18 +888,16 @@ pub fn build_model_with_sources(project: &Project, case: usize, comp: &Component
         analytic: None,
         defaults: Defaults::default(),
     };
-    let (obstacles, blocks, baffles, levels) = (
-        of(&comps, "ac_obstacle"),
-        of(&comps, "ac_block"),
-        of(&comps, "ac_baffle"),
-        of(&comps, "ac_level"),
-    );
-    let region = dp.choice("region");
+    let (obstacles, blocks, baffles, levels) =
+        (of(&comps, "ac_obstacle"), of(&comps, "ac_block"), of(&comps, "ac_baffle"), of(&comps, "ac_level"));
+    let region = dpar.region.as_str();
     if baffles.len() > 1 {
         return Err("only one Acoustic Baffle per model".into());
     }
     if region != REGION_CAVITY && !blocks.is_empty() {
-        return Err("Acoustic Blocks are the cells of a bounded cavity: set the domain region to 'Bounded (cavity)'".into());
+        return Err(
+            "Acoustic Blocks are the cells of a bounded cavity: set the domain region to 'Bounded (cavity)'".into()
+        );
     }
     if region == REGION_CAVITY && (!baffles.is_empty() || !levels.is_empty()) {
         return Err("a baffle and transparent levels belong to an unbounded domain".into());
@@ -908,7 +918,8 @@ pub fn build_model_with_sources(project: &Project, case: usize, comp: &Component
     }
     for c in comps.iter().filter(|c| c.kind == "ac_source") {
         let q = pq(c, project, case);
-        let kind = if q.choice("skind").starts_with("Volume") { SourceKind::VolumeVelocity } else { SourceKind::Amplitude };
+        let kind =
+            if q.choice("skind").starts_with("Volume") { SourceKind::VolumeVelocity } else { SourceKind::Amplitude };
         m.sources.push(Source { pos: q.vec3("pos")?, strength: (env.ex)(c, "strength")?, kind });
     }
     m.sources.extend(extra.iter().cloned());
@@ -929,11 +940,17 @@ pub fn build_model_with_sources(project: &Project, case: usize, comp: &Component
 impl<'a> Env<'a> {
     /// Unbounded domain without baffle: outgoing waves outside the truncation circle / sphere,
     /// the obstacles inside it, each obstacle its own level in a multi-level model.
-    fn unbounded(&self, m: &mut Model, d: &'a Component, obstacles: &[&'a Component], levels: &[&'a Component]) -> Result<(), String> {
-        let dp = self.q(d);
+    fn unbounded(
+        &self,
+        m: &mut Model,
+        d: &'a Component,
+        obstacles: &[&'a Component],
+        levels: &[&'a Component],
+    ) -> Result<(), String> {
+        let dp = AcDomainParams::try_read(&self.q(d))?;
         let center = self.domain_center(d)?;
         let (r, reach) = self.truncation(d, obstacles, center)?;
-        let multi = dp.choice("levels") == LEVELS_MULTI || !levels.is_empty();
+        let multi = dp.levels == LEVELS_MULTI || !levels.is_empty();
         let mut circles: Vec<(&'a Component, [f64; 3], f64)> = Vec::new();
         for &o in obstacles {
             if let Some((c, a)) = self.single_circle_or_sphere(o)? {
@@ -948,7 +965,10 @@ impl<'a> Env<'a> {
                 // spheres: each its own unbounded subdomain (multi-level WBM), exact on the surface
                 let mut exts = vec![];
                 for (o, c, a) in circles {
-                    exts.push(Exterior::new(c, a).with_faces(vec![Face { geom: FaceGeom::Sphere { c, r: a }, bc: self.bc(o)? }]));
+                    exts.push(
+                        Exterior::new(c, a)
+                            .with_faces(vec![Face { geom: FaceGeom::Sphere { c, r: a }, bc: self.bc(o)? }]),
+                    );
                 }
                 m.exterior = Some(exts.remove(0));
                 m.exteriors = exts;
@@ -961,29 +981,41 @@ impl<'a> Env<'a> {
                 return Err("3D unbounded acoustic models take spheres or one convex obstacle".into());
             }
             let v = 2.5 * r.max(reach);
-            m.defaults.view = vec![center[0] - v, center[1] - v, center[2] - v, center[0] + v, center[1] + v, center[2] + v];
+            m.defaults.view =
+                vec![center[0] - v, center[1] - v, center[2] - v, center[0] + v, center[1] + v, center[2] + v];
             return Ok(());
         }
         if multi {
             // one level per obstacle: exact outgoing expansion on a circle, sectors around other shapes
-            let span = (dp.num("span")?.max(1.0)) / 180.0 * PI;
+            let span = (dp.span.max(1.0)) / 180.0 * PI;
             let (mut subs, mut exts) = (vec![], vec![]);
             for o in obstacles {
                 if let Some((_, c, a)) = circles.iter().find(|x| x.0.id == o.id) {
-                    exts.push(Exterior::new([c[0], c[1], 0.0], *a).with_faces(vec![Face { geom: FaceGeom::Arc { c: [c[0], c[1]], r: *a, t0: 0.0, t1: 2.0 * PI }, bc: self.bc(o)? }]));
+                    exts.push(Exterior::new([c[0], c[1], 0.0], *a).with_faces(vec![Face {
+                        geom: FaceGeom::Arc { c: [c[0], c[1]], r: *a, t0: 0.0, t1: 2.0 * PI },
+                        bc: self.bc(o)?,
+                    }]));
                 } else {
                     let q = self.q(o);
                     let (c, ext) = self.center_and_extent(o)?;
                     let given = q.num("truncation")?;
                     let rt = if given > 0.0 { given } else { 1.5 * ext };
-                    subs.extend(build2d::sector_partition(&self.polygon(o)?, [c[0], c[1]], rt, span).map_err(|e| format!("{}: {e}", o.name))?);
+                    subs.extend(
+                        build2d::sector_partition(&self.polygon(o)?, [c[0], c[1]], rt, span)
+                            .map_err(|e| format!("{}: {e}", o.name))?,
+                    );
                     exts.push(Exterior::new([c[0], c[1], 0.0], rt));
                 }
             }
             for l in levels {
-                let q = self.q(l);
-                let (c, a) = (q.vec3("center")?, q.num("radius")?);
-                subs.push(Subdomain { faces: vec![Face { geom: FaceGeom::Arc { c: [c[0], c[1]], r: a, t0: 0.0, t1: 2.0 * PI }, bc: Bc::Interface }] });
+                let lp = AcLevelParams::try_read(&self.q(l))?;
+                let (c, a) = (lp.center, lp.radius);
+                subs.push(Subdomain {
+                    faces: vec![Face {
+                        geom: FaceGeom::Arc { c: [c[0], c[1]], r: a, t0: 0.0, t1: 2.0 * PI },
+                        bc: Bc::Interface,
+                    }],
+                });
                 exts.push(Exterior::new([c[0], c[1], 0.0], a));
             }
             if exts.is_empty() {
@@ -1010,13 +1042,17 @@ impl<'a> Env<'a> {
         {
             // a single centered circle: outgoing Hankel waves directly on its surface (exact)
             let a = circles[0].2;
-            m.exterior = Some(Exterior::new(center, a).with_faces(vec![Face { geom: FaceGeom::Arc { c: [center[0], center[1]], r: a, t0: 0.0, t1: 2.0 * PI }, bc: self.bc(circles[0].0)? }]));
-        } else if dp.choice("partition") == PARTITION_SECTORS {
+            m.exterior = Some(Exterior::new(center, a).with_faces(vec![Face {
+                geom: FaceGeom::Arc { c: [center[0], center[1]], r: a, t0: 0.0, t1: 2.0 * PI },
+                bc: self.bc(circles[0].0)?,
+            }]));
+        } else if dp.partition == PARTITION_SECTORS {
             if obstacles.len() != 1 {
                 return Err("the sector partition takes one convex obstacle around the center".into());
             }
-            let span = dp.num("span")?.max(1.0) / 180.0 * PI;
-            m.subdomains = build2d::sector_partition(&self.polygon(obstacles[0])?, [center[0], center[1]], r, span).map_err(|e| format!("{}: {e}", obstacles[0].name))?;
+            let span = dp.span.max(1.0) / 180.0 * PI;
+            m.subdomains = build2d::sector_partition(&self.polygon(obstacles[0])?, [center[0], center[1]], r, span)
+                .map_err(|e| format!("{}: {e}", obstacles[0].name))?;
             m.exterior = Some(Exterior::new(center, r));
         } else {
             let mut holes = vec![];
@@ -1024,8 +1060,12 @@ impl<'a> Env<'a> {
                 let base = self.bc(o)?;
                 holes.extend(self.polygons_2d(o, &base)?);
             }
-            let segs = (dp.num("segments").unwrap_or(24.0) as usize).max(8);
-            m.subdomains = build2d::auto_partition(&Region2 { outer: None, holes, circle: Some(([center[0], center[1]], r, segs)) })?;
+            let segs = dp.segments.max(8) as usize;
+            m.subdomains = build2d::auto_partition(&Region2 {
+                outer: None,
+                holes,
+                circle: Some(([center[0], center[1]], r, segs)),
+            })?;
             m.exterior = Some(Exterior::new(center, r));
         }
         let v = 2.5 * r.max(reach);
@@ -1075,17 +1115,28 @@ impl<'a> Env<'a> {
 
     /// Semi-unbounded domain above a rigid baffle (`y = offset`, 2D; `z = offset`, 3D): the half
     /// space outside the truncation circle / sphere uses baffle-symmetric wave functions.
-    fn baffled(&self, m: &mut Model, d: &'a Component, baffle: &'a Component, obstacles: &[&'a Component], levels: &[&'a Component], dir: Option<[f64; 3]>) -> Result<(), String> {
+    fn baffled(
+        &self,
+        m: &mut Model,
+        d: &'a Component,
+        baffle: &'a Component,
+        obstacles: &[&'a Component],
+        levels: &[&'a Component],
+        dir: Option<[f64; 3]>,
+    ) -> Result<(), String> {
         if !levels.is_empty() {
             return Err("Transparent Levels cannot be combined with a baffle".into());
         }
-        let dp = self.q(d);
-        let bq = self.q(baffle);
-        let (off, opening) = (bq.num("offset")?, bq.num("opening")?);
+        let dp = AcDomainParams::try_read(&self.q(d))?;
+        let bp = AcBaffleParams::try_read(&self.q(baffle))?;
+        let (off, opening) = (bp.offset, bp.opening);
         let center = self.domain_center(d)?;
         let ax = if self.dim3 { 2 } else { 1 };
         if (center[ax] - off).abs() > 1e-9 {
-            return Err(format!("the center of the Acoustic Fluid Domain must lie on the baffle ({} = {off})", if self.dim3 { "z" } else { "y" }));
+            return Err(format!(
+                "the center of the Acoustic Fluid Domain must lie on the baffle ({} = {off})",
+                if self.dim3 { "z" } else { "y" }
+            ));
         }
         let strips = self.walls(baffle, "walls");
         m.baffle = Some(Baffle { offset: off });
@@ -1097,7 +1148,10 @@ impl<'a> Env<'a> {
             let Some((c, a)) = sphere.filter(|(c, _)| (c[2] - off).abs() < 1e-9) else {
                 return Err("a 3D baffle model takes one sphere centered on the baffle (a hemisphere)".into());
             };
-            let mut ext = Exterior::new(c, a).with_faces(vec![Face { geom: FaceGeom::HalfSphere { c, r: a, sign: 1.0 }, bc: self.bc(obstacles[0])? }]);
+            let mut ext = Exterior::new(c, a).with_faces(vec![Face {
+                geom: FaceGeom::HalfSphere { c, r: a, sign: 1.0 },
+                bc: self.bc(obstacles[0])?,
+            }]);
             ext.half = Some(1.0);
             m.exterior = Some(ext);
             let v = 2.5 * a;
@@ -1141,7 +1195,7 @@ impl<'a> Env<'a> {
         for s in &strip_list {
             reach = reach.max((s.0 - cx).abs()).max((s.1 - cx).abs());
         }
-        let given = dp.num("radius")?;
+        let given = dp.radius;
         let seg = |a: [f64; 2], b: [f64; 2], bc: Bc| Face { geom: FaceGeom::Segment { a, b }, bc };
         let mut ext;
         let r;
@@ -1151,7 +1205,10 @@ impl<'a> Env<'a> {
                 return Err("a 2D baffle model takes one box standing on the baffle, or strips of the baffle".into());
             }
             let Some((c, s, rot)) = self.single_box(o)? else {
-                return Err("a 2D baffle model takes one rectangular box standing on the baffle, or strips of the baffle".into());
+                return Err(
+                    "a 2D baffle model takes one rectangular box standing on the baffle, or strips of the baffle"
+                        .into(),
+                );
             };
             if rot[2].abs() > 1e-9 {
                 return Err(format!("{}: the box on the baffle must be axis-aligned", o.name));
@@ -1208,7 +1265,11 @@ impl<'a> Env<'a> {
             let mut x = cx - r;
             for (s0, s1, bc) in strip_list {
                 if s0 < x - 1e-12 || s1 <= s0 || s1 > cx + r + 1e-12 {
-                    return Err(format!("baffle strips must not overlap and must lie within the truncation circle (x from {} to {})", cx - r, cx + r));
+                    return Err(format!(
+                        "baffle strips must not overlap and must lie within the truncation circle (x from {} to {})",
+                        cx - r,
+                        cx + r
+                    ));
                 }
                 if s0 > x + 1e-12 {
                     faces.push(seg([x, off], [s0, off], Bc::Rigid));
@@ -1234,7 +1295,14 @@ impl<'a> Env<'a> {
 
     /// Hybrid FE–WB domain: obstacle `GeometryAsset`s are meshed with finite elements inside a
     /// core box around the center, coupled to outgoing waves on the truncation sphere.
-    fn fe_region(&self, m: &mut Model, d: &'a Component, obstacles: &[&'a Component], baffles: &[&'a Component], levels: &[&'a Component]) -> Result<(), String> {
+    fn fe_region(
+        &self,
+        m: &mut Model,
+        d: &'a Component,
+        obstacles: &[&'a Component],
+        baffles: &[&'a Component],
+        levels: &[&'a Component],
+    ) -> Result<(), String> {
         use wbm::fe::{FeSpec, MeshSource, Part, PatchBc, Primitive};
         if !self.dim3 {
             return Err("the FE near field is a 3D model: set the dimension of the domain to 3D".into());
@@ -1242,9 +1310,9 @@ impl<'a> Env<'a> {
         if !baffles.is_empty() || !levels.is_empty() {
             return Err("a hybrid FE–WB domain takes no baffle or Transparent Levels".into());
         }
-        let dp = self.q(d);
+        let dp = AcDomainParams::try_read(&self.q(d))?;
         let center = self.domain_center(d)?;
-        let core = dp.vec3("fe_core")?;
+        let core = dp.fe_core;
 
         // Try exact CSG Primitive conversion for each obstacle (Union* followed by Subtract*, no walls,
         // axis-aligned Box / Sphere / Cylinder). This yields an exact analytic Solid in wbm::fe (matching
@@ -1358,32 +1426,34 @@ impl<'a> Env<'a> {
                     if wbc != Bc::Rigid {
                         patches.push(PatchBc { name: pname.clone(), bc: wbc.clone(), vel: None });
                     }
-                    let nearest_fid = asset
-                        .interfaces
-                        .iter()
-                        .find(|i| i.name == *iface)
-                        .and_then(|idef| {
-                            idef.selectors.iter().find_map(|s| {
-                                if let GeomSelector::Nearest { point } = s {
-                                    preview
-                                        .tris
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ti, t)| {
-                                            let a = preview.verts[t[0] as usize];
-                                            let b = preview.verts[t[1] as usize];
-                                            let c = preview.verts[t[2] as usize];
-                                            let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
-                                            let d2 = (cen[0] - point[0]).powi(2) + (cen[1] - point[1]).powi(2) + (cen[2] - point[2]).powi(2);
-                                            (preview.face_ids.get(ti).copied().unwrap_or(0), d2)
-                                        })
-                                        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                                        .map(|(fid, _)| fid)
-                                } else {
-                                    None
-                                }
-                            })
-                        });
+                    let nearest_fid = asset.interfaces.iter().find(|i| i.name == *iface).and_then(|idef| {
+                        idef.selectors.iter().find_map(|s| {
+                            if let GeomSelector::Nearest { point } = s {
+                                preview
+                                    .tris
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ti, t)| {
+                                        let a = preview.verts[t[0] as usize];
+                                        let b = preview.verts[t[1] as usize];
+                                        let c = preview.verts[t[2] as usize];
+                                        let cen = [
+                                            (a[0] + b[0] + c[0]) / 3.0,
+                                            (a[1] + b[1] + c[1]) / 3.0,
+                                            (a[2] + b[2] + c[2]) / 3.0,
+                                        ];
+                                        let d2 = (cen[0] - point[0]).powi(2)
+                                            + (cen[1] - point[1]).powi(2)
+                                            + (cen[2] - point[2]).powi(2);
+                                        (preview.face_ids.get(ti).copied().unwrap_or(0), d2)
+                                    })
+                                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                                    .map(|(fid, _)| fid)
+                            } else {
+                                None
+                            }
+                        })
+                    });
                     wall_info.push((iface.clone(), pname, wbc, nearest_fid));
                 }
                 for v in &preview.verts {
@@ -1403,15 +1473,22 @@ impl<'a> Env<'a> {
                         cur_patch = p.to_string();
                         let _ = writeln!(&mut obj, "g {cur_patch}");
                     }
-                    let _ = writeln!(&mut obj, "f {} {} {}", v_off + t[0] as usize + 1, v_off + t[1] as usize + 1, v_off + t[2] as usize + 1);
+                    let _ = writeln!(
+                        &mut obj,
+                        "f {} {} {}",
+                        v_off + t[0] as usize + 1,
+                        v_off + t[1] as usize + 1,
+                        v_off + t[2] as usize + 1
+                    );
                 }
                 v_off += preview.verts.len();
             }
             if obj.is_empty() { None } else { Some(MeshSource::Inline { obj }) }
         };
 
-        let given = dp.num("radius")?;
-        let r = if given > 0.0 { given } else { 1.05 * (core[0] * core[0] + core[1] * core[1] + core[2] * core[2]).sqrt() };
+        let given = dp.radius;
+        let r =
+            if given > 0.0 { given } else { 1.05 * (core[0] * core[0] + core[1] * core[1] + core[2] * core[2]).sqrt() };
         m.fe = Some(FeSpec {
             parts: exact_parts,
             cuts: exact_cuts,
@@ -1420,12 +1497,13 @@ impl<'a> Env<'a> {
             mesh_offset: [0.0; 3],
             patches,
             core_half: core,
-            h: dp.num("fe_h")?,
-            layers: dp.int("fe_layers")?.max(1) as usize,
+            h: dp.fe_h,
+            layers: dp.fe_layers.max(1) as usize,
         });
         m.exterior = Some(Exterior::new(center, r));
         let v = 2.5 * r;
-        m.defaults.view = vec![center[0] - v, center[1] - v, center[2] - v, center[0] + v, center[1] + v, center[2] + v];
+        m.defaults.view =
+            vec![center[0] - v, center[1] - v, center[2] - v, center[0] + v, center[1] + v, center[2] + v];
         Ok(())
     }
 
@@ -1438,7 +1516,9 @@ impl<'a> Env<'a> {
             && enabled.iter().all(|f| {
                 matches!(f.op, BoolOpOrMod::Union | BoolOpOrMod::Partition)
                     && match &f.shape {
-                        GeomOp::Box { rot_deg, .. } => eval_v3(rot_deg, &self.geom_env, "deg").map(|r| r.iter().all(|a| a.abs() <= 1e-9)).unwrap_or(false),
+                        GeomOp::Box { rot_deg, .. } => eval_v3(rot_deg, &self.geom_env, "deg")
+                            .map(|r| r.iter().all(|a| a.abs() <= 1e-9))
+                            .unwrap_or(false),
                         _ => false,
                     }
             });
@@ -1493,17 +1573,20 @@ impl<'a> Env<'a> {
                 bcs[fi] = wbc.clone();
             }
         }
-        let faces = loops
-            .into_iter()
-            .zip(bcs)
-            .map(|(verts, bc)| Face { geom: FaceGeom::Polygon { verts }, bc })
-            .collect();
+        let faces =
+            loops.into_iter().zip(bcs).map(|(verts, bc)| Face { geom: FaceGeom::Polygon { verts }, bc }).collect();
         Ok((Vec::new(), vec![Subdomain { faces }], l, h))
     }
 
     /// Bounded cavity: the geometry of the domain (walls wired to the domain), or the wired blocks
     /// (boxes, hexahedra, polygons or multi-region partitions) with obstacles inside (2D).
-    fn cavity(&self, m: &mut Model, d: &'a Component, obstacles: &[&'a Component], blocks: &[&'a Component]) -> Result<(), String> {
+    fn cavity(
+        &self,
+        m: &mut Model,
+        d: &'a Component,
+        obstacles: &[&'a Component],
+        blocks: &[&'a Component],
+    ) -> Result<(), String> {
         if !blocks.is_empty() && !self.wired_walls(d).is_empty() {
             return Err("with Acoustic Blocks, wire the walls to the blocks, not to the domain".into());
         }

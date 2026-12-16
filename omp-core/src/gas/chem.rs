@@ -22,11 +22,24 @@ pub enum ChemKind {
     /// detailed kinetics of the mechanism (Cantera reactor)
     Detailed,
     /// global one-step fuel oxidation: rate multiplier and activation energy override [J/kmol]
-    OneStep { scale: f64, ea: Option<f64> },
+    OneStep {
+        scale: f64,
+        ea: Option<f64>,
+    },
 }
 
-pub const CHEM_VOL: &[&str] = &["None (frozen)", "Equilibrium (fast chemistry)", "Detailed kinetics (Cantera)", "Global one-step (Westbrook–Dryer)"];
-pub const CHEM_DUCT: &[&str] = &["None (frozen)", "Global one-step (Westbrook–Dryer)", "Global one-step (calibrated to Cantera ignition delay)", "Detailed kinetics (Cantera)"];
+pub const CHEM_VOL: &[&str] = &[
+    "None (frozen)",
+    "Equilibrium (fast chemistry)",
+    "Detailed kinetics (Cantera)",
+    "Global one-step (Westbrook–Dryer)",
+];
+pub const CHEM_DUCT: &[&str] = &[
+    "None (frozen)",
+    "Global one-step (Westbrook–Dryer)",
+    "Global one-step (calibrated to Cantera ignition delay)",
+    "Detailed kinetics (Cantera)",
+];
 
 /// Westbrook–Dryer single-step data: A [(cm³/mol)^(a+b−1)/s], Ea [cal/mol], fuel and O2 exponents.
 #[derive(Clone, Copy, Debug)]
@@ -76,8 +89,18 @@ pub(crate) struct OneStepModel {
 
 impl OneStepModel {
     /// One-step kinetics whose Arrhenius rate is evaluated at the gas temperature plus `t_off`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn one_step_off(&self, mech: &Mech, mut t: f64, t_off: f64, rho: f64, e: f64, y: &mut [f64], dt: f64, scale: f64, ea: Option<f64>) -> Result<f64, String> {
+    pub(crate) fn one_step_off(
+        &self,
+        mech: &Mech,
+        mut t: f64,
+        t_off: f64,
+        rho: f64,
+        e: f64,
+        y: &mut [f64],
+        dt: f64,
+        scale: f64,
+        ea: Option<f64>,
+    ) -> Result<f64, String> {
         let Some(io2) = self.io2 else { return Ok(t) };
         if self.fuels.is_empty() {
             return Ok(t);
@@ -91,7 +114,9 @@ impl OneStepModel {
         while left > 1e-12 * dt {
             guard += 1;
             if guard > MAX_SUBSTEPS {
-                return Err(format!("global one-step chemistry needs more than {MAX_SUBSTEPS} sub-steps in a step of {dt:.3e} s (T = {t:.0} K)"));
+                return Err(format!(
+                    "global one-step chemistry needs more than {MAX_SUBSTEPS} sub-steps in a step of {dt:.3e} s (T = {t:.0} K)"
+                ));
             }
             // rates [kmol/(m³·s)] of every fuel
             let c_o2 = rho * y[io2] / mech.species[io2].w;
@@ -112,7 +137,8 @@ impl OneStepModel {
                 }
                 let ea_j = ea.unwrap_or(w.ea * 4184.0);
                 // cgs concentrations [mol/cm³] = 1e-3 × [kmol/m³]
-                let r = scale * w.a * (ea_j * inv_ru_t).exp() * (cf * 1e-3).max(1e-30).powf(w.m) * c_o2_cgs.powf(w.n) * 1e3;
+                let r =
+                    scale * w.a * (ea_j * inv_ru_t).exp() * (cf * 1e-3).max(1e-30).powf(w.m) * c_o2_cgs.powf(w.n) * 1e3;
                 if r <= 0.0 || !r.is_finite() {
                     continue;
                 }
@@ -208,7 +234,8 @@ fn eq_table_exact_match(t: &EqTable, mech: &Mech, y: &[f64]) -> bool {
         return false;
     }
     for (j, el) in t.elems.iter().enumerate() {
-        let bj: f64 = t.tab.iter().map(|&k| y[k].max(0.0) * mech.species[k].atoms(el) / mech.species[k].w).sum::<f64>() / frac;
+        let bj: f64 =
+            t.tab.iter().map(|&k| y[k].max(0.0) * mech.species[k].atoms(el) / mech.species[k].w).sum::<f64>() / frac;
         if (bj - t.b[j]).abs() > 1e-9 * bmax {
             return false;
         }
@@ -292,14 +319,24 @@ impl Chem {
         let mut notes = vec![];
         if want_cantera {
             if cantera::available() {
-                let path = super::thermo::resolve(&mech.file).map(|p| p.display().to_string()).unwrap_or(mech.file.clone());
+                let path =
+                    super::thermo::resolve(&mech.file).map(|p| p.display().to_string()).unwrap_or(mech.file.clone());
                 let g = cantera::Gas::new(&path, &mech.phase)?;
                 let names = g.species_names();
                 if names.len() != mech.n() {
-                    return Err(format!("Cantera reports {} species in {} but the thermodynamic data has {}", names.len(), mech.file, mech.n()));
+                    return Err(format!(
+                        "Cantera reports {} species in {} but the thermodynamic data has {}",
+                        names.len(),
+                        mech.file,
+                        mech.n()
+                    ));
                 }
                 if names != mech.names() {
-                    let m: Vec<usize> = mech.names().iter().map(|n| names.iter().position(|x| x == n).ok_or(format!("species {n} not found by Cantera"))).collect::<Result<_, _>>()?;
+                    let m: Vec<usize> = mech
+                        .names()
+                        .iter()
+                        .map(|n| names.iter().position(|x| x == n).ok_or(format!("species {n} not found by Cantera")))
+                        .collect::<Result<_, _>>()?;
                     map = Some(m);
                 }
                 gas = Some(g);
@@ -315,16 +352,48 @@ impl Chem {
         for k in 0..mech.n() {
             let s = &mech.species[k];
             // only stable fuels (radicals are left to detailed kinetics)
-            let stable = matches!(s.name.to_uppercase().as_str(), "CH4" | "C2H6" | "C2H4" | "C2H2" | "C3H8" | "C4H10" | "NC4H10" | "C7H16" | "NC7H16" | "C8H18" | "IC8H18" | "C10H22" | "NC10H22" | "C12H26" | "NC12H26" | "CH3OH" | "C2H5OH" | "H2" | "CO" | "NH3");
+            let stable = matches!(
+                s.name.to_uppercase().as_str(),
+                "CH4"
+                    | "C2H6"
+                    | "C2H4"
+                    | "C2H2"
+                    | "C3H8"
+                    | "C4H10"
+                    | "NC4H10"
+                    | "C7H16"
+                    | "NC7H16"
+                    | "C8H18"
+                    | "IC8H18"
+                    | "C10H22"
+                    | "NC10H22"
+                    | "C12H26"
+                    | "NC12H26"
+                    | "CH3OH"
+                    | "C2H5OH"
+                    | "H2"
+                    | "CO"
+                    | "NH3"
+            );
             if !mech.is_fuel(k) || !stable {
                 continue;
             }
             let (c, h, o, n) = (s.atoms("C"), s.atoms("H"), s.atoms("O"), s.atoms("N"));
             // the global reaction must hold every element: a fuel whose product species is missing from the
             // mechanism would lose mass and atoms (e.g. the nitrogen of NH3), so it is left unburnt
-            let missing = [(c > 0.0 && ico2.is_none(), "CO2"), (h > 0.0 && ih2o.is_none(), "H2O"), (n > 0.0 && in2.is_none(), "N2")].into_iter().find(|m| m.0).map(|m| m.1);
+            let missing = [
+                (c > 0.0 && ico2.is_none(), "CO2"),
+                (h > 0.0 && ih2o.is_none(), "H2O"),
+                (n > 0.0 && in2.is_none(), "N2"),
+            ]
+            .into_iter()
+            .find(|m| m.0)
+            .map(|m| m.1);
             if let Some(sp) = missing {
-                notes.push(format!("global one-step chemistry: fuel {} skipped, the mechanism has no {sp} among its species", s.name));
+                notes.push(format!(
+                    "global one-step chemistry: fuel {} skipped, the mechanism has no {sp} among its species",
+                    s.name
+                ));
                 continue;
             }
             fuels.push((k, c + h / 4.0 - o / 2.0, c, h / 2.0, wd_data(&s.name), n / 2.0));
@@ -412,7 +481,16 @@ impl Chem {
     /// is solved by the element-potential method warm-started from the previous solution of the same
     /// volume or cell (the same Gibbs minimum as Cantera's, without its iterations near the polynomial
     /// range limits); Cantera is the fallback.
-    pub fn react_at(&mut self, key: (u8, usize, usize), kind: ChemKind, t: f64, rho: f64, e: f64, y: &mut [f64], dt: f64) -> Result<f64, String> {
+    pub fn react_at(
+        &mut self,
+        key: (u8, usize, usize),
+        kind: ChemKind,
+        t: f64,
+        rho: f64,
+        e: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<f64, String> {
         if kind == ChemKind::Equilibrium
             && let Some(fast) = &self.fast
         {
@@ -494,15 +572,33 @@ impl Chem {
     /// Global one-step oxidation of every fuel species (fuel + ν O2 → c CO2 + h/2 H2O + n/2 N2), sub-stepped so
     /// that no step consumes more than 20 % of the limiting reactant (no lower bound on the sub-step: a stiff
     /// ignition is resolved, and an error is returned if it needs more than [`MAX_SUBSTEPS`] sub-steps).
-    pub fn one_step(&self, t: f64, rho: f64, e: f64, y: &mut [f64], dt: f64, scale: f64, ea: Option<f64>) -> Result<f64, String> {
+    pub fn one_step(
+        &self,
+        t: f64,
+        rho: f64,
+        e: f64,
+        y: &mut [f64],
+        dt: f64,
+        scale: f64,
+        ea: Option<f64>,
+    ) -> Result<f64, String> {
         self.one_step_off(t, 0.0, rho, e, y, dt, scale, ea)
     }
 
     /// One-step kinetics whose Arrhenius rate is evaluated at the gas temperature plus `t_off`
     /// (stratified fresh-layer model of fed reactive ducts: the layer temperature differs from the
     /// cell's mixed temperature, and rises with the heat released).
-    #[allow(clippy::too_many_arguments)]
-    pub fn one_step_off(&self, t: f64, t_off: f64, rho: f64, e: f64, y: &mut [f64], dt: f64, scale: f64, ea: Option<f64>) -> Result<f64, String> {
+    pub fn one_step_off(
+        &self,
+        t: f64,
+        t_off: f64,
+        rho: f64,
+        e: f64,
+        y: &mut [f64],
+        dt: f64,
+        scale: f64,
+        ea: Option<f64>,
+    ) -> Result<f64, String> {
         self.one_step.one_step_off(&self.mech, t, t_off, rho, e, y, dt, scale, ea)
     }
 
@@ -546,9 +642,10 @@ impl Chem {
                 let mut tm = 1e-7;
                 while tm < 1e2 {
                     if let Some(d) = self.one_step_delay(t, p, y, scale, ea, tm)
-                        && d > 0.02 * tm {
-                            return Some(d * scale);
-                        }
+                        && d > 0.02 * tm
+                    {
+                        return Some(d * scale);
+                    }
                     tm *= 10.0;
                 }
                 scale *= 1e4;
@@ -650,7 +747,11 @@ impl Chem {
             }
             for _ in 0..40 {
                 let m = 0.5 * (lo + hi);
-                if f(m)?.0 < 0.0 { lo = m } else { hi = m }
+                if f(m)?.0 < 0.0 {
+                    lo = m
+                } else {
+                    hi = m
+                }
                 if hi - lo < 0.05 {
                     break;
                 }
@@ -664,9 +765,10 @@ impl Chem {
         let mut r = 1.2;
         while r <= 2.6 {
             if let Some(d) = d_of(r)
-                && d < best.0 {
-                    best = (d, r);
-                }
+                && d < best.0
+            {
+                best = (d, r);
+            }
             r += 0.05;
         }
         if !best.0.is_finite() {

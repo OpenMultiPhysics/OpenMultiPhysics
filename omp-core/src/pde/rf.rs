@@ -32,8 +32,8 @@ use super::space::{Space, SpaceKind};
 use super::sparse::{C64, CsrMatrix};
 use super::weakform::Coef;
 use crate::export::{TouchstoneFormat, TouchstoneFreqUnit};
-use faer::Side;
 use faer::Mat;
+use faer::Side;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
@@ -193,13 +193,8 @@ pub fn slab_fabry_perot_exact(
     let omega = 2.0 * PI * freq_hz;
     let k0 = omega / C0;
     let kc = (mode_m as f64) * PI / width_a;
-    let csqrt_prop = |k2: f64| -> C64 {
-        if k2 >= 0.0 {
-            C64::new(k2.sqrt(), 0.0)
-        } else {
-            C64::new(0.0, -(-k2).sqrt())
-        }
-    };
+    let csqrt_prop =
+        |k2: f64| -> C64 { if k2 >= 0.0 { C64::new(k2.sqrt(), 0.0) } else { C64::new(0.0, -(-k2).sqrt()) } };
     let beta0 = csqrt_prop(k0 * k0 - kc * kc);
     let beta_d = csqrt_prop(k0 * k0 * eps_r * mu_r - kc * kc);
     let (z0, zd) = match pol {
@@ -225,7 +220,12 @@ pub fn deembed_to_dut(s11_port: C64, s21_port: C64, beta_0: C64, d_port1_to_dut:
 
 /// Solves 1D transverse FEM eigenproblem on `[0, a]` to get exact mesh-consistent mode shape `phi`
 /// (normalized so $\phi^T M_{1y} \phi = 1$) and transverse eigenvalue $k_{y,h}^2$.
-fn transverse_fem_mode(ny: usize, dy: f64, pol: Polarization, mode: usize) -> Result<(Vec<f64>, Vec<f64>, f64), String> {
+fn transverse_fem_mode(
+    ny: usize,
+    dy: f64,
+    pol: Polarization,
+    mode: usize,
+) -> Result<(Vec<f64>, Vec<f64>, f64), String> {
     let nny = ny + 1;
     let mut k1 = vec![vec![0.0; nny]; nny];
     let mut m1 = vec![vec![0.0; nny]; nny];
@@ -470,12 +470,7 @@ pub fn solve_waveguide_single(cfg: &WaveguideConfig, freq_hz: f64) -> Result<Wav
                     (inv_eps * (sy / sx), inv_eps * (sx / sy), -C64::new(mu_r * k0 * k0, 0.0) * sx * sy)
                 }
             };
-            let nodes = [
-                ix * nny + iy,
-                (ix + 1) * nny + iy,
-                (ix + 1) * nny + (iy + 1),
-                ix * nny + (iy + 1),
-            ];
+            let nodes = [ix * nny + iy, (ix + 1) * nny + iy, (ix + 1) * nny + (iy + 1), ix * nny + (iy + 1)];
             for r in 0..4 {
                 for c in 0..4 {
                     let mut k_gx = 0.0;
@@ -683,11 +678,8 @@ pub fn solve_curl_curl_2d(
     push_scaled(&sys.m, C64::new(-k0_sq, 0.0), &mut trips);
     let mut mat = CsrMatrix::<C64>::from_triplets(space.ndof, space.ndof, &trips)?;
     let mask = mesh.boundary_edge_mask(pec_tags);
-    let fixed: Vec<(usize, C64)> = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &f)| f.then_some((i, C64::new(0.0, 0.0))))
-        .collect();
+    let fixed: Vec<(usize, C64)> =
+        mask.iter().enumerate().filter_map(|(i, &f)| f.then_some((i, C64::new(0.0, 0.0)))).collect();
     let mut b = rhs_edges.to_vec();
     mat.apply_dirichlet(&mut b, &fixed);
     mat.direct_solve(&b)

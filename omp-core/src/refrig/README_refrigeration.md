@@ -2,13 +2,13 @@
 
 [OpenMultiPhysics](../../../README.md) · [Engine & Modeling Reference](../../README.md) · [Bibliography](../../../BIBLIOGRAPHY.md)
 
-Components of kind `ref_*` (library folder *Refrigeration & heat pumps*, physics filters *Fluids & combustion* and *Thermal*, `omp/src/refrig/`) model vapor-compression refrigeration cycles, sub- and transcritical heat pumps, cryogenic cascades, and thermal-storage loops with real-fluid equations of state and phase change. Refrigerant interfaces (teal) carry the working fluid; cycles run in both the **Transient** (dynamic or quasi-steady) and **Static** (steady-state) studies and couple seamlessly to the lumped thermal network (`th_*`, including moist-air coils and PCM thermal batteries) and Chrono shafts/housings.
+Components of kind `ref_*` (library folder *Refrigeration & heat pumps*, physics filters *Fluids & combustion* and *Thermal*, `omp-core/src/refrig/`) model vapor-compression refrigeration cycles, sub- and transcritical heat pumps, cryogenic cascades, and thermal-storage loops with real-fluid equations of state and phase change. Refrigerant interfaces (teal) carry the working fluid; cycles run in both the **Transient** (dynamic or quasi-steady) and **Static** (steady-state) studies and couple seamlessly to the lumped thermal network (`th_*`, including moist-air coils and PCM thermal batteries) and Chrono shafts/housings.
 
 ---
 
-## 1. Pure-Rust multiparameter Helmholtz EOS & blends (`omp/src/fluids/`)
+## 1. Pure-Rust multiparameter Helmholtz EOS & blends (`omp-core/src/fluids/`)
 
-OpenMultiPhysics ships a pure-Rust real-fluid thermodynamic and transport library (`omp/src/fluids/`) implementing multiparameter Helmholtz-energy equations of state $\alpha(\tau, \delta) = \alpha^0(\tau, \delta) + \alpha^r(\tau, \delta)$ (Span 2000, Table 3.1) with coefficients taken from CoolProp's MIT-licensed fluid files (implemented cleanly from the open publications; see `THIRD_PARTY_NOTICES.md`). Saturation states solve equal pressure and Gibbs energy via Akasaka's (2008) Newton method with Clausius–Clapeyron $p$-iteration, supporting $p\text{--}T$, $p\text{--}h$, $p\text{--}s$, $p\text{--}q$, $T\text{--}q$, and $T\text{--}\rho$ flashes, plus viscosity, thermal conductivity, and surface tension (`transport.rs`).
+OpenMultiPhysics ships a pure-Rust real-fluid thermodynamic and transport library (`omp-core/src/fluids/`) implementing multiparameter Helmholtz-energy equations of state $\alpha(\tau, \delta) = \alpha^0(\tau, \delta) + \alpha^r(\tau, \delta)$ (Span 2000, Table 3.1) with coefficients taken from CoolProp's MIT-licensed fluid files (implemented cleanly from the open publications; see `THIRD_PARTY_NOTICES.md`). Saturation states solve equal pressure and Gibbs energy via Akasaka's (2008) Newton method with Clausius–Clapeyron $p$-iteration, supporting $p\text{--}T$, $p\text{--}h$, $p\text{--}s$, $p\text{--}q$, $T\text{--}q$, and $T\text{--}\rho$ flashes, plus viscosity, thermal conductivity, and surface tension (`transport.rs`).
 
 ### Pure and pseudo-pure fluids (13 built-in Helmholtz EOS)
 
@@ -32,7 +32,7 @@ OpenMultiPhysics ships a pure-Rust real-fluid thermodynamic and transport librar
 
 ### Zeotropic & azeotropic refrigerant blends (4 GERG-2008 multi-fluid mixtures)
 
-`omp/src/fluids/mixture.rs` implements the multi-fluid Helmholtz mixture model of Kunz & Wagner (2012, *J. Chem. Eng. Data* 57:3032, GERG-2008) with binary interaction parameters from Bell & Lemmon (2016, *J. Chem. Eng. Data* 61:3752), solving equal-fugacity + Rachford–Rice phase equilibrium (Michelsen & Mollerup 2007, ch. 10) with full **temperature glide**:
+`omp-core/src/fluids/mixture.rs` implements the multi-fluid Helmholtz mixture model of Kunz & Wagner (2012, *J. Chem. Eng. Data* 57:3032, GERG-2008) with binary interaction parameters from Bell & Lemmon (2016, *J. Chem. Eng. Data* 61:3752), solving equal-fugacity + Rachford–Rice phase equilibrium (Michelsen & Mollerup 2007, ch. 10) with full **temperature glide**:
 
 | Blend ID | Nominal mass composition | Glide behavior |
 |---|---|---|
@@ -46,8 +46,8 @@ For blends in `refrig`, the reported saturation (evaporating / condensing) tempe
 ### Cantera pure fluids & incompressible secondary fluids
 
 * **Cantera `liquidvapor.yaml` fluids** (available in builds with Cantera): `R-134a (HFC-134a)`, `R-744 (carbon dioxide)`, `R-718 (water)`, `R-50 (methane)`, and cryogens `R-728 (nitrogen)`, `R-732 (oxygen)`, and `R-702 (hydrogen)` for low-temperature cascades.
-* **Fast tabulation (`omp/src/refrig/fluid.rs`):** Both Cantera and Helmholtz/blend fluids are tabulated once per fluid and process on uniform $\ln p$ rows with compressed-liquid, two-phase, and superheated-vapor segments (split at $h_c$ above $p_c$), keeping transient loops fast and consistent across inverse flashes.
-* **Incompressible secondary coolants (`omp/src/fluids/incomp.rs`):** Polynomial correlations (Melinder 2010) for ethylene/propylene glycol–water solutions and PMS1 dielectric silicone oil, shared with liquid hydraulic loops (`omp/src/hyd/fluid.rs`).
+* **Fast tabulation (`omp-core/src/refrig/fluid.rs`):** Both Cantera and Helmholtz/blend fluids are tabulated once per fluid and process on uniform $\ln p$ rows with compressed-liquid, two-phase, and superheated-vapor segments (split at $h_c$ above $p_c$), keeping transient loops fast and consistent across inverse flashes.
+* **Incompressible secondary coolants (`omp-core/src/fluids/incomp.rs`):** Polynomial correlations (Melinder 2010) for ethylene/propylene glycol–water solutions and PMS1 dielectric silicone oil, shared with liquid hydraulic loops (`omp-core/src/hyd/fluid.rs`).
 
 ---
 
@@ -73,7 +73,7 @@ A refrigerant **loop** is a closed unbranched ring of refrigerant interfaces sta
 
 ---
 
-## 3. AHRI 540 compressor maps (`omp/src/refrig/ahri.rs`)
+## 3. AHRI 540 compressor maps (`omp-core/src/refrig/ahri.rs`)
 
 Setting `perf = "AHRI 540 map (10-coefficient polynomials)"` on `ref_compressor` replaces the volumetric/isentropic displacement model with the AHRI Standard 540 bicubic polynomials in saturated suction (dew-point) temperature $T_s$ and saturated discharge (dew-point) temperature $T_d$:
 
@@ -85,9 +85,9 @@ $$X(T_s, T_d) = C_1 + C_2 T_s + C_3 T_d + C_4 T_s^2 + C_5 T_s T_d + C_6 T_d^2 + 
 
 ---
 
-## 4. Moist-air coil frosting, defrost & psychrometrics (`omp/src/refrig/frost.rs`)
+## 4. Moist-air coil frosting, defrost & psychrometrics (`omp-core/src/refrig/frost.rs`)
 
-Wiring a **Moist-Air Coil** (`th_moist_coil`) to a `ref_evaporator` adds coupled sensible/latent heat transfer, condensate drainage, frost accumulation, airflow blockage, and defrost cycles using moist-air psychrometrics (`omp/src/psychro.rs`, ASHRAE Handbook of Fundamentals ch. 1 / Hyland–Wexler saturation pressure over water and ice; ideal-gas mixture without enhancement factor, agreeing to $10^{-4}$ in saturation pressure and within $0.45\%$ in $W_s$).
+Wiring a **Moist-Air Coil** (`th_moist_coil`) to a `ref_evaporator` adds coupled sensible/latent heat transfer, condensate drainage, frost accumulation, airflow blockage, and defrost cycles using moist-air psychrometrics (`omp-core/src/thermal/psychro.rs`, ASHRAE Handbook of Fundamentals ch. 1 / Hyland–Wexler saturation pressure over water and ice; ideal-gas mixture without enhancement factor, agreeing to $10^{-4}$ in saturation pressure and within $0.45\%$ in $W_s$).
 
 * **Wet-coil enthalpy potential ($\text{Le} = 1$):** Each coil segment exchanges $Q = k\,[(T_a - T_r) + (h_{\text{lat}}/c_p)\max(0, W - W_s(T_s))]$, solving the surface temperature $T_s$ by bisection across the combined refrigerant/wall/frost resistance $R_r + R_f$. Latent heat uses condensation ($2.501\text{ MJ/kg}$) above $0\ ^\circ\text{C}$ and desublimation ($2.834\text{ MJ/kg}$) below $0\ ^\circ\text{C}$.
 * **Frost growth & blockage:** When $T_s < 0\ ^\circ\text{C}$, frost mass per air-side area grows as $dM/dt = \dot{m}_{\text{frost}}/A_{\text{air}}$ with Hayashi et al. (1977) density $\rho_f = 650\exp(0.277\,T_{fs}[^\circ\text{C}])$ (clamped to `[rho_min, rho_max]`), thickness $\delta = M/\rho_f$, and Lee et al. (1997) conductivity $k_f = 0.132 + 3.13\times 10^{-4}\rho_f + 1.6\times 10^{-7}\rho_f^2$. Fin-gap blockage $\theta = \max(\theta_{\min}, 1 - 2\delta/s)$ reduces air mass flow along a quadratic fan curve $r_Q = (a\theta^{-m} + 1 - a)^{-1/2}$ while degrading coil conductance $UA = (1/UA_0 + \delta/(k_f A_{\text{air}}))^{-1}$.
@@ -98,9 +98,9 @@ Wiring a **Moist-Air Coil** (`th_moist_coil`) to a `ref_evaporator` adds coupled
 
 ## 5. EN 14825 SCOP sweeps, 4-way reverse-cycle defrost & charge screening
 
-* **EN 14825 seasonal COP (`omp/src/refrig/scop.rs`):** Evaluates seasonal active-mode $\text{SCOP}_{\text{on}}$ and total $\text{SCOP}$ across outdoor temperature bins $(T_j, h_j)$ with balance point $T_{\text{bal}} = 16\ ^\circ\text{C}$, linear heating load $P_h(T_j)$, part-load cyclic degradation $1 - C_d(1 - CR)$, optional bin frosting/defrost factor $f_{\text{def}}(T_j)$, operating limit $T_{\text{ol}}$, bivalent point $T_{\text{biv}}$, backup electric heater, and standby/crankcase energies ($E_{\text{off}}, E_{\text{sb}}, E_{\text{to}}, E_{\text{ck}}$). Built-in climate zones: `Average` ($T_{\text{design,h}} = -10\ ^\circ\text{C}$, 4910 h, Commission Regulation (EU) No 813/2013 Annex III Table 5), parametric `Warmer` ($+2\ ^\circ\text{C}$, 3590 h) and `Colder` ($-22\ ^\circ\text{C}$, 6446 h), plus `Custom` bins.
+* **EN 14825 seasonal COP (`omp-core/src/refrig/scop.rs`):** Evaluates seasonal active-mode $\text{SCOP}_{\text{on}}$ and total $\text{SCOP}$ across outdoor temperature bins $(T_j, h_j)$ with balance point $T_{\text{bal}} = 16\ ^\circ\text{C}$, linear heating load $P_h(T_j)$, part-load cyclic degradation $1 - C_d(1 - CR)$, optional bin frosting/defrost factor $f_{\text{def}}(T_j)$, operating limit $T_{\text{ol}}$, bivalent point $T_{\text{biv}}$, backup electric heater, and standby/crankcase energies ($E_{\text{off}}, E_{\text{sb}}, E_{\text{to}}, E_{\text{ck}}$). Built-in climate zones: `Average` ($T_{\text{design,h}} = -10\ ^\circ\text{C}$, 4910 h, Commission Regulation (EU) No 813/2013 Annex III Table 5), parametric `Warmer` ($+2\ ^\circ\text{C}$, 3590 h) and `Colder` ($-22\ ^\circ\text{C}$, 6446 h), plus `Custom` bins.
 * **4-way reversing-valve & reverse-cycle defrost (`scop.rs`):** Models `ReversingValveMode` (`Heating`, `Cooling`, `ReverseCycleDefrost`) and evaluates cycle-averaged effective COP and defrost penalty factor $f_{\text{def}}$ accounting for frost melt enthalpy, coil metal thermal swing, indoor hydronic heat extraction, and 4-way valve switching loss (`evaluate_reverse_cycle_defrost`).
-* **Flammable refrigerant leak & charge screening (`omp/src/refrig/safety.rs`):** Provides 0D well-mixed ventilated room dispersion with floor/ceiling stratification multiplier $k_{\text{strat}}$ and open-literature A2L/A3/B2L properties (R-290, R-600a, R-32, R-454B, R-1234yf, R-1234ze(E), R-717) for early engineering design screening (dilution limit and buoyant-plume release-height limit; reports whether a design meets a criterion and carries the V&V / Professional Engineer disclaimer — not a regulatory compliance verdict).
+* **Flammable refrigerant leak & charge screening (`omp-core/src/refrig/safety.rs`):** Provides 0D well-mixed ventilated room dispersion with floor/ceiling stratification multiplier $k_{\text{strat}}$ and open-literature A2L/A3/B2L properties (R-290, R-600a, R-32, R-454B, R-1234yf, R-1234ze(E), R-717) for early engineering design screening (dilution limit and buoyant-plume release-height limit; reports whether a design meets a criterion and carries the V&V / Professional Engineer disclaimer — not a regulatory compliance verdict).
 
 ---
 

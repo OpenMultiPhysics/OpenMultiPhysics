@@ -15,7 +15,8 @@ pub enum Carrier {
 }
 
 impl Carrier {
-    pub const NAMES: &'static [&'static str] = &["Triangle (centre aligned)", "Sawtooth (trailing edge)", "Sawtooth (leading edge)"];
+    pub const NAMES: &'static [&'static str] =
+        &["Triangle (centre aligned)", "Sawtooth (trailing edge)", "Sawtooth (leading edge)"];
     pub fn from_name(s: &str) -> Carrier {
         match s {
             "Sawtooth (trailing edge)" => Carrier::SawUp,
@@ -48,7 +49,14 @@ impl Carrier {
 /// sawtooth carrier), for a duty ratio function of time. The command is evaluated on the linear segments
 /// of the carrier and the crossing is bisected, so any slowly varying duty or phase function works.
 /// The returned instant is the first one at which the new command value holds.
-pub fn pwm_next_edge(carrier: Carrier, fsw: f64, phase: f64, duty: &dyn Fn(f64) -> f64, t0: f64, t1: f64) -> Option<f64> {
+pub fn pwm_next_edge(
+    carrier: Carrier,
+    fsw: f64,
+    phase: f64,
+    duty: &dyn Fn(f64) -> f64,
+    t0: f64,
+    t1: f64,
+) -> Option<f64> {
     if fsw <= 0.0 || t1 <= t0 {
         return None;
     }
@@ -133,11 +141,33 @@ pub fn fn_next_break(f: &FnSpec, t0: f64, t1: f64) -> Option<f64> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Waveform {
     Dc(f64),
-    Sine { amp: f64, freq: f64, phase_deg: f64, offset: f64, delay: f64, damping: f64 },
+    Sine {
+        amp: f64,
+        freq: f64,
+        phase_deg: f64,
+        offset: f64,
+        delay: f64,
+        damping: f64,
+    },
     /// SPICE style pulse: `v1` → `v2` after `delay`, rise, width at `v2`, fall, repeating with `period` (0: single pulse)
-    Pulse { v1: f64, v2: f64, delay: f64, rise: f64, fall: f64, width: f64, period: f64 },
+    Pulse {
+        v1: f64,
+        v2: f64,
+        delay: f64,
+        rise: f64,
+        fall: f64,
+        width: f64,
+        period: f64,
+    },
     /// Carrier PWM between `lo` and `hi` with duty ratio `duty(t)` (0..1)
-    Pwm { lo: f64, hi: f64, fsw: f64, duty: FnSpec, carrier: Carrier, phase: f64 },
+    Pwm {
+        lo: f64,
+        hi: f64,
+        fsw: f64,
+        duty: FnSpec,
+        carrier: Carrier,
+        phase: f64,
+    },
     /// any time function
     Func(FnSpec),
 }
@@ -151,7 +181,10 @@ impl Waveform {
                     offset + amp * phase_deg.to_radians().sin()
                 } else {
                     let td = t - delay;
-                    offset + amp * (-damping * td).exp() * (2.0 * std::f64::consts::PI * freq * td + phase_deg.to_radians()).sin()
+                    offset
+                        + amp
+                            * (-damping * td).exp()
+                            * (2.0 * std::f64::consts::PI * freq * td + phase_deg.to_radians()).sin()
                 }
             }
             Waveform::Pulse { v1, v2, delay, rise, fall, width, period } => {

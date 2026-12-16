@@ -159,7 +159,8 @@ impl DaqFile {
             return Some(exact[0]);
         }
         let ql = q.to_lowercase();
-        let loose: Vec<&DaqChannel> = all.iter().filter(|(_, c)| c.name.to_lowercase() == ql).map(|(_, c)| *c).collect();
+        let loose: Vec<&DaqChannel> =
+            all.iter().filter(|(_, c)| c.name.to_lowercase() == ql).map(|(_, c)| *c).collect();
         if loose.len() == 1 {
             return Some(loose[0]);
         }

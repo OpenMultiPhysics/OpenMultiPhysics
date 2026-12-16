@@ -117,24 +117,12 @@ impl Default for GearMaterial {
 impl GearMaterial {
     /// Typical case-hardened gear steel (e.g., 16MnCr5 / 20MnCr5 class).
     pub fn case_hardened_steel() -> Self {
-        Self {
-            e_pa: 206.0e9,
-            nu: 0.30,
-            rho: 7850.0,
-            sigma_fp_pa: 430.0e6,
-            sigma_hp_pa: 1500.0e6,
-        }
+        Self { e_pa: 206.0e9, nu: 0.30, rho: 7850.0, sigma_fp_pa: 430.0e6, sigma_hp_pa: 1500.0e6 }
     }
 
     /// Through-hardened alloy gear steel (42CrMo4 class).
     pub fn through_hardened_steel() -> Self {
-        Self {
-            e_pa: 206.0e9,
-            nu: 0.30,
-            rho: 7850.0,
-            sigma_fp_pa: 320.0e6,
-            sigma_hp_pa: 1100.0e6,
-        }
+        Self { e_pa: 206.0e9, nu: 0.30, rho: 7850.0, sigma_fp_pa: 320.0e6, sigma_hp_pa: 1100.0e6 }
     }
 }
 
@@ -173,16 +161,8 @@ impl MicroGeometry {
     pub fn gap_at(&self, xi: f64, zeta: f64, face_width_m: f64) -> f64 {
         let xi = xi.clamp(0.0, 1.0);
         let zeta = zeta.clamp(0.0, 1.0);
-        let len = if self.tip_relief_length_frac > 1e-6 {
-            self.tip_relief_length_frac.clamp(0.02, 0.5)
-        } else {
-            0.25
-        };
-        let exp = if self.tip_relief_exponent > 0.1 {
-            self.tip_relief_exponent
-        } else {
-            1.5
-        };
+        let len = if self.tip_relief_length_frac > 1e-6 { self.tip_relief_length_frac.clamp(0.02, 0.5) } else { 0.25 };
+        let exp = if self.tip_relief_exponent > 0.1 { self.tip_relief_exponent } else { 1.5 };
 
         // Pinion tip relief acts near xi -> 1 (end of mesh cycle for pinion)
         let e_tip1 = if xi > 1.0 - len && self.tip_relief_pinion_m > 0.0 {
@@ -311,8 +291,7 @@ impl InvoluteGearPair {
         let rb2 = r2 * alpha_t.cos();
         let a0 = r1 + r2;
 
-        let inv_awt = involute_fn(alpha_t)
-            + 2.0 * (self.x1 + self.x2) / (z1 + z2) * self.pressure_angle_n_rad.tan();
+        let inv_awt = involute_fn(alpha_t) + 2.0 * (self.x1 + self.x2) / (z1 + z2) * self.pressure_angle_n_rad.tan();
         if inv_awt < 0.0 {
             return Err("negative working involute angle (profile shift sum too negative)".into());
         }
@@ -574,7 +553,8 @@ fn single_tooth_compliance_per_unit_width(
     let q_star = coeff(-6.2042e-5, 9.0889e-3, -4.0964e-4, 7.8297e-3, -0.1472, 0.6904).max(0.1);
 
     let uf_sf = y_c / s_root.max(1e-6);
-    let c_found = cos_al * cos_al * (l_star * uf_sf * uf_sf + m_star * uf_sf + p_star * (1.0 + q_star * tan_al * tan_al));
+    let c_found =
+        cos_al * cos_al * (l_star * uf_sf * uf_sf + m_star * uf_sf + p_star * (1.0 + q_star * tan_al * tan_al));
 
     // Transverse plane projection factor for helical gears (normal compliance projected onto plane of action)
     let _ = alpha_t;
@@ -629,8 +609,8 @@ pub fn single_pair_stiffness_per_width(pair: &InvoluteGearPair, geom: &GearPairG
     );
 
     // Local Hertzian line-contact compliance (Yang & Lin 1987 / Weber-Banaschek)
-    let d_hertz = (2.0 / PI) * ((1.0 - pair.mat1.nu.powi(2)) / pair.mat1.e_pa
-        + (1.0 - pair.mat2.nu.powi(2)) / pair.mat2.e_pa);
+    let d_hertz =
+        (2.0 / PI) * ((1.0 - pair.mat1.nu.powi(2)) / pair.mat1.e_pa + (1.0 - pair.mat2.nu.powi(2)) / pair.mat2.e_pa);
 
     1.0 / (d1 + d2 + d_hertz).max(1e-18)
 }
@@ -729,9 +709,8 @@ pub fn solve_mesh_cycle(
 
     // Precompute single-pair specific stiffness lookup along active path xi in [0, 1]
     let n_lut = 65usize;
-    let c_lut: Vec<f64> = (0..n_lut)
-        .map(|i| single_pair_stiffness_per_width(pair, &geom, i as f64 / (n_lut - 1) as f64))
-        .collect();
+    let c_lut: Vec<f64> =
+        (0..n_lut).map(|i| single_pair_stiffness_per_width(pair, &geom, i as f64 / (n_lut - 1) as f64)).collect();
     let eval_c = |xi: f64| -> f64 {
         let u = xi.clamp(0.0, 1.0) * (n_lut - 1) as f64;
         let i0 = (u.floor() as usize).min(n_lut - 2);

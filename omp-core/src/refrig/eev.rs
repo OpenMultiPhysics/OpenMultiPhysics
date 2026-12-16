@@ -62,11 +62,7 @@ impl Eev {
 
     /// Stroke fraction held on whole steps.
     pub fn quantize(&self, x: f64) -> f64 {
-        if self.steps >= 1.0 {
-            ((x.clamp(0.0, 1.0)) * self.steps).round() / self.steps
-        } else {
-            x.clamp(0.0, 1.0)
-        }
+        if self.steps >= 1.0 { ((x.clamp(0.0, 1.0)) * self.steps).round() / self.steps } else { x.clamp(0.0, 1.0) }
     }
 
     /// Continuous position after `h` seconds of the motor driving toward `target` (stroke fractions).

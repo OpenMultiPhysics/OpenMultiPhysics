@@ -30,13 +30,7 @@ pub struct MtfOptions {
 
 impl Default for MtfOptions {
     fn default() -> Self {
-        Self {
-            grid_size: 128,
-            pupil_diameter_px: 48,
-            wavelength_m: 632.8e-9,
-            f_number: 4.0,
-            num_freq_samples: 33,
-        }
+        Self { grid_size: 128, pupil_diameter_px: 48, wavelength_m: 632.8e-9, f_number: 4.0, num_freq_samples: 33 }
     }
 }
 
@@ -294,25 +288,17 @@ pub fn athermalize_defocus(
             let mut shifts = vec![0.0; n_surf];
             shifts[n_surf - 1] = dz;
             let sys = nominal_system.with_thermal_structural(dt, &shifts, &no_fe, initial_housing_cte);
-            sys.trace_pupil_grid([0.0, 0.0], wavelength_m, tk, pupil_grid, None)
-                .map(|r| r.rms_wfe_waves)
-                .unwrap_or(1e6)
+            sys.trace_pupil_grid([0.0, 0.0], wavelength_m, tk, pupil_grid, None).map(|r| r.rms_wfe_waves).unwrap_or(1e6)
         };
 
-        let (dz_best, wfe_best) = golden_section_min(
-            -focus_search_half_range_m,
-            focus_search_half_range_m,
-            1e-9,
-            eval_shift,
-        );
+        let (dz_best, wfe_best) =
+            golden_section_min(-focus_search_half_range_m, focus_search_half_range_m, 1e-9, eval_shift);
         optimal_defocus_shifts_m.push(dz_best);
         compensated_wfe_waves.push(wfe_best);
     }
 
     // Optimal effective housing CTE fitted by least squares: dz_opt ≈ L * (alpha_opt - alpha_0) * dT.
-    let z_span = (nominal_system.surfaces[n_surf - 1].z_vertex - nominal_system.surfaces[0].z_vertex)
-        .abs()
-        .max(1e-6);
+    let z_span = (nominal_system.surfaces[n_surf - 1].z_vertex - nominal_system.surfaces[0].z_vertex).abs().max(1e-6);
     let mut num = 0.0;
     let mut den = 0.0;
     for (&tk, &dz) in temperatures_k.iter().zip(optimal_defocus_shifts_m.iter()) {
@@ -320,11 +306,7 @@ pub fn athermalize_defocus(
         num += ldt * dz;
         den += ldt * ldt;
     }
-    let optimal_housing_cte = if den > 1e-18 {
-        initial_housing_cte + num / den
-    } else {
-        initial_housing_cte
-    };
+    let optimal_housing_cte = if den > 1e-18 { initial_housing_cte + num / den } else { initial_housing_cte };
 
     Ok(AthermalizationResult {
         optimal_housing_cte,

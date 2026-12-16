@@ -45,11 +45,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// 3D cross product.
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// Euclidean norm.
@@ -61,21 +57,13 @@ fn norm3(a: [f64; 3]) -> f64 {
 /// Normalize vector; returns `Err` if zero length.
 fn unit3(a: [f64; 3]) -> Result<[f64; 3], String> {
     let n = norm3(a);
-    if n <= 1e-30 {
-        Err("zero-length direction vector in Biot–Savart source".into())
-    } else {
-        Ok(scale3(a, 1.0 / n))
-    }
+    if n <= 1e-30 { Err("zero-length direction vector in Biot–Savart source".into()) } else { Ok(scale3(a, 1.0 / n)) }
 }
 
 /// Build an orthonormal right-handed basis `(u, v, n)` from unit axis `n`.
 fn orthonormal_basis(axis: [f64; 3]) -> Result<([f64; 3], [f64; 3], [f64; 3]), String> {
     let n = unit3(axis)?;
-    let hint = if n[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
+    let hint = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let u = unit3(cross3(hint, n))?;
     let v = cross3(n, u);
     Ok((u, v, n))
@@ -171,16 +159,8 @@ impl StraightSegment {
         let factor = if ca * cb < 0.0 {
             (ca / ra - cb / rb) / de2
         } else {
-            let den = if ca >= 0.0 {
-                ra * rb * (ca * rb + cb * ra)
-            } else {
-                ra * rb * ((-cb) * ra + (-ca) * rb)
-            };
-            if den > 0.0 {
-                len * (ca.abs() + cb.abs()) / den
-            } else {
-                0.0
-            }
+            let den = if ca >= 0.0 { ra * rb * (ca * rb + cb * ra) } else { ra * rb * ((-cb) * ra + (-ca) * rb) };
+            if den > 0.0 { len * (ca.abs() + cb.abs()) / den } else { 0.0 }
         };
         scale3(lx, (self.current / (4.0 * PI)) * factor)
     }
@@ -201,24 +181,12 @@ pub struct CircularLoop {
 }
 
 impl CircularLoop {
-    pub fn new(
-        center: [f64; 3],
-        axis: [f64; 3],
-        radius: f64,
-        current: f64,
-        core_radius: f64,
-    ) -> Result<Self, String> {
+    pub fn new(center: [f64; 3], axis: [f64; 3], radius: f64, current: f64, core_radius: f64) -> Result<Self, String> {
         if !(radius > 0.0) {
             return Err(format!("circular loop radius must be positive, got {radius}"));
         }
         let axis = unit3(axis)?;
-        Ok(Self {
-            center,
-            axis,
-            radius,
-            current,
-            core_radius: core_radius.abs(),
-        })
+        Ok(Self { center, axis, radius, current, core_radius: core_radius.abs() })
     }
 
     /// Evaluate $\mathbf{H}_s(\mathbf{x})$ [A/m] via AGM complete elliptic integrals.
@@ -289,10 +257,7 @@ impl CircularLoop {
         let pt = |k: usize| {
             let th = (k as f64) * dtheta;
             let (s, c) = th.sin_cos();
-            add3(
-                self.center,
-                add3(scale3(u, self.radius * c), scale3(v, self.radius * s)),
-            )
+            add3(self.center, add3(scale3(u, self.radius * c), scale3(v, self.radius * s)))
         };
         let mut p_prev = pt(0);
         for k in 1..=n_seg {
@@ -335,7 +300,6 @@ impl CoaxialSolenoid {
     }
 
     /// Thick annular rectangular-cross-section solenoid discretized into `n_radial * n_axial` loops.
-    #[allow(clippy::too_many_arguments)]
     pub fn thick(
         center: [f64; 3],
         axis: [f64; 3],
@@ -354,51 +318,22 @@ impl CoaxialSolenoid {
             return Err(format!("solenoid length must be positive, got {length}"));
         }
         let axis = unit3(axis)?;
-        let nr = if (outer_radius - inner_radius).abs() <= 1e-12 * outer_radius {
-            1
-        } else {
-            n_radial.max(1)
-        };
+        let nr = if (outer_radius - inner_radius).abs() <= 1e-12 * outer_radius { 1 } else { n_radial.max(1) };
         let nz = n_axial.max(1);
         let dr = (outer_radius - inner_radius) / (nr as f64);
         let dz = length / (nz as f64);
-        let core_r = if nr > 1 {
-            0.25 * dr.min(dz)
-        } else {
-            1e-6 * outer_radius
-        };
+        let core_r = if nr > 1 { 0.25 * dr.min(dz) } else { 1e-6 * outer_radius };
         let i_sub = turns * current / ((nr * nz) as f64);
         let mut loops = Vec::with_capacity(nr * nz);
         for ir in 0..nr {
-            let r = if nr == 1 {
-                0.5 * (inner_radius + outer_radius)
-            } else {
-                inner_radius + (ir as f64 + 0.5) * dr
-            };
+            let r = if nr == 1 { 0.5 * (inner_radius + outer_radius) } else { inner_radius + (ir as f64 + 0.5) * dr };
             for iz in 0..nz {
                 let z_off = -0.5 * length + (iz as f64 + 0.5) * dz;
                 let c = add3(center, scale3(axis, z_off));
-                loops.push(CircularLoop {
-                    center: c,
-                    axis,
-                    radius: r,
-                    current: i_sub,
-                    core_radius: core_r,
-                });
+                loops.push(CircularLoop { center: c, axis, radius: r, current: i_sub, core_radius: core_r });
             }
         }
-        Ok(Self {
-            center,
-            axis,
-            inner_radius,
-            outer_radius,
-            length,
-            turns,
-            current,
-            n_radial: nr,
-            n_axial: nz,
-            loops,
-        })
+        Ok(Self { center, axis, inner_radius, outer_radius, length, turns, current, n_radial: nr, n_axial: nz, loops })
     }
 
     pub fn sub_loops(&self) -> &[CircularLoop] {
@@ -433,7 +368,6 @@ pub struct RectCoilBlock {
 
 impl RectCoilBlock {
     /// Construct a straight rectangular current-carrying block along `p0 -> p1`.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_endpoints(
         p0: [f64; 3],
         p1: [f64; 3],
@@ -454,17 +388,12 @@ impl RectCoilBlock {
         }
         let t_dir = scale3(d, 1.0 / length);
         let u_proj = sub3(u_hint, scale3(t_dir, dot3(u_hint, t_dir)));
-        let u_dir = if norm3(u_proj) > 1e-12 {
-            unit3(u_proj)?
-        } else {
-            orthonormal_basis(t_dir)?.0
-        };
+        let u_dir = if norm3(u_proj) > 1e-12 { unit3(u_proj)? } else { orthonormal_basis(t_dir)?.0 };
         let v_dir = cross3(t_dir, u_dir);
         let center = scale3(add3(p0, p1), 0.5);
         Self::new(center, u_dir, v_dir, t_dir, width, height, length, current, n_u, n_v)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         center: [f64; 3],
         u_dir: [f64; 3],
@@ -496,27 +425,10 @@ impl RectCoilBlock {
             for iv in 0..nv {
                 let v_off = -0.5 * height + (iv as f64 + 0.5) * dv;
                 let mid = add3(center, add3(scale3(u_dir, u_off), scale3(v_dir, v_off)));
-                segments.push(StraightSegment::new(
-                    sub3(mid, half_t),
-                    add3(mid, half_t),
-                    i_sub,
-                    core_r,
-                ));
+                segments.push(StraightSegment::new(sub3(mid, half_t), add3(mid, half_t), i_sub, core_r));
             }
         }
-        Ok(Self {
-            center,
-            u_dir,
-            v_dir,
-            t_dir,
-            width,
-            height,
-            length,
-            current,
-            n_u: nu,
-            n_v: nv,
-            segments,
-        })
+        Ok(Self { center, u_dir, v_dir, t_dir, width, height, length, current, n_u: nu, n_v: nv, segments })
     }
 
     pub fn sub_segments(&self) -> &[StraightSegment] {
@@ -543,7 +455,6 @@ impl RectCoilLoop {
     /// Build a closed rectangular loop centered at `center` with loop normal `normal`,
     /// inner-to-outer span `(span_u, span_v)` (centerline rectangle), cross-section `(cross_w, cross_h)`
     /// (in-plane radial thickness `cross_w`, axial height `cross_h`), carrying `ampere_turns` [A·turns].
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         center: [f64; 3],
         normal: [f64; 3],
@@ -561,11 +472,7 @@ impl RectCoilLoop {
         }
         let n_dir = unit3(normal)?;
         let u_proj = sub3(u_axis_hint, scale3(n_dir, dot3(u_axis_hint, n_dir)));
-        let u_dir = if norm3(u_proj) > 1e-12 {
-            unit3(u_proj)?
-        } else {
-            orthonormal_basis(n_dir)?.0
-        };
+        let u_dir = if norm3(u_proj) > 1e-12 { unit3(u_proj)? } else { orthonormal_basis(n_dir)?.0 };
         let v_dir = cross3(n_dir, u_dir);
         let hu = 0.5 * span_u;
         let hv = 0.5 * span_v;
@@ -618,9 +525,7 @@ impl RectCoilLoop {
             n_sub_w,
             n_sub_h,
         )?;
-        Ok(Self {
-            blocks: [b0, b1, b2, b3],
-        })
+        Ok(Self { blocks: [b0, b1, b2, b3] })
     }
 
     #[inline]
@@ -641,12 +546,7 @@ pub enum BiotSavartSource {
     Solenoid(CoaxialSolenoid),
     RectBlock(RectCoilBlock),
     RectLoop(RectCoilLoop),
-    Polyline {
-        points: Vec<[f64; 3]>,
-        current: f64,
-        radius: f64,
-        closed: bool,
-    },
+    Polyline { points: Vec<[f64; 3]>, current: f64, radius: f64, closed: bool },
 }
 
 impl BiotSavartSource {
@@ -658,12 +558,7 @@ impl BiotSavartSource {
             BiotSavartSource::Solenoid(s) => s.eval(x),
             BiotSavartSource::RectBlock(b) => b.eval(x),
             BiotSavartSource::RectLoop(l) => l.eval(x),
-            BiotSavartSource::Polyline {
-                points,
-                current,
-                radius,
-                closed,
-            } => {
+            BiotSavartSource::Polyline { points, current, radius, closed } => {
                 if points.len() < 2 || *current == 0.0 {
                     return [0.0; 3];
                 }
@@ -672,11 +567,7 @@ impl BiotSavartSource {
                     h = add3(h, StraightSegment::new(w[0], w[1], *current, *radius).eval(x));
                 }
                 if *closed && points.len() >= 3 {
-                    h = add3(
-                        h,
-                        StraightSegment::new(*points.last().unwrap(), points[0], *current, *radius)
-                            .eval(x),
-                    );
+                    h = add3(h, StraightSegment::new(*points.last().unwrap(), points[0], *current, *radius).eval(x));
                 }
                 h
             }

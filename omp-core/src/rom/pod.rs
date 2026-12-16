@@ -209,7 +209,14 @@ impl Pod {
     /// Field and its standard deviation for coefficients with independent variances `var_a`
     /// (`std_i² = Σ_k Φ_ik² var_k + extra_i`, `extra`: an additional per-dof variance such as the
     /// truncation variance).
-    pub fn reconstruct_with_std_into(&self, a: &[f64], var_a: &[f64], extra: Option<&[f64]>, out: &mut [f64], std: &mut [f64]) {
+    pub fn reconstruct_with_std_into(
+        &self,
+        a: &[f64],
+        var_a: &[f64],
+        extra: Option<&[f64]>,
+        out: &mut [f64],
+        std: &mut [f64],
+    ) {
         let r = self.rank;
         let kernel = |i0: usize, oc: &mut [f64], sc: &mut [f64]| {
             for j in 0..oc.len() {
@@ -228,7 +235,11 @@ impl Pod {
         };
         let n = self.n_dof;
         if n * r.max(1) >= PAR_WORK {
-            out[..n].par_chunks_mut(PAR_CHUNK).zip(std[..n].par_chunks_mut(PAR_CHUNK)).enumerate().for_each(|(c, (oc, sc))| kernel(c * PAR_CHUNK, oc, sc));
+            out[..n]
+                .par_chunks_mut(PAR_CHUNK)
+                .zip(std[..n].par_chunks_mut(PAR_CHUNK))
+                .enumerate()
+                .for_each(|(c, (oc, sc))| kernel(c * PAR_CHUNK, oc, sc));
         } else {
             kernel(0, &mut out[..n], &mut std[..n]);
         }

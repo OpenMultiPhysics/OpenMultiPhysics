@@ -20,13 +20,27 @@ type Ring = Vec<P>;
 /// One segment of a sketched profile; it starts at the end of the previous one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Seg {
-    Line { to: P },
+    Line {
+        to: P,
+    },
     /// circular arc through `mid` ending at `to` (three point arc)
-    Arc { mid: P, to: P },
-    Quad { c: P, to: P },
-    Cubic { c1: P, c2: P, to: P },
+    Arc {
+        mid: P,
+        to: P,
+    },
+    Quad {
+        c: P,
+        to: P,
+    },
+    Cubic {
+        c1: P,
+        c2: P,
+        to: P,
+    },
     /// smooth spline (Catmull-Rom) through the points, ending at the last one
-    Spline { through: Vec<P> },
+    Spline {
+        through: Vec<P>,
+    },
 }
 
 impl Seg {
@@ -50,16 +64,40 @@ impl Seg {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
-    Rect { center: P, size: [f64; 2], angle_deg: f64 },
-    Circle { center: P, radius: f64 },
-    Polygon { pts: Vec<P> },
+    Rect {
+        center: P,
+        size: [f64; 2],
+        angle_deg: f64,
+    },
+    Circle {
+        center: P,
+        radius: f64,
+    },
+    Polygon {
+        pts: Vec<P>,
+    },
     /// `radius` is the circumradius, the first vertex is at `angle_deg`
-    RegularPolygon { center: P, radius: f64, sides: usize, angle_deg: f64 },
+    RegularPolygon {
+        center: P,
+        radius: f64,
+        sides: usize,
+        angle_deg: f64,
+    },
     /// chain of segments from `start`; `closed` joins the end back to the start
-    Sketch { start: P, segs: Vec<Seg>, closed: bool },
-    Polyline { pts: Vec<P>, closed: bool },
+    Sketch {
+        start: P,
+        segs: Vec<Seg>,
+        closed: bool,
+    },
+    Polyline {
+        pts: Vec<P>,
+        closed: bool,
+    },
     /// explicit triangle mesh; its boundary (edges used once) is the outline
-    TriMesh { pts: Vec<P>, tris: Vec<[usize; 3]> },
+    TriMesh {
+        pts: Vec<P>,
+        tris: Vec<[usize; 3]>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -196,7 +234,10 @@ fn arc3(a: P, m: P, b: P, tol: f64, out: &mut Vec<P>) {
         return;
     }
     let (a2, m2, b2) = (dot(a, a), dot(m, m), dot(b, b));
-    let c = [(a2 * (m[1] - b[1]) + m2 * (b[1] - a[1]) + b2 * (a[1] - m[1])) / d, (a2 * (b[0] - m[0]) + m2 * (a[0] - b[0]) + b2 * (m[0] - a[0])) / d];
+    let c = [
+        (a2 * (m[1] - b[1]) + m2 * (b[1] - a[1]) + b2 * (a[1] - m[1])) / d,
+        (a2 * (b[0] - m[0]) + m2 * (a[0] - b[0]) + b2 * (m[0] - a[0])) / d,
+    ];
     let r = len(sub(a, c));
     let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
     let a1 = (b[1] - c[1]).atan2(b[0] - c[0]);
@@ -246,7 +287,12 @@ fn spline(start: P, through: &[P], tol: f64, out: &mut Vec<P>) {
         for s in 1..=n {
             let t = s as f64 / n as f64;
             let (t2, t3) = (t * t, t * t * t);
-            let f = |a: f64, b: f64, c: f64, d: f64| 0.5 * ((2.0 * b) + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3);
+            let f = |a: f64, b: f64, c: f64, d: f64| {
+                0.5 * ((2.0 * b)
+                    + (-a + c) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (-a + 3.0 * b - 3.0 * c + d) * t3)
+            };
             out.push([f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])]);
         }
     }
@@ -300,7 +346,10 @@ impl Shape {
         match self {
             Shape::Rect { center, size, angle_deg } => {
                 let (hw, hh) = (size[0] * 0.5, size[1] * 0.5);
-                let r: Ring = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].iter().map(|&v| add(*center, rot(v, *angle_deg))).collect();
+                let r: Ring = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]
+                    .iter()
+                    .map(|&v| add(*center, rot(v, *angle_deg)))
+                    .collect();
                 vec![(r, true)]
             }
             Shape::Circle { center, radius } => vec![(circle_pts(*center, radius.abs(), tol), true)],
@@ -324,9 +373,15 @@ impl Shape {
     /// raw control points (for bounds estimation and drag handles)
     pub fn handles(&self) -> Vec<P> {
         match self {
-            Shape::Rect { center, size, angle_deg } => vec![*center, add(*center, rot([size[0] * 0.5, 0.0], *angle_deg)), add(*center, rot([0.0, size[1] * 0.5], *angle_deg))],
+            Shape::Rect { center, size, angle_deg } => vec![
+                *center,
+                add(*center, rot([size[0] * 0.5, 0.0], *angle_deg)),
+                add(*center, rot([0.0, size[1] * 0.5], *angle_deg)),
+            ],
             Shape::Circle { center, radius } => vec![*center, [center[0] + radius, center[1]]],
-            Shape::RegularPolygon { center, radius, angle_deg, .. } => vec![*center, add(*center, rot([*radius, 0.0], *angle_deg))],
+            Shape::RegularPolygon { center, radius, angle_deg, .. } => {
+                vec![*center, add(*center, rot([*radius, 0.0], *angle_deg))]
+            }
             _ => {
                 let mut c = self.clone();
                 c.points_mut().into_iter().map(|p| *p).collect()
@@ -368,7 +423,9 @@ impl Shape {
     /// mutable references to the editable points of point based shapes, in handle order
     pub fn points_mut(&mut self) -> Vec<&mut P> {
         match self {
-            Shape::Polygon { pts } | Shape::Polyline { pts, .. } | Shape::TriMesh { pts, .. } => pts.iter_mut().collect(),
+            Shape::Polygon { pts } | Shape::Polyline { pts, .. } | Shape::TriMesh { pts, .. } => {
+                pts.iter_mut().collect()
+            }
             Shape::Sketch { start, segs, .. } => {
                 let mut v = vec![start];
                 for s in segs.iter_mut() {
@@ -417,7 +474,8 @@ fn mesh_boundary(pts: &[P], tris: &[[usize; 3]]) -> Vec<Ring> {
             }
         }
     }
-    let segs: Vec<(P, P)> = dir.iter().filter(|&&(a, b)| count[&(a.min(b), a.max(b))].0 == 1).map(|&(a, b)| (pts[a], pts[b])).collect();
+    let segs: Vec<(P, P)> =
+        dir.iter().filter(|&&(a, b)| count[&(a.min(b), a.max(b))].0 == 1).map(|&(a, b)| (pts[a], pts[b])).collect();
     link_rings(&segs, 1e-12)
 }
 
@@ -425,7 +483,9 @@ fn mesh_boundary(pts: &[P], tris: &[[usize; 3]]) -> Vec<Ring> {
 
 fn normalize(rings: Vec<Ring>) -> Vec<Ring> {
     let mut rings: Vec<Ring> = rings.into_iter().filter(|r| r.len() >= 3 && ring_area(r).abs() > 1e-18).collect();
-    let depth: Vec<usize> = (0..rings.len()).map(|i| (0..rings.len()).filter(|&j| j != i && point_in_ring(rings[i][0], &rings[j])).count()).collect();
+    let depth: Vec<usize> = (0..rings.len())
+        .map(|i| (0..rings.len()).filter(|&j| j != i && point_in_ring(rings[i][0], &rings[j])).count())
+        .collect();
     for (r, d) in rings.iter_mut().zip(depth) {
         let ccw = ring_area(r) > 0.0;
         if ccw != (d % 2 == 0) {
@@ -530,9 +590,11 @@ fn split_edges(a: &[(P, P)], b: &[(P, P)], eps: f64) -> (Vec<Vec<(f64, P)>>, Vec
     let mut sb: Vec<Vec<(f64, P)>> = vec![Vec::new(); b.len()];
     let tt = 1e-9;
     for (i, &(p0, p1)) in a.iter().enumerate() {
-        let (xmin, xmax, ymin, ymax) = (p0[0].min(p1[0]) - eps, p0[0].max(p1[0]) + eps, p0[1].min(p1[1]) - eps, p0[1].max(p1[1]) + eps);
+        let (xmin, xmax, ymin, ymax) =
+            (p0[0].min(p1[0]) - eps, p0[0].max(p1[0]) + eps, p0[1].min(p1[1]) - eps, p0[1].max(p1[1]) + eps);
         for (j, &(q0, q1)) in b.iter().enumerate() {
-            if q0[0].min(q1[0]) > xmax || q0[0].max(q1[0]) < xmin || q0[1].min(q1[1]) > ymax || q0[1].max(q1[1]) < ymin {
+            if q0[0].min(q1[0]) > xmax || q0[0].max(q1[0]) < xmin || q0[1].min(q1[1]) > ymax || q0[1].max(q1[1]) < ymin
+            {
                 continue;
             }
             let (r, s) = (sub(p1, p0), sub(q1, q0));
@@ -601,11 +663,7 @@ fn locate(m: P, d: P, edges: &[(P, P)], rings: &[Ring], eps: f64) -> Loc {
             return if dot(sub(b, a), d) >= 0.0 { Loc::OnSame } else { Loc::OnOpp };
         }
     }
-    if point_in_region(m, rings) {
-        Loc::In
-    } else {
-        Loc::Out
-    }
+    if point_in_region(m, rings) { Loc::In } else { Loc::Out }
 }
 
 fn boolean(a: &[Ring], b: &[Ring], op: Op) -> Vec<Ring> {
@@ -705,11 +763,7 @@ impl Geom2D {
             }
         }
         let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-        if ext.is_finite() && ext > 0.0 {
-            ext * 1e-3
-        } else {
-            1e-4
-        }
+        if ext.is_finite() && ext > 0.0 { ext * 1e-3 } else { 1e-4 }
     }
 
     /// Region rings (even-odd filled) after all enabled closed features, in list order.
@@ -789,11 +843,7 @@ impl Geom2D {
                 }
             }
         }
-        if lo[0] > hi[0] {
-            ([0.0; 2], [0.0; 2])
-        } else {
-            (lo, hi)
-        }
+        if lo[0] > hi[0] { ([0.0; 2], [0.0; 2]) } else { (lo, hi) }
     }
 
     /// Triangle mesh of the region with target edge length `h`: the boundary is resampled at
@@ -816,7 +866,10 @@ impl Geom2D {
         // keep the point count bounded
         let area_box = (hi[0] - lo[0]) * (hi[1] - lo[1]);
         h = h.max((area_box / 15000.0).sqrt());
-        let perim: f64 = rings.iter().map(|r| edges_of(std::slice::from_ref(r)).iter().map(|e| len(sub(e.1, e.0))).sum::<f64>()).sum();
+        let perim: f64 = rings
+            .iter()
+            .map(|r| edges_of(std::slice::from_ref(r)).iter().map(|e| len(sub(e.1, e.0))).sum::<f64>())
+            .sum();
         h = h.max(perim / 6000.0);
 
         let q = 1e-9 * (hi[0] - lo[0]).max(hi[1] - lo[1]).max(h);
@@ -919,7 +972,8 @@ fn delaunay(pts: &[P]) -> Vec<[usize; 3]> {
             if dx * dx + dy * dy < t.r2 * (1.0 - 1e-12) {
                 let t = tris.swap_remove(k);
                 for e in [(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
-                    if let Some(pos) = edges.iter().position(|&(a, b)| (a == e.1 && b == e.0) || (a == e.0 && b == e.1)) {
+                    if let Some(pos) = edges.iter().position(|&(a, b)| (a == e.1 && b == e.0) || (a == e.0 && b == e.1))
+                    {
                         edges.swap_remove(pos);
                     } else {
                         edges.push(e);
@@ -967,7 +1021,15 @@ mod tests {
     #[test]
     fn arc_through_three_points_is_on_circle() {
         let g = Geom2D {
-            features: vec![feat("a", BoolOp::Add, Shape::Sketch { start: [1.0, 0.0], segs: vec![Seg::Arc { mid: [0.0, 1.0], to: [-1.0, 0.0] }], closed: false })],
+            features: vec![feat(
+                "a",
+                BoolOp::Add,
+                Shape::Sketch {
+                    start: [1.0, 0.0],
+                    segs: vec![Seg::Arc { mid: [0.0, 1.0], to: [-1.0, 0.0] }],
+                    closed: false,
+                },
+            )],
         };
         let p = g.profile_tol("a", 1e-4).unwrap();
         assert!(p.iter().all(|q| (len(*q) - 1.0).abs() < 1e-9));
@@ -977,8 +1039,14 @@ mod tests {
 
     #[test]
     fn bezier_and_spline_hit_end_points() {
-        let seg = vec![Seg::Cubic { c1: [0.0, 1.0], c2: [1.0, 1.0], to: [1.0, 0.0] }, Seg::Spline { through: vec![[2.0, 0.5], [3.0, 0.0]] }, Seg::Quad { c: [3.5, 1.0], to: [4.0, 0.0] }];
-        let g = Geom2D { features: vec![feat("w", BoolOp::Add, Shape::Sketch { start: [0.0, 0.0], segs: seg, closed: false })] };
+        let seg = vec![
+            Seg::Cubic { c1: [0.0, 1.0], c2: [1.0, 1.0], to: [1.0, 0.0] },
+            Seg::Spline { through: vec![[2.0, 0.5], [3.0, 0.0]] },
+            Seg::Quad { c: [3.5, 1.0], to: [4.0, 0.0] },
+        ];
+        let g = Geom2D {
+            features: vec![feat("w", BoolOp::Add, Shape::Sketch { start: [0.0, 0.0], segs: seg, closed: false })],
+        };
         let p = g.profile("w").unwrap();
         assert_eq!(p[0], [0.0, 0.0]);
         assert_eq!(*p.last().unwrap(), [4.0, 0.0]);
@@ -1007,10 +1075,20 @@ mod tests {
         let ar = r.iter().map(|x| ring_area(x)).sum::<f64>();
         assert!((ar - (16.0 - std::f64::consts::PI)).abs() < 0.01, "{ar}");
         // disjoint union keeps both
-        let g = Geom2D { features: vec![feat("a", BoolOp::Add, rect([0.0, 0.0], 1.0, 1.0)), feat("b", BoolOp::Add, rect([5.0, 0.0], 1.0, 1.0))] };
+        let g = Geom2D {
+            features: vec![
+                feat("a", BoolOp::Add, rect([0.0, 0.0], 1.0, 1.0)),
+                feat("b", BoolOp::Add, rect([5.0, 0.0], 1.0, 1.0)),
+            ],
+        };
         assert!((area(&g.region(1e-3)) - 2.0).abs() < 1e-9);
         // shared edge union becomes one 2x1 rectangle
-        let g = Geom2D { features: vec![feat("a", BoolOp::Add, rect([0.0, 0.0], 1.0, 1.0)), feat("b", BoolOp::Add, rect([1.0, 0.0], 1.0, 1.0))] };
+        let g = Geom2D {
+            features: vec![
+                feat("a", BoolOp::Add, rect([0.0, 0.0], 1.0, 1.0)),
+                feat("b", BoolOp::Add, rect([1.0, 0.0], 1.0, 1.0)),
+            ],
+        };
         let r = g.region(1e-3);
         assert!((area(&r) - 2.0).abs() < 1e-9, "{:?}", r);
     }
@@ -1018,7 +1096,10 @@ mod tests {
     #[test]
     fn triangulation_covers_region() {
         let g = Geom2D {
-            features: vec![feat("p", BoolOp::Add, rect([0.0, 0.0], 2.0, 1.0)), feat("h", BoolOp::Subtract, Shape::Circle { center: [0.0, 0.0], radius: 0.25 })],
+            features: vec![
+                feat("p", BoolOp::Add, rect([0.0, 0.0], 2.0, 1.0)),
+                feat("h", BoolOp::Subtract, Shape::Circle { center: [0.0, 0.0], radius: 0.25 }),
+            ],
         };
         let (pts, tris) = g.triangulate(0.1);
         assert!(!tris.is_empty());
@@ -1041,7 +1122,10 @@ mod tests {
 
     #[test]
     fn mesh_boundary_of_two_triangles() {
-        let m = Shape::TriMesh { pts: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], tris: vec![[0, 1, 2], [0, 2, 3]] };
+        let m = Shape::TriMesh {
+            pts: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            tris: vec![[0, 1, 2], [0, 2, 3]],
+        };
         let g = Geom2D { features: vec![feat("m", BoolOp::Add, m)] };
         assert!((area(&g.region(1e-3)) - 1.0).abs() < 1e-12);
     }

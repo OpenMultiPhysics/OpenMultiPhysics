@@ -7,34 +7,30 @@ use crate::opt::ad::GradProvider;
 use crate::opt::adjoint_dispatch::{self, AdjointEvalError, AdjointEvaluator};
 use crate::opt::bo::{self, log_ei};
 use crate::opt::cmaes::CmaEsState;
-use crate::opt::copula::{mean as dist_mean, norm_cdf, GaussianCopula};
+use crate::opt::copula::{GaussianCopula, mean as dist_mean, norm_cdf};
 pub use crate::opt::gp::{GaussianProcess, MeanKind};
-use crate::opt::kpi::{
-    eval_constraint_margin, eval_objective_raw, objective_to_min, parse_measurement, MeasNode,
-};
-use crate::opt::lbfgsb::{
-    minimize_box, minimize_box_split, slsqp_penalty, slsqp_penalty_split, LbfgsbConfig,
-};
+use crate::opt::kpi::{MeasNode, eval_constraint_margin, eval_objective_raw, objective_to_min, parse_measurement};
+use crate::opt::lbfgsb::{LbfgsbConfig, minimize_box, minimize_box_split, slsqp_penalty, slsqp_penalty_split};
 use crate::opt::local::{bobyqa, nelder_mead_box};
 use crate::opt::mc::{
-    compute_kpi_stats, rdo_score, reliability_stats, sample_correlated, sample_unit,
-    saltelli_sobol_indices, saltelli_unit_matrices, McSurrogate, PercentileBandAccumulator,
+    McSurrogate, PercentileBandAccumulator, compute_kpi_stats, rdo_score, reliability_stats, saltelli_sobol_indices,
+    saltelli_unit_matrices, sample_correlated, sample_unit,
 };
-use crate::opt::nsga2::{fast_nondominated_sort, Individual, Nsga2Solver};
+use crate::opt::nsga2::{Individual, Nsga2Solver, fast_nondominated_sort};
 pub use crate::opt::pce::Pce;
 pub use crate::opt::pinn::{Activation, ConservationSpec, MlpPinn, PdeResidual, PinnConfig};
-use crate::opt::samplers::{sample_doe, DomainCodec, SobolSeq};
+use crate::opt::samplers::{DomainCodec, SobolSeq, sample_doe};
 use crate::opt::schema::{
-    Candidate, Constraint, CorrelationSpec, DesignLogEntry, EvalStatus, GradMode, KpiStats,
-    McSampler, McSetup, MonteCarloResult, Objective, OptGoal, OptMethod, OptSetup,
-    OptimizationResult, SurrogateDiagnostics, UncertainVar, VarKind,
+    Candidate, Constraint, CorrelationSpec, DesignLogEntry, EvalStatus, GradMode, KpiStats, McSampler, McSetup,
+    MonteCarloResult, Objective, OptGoal, OptMethod, OptSetup, OptimizationResult, SurrogateDiagnostics, UncertainVar,
+    VarKind,
 };
 pub use crate::opt::surrogate::{
-    screen_surrogate, CoKriging, RbfKernel, RbfSurrogate, SurrogateModel, SurrogateTarget,
+    CoKriging, RbfKernel, RbfSurrogate, SurrogateModel, SurrogateTarget, screen_surrogate,
 };
 use crate::run::{
-    eval_worker_count, run_eval_async_map_selected, run_eval_batch_map_selected, CaseResult,
-    EvalMode, EvalRequest, STOPPED,
+    CaseResult, EvalMode, EvalRequest, STOPPED, eval_worker_count, run_eval_async_map_selected,
+    run_eval_batch_map_selected,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -99,19 +95,11 @@ fn send_mc(tx: Option<&Sender<McMsg>>, msg: McMsg) {
 }
 
 pub(crate) fn scalarize_min(objectives: &[Objective], raw_objs: &[f64]) -> f64 {
-    objectives
-        .iter()
-        .zip(raw_objs.iter())
-        .map(|(o, &raw)| o.weight * objective_to_min(o.goal, raw))
-        .sum()
+    objectives.iter().zip(raw_objs.iter()).map(|(o, &raw)| o.weight * objective_to_min(o.goal, raw)).sum()
 }
 
 fn objs_to_min(objectives: &[Objective], raw_objs: &[f64]) -> Vec<f64> {
-    objectives
-        .iter()
-        .zip(raw_objs.iter())
-        .map(|(o, &raw)| objective_to_min(o.goal, raw))
-        .collect()
+    objectives.iter().zip(raw_objs.iter()).map(|(o, &raw)| objective_to_min(o.goal, raw)).collect()
 }
 
 pub fn eval_case_kpis(
@@ -149,10 +137,7 @@ pub fn eval_case_kpis(
                     constraints: vec![f64::NAN; constraints.len()],
                     feasible: false,
                     max_violation: f64::INFINITY,
-                    status: EvalStatus::Failed(format!(
-                        "objective '{}' evaluated non-finite",
-                        obj.name
-                    )),
+                    status: EvalStatus::Failed(format!("objective '{}' evaluated non-finite", obj.name)),
                     verified: false,
                     wall_time: res.wall_time,
                     pred_std: Vec::new(),
@@ -187,10 +172,7 @@ pub fn eval_case_kpis(
                     constraints: vec![f64::NAN; constraints.len()],
                     feasible: false,
                     max_violation: f64::INFINITY,
-                    status: EvalStatus::Failed(format!(
-                        "constraint '{}' evaluated non-finite",
-                        con.name
-                    )),
+                    status: EvalStatus::Failed(format!("constraint '{}' evaluated non-finite", con.name)),
                     verified: false,
                     wall_time: res.wall_time,
                     pred_std: Vec::new(),
@@ -255,18 +237,15 @@ fn infeasible_cad_candidate(
 }
 
 fn cad_interference_guard_enabled(setup: &OptSetup) -> bool {
-    let has_explicit_inter_con = setup.constraints.iter().any(|c| {
-        c.expr.contains("cad_interference_volume") || c.expr.contains("cad_min_clearance")
-    });
+    let has_explicit_inter_con = setup
+        .constraints
+        .iter()
+        .any(|c| c.expr.contains("cad_interference_volume") || c.expr.contains("cad_min_clearance"));
     if has_explicit_inter_con {
         return false;
     }
-    std::env::var("OMP_CAD_INTERFERENCE_GUARD").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    })
+    std::env::var("OMP_CAD_INTERFERENCE_GUARD")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Runs fast cached CAD assembly regeneration (`sync_assemblies_for_case`) for a candidate's
@@ -295,10 +274,7 @@ fn cad_preflight_candidate(
                     setup.constraints.len(),
                     rep.interference_count as f64,
                     t_pf.elapsed().as_secs_f64(),
-                    format!(
-                        "CAD interference guard rejected candidate ({} clashing pair(s))",
-                        rep.interference_count
-                    ),
+                    format!("CAD interference guard rejected candidate ({} clashing pair(s))", rep.interference_count),
                 ))
             } else {
                 None
@@ -324,13 +300,7 @@ pub(crate) fn convert_to_case_unit(project: &Project, param: &str, src_unit: &st
     let Ok(uf) = crate::units::parse_unit(from) else {
         return val;
     };
-    let dst = project
-        .cases
-        .params
-        .iter()
-        .find(|p| p.name == param)
-        .map(|p| p.unit.trim())
-        .filter(|u| !u.is_empty());
+    let dst = project.cases.params.iter().find(|p| p.name == param).map(|p| p.unit.trim()).filter(|u| !u.is_empty());
     if let Some(to) = dst
         && let Ok(ut) = crate::units::parse_unit(to)
         && uf.dim == ut.dim
@@ -357,11 +327,7 @@ pub(crate) fn design_overrides(project: &Project, codec: &DomainCodec, phys: &[f
         .collect()
 }
 
-pub(crate) fn uncertain_overrides(
-    project: &Project,
-    vars: &[UncertainVar],
-    phys: &[f64],
-) -> Vec<(String, f64)> {
+pub(crate) fn uncertain_overrides(project: &Project, vars: &[UncertainVar], phys: &[f64]) -> Vec<(String, f64)> {
     vars.iter()
         .enumerate()
         .map(|(i, v)| {
@@ -411,8 +377,8 @@ fn collect_node_channels(node: &MeasNode, out: &mut Vec<String>) -> bool {
                 }
                 _ => false,
             },
-            "final" | "initial" | "integral" | "mean" | "rms" | "thd" | "peak_freq"
-            | "peak_amp" | "settling_time" | "overshoot" | "at_time" | "user_kpi" => {
+            "final" | "initial" | "integral" | "mean" | "rms" | "thd" | "peak_freq" | "peak_amp" | "settling_time"
+            | "overshoot" | "at_time" | "user_kpi" => {
                 let Some(MeasNode::Str(s)) = args.first() else {
                     return false;
                 };
@@ -430,11 +396,7 @@ fn collect_node_channels(node: &MeasNode, out: &mut Vec<String>) -> bool {
 /// Returns `None` (falling back safely to full channel recording) if any expression fails to
 /// parse, uses a wildcard / joint-scan KPI, or if the project has life monitors / vehicles /
 /// localization post-processors.
-fn collect_required_channels(
-    project: &Project,
-    exprs: &[&str],
-    tracked: &[String],
-) -> Option<Arc<Vec<String>>> {
+fn collect_required_channels(project: &Project, exprs: &[&str], tracked: &[String]) -> Option<Arc<Vec<String>>> {
     if project.study.kind != crate::model::StudyKind::Transient
         || project.study.auto_stop_periodic
         || !project.study.save_checkpoint_file.trim().is_empty()
@@ -552,31 +514,28 @@ fn with_wall_watchdog<R>(
         let lc = &local_cancel;
         let to = &timed_out;
         let sig = &stop_sig;
-        let _ = std::thread::Builder::new()
-            .name("omp-opt-watchdog".into())
-            .spawn_scoped(s, move || {
-                let mut guard = sig.0.lock().unwrap_or_else(|e| e.into_inner());
-                while !*guard {
-                    if caller_cancel.load(Ordering::Relaxed) {
-                        lc.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let elapsed = t0.elapsed().as_secs_f64();
-                    if max_wall_s <= 0.0 || (max_wall_s.is_finite() && elapsed >= max_wall_s) {
-                        to.store(true, Ordering::Relaxed);
-                        lc.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let wait_dur = if max_wall_s.is_finite() {
-                        Duration::from_secs_f64((max_wall_s - elapsed).clamp(0.001, 0.025))
-                    } else {
-                        Duration::from_millis(25)
-                    };
-                    let (next, _) =
-                        sig.1.wait_timeout(guard, wait_dur).unwrap_or_else(|e| e.into_inner());
-                    guard = next;
+        let _ = std::thread::Builder::new().name("omp-opt-watchdog".into()).spawn_scoped(s, move || {
+            let mut guard = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                if caller_cancel.load(Ordering::Relaxed) {
+                    lc.store(true, Ordering::Relaxed);
+                    break;
                 }
-            });
+                let elapsed = t0.elapsed().as_secs_f64();
+                if max_wall_s <= 0.0 || (max_wall_s.is_finite() && elapsed >= max_wall_s) {
+                    to.store(true, Ordering::Relaxed);
+                    lc.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let wait_dur = if max_wall_s.is_finite() {
+                    Duration::from_secs_f64((max_wall_s - elapsed).clamp(0.001, 0.025))
+                } else {
+                    Duration::from_millis(25)
+                };
+                let (next, _) = sig.1.wait_timeout(guard, wait_dur).unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+        });
         body(&local_cancel, &timed_out)
     })
 }
@@ -660,10 +619,7 @@ fn aggregate_rdo_chunk(
 
     let mut rob_objs = Vec::with_capacity(objectives.len());
     for (m, obj) in objectives.iter().enumerate() {
-        let vals_min: Vec<f64> = obj_samples[m]
-            .iter()
-            .map(|&raw| objective_to_min(obj.goal, raw))
-            .collect();
+        let vals_min: Vec<f64> = obj_samples[m].iter().map(|&raw| objective_to_min(obj.goal, raw)).collect();
         let score_min = rdo_score(&vals_min, sigma_weight);
         // Convert back to raw representation so downstream `objective_to_min` recovers `score_min`
         let display = match obj.goal {
@@ -696,18 +652,9 @@ fn aggregate_rdo_chunk(
 /// Rebuilds `pareto_indices`, `best_index`, and `convergence` on `res` from its `candidates`
 /// and `setup`.
 pub fn rebuild_opt_summary(res: &mut OptimizationResult, setup: &OptSetup) {
-    let ok: Vec<usize> = res
-        .candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c.status, EvalStatus::Ok))
-        .map(|(i, _)| i)
-        .collect();
-    let feas: Vec<usize> = ok
-        .iter()
-        .copied()
-        .filter(|&i| res.candidates[i].feasible)
-        .collect();
+    let ok: Vec<usize> =
+        res.candidates.iter().enumerate().filter(|(_, c)| matches!(c.status, EvalStatus::Ok)).map(|(i, _)| i).collect();
+    let feas: Vec<usize> = ok.iter().copied().filter(|&i| res.candidates[i].feasible).collect();
     let pool = if !feas.is_empty() { &feas } else { &ok };
 
     res.pareto_indices = if pool.is_empty() || setup.objectives.is_empty() {
@@ -724,13 +671,8 @@ pub fn rebuild_opt_summary(res: &mut OptimizationResult, setup: &OptSetup) {
             })
             .collect();
         let fronts = fast_nondominated_sort(&mut inds);
-        let mut out: Vec<usize> = fronts
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|idx| pool[idx])
-            .collect();
+        let mut out: Vec<usize> =
+            fronts.into_iter().next().unwrap_or_default().into_iter().map(|idx| pool[idx]).collect();
         out.sort_by(|&a, &b| {
             let sa = scalarize_min(&setup.objectives, &res.candidates[a].objectives);
             let sb = scalarize_min(&setup.objectives, &res.candidates[b].objectives);
@@ -740,13 +682,11 @@ pub fn rebuild_opt_summary(res: &mut OptimizationResult, setup: &OptSetup) {
     };
 
     res.best_index = if !feas.is_empty() {
-        feas.iter()
-            .copied()
-            .min_by(|&a, &b| {
-                let sa = scalarize_min(&setup.objectives, &res.candidates[a].objectives);
-                let sb = scalarize_min(&setup.objectives, &res.candidates[b].objectives);
-                sa.total_cmp(&sb)
-            })
+        feas.iter().copied().min_by(|&a, &b| {
+            let sa = scalarize_min(&setup.objectives, &res.candidates[a].objectives);
+            let sb = scalarize_min(&setup.objectives, &res.candidates[b].objectives);
+            sa.total_cmp(&sb)
+        })
     } else {
         ok.iter().copied().min_by(|&a, &b| {
             let va: f64 = res.candidates[a].constraints.iter().map(|&g| g.max(0.0)).sum();
@@ -849,10 +789,7 @@ pub fn run_doe_cases(
     cancel: &AtomicBool,
     tx: Option<&Sender<OptMsg>>,
 ) -> Result<Vec<OptimizationResult>, String> {
-    let setup = project
-        .opt
-        .as_ref()
-        .ok_or_else(|| "project has no optimization/DOE setup".to_string())?;
+    let setup = project.opt.as_ref().ok_or_else(|| "project has no optimization/DOE setup".to_string())?;
     let list: Vec<usize> = if cases.is_empty() { vec![0] } else { cases.to_vec() };
     let total_cases = list.len();
     let mut out = Vec::with_capacity(total_cases);
@@ -863,12 +800,7 @@ pub fn run_doe_cases(
         let cname = case_label(project, ci);
         send_opt(
             tx,
-            OptMsg::CaseStarted {
-                case: ci,
-                case_name: cname.clone(),
-                case_pos: pos,
-                case_total: total_cases,
-            },
+            OptMsg::CaseStarted { case: ci, case_name: cname.clone(), case_pos: pos, case_total: total_cases },
         );
         let case_proj = project_for_case(project, ci);
         let (itx, irx) = std::sync::mpsc::channel::<OptMsg>();
@@ -918,10 +850,7 @@ pub fn run_optimization_cases(
     cancel: &AtomicBool,
     tx: Option<&Sender<OptMsg>>,
 ) -> Result<Vec<OptimizationResult>, String> {
-    let setup = project
-        .opt
-        .as_ref()
-        .ok_or_else(|| "project has no optimization setup".to_string())?;
+    let setup = project.opt.as_ref().ok_or_else(|| "project has no optimization setup".to_string())?;
     let list: Vec<usize> = if cases.is_empty() { vec![0] } else { cases.to_vec() };
     let total_cases = list.len();
     let mut out = Vec::with_capacity(total_cases);
@@ -932,12 +861,7 @@ pub fn run_optimization_cases(
         let cname = case_label(project, ci);
         send_opt(
             tx,
-            OptMsg::CaseStarted {
-                case: ci,
-                case_name: cname.clone(),
-                case_pos: pos,
-                case_total: total_cases,
-            },
+            OptMsg::CaseStarted { case: ci, case_name: cname.clone(), case_pos: pos, case_total: total_cases },
         );
         let case_proj = project_for_case(project, ci);
         let (itx, irx) = std::sync::mpsc::channel::<OptMsg>();
@@ -987,10 +911,7 @@ pub fn run_monte_carlo_cases(
     cancel: &AtomicBool,
     tx: Option<&Sender<McMsg>>,
 ) -> Result<Vec<MonteCarloResult>, String> {
-    let setup = project
-        .mc
-        .as_ref()
-        .ok_or_else(|| "project has no Monte Carlo setup".to_string())?;
+    let setup = project.mc.as_ref().ok_or_else(|| "project has no Monte Carlo setup".to_string())?;
     let list: Vec<usize> = if cases.is_empty() { vec![0] } else { cases.to_vec() };
     let total_cases = list.len();
     let mut out = Vec::with_capacity(total_cases);
@@ -999,15 +920,7 @@ pub fn run_monte_carlo_cases(
             break;
         }
         let cname = case_label(project, ci);
-        send_mc(
-            tx,
-            McMsg::CaseStarted {
-                case: ci,
-                case_name: cname.clone(),
-                case_pos: pos,
-                case_total: total_cases,
-            },
-        );
+        send_mc(tx, McMsg::CaseStarted { case: ci, case_name: cname.clone(), case_pos: pos, case_total: total_cases });
         let case_proj = project_for_case(project, ci);
         let (itx, irx) = std::sync::mpsc::channel::<McMsg>();
         let cname_f = cname.clone();
@@ -1053,10 +966,7 @@ pub fn run_doe(
     cancel: &AtomicBool,
     tx: Option<&Sender<OptMsg>>,
 ) -> Result<OptimizationResult, String> {
-    let setup = project
-        .opt
-        .as_ref()
-        .ok_or_else(|| "project has no optimization/DOE setup".to_string())?;
+    let setup = project.opt.as_ref().ok_or_else(|| "project has no optimization/DOE setup".to_string())?;
     run_doe_with_setup(project, setup, cancel, tx)
 }
 
@@ -1073,11 +983,7 @@ pub fn run_doe_with_setup(
     if d == 0 {
         return Err("DOE requires at least one design variable".into());
     }
-    let n = setup
-        .settings
-        .doe_samples
-        .max(1)
-        .min(setup.settings.max_evals.max(1));
+    let n = setup.settings.doe_samples.max(1).min(setup.settings.max_evals.max(1));
     let units = sample_doe(setup.settings.doe_sampler, n, d, setup.settings.seed);
     let total = units.len();
 
@@ -1094,22 +1000,15 @@ pub fn run_doe_with_setup(
         });
     }
 
-    let (candidates, stopped_reason) = with_wall_watchdog(
-        cancel,
-        setup.settings.max_wall_s,
-        t0,
-        |local_cancel, timed_out| {
+    let (candidates, stopped_reason) =
+        with_wall_watchdog(cancel, setup.settings.max_wall_s, t0, |local_cancel, timed_out| {
             let mut phys_list = Vec::with_capacity(total);
             let mut reqs = Vec::with_capacity(total);
             for (k, u) in units.iter().enumerate() {
                 let phys = codec.decode(u);
                 let ov = design_overrides(project, &codec, &phys);
                 phys_list.push(phys);
-                reqs.push(EvalRequest {
-                    id: k,
-                    overrides: ov,
-                    mode: EvalMode::KpiOnly,
-                });
+                reqs.push(EvalRequest { id: k, overrides: ov, mode: EvalMode::KpiOnly });
             }
 
             let mut candidates = Vec::with_capacity(total);
@@ -1164,25 +1063,19 @@ pub fn run_doe_with_setup(
             let reason = if cancel.load(Ordering::Relaxed) {
                 Some("cancelled".into())
             } else if timed_out.load(Ordering::Relaxed)
-                || (candidates.len() < total
-                    && t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s)
+                || (candidates.len() < total && t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s)
             {
                 Some("max_wall_s reached".into())
             } else {
                 None
             };
             (candidates, reason)
-        },
-    );
+        });
 
     log.push(DesignLogEntry {
         timestamp: format!("{:.2}s", t0.elapsed().as_secs_f64()),
         stage: "DOE".into(),
-        summary: format!(
-            "Evaluated {} samples with {:?}",
-            candidates.len(),
-            setup.settings.doe_sampler
-        ),
+        summary: format!("Evaluated {} samples with {:?}", candidates.len(), setup.settings.doe_sampler),
         verified: true,
     });
     let res = finalize_opt_result(
@@ -1206,17 +1099,12 @@ fn resolve_opt_method(setup: &OptSetup, codec: &DomainCodec) -> OptMethod {
     let d = codec.dim();
     let max_evals = setup.settings.max_evals;
     if setup.objectives.len() > 1 {
-        if max_evals <= 96 && d <= 8 && codec.all_continuous() {
-            OptMethod::BayesianOpt
-        } else {
-            OptMethod::Nsga2
-        }
+        if max_evals <= 96 && d <= 8 && codec.all_continuous() { OptMethod::BayesianOpt } else { OptMethod::Nsga2 }
     } else if setup.settings.use_gradients == GradMode::On && codec.all_continuous() {
         OptMethod::LbfgsB
     } else if max_evals <= 150 && d <= 15 && codec.all_continuous() {
         OptMethod::BayesianOpt
-    } else if d <= 6 && codec.all_continuous() && setup.constraints.is_empty() && max_evals <= 250
-    {
+    } else if d <= 6 && codec.all_continuous() && setup.constraints.is_empty() && max_evals <= 250 {
         OptMethod::Bobyqa
     } else {
         OptMethod::CmaEs
@@ -1300,16 +1188,8 @@ fn eval_batch_units(
         let mut reqs = Vec::with_capacity(unique_keys.len() * m_rdo);
         for u_idx in 0..unique_keys.len() {
             for k in 0..m_rdo {
-                let ov = merge_rdo_overrides(
-                    &unique_ov[u_idx],
-                    &rdo.unc_overrides[k],
-                    &rdo.means_case_unit,
-                );
-                reqs.push(EvalRequest {
-                    id: u_idx * m_rdo + k,
-                    overrides: ov,
-                    mode: EvalMode::KpiOnly,
-                });
+                let ov = merge_rdo_overrides(&unique_ov[u_idx], &rdo.unc_overrides[k], &rdo.means_case_unit);
+                reqs.push(EvalRequest { id: u_idx * m_rdo + k, overrides: ov, mode: EvalMode::KpiOnly });
             }
         }
         let flat_samples: Vec<Option<RdoSampleOutcome>> = run_eval_batch_map_selected(
@@ -1322,14 +1202,7 @@ fn eval_batch_units(
                 if is_stopped_res(&out.result) {
                     return None;
                 }
-                let c = eval_case_kpis(
-                    out.id,
-                    Vec::new(),
-                    &req.overrides,
-                    &out.result,
-                    objectives,
-                    constraints,
-                );
+                let c = eval_case_kpis(out.id, Vec::new(), &req.overrides, &out.result, objectives, constraints);
                 Some(RdoSampleOutcome {
                     ok: matches!(c.status, EvalStatus::Ok),
                     objectives: c.objectives,
@@ -1390,19 +1263,20 @@ fn eval_batch_units(
                 ctx.cancel,
                 None,
                 |k, req, out| {
-                if is_stopped_res(&out.result) {
-                    return None;
-                }
-                let u_idx = active_ref[k];
-                Some(eval_case_kpis(
-                    out.id,
-                    phys_ref[u_idx].clone(),
-                    &req.overrides,
-                    &out.result,
-                    objectives,
-                    constraints,
-                ))
-            });
+                    if is_stopped_res(&out.result) {
+                        return None;
+                    }
+                    let u_idx = active_ref[k];
+                    Some(eval_case_kpis(
+                        out.id,
+                        phys_ref[u_idx].clone(),
+                        &req.overrides,
+                        &out.result,
+                        objectives,
+                        constraints,
+                    ))
+                },
+            );
             for (k, cand_opt) in solved.into_iter().enumerate() {
                 out_cands[active_indices[k]] = cand_opt;
             }
@@ -1441,10 +1315,7 @@ pub fn run_optimization(
     cancel: &AtomicBool,
     tx: Option<&Sender<OptMsg>>,
 ) -> Result<OptimizationResult, String> {
-    let setup = project
-        .opt
-        .as_ref()
-        .ok_or_else(|| "project has no optimization setup".to_string())?;
+    let setup = project.opt.as_ref().ok_or_else(|| "project has no optimization setup".to_string())?;
     run_optimization_with_setup(project, setup, cancel, tx)
 }
 
@@ -1489,9 +1360,7 @@ fn bo_compute_incumbent_and_ref(
             if !max_vals[j].is_finite() || !min_vals[j].is_finite() {
                 1.0
             } else {
-                let margin = (max_vals[j] - min_vals[j])
-                    .max(max_vals[j].abs() * 1e-3)
-                    .max(1e-9);
+                let margin = (max_vals[j] - min_vals[j]).max(max_vals[j].abs() * 1e-3).max(1e-9);
                 max_vals[j] + 0.1 * margin
             }
         })
@@ -1499,7 +1368,6 @@ fn bo_compute_incumbent_and_ref(
     (f_best, best_prog, p_pts, ref_pt)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fit_bo_gps(
     setup: &OptSetup,
     train_u: &[Vec<f64>],
@@ -1512,9 +1380,8 @@ fn fit_bo_gps(
     prev: Option<&BoGpFit>,
 ) -> BoGpFit {
     let seed = setup.settings.seed;
-    let warm_o: Vec<Option<Vec<f64>>> = prev
-        .map(|p| p.obj_gps.iter().map(|g| Some(g.theta())).collect())
-        .unwrap_or_default();
+    let warm_o: Vec<Option<Vec<f64>>> =
+        prev.map(|p| p.obj_gps.iter().map(|g| Some(g.theta())).collect()).unwrap_or_default();
     let mut warm_c: Vec<Option<Vec<f64>>> = vec![None; setup.constraints.len()];
     if let Some(p) = prev {
         for (m, g) in &p.con_gps {
@@ -1587,27 +1454,13 @@ fn fit_bo_gps(
     });
 
     let obj_gps: Vec<GaussianProcess> = ogps_res.into_iter().filter_map(Result::ok).collect();
-    let con_gps: Vec<(usize, GaussianProcess)> = cgps_res
-        .into_iter()
-        .enumerate()
-        .filter_map(|(m, r)| r.ok().map(|g| (m, g)))
-        .collect();
+    let con_gps: Vec<(usize, GaussianProcess)> =
+        cgps_res.into_iter().enumerate().filter_map(|(m, r)| r.ok().map(|g| (m, g))).collect();
     let (f_best, best_prog, p_pts, ref_pt) = bo_compute_incumbent_and_ref(setup, candidates);
-    BoGpFit {
-        obj_gps,
-        con_gps,
-        fail_gp,
-        f_best,
-        best_prog,
-        p_pts,
-        ref_pt,
-    }
+    BoGpFit { obj_gps, con_gps, fail_gp, f_best, best_prog, p_pts, ref_pt }
 }
 
-fn combined_con_gps(
-    con_gps: &[(usize, GaussianProcess)],
-    fail_gp: Option<&GaussianProcess>,
-) -> Vec<GaussianProcess> {
+fn combined_con_gps(con_gps: &[(usize, GaussianProcess)], fail_gp: Option<&GaussianProcess>) -> Vec<GaussianProcess> {
     let mut out: Vec<GaussianProcess> = con_gps.iter().map(|(_, g)| g.clone()).collect();
     if let Some(fg) = fail_gp {
         out.push(fg.clone());
@@ -1701,20 +1554,9 @@ pub fn run_optimization_with_setup(
         {
             let (cop, _) = GaussianCopula::new(&mc.vars, &mc.correlations)?;
             let n_rdo = setup.settings.rdo_samples.max(4);
-            let rdo_u =
-                sample_unit(McSampler::Sobol, n_rdo, cop.dim(), setup.settings.seed ^ 0x5244_4f);
-            let means_case_unit: Vec<f64> = mc
-                .vars
-                .iter()
-                .map(|v| {
-                    convert_to_case_unit(
-                        project,
-                        &v.param,
-                        &v.unit,
-                        dist_mean(&v.dist),
-                    )
-                })
-                .collect();
+            let rdo_u = sample_unit(McSampler::Sobol, n_rdo, cop.dim(), setup.settings.seed ^ 0x5244_4f);
+            let means_case_unit: Vec<f64> =
+                mc.vars.iter().map(|v| convert_to_case_unit(project, &v.param, &v.unit, dist_mean(&v.dist))).collect();
             let unc_overrides: Vec<Vec<(String, f64)>> = rdo_u
                 .iter()
                 .map(|ru| {
@@ -1722,11 +1564,7 @@ pub fn run_optimization_with_setup(
                     uncertain_overrides(project, &mc.vars, &unc_phys)
                 })
                 .collect();
-            Some(RdoSetup {
-                means_case_unit,
-                unc_overrides,
-                sigma_weight: setup.settings.rdo_sigma_weight,
-            })
+            Some(RdoSetup { means_case_unit, unc_overrides, sigma_weight: setup.settings.rdo_sigma_weight })
         } else {
             log.push(DesignLogEntry {
                 timestamp: format!("{:.2}s", t0.elapsed().as_secs_f64()),
@@ -1784,20 +1622,14 @@ pub fn run_optimization_with_setup(
             match method {
                 OptMethod::Auto => unreachable!(),
                 OptMethod::BayesianOpt | OptMethod::MultiFidelity => {
-                    let n_doe = setup
-                        .settings
-                        .doe_samples
-                        .max(2 * d + 2)
-                        .min(max_evals.saturating_sub(1).max(1));
-                    let mut doe_u =
-                        sample_doe(setup.settings.doe_sampler, n_doe, d, setup.settings.seed);
+                    let n_doe = setup.settings.doe_samples.max(2 * d + 2).min(max_evals.saturating_sub(1).max(1));
+                    let mut doe_u = sample_doe(setup.settings.doe_sampler, n_doe, d, setup.settings.seed);
                     if let Some(u0) = codec.initial_unit()
                         && !doe_u.is_empty()
                     {
                         doe_u[0] = u0;
                     }
-                    let doe_u: Vec<Vec<f64>> =
-                        doe_u.into_iter().map(|u| codec.snap_unit(&u)).collect();
+                    let doe_u: Vec<Vec<f64>> = doe_u.into_iter().map(|u| codec.snap_unit(&u)).collect();
                     let doe_res = eval_batch_units(&batch_ctx, &mut eval_state, &doe_u);
 
                     let mut train_u: Vec<Vec<f64>> = Vec::new();
@@ -1898,10 +1730,8 @@ pub fn run_optimization_with_setup(
                                 },
                             )
                         });
-                        let obj_surrs: Vec<SurrogateModel> =
-                            obj_res.into_iter().filter_map(Result::ok).collect();
-                        let con_surrs: Vec<SurrogateModel> =
-                            con_res.into_iter().filter_map(Result::ok).collect();
+                        let obj_surrs: Vec<SurrogateModel> = obj_res.into_iter().filter_map(Result::ok).collect();
+                        let con_surrs: Vec<SurrogateModel> = con_res.into_iter().filter_map(Result::ok).collect();
 
                         if obj_surrs.len() == k_obj && con_surrs.len() == k_con {
                             for (m, s) in obj_surrs.iter().enumerate() {
@@ -1910,12 +1740,8 @@ pub fn run_optimization_with_setup(
                             for (m, s) in con_surrs.iter().enumerate() {
                                 surrogate_diag.push(s.diagnostics(&setup.constraints[m].name));
                             }
-                            let verify_k = setup
-                                .settings
-                                .surrogate
-                                .verify_top_k
-                                .max(1)
-                                .min(max_evals - candidates.len());
+                            let verify_k =
+                                setup.settings.surrogate.verify_top_k.max(1).min(max_evals - candidates.len());
                             let screened = screen_surrogate(
                                 &codec,
                                 &obj_surrs,
@@ -1926,13 +1752,10 @@ pub fn run_optimization_with_setup(
                                 verify_k,
                                 setup.settings.seed,
                             );
-                            let screen_u: Vec<Vec<f64>> = screened
-                                .iter()
-                                .map(|c| codec.snap_unit(&codec.encode(&c.params)))
-                                .collect();
+                            let screen_u: Vec<Vec<f64>> =
+                                screened.iter().map(|c| codec.snap_unit(&codec.encode(&c.params))).collect();
                             if !screen_u.is_empty() {
-                                let verified_batch =
-                                    eval_batch_units(&batch_ctx, &mut eval_state, &screen_u);
+                                let verified_batch = eval_batch_units(&batch_ctx, &mut eval_state, &screen_u);
                                 let n_ver = verified_batch.len();
                                 for (u, cand) in verified_batch {
                                     record_sample(
@@ -1984,22 +1807,10 @@ pub fn run_optimization_with_setup(
                             eval_worker_count(project, max_evals - candidates.len()).max(1)
                         };
 
-                        let mut bo_fit = fit_bo_gps(
-                            setup,
-                            &train_u,
-                            &train_objs,
-                            &train_cons,
-                            &fail_u,
-                            &candidates,
-                            3,
-                            2,
-                            None,
-                        );
+                        let mut bo_fit =
+                            fit_bo_gps(setup, &train_u, &train_objs, &train_cons, &fail_u, &candidates, 3, 2, None);
 
-                        if !use_rdo
-                            && !setup.settings.deterministic
-                            && bo_fit.obj_gps.len() == setup.objectives.len()
-                        {
+                        if !use_rdo && !setup.settings.deterministic && bo_fit.obj_gps.len() == setup.objectives.len() {
                             let refit_every = workers.max(1).min(4);
                             let mut since_refit = 0usize;
                             let objectives = &setup.objectives;
@@ -2012,8 +1823,7 @@ pub fn run_optimization_with_setup(
                             {
                                 let rem = max_evals - candidates.len();
                                 let init_batch = workers.min(rem);
-                                let suggest_cons =
-                                    combined_con_gps(&bo_fit.con_gps, bo_fit.fail_gp.as_ref());
+                                let suggest_cons = combined_con_gps(&bo_fit.con_gps, bo_fit.fail_gp.as_ref());
                                 let init_picks = bo::suggest_batch(
                                     &bo_fit.obj_gps,
                                     &suggest_cons,
@@ -2029,8 +1839,7 @@ pub fn run_optimization_with_setup(
                                 if init_picks.is_empty() {
                                     break;
                                 }
-                                let mut pending_map: BTreeMap<usize, (Vec<f64>, EvalKey)> =
-                                    BTreeMap::new();
+                                let mut pending_map: BTreeMap<usize, (Vec<f64>, EvalKey)> = BTreeMap::new();
                                 let mut init_reqs = Vec::with_capacity(init_picks.len());
                                 let mut any_hit = false;
                                 for raw_u in init_picks {
@@ -2057,11 +1866,7 @@ pub fn run_optimization_with_setup(
                                     let id = eval_state.next_id;
                                     eval_state.next_id += 1;
                                     pending_map.insert(id, (u, key));
-                                    init_reqs.push(EvalRequest {
-                                        id,
-                                        overrides: ov,
-                                        mode: EvalMode::KpiOnly,
-                                    });
+                                    init_reqs.push(EvalRequest { id, overrides: ov, mode: EvalMode::KpiOnly });
                                 }
                                 if any_hit {
                                     send_opt(
@@ -2113,24 +1918,19 @@ pub fn run_optimization_with_setup(
                                         };
                                         cand.params = codec.decode(&u);
                                         eval_state.cache.insert(key, cand.clone());
-                                        let (is_new_ok, is_new_fail, had_first_fail) =
-                                            record_sample(
-                                                &u,
-                                                &cand,
-                                                &mut train_u,
-                                                &mut train_objs,
-                                                &mut train_cons,
-                                                &mut fail_u,
-                                                &mut seen_train_keys,
-                                            );
+                                        let (is_new_ok, is_new_fail, had_first_fail) = record_sample(
+                                            &u,
+                                            &cand,
+                                            &mut train_u,
+                                            &mut train_objs,
+                                            &mut train_cons,
+                                            &mut fail_u,
+                                            &mut seen_train_keys,
+                                        );
                                         send_opt(tx, OptMsg::CandidateDone(Box::new(cand.clone())));
                                         candidates.push(cand);
-                                        (
-                                            bo_fit.f_best,
-                                            bo_fit.best_prog,
-                                            bo_fit.p_pts,
-                                            bo_fit.ref_pt,
-                                        ) = bo_compute_incumbent_and_ref(setup, &candidates);
+                                        (bo_fit.f_best, bo_fit.best_prog, bo_fit.p_pts, bo_fit.ref_pt) =
+                                            bo_compute_incumbent_and_ref(setup, &candidates);
                                         send_opt(
                                             tx,
                                             OptMsg::Progress {
@@ -2143,8 +1943,7 @@ pub fn run_optimization_with_setup(
 
                                         if issued >= max_evals
                                             || local_cancel.load(Ordering::Relaxed)
-                                            || t0.elapsed().as_secs_f64()
-                                                >= setup.settings.max_wall_s
+                                            || t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s
                                             || bo_fit.obj_gps.len() != objectives.len()
                                         {
                                             return Vec::new();
@@ -2181,14 +1980,10 @@ pub fn run_optimization_with_setup(
                                         let mut next_reqs = Vec::new();
                                         let mut hits_here = 0usize;
                                         while issued < max_evals && hits_here < 8 {
-                                            let pending_u: Vec<Vec<f64>> = pending_map
-                                                .values()
-                                                .map(|(pu, _)| pu.clone())
-                                                .collect();
-                                            let suggest_cons = combined_con_gps(
-                                                &bo_fit.con_gps,
-                                                bo_fit.fail_gp.as_ref(),
-                                            );
+                                            let pending_u: Vec<Vec<f64>> =
+                                                pending_map.values().map(|(pu, _)| pu.clone()).collect();
+                                            let suggest_cons =
+                                                combined_con_gps(&bo_fit.con_gps, bo_fit.fail_gp.as_ref());
                                             let next_u = bo::suggest_batch(
                                                 &bo_fit.obj_gps,
                                                 &suggest_cons,
@@ -2205,11 +2000,7 @@ pub fn run_optimization_with_setup(
                                                 break;
                                             };
                                             let u_pick = codec.snap_unit(&raw_pick);
-                                            let next_ov = design_overrides(
-                                                project,
-                                                &codec,
-                                                &codec.decode(&u_pick),
-                                            );
+                                            let next_ov = design_overrides(project, &codec, &codec.decode(&u_pick));
                                             let next_key = overrides_cache_key(&next_ov);
                                             if let Some(cached) = eval_state.cache.get(&next_key) {
                                                 let hit_id = eval_state.next_id;
@@ -2219,10 +2010,7 @@ pub fn run_optimization_with_setup(
                                                 let mut hit = cached.clone();
                                                 hit.id = hit_id;
                                                 hit.wall_time = 0.0;
-                                                send_opt(
-                                                    tx,
-                                                    OptMsg::CandidateDone(Box::new(hit.clone())),
-                                                );
+                                                send_opt(tx, OptMsg::CandidateDone(Box::new(hit.clone())));
                                                 candidates.push(hit);
                                                 send_opt(
                                                     tx,
@@ -2282,8 +2070,7 @@ pub fn run_optimization_with_setup(
                                     break;
                                 }
                                 let b = workers.min(max_evals - candidates.len());
-                                let suggest_cons =
-                                    combined_con_gps(&bo_fit.con_gps, bo_fit.fail_gp.as_ref());
+                                let suggest_cons = combined_con_gps(&bo_fit.con_gps, bo_fit.fail_gp.as_ref());
                                 let raw_picks = bo::suggest_batch(
                                     &bo_fit.obj_gps,
                                     &suggest_cons,
@@ -2299,11 +2086,8 @@ pub fn run_optimization_with_setup(
                                 if raw_picks.is_empty() {
                                     break;
                                 }
-                                let picks: Vec<Vec<f64>> =
-                                    raw_picks.into_iter().map(|u| codec.snap_unit(&u)).collect();
-                                for (u, cand) in
-                                    eval_batch_units(&batch_ctx, &mut eval_state, &picks)
-                                {
+                                let picks: Vec<Vec<f64>> = raw_picks.into_iter().map(|u| codec.snap_unit(&u)).collect();
+                                for (u, cand) in eval_batch_units(&batch_ctx, &mut eval_state, &picks) {
                                     record_sample(
                                         &u,
                                         &cand,
@@ -2360,13 +2144,8 @@ pub fn run_optimization_with_setup(
 
                 OptMethod::CmaEs => {
                     let x0 = codec.initial_unit();
-                    let pop_opt = if setup.settings.batch_size > 0 {
-                        Some(setup.settings.batch_size)
-                    } else {
-                        None
-                    };
-                    let mut state =
-                        CmaEsState::new(d, x0.as_deref(), 0.3, pop_opt, setup.settings.seed);
+                    let pop_opt = if setup.settings.batch_size > 0 { Some(setup.settings.batch_size) } else { None };
+                    let mut state = CmaEsState::new(d, x0.as_deref(), 0.3, pop_opt, setup.settings.seed);
                     state.set_min_std(cma_min_std_from_codec(&codec));
                     while candidates.len() < max_evals
                         && !local_cancel.load(Ordering::Relaxed)
@@ -2471,8 +2250,7 @@ pub fn run_optimization_with_setup(
                         {
                             return seen.impute_fail_f();
                         }
-                        let mut res =
-                            eval_batch_units(&batch_ctx, &mut eval_state, &[u.to_vec()]);
+                        let mut res = eval_batch_units(&batch_ctx, &mut eval_state, &[u.to_vec()]);
                         let Some((_, cand)) = res.pop() else {
                             return seen.impute_fail_f();
                         };
@@ -2484,8 +2262,7 @@ pub fn run_optimization_with_setup(
                                 best_feas = Some(best_feas.map_or(s, |b| b.min(s)));
                             }
                             let viol1: f64 = cand.constraints.iter().map(|&g| g.max(0.0)).sum();
-                            let viol2: f64 =
-                                cand.constraints.iter().map(|&g| g.max(0.0).powi(2)).sum();
+                            let viol2: f64 = cand.constraints.iter().map(|&g| g.max(0.0).powi(2)).sum();
                             s + 1e2 * f_scale * viol1 + 1e4 * f_scale * viol2
                         } else {
                             seen.impute_fail_f()
@@ -2505,8 +2282,7 @@ pub fn run_optimization_with_setup(
                     if method == OptMethod::Bobyqa {
                         let _ = bobyqa(&u0, &lo, &hi, max_evals, 0.15, 1e-6, &mut eval_scalar);
                     } else {
-                        let _ =
-                            nelder_mead_box(&u0, &lo, &hi, max_evals, 1e-6, &mut eval_scalar);
+                        let _ = nelder_mead_box(&u0, &lo, &hi, max_evals, 1e-6, &mut eval_scalar);
                     }
                 }
 
@@ -2516,13 +2292,7 @@ pub fn run_optimization_with_setup(
                     let hi = vec![1.0; d];
                     let fd_step = 1e-3f64;
                     let k_con = setup.constraints.len();
-                    let cfg = LbfgsbConfig {
-                        max_iter: 100,
-                        m: 8,
-                        gtol: 1e-6,
-                        ftol: 1e-10,
-                        max_evals,
-                    };
+                    let cfg = LbfgsbConfig { max_iter: 100, m: 8, gtol: 1e-6, ftol: 1e-10, max_evals };
                     struct LbfgsbRunState {
                         candidates: Vec<Candidate>,
                         eval_state: OptEvalState,
@@ -2596,15 +2366,9 @@ pub fn run_optimization_with_setup(
                                     out_ev.candidate.id = st.eval_state.next_id;
                                     st.eval_state.next_id += 1;
                                     st.seen.observe(out_ev.f_scalar);
-                                    st.eval_state
-                                        .cache
-                                        .insert(key, out_ev.candidate.clone());
-                                    send_opt(
-                                        tx,
-                                        OptMsg::CandidateDone(Box::new(out_ev.candidate.clone())),
-                                    );
-                                    let res_pair =
-                                        (out_ev.f_scalar, out_ev.candidate.constraints.clone());
+                                    st.eval_state.cache.insert(key, out_ev.candidate.clone());
+                                    send_opt(tx, OptMsg::CandidateDone(Box::new(out_ev.candidate.clone())));
+                                    let res_pair = (out_ev.f_scalar, out_ev.candidate.constraints.clone());
                                     st.candidates.push(out_ev.candidate);
                                     emit_progress(&st.candidates);
                                     return res_pair;
@@ -2624,10 +2388,7 @@ pub fn run_optimization_with_setup(
                                     };
                                     st.eval_state.next_id += 1;
                                     st.eval_state.cache.insert(key, fail_cand.clone());
-                                    send_opt(
-                                        tx,
-                                        OptMsg::CandidateDone(Box::new(fail_cand.clone())),
-                                    );
+                                    send_opt(tx, OptMsg::CandidateDone(Box::new(fail_cand.clone())));
                                     st.candidates.push(fail_cand);
                                     emit_progress(&st.candidates);
                                     return (st.seen.impute_fail_f(), vec![1e6; k_con]);
@@ -2640,8 +2401,7 @@ pub fn run_optimization_with_setup(
                                 }
                             }
                         }
-                        let mut res =
-                            eval_batch_units(&batch_ctx, &mut st.eval_state, &[u.to_vec()]);
+                        let mut res = eval_batch_units(&batch_ctx, &mut st.eval_state, &[u.to_vec()]);
                         let Some((_, cand)) = res.pop() else {
                             return (f64::NAN, vec![f64::NAN; k_con]);
                         };
@@ -2686,15 +2446,8 @@ pub fn run_optimization_with_setup(
                                         out_ev.candidate.id = st.eval_state.next_id;
                                         st.eval_state.next_id += 1;
                                         st.seen.observe(out_ev.f_scalar);
-                                        st.eval_state
-                                            .cache
-                                            .insert(base_key.clone(), out_ev.candidate.clone());
-                                        send_opt(
-                                            tx,
-                                            OptMsg::CandidateDone(Box::new(
-                                                out_ev.candidate.clone(),
-                                            )),
-                                        );
+                                        st.eval_state.cache.insert(base_key.clone(), out_ev.candidate.clone());
+                                        send_opt(tx, OptMsg::CandidateDone(Box::new(out_ev.candidate.clone())));
                                         st.candidates.push(out_ev.candidate.clone());
                                     }
                                     st.adjoint_evals += 1;
@@ -2723,13 +2476,8 @@ pub fn run_optimization_with_setup(
                                             pred_std: vec![],
                                         };
                                         st.eval_state.next_id += 1;
-                                        st.eval_state
-                                            .cache
-                                            .insert(base_key, fail_cand.clone());
-                                        send_opt(
-                                            tx,
-                                            OptMsg::CandidateDone(Box::new(fail_cand.clone())),
-                                        );
+                                        st.eval_state.cache.insert(base_key, fail_cand.clone());
+                                        send_opt(tx, OptMsg::CandidateDone(Box::new(fail_cand.clone())));
                                         st.candidates.push(fail_cand);
                                     }
                                     emit_progress(&st.candidates);
@@ -2753,8 +2501,7 @@ pub fn run_optimization_with_setup(
                         let c0 = if let Some(cached) = st.eval_state.cache.get(&base_key) {
                             cached.clone()
                         } else {
-                            let mut res0 =
-                                eval_batch_units(&batch_ctx, &mut st.eval_state, &[u.to_vec()]);
+                            let mut res0 = eval_batch_units(&batch_ctx, &mut st.eval_state, &[u.to_vec()]);
                             let Some((_, c)) = res0.pop() else {
                                 return (
                                     f64::NAN,
@@ -2764,8 +2511,7 @@ pub fn run_optimization_with_setup(
                                 );
                             };
                             if matches!(c.status, EvalStatus::Ok) {
-                                st.seen
-                                    .observe(scalarize_min(&setup.objectives, &c.objectives));
+                                st.seen.observe(scalarize_min(&setup.objectives, &c.objectives));
                             }
                             st.candidates.push(c.clone());
                             c
@@ -2785,15 +2531,8 @@ pub fn run_optimization_with_setup(
                         let g0 = c0.constraints.clone();
                         let rem = max_evals.saturating_sub(st.candidates.len());
                         enum FdSlot {
-                            Centered {
-                                j: usize,
-                                p_idx: usize,
-                                m_idx: usize,
-                            },
-                            OneSided {
-                                j: usize,
-                                idx: usize,
-                            },
+                            Centered { j: usize, p_idx: usize, m_idx: usize },
+                            OneSided { j: usize, idx: usize },
                         }
                         let mut pts: Vec<Vec<f64>> = Vec::with_capacity((2 * d).min(rem));
                         let mut fd_slots: Vec<FdSlot> = Vec::with_capacity(d);
@@ -2820,11 +2559,7 @@ pub fn run_optimization_with_setup(
                                 }
                             }
                             let mut p = u.to_vec();
-                            let h = if p[j] + fd_step <= 1.0 {
-                                fd_step
-                            } else {
-                                -fd_step
-                            };
+                            let h = if p[j] + fd_step <= 1.0 { fd_step } else { -fd_step };
                             p[j] = (p[j] + h).clamp(0.0, 1.0);
                             if (p[j] - u[j]).abs() > 1e-12 {
                                 let idx = pts.len();
@@ -2839,10 +2574,8 @@ pub fn run_optimization_with_setup(
                             let res = eval_batch_units(&batch_ctx, &mut st.eval_state, &pts);
                             let mut by_slot: Vec<Option<Candidate>> = vec![None; pts.len()];
                             for (u_ret, cj) in res {
-                                if let Some(pos) = pts
-                                    .iter()
-                                    .enumerate()
-                                    .position(|(i, p)| by_slot[i].is_none() && *p == u_ret)
+                                if let Some(pos) =
+                                    pts.iter().enumerate().position(|(i, p)| by_slot[i].is_none() && *p == u_ret)
                                 {
                                     by_slot[pos] = Some(cj.clone());
                                 }
@@ -2865,8 +2598,7 @@ pub fn run_optimization_with_setup(
                                                 let denom = pts[p_idx][j] - pts[m_idx][j];
                                                 gf[j] = (fp - fm) / denom;
                                                 for m in 0..k_con {
-                                                    jg[m][j] =
-                                                        (cp.constraints[m] - cm.constraints[m]) / denom;
+                                                    jg[m][j] = (cp.constraints[m] - cm.constraints[m]) / denom;
                                                 }
                                             }
                                             (Some(cp), None) => {
@@ -2916,20 +2648,12 @@ pub fn run_optimization_with_setup(
                     };
 
                     if k_con == 0 {
-                        let _ = minimize_box_split(
-                            &u0,
-                            &lo,
-                            &hi,
-                            &cfg,
-                            &mut |u| eval_f(u).0,
-                            &mut |u| {
-                                let (f, gf, _, _) = eval_fg(u);
-                                (f, gf)
-                            },
-                        );
+                        let _ = minimize_box_split(&u0, &lo, &hi, &cfg, &mut |u| eval_f(u).0, &mut |u| {
+                            let (f, gf, _, _) = eval_fg(u);
+                            (f, gf)
+                        });
                     } else {
-                        let _ =
-                            slsqp_penalty_split(&u0, &lo, &hi, 6, &cfg, &mut eval_f, &mut eval_fg);
+                        let _ = slsqp_penalty_split(&u0, &lo, &hi, 6, &cfg, &mut eval_f, &mut eval_fg);
                     }
                     let unpacked = shared.into_inner();
                     candidates = unpacked.candidates;
@@ -2946,8 +2670,7 @@ pub fn run_optimization_with_setup(
             let stopped_reason = if cancel.load(Ordering::Relaxed) {
                 Some("cancelled".into())
             } else if timed_out.load(Ordering::Relaxed)
-                || (candidates.len() < max_evals
-                    && t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s)
+                || (candidates.len() < max_evals && t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s)
             {
                 Some("max_wall_s reached".into())
             } else {
@@ -3035,10 +2758,7 @@ pub fn run_monte_carlo(
     cancel: &AtomicBool,
     tx: Option<&Sender<McMsg>>,
 ) -> Result<MonteCarloResult, String> {
-    let setup = project
-        .mc
-        .as_ref()
-        .ok_or_else(|| "project has no Monte Carlo setup".to_string())?;
+    let setup = project.mc.as_ref().ok_or_else(|| "project has no Monte Carlo setup".to_string())?;
     run_monte_carlo_with_setup(project, setup, cancel, tx)
 }
 
@@ -3059,17 +2779,9 @@ fn strip_case_result_for_bands(mut res: CaseResult, tracked: &[String]) -> Optio
     let mut keep_ch = vec![false; res.channels.len()];
     let mut keep_sp = vec![false; res.spectra.len()];
     for q in tracked {
-        if let Some(idx) = res
-            .channels
-            .iter()
-            .position(|ch| matches_band_query(&ch.comp, &ch.name, q))
-        {
+        if let Some(idx) = res.channels.iter().position(|ch| matches_band_query(&ch.comp, &ch.name, q)) {
             keep_ch[idx] = true;
-        } else if let Some(idx) = res
-            .spectra
-            .iter()
-            .position(|sp| matches_band_query(&sp.comp, &sp.name, q))
-        {
+        } else if let Some(idx) = res.spectra.iter().position(|sp| matches_band_query(&sp.comp, &sp.name, q)) {
             keep_sp[idx] = true;
         }
     }
@@ -3080,11 +2792,7 @@ fn strip_case_result_for_bands(mut res: CaseResult, tracked: &[String]) -> Optio
     }
     let mut new_channels = Vec::new();
     let mut new_data = Vec::new();
-    for ((keep, ch), d) in keep_ch
-        .into_iter()
-        .zip(res.channels.into_iter())
-        .zip(res.data.into_iter())
-    {
+    for ((keep, ch), d) in keep_ch.into_iter().zip(res.channels.into_iter()).zip(res.data.into_iter()) {
         if keep {
             new_channels.push(ch);
             new_data.push(d);
@@ -3095,11 +2803,7 @@ fn strip_case_result_for_bands(mut res: CaseResult, tracked: &[String]) -> Optio
     if !any_ch {
         res.time.clear();
     }
-    res.spectra = keep_sp
-        .into_iter()
-        .zip(res.spectra.into_iter())
-        .filter_map(|(k, sp)| k.then_some(sp))
-        .collect();
+    res.spectra = keep_sp.into_iter().zip(res.spectra.into_iter()).filter_map(|(k, sp)| k.then_some(sp)).collect();
     res.frames.clear();
     res.modes.clear();
     res.visuals.clear();
@@ -3132,8 +2836,7 @@ pub fn run_monte_carlo_with_setup(
     let t0 = Instant::now();
     let (copula, corr_warn) = GaussianCopula::new(&setup.vars, &setup.correlations)?;
     let d = copula.dim();
-    let is_correlated =
-        (0..d).any(|i| (0..i).any(|j| copula.corr_matrix[(i, j)].abs() > 1e-12));
+    let is_correlated = (0..d).any(|i| (0..i).any(|j| copula.corr_matrix[(i, j)].abs() > 1e-12));
     let n_samples = setup.settings.n_samples.max(1);
 
     let out_objs: Vec<Objective> = setup
@@ -3168,454 +2871,384 @@ pub fn run_monte_carlo_with_setup(
         mut surrogate_diag,
         sobol_per_output,
         stopped_reason,
-    ) = with_wall_watchdog(
-        cancel,
-        setup.settings.max_wall_s,
-        t0,
-        |local_cancel, timed_out| {
-            let mut stopped_reason: Option<String> = None;
-            let mut band_accums: Vec<PercentileBandAccumulator> = setup
-                .settings
-                .tracked_channels
+    ) = with_wall_watchdog(cancel, setup.settings.max_wall_s, t0, |local_cancel, timed_out| {
+        let mut stopped_reason: Option<String> = None;
+        let mut band_accums: Vec<PercentileBandAccumulator> =
+            setup.settings.tracked_channels.iter().map(|ch| PercentileBandAccumulator::new(ch.clone())).collect();
+
+        let selected_channels = mc_required_channels(project, setup);
+        let eval_mc_batch = |xs: &[Vec<f64>],
+                             band_accums: &mut [PercentileBandAccumulator],
+                             stage: &str|
+         -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>, usize, usize) {
+            let total = xs.len();
+            let reqs: Vec<EvalRequest> = xs
                 .iter()
-                .map(|ch| PercentileBandAccumulator::new(ch.clone()))
+                .enumerate()
+                .map(|(k, x)| EvalRequest {
+                    id: k,
+                    overrides: uncertain_overrides(project, &setup.vars, x),
+                    mode: EvalMode::KpiOnly,
+                })
                 .collect();
 
-            let selected_channels = mc_required_channels(project, setup);
-            let eval_mc_batch = |xs: &[Vec<f64>],
-                                 band_accums: &mut [PercentileBandAccumulator],
-                                 stage: &str|
-             -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>, usize, usize) {
-                let total = xs.len();
-                let reqs: Vec<EvalRequest> = xs
-                    .iter()
-                    .enumerate()
-                    .map(|(k, x)| EvalRequest {
-                        id: k,
-                        overrides: uncertain_overrides(project, &setup.vars, x),
-                        mode: EvalMode::KpiOnly,
-                    })
-                    .collect();
+            let mut slots: Vec<Option<McWorkerOut>> = (0..total).map(|_| None).collect();
+            let mut done_count = 0usize;
+            let objs_ref = &out_objs;
+            let cons_ref = &setup.constraints;
+            let tracked_ref = &setup.settings.tracked_channels;
 
-                let mut slots: Vec<Option<McWorkerOut>> = (0..total).map(|_| None).collect();
-                let mut done_count = 0usize;
-                let objs_ref = &out_objs;
-                let cons_ref = &setup.constraints;
-                let tracked_ref = &setup.settings.tracked_channels;
-
-                if !local_cancel.load(Ordering::Relaxed) && !reqs.is_empty() {
-                    run_eval_async_map_selected(
-                        project,
-                        None,
-                        selected_channels.clone(),
-                        local_cancel,
-                        reqs,
-                        |req, out| {
-                            if is_stopped_res(&out.result) {
-                                return McWorkerOut {
-                                    idx: req.id,
-                                    stopped: true,
-                                    ok: false,
-                                    is_feas: false,
-                                    row_y: Vec::new(),
-                                    row_c: Vec::new(),
-                                    band_res: None,
-                                };
-                            }
-                            if out.result.error.is_some() {
-                                return McWorkerOut {
-                                    idx: req.id,
-                                    stopped: false,
-                                    ok: false,
-                                    is_feas: false,
-                                    row_y: vec![f64::NAN; objs_ref.len()],
-                                    row_c: vec![f64::NAN; cons_ref.len()],
-                                    band_res: None,
-                                };
-                            }
-                            let mut ok = true;
-                            let mut row_y = Vec::with_capacity(objs_ref.len());
-                            for obj in objs_ref {
-                                match eval_objective_raw(obj, &out.result, &req.overrides) {
-                                    Ok(v) if v.is_finite() => row_y.push(v),
-                                    _ => {
-                                        ok = false;
-                                        row_y.push(f64::NAN);
-                                    }
-                                }
-                            }
-                            let mut row_c = Vec::with_capacity(cons_ref.len());
-                            let mut is_feas = ok;
-                            for con in cons_ref {
-                                match eval_constraint_margin(con, &out.result, &req.overrides) {
-                                    Ok(v) if v.is_finite() => {
-                                        if v > 0.0 {
-                                            is_feas = false;
-                                        }
-                                        row_c.push(v);
-                                    }
-                                    _ => {
-                                        ok = false;
-                                        is_feas = false;
-                                        row_c.push(f64::NAN);
-                                    }
-                                }
-                            }
-                            let band_res = if ok {
-                                strip_case_result_for_bands(out.result, tracked_ref)
-                            } else {
-                                None
+            if !local_cancel.load(Ordering::Relaxed) && !reqs.is_empty() {
+                run_eval_async_map_selected(
+                    project,
+                    None,
+                    selected_channels.clone(),
+                    local_cancel,
+                    reqs,
+                    |req, out| {
+                        if is_stopped_res(&out.result) {
+                            return McWorkerOut {
+                                idx: req.id,
+                                stopped: true,
+                                ok: false,
+                                is_feas: false,
+                                row_y: Vec::new(),
+                                row_c: Vec::new(),
+                                band_res: None,
                             };
-                            McWorkerOut {
+                        }
+                        if out.result.error.is_some() {
+                            return McWorkerOut {
                                 idx: req.id,
                                 stopped: false,
-                                ok,
-                                is_feas,
-                                row_y,
-                                row_c,
-                                band_res,
+                                ok: false,
+                                is_feas: false,
+                                row_y: vec![f64::NAN; objs_ref.len()],
+                                row_c: vec![f64::NAN; cons_ref.len()],
+                                band_res: None,
+                            };
+                        }
+                        let mut ok = true;
+                        let mut row_y = Vec::with_capacity(objs_ref.len());
+                        for obj in objs_ref {
+                            match eval_objective_raw(obj, &out.result, &req.overrides) {
+                                Ok(v) if v.is_finite() => row_y.push(v),
+                                _ => {
+                                    ok = false;
+                                    row_y.push(f64::NAN);
+                                }
                             }
-                        },
-                        |item| {
-                            if !item.stopped {
-                                done_count += 1;
-                                send_mc(
-                                    tx,
-                                    McMsg::Progress {
-                                        done: done_count,
-                                        total,
-                                        stage: stage.to_string(),
-                                    },
-                                );
+                        }
+                        let mut row_c = Vec::with_capacity(cons_ref.len());
+                        let mut is_feas = ok;
+                        for con in cons_ref {
+                            match eval_constraint_margin(con, &out.result, &req.overrides) {
+                                Ok(v) if v.is_finite() => {
+                                    if v > 0.0 {
+                                        is_feas = false;
+                                    }
+                                    row_c.push(v);
+                                }
+                                _ => {
+                                    ok = false;
+                                    is_feas = false;
+                                    row_c.push(f64::NAN);
+                                }
                             }
-                            let idx = item.idx;
-                            if idx < slots.len() {
-                                slots[idx] = Some(item);
-                            }
-                            Vec::new()
-                        },
-                    );
-                }
+                        }
+                        let band_res = if ok { strip_case_result_for_bands(out.result, tracked_ref) } else { None };
+                        McWorkerOut { idx: req.id, stopped: false, ok, is_feas, row_y, row_c, band_res }
+                    },
+                    |item| {
+                        if !item.stopped {
+                            done_count += 1;
+                            send_mc(tx, McMsg::Progress { done: done_count, total, stage: stage.to_string() });
+                        }
+                        let idx = item.idx;
+                        if idx < slots.len() {
+                            slots[idx] = Some(item);
+                        }
+                        Vec::new()
+                    },
+                );
+            }
 
-                let mut kept_x = Vec::with_capacity(total);
-                let mut ys = vec![Vec::new(); setup.outputs.len()];
-                let mut cons = vec![Vec::new(); setup.constraints.len()];
-                let mut feas_vec = Vec::with_capacity(total);
-                let mut n_failed = 0usize;
-                for (idx, slot) in slots.into_iter().enumerate() {
-                    let Some(item) = slot else { continue };
-                    if item.stopped {
-                        continue;
+            let mut kept_x = Vec::with_capacity(total);
+            let mut ys = vec![Vec::new(); setup.outputs.len()];
+            let mut cons = vec![Vec::new(); setup.constraints.len()];
+            let mut feas_vec = Vec::with_capacity(total);
+            let mut n_failed = 0usize;
+            for (idx, slot) in slots.into_iter().enumerate() {
+                let Some(item) = slot else { continue };
+                if item.stopped {
+                    continue;
+                }
+                kept_x.push(xs[idx].clone());
+                for (m, v) in item.row_y.into_iter().enumerate() {
+                    ys[m].push(v);
+                }
+                for (m, v) in item.row_c.into_iter().enumerate() {
+                    cons[m].push(v);
+                }
+                feas_vec.push(item.is_feas);
+                if !item.ok {
+                    n_failed += 1;
+                } else if let Some(band_res) = item.band_res {
+                    for acc in band_accums.iter_mut() {
+                        acc.push(&band_res);
                     }
-                    kept_x.push(xs[idx].clone());
-                    for (m, v) in item.row_y.into_iter().enumerate() {
-                        ys[m].push(v);
-                    }
-                    for (m, v) in item.row_c.into_iter().enumerate() {
-                        cons[m].push(v);
-                    }
-                    feas_vec.push(item.is_feas);
-                    if !item.ok {
-                        n_failed += 1;
-                    } else if let Some(band_res) = item.band_res {
-                        for acc in band_accums.iter_mut() {
-                            acc.push(&band_res);
+                }
+            }
+            let n_eval = kept_x.len();
+            (kept_x, ys, cons, feas_vec, n_failed, n_eval)
+        };
+
+        let mut surrogate_diag = Vec::new();
+        let samples_x: Vec<Vec<f64>>;
+        let samples_y: Vec<Vec<f64>>;
+        let n_feasible: usize;
+        let n_failed: usize;
+        let n_evaluated: usize;
+        let mut sobol_per_output: Vec<Option<Vec<(f64, f64)>>> = vec![None; setup.outputs.len()];
+
+        if setup.settings.use_surrogate {
+            let n_train = setup.settings.surrogate_train_samples.max(2 * d + 2);
+            let x_train = sample_correlated(&copula, setup.settings.sampler, n_train, setup.settings.seed);
+            let (x_train_kept, y_train, c_train, feas_train, train_fail, n_eval_train) =
+                eval_mc_batch(&x_train, &mut band_accums, "MC surrogate training");
+
+            let valid_idx: Vec<usize> = (0..n_eval_train)
+                .filter(|&i| {
+                    y_train.iter().all(|col| col[i].is_finite()) && c_train.iter().all(|col| col[i].is_finite())
+                })
+                .collect();
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let timed_out_now =
+                timed_out.load(Ordering::Relaxed) || t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s;
+            if cancelled || timed_out_now || valid_idx.len() < 2 {
+                stopped_reason = Some(if cancelled {
+                    "cancelled".into()
+                } else if timed_out_now {
+                    "max_wall_s reached".into()
+                } else {
+                    "too few valid training samples for surrogate".into()
+                });
+                samples_x = x_train_kept;
+                samples_y = y_train;
+                n_feasible = feas_train.iter().filter(|&&f| f).count();
+                n_failed = train_fail;
+                n_evaluated = n_eval_train;
+            } else {
+                let vx: Vec<Vec<f64>> = valid_idx.iter().map(|&i| x_train_kept[i].clone()).collect();
+                let (out_res, con_res) = crate::opt::opt_par_install(|| {
+                    rayon::join(
+                        || {
+                            setup
+                                .outputs
+                                .par_iter()
+                                .enumerate()
+                                .map(|(m, spec)| {
+                                    let vy: Vec<f64> = valid_idx.iter().map(|&i| y_train[m][i]).collect();
+                                    McSurrogate::fit(
+                                        setup.settings.surrogate_kind,
+                                        &vx,
+                                        &vy,
+                                        &setup.vars,
+                                        &copula,
+                                        3,
+                                        setup.settings.seed ^ (m as u64 + 1),
+                                        &spec.name,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                        || {
+                            setup
+                                .constraints
+                                .par_iter()
+                                .enumerate()
+                                .map(|(m, con)| {
+                                    let vc: Vec<f64> = valid_idx.iter().map(|&i| c_train[m][i]).collect();
+                                    McSurrogate::fit(
+                                        setup.settings.surrogate_kind,
+                                        &vx,
+                                        &vc,
+                                        &setup.vars,
+                                        &copula,
+                                        3,
+                                        setup.settings.seed ^ ((m + 100) as u64),
+                                        &con.name,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )
+                });
+
+                let mut fit_err: Option<(String, String)> = None;
+                let mut out_surrs = Vec::with_capacity(setup.outputs.len());
+                for (m, r) in out_res.into_iter().enumerate() {
+                    match r {
+                        Ok((surr, mut diag)) => {
+                            if is_correlated && setup.settings.compute_sobol && !matches!(surr, McSurrogate::Pce(_)) {
+                                let msg = "Correlated inputs: Saltelli Sobol indices reflect Cholesky-ordered latent components";
+                                diag.warning = Some(match diag.warning.take() {
+                                    Some(w) => format!("{w}; {msg}"),
+                                    None => msg.into(),
+                                });
+                            }
+                            if let Some(cw) = &corr_warn {
+                                diag.warning = Some(match diag.warning.take() {
+                                    Some(w) => format!("{w}; {cw}"),
+                                    None => cw.clone(),
+                                });
+                            }
+                            surrogate_diag.push(diag);
+                            out_surrs.push(surr);
+                        }
+                        Err(e) => {
+                            fit_err.get_or_insert_with(|| (setup.outputs[m].name.clone(), e));
                         }
                     }
                 }
-                let n_eval = kept_x.len();
-                (kept_x, ys, cons, feas_vec, n_failed, n_eval)
-            };
 
-            let mut surrogate_diag = Vec::new();
-            let samples_x: Vec<Vec<f64>>;
-            let samples_y: Vec<Vec<f64>>;
-            let n_feasible: usize;
-            let n_failed: usize;
-            let n_evaluated: usize;
-            let mut sobol_per_output: Vec<Option<Vec<(f64, f64)>>> =
-                vec![None; setup.outputs.len()];
+                let mut con_surrs = Vec::with_capacity(setup.constraints.len());
+                for (m, r) in con_res.into_iter().enumerate() {
+                    match r {
+                        Ok((surr, diag)) => {
+                            surrogate_diag.push(diag);
+                            con_surrs.push(surr);
+                        }
+                        Err(e) => {
+                            fit_err.get_or_insert_with(|| (setup.constraints[m].name.clone(), e));
+                        }
+                    }
+                }
 
-            if setup.settings.use_surrogate {
-                let n_train = setup
-                    .settings
-                    .surrogate_train_samples
-                    .max(2 * d + 2);
-                let x_train = sample_correlated(
-                    &copula,
-                    setup.settings.sampler,
-                    n_train,
-                    setup.settings.seed,
-                );
-                let (x_train_kept, y_train, c_train, feas_train, train_fail, n_eval_train) =
-                    eval_mc_batch(&x_train, &mut band_accums, "MC surrogate training");
-
-                let valid_idx: Vec<usize> = (0..n_eval_train)
-                    .filter(|&i| {
-                        y_train.iter().all(|col| col[i].is_finite())
-                            && c_train.iter().all(|col| col[i].is_finite())
-                    })
-                    .collect();
-                let cancelled = cancel.load(Ordering::Relaxed);
-                let timed_out_now =
-                    timed_out.load(Ordering::Relaxed)
-                        || t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s;
-                if cancelled || timed_out_now || valid_idx.len() < 2 {
-                    stopped_reason = Some(if cancelled {
-                        "cancelled".into()
-                    } else if timed_out_now {
-                        "max_wall_s reached".into()
-                    } else {
-                        "too few valid training samples for surrogate".into()
+                if let Some((failed_name, err_msg)) = fit_err {
+                    let warn_txt =
+                        format!("surrogate fit failed ({failed_name}): {err_msg}; falling back to training samples");
+                    surrogate_diag.push(SurrogateDiagnostics {
+                        output_name: failed_name.clone(),
+                        kind: setup.settings.surrogate_kind,
+                        q2_loo: f64::NAN,
+                        nrmse: f64::NAN,
+                        n_train: valid_idx.len(),
+                        warning: Some(warn_txt.clone()),
                     });
+                    stopped_reason = Some(format!("surrogate fit failed ({failed_name}): {err_msg}"));
                     samples_x = x_train_kept;
                     samples_y = y_train;
                     n_feasible = feas_train.iter().filter(|&&f| f).count();
                     n_failed = train_fail;
                     n_evaluated = n_eval_train;
                 } else {
-                    let vx: Vec<Vec<f64>> =
-                        valid_idx.iter().map(|&i| x_train_kept[i].clone()).collect();
-                    let (out_res, con_res) = crate::opt::opt_par_install(|| {
-                        rayon::join(
-                            || {
-                                setup
-                                    .outputs
-                                    .par_iter()
-                                    .enumerate()
-                                    .map(|(m, spec)| {
-                                        let vy: Vec<f64> =
-                                            valid_idx.iter().map(|&i| y_train[m][i]).collect();
-                                        McSurrogate::fit(
-                                            setup.settings.surrogate_kind,
-                                            &vx,
-                                            &vy,
-                                            &setup.vars,
-                                            &copula,
-                                            3,
-                                            setup.settings.seed ^ (m as u64 + 1),
-                                            &spec.name,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            },
-                            || {
-                                setup
-                                    .constraints
-                                    .par_iter()
-                                    .enumerate()
-                                    .map(|(m, con)| {
-                                        let vc: Vec<f64> =
-                                            valid_idx.iter().map(|&i| c_train[m][i]).collect();
-                                        McSurrogate::fit(
-                                            setup.settings.surrogate_kind,
-                                            &vx,
-                                            &vc,
-                                            &setup.vars,
-                                            &copula,
-                                            3,
-                                            setup.settings.seed ^ ((m + 100) as u64),
-                                            &con.name,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            },
-                        )
+                    // Evaluate n_samples on surrogate
+                    samples_x = sample_correlated(
+                        &copula,
+                        setup.settings.sampler,
+                        n_samples,
+                        setup.settings.seed ^ 0x4d43_5355,
+                    );
+                    let mut sy = vec![Vec::with_capacity(n_samples); setup.outputs.len()];
+                    let mut nf = 0usize;
+                    for x in &samples_x {
+                        for (m, s) in out_surrs.iter().enumerate() {
+                            sy[m].push(s.predict(x));
+                        }
+                        if con_surrs.iter().all(|cs| cs.predict(x) <= 0.0) {
+                            nf += 1;
+                        }
+                    }
+                    samples_y = sy;
+                    n_feasible = nf;
+                    n_failed = 0;
+                    n_evaluated = samples_x.len();
+
+                    if setup.settings.compute_sobol {
+                        for (m, surr) in out_surrs.iter().enumerate() {
+                            sobol_per_output[m] = Some(match surr {
+                                McSurrogate::Pce(pce) => pce.sobol_indices(),
+                                _ => {
+                                    let nb = (n_samples / (d + 2)).clamp(64, 512);
+                                    let mats = saltelli_unit_matrices(d, nb, setup.settings.seed ^ 0x534f_424f);
+                                    let y_sal: Vec<f64> =
+                                        mats.iter().map(|u| surr.predict(&copula.to_physical_from_unit(u))).collect();
+                                    saltelli_sobol_indices(d, nb, &y_sal)
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            let raw_x = sample_correlated(&copula, setup.settings.sampler, n_samples, setup.settings.seed);
+            let (kept_x, sy, _, feas_vec, nf, n_eval) = eval_mc_batch(&raw_x, &mut band_accums, "MC simulation");
+            samples_x = kept_x;
+            samples_y = sy;
+            n_feasible = feas_vec.iter().filter(|&&f| f).count();
+            n_failed = nf;
+            n_evaluated = n_eval;
+
+            if setup.settings.compute_sobol {
+                let sobol_fits: Vec<Option<(Vec<(f64, f64)>, SurrogateDiagnostics)>> =
+                    crate::opt::opt_par_install(|| {
+                        setup
+                            .outputs
+                            .par_iter()
+                            .enumerate()
+                            .map(|(m, spec)| {
+                                let valid_pairs: Vec<(Vec<f64>, f64)> = samples_x
+                                    .iter()
+                                    .zip(samples_y[m].iter())
+                                    .filter(|(_, y)| y.is_finite())
+                                    .map(|(x, &y)| (x.clone(), y))
+                                    .collect();
+                                if valid_pairs.len() >= d + 2 {
+                                    let vx: Vec<Vec<f64>> = valid_pairs.iter().map(|(x, _)| x.clone()).collect();
+                                    let vy: Vec<f64> = valid_pairs.iter().map(|(_, y)| *y).collect();
+                                    Pce::fit(&vx, &vy, Some(&setup.vars), Some(&copula), 3, 1.0)
+                                        .ok()
+                                        .map(|pce| (pce.sobol_indices(), pce.loo_diagnostics(&spec.name)))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
                     });
-
-                    let mut fit_err: Option<(String, String)> = None;
-                    let mut out_surrs = Vec::with_capacity(setup.outputs.len());
-                    for (m, r) in out_res.into_iter().enumerate() {
-                        match r {
-                            Ok((surr, mut diag)) => {
-                                if is_correlated
-                                    && setup.settings.compute_sobol
-                                    && !matches!(surr, McSurrogate::Pce(_))
-                                {
-                                    let msg = "Correlated inputs: Saltelli Sobol indices reflect Cholesky-ordered latent components";
-                                    diag.warning = Some(match diag.warning.take() {
-                                        Some(w) => format!("{w}; {msg}"),
-                                        None => msg.into(),
-                                    });
-                                }
-                                if let Some(cw) = &corr_warn {
-                                    diag.warning = Some(match diag.warning.take() {
-                                        Some(w) => format!("{w}; {cw}"),
-                                        None => cw.clone(),
-                                    });
-                                }
-                                surrogate_diag.push(diag);
-                                out_surrs.push(surr);
-                            }
-                            Err(e) => {
-                                fit_err.get_or_insert_with(|| (setup.outputs[m].name.clone(), e));
-                            }
-                        }
-                    }
-
-                    let mut con_surrs = Vec::with_capacity(setup.constraints.len());
-                    for (m, r) in con_res.into_iter().enumerate() {
-                        match r {
-                            Ok((surr, diag)) => {
-                                surrogate_diag.push(diag);
-                                con_surrs.push(surr);
-                            }
-                            Err(e) => {
-                                fit_err
-                                    .get_or_insert_with(|| (setup.constraints[m].name.clone(), e));
-                            }
-                        }
-                    }
-
-                    if let Some((failed_name, err_msg)) = fit_err {
-                        let warn_txt = format!(
-                            "surrogate fit failed ({failed_name}): {err_msg}; falling back to training samples"
-                        );
-                        surrogate_diag.push(SurrogateDiagnostics {
-                            output_name: failed_name.clone(),
-                            kind: setup.settings.surrogate_kind,
-                            q2_loo: f64::NAN,
-                            nrmse: f64::NAN,
-                            n_train: valid_idx.len(),
-                            warning: Some(warn_txt.clone()),
-                        });
-                        stopped_reason = Some(format!("surrogate fit failed ({failed_name}): {err_msg}"));
-                        samples_x = x_train_kept;
-                        samples_y = y_train;
-                        n_feasible = feas_train.iter().filter(|&&f| f).count();
-                        n_failed = train_fail;
-                        n_evaluated = n_eval_train;
-                    } else {
-                        // Evaluate n_samples on surrogate
-                        samples_x = sample_correlated(
-                            &copula,
-                            setup.settings.sampler,
-                            n_samples,
-                            setup.settings.seed ^ 0x4d43_5355,
-                        );
-                        let mut sy = vec![Vec::with_capacity(n_samples); setup.outputs.len()];
-                        let mut nf = 0usize;
-                        for x in &samples_x {
-                            for (m, s) in out_surrs.iter().enumerate() {
-                                sy[m].push(s.predict(x));
-                            }
-                            if con_surrs.iter().all(|cs| cs.predict(x) <= 0.0) {
-                                nf += 1;
-                            }
-                        }
-                        samples_y = sy;
-                        n_feasible = nf;
-                        n_failed = 0;
-                        n_evaluated = samples_x.len();
-
-                        if setup.settings.compute_sobol {
-                            for (m, surr) in out_surrs.iter().enumerate() {
-                                sobol_per_output[m] = Some(match surr {
-                                    McSurrogate::Pce(pce) => pce.sobol_indices(),
-                                    _ => {
-                                        let nb = (n_samples / (d + 2)).clamp(64, 512);
-                                        let mats = saltelli_unit_matrices(
-                                            d,
-                                            nb,
-                                            setup.settings.seed ^ 0x534f_424f,
-                                        );
-                                        let y_sal: Vec<f64> = mats
-                                            .iter()
-                                            .map(|u| {
-                                                surr.predict(&copula.to_physical_from_unit(u))
-                                            })
-                                            .collect();
-                                        saltelli_sobol_indices(d, nb, &y_sal)
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            } else {
-                let raw_x = sample_correlated(
-                    &copula,
-                    setup.settings.sampler,
-                    n_samples,
-                    setup.settings.seed,
-                );
-                let (kept_x, sy, _, feas_vec, nf, n_eval) =
-                    eval_mc_batch(&raw_x, &mut band_accums, "MC simulation");
-                samples_x = kept_x;
-                samples_y = sy;
-                n_feasible = feas_vec.iter().filter(|&&f| f).count();
-                n_failed = nf;
-                n_evaluated = n_eval;
-
-                if setup.settings.compute_sobol {
-                    let sobol_fits: Vec<Option<(Vec<(f64, f64)>, SurrogateDiagnostics)>> =
-                        crate::opt::opt_par_install(|| {
-                            setup
-                                .outputs
-                                .par_iter()
-                                .enumerate()
-                                .map(|(m, spec)| {
-                                    let valid_pairs: Vec<(Vec<f64>, f64)> = samples_x
-                                        .iter()
-                                        .zip(samples_y[m].iter())
-                                        .filter(|(_, y)| y.is_finite())
-                                        .map(|(x, &y)| (x.clone(), y))
-                                        .collect();
-                                    if valid_pairs.len() >= d + 2 {
-                                        let vx: Vec<Vec<f64>> =
-                                            valid_pairs.iter().map(|(x, _)| x.clone()).collect();
-                                        let vy: Vec<f64> =
-                                            valid_pairs.iter().map(|(_, y)| *y).collect();
-                                        Pce::fit(&vx, &vy, Some(&setup.vars), Some(&copula), 3, 1.0)
-                                            .ok()
-                                            .map(|pce| {
-                                                (pce.sobol_indices(), pce.loo_diagnostics(&spec.name))
-                                            })
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect()
-                        });
-                    for (m, fit_opt) in sobol_fits.into_iter().enumerate() {
-                        if let Some((sobol, diag)) = fit_opt {
-                            sobol_per_output[m] = Some(sobol);
-                            surrogate_diag.push(diag);
-                        }
+                for (m, fit_opt) in sobol_fits.into_iter().enumerate() {
+                    if let Some((sobol, diag)) = fit_opt {
+                        sobol_per_output[m] = Some(sobol);
+                        surrogate_diag.push(diag);
                     }
                 }
             }
+        }
 
-            if cancel.load(Ordering::Relaxed) {
-                stopped_reason = Some("cancelled".into());
-            } else if timed_out.load(Ordering::Relaxed)
-                || (n_evaluated < n_samples
-                    && t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s)
-            {
-                stopped_reason = Some("max_wall_s reached".into());
-            }
+        if cancel.load(Ordering::Relaxed) {
+            stopped_reason = Some("cancelled".into());
+        } else if timed_out.load(Ordering::Relaxed)
+            || (n_evaluated < n_samples && t0.elapsed().as_secs_f64() >= setup.settings.max_wall_s)
+        {
+            stopped_reason = Some("max_wall_s reached".into());
+        }
 
-            (
-                samples_x,
-                samples_y,
-                n_feasible,
-                n_failed,
-                n_evaluated,
-                band_accums,
-                surrogate_diag,
-                sobol_per_output,
-                stopped_reason,
-            )
-        },
-    );
+        (
+            samples_x,
+            samples_y,
+            n_feasible,
+            n_failed,
+            n_evaluated,
+            band_accums,
+            surrogate_diag,
+            sobol_per_output,
+            stopped_reason,
+        )
+    });
 
     if let Some(cw) = corr_warn {
         if let Some(first) = surrogate_diag.first_mut() {
-            if first
-                .warning
-                .as_deref()
-                .is_none_or(|w| !w.contains(&cw))
-            {
+            if first.warning.as_deref().is_none_or(|w| !w.contains(&cw)) {
                 first.warning = Some(match first.warning.take() {
                     Some(w) => format!("{w}; {cw}"),
                     None => cw,
@@ -3654,10 +3287,7 @@ pub fn run_monte_carlo_with_setup(
         })
         .collect();
 
-    let bands = band_accums
-        .into_iter()
-        .filter_map(|acc| acc.finish())
-        .collect();
+    let bands = band_accums.into_iter().filter_map(|acc| acc.finish()).collect();
 
     let res = MonteCarloResult {
         var_names: copula.var_names.clone(),
@@ -3676,12 +3306,7 @@ pub fn run_monte_carlo_with_setup(
         wall_time: t0.elapsed().as_secs_f64(),
         stopped_reason,
         case: 0,
-        case_name: project
-            .cases
-            .cases
-            .first()
-            .map(|c| c.name.clone())
-            .unwrap_or_default(),
+        case_name: project.cases.cases.first().map(|c| c.name.clone()).unwrap_or_default(),
         peer_cases: Vec::new(),
     };
     send_mc(tx, McMsg::Done(Box::new(res.clone())));
@@ -3713,9 +3338,7 @@ fn eval_fn_candidate(
                     constraints: vec![f64::NAN; constraints.len()],
                     feasible: false,
                     max_violation: f64::INFINITY,
-                    status: EvalStatus::Failed(
-                        "non-finite or mismatched objective/constraint output".into(),
-                    ),
+                    status: EvalStatus::Failed("non-finite or mismatched objective/constraint output".into()),
                     verified: false,
                     wall_time: 0.0,
                     pred_std: Vec::new(),
@@ -3794,13 +3417,7 @@ pub fn optimize_fn(
         }
         let id = *next_id;
         *next_id += 1;
-        let cand = eval_fn_candidate(
-            id,
-            phys,
-            eval_fn,
-            &setup.objectives,
-            &setup.constraints,
-        );
+        let cand = eval_fn_candidate(id, phys, eval_fn, &setup.objectives, &setup.constraints);
         cache.insert(key, cand.clone());
         (u_snap, cand)
     };
@@ -3808,11 +3425,7 @@ pub fn optimize_fn(
     match method {
         OptMethod::Auto => unreachable!(),
         OptMethod::BayesianOpt | OptMethod::MultiFidelity => {
-            let n_doe = setup
-                .settings
-                .doe_samples
-                .max(2 * d + 2)
-                .min(max_evals.saturating_sub(1).max(1));
+            let n_doe = setup.settings.doe_samples.max(2 * d + 2).min(max_evals.saturating_sub(1).max(1));
             let mut doe_u = sample_doe(setup.settings.doe_sampler, n_doe, d, setup.settings.seed);
             if let Some(u0) = codec.initial_unit()
                 && !doe_u.is_empty()
@@ -3854,24 +3467,12 @@ pub fn optimize_fn(
             };
 
             for u in doe_u {
-                let (uu, c) =
-                    run_cached(&u, true, &mut eval, &mut eval_cache, &mut next_id);
-                record_sample(
-                    &uu,
-                    &c,
-                    &mut train_u,
-                    &mut train_o,
-                    &mut train_c,
-                    &mut fail_u,
-                    &mut seen_train_keys,
-                );
+                let (uu, c) = run_cached(&u, true, &mut eval, &mut eval_cache, &mut next_id);
+                record_sample(&uu, &c, &mut train_u, &mut train_o, &mut train_c, &mut fail_u, &mut seen_train_keys);
                 candidates.push(c);
             }
 
-            if method == OptMethod::MultiFidelity
-                && candidates.len() < max_evals
-                && train_u.len() >= 2
-            {
+            if method == OptMethod::MultiFidelity && candidates.len() < max_evals && train_u.len() >= 2 {
                 let k_obj = setup.objectives.len();
                 let k_con = setup.constraints.len();
                 let (obj_res, con_res) = crate::opt::opt_par_install(|| {
@@ -3908,10 +3509,8 @@ pub fn optimize_fn(
                         },
                     )
                 });
-                let obj_surrs: Vec<SurrogateModel> =
-                    obj_res.into_iter().filter_map(Result::ok).collect();
-                let con_surrs: Vec<SurrogateModel> =
-                    con_res.into_iter().filter_map(Result::ok).collect();
+                let obj_surrs: Vec<SurrogateModel> = obj_res.into_iter().filter_map(Result::ok).collect();
+                let con_surrs: Vec<SurrogateModel> = con_res.into_iter().filter_map(Result::ok).collect();
 
                 if obj_surrs.len() == k_obj && con_surrs.len() == k_con {
                     for (m, s) in obj_surrs.iter().enumerate() {
@@ -3920,12 +3519,7 @@ pub fn optimize_fn(
                     for (m, s) in con_surrs.iter().enumerate() {
                         surrogate_diag.push(s.diagnostics(&setup.constraints[m].name));
                     }
-                    let verify_k = setup
-                        .settings
-                        .surrogate
-                        .verify_top_k
-                        .max(1)
-                        .min(max_evals - candidates.len());
+                    let verify_k = setup.settings.surrogate.verify_top_k.max(1).min(max_evals - candidates.len());
                     let screened = screen_surrogate(
                         &codec,
                         &obj_surrs,
@@ -3941,8 +3535,7 @@ pub fn optimize_fn(
                             break;
                         }
                         let u_sc = codec.snap_unit(&codec.encode(&sc.params));
-                        let (uu, c) =
-                            run_cached(&u_sc, true, &mut eval, &mut eval_cache, &mut next_id);
+                        let (uu, c) = run_cached(&u_sc, true, &mut eval, &mut eval_cache, &mut next_id);
                         record_sample(
                             &uu,
                             &c,
@@ -4012,32 +3605,14 @@ pub fn optimize_fn(
                         break;
                     }
                     let u_snap = codec.snap_unit(&raw_u);
-                    let (uu, c) =
-                        run_cached(&u_snap, true, &mut eval, &mut eval_cache, &mut next_id);
-                    record_sample(
-                        &uu,
-                        &c,
-                        &mut train_u,
-                        &mut train_o,
-                        &mut train_c,
-                        &mut fail_u,
-                        &mut seen_train_keys,
-                    );
+                    let (uu, c) = run_cached(&u_snap, true, &mut eval, &mut eval_cache, &mut next_id);
+                    record_sample(&uu, &c, &mut train_u, &mut train_o, &mut train_c, &mut fail_u, &mut seen_train_keys);
                     candidates.push(c);
                 }
             }
             if train_u.len() >= 2 {
-                let bo_final = fit_bo_gps(
-                    setup,
-                    &train_u,
-                    &train_o,
-                    &train_c,
-                    &fail_u,
-                    &candidates,
-                    2,
-                    2,
-                    last_bo.as_ref(),
-                );
+                let bo_final =
+                    fit_bo_gps(setup, &train_u, &train_o, &train_c, &fail_u, &candidates, 2, 2, last_bo.as_ref());
                 if bo_final.obj_gps.len() == setup.objectives.len() {
                     last_bo = Some(bo_final);
                 }
@@ -4061,8 +3636,7 @@ pub fn optimize_fn(
                 let mut f_vals = Vec::with_capacity(batch.len());
                 let mut c_vals = Vec::with_capacity(batch.len());
                 for u in &batch {
-                    let (_, c) =
-                        run_cached(u, true, &mut eval, &mut eval_cache, &mut next_id);
+                    let (_, c) = run_cached(u, true, &mut eval, &mut eval_cache, &mut next_id);
                     if matches!(c.status, EvalStatus::Ok) {
                         f_vals.push(scalarize_min(&setup.objectives, &c.objectives));
                         c_vals.push(c.constraints.clone());
@@ -4089,8 +3663,7 @@ pub fn optimize_fn(
                 let mut objs = Vec::with_capacity(batch.len());
                 let mut cons = Vec::with_capacity(batch.len());
                 for u in &batch {
-                    let (_, c) =
-                        run_cached(u, true, &mut eval, &mut eval_cache, &mut next_id);
+                    let (_, c) = run_cached(u, true, &mut eval, &mut eval_cache, &mut next_id);
                     if matches!(c.status, EvalStatus::Ok) {
                         objs.push(objs_to_min(&setup.objectives, &c.objectives));
                         cons.push(c.constraints.clone());
@@ -4141,13 +3714,7 @@ pub fn optimize_fn(
             let hi = vec![1.0; d];
             let h_fd = 1e-7f64;
             let k_con = setup.constraints.len();
-            let cfg = LbfgsbConfig {
-                max_iter: 120,
-                m: 10,
-                gtol: 1e-7,
-                ftol: 1e-12,
-                max_evals,
-            };
+            let cfg = LbfgsbConfig { max_iter: 120, m: 10, gtol: 1e-7, ftol: 1e-12, max_evals };
             struct FnLbfgsbState<'a> {
                 eval_fn: &'a mut dyn FnMut(&[f64]) -> Result<(Vec<f64>, Vec<f64>), String>,
                 candidates: Vec<Candidate>,
@@ -4184,12 +3751,7 @@ pub fn optimize_fn(
             let mut f_fg = |u: &[f64]| -> (f64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
                 let mut st = shared.borrow_mut();
                 if st.candidates.len() >= max_evals {
-                    return (
-                        f64::NAN,
-                        vec![f64::NAN; d],
-                        vec![f64::NAN; k_con],
-                        vec![vec![f64::NAN; d]; k_con],
-                    );
+                    return (f64::NAN, vec![f64::NAN; d], vec![f64::NAN; k_con], vec![vec![f64::NAN; d]; k_con]);
                 }
                 let u_snap = codec.snap_unit(u);
                 let phys0 = codec.decode(&u_snap);
@@ -4206,12 +3768,7 @@ pub fn optimize_fn(
                     c
                 };
                 if !matches!(c0.status, EvalStatus::Ok) {
-                    return (
-                        st.seen.impute_fail_f(),
-                        vec![0.0; d],
-                        vec![1e6; k_con],
-                        vec![vec![0.0; d]; k_con],
-                    );
+                    return (st.seen.impute_fail_f(), vec![0.0; d], vec![1e6; k_con], vec![vec![0.0; d]; k_con]);
                 }
                 let f0 = scalarize_min(&setup.objectives, &c0.objectives);
                 let g0 = c0.constraints.clone();
@@ -4244,17 +3801,10 @@ pub fn optimize_fn(
             };
 
             if k_con == 0 {
-                let _ = minimize_box_split(
-                    &u0,
-                    &lo,
-                    &hi,
-                    &cfg,
-                    &mut |u| f_val(u).0,
-                    &mut |u| {
-                        let (f, gf, _, _) = f_fg(u);
-                        (f, gf)
-                    },
-                );
+                let _ = minimize_box_split(&u0, &lo, &hi, &cfg, &mut |u| f_val(u).0, &mut |u| {
+                    let (f, gf, _, _) = f_fg(u);
+                    (f, gf)
+                });
             } else {
                 let _ = slsqp_penalty_split(&u0, &lo, &hi, 6, &cfg, &mut f_val, &mut f_fg);
             }
@@ -4529,26 +4079,15 @@ pub fn optimize_fn_grad(
     };
 
     if k_con == 0 {
-        let cfg = LbfgsbConfig {
-            max_iter: max_evals.max(20),
-            m: 10,
-            gtol: 1e-8,
-            ftol: 1e-12,
-            max_evals,
-        };
+        let cfg = LbfgsbConfig { max_iter: max_evals.max(20), m: 10, gtol: 1e-8, ftol: 1e-12, max_evals };
         let _ = minimize_box(&u0, &lo, &hi, &cfg, &mut |u| {
             let (f, gf, _, _) = eval_fg(u);
             (f, gf)
         });
     } else {
         let max_outer = 8usize;
-        let cfg = LbfgsbConfig {
-            max_iter: 60,
-            m: 10,
-            gtol: 1e-8,
-            ftol: 1e-12,
-            max_evals: (max_evals / max_outer).max(8),
-        };
+        let cfg =
+            LbfgsbConfig { max_iter: 60, m: 10, gtol: 1e-8, ftol: 1e-12, max_evals: (max_evals / max_outer).max(8) };
         let _ = slsqp_penalty(&u0, &lo, &hi, max_outer, &cfg, &mut eval_fg);
     }
 
@@ -4607,15 +4146,8 @@ pub fn optimize_fn_multifidelity(
 
     let max_hf = setup.settings.max_evals.max(1);
     let total_budget = (max_hf as f64) * cost_high;
-    let n_low_init = setup
-        .settings
-        .doe_samples
-        .max(2 * d + 4)
-        .min((max_hf * 3).max(6));
-    let n_high_init = (n_low_init / 2)
-        .max(d + 2)
-        .min((max_hf / 2).max(1))
-        .min(max_hf);
+    let n_low_init = setup.settings.doe_samples.max(2 * d + 4).min((max_hf * 3).max(6));
+    let n_high_init = (n_low_init / 2).max(d + 2).min((max_hf / 2).max(1)).min(max_hf);
 
     let mut doe_low_u = sample_doe(setup.settings.doe_sampler, n_low_init, d, setup.settings.seed);
     if let Some(u0) = codec.initial_unit()
@@ -4654,92 +4186,88 @@ pub fn optimize_fn_multifidelity(
         n_hf_evals: 0,
     };
 
-    let run_low = |st: &mut MfState,
-                   u: &[f64],
-                   eval_low: &mut dyn FnMut(&[f64]) -> Result<(Vec<f64>, Vec<f64>), String>| {
-        let u_snap = codec.snap_unit(u);
-        let phys = codec.decode(&u_snap);
-        st.n_lf_evals += 1;
-        st.spent += cost_low;
-        st.tried_low_u.push(u_snap.clone());
-        if let Ok((objs, _cons)) = eval_low(&phys)
-            && objs.len() == setup.objectives.len()
-            && objs.iter().all(|v| v.is_finite())
-        {
-            let sc = scalarize_min(&setup.objectives, &objs);
-            st.x_low_u.push(u_snap);
-            st.y_low_scalar.push(sc);
-        }
-    };
+    let run_low =
+        |st: &mut MfState, u: &[f64], eval_low: &mut dyn FnMut(&[f64]) -> Result<(Vec<f64>, Vec<f64>), String>| {
+            let u_snap = codec.snap_unit(u);
+            let phys = codec.decode(&u_snap);
+            st.n_lf_evals += 1;
+            st.spent += cost_low;
+            st.tried_low_u.push(u_snap.clone());
+            if let Ok((objs, _cons)) = eval_low(&phys)
+                && objs.len() == setup.objectives.len()
+                && objs.iter().all(|v| v.is_finite())
+            {
+                let sc = scalarize_min(&setup.objectives, &objs);
+                st.x_low_u.push(u_snap);
+                st.y_low_scalar.push(sc);
+            }
+        };
 
-    let run_high = |st: &mut MfState,
-                    u: &[f64],
-                    eval_high: &mut dyn FnMut(&[f64]) -> Result<(Vec<f64>, Vec<f64>), String>| {
-        let id = st.next_id;
-        st.next_id += 1;
-        let u_snap = codec.snap_unit(u);
-        let phys = codec.decode(&u_snap);
-        st.n_hf_evals += 1;
-        st.spent += cost_high;
-        st.tried_high_u.push(u_snap.clone());
-        let cand = match eval_high(&phys) {
-            Ok((objs, cons)) => {
-                if objs.len() != setup.objectives.len()
-                    || cons.len() != setup.constraints.len()
-                    || objs.iter().any(|v| !v.is_finite())
-                    || cons.iter().any(|v| !v.is_finite())
-                {
-                    Candidate {
-                        id,
-                        params: phys,
-                        objectives: vec![f64::NAN; setup.objectives.len()],
-                        constraints: vec![f64::NAN; setup.constraints.len()],
-                        feasible: false,
-                        max_violation: f64::INFINITY,
-                        status: EvalStatus::Failed(
-                            "non-finite or mismatched objective/constraint output".into(),
-                        ),
-                        verified: false,
-                        wall_time: 0.0,
-                        pred_std: Vec::new(),
-                    }
-                } else {
-                    let max_violation = cons.iter().fold(0.0f64, |m, &g| m.max(g));
-                    let feasible = cons.iter().all(|&g| g <= 0.0);
-                    st.x_high_u.push(u_snap);
-                    st.y_high_scalar.push(scalarize_min(&setup.objectives, &objs));
-                    for (m, &val) in cons.iter().enumerate() {
-                        st.c_high[m].push(val);
-                    }
-                    Candidate {
-                        id,
-                        params: phys,
-                        objectives: objs,
-                        constraints: cons,
-                        feasible,
-                        max_violation,
-                        status: EvalStatus::Ok,
-                        verified: true,
-                        wall_time: 0.0,
-                        pred_std: Vec::new(),
+    let run_high =
+        |st: &mut MfState, u: &[f64], eval_high: &mut dyn FnMut(&[f64]) -> Result<(Vec<f64>, Vec<f64>), String>| {
+            let id = st.next_id;
+            st.next_id += 1;
+            let u_snap = codec.snap_unit(u);
+            let phys = codec.decode(&u_snap);
+            st.n_hf_evals += 1;
+            st.spent += cost_high;
+            st.tried_high_u.push(u_snap.clone());
+            let cand = match eval_high(&phys) {
+                Ok((objs, cons)) => {
+                    if objs.len() != setup.objectives.len()
+                        || cons.len() != setup.constraints.len()
+                        || objs.iter().any(|v| !v.is_finite())
+                        || cons.iter().any(|v| !v.is_finite())
+                    {
+                        Candidate {
+                            id,
+                            params: phys,
+                            objectives: vec![f64::NAN; setup.objectives.len()],
+                            constraints: vec![f64::NAN; setup.constraints.len()],
+                            feasible: false,
+                            max_violation: f64::INFINITY,
+                            status: EvalStatus::Failed("non-finite or mismatched objective/constraint output".into()),
+                            verified: false,
+                            wall_time: 0.0,
+                            pred_std: Vec::new(),
+                        }
+                    } else {
+                        let max_violation = cons.iter().fold(0.0f64, |m, &g| m.max(g));
+                        let feasible = cons.iter().all(|&g| g <= 0.0);
+                        st.x_high_u.push(u_snap);
+                        st.y_high_scalar.push(scalarize_min(&setup.objectives, &objs));
+                        for (m, &val) in cons.iter().enumerate() {
+                            st.c_high[m].push(val);
+                        }
+                        Candidate {
+                            id,
+                            params: phys,
+                            objectives: objs,
+                            constraints: cons,
+                            feasible,
+                            max_violation,
+                            status: EvalStatus::Ok,
+                            verified: true,
+                            wall_time: 0.0,
+                            pred_std: Vec::new(),
+                        }
                     }
                 }
-            }
-            Err(e) => Candidate {
-                id,
-                params: phys,
-                objectives: vec![f64::NAN; setup.objectives.len()],
-                constraints: vec![f64::NAN; setup.constraints.len()],
-                feasible: false,
-                max_violation: f64::INFINITY,
-                status: EvalStatus::Failed(e),
-                verified: false,
-                wall_time: 0.0,
-                pred_std: Vec::new(),
-            },
+                Err(e) => Candidate {
+                    id,
+                    params: phys,
+                    objectives: vec![f64::NAN; setup.objectives.len()],
+                    constraints: vec![f64::NAN; setup.constraints.len()],
+                    feasible: false,
+                    max_violation: f64::INFINITY,
+                    status: EvalStatus::Failed(e),
+                    verified: false,
+                    wall_time: 0.0,
+                    pred_std: Vec::new(),
+                },
+            };
+            st.candidates.push(cand);
         };
-        st.candidates.push(cand);
-    };
 
     for u in &doe_low_u {
         if st.spent + cost_low > total_budget + 1e-12 {
@@ -4761,12 +4289,7 @@ pub fn optimize_fn_multifidelity(
                 }
                 let md2 = hf_indices
                     .iter()
-                    .map(|&j| {
-                        ui.iter()
-                            .zip(doe_low_u[j].iter())
-                            .map(|(a, b)| (a - b).powi(2))
-                            .sum::<f64>()
-                    })
+                    .map(|&j| ui.iter().zip(doe_low_u[j].iter()).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
                     .fold(f64::INFINITY, f64::min);
                 if md2 > best_d2 {
                     best_d2 = md2;
@@ -4826,32 +4349,17 @@ pub fn optimize_fn_multifidelity(
             .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
             .map(|c| scalarize_min(&setup.objectives, &c.objectives))
             .reduce(f64::min);
-        let best_y = best_feas.unwrap_or_else(|| {
-            st.y_high_scalar.iter().copied().fold(f64::INFINITY, f64::min)
-        });
+        let best_y = best_feas.unwrap_or_else(|| st.y_high_scalar.iter().copied().fold(f64::INFINITY, f64::min));
 
-        let (u_next, mut query_hf) = if setup.constraints.is_empty()
-            || con_gps.len() != setup.constraints.len()
-        {
-            ck.suggest_mf_next(
-                best_y,
-                cost_low,
-                cost_high,
-                setup.settings.seed ^ ((iter as u64 + 1) * 1_000_003),
-            )
+        let (u_next, mut query_hf) = if setup.constraints.is_empty() || con_gps.len() != setup.constraints.len() {
+            ck.suggest_mf_next(best_y, cost_low, cost_high, setup.settings.seed ^ ((iter as u64 + 1) * 1_000_003))
         } else {
             // Constrained multi-fidelity selection over Sobol pool weighted by P(feasible)
             let mut sb = SobolSeq::new(d, true, setup.settings.seed ^ ((iter as u64 + 1) * 97_991));
             let pool = sb.draw((256 * d.min(4)).clamp(256, 1024));
             let sn_l = ck.f_low.sn * target_std_slice(&st.y_low_scalar);
             let near_existing = |pt: &[f64], existing: &[Vec<f64>]| -> bool {
-                existing.iter().any(|e| {
-                    pt.iter()
-                        .zip(e.iter())
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum::<f64>()
-                        < 1e-16
-                })
+                existing.iter().any(|e| pt.iter().zip(e.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f64>() < 1e-16)
             };
             let mut best_score = f64::NEG_INFINITY;
             let mut pick = pool[0].clone();
@@ -4866,11 +4374,7 @@ pub fn optimize_fn_multifidelity(
                     .iter()
                     .map(|(_, g)| {
                         let (mc, sc) = g.predict(pt);
-                        if sc <= 1e-15 {
-                            if mc <= 0.0 { 1.0 } else { 0.0 }
-                        } else {
-                            norm_cdf(-mc / sc)
-                        }
+                        if sc <= 1e-15 { if mc <= 0.0 { 1.0 } else { 0.0 } } else { norm_cdf(-mc / sc) }
                     })
                     .product();
                 let (mh, sh) = ck.predict(pt);
@@ -4885,11 +4389,7 @@ pub fn optimize_fn_multifidelity(
                 let u_h = if dup_hf { f64::NEG_INFINITY } else { cei / cost_high };
                 let red = (ck.rho * ck.rho * sl * sl / (sh * sh).max(1e-30)).clamp(0.0, 1.0);
                 let alpha_n = 1.0 - sn_l / (sl * sl + sn_l * sn_l + 1e-30).sqrt();
-                let u_l = if dup_lf {
-                    f64::NEG_INFINITY
-                } else {
-                    (cei / cost_low) * red * alpha_n
-                };
+                let u_l = if dup_lf { f64::NEG_INFINITY } else { (cei / cost_low) * red * alpha_n };
                 let (u_c, is_h) = if u_h >= u_l { (u_h, true) } else { (u_l, false) };
                 if u_c > best_score {
                     best_score = u_c;
@@ -4898,12 +4398,7 @@ pub fn optimize_fn_multifidelity(
                 }
             }
             if !best_score.is_finite() {
-                ck.suggest_mf_next(
-                    best_y,
-                    cost_low,
-                    cost_high,
-                    setup.settings.seed ^ ((iter as u64 + 1) * 1_000_003),
-                )
+                ck.suggest_mf_next(best_y, cost_low, cost_high, setup.settings.seed ^ ((iter as u64 + 1) * 1_000_003))
             } else {
                 (pick, pick_hf)
             }
@@ -4946,27 +4441,17 @@ pub fn optimize_fn_multifidelity(
         }
         let lo = vec![0.0; d];
         let hi = vec![1.0; d];
-        let cfg = LbfgsbConfig {
-            max_iter: 40,
-            m: 8,
-            gtol: 1e-6,
-            ftol: 1e-10,
-            max_evals: 60,
-        };
+        let cfg = LbfgsbConfig { max_iter: 40, m: 8, gtol: 1e-6, ftol: 1e-10, max_evals: 60 };
         let res = minimize_box(&best_u, &lo, &hi, &cfg, &mut |u| {
             let (mu, _) = ck.predict(u);
             let (dmu, _) = ck.predict_grad(u);
             (mu, dmu)
         });
         let x_ver = codec.snap_unit(&res.x);
-        let dup = st.x_high_u.iter().any(|xh| {
-            xh.iter()
-                .zip(x_ver.iter())
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt()
-                < 1e-6
-        });
+        let dup = st
+            .x_high_u
+            .iter()
+            .any(|xh| xh.iter().zip(x_ver.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() < 1e-6);
         if !dup && x_ver.iter().all(|v| v.is_finite()) {
             run_high(&mut st, &x_ver, &mut eval_high);
         }
@@ -4975,10 +4460,7 @@ pub fn optimize_fn_multifidelity(
     let mut surrogate_diag = Vec::new();
     let rho_final = last_ck.as_ref().map_or(1.0, |ck| ck.rho);
     if let Some(ck) = last_ck {
-        let name = setup
-            .objectives
-            .first()
-            .map_or("objective", |o| o.name.as_str());
+        let name = setup.objectives.first().map_or("objective", |o| o.name.as_str());
         surrogate_diag.push(ck.loo_diagnostics(name));
     }
     for (m, gp) in &last_con_gps {

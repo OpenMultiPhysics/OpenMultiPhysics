@@ -45,7 +45,7 @@
 //! The pressure series feeds the acoustics tools: [`amplitude_spectrum`], [`oaspl_db`],
 //! [`a_weighted_level_db`] and [`write_wav`] reuse `psychoacoustics.rs` / `audio.rs`.
 
-use crate::cfd::geom::{add, dot, norm, scale, sub, V3};
+use crate::cfd::geom::{V3, add, dot, norm, scale, sub};
 use crate::cfd::viz::VolFrame;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -117,7 +117,14 @@ impl FwhData {
                     .collect()
             })
             .collect();
-        let mut d = FwhData { t0, dt, nt, p: Vec::with_capacity(np * nt), rho: Vec::with_capacity(np * nt), u: Vec::with_capacity(np * nt) };
+        let mut d = FwhData {
+            t0,
+            dt,
+            nt,
+            p: Vec::with_capacity(np * nt),
+            rho: Vec::with_capacity(np * nt),
+            u: Vec::with_capacity(np * nt),
+        };
         for row in rows {
             for (p, r, u) in row {
                 d.p.push(p);
@@ -130,7 +137,14 @@ impl FwhData {
 
     /// Data from probe series: `p[panel][k]` [Pa] and `u[panel][k]` [m/s], with `ρ' = p'/c0²`
     /// (isentropic acoustics) unless `rho` is given.
-    pub fn from_series(t0: f64, dt: f64, p: &[Vec<f64>], u: &[Vec<V3>], rho: Option<&[Vec<f64>]>, c0: f64) -> Result<FwhData, String> {
+    pub fn from_series(
+        t0: f64,
+        dt: f64,
+        p: &[Vec<f64>],
+        u: &[Vec<V3>],
+        rho: Option<&[Vec<f64>]>,
+        c0: f64,
+    ) -> Result<FwhData, String> {
         let np = p.len();
         if np == 0 || u.len() != np {
             return Err("one pressure and one velocity series per panel are needed".into());
@@ -262,7 +276,11 @@ pub fn fwh_pressure(surf: &FwhSurface, data: &FwhData, med: &FwhMedium, observer
     }
     // the observer grid extends beyond the data grid by the largest travel time
     let t_abs = t0.abs().max((t0 + nt as f64 * dt).abs());
-    let r_max = observers.iter().map(|x| surf.panels.iter().map(|p| norm(sub(*x, p.pos))).fold(0.0, f64::max)).fold(0.0, f64::max) + norm(v) * t_abs;
+    let r_max = observers
+        .iter()
+        .map(|x| surf.panels.iter().map(|p| norm(sub(*x, p.pos))).fold(0.0, f64::max))
+        .fold(0.0, f64::max)
+        + norm(v) * t_abs;
     let nt_out = nt + (r_max / c0 / dt).ceil() as usize + 3;
     let per_observer: Vec<(Vec<f64>, i64, i64)> = observers
         .par_iter()
@@ -282,7 +300,8 @@ pub fn fwh_pressure(surf: &FwhSurface, data: &FwhData, med: &FwhMedium, observer
                     let mr = dot(m, rh);
                     let one = 1.0 - mr;
                     let i = ip * nt + k;
-                    let t1 = rho0 * dun[i] / (r * one * one) + rho0 * un[i] * c0 * (mr - m2) / (r * r * one * one * one);
+                    let t1 =
+                        rho0 * dun[i] / (r * one * one) + rho0 * un[i] * c0 * (mr - m2) / (r * r * one * one * one);
                     let lr = dot(l[i], rh);
                     let lm = dot(l[i], m);
                     let ldr = dot(dl[i], rh);
@@ -296,7 +315,11 @@ pub fn fwh_pressure(surf: &FwhSurface, data: &FwhData, med: &FwhMedium, observer
                 jhi_all = jhi_all.min((xs[nt - 1] + 1e-9).floor() as i64);
                 for k in 0..nt - 1 {
                     let a = (xs[k] - 1e-9).ceil() as i64;
-                    let b = if k == nt - 2 { (xs[nt - 1] + 1e-9).floor() as i64 + 1 } else { (xs[k + 1] - 1e-9).ceil() as i64 };
+                    let b = if k == nt - 2 {
+                        (xs[nt - 1] + 1e-9).floor() as i64 + 1
+                    } else {
+                        (xs[k + 1] - 1e-9).ceil() as i64
+                    };
                     let span = xs[k + 1] - xs[k];
                     for j in a.max(0)..b.min(nt_out as i64) {
                         let w = ((j as f64 - xs[k]) / span).clamp(0.0, 1.0);
@@ -310,7 +333,9 @@ pub fn fwh_pressure(surf: &FwhSurface, data: &FwhData, med: &FwhMedium, observer
     let mut res = FwhResult { t0, dt, nt: nt_out, p: vec![], valid: vec![] };
     for (o, lo, hi) in per_observer {
         if lo > hi {
-            return Err("the record is shorter than the spread of the travel times from the surface to an observer".into());
+            return Err(
+                "the record is shorter than the spread of the travel times from the surface to an observer".into()
+            );
         }
         res.p.push(o);
         res.valid.push((lo as usize, hi as usize));
@@ -349,7 +374,17 @@ pub struct FwhStream {
 impl FwhStream {
     /// `tau`: time constant of the running means subtracted from the data (0: the data are used as given).
     pub fn new(panels: Vec<FwhPanel>, med: FwhMedium, tau: f64) -> FwhStream {
-        FwhStream { panels, med, t: vec![], un: vec![], l: vec![], tau: tau.max(0.0), mean_p: vec![], mean_un: vec![], mean_l: vec![] }
+        FwhStream {
+            panels,
+            med,
+            t: vec![],
+            un: vec![],
+            l: vec![],
+            tau: tau.max(0.0),
+            mean_p: vec![],
+            mean_un: vec![],
+            mean_l: vec![],
+        }
     }
 
     /// Number of samples stored.
@@ -414,7 +449,11 @@ impl FwhStream {
                 }
             }
             self.un.push(un_new[i] - self.mean_un[i]);
-            self.l.push([l_new[i][0] - self.mean_l[i][0], l_new[i][1] - self.mean_l[i][1], l_new[i][2] - self.mean_l[i][2]]);
+            self.l.push([
+                l_new[i][0] - self.mean_l[i][0],
+                l_new[i][1] - self.mean_l[i][1],
+                l_new[i][2] - self.mean_l[i][2],
+            ]);
         }
         self.t.push(t);
         Ok(())
@@ -512,7 +551,11 @@ pub fn sphere_panels(center: V3, r: f64, n_theta: usize, n_phi: usize) -> Vec<Fw
         for j in 0..n_phi {
             let ph = 2.0 * PI * (j as f64 + 0.5) / n_phi as f64;
             let n = [st * ph.cos(), st * ph.sin(), mu[i]];
-            out.push(FwhPanel { pos: add(center, scale(n, r)), normal: n, area: r * r * w[i] * 2.0 * PI / n_phi as f64 });
+            out.push(FwhPanel {
+                pos: add(center, scale(n, r)),
+                normal: n,
+                area: r * r * w[i] * 2.0 * PI / n_phi as f64,
+            });
         }
     }
     out
@@ -565,7 +608,13 @@ pub(crate) fn trilinear(v: &[f32], n: [usize; 3], g: [f64; 3]) -> f64 {
 /// `[box_lo, box_lo + box_size]`, uniformly spaced in time): trilinear `p'` and `u` at the panel positions
 /// `pos + v·t`, `ρ' = p'/c0²`. `frames` are `(time, volume)`; the mean `p'` is not removed (see
 /// [`FwhData::remove_mean`]).
-pub fn data_from_vol_frames(surf: &FwhSurface, frames: &[(f64, &VolFrame)], box_lo: V3, box_size: V3, c0: f64) -> Result<FwhData, String> {
+pub fn data_from_vol_frames(
+    surf: &FwhSurface,
+    frames: &[(f64, &VolFrame)],
+    box_lo: V3,
+    box_size: V3,
+    c0: f64,
+) -> Result<FwhData, String> {
     let nt = frames.len();
     if nt < 4 {
         return Err("at least 4 volume frames are needed".into());
@@ -575,7 +624,8 @@ pub fn data_from_vol_frames(surf: &FwhSurface, frames: &[(f64, &VolFrame)], box_
         return Err("the volume frames must be uniformly spaced in time".into());
     }
     let np = surf.panels.len();
-    let mut d = FwhData { t0: frames[0].0, dt, nt, p: vec![0.0; np * nt], rho: vec![0.0; np * nt], u: vec![[0.0; 3]; np * nt] };
+    let mut d =
+        FwhData { t0: frames[0].0, dt, nt, p: vec![0.0; np * nt], rho: vec![0.0; np * nt], u: vec![[0.0; 3]; np * nt] };
     for (k, (t, vf)) in frames.iter().enumerate() {
         let n = vf.n;
         let nb = n[0] * n[1] * n[2];
@@ -649,7 +699,13 @@ pub fn write_wav(path: &std::path::Path, p: &[f64], dt: f64, rate: u32) -> Resul
         s.push((1.0 - w) * (p[k] - mean) + w * (p[k + 1] - mean));
     }
     let peak = s.iter().fold(1e-30f64, |a, b| a.max(b.abs()));
-    let clip = crate::audio::Clip { rate, samples: s.iter().map(|v| (0.9 * v / peak) as f32).collect(), peak, note: "FW-H far-field pressure".into(), clipped: false };
+    let clip = crate::audio::Clip {
+        rate,
+        samples: s.iter().map(|v| (0.9 * v / peak) as f32).collect(),
+        peak,
+        note: "FW-H far-field pressure".into(),
+        clipped: false,
+    };
     crate::audio::write_wav(path, &clip)?;
     Ok(peak / 0.9)
 }
@@ -720,8 +776,18 @@ pub mod analytic {
 
     /// Field `(p', ρ', u)` of the moving monopole: `p' = −ρ0 ∂φ/∂t`, `u = ∇φ` by central differences with the
     /// steps `ht` [s] and `hx` [m].
-    #[allow(clippy::too_many_arguments)]
-    pub fn moving_monopole_field(x: V3, t: f64, s0: V3, vel: V3, q0: f64, omega: f64, rho0: f64, c0: f64, ht: f64, hx: f64) -> (f64, f64, V3) {
+    pub fn moving_monopole_field(
+        x: V3,
+        t: f64,
+        s0: V3,
+        vel: V3,
+        q0: f64,
+        omega: f64,
+        rho0: f64,
+        c0: f64,
+        ht: f64,
+        hx: f64,
+    ) -> (f64, f64, V3) {
         let phi = |xx: V3, tt: f64| moving_monopole_potential(xx, tt, s0, vel, q0, omega, c0);
         let p = -rho0 * (phi(x, t + ht) - phi(x, t - ht)) / (2.0 * ht);
         let mut u = [0.0; 3];

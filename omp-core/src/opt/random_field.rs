@@ -47,7 +47,7 @@
 //! pointwise correlation of the response with the field (where the response is sensitive to the local value).
 
 use crate::fe::{ElemShape, Mesh};
-use crate::opt::copula::{inv_cdf, norm_cdf, GaussianCopula};
+use crate::opt::copula::{GaussianCopula, inv_cdf, norm_cdf};
 use crate::opt::mc::{pearson_r, quantile_sorted};
 use crate::opt::schema::{CorrelationSpec, Distribution, UncertainVar};
 use faer::{Mat, Side};
@@ -340,11 +340,7 @@ impl KlExpansion {
     /// Covariance function `C(x, x')` of the latent Gaussian field (after the optional correlation conversion).
     pub fn covariance(&self, a: [f64; 3], b: [f64; 3]) -> f64 {
         let c = self.kernel.corr(scaled_distance(a, b, self.length));
-        if self.calib.is_empty() {
-            c
-        } else {
-            calib_lookup(&self.calib, c)
-        }
+        if self.calib.is_empty() { c } else { calib_lookup(&self.calib, c) }
     }
 
     /// Eigenfunctions at arbitrary points by the Nystrom interpolation formula; `result[k][p]` is mode `k` at `points[p]`.
@@ -382,9 +378,7 @@ impl KlExpansion {
     /// Pointwise variance of the truncated expansion `sum_k lambda_k phi_k(i)^2`.
     pub fn truncated_variance(&self) -> Vec<f64> {
         let n = self.domain.n();
-        (0..n)
-            .map(|i| self.eigenvalues.iter().zip(self.modes.iter()).map(|(l, p)| l * p[i] * p[i]).sum())
-            .collect()
+        (0..n).map(|i| self.eigenvalues.iter().zip(self.modes.iter()).map(|(l, p)| l * p[i] * p[i]).sum()).collect()
     }
 }
 
@@ -549,11 +543,12 @@ impl RandomField {
                 100.0 * spec.kl.variance_fraction
             ));
         }
-        let unit_scale: Vec<f64> = if spec.unit_variance_correction && matches!(spec.marginal, FieldMarginal::Translated(_)) {
-            kl.truncated_variance().iter().map(|v| 1.0 / v.max(1e-12).sqrt()).collect()
-        } else {
-            vec![1.0; domain.n()]
-        };
+        let unit_scale: Vec<f64> =
+            if spec.unit_variance_correction && matches!(spec.marginal, FieldMarginal::Translated(_)) {
+                kl.truncated_variance().iter().map(|v| 1.0 / v.max(1e-12).sqrt()).collect()
+            } else {
+                vec![1.0; domain.n()]
+            };
         Ok(Self { spec: spec.clone(), kl, unit_scale, warnings })
     }
 
@@ -624,7 +619,8 @@ impl RandomField {
         self.gaussian_coefficients()
             .iter()
             .map(|c| {
-                let terms: Vec<String> = c.iter().enumerate().map(|(k, ck)| format!("({:.10e})*{prefix}{}", s * ck, k + 1)).collect();
+                let terms: Vec<String> =
+                    c.iter().enumerate().map(|(k, ck)| format!("({:.10e})*{prefix}{}", s * ck, k + 1)).collect();
                 format!("{mean:.6e}*exp({} - {:.10e})", terms.join(" + "), 0.5 * s2)
             })
             .collect()

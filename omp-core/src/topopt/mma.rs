@@ -115,11 +115,7 @@ impl MmaConfig {
     /// Creates a configuration with custom element-wise box bounds `[x_min, x_max]`.
     pub fn with_bounds(x_min: Vec<f64>, x_max: Vec<f64>, m: usize) -> Result<Self, String> {
         if x_min.len() != x_max.len() {
-            return Err(format!(
-                "MmaConfig bounds length mismatch: x_min={}, x_max={}",
-                x_min.len(),
-                x_max.len()
-            ));
+            return Err(format!("MmaConfig bounds length mismatch: x_min={}, x_max={}", x_min.len(), x_max.len()));
         }
         let n = x_min.len();
         let mut cfg = Self::new(n, m);
@@ -441,12 +437,8 @@ impl MmaSolver {
             let xj = x[j].clamp(self.cfg.x_min[j], self.cfg.x_max[j]);
             let u = (self.upp[j] - xj).max(1e-12 * span);
             let l = (xj - self.low[j]).max(1e-12 * span);
-            let mut aj = self.cfg.x_min[j]
-                .max(self.low[j] + self.cfg.albefa * l)
-                .max(xj - self.cfg.move_limit * span);
-            let mut bj = self.cfg.x_max[j]
-                .min(self.upp[j] - self.cfg.albefa * u)
-                .min(xj + self.cfg.move_limit * span);
+            let mut aj = self.cfg.x_min[j].max(self.low[j] + self.cfg.albefa * l).max(xj - self.cfg.move_limit * span);
+            let mut bj = self.cfg.x_max[j].min(self.upp[j] - self.cfg.albefa * u).min(xj + self.cfg.move_limit * span);
             if bj < aj {
                 let mid = 0.5 * (aj + bj);
                 aj = mid;
@@ -479,19 +471,7 @@ impl MmaSolver {
             }
         }
 
-        SubproblemModel {
-            x_base: x.to_vec(),
-            f0_base: f0,
-            g_base: g.to_vec(),
-            alpha,
-            beta,
-            p0,
-            q0,
-            r0,
-            pi,
-            qi,
-            ri,
-        }
+        SubproblemModel { x_base: x.to_vec(), f0_base: f0, g_base: g.to_vec(), alpha, beta, p0, q0, r0, pi, qi, ri }
     }
 
     fn eval_model_at(model: &SubproblemModel, low: &[f64], upp: &[f64], x_cand: &[f64]) -> (f64, Vec<f64>) {
@@ -547,11 +527,8 @@ impl MmaSolver {
             let sp = pj.sqrt();
             let sq = qj.sqrt();
             let den = sp + sq;
-            let xhat = if den <= 1e-30 {
-                0.5 * (model.alpha[j] + model.beta[j])
-            } else {
-                (sp * low[j] + sq * upp[j]) / den
-            };
+            let xhat =
+                if den <= 1e-30 { 0.5 * (model.alpha[j] + model.beta[j]) } else { (sp * low[j] + sq * upp[j]) / den };
             if xhat <= model.alpha[j] {
                 xc[j] = model.alpha[j];
                 free[j] = false;
@@ -565,7 +542,6 @@ impl MmaSolver {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_dual_buf(
         cfg: &MmaConfig,
         fixed: &[bool],
@@ -753,11 +729,7 @@ impl MmaSolver {
                 } else {
                     hi = lam;
                 }
-                let cand = if hl[0] > 1e-18 {
-                    lam + gl[0] / hl[0]
-                } else {
-                    0.5 * (lo + hi)
-                };
+                let cand = if hl[0] > 1e-18 { lam + gl[0] / hl[0] } else { 0.5 * (lo + hi) };
                 lam = if cand > lo && cand < hi { cand } else { 0.5 * (lo + hi) };
             }
             let mut gl = [0.0];
@@ -809,11 +781,7 @@ impl MmaSolver {
             return Ok(sc.xc.clone());
         }
 
-        let lam_init = if has_a {
-            1.0_f64.min(0.5 * cfg.a0 / a_sum.max(1e-12))
-        } else {
-            1.0
-        };
+        let lam_init = if has_a { 1.0_f64.min(0.5 * cfg.a0 / a_sum.max(1e-12)) } else { 1.0 };
         if self.last_lam.len() == m
             && self.last_lam.iter().all(|v| v.is_finite())
             && self.last_lam.iter().any(|&v| v > 0.0)
@@ -864,8 +832,7 @@ impl MmaSolver {
                 let a_dot: f64 = cfg.a.iter().zip(&sc.lam).map(|(ai, li)| ai * li).sum();
                 let a_slack = (cfg.a0 - a_dot).max(1e-30);
                 for i in 0..m {
-                    sc.gb[i] = sc.grad[i] + mu / sc.lam[i]
-                        - if has_a { mu * cfg.a[i] / a_slack } else { 0.0 };
+                    sc.gb[i] = sc.grad[i] + mu / sc.lam[i] - if has_a { mu * cfg.a[i] / a_slack } else { 0.0 };
                 }
                 let res = sc.gb.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                 if res <= 1e-11 * scale_g.max(mu) {
@@ -910,8 +877,7 @@ impl MmaSolver {
                     for i in 0..m {
                         sc.cand[i] = sc.lam[i] + step * sc.dlam[i];
                     }
-                    let cand_slack =
-                        cfg.a0 - cfg.a.iter().zip(&sc.cand).map(|(ai, li)| ai * li).sum::<f64>();
+                    let cand_slack = cfg.a0 - cfg.a.iter().zip(&sc.cand).map(|(ai, li)| ai * li).sum::<f64>();
                     if sc.cand.iter().all(|&li| li > 0.0) && (!has_a || cand_slack > 0.0) {
                         let phi_c = Self::eval_dual_buf(
                             cfg,
@@ -1027,15 +993,9 @@ impl MmaSolver {
                         &mut sc.hess_c,
                         &mut sc.vij,
                     );
-                    let diff: f64 = sc
-                        .grad
-                        .iter()
-                        .zip(&sc.cand)
-                        .zip(&sc.lam)
-                        .map(|((&gi, &ci), &li)| gi * (ci - li))
-                        .sum();
-                    if phi_c >= phi + 1e-4 * diff.max(0.0) && phi_c > phi - 1e-15 * phi.abs().max(1.0)
-                    {
+                    let diff: f64 =
+                        sc.grad.iter().zip(&sc.cand).zip(&sc.lam).map(|((&gi, &ci), &li)| gi * (ci - li)).sum();
+                    if phi_c >= phi + 1e-4 * diff.max(0.0) && phi_c > phi - 1e-15 * phi.abs().max(1.0) {
                         sc.lam.copy_from_slice(&sc.cand);
                         accepted = true;
                         break;
@@ -1061,11 +1021,7 @@ impl MmaSolver {
             &mut sc.qj_v,
         );
         let a_dot: f64 = cfg.a.iter().zip(&sc.lam).map(|(ai, li)| ai * li).sum();
-        self.last_z = if has_a {
-            (mu_solved / (cfg.a0 - a_dot).max(1e-30)).max(0.0)
-        } else {
-            0.0
-        };
+        self.last_z = if has_a { (mu_solved / (cfg.a0 - a_dot).max(1e-30)).max(0.0) } else { 0.0 };
         for i in 0..m {
             self.last_y[i] = ((sc.lam[i] - cfg.c[i]).max(0.0)) / cfg.d[i];
             self.last_lam[i] = sc.lam[i];
@@ -1253,10 +1209,8 @@ impl MmaSolver {
 
     /// Finalizes a manual GCMMA outer iteration started with [`Self::propose_step`].
     pub fn accept_step(&mut self) -> Result<(), String> {
-        let (x, _, _, _, _) = self
-            .pending_x0
-            .take()
-            .ok_or_else(|| "accept_step called without pending propose_step".to_string())?;
+        let (x, _, _, _, _) =
+            self.pending_x0.take().ok_or_else(|| "accept_step called without pending propose_step".to_string())?;
         self.x_prev2 = std::mem::replace(&mut self.x_prev1, x);
         self.iter += 1;
         Ok(())
@@ -1434,11 +1388,7 @@ impl SpatialCellHash {
                 if is_planar_z { 0 } else { (c[2] / cell).floor() as i64 },
             ]
         };
-        let mut sorted: Vec<([i64; 3], usize)> = centroids
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| (cell_key(c), i))
-            .collect();
+        let mut sorted: Vec<([i64; 3], usize)> = centroids.iter().enumerate().map(|(i, &c)| (cell_key(c), i)).collect();
         let use_par = centroids.len() > 2000 && rayon::current_thread_index().is_none();
         if use_par {
             sorted.par_sort_unstable_by_key(|entry| entry.0);
@@ -1537,9 +1487,7 @@ impl ConeFilter {
 
                     hash.visit_neighbors(ci, |j| {
                         let cj = centroids[j];
-                        let d2 = (ci[0] - cj[0]).powi(2)
-                            + (ci[1] - cj[1]).powi(2)
-                            + (ci[2] - cj[2]).powi(2);
+                        let d2 = (ci[0] - cj[0]).powi(2) + (ci[1] - cj[1]).powi(2) + (ci[2] - cj[2]).powi(2);
                         if d2 < r2 {
                             let w = (r_min - d2.sqrt()) * elem_volumes[j];
                             if w > 0.0 {
@@ -1582,9 +1530,7 @@ impl ConeFilter {
 
                 hash.visit_neighbors(ci, |j| {
                     let cj = centroids[j];
-                    let d2 = (ci[0] - cj[0]).powi(2)
-                        + (ci[1] - cj[1]).powi(2)
-                        + (ci[2] - cj[2]).powi(2);
+                    let d2 = (ci[0] - cj[0]).powi(2) + (ci[1] - cj[1]).powi(2) + (ci[2] - cj[2]).powi(2);
                     if d2 < r2 {
                         let w = (r_min - d2.sqrt()) * elem_volumes[j];
                         if w > 0.0 {
@@ -1609,13 +1555,7 @@ impl ConeFilter {
             (cols, weights)
         };
 
-        Ok(Self {
-            n_elems: n,
-            r_min,
-            row_ptr,
-            cols,
-            weights,
-        })
+        Ok(Self { n_elems: n, r_min, row_ptr, cols, weights })
     }
 
     /// Builds a cone filter directly from an unstructured 2D/3D `fe::Mesh`.
@@ -1711,16 +1651,8 @@ impl fmt::Debug for HelmholtzSymbolicCache {
 
 enum HelmholtzLinearSolver {
     Cholesky(Llt<usize, f64>),
-    AmgCg {
-        csr: CsrMatrix<f64>,
-        amg: Amg<f64>,
-        opts: SolverOptions,
-    },
-    JacobiCg {
-        csr: CsrMatrix<f64>,
-        pre: Jacobi<f64>,
-        opts: SolverOptions,
-    },
+    AmgCg { csr: CsrMatrix<f64>, amg: Amg<f64>, opts: SolverOptions },
+    JacobiCg { csr: CsrMatrix<f64>, pre: Jacobi<f64>, opts: SolverOptions },
 }
 
 pub struct UnstructuredHelmholtzFilter {
@@ -1801,11 +1733,7 @@ impl UnstructuredHelmholtzFilter {
 
     /// Assembles the Helmholtz PDE filter with an explicit active-node threshold `cholesky_max_nodes`
     /// above which SA-AMG-PCG (`crate::pde::amg`) replaces `faer` sparse Cholesky.
-    pub fn new_with_cholesky_limit(
-        mesh: &Mesh,
-        r_min: f64,
-        cholesky_max_nodes: usize,
-    ) -> Result<Self, String> {
+    pub fn new_with_cholesky_limit(mesh: &Mesh, r_min: f64, cholesky_max_nodes: usize) -> Result<Self, String> {
         Self::with_cached_symbolic_and_limit(mesh, r_min, None, cholesky_max_nodes)
     }
 
@@ -1817,12 +1745,7 @@ impl UnstructuredHelmholtzFilter {
         r_min: f64,
         cached_sym: Option<&HelmholtzSymbolicCache>,
     ) -> Result<Self, String> {
-        Self::with_cached_symbolic_and_limit(
-            mesh,
-            r_min,
-            cached_sym,
-            DEFAULT_HELMHOLTZ_CHOLESKY_MAX_NODES,
-        )
+        Self::with_cached_symbolic_and_limit(mesh, r_min, cached_sym, DEFAULT_HELMHOLTZ_CHOLESKY_MAX_NODES)
     }
 
     /// Assembles the Helmholtz PDE filter with optional symbolic cache reuse and explicit
@@ -1836,8 +1759,8 @@ impl UnstructuredHelmholtzFilter {
         if !r_min.is_finite() || r_min < 0.0 {
             return Err(format!("r_min must be finite and >= 0, got {r_min}"));
         }
-        let (lin, n_active, elem_active_nodes, _) = compact_active_corner_nodes(mesh)
-            .map_err(|e| format!("UnstructuredHelmholtzFilter: {e}"))?;
+        let (lin, n_active, elem_active_nodes, _) =
+            compact_active_corner_nodes(mesh).map_err(|e| format!("UnstructuredHelmholtzFilter: {e}"))?;
         let nc = lin.n_corners();
         let ne = mesh.elems.len();
 
@@ -1910,22 +1833,12 @@ impl UnstructuredHelmholtzFilter {
                     }
                 }
             };
-            let llt = Llt::try_new_with_symbolic(
-                sym_cache.sym.as_ref().unwrap().clone(),
-                mat.as_ref(),
-                Side::Lower,
-            )
-            .map_err(|e| format!("Helmholtz numeric Cholesky failed: {e:?}"))?;
+            let llt = Llt::try_new_with_symbolic(sym_cache.sym.as_ref().unwrap().clone(), mat.as_ref(), Side::Lower)
+                .map_err(|e| format!("Helmholtz numeric Cholesky failed: {e:?}"))?;
             (sym_cache, HelmholtzLinearSolver::Cholesky(llt))
         } else {
             let csr = CsrMatrix::<f64>::from_triplets(n_active, n_active, &u_trips)?;
-            let opts = SolverOptions {
-                rtol: 1e-11,
-                atol: 1e-14,
-                max_iter: 5000,
-                restart: 50,
-                history: false,
-            };
+            let opts = SolverOptions { rtol: 1e-11, atol: 1e-14, max_iter: 5000, restart: 50, history: false };
             let solver = match Amg::new(&csr, &AmgOptions::default()) {
                 Ok(amg) => HelmholtzLinearSolver::AmgCg { csr, amg, opts },
                 Err(_) => {
@@ -1933,11 +1846,7 @@ impl UnstructuredHelmholtzFilter {
                     HelmholtzLinearSolver::JacobiCg { csr, pre, opts }
                 }
             };
-            let sym_cache = HelmholtzSymbolicCache {
-                col_ptr: Vec::new(),
-                row_idx: Vec::new(),
-                sym: None,
-            };
+            let sym_cache = HelmholtzSymbolicCache { col_ptr: Vec::new(), row_idx: Vec::new(), sym: None };
             (sym_cache, solver)
         };
 
@@ -1993,11 +1902,7 @@ impl UnstructuredHelmholtzFilter {
 
     /// Exact transpose adjoint pullback $\mathbf{T}_{e2n}^T \mathbf{A}^{-1} \mathbf{T}_{n2e}^T (\partial J / \partial \tilde{\boldsymbol{\rho}})$.
     pub fn backward(&self, df_dxtilde: &[f64]) -> Vec<f64> {
-        assert_eq!(
-            df_dxtilde.len(),
-            self.n_elems,
-            "UnstructuredHelmholtzFilter::backward length mismatch"
-        );
+        assert_eq!(df_dxtilde.len(), self.n_elems, "UnstructuredHelmholtzFilter::backward length mismatch");
         self.apply_sandwich(df_dxtilde, &self.t_n2e, &self.t_e2n)
     }
 
@@ -2013,11 +1918,7 @@ impl UnstructuredHelmholtzFilter {
         }
         let sol = match &self.solver {
             HelmholtzLinearSolver::Cholesky(llt) => {
-                llt.solve_in_place(MatMut::from_column_major_slice_mut(
-                    &mut rhs,
-                    self.n_active_nodes,
-                    1,
-                ));
+                llt.solve_in_place(MatMut::from_column_major_slice_mut(&mut rhs, self.n_active_nodes, 1));
                 rhs
             }
             HelmholtzLinearSolver::AmgCg { csr, amg, opts } => {
@@ -2107,11 +2008,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -2149,7 +2046,13 @@ fn local_2d_frame(v1: [f64; 3], v2: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
     Some((t1, t2))
 }
 
-fn tri3_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64; 64], w_loc: &mut [f64; 8]) -> Result<f64, String> {
+fn tri3_helmholtz(
+    pts: &[[f64; 3]; 8],
+    r2: f64,
+    m_coeff: f64,
+    a_loc: &mut [f64; 64],
+    w_loc: &mut [f64; 8],
+) -> Result<f64, String> {
     let e1 = sub3(pts[1], pts[0]);
     let e2 = sub3(pts[2], pts[0]);
     let (t1, t2) = local_2d_frame(e1, e2).ok_or_else(|| "degenerate Tri3 element".to_string())?;
@@ -2163,11 +2066,7 @@ fn tri3_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64; 
     }
     let signed_2a = u1 * v2 - u2 * v1;
     let inv_2a = 1.0 / signed_2a;
-    let grads = [
-        [(v1 - v2) * inv_2a, (u2 - u1) * inv_2a],
-        [v2 * inv_2a, -u2 * inv_2a],
-        [-v1 * inv_2a, u1 * inv_2a],
-    ];
+    let grads = [[(v1 - v2) * inv_2a, (u2 - u1) * inv_2a], [v2 * inv_2a, -u2 * inv_2a], [-v1 * inv_2a, u1 * inv_2a]];
     let area = 0.5 * two_a;
     for a in 0..3 {
         w_loc[a] = area / 3.0;
@@ -2180,7 +2079,13 @@ fn tri3_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64; 
     Ok(area)
 }
 
-fn quad4_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64; 64], w_loc: &mut [f64; 8]) -> Result<f64, String> {
+fn quad4_helmholtz(
+    pts: &[[f64; 3]; 8],
+    r2: f64,
+    m_coeff: f64,
+    a_loc: &mut [f64; 64],
+    w_loc: &mut [f64; 8],
+) -> Result<f64, String> {
     let d1 = sub3(pts[2], pts[0]);
     let d2 = sub3(pts[3], pts[1]);
     let e01 = sub3(pts[1], pts[0]);
@@ -2218,10 +2123,8 @@ fn quad4_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64;
             let ji = [[j[1][1] * inv_d, -j[0][1] * inv_d], [-j[1][0] * inv_d, j[0][0] * inv_d]];
             let mut grads = [[0.0_f64; 2]; 4];
             for a in 0..4 {
-                grads[a] = [
-                    ji[0][0] * dn_xi[a][0] + ji[1][0] * dn_xi[a][1],
-                    ji[0][1] * dn_xi[a][0] + ji[1][1] * dn_xi[a][1],
-                ];
+                grads[a] =
+                    [ji[0][0] * dn_xi[a][0] + ji[1][0] * dn_xi[a][1], ji[0][1] * dn_xi[a][0] + ji[1][1] * dn_xi[a][1]];
             }
             total_area += da;
             for a in 0..4 {
@@ -2236,15 +2139,17 @@ fn quad4_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64;
     Ok(total_area)
 }
 
-fn tet4_helmholtz(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64, a_loc: &mut [f64; 64], w_loc: &mut [f64; 8]) -> Result<f64, String> {
+fn tet4_helmholtz(
+    pts: &[[f64; 3]; 8],
+    r2: f64,
+    m_coeff: f64,
+    a_loc: &mut [f64; 64],
+    w_loc: &mut [f64; 8],
+) -> Result<f64, String> {
     let e1 = sub3(pts[1], pts[0]);
     let e2 = sub3(pts[2], pts[0]);
     let e3 = sub3(pts[3], pts[0]);
-    let j = [
-        [e1[0], e2[0], e3[0]],
-        [e1[1], e2[1], e3[1]],
-        [e1[2], e2[2], e3[2]],
-    ];
+    let j = [[e1[0], e2[0], e3[0]], [e1[1], e2[1], e3[1]], [e1[2], e2[2], e3[2]]];
     let (det, ji) = invert_3x3(j).ok_or_else(|| "degenerate Tet4 element".to_string())?;
     let vol = det.abs() / 6.0;
     let g1 = ji[0];
@@ -2290,11 +2195,7 @@ fn hex8_quadrature(pts: &[[f64; 3]; 8], r2: f64, m_coeff: f64) -> Result<([f64; 
                     let sy = 1.0 + c[1] * eta;
                     let sz = 1.0 + c[2] * zeta;
                     n[a] = 0.125 * sx * sy * sz;
-                    dn_xi[a] = [
-                        0.125 * c[0] * sy * sz,
-                        0.125 * c[1] * sx * sz,
-                        0.125 * c[2] * sx * sy,
-                    ];
+                    dn_xi[a] = [0.125 * c[0] * sy * sz, 0.125 * c[1] * sx * sz, 0.125 * c[2] * sx * sy];
                     for r in 0..3 {
                         for s in 0..3 {
                             j[r][s] += pts[a][r] * dn_xi[a][s];
@@ -2392,11 +2293,7 @@ impl HeavisideProjection {
     /// Chain-rule pullback $\partial J / \partial \tilde{\rho}_e = (\partial J / \partial \bar{\rho}_e)(d\bar{\rho}_e / d\tilde{\rho}_e)$.
     pub fn backward(&self, x_tilde: &[f64], df_drho_bar: &[f64]) -> Vec<f64> {
         assert_eq!(x_tilde.len(), df_drho_bar.len(), "HeavisideProjection::backward length mismatch");
-        x_tilde
-            .iter()
-            .zip(df_drho_bar)
-            .map(|(&xt, &g)| g * self.eval_scalar(xt).1)
-            .collect()
+        x_tilde.iter().zip(df_drho_bar).map(|(&xt, &g)| g * self.eval_scalar(xt).1).collect()
     }
 }
 
@@ -2413,13 +2310,7 @@ pub struct BetaSchedule {
 
 impl Default for BetaSchedule {
     fn default() -> Self {
-        Self {
-            beta_init: 1.0,
-            beta_max: 32.0,
-            factor: 2.0,
-            step_iters: 40,
-            start_iter: 0,
-        }
+        Self { beta_init: 1.0, beta_max: 32.0, factor: 2.0, step_iters: 40, start_iter: 0 }
     }
 }
 
@@ -2451,11 +2342,7 @@ pub struct RobustTriplet {
 
 impl Default for RobustTriplet {
     fn default() -> Self {
-        Self {
-            eta_eroded: 0.75,
-            eta_inter: 0.50,
-            eta_dilated: 0.25,
-        }
+        Self { eta_eroded: 0.75, eta_inter: 0.50, eta_dilated: 0.25 }
     }
 }
 
@@ -2470,11 +2357,7 @@ impl RobustTriplet {
         if eta_eroded < eta_inter || eta_inter < eta_dilated {
             return Err("RobustTriplet requires eta_eroded >= eta_inter >= eta_dilated".into());
         }
-        Ok(Self {
-            eta_eroded,
-            eta_inter,
-            eta_dilated,
-        })
+        Ok(Self { eta_eroded, eta_inter, eta_dilated })
     }
 
     pub fn projections(&self, beta: f64) -> [HeavisideProjection; 3] {
@@ -2675,21 +2558,12 @@ impl LangelaarAmFilter {
 
     /// Sets custom smoothing parameters `(p, eps, xi_0)`.
     pub fn with_params(mut self, p: f64, eps: f64, xi_0: f64) -> Result<Self, String> {
-        if !(p.is_finite()
-            && eps.is_finite()
-            && xi_0.is_finite()
-            && p > 1.0
-            && eps > 0.0
-            && xi_0 > 0.0
-            && xi_0 < 1.0)
-        {
+        if !(p.is_finite() && eps.is_finite() && xi_0.is_finite() && p > 1.0 && eps > 0.0 && xi_0 > 0.0 && xi_0 < 1.0) {
             return Err("LangelaarAmFilter requires finite p > 1, eps > 0, and 0 < xi_0 < 1".into());
         }
         let q = Self::compute_q_exp(self.grid.dim, p, xi_0);
         if !(q > 0.0 && q.is_finite()) {
-            return Err(format!(
-                "LangelaarAmFilter requires q_exp = p + ln(n_s)/ln(xi_0) > 0 (got {q})"
-            ));
+            return Err(format!("LangelaarAmFilter requires q_exp = p + ln(n_s)/ln(xi_0) > 0 (got {q})"));
         }
         self.p = p;
         self.eps = eps;
@@ -2827,15 +2701,7 @@ impl LangelaarAmFilter {
             }
         }
 
-        (
-            xi,
-            LangelaarState {
-                n_elems: n,
-                da_rho,
-                db_smax,
-                dsmax_dxi,
-            },
-        )
+        (xi, LangelaarState { n_elems: n, da_rho, db_smax, dsmax_dxi })
     }
 
     /// Reverse-mode layer-by-layer adjoint sweep reusing [`LangelaarState`] from
@@ -2988,26 +2854,13 @@ impl DrawDirectionFilter {
             for v in 0..nv {
                 match self.mode {
                     DrawMode::Extrusion => {
-                        let mean_g: f64 =
-                            (0..nl).map(|l| df_dxi[self.grid.elem_at(l, u, v)]).sum::<f64>() / nl as f64;
+                        let mean_g: f64 = (0..nl).map(|l| df_dxi[self.grid.elem_at(l, u, v)]).sum::<f64>() / nl as f64;
                         for l in 0..nl {
                             out[self.grid.elem_at(l, u, v)] = mean_g;
                         }
                     }
                     DrawMode::CastingSingle => {
-                        Self::cast_backward_sweep(
-                            &self.grid,
-                            u,
-                            v,
-                            0,
-                            nl,
-                            true,
-                            self.eps,
-                            rho,
-                            &xi,
-                            df_dxi,
-                            &mut out,
-                        );
+                        Self::cast_backward_sweep(&self.grid, u, v, 0, nl, true, self.eps, rho, &xi, df_dxi, &mut out);
                     }
                     DrawMode::CastingSplit { parting_layer } => {
                         if parting_layer > 0 {
@@ -3172,10 +3025,7 @@ impl LocalVolumeCapFilter {
             return Err("LocalVolumeCapFilter requires at least 1 element".into());
         }
         if elem_volumes.len() != n {
-            return Err(format!(
-                "centroids length {n} != elem_volumes length {}",
-                elem_volumes.len()
-            ));
+            return Err(format!("centroids length {n} != elem_volumes length {}", elem_volumes.len()));
         }
         if let Some(m) = active_mask
             && m.len() != n
@@ -3207,9 +3057,7 @@ impl LocalVolumeCapFilter {
         if !(tot_vol > 0.0) {
             return Err("LocalVolumeCapFilter domain mask has zero active elements".into());
         }
-        let agg_weights: Vec<f64> = (0..n)
-            .map(|i| if is_act(i) { elem_volumes[i] / tot_vol } else { 0.0 })
-            .collect();
+        let agg_weights: Vec<f64> = (0..n).map(|i| if is_act(i) { elem_volumes[i] / tot_vol } else { 0.0 }).collect();
 
         let hash = SpatialCellHash::new(centroids, r_max);
         let r2 = r_max * r_max;
@@ -3230,9 +3078,7 @@ impl LocalVolumeCapFilter {
                     return;
                 }
                 let cj = centroids[j];
-                let d2 = (ci[0] - cj[0]).powi(2)
-                    + (ci[1] - cj[1]).powi(2)
-                    + (ci[2] - cj[2]).powi(2);
+                let d2 = (ci[0] - cj[0]).powi(2) + (ci[1] - cj[1]).powi(2) + (ci[2] - cj[2]).powi(2);
                 if d2 <= r2 {
                     let vj = elem_volumes[j];
                     r_cols.push(j);
@@ -3289,12 +3135,7 @@ impl LocalVolumeCapFilter {
     }
 
     /// Builds directly from an unstructured 2D/3D `fe::Mesh`.
-    pub fn from_mesh(
-        mesh: &Mesh,
-        r_max: f64,
-        max_vol_frac: f64,
-        p_norm: f64,
-    ) -> Result<Self, String> {
+    pub fn from_mesh(mesh: &Mesh, r_max: f64, max_vol_frac: f64, p_norm: f64) -> Result<Self, String> {
         let (centroids, vols) = mesh_centroids_and_volumes(mesh)?;
         Self::new(&centroids, &vols, r_max, max_vol_frac, p_norm)
     }
@@ -3338,7 +3179,6 @@ impl LocalVolumeCapFilter {
     }
 
     /// Builds on a structured 3D `(nx, ny, nz)` grid with an optional active-element mask.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_grid_3d_with_mask(
         nx: usize,
         ny: usize,
@@ -3359,11 +3199,7 @@ impl LocalVolumeCapFilter {
         for ix in 0..nx {
             for iy in 0..ny {
                 for iz in 0..nz {
-                    cents.push([
-                        (ix as f64 + 0.5) * hx,
-                        (iy as f64 + 0.5) * hy,
-                        (iz as f64 + 0.5) * hz,
-                    ]);
+                    cents.push([(ix as f64 + 0.5) * hx, (iy as f64 + 0.5) * hy, (iz as f64 + 0.5) * hz]);
                 }
             }
         }
@@ -3417,11 +3253,7 @@ impl LocalVolumeCapFilter {
     /// Evaluates aggregated $P$-norm local volume fraction $v_p$ and exact gradient $\partial v_p / \partial \bar{\boldsymbol{\rho}}$.
     pub fn eval_pnorm(&self, rho_phys: &[f64]) -> Result<(f64, Vec<f64>), String> {
         if rho_phys.len() != self.n_elems {
-            return Err(format!(
-                "LocalVolumeCapFilter expected len {}, got {}",
-                self.n_elems,
-                rho_phys.len()
-            ));
+            return Err(format!("LocalVolumeCapFilter expected len {}, got {}", self.n_elems, rho_phys.len()));
         }
         let v_bar = self.local_volumes(rho_phys);
         let m = v_bar.iter().copied().fold(0.0_f64, f64::max);
@@ -3501,11 +3333,7 @@ fn point_in_tet(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3])
     let e1 = sub3(b, a);
     let e2 = sub3(c, a);
     let e3 = sub3(d, a);
-    let m = [
-        [e1[0], e2[0], e3[0]],
-        [e1[1], e2[1], e3[1]],
-        [e1[2], e2[2], e3[2]],
-    ];
+    let m = [[e1[0], e2[0], e3[0]], [e1[1], e2[1], e3[1]], [e1[2], e2[2], e3[2]]];
     let Some((_, inv)) = invert_3x3(m) else {
         return false;
     };
@@ -3573,13 +3401,7 @@ impl VoxelProjectionFilter {
 
         let mut vox_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nv];
         let mut pts = [[0.0_f64; 3]; 8];
-        const HEX_TETS: [[usize; 4]; 5] = [
-            [0, 1, 3, 4],
-            [1, 2, 3, 6],
-            [1, 4, 5, 6],
-            [3, 4, 6, 7],
-            [1, 3, 4, 6],
-        ];
+        const HEX_TETS: [[usize; 4]; 5] = [[0, 1, 3, 4], [1, 2, 3, 6], [1, 4, 5, 6], [3, 4, 6, 7], [1, 3, 4, 6]];
 
         for e in 0..ne {
             let elem = &mesh.elems[e];
@@ -3618,9 +3440,9 @@ impl VoxelProjectionFilter {
                         let g = [gx, gy, gz];
                         let inside = match lin {
                             ElemShape::Tet4 => point_in_tet(g, pts[0], pts[1], pts[2], pts[3]),
-                            ElemShape::Hex8 => HEX_TETS.iter().any(|t| {
-                                point_in_tet(g, pts[t[0]], pts[t[1]], pts[t[2]], pts[t[3]])
-                            }),
+                            ElemShape::Hex8 => {
+                                HEX_TETS.iter().any(|t| point_in_tet(g, pts[t[0]], pts[t[1]], pts[t[2]], pts[t[3]]))
+                            }
                             _ => false,
                         };
                         if inside {
@@ -3855,12 +3677,7 @@ impl VoxelProjectionFilter {
     }
 
     /// Exact reverse-mode chain rule pullback through $\mathbf{Q} \circ \mathcal{L}_{\text{AM}} \circ \mathbf{P}$.
-    pub fn backward_langelaar(
-        &self,
-        am: &LangelaarAmFilter,
-        rho_elem: &[f64],
-        df_dxi_elem: &[f64],
-    ) -> Vec<f64> {
+    pub fn backward_langelaar(&self, am: &LangelaarAmFilter, rho_elem: &[f64], df_dxi_elem: &[f64]) -> Vec<f64> {
         assert_eq!(am.n_elems(), self.n_voxels(), "LangelaarAmFilter grid size mismatch");
         let g_in = self.to_grid(rho_elem);
         let df_dg_out = self.to_mesh_adjoint(df_dxi_elem);
@@ -3878,12 +3695,7 @@ impl VoxelProjectionFilter {
     }
 
     /// Exact reverse-mode chain rule pullback through $\mathbf{Q} \circ \mathcal{D}_{\text{draw}} \circ \mathbf{P}$.
-    pub fn backward_draw(
-        &self,
-        draw: &DrawDirectionFilter,
-        rho_elem: &[f64],
-        df_dxi_elem: &[f64],
-    ) -> Vec<f64> {
+    pub fn backward_draw(&self, draw: &DrawDirectionFilter, rho_elem: &[f64], df_dxi_elem: &[f64]) -> Vec<f64> {
         assert_eq!(draw.n_elems(), self.n_voxels(), "DrawDirectionFilter grid size mismatch");
         let g_in = self.to_grid(rho_elem);
         let df_dg_out = self.to_mesh_adjoint(df_dxi_elem);
@@ -3950,11 +3762,7 @@ fn extract_exterior_boundary_raw_nodes(mesh: &Mesh, lin: ElemShape) -> Vec<usize
             }
         }
     }
-    is_bdy
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, b)| b.then_some(i))
-        .collect()
+    is_bdy.into_iter().enumerate().filter_map(|(i, b)| b.then_some(i)).collect()
 }
 
 impl VirtualPoissonVoidConstraint {
@@ -3962,8 +3770,8 @@ impl VirtualPoissonVoidConstraint {
     /// `Tri6`, `Quad4`, `Quad8`, `Tet4`, `Tet10`, `Hex8`, `Hex20`). If `drain_nodes` is `None` or
     /// empty, all exterior boundary nodes are treated as open powder-drain Dirichlet faces ($T = 0$).
     pub fn from_mesh(mesh: &Mesh, drain_nodes: Option<&[usize]>) -> Result<Self, String> {
-        let (lin, n_active, elem_active_nodes, node_map) = compact_active_corner_nodes(mesh)
-            .map_err(|e| format!("VirtualPoissonVoidConstraint: {e}"))?;
+        let (lin, n_active, elem_active_nodes, node_map) =
+            compact_active_corner_nodes(mesh).map_err(|e| format!("VirtualPoissonVoidConstraint: {e}"))?;
         let nc = lin.n_corners();
         let ne = mesh.elems.len();
 
@@ -4034,13 +3842,7 @@ impl VirtualPoissonVoidConstraint {
     }
 
     /// Builds on a structured 2D `(nx, ny)` grid (`ix * ny + iy` element ordering).
-    pub fn from_grid_2d(
-        nx: usize,
-        ny: usize,
-        hx: f64,
-        hy: f64,
-        drain_nodes: Option<&[usize]>,
-    ) -> Result<Self, String> {
+    pub fn from_grid_2d(nx: usize, ny: usize, hx: f64, hy: f64, drain_nodes: Option<&[usize]>) -> Result<Self, String> {
         if nx == 0 || ny == 0 || !(hx > 0.0 && hy > 0.0) {
             return Err("VirtualPoissonVoidConstraint::from_grid_2d requires positive grid dims and spacing".into());
         }
@@ -4114,7 +3916,14 @@ impl VirtualPoissonVoidConstraint {
         p_q: f64,
         p_norm: f64,
     ) -> Result<Self, String> {
-        if !(k_void > 0.0 && k_solid > 0.0 && k_void >= k_solid && p_k >= 1.0 && q0 >= 0.0 && p_q >= 1.0 && p_norm >= 1.0) {
+        if !(k_void > 0.0
+            && k_solid > 0.0
+            && k_void >= k_solid
+            && p_k >= 1.0
+            && q0 >= 0.0
+            && p_q >= 1.0
+            && p_norm >= 1.0)
+        {
             return Err("VirtualPoissonVoidConstraint invalid material/aggregation parameters".into());
         }
         self.k_void = k_void;
@@ -4144,11 +3953,7 @@ impl VirtualPoissonVoidConstraint {
     /// Evaluates virtual temperature field, aggregated $P$-norm peak, and exact discrete adjoint.
     pub fn eval(&self, rho_phys: &[f64], need_grad: bool) -> Result<VirtualVoidEval, String> {
         if rho_phys.len() != self.n_elems {
-            return Err(format!(
-                "VirtualPoissonVoidConstraint expected len {}, got {}",
-                self.n_elems,
-                rho_phys.len()
-            ));
+            return Err(format!("VirtualPoissonVoidConstraint expected len {}, got {}", self.n_elems, rho_phys.len()));
         }
         let n_free = self.red.n_free();
         if n_free == 0 {
@@ -4248,13 +4053,7 @@ impl VirtualPoissonVoidConstraint {
             VoidSolver::Chol(llt)
         } else {
             let csr = CsrMatrix::<f64>::from_triplets(n_free, n_free, &u_trips)?;
-            let opts = SolverOptions {
-                rtol: 1e-11,
-                atol: 1e-14,
-                max_iter: 5000,
-                restart: 50,
-                history: false,
-            };
+            let opts = SolverOptions { rtol: 1e-11, atol: 1e-14, max_iter: 5000, restart: 50, history: false };
             match Amg::new(&csr, &AmgOptions::default()) {
                 Ok(amg) => VoidSolver::AmgCg(csr, amg, opts),
                 Err(_) => {
@@ -4281,20 +4080,10 @@ impl VirtualPoissonVoidConstraint {
                 }
             }
         }
-        let t_agg = if t_max > 0.0 && sum_p > 0.0 {
-            t_max * sum_p.powf(1.0 / p)
-        } else {
-            0.0
-        };
+        let t_agg = if t_max > 0.0 && sum_p > 0.0 { t_max * sum_p.powf(1.0 / p) } else { 0.0 };
 
         if !need_grad {
-            return Ok(VirtualVoidEval {
-                t_agg,
-                t_max,
-                virtual_compliance,
-                t_nodal,
-                d_t_agg_d_rho: Vec::new(),
-            });
+            return Ok(VirtualVoidEval { t_agg, t_max, virtual_compliance, t_nodal, d_t_agg_d_rho: Vec::new() });
         }
 
         let mut d_t_agg_d_rho = vec![0.0; self.n_elems];
@@ -4304,11 +4093,7 @@ impl VirtualPoissonVoidConstraint {
                 .iter()
                 .map(|&ti| {
                     let tp = ti.max(0.0);
-                    if tp > 0.0 {
-                        inv_nf * (tp / t_max).powf(p - 1.0) * fac
-                    } else {
-                        0.0
-                    }
+                    if tp > 0.0 { inv_nf * (tp / t_max).powf(p - 1.0) * fac } else { 0.0 }
                 })
                 .collect();
             let lam_free = solver.solve(&rhs_adj);
@@ -4337,13 +4122,7 @@ impl VirtualPoissonVoidConstraint {
                 .collect();
         }
 
-        Ok(VirtualVoidEval {
-            t_agg,
-            t_max,
-            virtual_compliance,
-            t_nodal,
-            d_t_agg_d_rho,
-        })
+        Ok(VirtualVoidEval { t_agg, t_max, virtual_compliance, t_nodal, d_t_agg_d_rho })
     }
 
     /// Evaluates inequality constraint $(g = T_{\text{agg}} - T_{\text{limit}} \le 0,\, \partial g / \partial \bar{\boldsymbol{\rho}})$.
@@ -4690,12 +4469,7 @@ mod tests {
                 }
             }
         }
-        Mesh {
-            nodes,
-            elems,
-            shape: if quads { ElemShape::Quad4 } else { ElemShape::Tri3 },
-            ..Default::default()
-        }
+        Mesh { nodes, elems, shape: if quads { ElemShape::Quad4 } else { ElemShape::Tri3 }, ..Default::default() }
     }
 
     fn make_3d_mesh(hexes: bool) -> Mesh {
@@ -4741,12 +4515,7 @@ mod tests {
                 }
             }
         }
-        Mesh {
-            nodes,
-            elems,
-            shape: if hexes { ElemShape::Hex8 } else { ElemShape::Tet4 },
-            ..Default::default()
-        }
+        Mesh { nodes, elems, shape: if hexes { ElemShape::Hex8 } else { ElemShape::Tet4 }, ..Default::default() }
     }
 
     #[test]
@@ -4853,11 +4622,9 @@ mod tests {
         let xi_spike = cast_s.forward(&spike);
         assert!(xi_spike[1 * 5] > 0.99 && xi_spike[1 * 5 + 4] < 1e-6);
 
-        for (n, f_ref, seed) in [
-            (ext.n_elems(), &ext, 81u64),
-            (cast_s.n_elems(), &cast_s, 83u64),
-            (cast_sp.n_elems(), &cast_sp, 85u64),
-        ] {
+        for (n, f_ref, seed) in
+            [(ext.n_elems(), &ext, 81u64), (cast_s.n_elems(), &cast_s, 83u64), (cast_sp.n_elems(), &cast_sp, 85u64)]
+        {
             let rho = lcg_vec(seed, n, 0.0, 1.0);
             let v = lcg_vec(seed + 10, n, -1.0, 1.0);
             let w = lcg_vec(seed + 20, n, -1.0, 1.0);
@@ -4927,25 +4694,16 @@ mod tests {
         for _ in 0..40 {
             let (f0, g) = eval_mm(&x).unwrap();
             let df0 = vec![0.0, 0.0];
-            let dg = vec![
-                vec![scale, 0.0],
-                vec![0.0, 2.0 * scale],
-                vec![-scale, -scale],
-            ];
+            let dg = vec![vec![scale, 0.0], vec![0.0, 2.0 * scale], vec![-scale, -scale]];
             x = gcmma.step_gcmma(&x, f0, &df0, &g, &dg, eval_mm).unwrap();
         }
         assert!((x[0] - 2.0 / 3.0).abs() < 1e-4 && (x[1] - 1.0 / 3.0).abs() < 1e-4, "got {x:?}");
         let (_, z) = gcmma.last_slacks();
         let expected_z = scale * (2.0 / 3.0);
-        assert!(
-            (z - expected_z).abs() / expected_z < 5e-2,
-            "expected last_z ~ {expected_z:.3e}, got {z:.3e}"
-        );
+        assert!((z - expected_z).abs() / expected_z < 5e-2, "expected last_z ~ {expected_z:.3e}, got {z:.3e}");
 
         // 2) LangelaarAmFilter validation of q_exp > 0 and forward_with_state / backward_with_state
-        let bad = LangelaarAmFilter::new_3d(4, 3, 4, BuildDirection::PosZ)
-            .unwrap()
-            .with_params(2.0, 1e-4, 0.7);
+        let bad = LangelaarAmFilter::new_3d(4, 3, 4, BuildDirection::PosZ).unwrap().with_params(2.0, 1e-4, 0.7);
         assert!(bad.is_err(), "expected q_exp <= 0 to be rejected");
 
         let am = LangelaarAmFilter::new_3d(4, 3, 4, BuildDirection::PosZ).unwrap();

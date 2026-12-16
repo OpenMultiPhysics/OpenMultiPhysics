@@ -22,15 +22,18 @@
 //! Depth values record the Euclidean ray distance $r = \|\mathbf{p}_{\text{cam}}\|_2$ [m], matching
 //! Chrono::Sensor's `ChDepthCamera`.
 
-use super::contact::{ContactSensorItem, resolve_counterpart_body};
+use super::contact::{ContactSensorItem, ContactSensorParams, resolve_counterpart_body};
 use super::{
-    CAMERA, CAMERA_MODES, CONTACT, CameraDepthFrame, CameraRgbaFrame, GPS, IMU, LIDAR,
-    LidarPointCloud, RADAR, SensorRawCapture, SensorRawData,
+    CAMERA, CAMERA_MODES, CONTACT, CameraDepthFrame, CameraParams, CameraRgbaFrame, GPS, GpsParams, IMU, ImuParams,
+    LIDAR, LidarParams, LidarPointCloud, RADAR, RadarParams, SensorRawCapture, SensorRawData,
 };
-use crate::assemble::{Ctx, NodeSrc, P, Probe, Target, Visual, qmul, qrot};
+use crate::assemble::{Ctx, Probe, Target, Visual};
 use crate::chrono::{FrameRef, Sim};
 use crate::colormap::{self, Colormap};
+use crate::math::{qmul, qrot};
 use crate::model::Project;
+use crate::params::P;
+use crate::scene::NodeSrc;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -242,11 +245,7 @@ pub fn composite_fe_surface_onto_camera(
             .iter()
             .enumerate()
             .map(|(vi, p)| {
-                let dp = [
-                    p[0] as f64 - pose.pos[0],
-                    p[1] as f64 - pose.pos[1],
-                    p[2] as f64 - pose.pos[2],
-                ];
+                let dp = [p[0] as f64 - pose.pos[0], p[1] as f64 - pose.pos[1], p[2] as f64 - pose.pos[2]];
                 let pc = qrot(q_inv, dp);
                 let temp = if use_temp { surf.temps_k.unwrap()[vi] as f64 } else { f64::NAN };
                 let rgb = if use_vcol {
@@ -261,11 +260,9 @@ pub fn composite_fe_surface_onto_camera(
             .collect();
 
         for &[i0, i1, i2] in surf.tris {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                cam_verts.get(i0 as usize),
-                cam_verts.get(i1 as usize),
-                cam_verts.get(i2 as usize),
-            ) else {
+            let (Some(&a), Some(&b), Some(&c)) =
+                (cam_verts.get(i0 as usize), cam_verts.get(i1 as usize), cam_verts.get(i2 as usize))
+            else {
                 continue;
             };
             if a.z < CAMERA_Z_NEAR && b.z < CAMERA_Z_NEAR && c.z < CAMERA_Z_NEAR {
@@ -288,16 +285,8 @@ pub fn composite_fe_surface_onto_camera(
             let (clipped, n_tris) = clip_tri_near([a, b, c], CAMERA_Z_NEAR);
             for tri in clipped.into_iter().take(n_tris).flatten() {
                 let inv_z = [1.0 / tri[0].z, 1.0 / tri[1].z, 1.0 / tri[2].z];
-                let sx = [
-                    cx + fx * tri[0].x * inv_z[0],
-                    cx + fx * tri[1].x * inv_z[1],
-                    cx + fx * tri[2].x * inv_z[2],
-                ];
-                let sy = [
-                    cy - fy * tri[0].y * inv_z[0],
-                    cy - fy * tri[1].y * inv_z[1],
-                    cy - fy * tri[2].y * inv_z[2],
-                ];
+                let sx = [cx + fx * tri[0].x * inv_z[0], cx + fx * tri[1].x * inv_z[1], cx + fx * tri[2].x * inv_z[2]];
+                let sy = [cy - fy * tri[0].y * inv_z[0], cy - fy * tri[1].y * inv_z[1], cy - fy * tri[2].y * inv_z[2]];
 
                 let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
                 if area.abs() < 1e-9 || !area.is_finite() {
@@ -474,8 +463,19 @@ impl Rng {
 
 #[derive(Clone, Debug)]
 enum Kind {
-    Imu { acc: i32, gyro: i32, sig_acc: f64, sig_gyro: f64 },
-    Gps { id: i32, lat0: f64, lon0: f64, alt0: f64, sigma: f64 },
+    Imu {
+        acc: i32,
+        gyro: i32,
+        sig_acc: f64,
+        sig_gyro: f64,
+    },
+    Gps {
+        id: i32,
+        lat0: f64,
+        lon0: f64,
+        alt0: f64,
+        sigma: f64,
+    },
     Camera {
         /// Chrono::Sensor camera handle (`-1` when using the pure-Rust software renderer fallback).
         id: i32,
@@ -493,8 +493,16 @@ enum Kind {
         t_min_k: f64,
         t_max_k: f64,
     },
-    Lidar { id: i32, max_pts: usize, max_dist: f64, raw_idx: Option<usize> },
-    Radar { id: i32, max_pts: usize },
+    Lidar {
+        id: i32,
+        max_pts: usize,
+        max_dist: f64,
+        raw_idx: Option<usize>,
+    },
+    Radar {
+        id: i32,
+        max_pts: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -547,12 +555,48 @@ pub fn channel_names(kind: &str, depth: bool) -> Vec<(&'static str, &'static str
             ("angular velocity z", "rad/s"),
             ("sample time", "s"),
         ],
-        GPS => vec![("latitude", "deg"), ("longitude", "deg"), ("altitude", "m"), ("east", "m"), ("north", "m"), ("up", "m"), ("sample time", "s")],
-        CAMERA if depth => vec![("mean depth", "m"), ("nearest depth", "m"), ("farthest depth", "m"), ("valid pixel fraction", "-"), ("frames", "-")],
-        CAMERA => vec![("mean red", "-"), ("mean green", "-"), ("mean blue", "-"), ("darkest luminance", "-"), ("brightest luminance", "-"), ("frames", "-")],
-        RADAR => vec![("detections", "-"), ("mean range", "m"), ("nearest range", "m"), ("farthest range", "m"), ("mean relative speed", "m/s"), ("mean amplitude", "-"), ("scans", "-")],
+        GPS => vec![
+            ("latitude", "deg"),
+            ("longitude", "deg"),
+            ("altitude", "m"),
+            ("east", "m"),
+            ("north", "m"),
+            ("up", "m"),
+            ("sample time", "s"),
+        ],
+        CAMERA if depth => vec![
+            ("mean depth", "m"),
+            ("nearest depth", "m"),
+            ("farthest depth", "m"),
+            ("valid pixel fraction", "-"),
+            ("frames", "-"),
+        ],
+        CAMERA => vec![
+            ("mean red", "-"),
+            ("mean green", "-"),
+            ("mean blue", "-"),
+            ("darkest luminance", "-"),
+            ("brightest luminance", "-"),
+            ("frames", "-"),
+        ],
+        RADAR => vec![
+            ("detections", "-"),
+            ("mean range", "m"),
+            ("nearest range", "m"),
+            ("farthest range", "m"),
+            ("mean relative speed", "m/s"),
+            ("mean amplitude", "-"),
+            ("scans", "-"),
+        ],
         CONTACT => super::contact::CHANNELS.to_vec(),
-        _ => vec![("returns", "-"), ("mean range", "m"), ("nearest range", "m"), ("farthest range", "m"), ("mean intensity", "-"), ("scans", "-")],
+        _ => vec![
+            ("returns", "-"),
+            ("mean range", "m"),
+            ("nearest range", "m"),
+            ("farthest range", "m"),
+            ("mean intensity", "-"),
+            ("scans", "-"),
+        ],
     }
 }
 
@@ -583,7 +627,8 @@ pub(crate) fn build(
     mech_interfaces: &HashMap<(u32, String), FrameRef>,
     targets: &HashMap<(u32, String), Target>,
 ) -> Result<Option<SensorRt>, String> {
-    let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| super::is_sensor(&c.kind)).collect();
+    let comps: Vec<&crate::model::Component> =
+        project.components.iter().filter(|c| super::is_sensor(&c.kind)).collect();
     if comps.is_empty() {
         return Ok(None);
     }
@@ -639,8 +684,9 @@ pub(crate) fn build(
             _ => return Err(ctx("wire 'body' to a rigid body".into())),
         };
         if c.kind == CONTACT {
-            let counterpart = resolve_counterpart_body(cx, project, targets, &p.text("counterpart")).map_err(ctx)?;
-            let rate = p.num("rate").map_err(ctx)?.max(0.0);
+            let cp = ContactSensorParams::try_read(&p).map_err(ctx)?;
+            let counterpart = resolve_counterpart_body(cx, project, targets, &cp.counterpart).map_err(ctx)?;
+            let rate = cp.rate.max(0.0);
             let chans = channel_names(CONTACT, false);
             let base = out.len();
             out.extend(std::iter::repeat_n(0.0, chans.len()));
@@ -653,105 +699,118 @@ pub(crate) fn build(
         if matches!(c.kind.as_str(), CAMERA | LIDAR | RADAR) && avail < 2 && !cam_fe_thermal {
             return Err(ctx(super::NO_RENDER.into()));
         }
-        let rate_f64 = p.num("rate").map_err(ctx)?.max(1e-6);
-        let rate = rate_f64 as f32;
-        let off = p.vec3("offset").map_err(ctx)?;
-        let seed = p.int("seed").unwrap_or(1) as i64;
         let mut depth = false;
-        let kind = match c.kind.as_str() {
+        let (rate, seed, kind) = match c.kind.as_str() {
             IMU => {
-                let acc = cx.sim.sensor_add_imu(0, body, rate, off, IDENTITY, None, None).map_err(ctx)?;
-                let gyro = cx.sim.sensor_add_imu(1, body, rate, off, IDENTITY, None, None).map_err(ctx)?;
-                Kind::Imu { acc, gyro, sig_acc: p.num("acc_noise").map_err(ctx)?.max(0.0), sig_gyro: p.num("gyro_noise").map_err(ctx)?.max(0.0) }
+                let ip = ImuParams::try_read(&p).map_err(ctx)?;
+                let rate = ip.rate.max(1e-6) as f32;
+                let acc = cx.sim.sensor_add_imu(0, body, rate, ip.offset, IDENTITY, None, None).map_err(ctx)?;
+                let gyro = cx.sim.sensor_add_imu(1, body, rate, ip.offset, IDENTITY, None, None).map_err(ctx)?;
+                (
+                    rate,
+                    ip.seed,
+                    Kind::Imu { acc, gyro, sig_acc: ip.acc_noise.max(0.0), sig_gyro: ip.gyro_noise.max(0.0) },
+                )
             }
             GPS => {
-                let (lat0, lon0, alt0) = (p.num("lat0").map_err(ctx)?, p.num("lon0").map_err(ctx)?, p.num("alt0").map_err(ctx)?);
+                let gp = GpsParams::try_read(&p).map_err(ctx)?;
+                let rate = gp.rate.max(1e-6) as f32;
+                let (lat0, lon0, alt0) = (gp.lat0, gp.lon0, gp.alt0);
                 // Chrono::Sensor takes the reference as (longitude, latitude, altitude)
-                let id = cx.sim.sensor_add_gps(body, rate, off, IDENTITY, [lon0, lat0, alt0], None).map_err(ctx)?;
-                Kind::Gps { id, lat0, lon0, alt0, sigma: p.num("noise").map_err(ctx)?.max(0.0) }
+                let id =
+                    cx.sim.sensor_add_gps(body, rate, gp.offset, IDENTITY, [lon0, lat0, alt0], None).map_err(ctx)?;
+                (rate, gp.seed, Kind::Gps { id, lat0, lon0, alt0, sigma: gp.noise.max(0.0) })
             }
             CAMERA => {
-                depth = p.choice("mode") == CAMERA_MODES[1];
-                let q = mount_quat(p.num("yaw").map_err(ctx)?, p.num("pitch").map_err(ctx)?);
-                let fov_rad = p.num("fov").map_err(ctx)?.to_radians();
-                let w = p.int("width").map_err(ctx)?.max(1);
-                let h = p.int("height").map_err(ctx)?.max(1);
-                let t_min_k = p.num("t_min_k").unwrap_or(300.0);
-                let t_max_k = p.num("t_max_k").unwrap_or(1800.0).max(t_min_k + 1e-6);
+                let cp = CameraParams::try_read(&p).map_err(ctx)?;
+                let rate_f64 = cp.rate.max(1e-6);
+                let rate = rate_f64 as f32;
+                depth = cp.mode == CAMERA_MODES[1];
+                let q = mount_quat(cp.yaw, cp.pitch);
+                let fov_rad = cp.fov.to_radians();
+                let w = (cp.width as i32).max(1);
+                let h = (cp.height as i32).max(1);
+                let t_min_k = cp.t_min_k;
+                let t_max_k = cp.t_max_k.max(t_min_k + 1e-6);
                 let id = if avail >= 2 && has_chrono_sensor {
-                    cx.sim.sensor_add_point_light(p.vec3("light").map_err(ctx)?, [1.0; 3], 500.0).map_err(ctx)?;
-                    cx.sim.sensor_add_camera(body, rate, off, q, w, h, fov_rad as f32, depth).map_err(ctx)?
+                    cx.sim.sensor_add_point_light(cp.light, [1.0; 3], 500.0).map_err(ctx)?;
+                    cx.sim.sensor_add_camera(body, rate, cp.offset, q, w, h, fov_rad as f32, depth).map_err(ctx)?
                 } else {
                     -1
                 };
-                let raw_idx = if p.boolean("store_raw") {
+                let raw_idx = if cp.store_raw {
                     let idx = raw.len();
-                    let data = if depth {
-                        SensorRawData::CameraDepth(vec![])
-                    } else {
-                        SensorRawData::CameraRgba(vec![])
-                    };
+                    let data =
+                        if depth { SensorRawData::CameraDepth(vec![]) } else { SensorRawData::CameraRgba(vec![]) };
                     raw.push(SensorRawCapture { comp: c.name.clone(), kind: c.kind.clone(), data });
                     Some(idx)
                 } else {
                     None
                 };
-                Kind::Camera {
-                    id,
-                    body,
-                    offset: off,
-                    mount_q: q,
-                    fov_h: fov_rad,
-                    rate: rate_f64,
-                    next_t: 0.0,
-                    depth,
-                    width: w as usize,
-                    height: h as usize,
-                    raw_idx,
-                    render_fe_thermal: cam_fe_thermal,
-                    t_min_k,
-                    t_max_k,
-                }
+                (
+                    rate,
+                    1i64,
+                    Kind::Camera {
+                        id,
+                        body,
+                        offset: cp.offset,
+                        mount_q: q,
+                        fov_h: fov_rad,
+                        rate: rate_f64,
+                        next_t: 0.0,
+                        depth,
+                        width: w as usize,
+                        height: h as usize,
+                        raw_idx,
+                        render_fe_thermal: cp.render_fe_thermal,
+                        t_min_k,
+                        t_max_k,
+                    },
+                )
             }
             RADAR => {
-                let q = mount_quat(p.num("yaw").map_err(ctx)?, p.num("pitch").map_err(ctx)?);
-                let (hs, vs) = (p.int("h_samples").map_err(ctx)?, p.int("v_samples").map_err(ctx)?);
+                let rp = RadarParams::try_read(&p).map_err(ctx)?;
+                let rate = rp.rate.max(1e-6) as f32;
+                let q = mount_quat(rp.yaw, rp.pitch);
+                let (hs, vs) = (rp.h_samples as i32, rp.v_samples as i32);
                 let id = cx
                     .sim
                     .sensor_add_radar(
                         body,
                         rate,
-                        off,
+                        rp.offset,
                         q,
                         hs,
                         vs,
-                        p.num("hfov").map_err(ctx)?.to_radians() as f32,
-                        p.num("vfov").map_err(ctx)?.to_radians() as f32,
-                        p.num("max_dist").map_err(ctx)? as f32,
+                        rp.hfov.to_radians() as f32,
+                        rp.vfov.to_radians() as f32,
+                        rp.max_dist as f32,
                     )
                     .map_err(ctx)?;
-                Kind::Radar { id, max_pts: (hs.max(1) as usize) * (vs.max(1) as usize) }
+                (rate, 1i64, Kind::Radar { id, max_pts: (hs.max(1) as usize) * (vs.max(1) as usize) })
             }
             _ => {
-                let q = mount_quat(p.num("yaw").map_err(ctx)?, p.num("pitch").map_err(ctx)?);
-                let (hs, vc) = (p.int("h_samples").map_err(ctx)?, p.int("v_channels").map_err(ctx)?);
-                let max_dist = p.num("max_dist").map_err(ctx)?.max(0.0);
+                let lp = LidarParams::try_read(&p).map_err(ctx)?;
+                let rate = lp.rate.max(1e-6) as f32;
+                let q = mount_quat(lp.yaw, lp.pitch);
+                let (hs, vc) = (lp.h_samples as i32, lp.v_channels as i32);
+                let max_dist = lp.max_dist.max(0.0);
                 let id = cx
                     .sim
                     .sensor_add_lidar(
                         body,
                         rate,
-                        off,
+                        lp.offset,
                         q,
                         hs,
                         vc,
-                        p.num("hfov").map_err(ctx)?.to_radians() as f32,
-                        p.num("v_max").map_err(ctx)?.to_radians() as f32,
-                        p.num("v_min").map_err(ctx)?.to_radians() as f32,
+                        lp.hfov.to_radians() as f32,
+                        lp.v_max.to_radians() as f32,
+                        lp.v_min.to_radians() as f32,
                         max_dist as f32,
                     )
                     .map_err(ctx)?;
-                let raw_idx = if p.boolean("store_raw") {
+                let raw_idx = if lp.store_raw {
                     let idx = raw.len();
                     raw.push(SensorRawCapture {
                         comp: c.name.clone(),
@@ -762,7 +821,11 @@ pub(crate) fn build(
                 } else {
                     None
                 };
-                Kind::Lidar { id, max_pts: (hs.max(1) as usize) * (vc.max(1) as usize), max_dist, raw_idx }
+                (
+                    rate,
+                    1i64,
+                    Kind::Lidar { id, max_pts: (hs.max(1) as usize) * (vc.max(1) as usize), max_dist, raw_idx },
+                )
             }
         };
         let chans = channel_names(&c.kind, depth);
@@ -779,7 +842,15 @@ pub(crate) fn build(
             Kind::Camera { id, .. } if *id < 0 => 0.0,
             _ => rate as f64,
         };
-        items.push(Item { kind, base, stamp: [f64::NAN; 2], frames: 0, rng: Rng::new(seed, c.id), chrono_rate, chrono_launches: 0 });
+        items.push(Item {
+            kind,
+            base,
+            stamp: [f64::NAN; 2],
+            frames: 0,
+            rng: Rng::new(seed, c.id),
+            chrono_rate,
+            chrono_launches: 0,
+        });
     }
     let buf = Arc::new(Mutex::new(out.clone()));
     for (name, chans, base) in names {
@@ -789,7 +860,11 @@ pub(crate) fn build(
     }
     let total = items.len() + contacts.len();
     if has_chrono_sensor {
-        cx.log.push(format!("sensors: {total} sensor(s) ({} Chrono::Sensor level {avail}, {} contact)", items.len(), contacts.len()));
+        cx.log.push(format!(
+            "sensors: {total} sensor(s) ({} Chrono::Sensor level {avail}, {} contact)",
+            items.len(),
+            contacts.len()
+        ));
     } else {
         cx.log.push(format!("sensors: {} contact force sensor(s)", contacts.len()));
     }
@@ -884,7 +959,11 @@ impl SensorRt {
 }
 
 /// Extracts live deformed FE surface meshes (and nodal temperatures when available) from `sim`.
-fn snapshot_fe_surfaces_from(fe_meshes: &[FeMeshTrack], extra_fe_surfaces: &[OwnedFeSurface], sim: &mut Sim) -> Vec<OwnedFeSurface> {
+fn snapshot_fe_surfaces_from(
+    fe_meshes: &[FeMeshTrack],
+    extra_fe_surfaces: &[OwnedFeSurface],
+    sim: &mut Sim,
+) -> Vec<OwnedFeSurface> {
     let mut out = Vec::with_capacity(fe_meshes.len() + extra_fe_surfaces.len());
     if !fe_meshes.is_empty() {
         let need_global = fe_meshes.iter().any(|m| matches!(m.src, NodeSrc::Global));
@@ -1005,8 +1084,7 @@ impl SensorRt {
         };
 
         for it in self.items.iter_mut() {
-            if it.chrono_rate > 0.0
-                && (!any_chrono_due || t_now <= (it.chrono_launches as f64) / it.chrono_rate - 1e-6)
+            if it.chrono_rate > 0.0 && (!any_chrono_due || t_now <= (it.chrono_launches as f64) / it.chrono_rate - 1e-6)
             {
                 continue;
             }
@@ -1078,8 +1156,34 @@ impl SensorRt {
                     t_min_k,
                     t_max_k,
                 } => {
-                    let (id, body, offset, mount_q, fov_h, rate, depth, width, height, raw_idx, render_fe_thermal, t_min_k, t_max_k) = (
-                        *id, *body, *offset, *mount_q, *fov_h, *rate, *depth, *width, *height, *raw_idx, *render_fe_thermal, *t_min_k, *t_max_k,
+                    let (
+                        id,
+                        body,
+                        offset,
+                        mount_q,
+                        fov_h,
+                        rate,
+                        depth,
+                        width,
+                        height,
+                        raw_idx,
+                        render_fe_thermal,
+                        t_min_k,
+                        t_max_k,
+                    ) = (
+                        *id,
+                        *body,
+                        *offset,
+                        *mount_q,
+                        *fov_h,
+                        *rate,
+                        *depth,
+                        *width,
+                        *height,
+                        *raw_idx,
+                        *render_fe_thermal,
+                        *t_min_k,
+                        *t_max_k,
                     );
                     let camera_world_pose = |sim: &mut Sim| -> CameraPose {
                         let st = sim.body_get(body);
@@ -1251,7 +1355,8 @@ impl SensorRt {
                             it.chrono_launches += 1;
                             any_changed = true;
                             let (mut n, mut sum, mut lo, mut hi, mut isum) = (0usize, 0.0, f64::INFINITY, 0.0f64, 0.0);
-                            let mut valid_pts: Vec<[f32; 4]> = if raw_idx.is_some() { Vec::with_capacity(pts.len()) } else { Vec::new() };
+                            let mut valid_pts: Vec<[f32; 4]> =
+                                if raw_idx.is_some() { Vec::with_capacity(pts.len()) } else { Vec::new() };
                             let r_cap = if max_dist > 0.0 { max_dist * 1.01 } else { 1.0e6 };
                             for q in &pts {
                                 let d = ((q[0] as f64).powi(2) + (q[1] as f64).powi(2) + (q[2] as f64).powi(2)).sqrt();
@@ -1299,7 +1404,8 @@ impl SensorRt {
                         it.frames += 1;
                         it.chrono_launches += 1;
                         any_changed = true;
-                        let (mut n, mut sum, mut lo, mut hi, mut vsum, mut asum) = (0usize, 0.0, f64::INFINITY, 0.0f64, 0.0, 0.0);
+                        let (mut n, mut sum, mut lo, mut hi, mut vsum, mut asum) =
+                            (0usize, 0.0, f64::INFINITY, 0.0f64, 0.0, 0.0);
                         for h in &hits {
                             let d = ((h[0] as f64).powi(2) + (h[1] as f64).powi(2) + (h[2] as f64).powi(2)).sqrt();
                             if d.is_finite() && d > 1e-3 {
@@ -1337,19 +1443,13 @@ impl SensorRt {
             if !self.batch_idx.is_empty() {
                 any_changed = true;
                 self.batch_out.resize(self.batch_idx.len(), [0.0; 9]);
-                sim.contact_wrenches_batch(
-                    &self.batch_bodies,
-                    &self.batch_counterparts,
-                    &mut self.batch_out,
-                )?;
+                sim.contact_wrenches_batch(&self.batch_bodies, &self.batch_counterparts, &mut self.batch_out)?;
                 for (k, &idx) in self.batch_idx.iter().enumerate() {
                     self.contacts[idx].update_from_wrench(self.batch_out[k], t_now, &mut self.out);
                 }
             }
         }
-        if any_changed
-            && let Ok(mut b) = self.buf.lock()
-        {
+        if any_changed && let Ok(mut b) = self.buf.lock() {
             b.clone_from(&self.out);
         }
         Ok(())
@@ -1371,22 +1471,12 @@ mod tests {
         let fov = 60.0_f64.to_radians();
 
         // Farther hot quad at x = 2.0 m (T = 1800 K) covering full FOV
-        let hot_verts = [
-            [2.0f32, -2.0, -2.0],
-            [2.0, 2.0, -2.0],
-            [2.0, 2.0, 2.0],
-            [2.0, -2.0, 2.0],
-        ];
+        let hot_verts = [[2.0f32, -2.0, -2.0], [2.0, 2.0, -2.0], [2.0, 2.0, 2.0], [2.0, -2.0, 2.0]];
         let hot_tris = [[0, 1, 2], [0, 2, 3]];
         let hot_temps = [1800.0f32; 4];
 
         // Closer cool quad at x = 1.0 m (T = 300 K) covering center of image
-        let cool_verts = [
-            [1.0f32, -0.2, -0.2],
-            [1.0, 0.2, -0.2],
-            [1.0, 0.2, 0.2],
-            [1.0, -0.2, 0.2],
-        ];
+        let cool_verts = [[1.0f32, -0.2, -0.2], [1.0, 0.2, -0.2], [1.0, 0.2, 0.2], [1.0, -0.2, 0.2]];
         let cool_tris = [[0, 1, 2], [0, 2, 3]];
         let cool_temps = [300.0f32; 4];
 
@@ -1413,14 +1503,7 @@ mod tests {
             },
         ];
 
-        let stats = composite_fe_surface_onto_camera(
-            Some(&mut rgba),
-            Some(&mut depth),
-            pose,
-            fov,
-            100.0,
-            &surfaces,
-        );
+        let stats = composite_fe_surface_onto_camera(Some(&mut rgba), Some(&mut depth), pose, fov, 100.0, &surfaces);
 
         assert!(stats.fe_pixels_drawn > (w * h) as usize);
         assert!((stats.valid_fraction - 1.0).abs() < 1e-6);

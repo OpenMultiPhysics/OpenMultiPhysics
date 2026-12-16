@@ -2,16 +2,16 @@
 
 [OpenMultiPhysics](../../../README.md) · [Engine & Modeling Reference](../../README.md) · [Bibliography](../../../BIBLIOGRAPHY.md)
 
-Components of kind `hyd_*` (library category *Hydraulics*, `omp/src/hyd/`) model liquid cooling loops, automotive/EV thermal management circuits, hydraulic actuation networks, water-hammer pipelines, and high-pressure diesel/fuel injection systems. Liquid interfaces (blue) connect into a graph of **nodes** (groups of wired liquid interfaces) and **branches** (pipes, valves, pumps, orifices, cold plates, heat exchangers, poppets, plungers). Every independent hydraulic line needs at least one pressure reference (*Tank / Accumulator* or *Ambient / Source* in pressure mode), which also selects the working liquid. Hydraulic networks run in the **Transient** and **Static** studies and co-simulate with the lumped thermal network, Chrono shafts/bodies, electrical piezo stacks, and gas-network engine cylinders.
+Components of kind `hyd_*` (library category *Hydraulics*, `omp-core/src/hyd/`) model liquid cooling loops, automotive/EV thermal management circuits, hydraulic actuation networks, water-hammer pipelines, and high-pressure diesel/fuel injection systems. Liquid interfaces (blue) connect into a graph of **nodes** (groups of wired liquid interfaces) and **branches** (pipes, valves, pumps, orifices, cold plates, heat exchangers, poppets, plungers). Every independent hydraulic line needs at least one pressure reference (*Tank / Accumulator* or *Ambient / Source* in pressure mode), which also selects the working liquid. Hydraulic networks run in the **Transient** and **Static** studies and co-simulate with the lumped thermal network, Chrono shafts/bodies, electrical piezo stacks, and gas-network engine cylinders.
 
 ---
 
-## 1. Working liquids (`omp/src/hyd/fluid.rs`)
+## 1. Working liquids (`omp-core/src/hyd/fluid.rs`)
 
 Eight temperature- and pressure-dependent liquids are built in behind the `LiquidModel` trait (SI units, valid roughly $0\text{--}120\ ^\circ\text{C}$):
 
 * **Water:** Kell (1975) density, IAPWS-based $c_p$ polynomial, Vogel viscosity, Antoine vapor pressure.
-* **Glycol coolants & dielectric oil:** `Ethylene glycol 30 %`, `Ethylene glycol 50 %`, `Propylene glycol 30 %`, `Propylene glycol 50 %`, and `Dielectric oil` (PMS1 silicone immersion/e-motor coolant), using Melinder (2010) polynomial correlations (`omp/src/fluids/incomp.rs`) with Raoult's-law vapor pressure.
+* **Glycol coolants & dielectric oil:** `Ethylene glycol 30 %`, `Ethylene glycol 50 %`, `Propylene glycol 30 %`, `Propylene glycol 50 %`, and `Dielectric oil` (PMS1 silicone immersion/e-motor coolant), using Melinder (2010) polynomial correlations (`omp-core/src/fluids/incomp.rs`) with Raoult's-law vapor pressure.
 * **Hydraulic & fuel oils:** `Hydraulic oil ISO VG 46` and `Diesel fuel (ISO 4113 test oil)` ($826\text{ kg/m}^3$ at $20\ ^\circ\text{C}$, $2.55\text{ mm}^2/\text{s}$ at $40\ ^\circ\text{C}$, $B_0 \approx 1.5\text{ GPa}$).
 
 Slight liquid compressibility uses the Tait tangent bulk modulus $B(p, T) = B_0(T) + k(p - p_{\text{atm}})$ and $\rho(T, p) = \rho(T)[1 + k(p - p_{\text{atm}})/B_0]^{1/k}$.

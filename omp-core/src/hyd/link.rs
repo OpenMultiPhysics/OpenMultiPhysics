@@ -25,15 +25,22 @@
 //!   enters the cylinder in the next gas step (one-step stagger, mass conserved between the two networks).
 
 use super::bubble::Bubble;
-use super::defs::{self, AIR_MODELS, CAM_PROFILES, HEAT_MODES, INJ_DRIVES, MAX_SUB, PIPE_MODES, PLUNGER_DRIVES, PUMP_CURVES, PUMP_DRIVES, UNSTEADY, USER_HTC, WALL_MODELS};
-use super::fluid::{self, henry_bulk, mixture_bulk, wave_speed, Fluid, P_ATM};
-use super::friction::{self, Corr, ErrSlot, UserFriction, UserHtc, USER_FRICTION};
+use super::defs::{
+    self, AIR_MODELS, CAM_PROFILES, HEAT_MODES, HydAmbientParams, HydColdPlateParams, HydCylinderParams, HydHxParams,
+    HydInjectorParams, HydJunctionParams, HydOrificeParams, HydPipeParams, HydPlungerParams, HydPumpParams,
+    HydSetupParams, HydTankParams, INJ_DRIVES, MAX_SUB, PIPE_MODES, PLUNGER_DRIVES, PUMP_CURVES, PUMP_DRIVES, UNSTEADY,
+    USER_HTC, WALL_MODELS,
+};
+use super::fluid::{self, Fluid, P_ATM, henry_bulk, mixture_bulk, wave_speed};
+use super::friction::{self, Corr, ErrSlot, USER_FRICTION, UserFriction, UserHtc};
 use super::net::*;
 use super::wave::{GasParams, Moc, Unsteady};
-use super::{topology, Topo};
-use crate::assemble::{Ctx, Probe, P};
+use super::{Topo, topology};
+use crate::assemble::{Ctx, Probe};
 use crate::chrono::{FrameRef, Sim};
+use crate::math::qrot;
 use crate::model::{Component, FnSpec, Project, StudyKind};
+use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -526,9 +533,34 @@ fn unit(v: [f64; 3]) -> [f64; 3] {
 }
 
 /// Valve with the given roles and state.
-#[allow(clippy::too_many_arguments)]
-fn make_valve(kvs: f64, ch: Char, leak: f64, role: Role, master: Option<usize>, pos: f64, tau: f64, lo: f64, hi: f64) -> Valve {
-    Valve { kvs, ch, leak, role, master, pos, cmd: pos, vel: 0.0, tau, fn_hz: 0.0, zeta: 0.7, lo, hi, wax: None, kv: kvs }
+fn make_valve(
+    kvs: f64,
+    ch: Char,
+    leak: f64,
+    role: Role,
+    master: Option<usize>,
+    pos: f64,
+    tau: f64,
+    lo: f64,
+    hi: f64,
+) -> Valve {
+    Valve {
+        kvs,
+        ch,
+        leak,
+        role,
+        master,
+        pos,
+        cmd: pos,
+        vel: 0.0,
+        tau,
+        fn_hz: 0.0,
+        zeta: 0.7,
+        lo,
+        hi,
+        wax: None,
+        kv: kvs,
+    }
 }
 
 /// Points of a table attribute, sorted by the abscissa.
@@ -550,7 +582,14 @@ fn bench_law(fl: &Fluid, t: f64, q: f64, dp: f64, lam: f64) -> Law {
 }
 
 /// Builds the networks; None when the model has no liquid components.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfaces: &HashMap<(u32, String), i32>, mech_interfaces: &HashMap<(u32, String), FrameRef>, thermal: &mut Option<crate::thermal_net::Runtime>) -> Result<Option<HydRt>, String> {
+pub(crate) fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    shaft_interfaces: &HashMap<(u32, String), i32>,
+    mech_interfaces: &HashMap<(u32, String), FrameRef>,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
+) -> Result<Option<HydRt>, String> {
     if !project.components.iter().any(|c| super::is_hyd(&c.kind)) {
         return Ok(None);
     }
@@ -559,26 +598,46 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     let topo: Topo = topology(project);
 
     // ---- settings
-    let mut setup = Setup { max_step: 0.0, cavitation: false, air: 0.0, gamma: 1.2, gravity: true, air_model: 0, bunsen: 0.0, p_sat: P_ATM, n_nuc: 1e10, r_nuc: 5e-6, sigma: 0.072, tau_rel: 0.1, tau_abs: 10.0 };
+    let mut setup = Setup {
+        max_step: 0.0,
+        cavitation: false,
+        air: 0.0,
+        gamma: 1.2,
+        gravity: true,
+        air_model: 0,
+        bunsen: 0.0,
+        p_sat: P_ATM,
+        n_nuc: 1e10,
+        r_nuc: 5e-6,
+        sigma: 0.072,
+        tau_rel: 0.1,
+        tau_abs: 10.0,
+    };
     if let Some(c) = project.components.iter().find(|c| c.kind == "hyd_setup") {
         let p = P { comp: c, project, case };
         let e = ctxe(&c.name);
-        let am = p.choice("air_model");
-        let air_model: u8 = if am == AIR_MODELS[2] { 2 } else if am == AIR_MODELS[1] { 1 } else { 0 };
+        let sp = HydSetupParams::try_read(&p).map_err(&e)?;
+        let air_model: u8 = if sp.air_model == AIR_MODELS[2] {
+            2
+        } else if sp.air_model == AIR_MODELS[1] {
+            1
+        } else {
+            0
+        };
         setup = Setup {
-            max_step: p.num("max_step").map_err(&e)? * 1e-3,
-            cavitation: p.boolean("cavitation"),
-            air: p.num("air").map_err(&e)?.max(0.0),
-            gamma: p.num("gamma").map_err(&e)?.max(1.0),
-            gravity: p.boolean("gravity"),
+            max_step: sp.max_step * 1e-3,
+            cavitation: sp.cavitation,
+            air: sp.air.max(0.0),
+            gamma: sp.gamma.max(1.0),
+            gravity: sp.gravity,
             air_model,
-            bunsen: p.num("bunsen").map_err(&e)?.max(0.0),
-            p_sat: p.num("p_sat").map_err(&e)?.max(0.0) * 1e5,
-            n_nuc: p.num("n_nuc").map_err(&e)?.max(1.0),
-            r_nuc: (p.num("r_nuc").map_err(&e)? * 1e-6).max(1e-8),
-            sigma: p.num("sigma").map_err(&e)?.max(0.0),
-            tau_rel: p.num("tau_rel").map_err(&e)?.max(0.0),
-            tau_abs: p.num("tau_abs").map_err(&e)?.max(0.0),
+            bunsen: sp.bunsen.max(0.0),
+            p_sat: sp.p_sat.max(0.0) * 1e5,
+            n_nuc: sp.n_nuc.max(1.0),
+            r_nuc: (sp.r_nuc * 1e-6).max(1e-8),
+            sigma: sp.sigma.max(0.0),
+            tau_rel: sp.tau_rel.max(0.0),
+            tau_abs: sp.tau_abs.max(0.0),
         };
     }
 
@@ -612,7 +671,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let g = find(&mut parent, n);
         let p = P { comp: c, project, case };
         let e = ctxe(&c.name);
-        let (t0, p0) = if c.kind == "hyd_tank" { (p.num("T0").map_err(&e)?, p.num("p").map_err(&e)? * 1e5) } else { (p.func("T").eval(0.0), if p.choice("mode") == defs::AMBIENT_MODES[0] { p.func("p").eval(0.0) * 1e5 } else { P_ATM }) };
+        let (t0, p0) = if c.kind == "hyd_tank" {
+            (p.num("T0").map_err(&e)?, p.num("p").map_err(&e)? * 1e5)
+        } else {
+            (
+                p.func("T").eval(0.0),
+                if p.choice("mode") == defs::AMBIENT_MODES[0] { p.func("p").eval(0.0) * 1e5 } else { P_ATM },
+            )
+        };
         lines.entry(g).or_insert(Line { fluid: p.choice("fluid"), t0, p0 });
     }
     let mut fluid_names: Vec<String> = vec![];
@@ -655,46 +721,57 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         }
         let p = P { comp: c, project, case };
         let e = ctxe(&c.name);
-        let node = |i: &str| -> Result<usize, String> { topo.node(c.id, i).ok_or_else(|| e(format!("liquid interface '{i}' is missing"))) };
-        let t_of = |net: &Net, n: usize, key: &str| -> Result<f64, String> {
-            let t0 = p.num(key).map_err(&e)?;
-            Ok(if t0 > 0.0 { t0 } else { net.nodes[n].t })
+        let node = |i: &str| -> Result<usize, String> {
+            topo.node(c.id, i).ok_or_else(|| e(format!("liquid interface '{i}' is missing")))
         };
-        let add_branch = |net: &mut Net, name: String, a: usize, b: usize, law: Law, dz: f64, cells: Vec<Cell>| -> usize {
-            let fi = net.nodes[a].fluid;
-            net.branches.push(Branch::new(&name, a, b, law, dz, fi, cells));
-            net.branches.len() - 1
-        };
+        let add_branch =
+            |net: &mut Net, name: String, a: usize, b: usize, law: Law, dz: f64, cells: Vec<Cell>| -> usize {
+                let fi = net.nodes[a].fluid;
+                net.branches.push(Branch::new(&name, a, b, law, dz, fi, cells));
+                net.branches.len() - 1
+            };
         let kind = match c.kind.as_str() {
             "hyd_setup" => K::Setup,
             "hyd_pipe" => {
                 let (a, b) = (node("in")?, node("out")?);
-                let wave = p.choice("mode") == PIPE_MODES[1];
-                let len = p.num("len").map_err(&e)?;
-                let d = p.num("d").map_err(&e)? * 1e-3;
-                let rough = p.num("rough").map_err(&e)? * 1e-6;
+                let pp = HydPipeParams::try_read(&p).map_err(&e)?;
+                let wave = pp.mode == PIPE_MODES[1];
+                let len = pp.len;
+                let d = pp.d * 1e-3;
+                let rough = pp.rough * 1e-6;
                 if len <= 0.0 || d <= 0.0 {
                     return Err(e("length and diameter must be positive".into()));
                 }
-                let dz = if setup.gravity { p.num("dz").map_err(&e)? } else { 0.0 };
-                let corr = Corr::from_name(&p.choice("corr"));
-                let nsub = if wave { 1 } else { (p.int("nsub").map_err(&e)? as i64).clamp(1, MAX_SUB) as usize };
+                let dz = if setup.gravity { pp.dz } else { 0.0 };
+                let corr = Corr::from_name(&pp.corr);
+                let nsub = if wave { 1 } else { pp.nsub.clamp(1, MAX_SUB) as usize };
                 let area = PI * d * d / 4.0;
-                let t_init = t_of(&net, a, "T0")?;
+                let t_init = if pp.t0 > 0.0 { pp.t0 } else { net.nodes[a].t };
                 let cells: Vec<Cell> = (0..nsub).map(|_| Cell::new(t_init, area * len / nsub as f64)).collect();
-                let k_minor = p.num("k_minor").map_err(&e)?.max(0.0) + friction::bend_k(p.num("bend_deg").map_err(&e)?, p.num("bend_rd").map_err(&e)?, rough / d, p.num("bend_ld").map_err(&e)?, p.num("bend_re").map_err(&e)?);
-                let f_mult = p.num("f_mult").map_err(&e)?.max(0.0);
+                let k_minor =
+                    pp.k_minor.max(0.0) + friction::bend_k(pp.bend_deg, pp.bend_rd, rough / d, pp.bend_ld, pp.bend_re);
+                let f_mult = pp.f_mult.max(0.0);
                 // user-code correlations: probed here, so that a module that cannot serve the pipe stops the build
                 let err_slot = ErrSlot::default();
-                let user = (p.choice("corr") == USER_FRICTION).then(|| UserFriction::new(&p.text("friction_module"), &p.text("friction_params"), rough / d, err_slot.clone()).map_err(|m| e(format!("friction factor: {m}")))).transpose()?;
-                let htc = (p.choice("htc_model") == USER_HTC).then(|| UserHtc::new(&p.text("htc_module"), &p.text("htc_params"), d, len / d, err_slot.clone()).map_err(|m| e(format!("heat transfer coefficient: {m}")))).transpose()?;
+                let user = (pp.corr == USER_FRICTION)
+                    .then(|| {
+                        UserFriction::new(&pp.friction_module, &pp.friction_params, rough / d, err_slot.clone())
+                            .map_err(|m| e(format!("friction factor: {m}")))
+                    })
+                    .transpose()?;
+                let htc = (pp.htc_model == USER_HTC)
+                    .then(|| {
+                        UserHtc::new(&pp.htc_module, &pp.htc_params, d, len / d, err_slot.clone())
+                            .map_err(|m| e(format!("heat transfer coefficient: {m}")))
+                    })
+                    .transpose()?;
                 if user.is_some() || htc.is_some() {
                     user_errs.push((c.name.clone(), err_slot));
                 }
                 let law = Law::Pipe { len, d, rough, k_minor, corr, user: user.clone(), f_mult };
                 let br = add_branch(&mut net, c.name.clone(), a, b, law, dz, cells);
                 // wall heat exchange through the heat interface(s)
-                let per = p.choice("heat_mode") == HEAT_MODES[1] && nsub > 1;
+                let per = pp.heat_mode == HEAT_MODES[1] && nsub > 1;
                 let mut wall = false;
                 if let Some(th) = thermal.as_mut() {
                     if per {
@@ -714,19 +791,19 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     }
                 }
                 if wave {
-                    let anchored_both = p.choice("anchoring") == defs::ANCHORING[0];
-                    let nu = p.num("poisson").map_err(&e)?;
-                    let model = match p.choice("unsteady").as_str() {
+                    let anchored_both = pp.anchoring == defs::ANCHORING[0];
+                    let nu = pp.poisson;
+                    let model = match pp.unsteady.as_str() {
                         s if s == UNSTEADY[1] => Unsteady::Zielke,
                         s if s == UNSTEADY[2] => Unsteady::VardyBrown,
                         s if s == UNSTEADY[3] => Unsteady::Trikha,
                         _ => Unsteady::Off,
                     };
-                    let hose = (p.choice("wall") == WALL_MODELS[1]).then(|| -> Result<f64, String> { Ok((p.num("vol_exp").map_err(&e)? * 1e-6 / 1e5).max(0.0)) }).transpose()?;
+                    let hose = (pp.wall == WALL_MODELS[1]).then_some((pp.vol_exp * 1e-6 / 1e5).max(0.0));
                     let mut creep: Vec<(f64, f64)> = vec![];
-                    if p.boolean("visco") {
-                        for (rk, tk) in [("creep1", "tau1"), ("creep2", "tau2")] {
-                            let (r, t) = (p.num(rk).map_err(&e)?, p.num(tk).map_err(&e)? * 1e-3);
+                    if pp.visco {
+                        for (r, t_ms) in [(pp.creep1, pp.tau1), (pp.creep2, pp.tau2)] {
+                            let t = t_ms * 1e-3;
                             if r > 0.0 && t > 0.0 {
                                 creep.push((r, t));
                             }
@@ -741,11 +818,11 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         corr,
                         user,
                         dz,
-                        nseg: f64::from(p.int("nseg").map_err(&e)?.max(1)),
+                        nseg: pp.nseg.max(1) as f64,
                         unsteady: model,
-                        re_ref: p.num("re_ref").map_err(&e)?,
-                        e_wall: p.num("E_wall").map_err(&e)? * 1e9,
-                        t_wall: p.num("t_wall").map_err(&e)? * 1e-3,
+                        re_ref: pp.re_ref,
+                        e_wall: pp.e_wall * 1e9,
+                        t_wall: pp.t_wall * 1e-3,
                         c1: if anchored_both { 1.0 - nu * nu } else { 1.0 - 0.5 * nu },
                         f_mult,
                         k_minor,
@@ -753,32 +830,34 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         creep,
                     });
                 }
-                K::Pipe(PipeRt { br, moc: None, len, d, h_mult: p.num("h_mult").map_err(&e)?.max(0.0), wall, htc })
+                K::Pipe(PipeRt { br, moc: None, len, d, h_mult: pp.h_mult.max(0.0), wall, htc })
             }
             "hyd_junction" => {
                 let n = node("node")?;
-                let vol = p.num("vol").map_err(&e)? * 1e-3;
+                let jp = HydJunctionParams::try_read(&p).map_err(&e)?;
+                let vol = jp.vol * 1e-3;
                 if net.nodes[n].vol <= V_MIN * 1.0001 {
                     net.nodes[n].vol = vol.max(V_MIN);
                 } else {
                     net.nodes[n].vol += vol.max(0.0);
                 }
-                let t0 = p.num("T0").map_err(&e)?;
-                if t0 > 0.0 {
-                    net.nodes[n].t = t0;
+                if jp.t0 > 0.0 {
+                    net.nodes[n].t = jp.t0;
                 }
-                if p.boolean("rp") {
-                    rp_specs.push((comps.len(), p.num("r_nuc").map_err(&e)? * 1e-6, p.num("n_nuc").map_err(&e)?, p.num("sigma").map_err(&e)?));
+                if jp.rp {
+                    rp_specs.push((comps.len(), jp.r_nuc * 1e-6, jp.n_nuc, jp.sigma));
                 }
                 K::Junction(n, None)
             }
             "hyd_tank" => {
                 let n = node("node")?;
-                let (pr, v_tank, fill) = (p.num("p").map_err(&e)? * 1e5, p.num("v_tank").map_err(&e)? * 1e-3, p.num("fill").map_err(&e)?.clamp(0.01, 0.99));
-                if p.boolean("vented") {
+                let tp = HydTankParams::try_read(&p).map_err(&e)?;
+                let (pr, v_tank, fill) = (tp.p * 1e5, tp.v_tank * 1e-3, tp.fill.clamp(0.01, 0.99));
+                if tp.vented {
                     net.nodes[n].fixed = Some(pr);
                 } else {
-                    net.nodes[n].gas = Some(Gas { p0: pr, v0: (1.0 - fill) * v_tank, n: p.num("n_poly").map_err(&e)?.max(1.0), v_tot: v_tank });
+                    net.nodes[n].gas =
+                        Some(Gas { p0: pr, v0: (1.0 - fill) * v_tank, n: tp.n_poly.max(1.0), v_tot: v_tank });
                 }
                 net.nodes[n].p = pr;
                 net.nodes[n].vol = (fill * v_tank).max(V_MIN);
@@ -786,8 +865,9 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             "hyd_ambient" => {
                 let n = node("node")?;
-                let flow = p.choice("mode") != defs::AMBIENT_MODES[0];
-                let rt = AmbRt { node: n, flow, p: p.func("p"), q: p.func("q"), t: p.func("T") };
+                let ap = HydAmbientParams::try_read(&p).map_err(&e)?;
+                let flow = ap.mode != defs::AMBIENT_MODES[0];
+                let rt = AmbRt { node: n, flow, p: ap.p, q: ap.q, t: ap.t };
                 net.nodes[n].t_fix = Some(rt.t.eval(0.0));
                 net.nodes[n].t = rt.t.eval(0.0);
                 if !flow {
@@ -798,43 +878,70 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             "hyd_pump" => {
                 let (a, b) = (node("in")?, node("out")?);
-                let n_rated = p.num("n_rated").map_err(&e)?.max(1.0);
+                let pp = HydPumpParams::try_read(&p).map_err(&e)?;
+                let n_rated = pp.n_rated.max(1.0);
                 let fl = net.fluids[net.nodes[a].fluid].clone();
                 let rho = fl.rho(net.nodes[a].t, P_ATM);
-                let q_bep = (p.num("q_bep").map_err(&e)? / LPM).max(1e-9);
-                let no_rev = p.boolean("no_reverse");
-                let law = if p.choice("curve") == PUMP_CURVES[1] {
-                    let pts = table_pts(&p.func("table")).filter(|v| v.len() >= 2).ok_or_else(|| e("the head table needs at least two points".into()))?;
+                let q_bep = (pp.q_bep / LPM).max(1e-9);
+                let no_rev = pp.no_reverse;
+                let law = if pp.curve == PUMP_CURVES[1] {
+                    let pts = table_pts(&pp.table)
+                        .filter(|v| v.len() >= 2)
+                        .ok_or_else(|| e("the head table needs at least two points".into()))?;
                     let q: Vec<f64> = pts.iter().map(|x| x[0] / LPM).collect();
                     let h: Vec<f64> = pts.iter().map(|x| x[1]).collect();
                     let q_last = q[q.len() - 1].max(1e-9);
                     let h_max = h.iter().cloned().fold(0.0, f64::max);
                     let k_ext = h[h.len() - 1].max(0.25 * h_max) / (q_last * q_last);
-                    Law::PumpTable { q, h: h.clone(), k_ext, s: 1.0, rev: if no_rev { 10.0 * rho * G * h_max / q_bep } else { 0.0 } }
+                    Law::PumpTable {
+                        q,
+                        h: h.clone(),
+                        k_ext,
+                        s: 1.0,
+                        rev: if no_rev { 10.0 * rho * G * h_max / q_bep } else { 0.0 },
+                    }
                 } else {
-                    let h0 = p.num("h0").map_err(&e)?;
-                    let q_max = (p.num("q_max").map_err(&e)? / LPM).max(1e-9);
-                    Law::PumpQuad { h0, k: h0 / (q_max * q_max), s: 1.0, rev: if no_rev { 10.0 * rho * G * h0 / q_bep } else { 0.0 } }
+                    let h0 = pp.h0;
+                    let q_max = (pp.q_max / LPM).max(1e-9);
+                    Law::PumpQuad {
+                        h0,
+                        k: h0 / (q_max * q_max),
+                        s: 1.0,
+                        rev: if no_rev { 10.0 * rho * G * h0 / q_bep } else { 0.0 },
+                    }
                 };
-                let drive = if p.choice("drive") == PUMP_DRIVES[1] {
+                let drive = if pp.drive == PUMP_DRIVES[1] {
                     match shaft_interfaces.get(&(c.id, "shaft".to_string())) {
                         Some(&sid) if Some(sid) != gs => {
-                            let g = cx.reaction_shaft(c.id, "housing", p.vec3("housing_axis").map_err(&e)?).map_err(&e)?;
+                            let g = cx.reaction_shaft(c.id, "housing", pp.housing_axis).map_err(&e)?;
                             let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
                             Drive::Shaft(sid, item)
                         }
                         _ => return Err(e("the shaft drive needs a shaft wired to the 'shaft' interface".into())),
                     }
                 } else {
-                    Drive::Speed(p.func("speed"))
+                    Drive::Speed(pp.speed)
                 };
                 let n0 = match &drive {
                     Drive::Speed(f) => f.eval(0.0).max(0.0),
                     Drive::Shaft(..) => n_rated,
                 };
                 let t_init = net.nodes[a].t;
-                let mut br = Branch::new(&c.name, a, b, law, 0.0, net.nodes[a].fluid, vec![Cell::new(t_init, p.num("vol").map_err(&e)? * 1e-6)]);
-                br.dev = Dev::Pump(PumpDev { n_rated, n: n0, eta_peak: p.num("eta_peak").map_err(&e)?.clamp(0.05, 1.0), q_bep, eta_motor: p.num("eta_motor").map_err(&e)?.clamp(0.05, 1.0), heat_frac: p.num("heat_frac").map_err(&e)?.clamp(0.0, 1.0), head: 0.0, p_hyd: 0.0, p_shaft: 0.0, eta: 0.0, torque: 0.0 });
+                let mut br =
+                    Branch::new(&c.name, a, b, law, 0.0, net.nodes[a].fluid, vec![Cell::new(t_init, pp.vol * 1e-6)]);
+                br.dev = Dev::Pump(PumpDev {
+                    n_rated,
+                    n: n0,
+                    eta_peak: pp.eta_peak.clamp(0.05, 1.0),
+                    q_bep,
+                    eta_motor: pp.eta_motor.clamp(0.05, 1.0),
+                    heat_frac: pp.heat_frac.clamp(0.0, 1.0),
+                    head: 0.0,
+                    p_hyd: 0.0,
+                    p_shaft: 0.0,
+                    eta: 0.0,
+                    torque: 0.0,
+                });
                 net.branches.push(br);
                 K::Pump(PumpRt { br: net.branches.len() - 1, drive, energy: 0.0 })
             }
@@ -846,7 +953,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let cell = |net: &Net, a: usize| Cell::new(net.nodes[a].t, 1e-6);
                 let add = |net: &mut Net, tag: &str, a: usize, b: usize, v: Valve| -> usize {
                     let cl = cell(&*net, a);
-                    let mut br = Branch::new(&format!("{}{tag}", c.name), a, b, Law::Turb { c: 1.0, k1: 0.0 }, 0.0, net.nodes[a].fluid, vec![cl]);
+                    let mut br = Branch::new(
+                        &format!("{}{tag}", c.name),
+                        a,
+                        b,
+                        Law::Turb { c: 1.0, k1: 0.0 },
+                        0.0,
+                        net.nodes[a].fluid,
+                        vec![cl],
+                    );
                     br.dev = Dev::Valve(v);
                     net.branches.push(br);
                     net.branches.len() - 1
@@ -855,15 +970,33 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     "hyd_valve_2way" => {
                         let pos = p.func("position");
                         let x0 = pos.eval(0.0).clamp(0.0, 1.0);
-                        let br = add(&mut net, "", node("in")?, node("out")?, make_valve(kvs, ch, leak, Role::Direct, None, x0, tau, 0.0, 1.0));
+                        let br = add(
+                            &mut net,
+                            "",
+                            node("in")?,
+                            node("out")?,
+                            make_valve(kvs, ch, leak, Role::Direct, None, x0, tau, 0.0, 1.0),
+                        );
                         K::Valve2(ValveRt { brs: vec![br], pos, wax: false })
                     }
                     "hyd_valve_3way" => {
                         let pos = p.func("position");
                         let x0 = pos.eval(0.0).clamp(0.0, 1.0);
                         let com = node("common")?;
-                        let ba = add(&mut net, " common-a", com, node("a")?, make_valve(kvs, ch, leak, Role::Inverse, None, x0, tau, 0.0, 1.0));
-                        let bb = add(&mut net, " common-b", com, node("b")?, make_valve(kvs, ch, leak, Role::Direct, Some(ba), x0, tau, 0.0, 1.0));
+                        let ba = add(
+                            &mut net,
+                            " common-a",
+                            com,
+                            node("a")?,
+                            make_valve(kvs, ch, leak, Role::Inverse, None, x0, tau, 0.0, 1.0),
+                        );
+                        let bb = add(
+                            &mut net,
+                            " common-b",
+                            com,
+                            node("b")?,
+                            make_valve(kvs, ch, leak, Role::Direct, Some(ba), x0, tau, 0.0, 1.0),
+                        );
                         K::Valve3(ValveRt { brs: vec![ba, bb], pos, wax: false })
                     }
                     "hyd_valve_4way" => {
@@ -874,32 +1007,69 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         v0.fn_hz = p.num("fn_hz").map_err(&e)?.max(0.0);
                         v0.zeta = p.num("zeta").map_err(&e)?.max(0.0);
                         let b0 = add(&mut net, " P-A", np, na, v0);
-                        let b1 = add(&mut net, " B-T", nb, nt, make_valve(kvs, ch, leak, Role::Pos, Some(b0), x0, tau, -1.0, 1.0));
-                        let b2 = add(&mut net, " P-B", np, nb, make_valve(kvs, ch, leak, Role::Neg, Some(b0), x0, tau, -1.0, 1.0));
-                        let b3 = add(&mut net, " A-T", na, nt, make_valve(kvs, ch, leak, Role::Neg, Some(b0), x0, tau, -1.0, 1.0));
+                        let b1 = add(
+                            &mut net,
+                            " B-T",
+                            nb,
+                            nt,
+                            make_valve(kvs, ch, leak, Role::Pos, Some(b0), x0, tau, -1.0, 1.0),
+                        );
+                        let b2 = add(
+                            &mut net,
+                            " P-B",
+                            np,
+                            nb,
+                            make_valve(kvs, ch, leak, Role::Neg, Some(b0), x0, tau, -1.0, 1.0),
+                        );
+                        let b3 = add(
+                            &mut net,
+                            " A-T",
+                            na,
+                            nt,
+                            make_valve(kvs, ch, leak, Role::Neg, Some(b0), x0, tau, -1.0, 1.0),
+                        );
                         K::Valve4(ValveRt { brs: vec![b0, b1, b2, b3], pos, wax: false })
                     }
                     _ => {
                         let com = node("common")?;
                         let t_s = net.nodes[com].t;
-                        let (t_open, dt_full, hyst) = (p.num("T_open").map_err(&e)?, p.num("dT_full").map_err(&e)?.max(1e-6), p.num("hyst").map_err(&e)?.max(0.0));
+                        let (t_open, dt_full, hyst) = (
+                            p.num("T_open").map_err(&e)?,
+                            p.num("dT_full").map_err(&e)?.max(1e-6),
+                            p.num("hyst").map_err(&e)?.max(0.0),
+                        );
                         let x0 = ((t_s - t_open) / dt_full).clamp(0.0, 1.0);
                         let mut v = make_valve(kvs, ch, leak, Role::Direct, None, x0, 0.0, 0.0, 1.0);
-                        v.wax = Some(Wax { t_open, dt_full, hyst, tau: p.num("tau_wax").map_err(&e)?.max(0.0), ts: t_s, x: x0, sense: com });
+                        v.wax = Some(Wax {
+                            t_open,
+                            dt_full,
+                            hyst,
+                            tau: p.num("tau_wax").map_err(&e)?.max(0.0),
+                            ts: t_s,
+                            x: x0,
+                            sense: com,
+                        });
                         let br = add(&mut net, " rad", com, node("rad")?, v);
-                        let bb = add(&mut net, " byp", com, node("byp")?, make_valve(kvs, ch, leak, Role::Inverse, Some(br), x0, 0.0, 0.0, 1.0));
+                        let bb = add(
+                            &mut net,
+                            " byp",
+                            com,
+                            node("byp")?,
+                            make_valve(kvs, ch, leak, Role::Inverse, Some(br), x0, 0.0, 0.0, 1.0),
+                        );
                         K::Thermostat(ValveRt { brs: vec![br, bb], pos: FnSpec::Const { v: x0 }, wax: true })
                     }
                 }
             }
             "hyd_cold_plate" => {
                 let (a, b) = (node("in")?, node("out")?);
+                let cp = HydColdPlateParams::try_read(&p).map_err(&e)?;
                 let fl = net.fluids[net.nodes[a].fluid].clone();
-                let t_init = t_of(&net, a, "T0")?;
-                let q_rated = (p.num("q_rated").map_err(&e)? / LPM).max(1e-9);
-                let law = bench_law(&fl, t_init, q_rated, p.num("dp_rated").map_err(&e)? * 1e3, p.num("lam").map_err(&e)?);
-                let nseg = (p.int("nseg").map_err(&e)? as i64).clamp(1, 50) as usize;
-                let vol = p.num("vol").map_err(&e)? * 1e-6;
+                let t_init = if cp.t0 > 0.0 { cp.t0 } else { net.nodes[a].t };
+                let q_rated = (cp.q_rated / LPM).max(1e-9);
+                let law = bench_law(&fl, t_init, q_rated, cp.dp_rated * 1e3, cp.lam);
+                let nseg = cp.nseg.clamp(1, 50) as usize;
+                let vol = cp.vol * 1e-6;
                 let cells: Vec<Cell> = (0..nseg).map(|_| Cell::new(t_init, vol / nseg as f64)).collect();
                 let br = add_branch(&mut net, c.name.clone(), a, b, law, 0.0, cells);
                 let mut wall = false;
@@ -914,50 +1084,67 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 }
                 K::Cold(ColdRt {
                     br,
-                    geometry: p.choice("mode") == defs::COLD_PLATE_MODES[0],
-                    dh: p.num("dh").map_err(&e)? * 1e-3,
-                    area: p.num("area").map_err(&e)?,
-                    n_ch: f64::from(p.int("n_ch").map_err(&e)?.max(1)),
-                    ua: p.num("ua").map_err(&e)?.max(0.0),
-                    expn: p.num("expn").map_err(&e)?,
+                    geometry: cp.mode == defs::COLD_PLATE_MODES[0],
+                    dh: cp.dh * 1e-3,
+                    area: cp.area,
+                    n_ch: cp.n_ch.max(1) as f64,
+                    ua: cp.ua.max(0.0),
+                    expn: cp.expn,
                     m_rated: fl.rho(t_init, P_ATM) * q_rated,
                     wall,
                 })
             }
             "hyd_hx" => {
                 let (a, b) = (node("in")?, node("out")?);
-                let liquid2 = p.choice("secondary") == defs::HX_SECONDARY[0];
+                let hp = HydHxParams::try_read(&p).map_err(&e)?;
+                let liquid2 = hp.secondary == defs::HX_SECONDARY[0];
                 let fl = net.fluids[net.nodes[a].fluid].clone();
-                let t1 = t_of(&net, a, "T0")?;
-                let q1 = (p.num("q_rated").map_err(&e)? / LPM).max(1e-9);
-                let law1 = bench_law(&fl, t1, q1, p.num("dp_rated").map_err(&e)? * 1e3, p.num("lam").map_err(&e)?);
-                let br1 = add_branch(&mut net, format!("{} side 1", c.name), a, b, law1, 0.0, vec![Cell::new(t1, p.num("vol").map_err(&e)? * 1e-6)]);
+                let t1 = if hp.t0 > 0.0 { hp.t0 } else { net.nodes[a].t };
+                let q1 = (hp.q_rated / LPM).max(1e-9);
+                let law1 = bench_law(&fl, t1, q1, hp.dp_rated * 1e3, hp.lam);
+                let br1 = add_branch(
+                    &mut net,
+                    format!("{} side 1", c.name),
+                    a,
+                    b,
+                    law1,
+                    0.0,
+                    vec![Cell::new(t1, hp.vol * 1e-6)],
+                );
                 let m1_0 = fl.rho(t1, P_ATM) * q1;
-                let t_air = p.func("T_air");
-                let air_flow = p.func("air_flow");
-                let cp_air = p.num("cp_air").map_err(&e)?.max(1.0);
+                let t_air = hp.t_air;
+                let air_flow = hp.air_flow;
+                let cp_air = hp.cp_air.max(1.0);
                 let (br2, m2_0, air) = if liquid2 {
                     let (a2, b2) = (node("in2")?, node("out2")?);
                     let fl2 = net.fluids[net.nodes[a2].fluid].clone();
                     let t2 = net.nodes[a2].t;
-                    let q2 = (p.num("q_rated2").map_err(&e)? / LPM).max(1e-9);
-                    let law2 = bench_law(&fl2, t2, q2, p.num("dp_rated2").map_err(&e)? * 1e3, p.num("lam2").map_err(&e)?);
-                    let i2 = add_branch(&mut net, format!("{} side 2", c.name), a2, b2, law2, 0.0, vec![Cell::new(t2, p.num("vol2").map_err(&e)? * 1e-6)]);
+                    let q2 = (hp.q_rated2 / LPM).max(1e-9);
+                    let law2 = bench_law(&fl2, t2, q2, hp.dp_rated2 * 1e3, hp.lam2);
+                    let i2 = add_branch(
+                        &mut net,
+                        format!("{} side 2", c.name),
+                        a2,
+                        b2,
+                        law2,
+                        0.0,
+                        vec![Cell::new(t2, hp.vol2 * 1e-6)],
+                    );
                     net.branches[i2].hx = Some(HxRole::Secondary(br1));
                     (Some(i2), fl2.rho(t2, P_ATM) * q2, None)
                 } else {
                     let air = Air { t_in: t_air.eval(0.0), mdot: air_flow.eval(0.0).max(0.0), cp: cp_air };
-                    (None, p.num("air_rated").map_err(&e)?.max(1e-9), Some(air))
+                    (None, hp.air_rated.max(1e-9), Some(air))
                 };
                 net.branches[br1].hx = Some(HxRole::Primary(Hx {
                     partner: br2,
                     air,
-                    ua0: p.num("ua").map_err(&e)?.max(1e-9),
-                    share: p.num("share").map_err(&e)?.clamp(0.01, 0.99),
-                    expn: p.num("expn").map_err(&e)?,
+                    ua0: hp.ua.max(1e-9),
+                    share: hp.share.clamp(0.01, 0.99),
+                    expn: hp.expn,
                     m1_0,
                     m2_0,
-                    arr: Arr::from_name(&p.choice("arrangement")),
+                    arr: Arr::from_name(&hp.arrangement),
                     ua: 0.0,
                     ntu: 0.0,
                     eff: 0.0,
@@ -968,42 +1155,76 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             "hyd_orifice" => {
                 let (a, b) = (node("in")?, node("out")?);
-                let area = PI * (p.num("d").map_err(&e)? * 1e-3).powi(2) / 4.0;
-                let cda = p.num("cd").map_err(&e)?.clamp(0.05, 1.5) * area;
+                let op = HydOrificeParams::try_read(&p).map_err(&e)?;
+                let area = PI * (op.d * 1e-3).powi(2) / 4.0;
+                let cda = op.cd.clamp(0.05, 1.5) * area;
                 let cc = 1.0 / (2.0 * cda * cda);
                 let t_init = net.nodes[a].t;
-                K::Orifice(add_branch(&mut net, c.name.clone(), a, b, Law::Turb { c: cc, k1: turb_k1(cc) }, 0.0, vec![Cell::new(t_init, 1e-6)]))
+                K::Orifice(add_branch(
+                    &mut net,
+                    c.name.clone(),
+                    a,
+                    b,
+                    Law::Turb { c: cc, k1: turb_k1(cc) },
+                    0.0,
+                    vec![Cell::new(t_init, 1e-6)],
+                ))
             }
             "hyd_check_valve" | "hyd_relief_valve" => {
                 let (a, b) = (node("in")?, node("out")?);
                 let d_seat = p.num("d_seat").map_err(&e)? * 1e-3;
                 let a_p = PI * d_seat * d_seat / 4.0;
-                let (dp_c, x_max) = (p.num("p_crack").map_err(&e)? * 1e5, (p.num("x_max").map_err(&e)? * 1e-3).max(1e-6));
+                let (dp_c, x_max) =
+                    (p.num("p_crack").map_err(&e)? * 1e5, (p.num("x_max").map_err(&e)? * 1e-3).max(1e-6));
                 let dp_f = (p.num("p_full").map_err(&e)? * 1e5).max(dp_c * 1.05 + 1e3);
                 let k = (dp_f - dp_c) * a_p / x_max;
                 let m = (p.num("m").map_err(&e)? * 1e-3).max(1e-6);
-                let pp = Poppet { m, k, c: 2.0 * p.num("zeta").map_err(&e)?.max(0.0) * (k * m).sqrt(), x: 0.0, v: 0.0, x_max, x_pre: dp_c * a_p / k, a_p, d_seat, cd: p.num("cd").map_err(&e)?.clamp(0.05, 1.0), a_leak: (p.num("a_leak").map_err(&e)? * 1e-6).max(1e-12) };
+                let pp = Poppet {
+                    m,
+                    k,
+                    c: 2.0 * p.num("zeta").map_err(&e)?.max(0.0) * (k * m).sqrt(),
+                    x: 0.0,
+                    v: 0.0,
+                    x_max,
+                    x_pre: dp_c * a_p / k,
+                    a_p,
+                    d_seat,
+                    cd: p.num("cd").map_err(&e)?.clamp(0.05, 1.0),
+                    a_leak: (p.num("a_leak").map_err(&e)? * 1e-6).max(1e-12),
+                };
                 let t_init = net.nodes[a].t;
-                let mut br = Branch::new(&c.name, a, b, Law::Turb { c: 1.0, k1: 0.0 }, 0.0, net.nodes[a].fluid, vec![Cell::new(t_init, 1e-6)]);
+                let mut br = Branch::new(
+                    &c.name,
+                    a,
+                    b,
+                    Law::Turb { c: 1.0, k1: 0.0 },
+                    0.0,
+                    net.nodes[a].fluid,
+                    vec![Cell::new(t_init, 1e-6)],
+                );
                 br.dev = Dev::Poppet(pp);
                 net.branches.push(br);
                 K::Poppet(net.branches.len() - 1)
             }
             "hyd_cylinder" => {
                 let (na, nb) = (node("a")?, node("b")?);
-                let (bore, rod_d) = (p.num("bore").map_err(&e)? * 1e-3, p.num("rod_d").map_err(&e)? * 1e-3);
+                let cp = HydCylinderParams::try_read(&p).map_err(&e)?;
+                let (bore, rod_d) = (cp.bore * 1e-3, cp.rod_d * 1e-3);
                 if rod_d >= bore || bore <= 0.0 {
                     return Err(e("the rod diameter must be smaller than the bore".into()));
                 }
-                let stroke = (p.num("stroke").map_err(&e)? * 1e-3).max(1e-6);
+                let stroke = (cp.stroke * 1e-3).max(1e-6);
                 let (area_a, area_b) = (PI * bore * bore / 4.0, PI * (bore * bore - rod_d * rod_d) / 4.0);
-                let x_init = (p.num("x0").map_err(&e)? * 1e-3).clamp(0.0, stroke);
+                let x_init = (cp.x0 * 1e-3).clamp(0.0, stroke);
                 let rod = mech_interfaces.get(&(c.id, "rod".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
                 let body = match rod {
                     None => None,
                     Some(rb) => {
-                        let block = mech_interfaces.get(&(c.id, "housing".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
-                        let ax = unit(p.vec3("axis").map_err(&e)?);
+                        let block = mech_interfaces
+                            .get(&(c.id, "housing".to_string()))
+                            .and_then(|f| f.body_id())
+                            .filter(|b| *b >= 0);
+                        let ax = unit(cp.axis);
                         let bp = cx.sim.body_get(rb);
                         let (bpos, bq) = ([bp[0], bp[1], bp[2]], [bp[3], bp[4], bp[5], bp[6]]);
                         let (gpos, gq) = match block {
@@ -1014,14 +1235,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                             None => ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
                         };
                         let rel = [bpos[0] - gpos[0], bpos[1] - gpos[1], bpos[2] - gpos[2]];
-                        let axis_blk = crate::assemble::qrot(inv_q(gq), ax);
+                        let axis_blk = qrot(inv_q(gq), ax);
                         let fp = cx.sim.function(0, &[0.0])?;
-                        cx.sim.body_load(rb, false, [0.0; 3], crate::assemble::qrot(inv_q(bq), ax), true, fp)?;
+                        cx.sim.body_load(rb, false, [0.0; 3], qrot(inv_q(bq), ax), true, fp)?;
                         let fb = match block {
                             Some(bk) => {
                                 let f = cx.sim.function(0, &[0.0])?;
                                 // the reaction acts on the line of the bore (through the rod body, along the axis)
-                                let bore_pt = crate::assemble::qrot(inv_q(gq), rel);
+                                let bore_pt = qrot(inv_q(gq), rel);
                                 cx.sim.body_load(bk, false, bore_pt, axis_blk.map(|x| -x), true, f)?;
                                 f
                             }
@@ -1030,7 +1251,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         Some(BodyRt { rod: rb, block, axis: axis_blk, s_ref: dot(rel, ax), fp, fb })
                     }
                 };
-                let m = p.num("m_piston").map_err(&e)?.max(1e-6);
+                let m = cp.m_piston.max(1e-6);
                 K::Cyl(CylRt {
                     na,
                     nb,
@@ -1040,12 +1261,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     x: x_init,
                     v: 0.0,
                     m,
-                    c: p.num("c_visc").map_err(&e)?.max(0.0),
-                    f_coul: p.num("f_coul").map_err(&e)?.max(0.0),
-                    f_ext: p.num("f_ext").map_err(&e)?,
-                    k_load: p.num("k_load").map_err(&e)?,
+                    c: cp.c_visc.max(0.0),
+                    f_coul: cp.f_coul.max(0.0),
+                    f_ext: cp.f_ext,
+                    k_load: cp.k_load,
                     x_init,
-                    v_dead: (p.num("v_dead").map_err(&e)? * 1e-6).max(1e-9),
+                    v_dead: (cp.v_dead * 1e-6).max(1e-9),
                     body,
                     f_hyd: 0.0,
                     power: 0.0,
@@ -1053,37 +1274,68 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             "hyd_plunger" => {
                 let (a, b) = (node("in")?, node("out")?);
-                let d_p = p.num("d_p").map_err(&e)? * 1e-3;
+                let pp = HydPlungerParams::try_read(&p).map_err(&e)?;
+                let d_p = pp.d_p * 1e-3;
                 if d_p <= 0.0 {
                     return Err(e("the plunger diameter must be positive".into()));
                 }
                 let area = PI * d_p * d_p / 4.0;
-                let cam = if p.choice("profile") == CAM_PROFILES[1] {
-                    let pts = table_pts(&p.func("lift_tab")).filter(|v| v.len() >= 2).ok_or_else(|| e("the lift table needs at least two points".into()))?;
+                let cam = if pp.profile == CAM_PROFILES[1] {
+                    let pts = table_pts(&pp.lift_tab)
+                        .filter(|v| v.len() >= 2)
+                        .ok_or_else(|| e("the lift table needs at least two points".into()))?;
                     Cam::Table { th: pts.iter().map(|x| x[0]).collect(), h: pts.iter().map(|x| x[1] * 1e-3).collect() }
                 } else {
-                    Cam::Harmonic { h_max: (p.num("h_max").map_err(&e)? * 1e-3).max(0.0), lobes: f64::from(p.int("lobes").map_err(&e)?.max(1)) }
+                    Cam::Harmonic { h_max: (pp.h_max * 1e-3).max(0.0), lobes: pp.lobes.max(1) as f64 }
                 };
-                let phase = p.num("phase").map_err(&e)?.to_radians();
+                let phase = pp.phase.to_radians();
                 let fi = net.nodes[a].fluid;
-                let t_init = t_of(&net, a, "T0")?;
+                let t_init = if pp.t0 > 0.0 { pp.t0 } else { net.nodes[a].t };
                 let fl = net.fluids[fi].clone();
-                let v_dead = (p.num("v_dead").map_err(&e)? * 1e-9).max(1e-12);
+                let v_dead = (pp.v_dead * 1e-9).max(1e-12);
                 let chamber = Node::new(&format!("{}.chamber", c.name), fi, net.nodes[a].p, t_init);
                 net.nodes.push(chamber);
                 let ch = net.nodes.len() - 1;
-                let (d_out, cd_out) = (p.num("d_out").map_err(&e)? * 1e-3, p.num("cd_out").map_err(&e)?);
-                let br_port = add_branch(&mut net, format!("{} port", c.name), a, ch, orifice_law(0.0), 0.0, vec![Cell::new(t_init, 1e-9)]);
-                let br_out = add_branch(&mut net, format!("{} delivery", c.name), ch, b, orifice_law(cd_out * PI * d_out * d_out / 4.0), 0.0, vec![Cell::new(t_init, 1e-9)]);
+                let (d_out, cd_out) = (pp.d_out * 1e-3, pp.cd_out);
+                let br_port = add_branch(
+                    &mut net,
+                    format!("{} port", c.name),
+                    a,
+                    ch,
+                    orifice_law(0.0),
+                    0.0,
+                    vec![Cell::new(t_init, 1e-9)],
+                );
+                let br_out = add_branch(
+                    &mut net,
+                    format!("{} delivery", c.name),
+                    ch,
+                    b,
+                    orifice_law(cd_out * PI * d_out * d_out / 4.0),
+                    0.0,
+                    vec![Cell::new(t_init, 1e-9)],
+                );
                 // eccentric annular gap (Merritt 1967): Q = π·d·c³·Δp·(1 + 1.5·ε²)/(12·μ·L)
-                let (gap, l_gap, ecc) = (p.num("gap").map_err(&e)? * 1e-6, p.num("l_gap").map_err(&e)? * 1e-3, p.num("ecc").map_err(&e)?.clamp(0.0, 0.99));
+                let (gap, l_gap, ecc) = (pp.gap * 1e-6, pp.l_gap * 1e-3, pp.ecc.clamp(0.0, 0.99));
                 let mu = fl.mu(t_init);
-                let k_leak = if gap > 0.0 { 12.0 * mu * l_gap.max(1e-6) / (PI * d_p * gap.powi(3) * (1.0 + 1.5 * ecc * ecc)) } else { 1e20 };
-                let br_leak = add_branch(&mut net, format!("{} leakage", c.name), ch, a, Law::Bench { k1: k_leak, k2: 0.0, rho_ref: fl.rho(t_init, P_ATM), mu_ref: mu }, 0.0, vec![Cell::new(t_init, 1e-9)]);
-                let drive = if p.choice("drive") == PLUNGER_DRIVES[1] {
+                let k_leak = if gap > 0.0 {
+                    12.0 * mu * l_gap.max(1e-6) / (PI * d_p * gap.powi(3) * (1.0 + 1.5 * ecc * ecc))
+                } else {
+                    1e20
+                };
+                let br_leak = add_branch(
+                    &mut net,
+                    format!("{} leakage", c.name),
+                    ch,
+                    a,
+                    Law::Bench { k1: k_leak, k2: 0.0, rho_ref: fl.rho(t_init, P_ATM), mu_ref: mu },
+                    0.0,
+                    vec![Cell::new(t_init, 1e-9)],
+                );
+                let drive = if pp.drive == PLUNGER_DRIVES[1] {
                     match shaft_interfaces.get(&(c.id, "shaft".to_string())) {
                         Some(&sid) if Some(sid) != gs => {
-                            let g = cx.reaction_shaft(c.id, "housing", p.vec3("housing_axis").map_err(&e)?).map_err(&e)?;
+                            let g = cx.reaction_shaft(c.id, "housing", pp.housing_axis).map_err(&e)?;
                             let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
                             let a0 = cx.sim.shaft_get(sid)[0];
                             PDrive::Shaft(sid, item, a0)
@@ -1091,13 +1343,13 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                         _ => return Err(e("the shaft drive needs a shaft wired to the 'shaft' interface".into())),
                     }
                 } else {
-                    PDrive::Speed(p.num("rpm").map_err(&e)? * PI / 30.0)
+                    PDrive::Speed(pp.rpm * PI / 30.0)
                 };
                 let omega = match drive {
                     PDrive::Speed(w) => w,
                     PDrive::Shaft(sid, _, _) => cx.sim.shaft_get(sid)[1],
                 };
-                let h_spill_fn = p.func("h_spill");
+                let h_spill_fn = pp.h_spill;
                 let mut pl = PlungerRt {
                     ch,
                     br_port,
@@ -1107,12 +1359,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     v_dead,
                     cam,
                     phase,
-                    h_close: p.num("h_close").map_err(&e)? * 1e-3,
+                    h_close: pp.h_close * 1e-3,
                     h_spill: h_spill_fn.eval(0.0) * 1e-3,
                     h_spill_fn,
-                    d_port: (p.num("d_port").map_err(&e)? * 1e-3).max(0.0),
-                    n_port: f64::from(p.int("n_port").map_err(&e)?.max(1)),
-                    cd_port: p.num("cd_port").map_err(&e)?.max(0.0),
+                    d_port: (pp.d_port * 1e-3).max(0.0),
+                    n_port: pp.n_port.max(1) as f64,
+                    cd_port: pp.cd_port.max(0.0),
                     drive,
                     theta: phase,
                     omega,
@@ -1132,24 +1384,27 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
             "hyd_injector" => {
                 let a = node("in")?;
+                let ip = HydInjectorParams::try_read(&p).map_err(&e)?;
                 let fi = net.nodes[a].fluid;
                 let t_init = net.nodes[a].t;
-                let p_back = p.num("p_back").map_err(&e)? * 1e5;
+                let p_back = ip.p_back * 1e5;
                 let mut back_node = Node::new(&format!("{}.back", c.name), fi, p_back, t_init);
                 back_node.fixed = Some(p_back);
                 net.nodes.push(back_node);
                 let back = net.nodes.len() - 1;
-                let drive = if p.choice("drive") == INJ_DRIVES[1] {
-                    let pz = peer_of(project, c.id, "act", "el_piezo", "act").ok_or_else(|| e("the piezo drive needs 'act' wired to the 'act' interface of a Piezo Stack Actuator".into()))?;
+                let drive = if ip.drive == INJ_DRIVES[1] {
+                    let pz = peer_of(project, c.id, "act", "el_piezo", "act").ok_or_else(|| {
+                        e("the piezo drive needs 'act' wired to the 'act' interface of a Piezo Stack Actuator".into())
+                    })?;
                     NDrive::Piezo(pz.name.clone())
                 } else {
-                    NDrive::Lift(p.func("lift"))
+                    NDrive::Lift(ip.lift)
                 };
                 let gas = peer_of(project, c.id, "cyl", "gas_cylinder", "inj").map(|g| g.name.clone());
-                let alpha = p.num("seat_angle").map_err(&e)?.to_radians();
-                let seat = p.num("cd_seat").map_err(&e)?.max(0.0) * PI * p.num("d_seat").map_err(&e)? * 1e-3 * alpha.sin().abs();
-                let d_h = p.num("d_hole").map_err(&e)? * 1e-6;
-                let holes = p.num("cd_hole").map_err(&e)?.max(0.0) * f64::from(p.int("n_holes").map_err(&e)?.max(1)) * PI * d_h * d_h / 4.0;
+                let alpha = ip.seat_angle.to_radians();
+                let seat = ip.cd_seat.max(0.0) * PI * ip.d_seat * 1e-3 * alpha.sin().abs();
+                let d_h = ip.d_hole * 1e-6;
+                let holes = ip.cd_hole.max(0.0) * (ip.n_holes.max(1) as f64) * PI * d_h * d_h / 4.0;
                 if seat <= 0.0 || holes <= 0.0 {
                     return Err(e("the seat and the holes need positive diameters and discharge coefficients".into()));
                 }
@@ -1157,20 +1412,20 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     br: 0,
                     back,
                     drive,
-                    ratio: p.num("ratio").map_err(&e)?,
-                    lash: p.num("lash").map_err(&e)? * 1e-6,
-                    x_max: (p.num("x_max").map_err(&e)? * 1e-6).max(0.0),
-                    k_c: p.num("k_c").map_err(&e)?,
-                    k_spring: p.num("k_spring").map_err(&e)?,
-                    f_pre: p.num("f_pre").map_err(&e)?,
-                    a_hyd: p.num("a_hyd").map_err(&e)? * 1e-6,
+                    ratio: ip.ratio,
+                    lash: ip.lash * 1e-6,
+                    x_max: (ip.x_max * 1e-6).max(0.0),
+                    k_c: ip.k_c,
+                    k_spring: ip.k_spring,
+                    f_pre: ip.f_pre,
+                    a_hyd: ip.a_hyd * 1e-6,
                     seat,
                     holes,
                     p_back,
                     p_back0: p_back,
                     synced: false,
                     gas,
-                    n_couple: p.int("n_couple").map_err(&e)?.clamp(1, 1000) as usize,
+                    n_couple: ip.n_couple.clamp(1, 1000) as usize,
                     x: 0.0,
                     x_stack: 0.0,
                     x_stack0: 0.0,
@@ -1184,7 +1439,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 if let NDrive::Lift(f) = &inj.drive {
                     inj.x = (f.eval(0.0) * 1e-6).clamp(0.0, inj.x_max);
                 }
-                inj.br = add_branch(&mut net, c.name.clone(), a, back, orifice_law(inj.cda()), 0.0, vec![Cell::new(t_init, 1e-9)]);
+                inj.br = add_branch(
+                    &mut net,
+                    c.name.clone(),
+                    a,
+                    back,
+                    orifice_law(inj.cda()),
+                    0.0,
+                    vec![Cell::new(t_init, 1e-9)],
+                );
                 K::Injector(inj)
             }
             other => return Err(e(format!("unknown liquid component kind '{other}'"))),
@@ -1244,8 +1507,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     for c in &comps {
         if let K::Cyl(cy) = &c.kind {
             let fl = &net.fluids[net.nodes[cy.na].fluid];
-            let b = setup.bulk(fl.bulk(net.nodes[cy.na].t, net.nodes[cy.na].p.max(P_ATM)), net.nodes[cy.na].p.max(P_ATM));
-            let (va, vb) = (cy.v_dead + cy.area_a * cy.x.min(cy.stroke * 0.5), cy.v_dead + cy.area_b * (cy.stroke - cy.x).min(cy.stroke * 0.5));
+            let b =
+                setup.bulk(fl.bulk(net.nodes[cy.na].t, net.nodes[cy.na].p.max(P_ATM)), net.nodes[cy.na].p.max(P_ATM));
+            let (va, vb) = (
+                cy.v_dead + cy.area_a * cy.x.min(cy.stroke * 0.5),
+                cy.v_dead + cy.area_b * (cy.stroke - cy.x).min(cy.stroke * 0.5),
+            );
             let w = (b * (cy.area_a * cy.area_a / va + cy.area_b * cy.area_b / vb) / cy.m).sqrt();
             cyl_limit = cyl_limit.min(0.2 / w.max(1e-9));
             if cy.body.is_some() && transient && dt_study * w > 0.5 {
@@ -1263,7 +1530,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
     if !h_target.is_finite() {
         h_target = if dt_study > 0.0 { dt_study } else { 1e-3 };
     }
-    let n_sub = if transient && dt_study > 0.0 { ((dt_study / h_target) * (1.0 - 1e-9)).ceil().max(1.0) as usize } else { 1 };
+    let n_sub =
+        if transient && dt_study > 0.0 { ((dt_study / h_target) * (1.0 - 1e-9)).ceil().max(1.0) as usize } else { 1 };
     let h = if transient && dt_study > 0.0 { dt_study / n_sub as f64 } else { h_target };
 
     // ---- wave pipes
@@ -1344,13 +1612,20 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         if let K::Junction(n, slot) = &mut comps[ci].kind {
             let nd = &net.nodes[*n];
             let fl = &net.fluids[nd.fluid];
-            let bubble = Bubble::equilibrium(r0.max(1e-7), nd.p, fl.p_vap(nd.t), sigma, fl.rho(nd.t, nd.p), fl.mu(nd.t), 1.4);
+            let bubble =
+                Bubble::equilibrium(r0.max(1e-7), nd.p, fl.p_vap(nd.t), sigma, fl.rho(nd.t, nd.p), fl.mu(nd.t), 1.4);
             let count = n_nuc * nd.vol;
             let v_prev = bubble.volume();
             *slot = Some(RpRt { node: *n, bubble, count, v_prev, p_guess: nd.p, last_piston: 0.0, last_cap: 0.0 });
         }
     }
-    let pure = project.components.iter().all(|c| super::is_hyd(&c.kind) || crate::thermal_net::is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::control::is_control(&c.kind) || crate::refrig::is_refrig(&c.kind));
+    let pure = project.components.iter().all(|c| {
+        super::is_hyd(&c.kind)
+            || crate::thermal_net::is_thermal(&c.kind)
+            || crate::circuit::is_circuit(&c.kind)
+            || crate::control::is_control(&c.kind)
+            || crate::refrig::is_refrig(&c.kind)
+    });
     let ncav = net.moc.len();
     let energy_skip_eligible = exts.is_empty()
         && !net.branches.iter().any(|b| b.hx.is_some())
@@ -1373,7 +1648,26 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             }
         }
     }
-    let mut rt = HydRt { net, comps, exts, setup, out: vec![], pure, h_target: h, dt_build: if transient { dt_study } else { 0.0 }, over: HashMap::new(), warnings: vec![], n_warn: 0, substeps: 0, steps: 0, max_resid: 0.0, cav_peak: vec![0.0; ncav], user_errs, energy_skip_eligible, sink_only_br };
+    let mut rt = HydRt {
+        net,
+        comps,
+        exts,
+        setup,
+        out: vec![],
+        pure,
+        h_target: h,
+        dt_build: if transient { dt_study } else { 0.0 },
+        over: HashMap::new(),
+        warnings: vec![],
+        n_warn: 0,
+        substeps: 0,
+        steps: 0,
+        max_resid: 0.0,
+        cav_peak: vec![0.0; ncav],
+        user_errs,
+        energy_skip_eligible,
+        sink_only_br,
+    };
     rt.check_user_code()?;
     let n_cyl = rt.comps.iter().filter(|c| matches!(c.kind, K::Cyl(_))).count();
     rt.net.dissipation();
@@ -1421,7 +1715,13 @@ impl HydRt {
     }
 
     /// Advances the liquid networks over a study step from `t0` (before the thermal network and Chrono).
-    pub fn step(&mut self, sim: &mut Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64) -> Result<(), String> {
+    pub fn step(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
         self.step_publish(sim, thermal, t0, dt, true)
     }
 
@@ -1429,9 +1729,19 @@ impl HydRt {
     /// multi-rate substep before the thermal network runs), wall heat exchanges are accumulated in time
     /// and published to the thermal network once on the final substep (`publish == true`), with debt
     /// settlement divided by the full macro-step duration rather than `dt`.
-    pub fn step_publish(&mut self, sim: &mut Sim, thermal: Option<&mut crate::thermal_net::Runtime>, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
+    pub fn step_publish(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+        publish: bool,
+    ) -> Result<(), String> {
         if self.dt_build > 0.0 && (dt - self.dt_build).abs() > 1e-6 * self.dt_build && !self.net.moc.is_empty() {
-            return Err(format!("the wave pipes were built for the study step {} s: the step must stay constant", crate::model::fmt_num(self.dt_build)));
+            return Err(format!(
+                "the wave pipes were built for the study step {} s: the step must stay constant",
+                crate::model::fmt_num(self.dt_build)
+            ));
         }
         self.advance(sim, thermal, t0 + dt, Some(dt), publish)?;
         self.outputs();
@@ -1440,7 +1750,11 @@ impl HydRt {
 
     /// Static study: the steady hydraulics and temperatures together with the steady state of the thermal network
     /// (fixed-point iteration over the wall temperatures).
-    pub fn steady(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>) -> Result<(), String> {
+    pub fn steady(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+    ) -> Result<(), String> {
         let mut last: Vec<f64> = vec![];
         let (mut converged, mut dev) = (true, 0.0);
         for _ in 0..200 {
@@ -1451,7 +1765,11 @@ impl HydRt {
             }
             th.steady()?;
             let now: Vec<f64> = self.exts.iter().map(|e| th.ext_temp(e.ext)).collect();
-            dev = now.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
+            dev = now
+                .iter()
+                .zip(&last)
+                .map(|(a, b)| (a - b).abs())
+                .fold(if last.is_empty() { f64::INFINITY } else { 0.0 }, f64::max);
             last = now;
             converged = dev < 1e-5;
             if converged {
@@ -1480,7 +1798,14 @@ impl HydRt {
 
     /// Inputs at time `t`, hydraulic substeps and energy step over `dt` (None: steady state), coupling to the thermal
     /// network, the shafts and the bodies.
-    fn advance(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, t: f64, dt: Option<f64>, publish: bool) -> Result<(), String> {
+    fn advance(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        t: f64,
+        dt: Option<f64>,
+        publish: bool,
+    ) -> Result<(), String> {
         // What the thermal network took from each node since the last settlement, against what the liquid received.
         // Guarded on `dt_th > 0` so intermediate hydraulic substeps before thermal runs never re-settle against stale heat.
         if let (Some(th), Some(_)) = (thermal.as_deref(), dt) {
@@ -1728,13 +2053,14 @@ impl HydRt {
                 let mut ax = b.axis;
                 if let Some(bk) = b.block {
                     let g = sim.body_get(bk);
-                    ax = crate::assemble::qrot([g[3], g[4], g[5], g[6]], b.axis);
+                    ax = qrot([g[3], g[4], g[5], g[6]], b.axis);
                     let w = [g[10], g[11], g[12]];
                     for k in 0..3 {
                         pos[k] -= g[k];
                         vel[k] -= g[7 + k];
                     }
-                    let wxr = [w[1] * pos[2] - w[2] * pos[1], w[2] * pos[0] - w[0] * pos[2], w[0] * pos[1] - w[1] * pos[0]];
+                    let wxr =
+                        [w[1] * pos[2] - w[2] * pos[1], w[2] * pos[0] - w[0] * pos[2], w[0] * pos[1] - w[1] * pos[0]];
                     for k in 0..3 {
                         vel[k] -= wxr[k];
                     }
@@ -1800,8 +2126,19 @@ impl HydRt {
         let mut walls: Vec<W> = vec![];
         for c in &self.comps {
             match &c.kind {
-                K::Pipe(pr) if pr.wall => walls.push(W::Pipe { br: pr.br, d: pr.d, len: pr.len, hm: pr.h_mult, htc: pr.htc.clone() }),
-                K::Cold(cr) if cr.wall => walls.push(W::Cold { br: cr.br, dh: cr.dh, area: cr.area, n_ch: cr.n_ch, ua: cr.ua, expn: cr.expn, m_rated: cr.m_rated, geometry: cr.geometry }),
+                K::Pipe(pr) if pr.wall => {
+                    walls.push(W::Pipe { br: pr.br, d: pr.d, len: pr.len, hm: pr.h_mult, htc: pr.htc.clone() })
+                }
+                K::Cold(cr) if cr.wall => walls.push(W::Cold {
+                    br: cr.br,
+                    dh: cr.dh,
+                    area: cr.area,
+                    n_ch: cr.n_ch,
+                    ua: cr.ua,
+                    expn: cr.expn,
+                    m_rated: cr.m_rated,
+                    geometry: cr.geometry,
+                }),
                 _ => {}
             }
         }
@@ -1892,7 +2229,10 @@ impl HydRt {
         if let Some(m) = self.net.moc.first()
             && (m.dt - h).abs() > 1e-9 * m.dt
         {
-            return Err(format!("the wave pipes were built for the substep {:.6e} s, this step needs {:.6e} s: keep the study step constant", m.dt, h));
+            return Err(format!(
+                "the wave pipes were built for the substep {:.6e} s, this step needs {:.6e} s: keep the study step constant",
+                m.dt, h
+            ));
         }
         let t_start = self.net.t;
         for k in 0..n_sub {
@@ -1918,7 +2258,10 @@ impl HydRt {
                 if !converged {
                     self.n_warn += 1;
                     if self.warnings.len() < 5 {
-                        self.warnings.push(format!("the bubble clouds did not converge with the node pressures at t = {:.6} s", self.net.t));
+                        self.warnings.push(format!(
+                            "the bubble clouds did not converge with the node pressures at t = {:.6} s",
+                            self.net.t
+                        ));
                     }
                 }
                 self.rp_commit(h);
@@ -1929,7 +2272,10 @@ impl HydRt {
             if self.net.nonconv > nc {
                 self.n_warn += 1;
                 if self.warnings.len() < 5 {
-                    self.warnings.push(format!("the network solver did not converge at t = {:.6} s (residual {:.2e} kg/s)", self.net.t, self.net.resid));
+                    self.warnings.push(format!(
+                        "the network solver did not converge at t = {:.6} s (residual {:.2e} kg/s)",
+                        self.net.t, self.net.resid
+                    ));
                 }
             }
             self.max_resid = self.max_resid.max(self.net.resid);
@@ -1949,7 +2295,8 @@ impl HydRt {
         for c in self.comps.iter_mut() {
             match &mut c.kind {
                 K::Cyl(cy) => {
-                    let (va, vb) = (cy.v_dead + cy.area_a * cy.x.max(0.0), cy.v_dead + cy.area_b * (cy.stroke - cy.x).max(0.0));
+                    let (va, vb) =
+                        (cy.v_dead + cy.area_a * cy.x.max(0.0), cy.v_dead + cy.area_b * (cy.stroke - cy.x).max(0.0));
                     for (n, vol, rate) in [(cy.na, va, cy.area_a * cy.v), (cy.nb, vb, -cy.area_b * cy.v)] {
                         let nd = &self.net.nodes[n];
                         let fl = &self.net.fluids[nd.fluid];
@@ -2165,7 +2512,12 @@ impl HydRt {
                     f(nm, "temperature", "K", net.nodes[*n].t);
                     if let Some(r) = rp {
                         f(nm, "bubble radius", "µm", r.bubble.r * 1e6);
-                        f(nm, "bubble volume fraction", "-", r.count * r.bubble.volume() / net.nodes[*n].vol.max(V_MIN));
+                        f(
+                            nm,
+                            "bubble volume fraction",
+                            "-",
+                            r.count * r.bubble.volume() / net.nodes[*n].vol.max(V_MIN),
+                        );
                     }
                     if let Some(cv) = &net.nodes[*n].cav {
                         f(nm, "vapour volume", "mm³", cv.vol * 1e9);
@@ -2176,7 +2528,12 @@ impl HydRt {
                     f(nm, "pressure", "Pa", nd.p);
                     f(nm, "temperature", "K", nd.t);
                     if nd.fixed.is_some() {
-                        f(nm, "net inflow", "L/min", net.last_r.get(*n).copied().unwrap_or(0.0) / nd.rho.max(1.0) * LPM);
+                        f(
+                            nm,
+                            "net inflow",
+                            "L/min",
+                            net.last_r.get(*n).copied().unwrap_or(0.0) / nd.rho.max(1.0) * LPM,
+                        );
                     }
                     if let Some(g) = &nd.gas {
                         f(nm, "gas volume", "L", g.volume(nd.p) * 1e3);
@@ -2227,7 +2584,11 @@ impl HydRt {
                 K::Valve3(v) | K::Thermostat(v) => {
                     let (b0, b1) = (&net.branches[v.brs[0]], &net.branches[v.brs[1]]);
                     if let Dev::Valve(vv) = &b0.dev {
-                        let (n0, n1) = if v.wax { ("flow to radiator", "flow bypass") } else { ("flow common-a", "flow common-b") };
+                        let (n0, n1) = if v.wax {
+                            ("flow to radiator", "flow bypass")
+                        } else {
+                            ("flow common-a", "flow common-b")
+                        };
                         f(nm, if v.wax { "opening" } else { "stem position" }, "-", vv.pos);
                         f(nm, n0, "L/min", b0.q * LPM);
                         f(nm, n1, "L/min", b1.q * LPM);
@@ -2238,7 +2599,12 @@ impl HydRt {
                     }
                 }
                 K::Valve4(v) => {
-                    let (b0, b1, b2, b3) = (&net.branches[v.brs[0]], &net.branches[v.brs[1]], &net.branches[v.brs[2]], &net.branches[v.brs[3]]);
+                    let (b0, b1, b2, b3) = (
+                        &net.branches[v.brs[0]],
+                        &net.branches[v.brs[1]],
+                        &net.branches[v.brs[2]],
+                        &net.branches[v.brs[3]],
+                    );
                     if let Dev::Valve(vv) = &b0.dev {
                         f(nm, "spool position", "-", vv.pos);
                         f(nm, "flow to port A", "L/min", (b0.q - b3.q) * LPM);
@@ -2281,7 +2647,12 @@ impl HydRt {
                             (None, Some(a)) => {
                                 f(nm, "air flow", "kg/s", a.mdot);
                                 f(nm, "air inlet temperature", "K", a.t_in);
-                                f(nm, "air outlet temperature", "K", if a.mdot * a.cp > 1e-12 { a.t_in + x.q / (a.mdot * a.cp) } else { a.t_in });
+                                f(
+                                    nm,
+                                    "air outlet temperature",
+                                    "K",
+                                    if a.mdot * a.cp > 1e-12 { a.t_in + x.q / (a.mdot * a.cp) } else { a.t_in },
+                                );
                             }
                             _ => {}
                         }
@@ -2385,12 +2756,21 @@ impl HydRt {
                 K::Pipe(pr) => {
                     if let Some(mi) = pr.moc {
                         let m = &self.net.moc[mi];
-                        s += &format!("\n  {}: wave pipe, pressure from {:.3} to {:.3} bar, wave speed {:.0} m/s", c.name, m.p_min / 1e5, m.p_max / 1e5, m.a);
+                        s += &format!(
+                            "\n  {}: wave pipe, pressure from {:.3} to {:.3} bar, wave speed {:.0} m/s",
+                            c.name,
+                            m.p_min / 1e5,
+                            m.p_max / 1e5,
+                            m.a
+                        );
                     }
                 }
                 K::Pump(pr) => {
                     if let Dev::Pump(pd) = &self.net.branches[pr.br].dev {
-                        s += &format!("\n  {}: {:.0} rpm, {:.2} m head, {:.1} W hydraulic, {:.1} W shaft", c.name, pd.n, pd.head, pd.p_hyd, pd.p_shaft);
+                        s += &format!(
+                            "\n  {}: {:.0} rpm, {:.2} m head, {:.1} W hydraulic, {:.1} W shaft",
+                            c.name, pd.n, pd.head, pd.p_hyd, pd.p_shaft
+                        );
                     }
                 }
                 _ => {}
@@ -2479,20 +2859,30 @@ impl crate::assemble::Built {
     /// before the thermal network and Chrono), with the exchanges of piezo-driven injectors (stack stroke in, needle
     /// force out) and of injectors spraying into gas cylinders (cylinder pressure in, injected mass flow out).
     pub(crate) fn hyd_step_publish(&mut self, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
-        let Some(h) = self.hyd.as_mut() else { return Ok(()) };
-        if let Some(cr) = self.circuit.as_ref() {
-            h.take_strokes(&cr.circuit.elems);
-        }
-        if let Some(g) = self.gas.as_ref() {
-            h.take_back_pressures(&g.net);
-        }
-        h.step_publish(&mut self.sim, self.thermal.as_mut(), t0, dt, publish)?;
-        if let Some(cr) = self.circuit.as_mut() {
-            h.put_loads(&mut cr.circuit.elems);
-        }
-        if let Some(g) = self.gas.as_mut() {
-            h.put_sprays(&mut g.net);
-        }
-        Ok(())
+        let Some(mut h) = self.domains.take_typed::<HydRt>() else { return Ok(()) };
+        let res = (|| -> Result<(), String> {
+            if let Some(cr) = self.domains.get_typed::<crate::circuit::link::Runtime>() {
+                h.take_strokes(&cr.circuit.elems);
+            }
+            if let Some(g) = self.domains.get_typed::<crate::gas::link::GasRt>() {
+                h.take_back_pressures(&g.net);
+            }
+            h.step_publish(
+                &mut self.sim,
+                self.domains.get_mut_typed::<crate::thermal_net::Runtime>(),
+                t0,
+                dt,
+                publish,
+            )?;
+            if let Some(cr) = self.domains.get_mut_typed::<crate::circuit::link::Runtime>() {
+                h.put_loads(&mut cr.circuit.elems);
+            }
+            if let Some(g) = self.domains.get_mut_typed::<crate::gas::link::GasRt>() {
+                h.put_sprays(&mut g.net);
+            }
+            Ok(())
+        })();
+        self.domains.put_typed(h);
+        res
     }
 }

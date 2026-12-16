@@ -1,0 +1,70 @@
+//! Domain-owned attribute help overrides and component reference notes for the CFD domain
+//! (`cfd_*`, `omp-lbm`).
+
+/// Per-attribute help overrides for `cfd_*` components.
+pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
+    Some(match (kind, key) {
+        ("cfd_domain", "dim") => {
+            "Lattice dimension and velocity set (`omp-lbm`): 2D (D2Q9, x–y plane), 3D (D3Q19), or 3D (D3Q27). D3Q27 adds the 8 diagonal speeds for higher isotropy at higher VRAM and bandwidth cost."
+        }
+        ("cfd_domain", "precision") => {
+            "Storage precision of the distribution functions (`DDF`): Automatic uses FP32 in 2D and FP16S in 3D; FP32 uses 32-bit floats to avoid half-precision range limits at twice the DDF VRAM."
+        }
+        ("cfd_domain", "free_surface") => {
+            "Single-phase Volume-of-Fluid (`VOF`) free-surface tracking (`omp-lbm` Protocol v3) with Parker–Youngs normals, height-function/PLIC curvature, static wall contact angle θ_w, wave-maker inlets, and 2-way rigid 6-DOF body wetting forces. Incompatible with thermal lattices, species, gas-jet inlets, rotors, flexible FE parts, and immersed-boundary markers."
+        }
+        ("cfd_domain", "surface_tension") => {
+            "Liquid–gas surface tension σ (N/m, water–air ≈ 0.0728 N/m), applied at interface cells as Laplace capillary pressure jump Δp = σ·κ."
+        }
+        ("cfd_domain", "contact_angle") => {
+            "Static equilibrium wetting contact angle θ_w [deg] on solid walls in free-surface runs (< 90° hydrophilic, 90° neutral, > 90° hydrophobic)."
+        }
+        ("cfd_domain", "frozen_flow_after") => {
+            "Simulation time [s] (> 0) at which momentum LBM freezes (`FROZEN_FLOW 1`) to advance thermal/scalar/reaction transport 10–50× faster on the steady velocity field."
+        }
+        ("cfd_domain", "rheology") => "Newtonian or Carreau–Yasuda shear-dependent viscosity model (`RHEOLOGY`).",
+        ("cfd_domain", "device") => {
+            "Compute device ID as listed in the run log ('omp-cli cfd-devices'). −1 picks the fastest GPU (preferring CUDA over wgpu when both exist)."
+        }
+        ("cfd_domain", "devices") => {
+            "Comma-separated compute device IDs (e.g. '0,1' for multi-GPU splitting or '0,0' for intra-GPU sub-domains) from 'omp-cli cfd-devices'; overrides 'device' when non-empty. All ids must belong to one compute runtime."
+        }
+        ("cfd_liquid", "source") => {
+            "Initial liquid fill region (φ = 1) before the run starts: axis-aligned Box / rectangle, Sphere / circle, or bound Geometry Asset."
+        }
+        ("cfd_liquid", "center") => "Center of the initial liquid box/rectangle or sphere/circle in world meters.",
+        ("cfd_liquid", "size") => "Full extents [m] of the initial liquid box or rectangle.",
+        ("cfd_liquid", "radius") => "Radius [m] of the initial liquid sphere (3D) or circle (2D).",
+        ("cfd_particles", "mode") => {
+            "Passive tracers (RK2 trilinear advection, allowed in free-surface runs) or Two-way coupled (Schiller–Naumann / Stokes drag and buoyancy with Peskin impulse spreading onto the flow; single-phase only)."
+        }
+        ("cfd_particles", "count") => "Number of Lagrangian point particles seeded into the fluid domain.",
+        ("cfd_particles", "rho_p") => "Solid density ρ_p (kg/m³) of each spherical particle.",
+        ("cfd_particles", "diameter") => {
+            "Particle diameter d (m). Two-way point-particle coupling assumes sub-grid particles d ≲ 0.5·Δx."
+        }
+        ("cfd_particles", "v0") => {
+            "Initial particle velocity vector [m/s] (ignored by passive tracers, which match local fluid velocity)."
+        }
+        ("cfd_particles", "restitution") => {
+            "Normal restitution coefficient e ∈ [0, 1] for elastic/inelastic rebound on solid walls."
+        }
+        ("cfd_particles", "stride") => {
+            "Emit every k-th active particle into result frames and channel statistics (1 = all)."
+        }
+        ("cfd_particles", "seed") => {
+            "Seed for deterministic initial particle placement inside boxes or geometry assets."
+        }
+        ("cfd_particles", "region") => {
+            "Initial particle seeding volume/area: Box / rectangle, Point / single particle, or bound Geometry Asset."
+        }
+        ("cfd_particles", "center") => "Center [m] of the particle seed box or single-particle spawn point.",
+        ("cfd_particles", "size") => "Full extents [m] of the particle seed box or rectangle.",
+        _ => return None,
+    })
+}
+
+/// Component documentation notes for `cfd_*` components.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    if super::defs::is_cfd(kind) { Some(super::defs::notes(kind)) } else { None }
+}

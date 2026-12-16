@@ -44,7 +44,15 @@ struct Cx {
 
 /// Lowest `nev` modes of harmonic `harmonic` for sector stiffness `k` and mass `m` (triplets over
 /// `ndof` DOFs), with `fixed` DOFs held at zero.
-pub fn sector_modes(ndof: usize, k: &[(u32, u32, f64)], m: &[(u32, u32, f64)], fixed: &[usize], cyc: &CyclicSymmetry, harmonic: usize, nev: usize) -> Result<SectorModes, String> {
+pub fn sector_modes(
+    ndof: usize,
+    k: &[(u32, u32, f64)],
+    m: &[(u32, u32, f64)],
+    fixed: &[usize],
+    cyc: &CyclicSymmetry,
+    harmonic: usize,
+    nev: usize,
+) -> Result<SectorModes, String> {
     let n = cyc.n_sectors;
     if n < 2 || 2 * harmonic > n {
         return Err(format!("harmonic index must be 0 ≤ k ≤ N/2 (N = {n})"));
@@ -177,7 +185,9 @@ pub fn pair_sector_nodes(nodes: &[[f64; 2]], n_sectors: usize, tol: f64) -> Vec<
     for &l in &low {
         let p = nodes[l];
         let target = [ca * p[0] - sa * p[1], sa * p[0] + ca * p[1]];
-        if let Some(h) = (0..nodes.len()).find(|&i| i != l && (nodes[i][0] - target[0]).hypot(nodes[i][1] - target[1]) < tol) {
+        if let Some(h) =
+            (0..nodes.len()).find(|&i| i != l && (nodes[i][0] - target[0]).hypot(nodes[i][1] - target[1]) < tol)
+        {
             out.push((l, h));
         }
     }

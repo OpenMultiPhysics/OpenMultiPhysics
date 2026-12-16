@@ -9,10 +9,10 @@
 pub mod link;
 pub mod solver;
 
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, boolean, choice, int, num, text, vec3};
+use crate::comp_def::{Cat, CompDef, Dim};
+use crate::issue::Issue;
 use crate::model::{Project, StudyKind};
-use crate::validate::Issue;
+use crate::params::P;
 
 use self::solver::{BodyKind, PinMode};
 
@@ -59,9 +59,9 @@ pub fn parse_kind(raw: &str) -> Result<BodyKind, String> {
         "Cloth Sheet" => Ok(BodyKind::Cloth),
         "Soft Tet Block" => Ok(BodyKind::SoftTet),
         "Cable Rod" => Ok(BodyKind::CableRod),
-        other => Err(format!(
-            "unknown vbd_body kind '{other}' (expected 'Cloth Sheet', 'Soft Tet Block', or 'Cable Rod')"
-        )),
+        other => {
+            Err(format!("unknown vbd_body kind '{other}' (expected 'Cloth Sheet', 'Soft Tet Block', or 'Cable Rod')"))
+        }
     }
 }
 
@@ -83,18 +83,58 @@ pub fn parse_backend(raw: &str) -> Result<VbdBackendChoice, String> {
         "Auto (GPU)" | "" => Ok(VbdBackendChoice::Auto),
         "GPU" => Ok(VbdBackendChoice::Gpu),
         "CPU" => Ok(VbdBackendChoice::Cpu),
-        other => Err(format!(
-            "unknown backend '{other}' (expected 'Auto (GPU)', 'GPU', or 'CPU')"
-        )),
+        other => Err(format!("unknown backend '{other}' (expected 'Auto (GPU)', 'GPU', or 'CPU')")),
     }
 }
 
 pub fn parse_coupled_bodies(raw: &str) -> Vec<String> {
-    raw.split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
+    raw.split(';').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect()
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `vbd_body`.
+    pub struct VbdBodyParams {
+        kind: choice("Body kind", "Geometry", KINDS, "Cloth Sheet")
+            .help("Deformable discretization: 'Cloth Sheet' (triangulated stretch + dihedral bend), 'Soft Tet Block' (Tet4 Stable Neo-Hookean solid), or 'Cable Rod' (1D stretch + curvature bend)."),
+        dims: vec3("Dimensions [lx, ly, lz]", "Geometry", "m", [1.0, 1.0, 0.002])
+            .help("Bounding dimensions [m]: [width, height, thickness] for Cloth Sheet, [lx, ly, lz] for Soft Tet Block, or [length, radius, axis (0=X, 1=Y, 2=Z)] for Cable Rod."),
+        pos: vec3("Origin / center", "Geometry", "m", [0.0, 0.0, 1.0])
+            .help("World-space center [m] for Cloth Sheet / Soft Tet Block, or start point [m] for Cable Rod."),
+        nx: int("Subdivisions X", "Discretization", 8)
+            .help("Number of subdivisions along X (or segments along Cable Rod)."),
+        ny: int("Subdivisions Y", "Discretization", 8)
+            .help("Number of subdivisions along Y (Cloth Sheet and Soft Tet Block)."),
+        nz: int("Subdivisions Z", "Discretization", 1)
+            .help("Number of subdivisions along Z (Soft Tet Block)."),
+        rho: num("Mass density", "Material", "kg/m³", 400.0)
+            .help("Volumetric mass density [kg/m³]."),
+        young: num("Young's modulus", "Material", "Pa", 1.0e5)
+            .help("Elastic Young's modulus E [Pa]."),
+        nu: num("Poisson's ratio", "Material", "-", 0.3)
+            .help("Poisson's ratio ν in [0, 0.5)."),
+        bending: num("Bending stiffness", "Material", "N·m", 1.0e-3)
+            .help("Flexural rigidity [N·m] for Cloth Sheet dihedral bending or Cable Rod curvature bending."),
+        damping: num("Rayleigh damping factor", "Material", "-", 0.002)
+            .help("Objective stiffness-proportional damping time scale [s] (zero drag on rigid-body translation/rotation)."),
+        substeps: int("VBD substeps / step", "Solver", 4)
+            .help("Number of implicit VBD substeps per co-simulation step dt."),
+        iterations: int("VBD sweeps / substep", "Solver", 10)
+            .help("Number of full graph-colored primal Newton-Raphson Gauss-Seidel sweeps per substep."),
+        pin_mode: choice("Boundary pin mode", "Boundary", PIN_MODES, "Two Corners")
+            .help("Kinematic boundary constraints applied at rest vertices."),
+        friction: num("Floor Coulomb friction", "Contact", "-", 0.3)
+            .help("Coulomb friction coefficient [-] against the horizontal floor plane z = floor_z."),
+        floor_z: num("Floor elevation", "Contact", "m", 0.0)
+            .help("Elevation z_floor [m] of the supporting half-space floor plane."),
+        self_collision: boolean("Self-collision", "Contact", false)
+            .help("Enable deterministic 3D spatial-hash self-collision and rod-to-rod contact with convex IRLS sliding friction."),
+        contact_thickness: num("Contact thickness", "Contact", "m", 0.008)
+            .help("Self-collision separation diameter [m] (broadphase spatial-hash cell size = 2 * contact_thickness)."),
+        coupled_bodies: text("Coupled rigid bodies (;)", "Coupling", "")
+            .help("Semicolon-separated names of Chrono rigid bodies for two-way contact and friction wrench coupling."),
+        backend: choice("Compute backend", "Solver", BACKENDS, "Auto (GPU)")
+            .help("'Auto (GPU)' prefers omp-vbd CubeCL GPU and falls back cleanly to CPU; 'GPU' requires omp-vbd GPU; 'CPU' uses in-process Rayon."),
+    }
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -108,74 +148,36 @@ pub fn defs() -> Vec<CompDef> {
         chrono: "Unified Vertex Block Descent (omp-vbd CubeCL wgpu/CUDA + CPU Rayon) coupled to Chrono rigid bodies",
         description: "Primal graph-colored Vertex Block Descent (VBD / AVBD) solver for cloth/thin shells (membrane stretch + Discrete Shells bending), volumetric Stable Neo-Hookean tetrahedral solids, and elastic cable/rod structures. Executes atomic-free GPU color sweeps via omp-vbd (Metal/Vulkan/DX12/CUDA) or in-process Rayon CPU, with two-way penalty contact and Coulomb friction against named Chrono rigid bodies ('coupled_bodies').",
         interfaces: vec![],
-        params: vec![
-            choice("kind", "Body kind", "Geometry", KINDS, "Cloth Sheet")
-                .help("Deformable discretization: 'Cloth Sheet' (triangulated stretch + dihedral bend), 'Soft Tet Block' (Tet4 Stable Neo-Hookean solid), or 'Cable Rod' (1D stretch + curvature bend)."),
-            vec3("dims", "Dimensions [lx, ly, lz]", "Geometry", "m", [1.0, 1.0, 0.002])
-                .help("Bounding dimensions [m]: [width, height, thickness] for Cloth Sheet, [lx, ly, lz] for Soft Tet Block, or [length, radius, axis (0=X, 1=Y, 2=Z)] for Cable Rod."),
-            vec3("pos", "Origin / center", "Geometry", "m", [0.0, 0.0, 1.0])
-                .help("World-space center [m] for Cloth Sheet / Soft Tet Block, or start point [m] for Cable Rod."),
-            int("nx", "Subdivisions X", "Discretization", 8)
-                .help("Number of subdivisions along X (or segments along Cable Rod)."),
-            int("ny", "Subdivisions Y", "Discretization", 8)
-                .help("Number of subdivisions along Y (Cloth Sheet and Soft Tet Block)."),
-            int("nz", "Subdivisions Z", "Discretization", 1)
-                .help("Number of subdivisions along Z (Soft Tet Block)."),
-            num("rho", "Mass density", "Material", "kg/m³", 400.0)
-                .help("Volumetric mass density [kg/m³]."),
-            num("young", "Young's modulus", "Material", "Pa", 1.0e5)
-                .help("Elastic Young's modulus E [Pa]."),
-            num("nu", "Poisson's ratio", "Material", "-", 0.3)
-                .help("Poisson's ratio ν in [0, 0.5)."),
-            num("bending", "Bending stiffness", "Material", "N·m", 1.0e-3)
-                .help("Flexural rigidity [N·m] for Cloth Sheet dihedral bending or Cable Rod curvature bending."),
-            num("damping", "Rayleigh damping factor", "Material", "-", 0.002)
-                .help("Objective stiffness-proportional damping time scale [s] (zero drag on rigid-body translation/rotation)."),
-            int("substeps", "VBD substeps / step", "Solver", 4)
-                .help("Number of implicit VBD substeps per co-simulation step dt."),
-            int("iterations", "VBD sweeps / substep", "Solver", 10)
-                .help("Number of full graph-colored primal Newton-Raphson Gauss-Seidel sweeps per substep."),
-            choice("pin_mode", "Boundary pin mode", "Boundary", PIN_MODES, "Two Corners")
-                .help("Kinematic boundary constraints applied at rest vertices."),
-            num("friction", "Floor Coulomb friction", "Contact", "-", 0.3)
-                .help("Coulomb friction coefficient [-] against the horizontal floor plane z = floor_z."),
-            num("floor_z", "Floor elevation", "Contact", "m", 0.0)
-                .help("Elevation z_floor [m] of the supporting half-space floor plane."),
-            boolean("self_collision", "Self-collision", "Contact", false)
-                .help("Enable deterministic 3D spatial-hash self-collision and rod-to-rod contact with convex IRLS sliding friction."),
-            num("contact_thickness", "Contact thickness", "Contact", "m", 0.008)
-                .help("Self-collision separation diameter [m] (broadphase spatial-hash cell size = 2 * contact_thickness)."),
-            text("coupled_bodies", "Coupled rigid bodies (;)", "Coupling", "")
-                .help("Semicolon-separated names of Chrono rigid bodies for two-way contact and friction wrench coupling."),
-            choice("backend", "Compute backend", "Solver", BACKENDS, "Auto (GPU)")
-                .help("'Auto (GPU)' prefers omp-vbd CubeCL GPU and falls back cleanly to CPU; 'GPU' requires omp-vbd GPU; 'CPU' uses in-process Rayon."),
-        ],
+        params: VbdBodyParams::param_defs(),
     }]
+}
+
+/// Per-attribute help overrides for the VBD domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `vbd_body`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    match kind {
+        VBD_BODY => Some(
+            "Primal graph-colored Unified Vertex Block Descent (VBD / AVBD) solver for cloth/thin shells (membrane stretch + Discrete Shells bending), volumetric Stable Neo-Hookean tetrahedral solids, and elastic cables/rods. Executes atomic-free GPU color sweeps via omp-vbd (CubeCL wgpu Metal/Vulkan/DX12 + CUDA) or an in-process Rayon CPU fallback, with two-way penalty contact and smooth Coulomb friction against Chrono rigid bodies named in 'coupled_bodies'.\n\n\
+- Substeps & sweeps: increase 'substeps' and 'iterations' for stiff materials or high-speed rigid impact; use objective Rayleigh 'damping' to settle oscillations without dragging rigid motion.\n\
+- Channels: vertex_count [-], kinetic_energy [J], elastic_energy [J], com_x / com_y / com_z [m], max_disp [m], rigid_fx / rigid_fy / rigid_fz [N].",
+        ),
+        _ => None,
+    }
 }
 
 /// Validates all `vbd_body` components in `p`.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in p.components.iter().filter(|c| c.kind == VBD_BODY) {
-        let pp = P {
-            comp: c,
-            project: p,
-            case: 0,
-        };
+        let pp = P { comp: c, project: p, case: 0 };
         let err = |out: &mut Vec<Issue>, msg: String| {
-            out.push(Issue {
-                error: true,
-                comp: Some(c.id),
-                conn: None,
-                msg,
-            });
+            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
         };
         let warn = |out: &mut Vec<Issue>, msg: String| {
-            out.push(Issue {
-                error: false,
-                comp: Some(c.id),
-                conn: None,
-                msg,
-            });
+            out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
         };
 
         if p.study.kind != StudyKind::Transient {
@@ -206,10 +208,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     err(out, "dims entries must be finite".into());
                 } else if matches!(parsed_kind, Ok(BodyKind::CableRod)) {
                     if d[0] <= 0.0 || d[1] <= 0.0 {
-                        err(
-                            out,
-                            "Cable Rod requires dims[0] (length) > 0 and dims[1] (radius) > 0 m".into(),
-                        );
+                        err(out, "Cable Rod requires dims[0] (length) > 0 and dims[1] (radius) > 0 m".into());
                     }
                 } else if d[0] <= 0.0 || d[1] <= 0.0 || d[2] <= 0.0 {
                     err(out, "all three dims components must be > 0 m".into());
@@ -301,10 +300,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let coupled = parse_coupled_bodies(&pp.text("coupled_bodies"));
         for bname in coupled {
             match p.components.iter().find(|o| o.name == bname) {
-                None => err(
-                    out,
-                    format!("coupled rigid body '{bname}' was not found in the model"),
-                ),
+                None => err(out, format!("coupled rigid body '{bname}' was not found in the model")),
                 Some(o) if !matches!(o.kind.as_str(), "body" | "floor" | "heightfield") => err(
                     out,
                     format!(

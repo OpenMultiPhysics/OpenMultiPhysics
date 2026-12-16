@@ -456,8 +456,12 @@ impl Element {
 
     /// Checks the dimensions of the element.
     pub fn check(&self) -> Result<(), String> {
-        let pos = |name: &str, v: f64| if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("{name} must be positive")) };
-        let nonneg = |name: &str, v: f64| if v.is_finite() && v >= 0.0 { Ok(()) } else { Err(format!("{name} must not be negative")) };
+        let pos = |name: &str, v: f64| {
+            if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("{name} must be positive")) }
+        };
+        let nonneg = |name: &str, v: f64| {
+            if v.is_finite() && v >= 0.0 { Ok(()) } else { Err(format!("{name} must not be negative")) }
+        };
         match self {
             Element::Pipe { sec, len, .. } => {
                 match *sec {
@@ -488,7 +492,10 @@ impl Element {
                     return Err("the chamber must be wider than the extended outlet tube".into());
                 }
                 if ext_in + ext_out > *len * (1.0 + 1e-12) {
-                    return Err("the inlet and outlet extensions overlap (their sum exceeds the chamber length): not supported".into());
+                    return Err(
+                        "the inlet and outlet extensions overlap (their sum exceeds the chamber length): not supported"
+                            .into(),
+                    );
                 }
                 Ok(())
             }
@@ -568,7 +575,9 @@ impl Element {
                 }
                 t
             }
-            Element::Helmholtz { neck_d, neck_len, volume, end_corr, visc } => shunt(helmholtz_admittance(g, *neck_d, *neck_len, *volume, *end_corr, *visc, w)),
+            Element::Helmholtz { neck_d, neck_len, volume, end_corr, visc } => {
+                shunt(helmholtz_admittance(g, *neck_d, *neck_len, *volume, *end_corr, *visc, w))
+            }
             Element::Stub { d, len, end_corr, open, loss } => {
                 let sec = Section::Circle { d: *d };
                 let s = sec.area();
@@ -628,8 +637,17 @@ fn db(a: f64) -> f64 {
 impl Muffler {
     /// Duct areas at the inlet and at the outlet of the chain.
     pub fn areas(&self) -> Result<(f64, f64), String> {
-        let s_in = self.elems.iter().find_map(|e| e.s_in()).ok_or("the chain needs at least one duct element (pipe, chamber, ...)")?;
-        let s_out = self.elems.iter().rev().find_map(|e| e.s_out()).ok_or("the chain needs at least one duct element (pipe, chamber, ...)")?;
+        let s_in = self
+            .elems
+            .iter()
+            .find_map(|e| e.s_in())
+            .ok_or("the chain needs at least one duct element (pipe, chamber, ...)")?;
+        let s_out = self
+            .elems
+            .iter()
+            .rev()
+            .find_map(|e| e.s_out())
+            .ok_or("the chain needs at least one duct element (pipe, chamber, ...)")?;
         Ok((s_in, s_out))
     }
 

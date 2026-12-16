@@ -8,9 +8,7 @@
 //! - Rectangular loop self-inductance: Grover (*Inductance Calculations*, 1946).
 //! - Weak-coupling NEXT / FEXT: Paul (*Analysis of Multiconductor Transmission Lines*, 2008).
 
-use super::board::{
-    BoardModel, LayerKind, Point2, Track, Via, point_to_segment_distance, segment_distance,
-};
+use super::board::{BoardModel, LayerKind, Point2, Track, Via, point_to_segment_distance, segment_distance};
 use super::intent::{DesignIntent, FunctionalZoneKind};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{E, PI};
@@ -86,11 +84,7 @@ pub fn trace_ampacity(
     // adjacent plane and thicker laminate reduce trace temperature rise.
     let plane_mod = if inp.has_adjacent_plane { 1.28 } else { 1.0 };
     let board_mod = (inp.board_thickness_mm.clamp(0.4, 3.2) / 1.6).powf(0.12);
-    let thick_mod = if inp.thickness_mm > 0.035 {
-        (0.035 / inp.thickness_mm).powf(0.08)
-    } else {
-        1.0
-    };
+    let thick_mod = if inp.thickness_mm > 0.035 { (0.035 / inp.thickness_mm).powf(0.08) } else { 1.0 };
     let k_eff = base_k * plane_mod * board_mod * thick_mod;
 
     let dt_ref = target_dt_k.max(0.1);
@@ -102,24 +96,14 @@ pub fn trace_ampacity(
     };
 
     // Invert power law to get ΔT at actual operating current.
-    let delta_t_k = if current_a <= 0.0 {
-        0.0
-    } else {
-        dt_ref * (current_a / ampacity_a.max(1e-9)).powf(1.0 / 0.44)
-    };
+    let delta_t_k = if current_a <= 0.0 { 0.0 } else { dt_ref * (current_a / ampacity_a.max(1e-9)).powf(1.0 / 0.44) };
 
     let t_op = inp.ambient_c + delta_t_k;
     let rho_cu = 1.724e-8 * (1.0 + 0.00393 * (t_op - 20.0));
     let r_dc_ohm_per_m = rho_cu / (area_mm2 * 1e-6);
     let fusing_current_10ms_a = onderdonk_fusing_current(area_mm2, inp.ambient_c, 0.01);
 
-    TraceAmpacityResult {
-        area_mm2,
-        ampacity_a,
-        delta_t_k,
-        r_dc_ohm_per_m,
-        fusing_current_10ms_a,
-    }
+    TraceAmpacityResult { area_mm2, ampacity_a, delta_t_k, r_dc_ohm_per_m, fusing_current_10ms_a }
 }
 
 /// Onderdonk's equation for copper fusing current [A] over pulse duration `t_sec` [s].
@@ -196,13 +180,7 @@ pub struct TlineImpedance {
 /// Kirschning–Jansen (1982) frequency dispersion at `freq_hz` [Hz] (`0.0` for static quasi-TEM).
 ///
 /// Dimensions `w_mm` (width), `h_mm` (substrate height), `t_mm` (copper thickness) in mm.
-pub fn microstrip_hammerstad_jansen(
-    w_mm: f64,
-    h_mm: f64,
-    t_mm: f64,
-    eps_r: f64,
-    freq_hz: f64,
-) -> TlineImpedance {
+pub fn microstrip_hammerstad_jansen(w_mm: f64, h_mm: f64, t_mm: f64, eps_r: f64, freq_hz: f64) -> TlineImpedance {
     let h = h_mm.max(1e-4);
     let u = (w_mm / h).max(1e-3);
     let th = (t_mm / h).max(0.0);
@@ -226,8 +204,7 @@ pub fn microstrip_hammerstad_jansen(
             + (1.0 / 18.7) * (1.0 + (x / 18.1).powi(3)).ln()
     };
     let b_er = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
-    let ee0 = 0.5 * (er + 1.0)
-        + 0.5 * (er - 1.0) * (1.0 + 10.0 / ur).powf(-a_fn(ur) * b_er);
+    let ee0 = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (1.0 + 10.0 / ur).powf(-a_fn(ur) * b_er);
     // Finite-thickness correction to ε_eff (Hammerstad & Jensen 1980, Eq. 9).
     let ee_static = if th > 1e-6 {
         let z01_u1 = microstrip_z01(u1);
@@ -243,18 +220,15 @@ pub fn microstrip_hammerstad_jansen(
     let (eps_eff, z0_ohm) = if freq_hz > 1.0e6 {
         let f_ghz = freq_hz * 1e-9;
         let h_cm = h * 0.1;
-        let p1 = 0.27488
-            + (0.6315 + 0.525 / (1.0 + 0.0157 * f_ghz * h_cm).powi(20)) * u
-            - 0.065683 * (-8.7513 * u).exp();
+        let p1 =
+            0.27488 + (0.6315 + 0.525 / (1.0 + 0.0157 * f_ghz * h_cm).powi(20)) * u - 0.065683 * (-8.7513 * u).exp();
         let p2 = 0.33622 * (1.0 - (-0.03442 * er).exp());
         let p3 = 0.0363 * (-4.6 * u).exp() * (1.0 - (-(f_ghz * h_cm / 3.87).powf(4.97)).exp());
         let p4 = 1.0 + 2.751 * (1.0 - (-(er / 15.916).powi(8)).exp());
         let p = p1 * p2 * ((0.1844 + p3 * p4) * f_ghz * h_cm).powf(1.5763);
         let ee_f = er - (er - ee_static) / (1.0 + p);
         // Hammerstad & Jensen (1980, Eq. 17) characteristic impedance dispersion.
-        let z0_f = z0_static
-            * ((ee_f - 1.0) / (ee_static - 1.0).max(1e-9))
-            * (ee_static / ee_f).sqrt();
+        let z0_f = z0_static * ((ee_f - 1.0) / (ee_static - 1.0).max(1e-9)) * (ee_static / ee_f).sqrt();
         (ee_f.clamp(ee_static, er), z0_f)
     } else {
         (ee_static, z0_static)
@@ -265,14 +239,7 @@ pub fn microstrip_hammerstad_jansen(
     let c_f_per_m = 1.0 / (z0_ohm * v_phase_m_s);
     let l_h_per_m = z0_ohm / v_phase_m_s;
 
-    TlineImpedance {
-        z0_ohm,
-        eps_eff,
-        delay_ns_per_m,
-        v_phase_m_s,
-        l_h_per_m,
-        c_f_per_m,
-    }
+    TlineImpedance { z0_ohm, eps_eff, delay_ns_per_m, v_phase_m_s, l_h_per_m, c_f_per_m }
 }
 
 fn microstrip_z01(u: f64) -> f64 {
@@ -308,14 +275,7 @@ pub fn stripline_wheeler(w_mm: f64, b_mm: f64, t_mm: f64, eps_r: f64) -> TlineIm
     let c_f_per_m = 1.0 / (z0_ohm * v_phase_m_s);
     let l_h_per_m = z0_ohm / v_phase_m_s;
 
-    TlineImpedance {
-        z0_ohm,
-        eps_eff: er,
-        delay_ns_per_m,
-        v_phase_m_s,
-        l_h_per_m,
-        c_f_per_m,
-    }
+    TlineImpedance { z0_ohm, eps_eff: er, delay_ns_per_m, v_phase_m_s, l_h_per_m, c_f_per_m }
 }
 
 /// Edge-coupled differential pair impedance & modal coupling metrics.
@@ -355,28 +315,27 @@ pub fn diff_microstrip_kirschning_jansen(
         + (1.0 / 49.0) * ((v.powi(4) + (v / 52.0).powi(2)) / (v.powi(4) + 0.432)).ln()
         + (1.0 / 18.7) * (1.0 + (v / 18.1).powi(3)).ln();
     let b_e = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
-    let ee_even = (0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (1.0 + 10.0 / v).powf(-a_e * b_e))
-        .clamp(single.eps_eff, er);
+    let ee_even = (0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (1.0 + 10.0 / v).powf(-a_e * b_e)).clamp(single.eps_eff, er);
 
     // Odd-mode effective permittivity (Kirschning & Jansen 1984, Eq. 4).
     let a_o = 0.7287 * (single.eps_eff - 0.5 * (er + 1.0)) * (1.0 - (-0.179 * u).exp());
     let b_o = 0.747 * er / (0.15 + er);
     let c_o = b_o - (b_o - 0.207) * (-0.414 * u).exp();
     let d_o = 0.593 + 0.694 * (-0.562 * u).exp();
-    let ee_odd = ((0.5 * (er + 1.0) + a_o - single.eps_eff) * (-c_o * g.powf(d_o)).exp()
-        + single.eps_eff)
+    let ee_odd = ((0.5 * (er + 1.0) + a_o - single.eps_eff) * (-c_o * g.powf(d_o)).exp() + single.eps_eff)
         .clamp(1.0, single.eps_eff);
 
     // Even- and odd-mode impedances (Kirschning & Jansen 1984, Eq. 5-6).
     let q1 = 0.8695 * u.powf(0.194);
     let q2 = 1.0 + 0.7519 * g + 0.189 * g.powf(2.31);
-    let q3 = 0.1975 + (16.6 + (8.4 / g).powi(6)).powf(-0.387)
+    let q3 = 0.1975
+        + (16.6 + (8.4 / g).powi(6)).powf(-0.387)
         + (1.0 / 241.0) * (g.powi(10) / (1.0 + (g / 3.4).powi(10))).ln();
     let eg = (-g).exp();
-    let q4 = (2.0 * q1 / q2)
-        / (eg * u.powf(q3) + (2.0 - eg) * u.powf(-q3));
+    let q4 = (2.0 * q1 / q2) / (eg * u.powf(q3) + (2.0 - eg) * u.powf(-q3));
 
-    let z_even = single.z0_ohm * (single.eps_eff / ee_even).sqrt() / (1.0 - (single.z0_ohm / ETA0) * single.eps_eff.sqrt() * q4).max(0.2);
+    let z_even = single.z0_ohm * (single.eps_eff / ee_even).sqrt()
+        / (1.0 - (single.z0_ohm / ETA0) * single.eps_eff.sqrt() * q4).max(0.2);
 
     let q5 = 1.794 + 1.14 * (1.0 + 0.638 / (g + 0.517 * g.powf(2.43))).ln();
     let q6 = 0.2305
@@ -387,7 +346,8 @@ pub fn diff_microstrip_kirschning_jansen(
     let q9 = q7.ln() * (q8 + 1.0 / 16.5);
     let q10 = (q2 * q4 - q5 * (u.ln() * q6 * u.powf(-q9)).exp()) / q2;
 
-    let z_odd = single.z0_ohm * (single.eps_eff / ee_odd).sqrt() / (1.0 - (single.z0_ohm / ETA0) * single.eps_eff.sqrt() * q10).max(0.2);
+    let z_odd = single.z0_ohm * (single.eps_eff / ee_odd).sqrt()
+        / (1.0 - (single.z0_ohm / ETA0) * single.eps_eff.sqrt() * q10).max(0.2);
 
     let (k_c, k_l) = modal_coupling_ratios(z_even, z_odd, ee_even, ee_odd);
     DiffPairImpedance {
@@ -404,13 +364,7 @@ pub fn diff_microstrip_kirschning_jansen(
 
 /// Edge-coupled centered stripline using Cohn's (1955) exact conformal-mapping elliptic integral
 /// formula with thickness scaling.
-pub fn diff_stripline_cohn(
-    w_mm: f64,
-    s_mm: f64,
-    b_mm: f64,
-    t_mm: f64,
-    eps_r: f64,
-) -> DiffPairImpedance {
+pub fn diff_stripline_cohn(w_mm: f64, s_mm: f64, b_mm: f64, t_mm: f64, eps_r: f64) -> DiffPairImpedance {
     let b = b_mm.max(1e-3);
     let er = eps_r.max(1.0);
     let single_0 = stripline_wheeler(w_mm, b, 0.0, er);
@@ -514,13 +468,7 @@ pub fn via_parasitics(
         f64::INFINITY
     };
 
-    ViaParasitics {
-        l_nh,
-        c_pf,
-        z_via_ohm,
-        stub_length_mm,
-        f_stub_ghz,
-    }
+    ViaParasitics { l_nh, c_pf, z_via_ohm, stub_length_mm, f_stub_ghz }
 }
 
 // ---------------------------------------------------------------------------
@@ -544,11 +492,7 @@ pub struct CrosstalkResult {
 ///
 /// - Saturated backward coefficient `K_b = 0.25 * (k_C + k_L)`; scales linearly when `2*t_d < t_r`.
 /// - Forward coefficient `K_f = 0.5 * |k_C - k_L| * (t_d / t_r)` (clamped at 0.5).
-pub fn coupled_line_crosstalk(
-    diff: &DiffPairImpedance,
-    coupled_len_mm: f64,
-    rise_time_ns: f64,
-) -> CrosstalkResult {
+pub fn coupled_line_crosstalk(diff: &DiffPairImpedance, coupled_len_mm: f64, rise_time_ns: f64) -> CrosstalkResult {
     let eps_avg = 0.5 * (diff.eps_eff_even + diff.eps_eff_odd);
     let td_ns = (coupled_len_mm * 1e-3) * eps_avg.sqrt() / C0 * 1e9;
     let tr = rise_time_ns.max(1e-3);
@@ -557,12 +501,7 @@ pub fn coupled_line_crosstalk(
     let next_ratio = (kb_sat * ((2.0 * td_ns) / tr).min(1.0)).clamp(1e-6, 0.5);
     let fext_ratio = (0.5 * (diff.k_c - diff.k_l).abs() * (td_ns / tr)).clamp(1e-6, 0.5);
 
-    CrosstalkResult {
-        next_ratio,
-        next_db: 20.0 * next_ratio.log10(),
-        fext_ratio,
-        fext_db: 20.0 * fext_ratio.log10(),
-    }
+    CrosstalkResult { next_ratio, next_db: 20.0 * next_ratio.log10(), fext_ratio, fext_db: 20.0 * fext_ratio.log10() }
 }
 
 // ---------------------------------------------------------------------------
@@ -742,11 +681,7 @@ pub struct L0Report {
 }
 
 /// Runs the complete L0 (<10 ms) evaluator suite on `board` against `intent`.
-pub fn evaluate_l0(
-    board: &BoardModel,
-    intent: &DesignIntent,
-    net_filter: Option<&[String]>,
-) -> L0Report {
+pub fn evaluate_l0(board: &BoardModel, intent: &DesignIntent, net_filter: Option<&[String]>) -> L0Report {
     let mut rep = L0Report {
         min_via_stub_ghz: f64::INFINITY,
         worst_crosstalk_db: -120.0,
@@ -877,11 +812,7 @@ pub fn evaluate_l0(
         }
         // Check via stub resonance for through vias used by top/inner transitions.
         let total_h = board.stackup.total_thickness_mm().max(0.8);
-        let stub_mm = if v.kind == super::board::ViaKind::Through {
-            0.35 * total_h
-        } else {
-            0.0
-        };
+        let stub_mm = if v.kind == super::board::ViaKind::Through { 0.35 * total_h } else { 0.0 };
         let vp = via_parasitics(total_h, v.drill_mm, v.size_mm, v.effective_antipad_mm(), 4.2, stub_mm);
         rep.min_via_stub_ghz = rep.min_via_stub_ghz.min(vp.f_stub_ghz);
     }
@@ -896,23 +827,13 @@ pub fn evaluate_l0(
             continue;
         }
         let tr0 = tracks[0];
-        let layer_t = board
-            .stackup
-            .layers
-            .iter()
-            .find(|l| l.name == tr0.layer)
-            .map(|l| l.thickness_mm)
-            .unwrap_or(0.035);
+        let layer_t =
+            board.stackup.layers.iter().find(|l| l.name == tr0.layer).map(|l| l.thickness_mm).unwrap_or(0.035);
         let is_ext = board.stackup.is_outer_copper(&tr0.layer);
         let ref_plane = board.stackup.adjacent_reference_plane(&tr0.layer);
 
-        let nc_intent = intent
-            .net_classes
-            .iter()
-            .find(|nc| nc.class_name == net.class);
-        let i_op = nc_intent
-            .map(|nc| nc.max_current_a)
-            .unwrap_or(if net.is_power { 2.0 } else { 0.1 });
+        let nc_intent = intent.net_classes.iter().find(|nc| nc.class_name == net.class);
+        let i_op = nc_intent.map(|nc| nc.max_current_a).unwrap_or(if net.is_power { 2.0 } else { 0.1 });
 
         let amp = trace_ampacity(
             &TraceAmpacityInput {
@@ -1061,11 +982,7 @@ pub fn evaluate_l0(
     }
 
     // 6. Decoupling capacitor mounting inductance (capacitors `C*` connected to power + GND).
-    let plane_depth = board
-        .stackup
-        .adjacent_reference_plane("F.Cu")
-        .map(|(_, h, _, _)| h)
-        .unwrap_or(0.2);
+    let plane_depth = board.stackup.adjacent_reference_plane("F.Cu").map(|(_, h, _, _)| h).unwrap_or(0.2);
     for fp in &board.footprints {
         if !fp.refdes.starts_with('C') {
             continue;
@@ -1125,11 +1042,7 @@ pub fn evaluate_l0(
             .filter(|fp| fp.refdes.starts_with('C'))
             .map(|fp| (fp.pos_mm[0] - p0[0]).hypot(fp.pos_mm[1] - p0[1]))
             .fold(f64::INFINITY, f64::min);
-        let loop_span = if nearest_cap.is_finite() {
-            nearest_cap.clamp(2.0, 40.0)
-        } else {
-            8.0
-        };
+        let loop_span = if nearest_cap.is_finite() { nearest_cap.clamp(2.0, 40.0) } else { 8.0 };
         rep.hot_loop_inductance_nh =
             rectangular_loop_inductance_nh(loop_span, 0.5 * loop_span, 1.0, 0.035, Some(plane_depth));
         if rep.hot_loop_inductance_nh > intent.max_hot_loop_nh {
@@ -1150,26 +1063,19 @@ pub fn evaluate_l0(
     }
 
     // 8. Mixed-signal analog-to-digital separation check.
-    let analog_tracks: Vec<&Track> = board
-        .tracks
-        .iter()
-        .filter(|t| board.nets.iter().any(|n| n.name == t.net && n.is_analog))
-        .collect();
-    let hs_tracks: Vec<&Track> = board
-        .tracks
-        .iter()
-        .filter(|t| board.nets.iter().any(|n| n.name == t.net && n.is_high_speed))
-        .collect();
-    let min_sep_req = intent
-        .zones
-        .iter()
-        .find(|z| z.kind == FunctionalZoneKind::Analog)
-        .map(|z| z.min_separation_mm)
-        .unwrap_or(5.0);
+    let analog_tracks: Vec<&Track> =
+        board.tracks.iter().filter(|t| board.nets.iter().any(|n| n.name == t.net && n.is_analog)).collect();
+    let hs_tracks: Vec<&Track> =
+        board.tracks.iter().filter(|t| board.nets.iter().any(|n| n.name == t.net && n.is_high_speed)).collect();
+    let min_sep_req =
+        intent.zones.iter().find(|z| z.kind == FunctionalZoneKind::Analog).map(|z| z.min_separation_mm).unwrap_or(5.0);
     for at in &analog_tracks {
         for ht in &hs_tracks {
-            let d = segment_distance(at.start_mm, at.end_mm, ht.start_mm, ht.end_mm)
-                .min(point_to_segment_distance(at.midpoint_mm(), ht.start_mm, ht.end_mm));
+            let d = segment_distance(at.start_mm, at.end_mm, ht.start_mm, ht.end_mm).min(point_to_segment_distance(
+                at.midpoint_mm(),
+                ht.start_mm,
+                ht.end_mm,
+            ));
             rep.min_analog_digital_sep_mm = rep.min_analog_digital_sep_mm.min(d);
             if d < min_sep_req {
                 rep.checks.push(L0CheckItem {

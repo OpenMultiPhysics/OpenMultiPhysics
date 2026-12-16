@@ -200,7 +200,10 @@ fn check_numerical_integrity(res: &CaseResult) -> AuditCheck {
             category: "Numerical".into(),
             name: "Numerical integrity".into(),
             status: AuditStatus::Pass,
-            detail: format!("all {} channels finite and bounded (|v| <= 1e15); no solver convergence warnings", res.channels.len()),
+            detail: format!(
+                "all {} channels finite and bounded (|v| <= 1e15); no solver convergence warnings",
+                res.channels.len()
+            ),
             residual: None,
         }
     }
@@ -373,9 +376,15 @@ fn check_state_bounds(res: &CaseResult, comp_by_name: &HashMap<&str, &Component>
                 let scale = if ch.unit == "%" { 0.01 } else { 1.0 };
                 let (s_lo, s_hi) = (lo * scale, hi * scale);
                 if s_lo < -0.5 || s_hi > 1.5 {
-                    flag(AuditStatus::Fail, format!("{} | {} out of bounds [{:.3}, {:.3}]", ch.comp, ch.name, s_lo, s_hi));
+                    flag(
+                        AuditStatus::Fail,
+                        format!("{} | {} out of bounds [{:.3}, {:.3}]", ch.comp, ch.name, s_lo, s_hi),
+                    );
                 } else if s_lo < -0.05 || s_hi > 1.05 {
-                    flag(AuditStatus::Warn, format!("{} | {} outside [-0.05, 1.05] (range [{:.3}, {:.3}])", ch.comp, ch.name, s_lo, s_hi));
+                    flag(
+                        AuditStatus::Warn,
+                        format!("{} | {} outside [-0.05, 1.05] (range [{:.3}, {:.3}])", ch.comp, ch.name, s_lo, s_hi),
+                    );
                 }
             }
             ChannelRole::Efficiency => {
@@ -385,7 +394,10 @@ fn check_state_bounds(res: &CaseResult, comp_by_name: &HashMap<&str, &Component>
                 if e_lo < -0.05 || e_hi > 1.0 + 1e-3 {
                     flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.4}, {:.4}]", ch.comp, ch.name, e_lo, e_hi));
                 } else if e_lo < -1e-3 || e_hi > 1.0 + 1e-6 {
-                    flag(AuditStatus::Warn, format!("{} | {} outside [0, 1] (range [{:.6}, {:.6}])", ch.comp, ch.name, e_lo, e_hi));
+                    flag(
+                        AuditStatus::Warn,
+                        format!("{} | {} outside [0, 1] (range [{:.6}, {:.6}])", ch.comp, ch.name, e_lo, e_hi),
+                    );
                 }
             }
             ChannelRole::Cop => {
@@ -401,12 +413,18 @@ fn check_state_bounds(res: &CaseResult, comp_by_name: &HashMap<&str, &Component>
                     if lo < -50.0 || hi > 100.0 {
                         flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
                     } else if lo < -5.0 || hi > 30.0 {
-                        flag(AuditStatus::Warn, format!("{} | {} outside [-5, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
+                        flag(
+                            AuditStatus::Warn,
+                            format!("{} | {} outside [-5, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi),
+                        );
                     }
                 } else if lo < -1e-3 || hi > 100.0 {
                     flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
                 } else if lo < 0.0 || hi > 30.0 {
-                    flag(AuditStatus::Warn, format!("{} | {} outside [0, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
+                    flag(
+                        AuditStatus::Warn,
+                        format!("{} | {} outside [0, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi),
+                    );
                 }
             }
             ChannelRole::GaugePressure
@@ -637,10 +655,7 @@ fn check_static_mechanical_equilibrium(
             c.kind.starts_with("fe_")
                 || (c.kind == "body"
                     && !comp_bool(c, "fixed")
-                    && !matches!(
-                        comp_choice(c, "mass_mode"),
-                        "Given mass (scaled inertia)" | "Point mass"
-                    ))
+                    && !matches!(comp_choice(c, "mass_mode"), "Given mass (scaled inertia)" | "Point mass"))
         });
 
     if g_mag > 1e-12 && !has_unknown_mass {
@@ -694,10 +709,9 @@ fn check_static_mechanical_equilibrium(
 }
 
 fn iface_connected(project: &Project, comp_id: u32, iface: &str) -> bool {
-    project
-        .connections
-        .iter()
-        .any(|cn| (cn.a.comp == comp_id && cn.a.interface == iface) || (cn.b.comp == comp_id && cn.b.interface == iface))
+    project.connections.iter().any(|cn| {
+        (cn.a.comp == comp_id && cn.a.interface == iface) || (cn.b.comp == comp_id && cn.b.interface == iface)
+    })
 }
 
 fn check_thermal_steady_balance(
@@ -750,7 +764,14 @@ fn check_thermal_steady_balance(
     let has_external_heat = project.components.iter().any(|c| {
         matches!(
             c.kind.as_str(),
-            "th_flow" | "th_pump" | "fe_solid" | "heat_flux_bc" | "temperature_bc" | "convection_bc" | "radiation_bc" | "heat_source"
+            "th_flow"
+                | "th_pump"
+                | "fe_solid"
+                | "heat_flux_bc"
+                | "temperature_bc"
+                | "convection_bc"
+                | "radiation_bc"
+                | "heat_source"
         ) || c.kind.starts_with("el_")
             || c.kind.starts_with("gas_")
             || c.kind.starts_with("ref_")
@@ -850,7 +871,8 @@ fn check_refrigeration_first_law(
                 terms.push((i, -1.0));
                 has_evap = true;
             }
-            (Some("ref_compressor") | None, "shaft power") | (Some("ref_compressor"), "power input (shaft)" | "electrical power") => {
+            (Some("ref_compressor") | None, "shaft power")
+            | (Some("ref_compressor"), "power input (shaft)" | "electrical power") => {
                 // the shaft power when published; else the shaft drive's input (equal to it) or the electrical
                 // input times the motor efficiency
                 let shaft = ch.name == "shaft power";
@@ -858,7 +880,10 @@ fn check_refrigeration_first_law(
                     continue;
                 }
                 let (f_loss, eta_m) = match comp {
-                    Some(c) => (comp_num_case(project, res.case, c, "f_loss", 0.0)?, comp_num_case(project, res.case, c, "eta_motor", 0.85)?),
+                    Some(c) => (
+                        comp_num_case(project, res.case, c, "f_loss", 0.0)?,
+                        comp_num_case(project, res.case, c, "eta_motor", 0.85)?,
+                    ),
                     None => (0.0, 1.0),
                 };
                 let to_shaft = if ch.name == "electrical power" { eta_m.clamp(0.05, 1.0) } else { 1.0 };
@@ -936,7 +961,14 @@ fn check_refrigeration_first_law(
                 rel_e * 100.0
             ),
         ),
-        (Some((r, q, rel_l)), None) => (rel_l, format!("Q_cond = {q:.1} W vs Q_evap + (1 − f_loss)·P_shaft = {:.1} W (rel imbalance {:.2}%)", q - r, rel_l * 100.0)),
+        (Some((r, q, rel_l)), None) => (
+            rel_l,
+            format!(
+                "Q_cond = {q:.1} W vs Q_evap + (1 − f_loss)·P_shaft = {:.1} W (rel imbalance {:.2}%)",
+                q - r,
+                rel_l * 100.0
+            ),
+        ),
         (None, _) => return None,
     };
     let status = if rel < 0.05 {
@@ -947,7 +979,13 @@ fn check_refrigeration_first_law(
         AuditStatus::Fail
     };
 
-    Some(AuditCheck { category: "Refrigeration".into(), name: "First-law cycle energy balance".into(), status, detail, residual: Some(rel) })
+    Some(AuditCheck {
+        category: "Refrigeration".into(),
+        name: "First-law cycle energy balance".into(),
+        status,
+        detail,
+        residual: Some(rel),
+    })
 }
 
 #[cfg(test)]
@@ -1012,7 +1050,10 @@ mod tests {
         assert!(a_big.checks[0].detail.contains("1e15"));
 
         let mut r_warn = r.clone();
-        r_warn.log.push("[12:00:00.000 +    0.10 s] warning: 3 Newton solve(s) reached the iteration limit without converging".into());
+        r_warn.log.push(
+            "[12:00:00.000 +    0.10 s] warning: 3 Newton solve(s) reached the iteration limit without converging"
+                .into(),
+        );
         let a_warn = audit_case(&p, &r_warn);
         assert_eq!(a_warn.status, AuditStatus::Warn);
     }
@@ -1214,7 +1255,11 @@ mod tests {
         let mut r_bad = r.clone();
         r_bad.data[2].iter_mut().for_each(|v| *v *= 0.8);
         let bad = audit_case(&p, &r_bad);
-        assert!(bad.checks.iter().any(|c| c.category == "Refrigeration" && c.status == AuditStatus::Warn), "{}", bad.summary);
+        assert!(
+            bad.checks.iter().any(|c| c.category == "Refrigeration" && c.status == AuditStatus::Warn),
+            "{}",
+            bad.summary
+        );
 
         // the same frames from a quasi-steady loop (no stored refrigerant) are a first-law violation
         let mut r_qs = r.clone();

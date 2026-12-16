@@ -62,7 +62,36 @@ fn detect_delimiter(lines: &[&str]) -> Option<char> {
 }
 
 const TEK_KEYS: &[&str] = &[
-    "model", "firmware version", "waveform type", "point format", "horizontal units", "horizontal scale", "sample interval", "record length", "gain", "offset", "trigger point", "source", "vertical units", "vertical scale", "vertical offset", "label", "probe atten", "fastframe count", "time", "yzero", "ymult", "yoff", "xincr", "xzero", "pt_off", "pt_fmt", "nr_pt", "wfid", "hunit", "vunit",
+    "model",
+    "firmware version",
+    "waveform type",
+    "point format",
+    "horizontal units",
+    "horizontal scale",
+    "sample interval",
+    "record length",
+    "gain",
+    "offset",
+    "trigger point",
+    "source",
+    "vertical units",
+    "vertical scale",
+    "vertical offset",
+    "label",
+    "probe atten",
+    "fastframe count",
+    "time",
+    "yzero",
+    "ymult",
+    "yoff",
+    "xincr",
+    "xzero",
+    "pt_off",
+    "pt_fmt",
+    "nr_pt",
+    "wfid",
+    "hunit",
+    "vunit",
 ];
 
 fn time_unit_factor(u: &str) -> Option<f64> {
@@ -78,17 +107,35 @@ fn time_unit_factor(u: &str) -> Option<f64> {
 
 fn is_time_name(n: &str) -> bool {
     let l = n.trim().to_lowercase();
-    matches!(l.as_str(), "time" | "t" | "x" | "x-axis" | "xaxis" | "sequence" | "index" | "second" | "seconds" | "zeit" | "time_s" | "timestamp")
+    matches!(
+        l.as_str(),
+        "time"
+            | "t"
+            | "x"
+            | "x-axis"
+            | "xaxis"
+            | "sequence"
+            | "index"
+            | "second"
+            | "seconds"
+            | "zeit"
+            | "time_s"
+            | "timestamp"
+    )
 }
 
 /// Reads delimited text (see the module documentation for the header variants).
 pub fn read_csv(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
     let text = String::from_utf8_lossy(bytes).to_string();
     let text = text.trim_start_matches('\u{feff}');
-    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| {
-        let t = l.trim();
-        !t.is_empty() && !t.starts_with('#') && !t.starts_with('%') && !t.starts_with("//")
-    }).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#') && !t.starts_with('%') && !t.starts_with("//")
+        })
+        .collect();
     if lines.is_empty() {
         return Err("empty file".into());
     }
@@ -102,7 +149,8 @@ pub fn read_csv(name: &str, bytes: &[u8]) -> Result<DaqFile, String> {
             continue;
         }
         let nc = rows[i].iter().filter(|s| !s.is_empty()).count();
-        let next_ok = i + 1 >= rows.len() || (is_numeric_row(&rows[i + 1]) && rows[i + 1].iter().filter(|s| !s.is_empty()).count() == nc);
+        let next_ok = i + 1 >= rows.len()
+            || (is_numeric_row(&rows[i + 1]) && rows[i + 1].iter().filter(|s| !s.is_empty()).count() == nc);
         if next_ok {
             first_data = Some(i);
             break;

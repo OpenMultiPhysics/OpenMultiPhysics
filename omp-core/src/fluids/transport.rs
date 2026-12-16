@@ -82,9 +82,21 @@ impl PureFluid {
                 ViscDilute::PowersOfT { a, t: e } => a.iter().zip(e.iter()).map(|(ai, ei)| ai * pw(t, *ei)).sum(),
                 ViscDilute::Co2Laesecke => {
                     // Laesecke & Muzny (2017), Eq. (4)
-                    let a = [1749.354893188350, -369.069300007128, 5423856.34887691, -2.21283852168356, -269503.247933569, 73145.021531826, 5.34368649509278];
+                    let a = [
+                        1749.354893188350,
+                        -369.069300007128,
+                        5423856.34887691,
+                        -2.21283852168356,
+                        -269503.247933569,
+                        73145.021531826,
+                        5.34368649509278,
+                    ];
                     let t3 = t.powf(1.0 / 3.0);
-                    let den = a[0] + a[1] * t.powf(1.0 / 6.0) + a[2] * (a[3] * t3).exp() + (a[4] + a[5] * t3) / t3.exp() + a[6] * t.sqrt();
+                    let den = a[0]
+                        + a[1] * t.powf(1.0 / 6.0)
+                        + a[2] * (a[3] * t3).exp()
+                        + (a[4] + a[5] * t3) / t3.exp()
+                        + a[6] * t.sqrt();
                     0.0010055 * t.sqrt() / den
                 }
             },
@@ -124,7 +136,11 @@ impl PureFluid {
             ViscHigher::Rational { t_r, rhom_r, pt, pd, c, ct, cd, q, qt, qd } => {
                 let (tau, delta) = (t / t_r, rhom / rhom_r);
                 let num: f64 = (0..c.len()).map(|i| c[i] * pw(tau, ct[i]) * pw(delta, cd[i])).sum();
-                let den: f64 = if q.is_empty() { 1.0 } else { (0..q.len()).map(|i| q[i] * pw(tau, qt[i]) * pw(delta, qd[i])).sum() };
+                let den: f64 = if q.is_empty() {
+                    1.0
+                } else {
+                    (0..q.len()).map(|i| q[i] * pw(tau, qt[i]) * pw(delta, qd[i])).sum()
+                };
                 1e-6 * pw(tau, *pt) * pw(delta, *pd) * num / den
             }
             ViscHigher::Co2Laesecke => {
@@ -132,7 +148,8 @@ impl PureFluid {
                 let (c1, c2, gamma) = (0.360603235428487, 0.121550806591497, 8.06282737481277);
                 let (tt, rho_tl) = (self.t_triple, 1178.53);
                 let (tr, rr) = (t / tt, rho / rho_tl);
-                let eta_tl = rho_tl.powf(2.0 / 3.0) * (self.data.r_u * tt).sqrt() / (self.m.powf(1.0 / 6.0) * 84446887.43579945);
+                let eta_tl =
+                    rho_tl.powf(2.0 / 3.0) * (self.data.r_u * tt).sqrt() / (self.m.powf(1.0 / 6.0) * 84446887.43579945);
                 eta_tl * (c1 * tr * rr.powi(3) + (rr * rr + rr.powf(gamma)) / (tr - c2))
             }
         };
@@ -194,7 +211,8 @@ impl PureFluid {
     /// mapped into the reference fluid's dome, where the conformal-state equations have no solution) the simple
     /// corresponding state T₀ = T·T_c0/T_c, ρ₀ = ρ·ρ_c0/ρ_c (shape factors 1).
     pub fn conformal_state_or_simple(&self, r0: &PureFluid, t: f64, rho: f64) -> (f64, f64) {
-        self.conformal_state(r0, t, rho).unwrap_or((t * r0.tc / self.tc, rho / self.m * r0.data.rhom_c / self.data.rhom_c))
+        self.conformal_state(r0, t, rho)
+            .unwrap_or((t * r0.tc / self.tc, rho / self.m * r0.data.rhom_c / self.data.rhom_c))
     }
 
     /// The state (T₀ [K], ρ₀ [mol/m³]) of the reference fluid with the same residual Helmholtz energy and
@@ -322,13 +340,35 @@ impl PureFluid {
                 Ok(l0 + lr + lc)
             }
             Conductivity::WaterIapws2011 => Ok(self.water_conductivity(t, rho)),
-            Conductivity::Ecs(e) => self.conductivity_ecs(t, rho, e.f_int, e.f_int_t, e.f_int_tr, e.psi, e.psi_t, e.psi_rhom_r, &e.critical, false),
+            Conductivity::Ecs(e) => self.conductivity_ecs(
+                t,
+                rho,
+                e.f_int,
+                e.f_int_t,
+                e.f_int_tr,
+                e.psi,
+                e.psi_t,
+                e.psi_rhom_r,
+                &e.critical,
+                false,
+            ),
             Conductivity::None => self.conductivity_ecs_estimate(t, rho),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn conductivity_ecs(&self, t: f64, rho: f64, fi: &[f64], fi_t: &[f64], fi_tr: f64, psi_a: &[f64], psi_t: &[f64], psi_r: f64, os: &OlchowySengers, chung: bool) -> Result<f64, String> {
+    fn conductivity_ecs(
+        &self,
+        t: f64,
+        rho: f64,
+        fi: &[f64],
+        fi_t: &[f64],
+        fi_tr: f64,
+        psi_a: &[f64],
+        psi_t: &[f64],
+        psi_r: f64,
+        os: &OlchowySengers,
+        chung: bool,
+    ) -> Result<f64, String> {
         let r0 = super::pure_fluid("R290")?;
         let rhom = rho / self.m;
         let psi: f64 = psi_a.iter().zip(psi_t.iter()).map(|(a, e)| a * pw(rhom / psi_r, *e)).sum();
@@ -353,7 +393,8 @@ impl PureFluid {
         let (tstar, rhostar, pstar) = (647.096, 322.0, 22.064e6);
         let (tb, rb) = (t / tstar, rho / rhostar);
         let (mu0, mu1) = water_visc_helper(tb, rb);
-        let (x_mu, qc, qd, nu, gamma, zeta_0, lambda_0, tbar_r) = (0.068, 1.0 / 1.9, 1.0 / 1.1, 0.630, 1.239, 0.13, 0.06, 1.5);
+        let (x_mu, qc, qd, nu, gamma, zeta_0, lambda_0, tbar_r) =
+            (0.068, 1.0 / 1.9, 1.0 / 1.1, 0.630, 1.239, 0.13, 0.06, 1.5);
         let rw = self.r;
         let ar = self.alphar(t, rho);
         let delta = rb;
@@ -365,13 +406,18 @@ impl PureFluid {
         let dchi = (rb * (drb - drb_r * tbar_r / tb)).max(0.0);
         let zeta = zeta_0 * (dchi / lambda_0).powf(nu / gamma);
         let y = if zeta < 0.3817016416 {
-            0.2 * qc * zeta * (qd * zeta).powi(5) * (1.0 - qc * zeta + (qc * zeta).powi(2) - 765.0 / 504.0 * (qd * zeta).powi(2))
+            0.2 * qc
+                * zeta
+                * (qd * zeta).powi(5)
+                * (1.0 - qc * zeta + (qc * zeta).powi(2) - 765.0 / 504.0 * (qd * zeta).powi(2))
         } else {
             let psi_d = (1.0 + (qd * zeta).powi(2)).powf(-0.5).acos();
             let w = ((qc * zeta - 1.0) / (qc * zeta + 1.0)).abs().sqrt() * (psi_d / 2.0).tan();
             let l = if qc * zeta > 1.0 { ((1.0 + w) / (1.0 - w)).ln() } else { 2.0 * w.abs().atan() };
-            (3.0 * psi_d).sin() / 12.0 - 1.0 / (4.0 * qc * zeta) * (2.0 * psi_d).sin() + 1.0 / (qc * zeta).powi(2) * (1.0 - 1.25 * (qc * zeta).powi(2)) * psi_d.sin()
-                - 1.0 / (qc * zeta).powi(3) * ((1.0 - 1.5 * (qc * zeta).powi(2)) * psi_d - ((qc * zeta).powi(2) - 1.0).abs().powf(1.5) * l)
+            (3.0 * psi_d).sin() / 12.0 - 1.0 / (4.0 * qc * zeta) * (2.0 * psi_d).sin()
+                + 1.0 / (qc * zeta).powi(2) * (1.0 - 1.25 * (qc * zeta).powi(2)) * psi_d.sin()
+                - 1.0 / (qc * zeta).powi(3)
+                    * ((1.0 - 1.5 * (qc * zeta).powi(2)) * psi_d - ((qc * zeta).powi(2) - 1.0).abs().powf(1.5) * l)
         };
         let mu2 = (x_mu * y).exp();
         mu0 * mu1 * mu2 / 1e6
@@ -389,7 +435,9 @@ impl PureFluid {
         let (tstar, rhostar, pstar, lambdastar, mustar) = (647.096, 322.0, 22064000.0, 1e-3, 1e-6);
         let r = 461.51805;
         let (tb, rb) = (t / tstar, rho / rhostar);
-        let l0 = tb.sqrt() / (2.443221e-3 + 1.323095e-2 / tb + 6.770357e-3 / tb.powi(2) - 3.454586e-3 / tb.powi(3) + 4.096266e-4 / tb.powi(4));
+        let l0 = tb.sqrt()
+            / (2.443221e-3 + 1.323095e-2 / tb + 6.770357e-3 / tb.powi(2) - 3.454586e-3 / tb.powi(3)
+                + 4.096266e-4 / tb.powi(4));
         let mut sum = 0.0;
         for (i, row) in L.iter().enumerate() {
             for (j, lij) in row.iter().enumerate() {
@@ -397,7 +445,8 @@ impl PureFluid {
             }
         }
         let l1 = (rb * sum).exp();
-        let (nu, big_gamma, gamma, xi_0, lambda_0, tr_bar, qd_bar) = (0.630, 177.8514, 1.239, 0.13, 0.06, 1.5, 1.0 / 0.4);
+        let (nu, big_gamma, gamma, xi_0, lambda_0, tr_bar, qd_bar) =
+            (0.630, 177.8514, 1.239, 0.13, 0.06, 1.5, 1.0 / 0.4);
         let delta = rho / self.rho_red;
         let ar = self.alphar(t, rho);
         let drhodp = 1.0 / (r * t * (1.0 + 2.0 * rb * ar.d + rb * rb * ar.dd));
@@ -414,7 +463,9 @@ impl PureFluid {
         let z = if y < 1.2e-7 {
             0.0
         } else {
-            2.0 / (PI * y) * (((1.0 - 1.0 / kappa) * y.atan() + y / kappa) - (1.0 - (-1.0 / (1.0 / y + y * y / 3.0 / (rb * rb))).exp()))
+            2.0 / (PI * y)
+                * (((1.0 - 1.0 / kappa) * y.atan() + y / kappa)
+                    - (1.0 - (-1.0 / (1.0 / y + y * y / 3.0 / (rb * rb))).exp()))
         };
         let l2 = big_gamma * rb * (st.cp / r) * tb / mubar * z;
         (l0 * l1 + l2) * lambdastar
@@ -450,7 +501,11 @@ impl PureFluid {
     /// Whether the transport properties come from a fluid-specific correlation (false: corresponding-states
     /// estimate without fitted corrections) and whether the surface tension has a fitted correlation.
     pub fn transport_fitted(&self) -> (bool, bool, bool) {
-        (!matches!(self.data.viscosity, Viscosity::None), !matches!(self.data.conductivity, Conductivity::None), self.data.surface_tension.is_some())
+        (
+            !matches!(self.data.viscosity, Viscosity::None),
+            !matches!(self.data.conductivity, Conductivity::None),
+            self.data.surface_tension.is_some(),
+        )
     }
 
     /// Prandtl number c_p·η/λ at (T, ρ).

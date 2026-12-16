@@ -186,7 +186,6 @@ impl Equil {
 
     /// Equilibrium at fixed T and ρ (or p): writes mass fractions into `y_out` and returns density.
     /// Uses stack arrays when `act.len() <= MAX_E` so the inner Newton loop performs zero heap allocations.
-    #[allow(clippy::too_many_arguments)]
     fn solve_t_into(
         &self,
         mech: &Mech,
@@ -636,28 +635,63 @@ impl Equil {
     }
 
     /// Equilibrium at fixed density and specific internal energy, writing `Y` into `y_out` in place.
-    pub fn uv_into(&self, mech: &Mech, rho: f64, e: f64, y0: &[f64], t_guess: f64, warm: &mut Warm, y_out: &mut [f64]) -> Option<f64> {
+    pub fn uv_into(
+        &self,
+        mech: &Mech,
+        rho: f64,
+        e: f64,
+        y0: &[f64],
+        t_guess: f64,
+        warm: &mut Warm,
+        y_out: &mut [f64],
+    ) -> Option<f64> {
         self.outer_into(mech, Fix::Rho(rho), y0, t_guess, warm, y_out, |mix, t, _, _| mix.e(t) - e)
     }
 
     /// Equilibrium at fixed density and specific internal energy: (T, Y).
-    pub fn uv(&self, mech: &Mech, rho: f64, e: f64, y0: &[f64], t_guess: f64, warm: &mut Warm) -> Option<(f64, Vec<f64>)> {
+    pub fn uv(
+        &self,
+        mech: &Mech,
+        rho: f64,
+        e: f64,
+        y0: &[f64],
+        t_guess: f64,
+        warm: &mut Warm,
+    ) -> Option<(f64, Vec<f64>)> {
         let mut y = vec![0.0; self.w.len()];
         let t = self.uv_into(mech, rho, e, y0, t_guess, warm, &mut y)?;
         Some((t, y))
     }
 
     /// Equilibrium at fixed pressure and specific enthalpy: (T, Y).
-    pub fn hp(&self, mech: &Mech, p: f64, h: f64, y0: &[f64], t_guess: f64, warm: &mut Warm) -> Option<(f64, Vec<f64>)> {
+    pub fn hp(
+        &self,
+        mech: &Mech,
+        p: f64,
+        h: f64,
+        y0: &[f64],
+        t_guess: f64,
+        warm: &mut Warm,
+    ) -> Option<(f64, Vec<f64>)> {
         let mut y = vec![0.0; self.w.len()];
         let t = self.outer_into(mech, Fix::P(p), y0, t_guess, warm, &mut y, |mix, t, _, _| mix.h(t) - h)?;
         Some((t, y))
     }
 
     /// Equilibrium at fixed pressure and specific entropy: (T, Y).
-    pub fn sp(&self, mech: &Mech, p: f64, s: f64, y0: &[f64], t_guess: f64, warm: &mut Warm) -> Option<(f64, Vec<f64>)> {
+    pub fn sp(
+        &self,
+        mech: &Mech,
+        p: f64,
+        s: f64,
+        y0: &[f64],
+        t_guess: f64,
+        warm: &mut Warm,
+    ) -> Option<(f64, Vec<f64>)> {
         let mut y = vec![0.0; self.w.len()];
-        let t = self.outer_into(mech, Fix::P(p), y0, t_guess, warm, &mut y, |mix, t, yy, _| entropy_with_mix(mech, mix, t, p, yy) - s)?;
+        let t = self.outer_into(mech, Fix::P(p), y0, t_guess, warm, &mut y, |mix, t, yy, _| {
+            entropy_with_mix(mech, mix, t, p, yy) - s
+        })?;
         Some((t, y))
     }
 }

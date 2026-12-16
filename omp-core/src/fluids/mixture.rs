@@ -107,7 +107,12 @@ fn fbeta(xi: f64, xj: f64, b: f64) -> (f64, f64, f64) {
 
 impl Mixture {
     /// The mixture of `comps` with mole fractions `z` and the binary parameters of `pairs`.
-    pub fn new(name: &str, comps: Vec<&'static PureFluid>, z: Vec<f64>, pairs: &'static [BinaryPair]) -> Result<Mixture, String> {
+    pub fn new(
+        name: &str,
+        comps: Vec<&'static PureFluid>,
+        z: Vec<f64>,
+        pairs: &'static [BinaryPair],
+    ) -> Result<Mixture, String> {
         let n = comps.len();
         if n < 2 || z.len() != n {
             return Err(format!("{name}: a mixture needs at least two components and one mole fraction each"));
@@ -157,7 +162,12 @@ impl Mixture {
     }
 
     /// The mixture with the nominal mass fractions `w`.
-    pub fn from_mass(name: &str, comps: Vec<&'static PureFluid>, w: &[f64], pairs: &'static [BinaryPair]) -> Result<Mixture, String> {
+    pub fn from_mass(
+        name: &str,
+        comps: Vec<&'static PureFluid>,
+        w: &[f64],
+        pairs: &'static [BinaryPair],
+    ) -> Result<Mixture, String> {
         let z: Vec<f64> = comps.iter().zip(w).map(|(c, wi)| wi / c.m).collect();
         Mixture::new(name, comps, z, pairs)
     }
@@ -384,7 +394,13 @@ impl Mixture {
 
     /// [`Mixture::flash_p_beta`] for the overall composition z: [`Mixture::flash_direct`] from a guess,
     /// else (or when that fails) Newton on the K-factors with the phase densities solved inside.
-    pub fn flash_p_beta_z(&self, p: f64, beta: f64, z: &[f64], guess: Option<&Equilibrium>) -> Result<Equilibrium, String> {
+    pub fn flash_p_beta_z(
+        &self,
+        p: f64,
+        beta: f64,
+        z: &[f64],
+        guess: Option<&Equilibrium>,
+    ) -> Result<Equilibrium, String> {
         if let Some(g) = guess {
             if let Ok(e) = self.flash_direct(p, beta, z, g) {
                 return Ok(e);
@@ -395,7 +411,8 @@ impl Mixture {
 
     fn flash_k(&self, p: f64, beta: f64, z: &[f64], guess: Option<&Equilibrium>) -> Result<Equilibrium, String> {
         let n = self.n();
-        let err = || format!("{}: phase equilibrium at {p:.0} Pa, vapor fraction {beta:.3} did not converge", self.name);
+        let err =
+            || format!("{}: phase equilibrium at {p:.0} Pa, vapor fraction {beta:.3} did not converge", self.name);
         // unknowns: ln K (n), ln T
         let mut u = vec![0.0; n + 1];
         let mut rho_g: (Option<f64>, Option<f64>) = (None, None);
@@ -510,7 +527,8 @@ impl Mixture {
     pub fn flash_direct(&self, p: f64, beta: f64, z: &[f64], g: &Equilibrium) -> Result<Equilibrium, String> {
         let n = self.n();
         let m = 2 * n + 1;
-        let err = || format!("{}: phase equilibrium at {p:.0} Pa, vapor fraction {beta:.3} did not converge", self.name);
+        let err =
+            || format!("{}: phase equilibrium at {p:.0} Pa, vapor fraction {beta:.3} did not converge", self.name);
         let mut u = vec![0.0; m];
         u[0] = g.t.ln();
         u[1] = g.liq.rhom.ln();
@@ -666,7 +684,11 @@ impl Mixture {
     }
 
     /// Bubble and dew points at p [Pa] of the nominal composition.
-    pub fn bubble_dew(&self, p: f64, guess: Option<(&Equilibrium, &Equilibrium)>) -> Result<(Equilibrium, Equilibrium), String> {
+    pub fn bubble_dew(
+        &self,
+        p: f64,
+        guess: Option<(&Equilibrium, &Equilibrium)>,
+    ) -> Result<(Equilibrium, Equilibrium), String> {
         let b = self.flash_p_beta(p, 0.0, guess.map(|g| g.0))?;
         let d = self.flash_p_beta(p, 1.0, guess.map(|g| g.1).or(Some(&b)))?;
         Ok((b, d))

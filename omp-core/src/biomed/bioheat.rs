@@ -395,13 +395,7 @@ where
         }
     }
 
-    BioheatResult {
-        coords_m: coords,
-        times_s: times,
-        temp_history_k: history,
-        final_temp_k: t_cur,
-        cem43_min: cem43,
-    }
+    BioheatResult { coords_m: coords, times_s: times, temp_history_k: history, final_temp_k: t_cur, cem43_min: cem43 }
 }
 
 #[cfg(test)]

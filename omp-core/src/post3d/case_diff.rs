@@ -11,8 +11,8 @@
 //! $\|d\|_1 = \sum w_a |d_a| / V$ (mean absolute difference), $\|d\|_2 = \sqrt{\sum w_a d_a^2 / V}$,
 //! $\|d\|_\infty = \max |d_a|$, and the relative norm $\|d\|_2 / \|f_A\|_2$.
 
-use super::mapper::{map_nodal, MapMethod};
-use super::{norm, sub, TetMesh, V3};
+use super::mapper::{MapMethod, map_nodal};
+use super::{TetMesh, V3, norm, sub};
 
 /// True when the two meshes have identical connectivity and node coordinates (to 1e-12 of the size).
 pub fn same_mesh(a: &TetMesh, b: &TetMesh) -> bool {
@@ -45,7 +45,14 @@ pub struct DiffReport {
 }
 
 /// Difference of the nodal fields `fa` (on `a`) and `fb` (on `b`).
-pub fn diff_field(name: &str, a: &TetMesh, fa: &[f64], b: &TetMesh, fb: &[f64], method: Option<MapMethod>) -> Result<DiffReport, String> {
+pub fn diff_field(
+    name: &str,
+    a: &TetMesh,
+    fa: &[f64],
+    b: &TetMesh,
+    fb: &[f64],
+    method: Option<MapMethod>,
+) -> Result<DiffReport, String> {
     if fa.len() != a.n_nodes() || fb.len() != b.n_nodes() {
         return Err("field sizes do not match their meshes".into());
     }

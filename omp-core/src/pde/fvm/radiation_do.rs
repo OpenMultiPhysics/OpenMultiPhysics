@@ -66,7 +66,7 @@
 //!
 //! Walls are gray (the same ε in every band), the usual simplification of the WSGG model.
 
-use super::mesh::{dot, norm, scale, sub, Mesh, V3};
+use super::mesh::{Mesh, V3, dot, norm, scale, sub};
 
 /// Stefan–Boltzmann constant [W/(m²·K⁴)] (CODATA 2018).
 pub const SIGMA_SB: f64 = 5.670374419e-8;
@@ -103,7 +103,13 @@ pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
                 p0 = p1;
                 p1 = p2;
             }
-            let pn = if n == 0 { 1.0 } else if n == 1 { z } else { p1 };
+            let pn = if n == 0 {
+                1.0
+            } else if n == 1 {
+                z
+            } else {
+                p1
+            };
             let pm = if n == 1 { 1.0 } else { p0 };
             dp = n as f64 * (z * pn - pm) / (z * z - 1.0);
             let dz = pn / dp;
@@ -140,7 +146,10 @@ pub fn directions(q: Quadrature, dim: usize) -> Result<Directions, String> {
             let (mu, cls): (Vec<f64>, Vec<([usize; 3], f64)>) = match n {
                 2 => (vec![0.577_350_3], vec![([0, 0, 0], std::f64::consts::FRAC_PI_2)]),
                 4 => (vec![0.295_875_9, 0.908_248_3], vec![([0, 0, 1], std::f64::consts::PI / 6.0)]),
-                6 => (vec![0.183_867_0, 0.695_051_4, 0.965_601_3], vec![([0, 0, 2], 0.160_951_7), ([0, 1, 1], 0.362_646_9)]),
+                6 => (
+                    vec![0.183_867_0, 0.695_051_4, 0.965_601_3],
+                    vec![([0, 0, 2], 0.160_951_7), ([0, 1, 1], 0.362_646_9)],
+                ),
                 8 => (
                     vec![0.142_255_5, 0.577_350_3, 0.804_008_7, 0.979_554_3],
                     vec![([0, 0, 3], 0.171_235_9), ([0, 1, 2], 0.099_228_4), ([1, 1, 1], 0.461_717_9)],
@@ -228,7 +237,8 @@ pub fn blackbody_fraction(lambda_t: f64) -> f64 {
         (c * s).clamp(0.0, 1.0)
     } else {
         let z2 = z * z;
-        let poly = 1.0 / 3.0 - z / 8.0 + z2 / 60.0 - z2 * z2 / 5040.0 + z2 * z2 * z2 / 272_160.0 - z2 * z2 * z2 * z2 / 13_305_600.0;
+        let poly = 1.0 / 3.0 - z / 8.0 + z2 / 60.0 - z2 * z2 / 5040.0 + z2 * z2 * z2 / 272_160.0
+            - z2 * z2 * z2 * z2 / 13_305_600.0;
         (1.0 - c * z * z2 * poly).clamp(0.0, 1.0)
     }
 }
@@ -254,17 +264,41 @@ impl Spectral {
         // (k_j [1/(atm m)], b_j1, b_j2 [1/K], b_j3 [1/K²], b_j4 [1/K³])
         let set: [(f64, [f64; 4]); 3] = if pw_over_pc <= 1.0 / 3.0 {
             // p_w → 0: CO₂ only
-            [(0.3966, [0.4334e-1, 2.620e-4, -1.560e-7, 2.565e-11]), (15.64, [-0.4814e-1, 2.822e-4, -1.794e-7, 3.274e-11]), (394.3, [0.5492e-1, 0.1087e-4, -0.3500e-7, 0.9123e-11])]
+            [
+                (0.3966, [0.4334e-1, 2.620e-4, -1.560e-7, 2.565e-11]),
+                (15.64, [-0.4814e-1, 2.822e-4, -1.794e-7, 3.274e-11]),
+                (394.3, [0.5492e-1, 0.1087e-4, -0.3500e-7, 0.9123e-11]),
+            ]
         } else if pw_over_pc <= 1.4 {
-            [(0.4303, [5.150e-1, -2.303e-4, 0.9779e-7, -1.494e-11]), (7.055, [0.7749e-1, 3.399e-4, -2.297e-7, 3.770e-11]), (178.1, [1.907e-1, -1.824e-4, 0.5608e-7, -0.5122e-11])]
+            [
+                (0.4303, [5.150e-1, -2.303e-4, 0.9779e-7, -1.494e-11]),
+                (7.055, [0.7749e-1, 3.399e-4, -2.297e-7, 3.770e-11]),
+                (178.1, [1.907e-1, -1.824e-4, 0.5608e-7, -0.5122e-11]),
+            ]
         } else if pw_over_pc <= 5.0 {
-            [(0.4201, [6.508e-1, -5.551e-4, 3.029e-7, -5.353e-11]), (6.516, [-0.2504e-1, 6.112e-4, -3.882e-7, 6.528e-11]), (131.9, [2.718e-1, -3.118e-4, 1.221e-7, -1.612e-11])]
+            [
+                (0.4201, [6.508e-1, -5.551e-4, 3.029e-7, -5.353e-11]),
+                (6.516, [-0.2504e-1, 6.112e-4, -3.882e-7, 6.528e-11]),
+                (131.9, [2.718e-1, -3.118e-4, 1.221e-7, -1.612e-11]),
+            ]
         } else if pw_atm <= 0.5 {
-            [(0.4098, [5.977e-1, -5.119e-4, 3.042e-7, -5.564e-11]), (6.325, [0.5677e-1, 3.333e-4, -1.967e-7, 2.718e-11]), (120.5, [1.800e-1, -2.334e-4, 1.008e-7, -1.454e-11])]
+            [
+                (0.4098, [5.977e-1, -5.119e-4, 3.042e-7, -5.564e-11]),
+                (6.325, [0.5677e-1, 3.333e-4, -1.967e-7, 2.718e-11]),
+                (120.5, [1.800e-1, -2.334e-4, 1.008e-7, -1.454e-11]),
+            ]
         } else {
-            [(0.4496, [6.324e-1, -8.358e-4, 6.135e-7, -13.03e-11]), (7.113, [-0.2016e-1, 7.145e-4, -5.212e-7, 9.868e-11]), (119.7, [3.500e-1, -5.040e-4, 2.425e-7, -3.888e-11])]
+            [
+                (0.4496, [6.324e-1, -8.358e-4, 6.135e-7, -13.03e-11]),
+                (7.113, [-0.2016e-1, 7.145e-4, -5.212e-7, 9.868e-11]),
+                (119.7, [3.500e-1, -5.040e-4, 2.425e-7, -3.888e-11]),
+            ]
         };
-        Spectral::Wsgg { kappa: set.iter().map(|s| s.0 * p_atm).collect(), b: set.iter().map(|s| s.1).collect(), t_range: (600.0, 2400.0) }
+        Spectral::Wsgg {
+            kappa: set.iter().map(|s| s.0 * p_atm).collect(),
+            b: set.iter().map(|s| s.1).collect(),
+            t_range: (600.0, 2400.0),
+        }
     }
 
     /// Number of bands (gray gases including the transparent one).
@@ -319,7 +353,9 @@ impl Spectral {
     fn validate(&self) -> Result<(), String> {
         match self {
             Spectral::Gray { kappa } if *kappa < 0.0 => Err("absorption coefficient must not be negative".into()),
-            Spectral::Wsgg { kappa, b, .. } if kappa.len() != b.len() || kappa.iter().any(|k| *k < 0.0) => Err("WSGG: one non-negative κ per set of b coefficients".into()),
+            Spectral::Wsgg { kappa, b, .. } if kappa.len() != b.len() || kappa.iter().any(|k| *k < 0.0) => {
+                Err("WSGG: one non-negative κ per set of b coefficients".into())
+            }
             Spectral::Bands { edges, kappa } => {
                 if kappa.len() != edges.len() + 1 {
                     return Err("banded model: number of bands must be number of interior edges + 1".into());
@@ -396,7 +432,13 @@ pub struct DoSolver {
 }
 
 impl DoSolver {
-    pub fn new(mesh: &Mesh, quadrature: Quadrature, spectral: Spectral, sigma_s: f64, bc: Vec<RadBc>) -> Result<Self, String> {
+    pub fn new(
+        mesh: &Mesh,
+        quadrature: Quadrature,
+        spectral: Spectral,
+        sigma_s: f64,
+        bc: Vec<RadBc>,
+    ) -> Result<Self, String> {
         if bc.len() != mesh.patches.len() {
             return Err(format!("radiation: {} boundary conditions for {} patches", bc.len(), mesh.patches.len()));
         }
@@ -427,7 +469,11 @@ impl DoSolver {
             .iter()
             .map(|s| {
                 let mut o: Vec<usize> = (0..nc).collect();
-                o.sort_by(|&a, &b| dot(*s, mesh.cell_center[a]).partial_cmp(&dot(*s, mesh.cell_center[b])).unwrap_or(std::cmp::Ordering::Equal));
+                o.sort_by(|&a, &b| {
+                    dot(*s, mesh.cell_center[a])
+                        .partial_cmp(&dot(*s, mesh.cell_center[b]))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
                 o
             })
             .collect();
@@ -442,7 +488,14 @@ impl DoSolver {
         for i in 0..nb {
             let f = ni + i;
             let n = mesh.normal(f);
-            half[i] = dirs.s.iter().zip(&dirs.w).filter(|(s, _)| dot(**s, n) < 0.0).map(|(s, w)| w * dot(*s, n).abs()).sum::<f64>().max(1e-300);
+            half[i] = dirs
+                .s
+                .iter()
+                .zip(&dirs.w)
+                .filter(|(s, _)| dot(**s, n) < 0.0)
+                .map(|(s, w)| w * dot(*s, n).abs())
+                .sum::<f64>()
+                .max(1e-300);
             if bc[face_patch[i]] == RadBc::Symmetry {
                 mirror[i] = dirs
                     .s
@@ -491,7 +544,8 @@ impl DoSolver {
     fn boundary_intensity(&self, i: usize, j: usize, m: usize, owner: usize, q_in: f64, band_base: usize) -> f64 {
         match self.bc[self.face_patch[i]] {
             RadBc::Wall { t, emissivity } => {
-                (emissivity * self.spectral.weight(j, t) * SIGMA_SB * t.powi(4) + (1.0 - emissivity) * q_in) / self.half[i]
+                (emissivity * self.spectral.weight(j, t) * SIGMA_SB * t.powi(4) + (1.0 - emissivity) * q_in)
+                    / self.half[i]
             }
             RadBc::Open { t } => self.spectral.weight(j, t) * SIGMA_SB * t.powi(4) / self.half[i],
             RadBc::Symmetry => self.intensity[band_base + self.mirror[i][m] as usize][owner],
@@ -525,7 +579,10 @@ impl DoSolver {
             let kappa = self.spectral.kappa(j);
             let beta = kappa + self.sigma_s;
             let base = j * nd;
-            let ib: Vec<f64> = t.iter().map(|&tc| self.spectral.weight(j, tc) * SIGMA_SB * tc.powi(4) / std::f64::consts::PI).collect();
+            let ib: Vec<f64> = t
+                .iter()
+                .map(|&tc| self.spectral.weight(j, tc) * SIGMA_SB * tc.powi(4) / std::f64::consts::PI)
+                .collect();
             let mut q_in = vec![0.0; nb];
             // incident flux from the warm start
             for (i, q) in q_in.iter_mut().enumerate() {
@@ -609,7 +666,8 @@ impl DoSolver {
                 let mut out = 0.0;
                 for m in 0..nd {
                     if sdot[m][f] < 0.0 {
-                        out += self.dirs.w[m] * (-sdot[m][f]) / mesh.mag_sf[f] * self.boundary_intensity(i, j, m, o, q_in[i], base);
+                        out += self.dirs.w[m] * (-sdot[m][f]) / mesh.mag_sf[f]
+                            * self.boundary_intensity(i, j, m, o, q_in[i], base);
                     }
                 }
                 res.wall_incident[i] += q_in[i];
@@ -619,7 +677,11 @@ impl DoSolver {
         for c in 0..nc {
             res.source[c] = -res.div_q[c];
             // dS/dT = −4 d/dT Σ κ_j a_j(T) σT⁴ (central difference in T)
-            let e = |tt: f64| (0..nbands).map(|j| self.spectral.kappa(j) * self.spectral.weight(j, tt)).sum::<f64>() * SIGMA_SB * tt.powi(4);
+            let e = |tt: f64| {
+                (0..nbands).map(|j| self.spectral.kappa(j) * self.spectral.weight(j, tt)).sum::<f64>()
+                    * SIGMA_SB
+                    * tt.powi(4)
+            };
             let h = 1e-3 * t[c].abs().max(1.0);
             res.source_dt[c] = -4.0 * (e(t[c] + h) - e((t[c] - h).max(0.0))) / (t[c] + h - (t[c] - h).max(0.0));
         }

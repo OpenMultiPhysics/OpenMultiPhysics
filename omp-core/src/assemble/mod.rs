@@ -1,0 +1,1206 @@
+//! Turns a model map (components + connections) into a Chrono system.
+//!
+//! Connection semantics:
+//! * Interfaces wired together form a *node*. Owner interfaces (bodies, shafts, beam ends, edges,
+//!   faces, connection areas of FE parts, vehicle chassis) contribute their Chrono object;
+//!   connector interfaces (joints, springs, gears, boundary conditions, probes ...) act on the
+//!   node's primary owner.
+//! * Several owners in one node are rigidly joined (fixed joint, node attachment, node
+//!   weld, unit-ratio shaft gear). Distributed owners (node sets) without a body are tied
+//!   to an automatically created rigid spider frame at their centroid.
+//! * Joints attached to a node set act on such a spider frame.
+//! * An unconnected joint interface is attached to ground.
+//! * Objects carry no boundary conditions of their own: supports, imposed motions, loads,
+//!   temperatures and heat loads come from boundary-condition components.
+
+mod bcs;
+mod connectors;
+mod detect;
+mod fe;
+mod live;
+mod pipeline;
+mod probes;
+
+use crate::chrono::{BodySpec, FrameRef, Sim};
+use crate::math::{qconj, v3_add as add, v3_sub as sub};
+use crate::model::{FnSpec, Project};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use connectors::attach;
+use live::fn_live_bounds;
+use pipeline::assemble_impl;
+
+pub use crate::math::{euler_quat, palette, parse_points, qmul, qrot, quat_euler};
+pub use crate::params::{P, parse_cap_hardening};
+pub use crate::scene::{
+    AnalysisReq, Anchor, ArrowMeta, ArrowSrc, DynTerrain, LinkStyle, MultiRateState, NodeSet, NodeSrc, SetRef, TriSurf,
+};
+pub use detect::{
+    MULTICORE_AUTO_BODIES, granular_centers, has_joint_limits, has_unreduced_linear_fea, multicore_compatible,
+    needs_chrono, needs_linearized_euler, particle_cloud_centers, recommended_rt_fe_solver, use_multicore,
+};
+pub use probes::{EvalCache, SolverConvSnap, eval_probe};
+
+/// Source of an output channel.
+#[derive(Clone, Debug)]
+pub enum Probe {
+    /// index into `Sim::body_get` (pos 0-2, quat 3-6, vel 7-9, angvel 10-12, acc 13-15);
+    /// 100 = speed magnitude, 101-103 Euler angles (roll, pitch, yaw) [deg], 104 |ω|
+    Body(i32, usize),
+    /// index into `Sim::body_get_ext` (angacc 0-2, contact force 3-5, contact torque 6-8,
+    /// kinetic energy 9, mass 10, potential energy 11); 20 = |contact force|
+    BodyExt(i32, usize),
+    /// point fixed to a body (local coordinates): 0-2 position, 3-5 velocity, 6-8 acceleration, 9 |v|, 10-12 displacement
+    Point(i32, [f64; 3], usize, [f64; 3]),
+    /// two body points: 0 distance, 1 distance rate, 2-4 relative position (B − A), 5-7 relative velocity
+    Relative(i32, [f64; 3], i32, [f64; 3], usize),
+    /// angle, speed, acceleration, 3 = speed in rpm
+    Shaft(i32, usize),
+    /// index into `Sim::item_get`; 100 = magnitude of entries 0-2, 101 = magnitude of 3-5
+    Item(i32, usize),
+    /// displacement component (0-2) or magnitude (3) of a node relative to its initial position
+    NodeDisp(i32, usize, [f64; 3]),
+    /// mean displacement (0-2, magnitude 3) or maximum magnitude (4) over a node set
+    SetDisp(Arc<SetRef>, usize),
+    /// temperature over a node set of a multiphysics part: 0 min, 1 max, 2 mean
+    SetTemp(Arc<SetRef>, usize),
+    /// scalar field (Tetra 4_P) over nodes: 0 min, 1 max, 2 mean
+    Field(Arc<Vec<i32>>, usize),
+    /// von Mises stress of a part: (part, elements, 0 max / 1 mean)
+    Stress(i32, usize, usize),
+    /// equivalent plastic strain of a multiphysics J2 solid: (solid, elements, 0 max / 1 mean over the elements)
+    MpPlastic(i32, usize, usize),
+    /// other stress scalars of a part: (part, elements, 1 max principal (max over elements) / 2 min principal (min) /
+    /// 3 mean hydrostatic (value of largest magnitude))
+    StressKind(i32, usize, usize),
+    /// section resultant of a line part (`Sim::fe_part_section`): 0 N, 1 Vy, 2 Vz, 3 T, 4 My, 5 Mz, 6 bar axial stress
+    Section(i32, usize),
+    /// velocity (0-2, magnitude 3) and acceleration (4-6, magnitude 7) of an FEA node
+    NodeKin(i32, usize),
+    /// peak beam stress [Pa] over IGA beam parts (part, c, A, I) once t >= t_skip
+    BeamStress(Arc<Vec<(i32, f64, f64, f64)>>, f64),
+    /// quantity of an electrostatics part (`fe::electro::Post`)
+    Electro(Arc<crate::fe::electro::Post>, crate::fe::electro::Quantity),
+    /// a ChFunction value times a scale
+    Func(i32, f64),
+    /// whole model: 0 KE bodies, 1 KE shafts, 2 PE gravity, 3 contacts, 4 total mechanical energy
+    Energy(usize),
+    /// solver and contact diagnostics of the whole model: 0 Newton iterations of the last step, 1 iterative
+    /// solver iterations, 2 iterative solver error, 3 wall time of the step [s], 4 real-time factor,
+    /// 5 largest link constraint violation, 6 deepest contact penetration, 7 largest normal contact force,
+    /// 8 total normal contact force
+    SysStat(usize),
+    /// solver convergence indicators emitted automatically under the `Solver` channel group
+    Conv(u8),
+    /// number of contacts of a body
+    BodyContacts(i32),
+    /// peridynamic matter: 0 nodes, 1 bonds, 2 broken bonds, 3 mean / 4 max node speed,
+    /// 5 broken fraction
+    Peri(i32, usize),
+    /// Chrono::Vehicle output index (see `omp_vehicle_get`)
+    Vehicle(i32, usize),
+    /// a set of bodies (granular material): 0 mean z, 1 max z, 2 max speed, 3 kinetic energy,
+    /// 4 mean speed
+    Bodies(Arc<Vec<i32>>, usize),
+    /// output of the electrical circuit (index into the circuit's output vector)
+    Circuit(usize),
+    /// output of the lumped thermal network (index into its output vector)
+    Thermal(usize),
+    /// output of the gas dynamics network (index into its output vector)
+    Gas(usize),
+    /// output of the CFD domains (index into their output vector)
+    Cfd(usize),
+    /// output of the SPH domains (index into their output vector)
+    Sph(usize),
+    /// output of the refrigerant loops (index into their output vector)
+    Refrig(usize),
+    /// output of the liquid hydraulic network (index into its output vector)
+    Hyd(usize),
+    /// output of the magnetics solver (index into `MagRuntime::out`)
+    Mag(usize),
+    /// output of the valvetrain dynamics: shared output buffer of the valvetrain and the index into it
+    Vt(Arc<std::sync::Mutex<Vec<f64>>>, usize),
+    /// a constant (parameter of a boundary condition)
+    Value(f64),
+    /// another probe times a factor
+    Scaled(Arc<Probe>, f64),
+    /// sum of probes
+    Sum(Arc<Vec<Probe>>),
+    /// Euclidean norm of probes
+    Norm(Arc<Vec<Probe>>),
+    /// product of two probes
+    Prod(Arc<Probe>, Arc<Probe>),
+    /// time derivative of a ChFunction times a scale
+    FuncDer(i32, f64),
+    /// sum of entry `k` of `Sim::item_get` over several items (supports on node sets)
+    ItemSum(Arc<Vec<i32>>, usize),
+    /// value `k` of a boundary monitor (`Sim::monitor_add`)
+    Monitor(i32, usize),
+    /// heat exchange of a thermal surface with a fluid (h·A, `rad` = false) or an environment (ε·σ·A, `rad` = true) at the
+    /// temperature f(t): what 0 = heat flow into the part [W], 1 = the fluid / environment temperature [K]
+    SurfHeat { set: Arc<SetRef>, fid: i32, coef: f64, rad: bool, what: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct Channel {
+    pub comp: String,
+    pub name: String,
+    pub unit: String,
+    pub probe: Probe,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Visual {
+    /// shape 0 box (dims = size), 1 sphere (r), 2 cylinder (r, length, axis 0/1/2),
+    /// 3 ellipsoid (semi-axes), 4 triangle surface (`surf`), 5 point
+    Body {
+        id: i32,
+        comp: u32,
+        shape: u8,
+        dims: [f64; 3],
+        offset: [f64; 3],
+        color: [u8; 3],
+        name: String,
+        surf: Option<Arc<TriSurf>>,
+    },
+    Floor {
+        height: f64,
+        size: f64,
+    },
+    Mesh {
+        comp: u32,
+        src: NodeSrc,
+        /// node ids (global or mp-local) of the mesh's local nodes
+        nodes: Arc<Vec<i32>>,
+        tris: Arc<Vec<[u32; 3]>>,
+        /// element of each triangle (stress coloring)
+        tri_elem: Arc<Vec<u32>>,
+        lines: Arc<Vec<[u32; 2]>>,
+        color: [u8; 3],
+        name: String,
+        /// index into `Built::stress_parts`
+        stress: Option<usize>,
+        scalar: bool,
+        /// index into `Built::electro` / `Snapshot::efield` (|E| per element of an electrostatics part)
+        efield: Option<usize>,
+        /// radius of the section of a 1D part (beam, cable, truss) [m]: drawn as a tube (0: thin lines)
+        #[serde(default)]
+        line_radius: f32,
+    },
+    /// `l0`: free length of a spring / housing length of an actuator [m]; `r`: coil radius of a spring [m]
+    /// (0: the viewer derives both from the first frame)
+    Link {
+        a: Anchor,
+        b: Anchor,
+        style: LinkStyle,
+        comp: u32,
+        #[serde(default)]
+        l0: f64,
+        #[serde(default)]
+        r: f64,
+    },
+    Joint {
+        at: Anchor,
+        axis: [f64; 3],
+        comp: u32,
+        name: String,
+    },
+    /// joint or drivetrain part drawn as a glyph (revolute pin, motor housing and rotor, gear teeth, belt): `at` is the
+    /// anchor on the guide / stator body (or the second gear), `first` on the moving / rotor body (or the first gear)
+    Glyph {
+        at: Anchor,
+        first: Anchor,
+        glyph: crate::mechviz::glyph::Glyph,
+        comp: u32,
+        name: String,
+    },
+    /// boundary condition / probe marker
+    Marker {
+        at: Anchor,
+        comp: u32,
+        name: String,
+        kind: char,
+    },
+    /// ground of a vehicle terrain: a height grid (static), or deformable SCM soil whose heights are
+    /// tiles in `Snapshot::soil[dynamic]` (the grid then gives the extent of the soil patch)
+    Terrain {
+        comp: u32,
+        dynamic: Option<usize>,
+        x0: f64,
+        y0: f64,
+        dx: f64,
+        dy: f64,
+        nx: usize,
+        ny: usize,
+        heights: Arc<Vec<f32>>,
+        base: f64,
+        deformable: bool,
+    },
+    /// particles of a cloud (positions in `Snapshot::particles[cloud]`)
+    Particles {
+        comp: u32,
+        cloud: usize,
+        radius: f64,
+        color: [u8; 3],
+        name: String,
+    },
+    /// a valve of a valvetrain (`vt_valve`) with its cam, followers and spring, drawn from the per-frame values in
+    /// `Snapshot::scalars` (see [`crate::valvetrain::viz`]): the valvetrain is not made of Chrono bodies
+    Valvetrain {
+        comp: u32,
+        name: String,
+        viz: Arc<crate::valvetrain::viz::Viz>,
+    },
+}
+
+/// Captured `t = 0` state of pure-Rust domains that support fast in-place restore alongside
+/// Chrono's in-memory binary checkpoint (`Sim::state_save` / `Sim::state_restore`).
+pub(crate) struct BuiltInitialState {
+    pub(crate) domain_states:
+        [Option<Box<dyn crate::domain_runtime::DomainResetState>>; crate::domain_runtime::DomainId::COUNT],
+    pub(crate) mr: MultiRateState,
+}
+
+pub struct Built {
+    pub sim: Sim,
+    pub channels: Vec<Channel>,
+    pub visuals: Vec<Visual>,
+    pub n_bodies: usize,
+    pub mp_solids: Vec<i32>,
+    /// (part id, element count) of parts with stress output
+    pub stress_parts: Vec<(i32, usize)>,
+    /// (stress part index, multiphysics solid, element count) of J2 plastic parts, for the plastic strain colour field
+    pub plastic_parts: Vec<(usize, i32, usize)>,
+    pub has_field: bool,
+    /// electrostatics parts (result evaluation, circuit ports, |E| per element)
+    pub electro: Vec<Arc<crate::fe::electro::Post>>,
+    pub log: Vec<String>,
+    /// characteristic model size [m]
+    pub size: f64,
+    /// resolved locations of joints and connectors: (component id, description, position)
+    pub resolved: Vec<(u32, String, [f64; 3])>,
+    pub analyses: Vec<AnalysisReq>,
+    /// force / moment arrows (joints and contacts)
+    pub arrows: Vec<ArrowMeta>,
+    /// particle clouds: (cloud id, particle count)
+    pub clouds: Vec<(i32, usize)>,
+    /// deformable terrains sampled every frame
+    pub terrains: Vec<DynTerrain>,
+    /// last stored heights of every deformable terrain tile, per terrain: (i, j) -> heights
+    pub soil: Vec<HashMap<(i32, i32), Arc<Vec<f32>>>>,
+    /// vehicles of the model for the Vehicle view of the results
+    pub vehicle_viz: Vec<crate::vehicle::VehicleViz>,
+    /// slot-indexed runtime store for all 17 co-simulated physics domains
+    pub domains: crate::domain_runtime::DomainStore,
+    /// vehicles registered for interactive real-time driving (populated only by [`assemble_interactive`])
+    pub live_vehicles: Vec<crate::realtime::LiveVehicle>,
+    /// actuator / motor / load controls registered for interactive real-time driving (populated only by [`assemble_interactive`])
+    pub live_controls: Vec<crate::realtime::LiveControl>,
+    /// Per-physics time steps for multi-rate co-simulation (all 0 = single global `dt`).
+    pub substeps: crate::model::PhysicsSteps,
+    /// Multi-rate accumulator and adaptive-stepping state across macro steps.
+    pub mr: MultiRateState,
+    /// Effective study macro time step [s] recorded at assembly time.
+    pub(crate) study_dt: f64,
+    /// Study gravity vector [m/s²] recorded at assembly time (re-applied on in-place reset).
+    pub(crate) initial_gravity: [f64; 3],
+    /// `true` when assembled via [`assemble_interactive`] (real-time / CoSim mode).
+    pub(crate) interactive: bool,
+    /// Captured `t = 0` snapshot for [`Built::reset_in_place`], when supported by active domains.
+    pub(crate) initial_state: Option<BuiltInitialState>,
+    /// Ensures automatic `t = 0` checkpoint capture runs at most once per assembly.
+    pub(crate) initial_checkpoint_attempted: bool,
+}
+
+impl Built {
+    /// Typed shared access to the supervisory control runtime (`CtlRt`), if active.
+    #[inline]
+    pub fn control(&self) -> Option<&crate::control::CtlRt> {
+        self.domains.get_typed::<crate::control::CtlRt>()
+    }
+
+    /// Typed mutable access to the supervisory control runtime (`CtlRt`), if active.
+    #[inline]
+    pub fn control_mut(&mut self) -> Option<&mut crate::control::CtlRt> {
+        self.domains.get_mut_typed::<crate::control::CtlRt>()
+    }
+
+    /// Typed shared access to the electrical circuit runtime (`circuit::link::Runtime`), if active.
+    #[inline]
+    pub fn circuit(&self) -> Option<&crate::circuit::link::Runtime> {
+        self.domains.get_typed::<crate::circuit::link::Runtime>()
+    }
+
+    /// Typed mutable access to the electrical circuit runtime (`circuit::link::Runtime`), if active.
+    #[inline]
+    pub fn circuit_mut(&mut self) -> Option<&mut crate::circuit::link::Runtime> {
+        self.domains.get_mut_typed::<crate::circuit::link::Runtime>()
+    }
+
+    /// Typed shared access to the magnetics runtime (`MagRuntime`), if active.
+    #[inline]
+    pub fn mag(&self) -> Option<&crate::mag::link::MagRuntime> {
+        self.domains.get_typed::<crate::mag::link::MagRuntime>()
+    }
+
+    /// Typed mutable access to the magnetics runtime (`MagRuntime`), if active.
+    #[inline]
+    pub fn mag_mut(&mut self) -> Option<&mut crate::mag::link::MagRuntime> {
+        self.domains.get_mut_typed::<crate::mag::link::MagRuntime>()
+    }
+
+    /// Typed shared access to the valvetrain runtime (`VtRt`), if active.
+    #[inline]
+    pub fn valvetrain(&self) -> Option<&crate::valvetrain::link::VtRt> {
+        self.domains.get_typed::<crate::valvetrain::link::VtRt>()
+    }
+
+    /// Typed mutable access to the valvetrain runtime (`VtRt`), if active.
+    #[inline]
+    pub fn valvetrain_mut(&mut self) -> Option<&mut crate::valvetrain::link::VtRt> {
+        self.domains.get_mut_typed::<crate::valvetrain::link::VtRt>()
+    }
+
+    /// Typed shared access to the gas dynamics runtime (`GasRt`), if active.
+    #[inline]
+    pub fn gas(&self) -> Option<&crate::gas::link::GasRt> {
+        self.domains.get_typed::<crate::gas::link::GasRt>()
+    }
+
+    /// Typed mutable access to the gas dynamics runtime (`GasRt`), if active.
+    #[inline]
+    pub fn gas_mut(&mut self) -> Option<&mut crate::gas::link::GasRt> {
+        self.domains.get_mut_typed::<crate::gas::link::GasRt>()
+    }
+
+    /// Typed shared access to the CFD runtime (`CfdRt`), if active.
+    #[inline]
+    pub fn cfd(&self) -> Option<&crate::cfd::link::CfdRt> {
+        self.domains.get_typed::<crate::cfd::link::CfdRt>()
+    }
+
+    /// Typed mutable access to the CFD runtime (`CfdRt`), if active.
+    #[inline]
+    pub fn cfd_mut(&mut self) -> Option<&mut crate::cfd::link::CfdRt> {
+        self.domains.get_mut_typed::<crate::cfd::link::CfdRt>()
+    }
+
+    /// Typed shared access to the SPH fluid runtime (`SphRt`), if active.
+    #[inline]
+    pub fn sph(&self) -> Option<&crate::sph::link::SphRt> {
+        self.domains.get_typed::<crate::sph::link::SphRt>()
+    }
+
+    /// Typed mutable access to the SPH fluid runtime (`SphRt`), if active.
+    #[inline]
+    pub fn sph_mut(&mut self) -> Option<&mut crate::sph::link::SphRt> {
+        self.domains.get_mut_typed::<crate::sph::link::SphRt>()
+    }
+
+    /// Typed shared access to the MLS-MPM continuum runtime (`MpmRt`), if active.
+    #[inline]
+    pub fn mpm(&self) -> Option<&crate::mpm::link::MpmRt> {
+        self.domains.get_typed::<crate::mpm::link::MpmRt>()
+    }
+
+    /// Typed mutable access to the MLS-MPM continuum runtime (`MpmRt`), if active.
+    #[inline]
+    pub fn mpm_mut(&mut self) -> Option<&mut crate::mpm::link::MpmRt> {
+        self.domains.get_mut_typed::<crate::mpm::link::MpmRt>()
+    }
+
+    /// Typed shared access to the refrigerant loop runtime (`RefRt`), if active.
+    #[inline]
+    pub fn refrig(&self) -> Option<&crate::refrig::link::RefRt> {
+        self.domains.get_typed::<crate::refrig::link::RefRt>()
+    }
+
+    /// Typed mutable access to the refrigerant loop runtime (`RefRt`), if active.
+    #[inline]
+    pub fn refrig_mut(&mut self) -> Option<&mut crate::refrig::link::RefRt> {
+        self.domains.get_mut_typed::<crate::refrig::link::RefRt>()
+    }
+
+    /// Typed shared access to the liquid hydraulic network runtime (`HydRt`), if active.
+    #[inline]
+    pub fn hyd(&self) -> Option<&crate::hyd::link::HydRt> {
+        self.domains.get_typed::<crate::hyd::link::HydRt>()
+    }
+
+    /// Typed mutable access to the liquid hydraulic network runtime (`HydRt`), if active.
+    #[inline]
+    pub fn hyd_mut(&mut self) -> Option<&mut crate::hyd::link::HydRt> {
+        self.domains.get_mut_typed::<crate::hyd::link::HydRt>()
+    }
+
+    /// Typed shared access to the coupled reduced-order model runtime (`RomRt`), if active.
+    #[inline]
+    pub fn rom(&self) -> Option<&crate::domain_runtime::RomRt> {
+        self.domains.get_typed::<crate::domain_runtime::RomRt>()
+    }
+
+    /// Typed mutable access to the coupled reduced-order model runtime (`RomRt`), if active.
+    #[inline]
+    pub fn rom_mut(&mut self) -> Option<&mut crate::domain_runtime::RomRt> {
+        self.domains.get_mut_typed::<crate::domain_runtime::RomRt>()
+    }
+
+    /// Typed shared access to the lumped thermal network runtime (`thermal_net::Runtime`), if active.
+    #[inline]
+    pub fn thermal(&self) -> Option<&crate::thermal_net::Runtime> {
+        self.domains.get_typed::<crate::thermal_net::Runtime>()
+    }
+
+    /// Typed mutable access to the lumped thermal network runtime (`thermal_net::Runtime`), if active.
+    #[inline]
+    pub fn thermal_mut(&mut self) -> Option<&mut crate::thermal_net::Runtime> {
+        self.domains.get_mut_typed::<crate::thermal_net::Runtime>()
+    }
+
+    /// Typed shared access to the wave hydrodynamics runtime (`HydroRt`), if active.
+    #[inline]
+    pub fn hydro(&self) -> Option<&crate::hydro::link::HydroRt> {
+        self.domains.get_typed::<crate::hydro::link::HydroRt>()
+    }
+
+    /// Typed mutable access to the wave hydrodynamics runtime (`HydroRt`), if active.
+    #[inline]
+    pub fn hydro_mut(&mut self) -> Option<&mut crate::hydro::link::HydroRt> {
+        self.domains.get_mut_typed::<crate::hydro::link::HydroRt>()
+    }
+
+    /// Typed shared access to the body sensors runtime (`SensorRt`), if active.
+    #[inline]
+    pub fn sensors(&self) -> Option<&crate::sensors::link::SensorRt> {
+        self.domains.get_typed::<crate::sensors::link::SensorRt>()
+    }
+
+    /// Typed mutable access to the body sensors runtime (`SensorRt`), if active.
+    #[inline]
+    pub fn sensors_mut(&mut self) -> Option<&mut crate::sensors::link::SensorRt> {
+        self.domains.get_mut_typed::<crate::sensors::link::SensorRt>()
+    }
+
+    /// Typed shared access to the spatial tendon / mimic joint runtime (`TendonRt`), if active.
+    #[inline]
+    pub fn tendon(&self) -> Option<&crate::tendon::link::TendonRt> {
+        self.domains.get_typed::<crate::tendon::link::TendonRt>()
+    }
+
+    /// Typed mutable access to the spatial tendon / mimic joint runtime (`TendonRt`), if active.
+    #[inline]
+    pub fn tendon_mut(&mut self) -> Option<&mut crate::tendon::link::TendonRt> {
+        self.domains.get_mut_typed::<crate::tendon::link::TendonRt>()
+    }
+
+    /// Typed shared access to the hydroelastic contact runtime (`HydroelasticRt`), if active.
+    #[inline]
+    pub fn hydroelastic(&self) -> Option<&crate::hydroelastic::link::HydroelasticRt> {
+        self.domains.get_typed::<crate::hydroelastic::link::HydroelasticRt>()
+    }
+
+    /// Typed mutable access to the hydroelastic contact runtime (`HydroelasticRt`), if active.
+    #[inline]
+    pub fn hydroelastic_mut(&mut self) -> Option<&mut crate::hydroelastic::link::HydroelasticRt> {
+        self.domains.get_mut_typed::<crate::hydroelastic::link::HydroelasticRt>()
+    }
+
+    /// Typed shared access to the VBD deformable body runtime (`VbdRt`), if active.
+    #[inline]
+    pub fn vbd(&self) -> Option<&crate::vbd::link::VbdRt> {
+        self.domains.get_typed::<crate::vbd::link::VbdRt>()
+    }
+
+    /// Typed mutable access to the VBD deformable body runtime (`VbdRt`), if active.
+    #[inline]
+    pub fn vbd_mut(&mut self) -> Option<&mut crate::vbd::link::VbdRt> {
+        self.domains.get_mut_typed::<crate::vbd::link::VbdRt>()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Target {
+    Ground,
+    Body(i32),
+    Node(i32, bool),
+    Set(Arc<NodeSet>),
+    Shaft(i32),
+    ShaftGround,
+    Vehicle(i32),
+}
+
+#[derive(Clone, Debug)]
+enum Ref {
+    Frame(FrameRef),
+    NodeXyz(i32),
+    Set(Arc<NodeSet>),
+    Shaft(i32),
+    Vehicle(i32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Extent {
+    pos: [f64; 3],
+    quat: [f64; 4],
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+pub struct Ctx {
+    pub sim: Sim,
+    channels: Vec<Channel>,
+    pub(crate) visuals: Vec<Visual>,
+    pub(crate) arrows: Vec<ArrowMeta>,
+    /// particle clouds: (cloud id, particle count)
+    clouds: Vec<(i32, usize)>,
+    pub(crate) terrains: Vec<DynTerrain>,
+    pub(crate) vehicle_viz: Vec<crate::vehicle::VehicleViz>,
+    pub(crate) log: Vec<String>,
+    fn_cache: HashMap<String, i32>,
+    /// set-point functions of the Chrono components that a control block drives, per (component, attribute)
+    pub(crate) driven: HashMap<(String, String), i32>,
+    ground_shaft: Option<i32>,
+    /// bodies of the 3D mechanical connector interfaces (housing interfaces of shaft drives) and the reaction shafts made for
+    /// them, per (body, axis in the body frame ×1e6)
+    pub(crate) frame_interfaces: HashMap<(u32, String), FrameRef>,
+    reaction_shafts: HashMap<(i32, [i64; 3]), i32>,
+    reaction_shafts_trans: HashMap<(i32, [i64; 3]), i32>,
+    max_body: i32,
+    mp_solids: Vec<i32>,
+    stress_parts: Vec<(i32, usize)>,
+    /// node ranges (first, count) of the FE parts reduced with Chrono::Modal
+    modal_node_ranges: Vec<(i32, i32)>,
+    plastic_parts: Vec<(usize, i32, usize)>,
+    /// IGA beam parts with their stress-recovery section data (part, c, A, I)
+    beam_parts: Vec<(i32, f64, f64, f64)>,
+    has_field: bool,
+    /// electrostatics parts collected during assembly, and their evaluators once finished
+    pub(crate) electro: Vec<crate::fe::electro::Builder>,
+    pub(crate) electro_posts: Vec<Arc<crate::fe::electro::Post>>,
+    pts: Vec<[f64; 3]>,
+    body_half: HashMap<i32, [f64; 3]>,
+    body_shape: HashMap<i32, (u8, [f64; 3])>,
+    /// local anchors of named geometry interfaces on rigid bodies / floors: (comp_id, iface_name) -> (local_pos, optional_local_axis)
+    body_iface_anchors: HashMap<(u32, String), ([f64; 3], Option<[f64; 3]>)>,
+    /// world anchors inherited by connectors wired to a named geometry interface: (connector_comp_id, connector_iface_name) -> (world_pos, optional_world_axis)
+    connector_anchors: HashMap<(u32, String), ([f64; 3], Option<[f64; 3]>)>,
+    aux: HashMap<usize, i32>,
+    resolved: Vec<(u32, String, [f64; 3])>,
+    analyses: Vec<AnalysisReq>,
+    pub vehicles: Vec<i32>,
+    pub(crate) interactive: bool,
+    pub(crate) live_vehicles: Vec<crate::realtime::LiveVehicle>,
+    pub(crate) live_controls: Vec<crate::realtime::LiveControl>,
+    /// Shared non-modal, non-contacting `ChMesh` handles keyed by `(auto_gravity, scalar_field)`
+    /// so multiple FE parts (e.g. beam frame segments) share one `ChMesh` instead of triggering
+    /// separate per-mesh OpenMP barrier sweeps every step.
+    shared_fe_meshes: HashMap<(bool, bool), i32>,
+    /// True if any real Chrono shaft, peridynamic solid, conveyor, or feeder was added during assembly.
+    has_real_mech_items: bool,
+    /// Optional real-time assembly overrides (default preserves exact Regular/Opt/MC behavior).
+    opts: AssemblyOptions,
+}
+
+impl Ctx {
+    pub fn func(&mut self, f: &FnSpec) -> Result<i32, String> {
+        let key = format!("{f:?}");
+        if let Some(i) = self.fn_cache.get(&key) {
+            return Ok(*i);
+        }
+        let (k, p) = f.to_chrono();
+        let id = self.sim.function(k, &p)?;
+        self.fn_cache.insert(key, id);
+        Ok(id)
+    }
+
+    /// Function id of attribute `key` of component `comp`: a function of its own, updated every step, while a control
+    /// block drives the attribute (the shared functions of equal specifications must stay untouched), else as [`Self::func`].
+    fn func_of(&mut self, project: &Project, comp: &str, key: &str, f: &FnSpec) -> Result<i32, String> {
+        if !crate::control::drives(project, comp, key) {
+            return self.func(f);
+        }
+        let id = self.sim.function(0, &[f.eval(0.0)])?;
+        self.driven.insert((comp.to_string(), key.to_string()), id);
+        Ok(id)
+    }
+
+    /// Function id, or -1 for the constant `none`.
+    fn func_or(&mut self, f: &FnSpec, none: f64) -> Result<i32, String> {
+        if *f == (FnSpec::Const { v: none }) { Ok(-1) } else { self.func(f) }
+    }
+
+    /// Function id for an interactive-controllable attribute. When `self.interactive` is false,
+    /// behaves identically to [`Self::func_of`]. When true, wraps the base function in a live
+    /// override function (`omp_function_wrap_live`) and registers a [`crate::realtime::LiveControl`].
+    fn func_live(
+        &mut self,
+        project: &Project,
+        comp_id: u32,
+        comp_name: &str,
+        comp_kind: &str,
+        key: &str,
+        label: &str,
+        unit: &str,
+        default_min: f64,
+        default_max: f64,
+        is_position: bool,
+        f: &FnSpec,
+    ) -> Result<i32, String> {
+        let base_id = self.func_of(project, comp_name, key, f)?;
+        if !self.interactive {
+            return Ok(base_id);
+        }
+        let live_id = self.sim.function_wrap_live(base_id)?;
+        let (initial, min, max) = fn_live_bounds(f, project.study.t_end, default_min, default_max);
+        let id = self.live_controls.len();
+        self.live_controls.push(crate::realtime::LiveControl {
+            id,
+            comp_id,
+            comp_name: comp_name.to_string(),
+            comp_kind: comp_kind.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            min,
+            max,
+            initial,
+            target: crate::realtime::ControlTarget::ChronoFn(live_id),
+            is_position,
+        });
+        Ok(live_id)
+    }
+
+    fn push_live_control(
+        &mut self,
+        comp_id: u32,
+        comp_name: &str,
+        comp_kind: &str,
+        label: &str,
+        unit: &str,
+        min: f64,
+        max: f64,
+        initial: f64,
+        target: crate::realtime::ControlTarget,
+        is_position: bool,
+    ) {
+        let id = self.live_controls.len();
+        let initial = if initial.is_finite() { initial } else { 0.0 };
+        let min = if min.is_finite() { min } else { -1.0 };
+        let max = if max.is_finite() && max > min { max } else { min + 1.0 };
+        self.live_controls.push(crate::realtime::LiveControl {
+            id,
+            comp_id,
+            comp_name: comp_name.to_string(),
+            comp_kind: comp_kind.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            min,
+            max,
+            initial,
+            target,
+            is_position,
+        });
+    }
+
+    /// The ground shaft, if one was created.
+    pub(crate) fn ground_shaft_id(&self) -> Option<i32> {
+        self.ground_shaft
+    }
+
+    /// Body wired to the housing interface `interface` of component `comp` (None: open, ground or an FE node).
+    pub(crate) fn housing_body(&self, comp: u32, interface: &str) -> Option<i32> {
+        self.frame_interfaces.get(&(comp, interface.to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0)
+    }
+
+    /// The shaft an externally driven shaft torque of component `comp` reacts on: the ground shaft while its housing
+    /// interface `interface` is open, else a shaft that turns with the housing body about `axis` (body frame; ChShaftBodyRotation), so
+    /// that the reaction torque acts on that body. One per (body, axis).
+    pub(crate) fn reaction_shaft(&mut self, comp: u32, interface: &str, axis: [f64; 3]) -> Result<i32, String> {
+        let Some(b) = self.housing_body(comp, interface) else { return self.ground_shaft() };
+        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if l < 1e-12 {
+            return Err("the shaft axis in the housing frame must not be zero".into());
+        }
+        let a = axis.map(|x| x / l);
+        let key = (b, a.map(|x| (x * 1e6).round() as i64));
+        if let Some(s) = self.reaction_shafts.get(&key) {
+            return Ok(*s);
+        }
+        let s = self.sim.shaft_add(1e-6, 0.0, 0.0, false)?;
+        self.sim.shaft_body_add(0, s, b, a, [0.0; 3])?;
+        self.reaction_shafts.insert(key, s);
+        Ok(s)
+    }
+
+    /// Translational counterpart of [`Self::reaction_shaft`] (`ChShaftBodyTranslation`, `mode = 1`):
+    /// applies the equal-and-opposite linear reaction force onto `interface`'s body along `axis`.
+    pub(crate) fn reaction_shaft_translation(
+        &mut self,
+        comp: u32,
+        interface: &str,
+        axis: [f64; 3],
+    ) -> Result<i32, String> {
+        let Some(b) = self.housing_body(comp, interface) else { return self.ground_shaft() };
+        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if l < 1e-12 {
+            return Err("the shaft axis in the housing frame must not be zero".into());
+        }
+        let a = axis.map(|x| x / l);
+        let key = (b, a.map(|x| (x * 1e6).round() as i64));
+        if let Some(s) = self.reaction_shafts_trans.get(&key) {
+            return Ok(*s);
+        }
+        let s = self.sim.shaft_add(1e-6, 0.0, 0.0, false)?;
+        self.sim.shaft_body_add(1, s, b, a, [0.0; 3])?;
+        self.reaction_shafts_trans.insert(key, s);
+        Ok(s)
+    }
+
+    pub(crate) fn ground_shaft(&mut self) -> Result<i32, String> {
+        if let Some(g) = self.ground_shaft {
+            return Ok(g);
+        }
+        let g = self.sim.shaft_add(1.0, 0.0, 0.0, true)?;
+        self.ground_shaft = Some(g);
+        Ok(g)
+    }
+
+    pub(crate) fn ch(&mut self, comp: &str, name: &str, unit: &str, probe: Probe) {
+        self.channels.push(Channel { comp: comp.into(), name: name.into(), unit: unit.into(), probe });
+    }
+
+    fn note_body(&mut self, id: i32) {
+        self.max_body = self.max_body.max(id);
+    }
+
+    fn anchor(&mut self, f: FrameRef, world: [f64; 3]) -> Option<Anchor> {
+        match f {
+            FrameRef::Ground => Some(Anchor { body: -1, local: world }),
+            FrameRef::Body(b) => {
+                let s = self.sim.body_get(b);
+                let q = [s[3], -s[4], -s[5], -s[6]];
+                Some(Anchor { body: b, local: qrot(q, sub(world, [s[0], s[1], s[2]])) })
+            }
+            FrameRef::Node(n) => {
+                let p = self.sim.node_get(n);
+                Some(Anchor { body: -1, local: [p[0], p[1], p[2]] }).map(|mut a| {
+                    a.local = world;
+                    a
+                })
+            }
+        }
+    }
+
+    fn extent(&mut self, f: FrameRef) -> Extent {
+        match f {
+            FrameRef::Ground => Extent { pos: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0], lo: [0.0; 3], hi: [0.0; 3] },
+            FrameRef::Body(b) => {
+                let s = self.sim.body_get(b);
+                let pos = [s[0], s[1], s[2]];
+                let quat = [s[3], s[4], s[5], s[6]];
+                let h = self.body_half.get(&b).copied().unwrap_or([0.0; 3]);
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for sx in [-1.0, 1.0] {
+                    for sy in [-1.0, 1.0] {
+                        for sz in [-1.0, 1.0] {
+                            let w = add(pos, qrot(quat, [sx * h[0], sy * h[1], sz * h[2]]));
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(w[k]);
+                                hi[k] = hi[k].max(w[k]);
+                            }
+                        }
+                    }
+                }
+                Extent { pos, quat, lo, hi }
+            }
+            FrameRef::Node(n) => {
+                let p = self.sim.node_get(n);
+                let pos = [p[0], p[1], p[2]];
+                Extent { pos, quat: [p[3], p[4], p[5], p[6]], lo: pos, hi: pos }
+            }
+        }
+    }
+
+    /// Rigid spider body at `center`; returns its id.
+    fn aux_body(&mut self, center: [f64; 3]) -> Result<i32, String> {
+        let b = self.sim.body_add(&BodySpec {
+            shape: 6,
+            mass_mode: 2,
+            mass: 0.01,
+            inertia: [1e-6, 1e-6, 1e-6, 0.0, 0.0, 0.0],
+            pos: center,
+            ..Default::default()
+        })?;
+        self.note_body(b);
+        Ok(b)
+    }
+
+    /// Frame usable by joints for a connector reference (spider bodies for node sets and
+    /// translational nodes are created on demand).
+    fn frame_of(&mut self, r: &Ref) -> Result<FrameRef, String> {
+        Ok(match r {
+            Ref::Frame(f) => *f,
+            Ref::NodeXyz(n) => {
+                let key = 1_000_000_000 + *n as usize;
+                if let Some(b) = self.aux.get(&key) {
+                    return Ok(FrameRef::Body(*b));
+                }
+                let p = self.sim.node_get(*n);
+                let b = self.aux_body([p[0], p[1], p[2]])?;
+                self.sim.node_attach(*n, b)?;
+                self.aux.insert(key, b);
+                FrameRef::Body(b)
+            }
+            Ref::Set(s) => {
+                let key = Arc::as_ptr(s) as usize;
+                if let Some(b) = self.aux.get(&key) {
+                    return Ok(FrameRef::Body(*b));
+                }
+                let b = self.aux_body(s.center)?;
+                attach(self, FrameRef::Body(b), &Target::Set(s.clone()))?;
+                self.aux.insert(key, b);
+                FrameRef::Body(b)
+            }
+            Ref::Shaft(_) | Ref::Vehicle(_) => return Err("a 3D mechanical interface is wired (directly or through other connectors) to a shaft or vehicle-system interface: only interfaces of the same domain connect; use a Shaft–Body coupling between a shaft and a body".into()),
+        })
+    }
+
+    fn node_disp_channels(&mut self, comp: &str, label: &str, node: i32) {
+        let p = self.sim.node_get(node);
+        let r = [p[0], p[1], p[2]];
+        for (k, ax) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(comp, &format!("{label} displacement {ax}"), "m", Probe::NodeDisp(node, k, r));
+        }
+        self.ch(comp, &format!("{label} displacement |u|"), "m", Probe::NodeDisp(node, 3, r));
+        for (k, ax) in ["x", "y", "z", "|v|"].iter().enumerate() {
+            self.ch(comp, &format!("{label} velocity {ax}"), "m/s", Probe::NodeKin(node, k));
+        }
+        for (k, ax) in ["x", "y", "z", "|a|"].iter().enumerate() {
+            self.ch(comp, &format!("{label} acceleration {ax}"), "m/s²", Probe::NodeKin(node, 4 + k));
+        }
+    }
+
+    fn set_channels(&mut self, comp: &str, label: &str, s: &NodeSet) {
+        let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone() });
+        if !s.scalar {
+            for (k, ax) in ["x", "y", "z"].iter().enumerate() {
+                self.ch(comp, &format!("{label} mean displacement {ax}"), "m", Probe::SetDisp(sr.clone(), k));
+            }
+            self.ch(comp, &format!("{label} mean displacement |u|"), "m", Probe::SetDisp(sr.clone(), 3));
+            self.ch(comp, &format!("{label} max displacement |u|"), "m", Probe::SetDisp(sr.clone(), 4));
+        }
+        if s.thermal && s.mp.is_some() {
+            for (k, n) in ["min", "max", "mean"].iter().enumerate() {
+                self.ch(comp, &format!("{label} temperature {n}"), "K", Probe::SetTemp(sr.clone(), k));
+            }
+        }
+        if s.scalar {
+            let nodes = Arc::new(s.nodes.clone());
+            // the scalar field by its name: temperature (heat conduction) or electric potential
+            let (fname, unit) = if s.thermal { ("temperature", "K") } else { ("electric potential", "V") };
+            for (k, n) in ["min", "max", "mean"].iter().enumerate() {
+                self.ch(comp, &format!("{label} {fname} {n}"), unit, Probe::Field(nodes.clone(), k));
+            }
+        }
+    }
+
+    fn body_channels(&mut self, name: &str, id: i32) {
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("position {l}"), "m", Probe::Body(id, k));
+        }
+        for (k, l) in ["roll (X)", "pitch (Y)", "yaw (Z)"].iter().enumerate() {
+            self.ch(name, &format!("orientation {l}"), "deg", Probe::Body(id, 101 + k));
+        }
+        for (k, l) in ["w", "x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("quaternion {l}"), "-", Probe::Body(id, 3 + k));
+        }
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("velocity {l}"), "m/s", Probe::Body(id, 7 + k));
+        }
+        self.ch(name, "speed |v|", "m/s", Probe::Body(id, 100));
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("angular velocity {l}"), "rad/s", Probe::Body(id, 10 + k));
+        }
+        self.ch(name, "angular speed |ω|", "rad/s", Probe::Body(id, 104));
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("acceleration {l}"), "m/s²", Probe::Body(id, 13 + k));
+        }
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("angular acceleration {l}"), "rad/s²", Probe::BodyExt(id, k));
+        }
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("contact force {l}"), "N", Probe::BodyExt(id, 3 + k));
+        }
+        self.ch(name, "contact force |F|", "N", Probe::BodyExt(id, 20));
+        for (k, l) in ["x", "y", "z"].iter().enumerate() {
+            self.ch(name, &format!("contact torque {l}"), "N·m", Probe::BodyExt(id, 6 + k));
+        }
+        self.ch(name, "kinetic energy", "J", Probe::BodyExt(id, 9));
+        self.ch(name, "potential energy (gravity)", "J", Probe::BodyExt(id, 11));
+        self.ch(name, "number of contacts", "-", Probe::BodyContacts(id));
+    }
+
+    /// Reaction of a support on FE nodes: the constraint items (partial supports; rotational ones add the moments) plus the
+    /// internal element forces on the fixed nodes (`fixed`, global node ids, or local ids of the multiphysics part `mp`;
+    /// in the absolute frame; moments about the centroid of fully fixed rotational nodes).
+    fn support_channels(
+        &mut self,
+        name: &str,
+        items: &[i32],
+        fixed: &[i32],
+        mp: Option<i32>,
+        moments: bool,
+    ) -> Result<(), String> {
+        let mon = if fixed.is_empty() {
+            None
+        } else {
+            Some(match mp {
+                Some(m) => self.sim.monitor_add(1, m, fixed)?,
+                None => self.sim.monitor_add(2, 0, fixed)?,
+            })
+        };
+        let items = Arc::new(items.to_vec());
+        let comp = |k: usize| -> Probe {
+            let mut v = vec![];
+            if !items.is_empty() {
+                v.push(Probe::ItemSum(items.clone(), k));
+            }
+            if let (Some(m), true) = (mon, k < 3) {
+                v.push(Probe::Monitor(m, k));
+            }
+            Probe::Sum(Arc::new(v))
+        };
+        let mut fs = vec![];
+        for (k, l) in ["Fx", "Fy", "Fz"].iter().enumerate() {
+            self.ch(name, &format!("reaction {l}"), "N", comp(k));
+            fs.push(comp(k));
+        }
+        self.ch(name, "reaction |F|", "N", Probe::Norm(Arc::new(fs)));
+        // moments: of the constraint items, or (fully fixed rotational nodes) of the element loads on
+        // the fixed nodes about their centroid
+        let mon_moments = items.is_empty() && mp.is_none() && mon.is_some();
+        if moments && (!items.is_empty() || mon_moments) {
+            let mut ts = vec![];
+            for (k, l) in ["Tx", "Ty", "Tz"].iter().enumerate() {
+                let p = if mon_moments {
+                    Probe::Monitor(mon.unwrap(), 3 + k)
+                } else {
+                    Probe::ItemSum(items.clone(), 3 + k)
+                };
+                self.ch(name, &format!("reaction {l}"), "N·m", p.clone());
+                ts.push(p);
+            }
+            self.ch(name, "reaction |T|", "N·m", Probe::Norm(Arc::new(ts)));
+        }
+        Ok(())
+    }
+
+    fn reaction_channels(&mut self, name: &str, id: i32, relative: bool) {
+        for (k, l) in ["Fx", "Fy", "Fz", "Tx", "Ty", "Tz"].iter().enumerate() {
+            self.ch(name, &format!("reaction {l}"), if k < 3 { "N" } else { "N·m" }, Probe::Item(id, k));
+        }
+        self.ch(name, "reaction |F|", "N", Probe::Item(id, 100));
+        self.ch(name, "reaction |T|", "N·m", Probe::Item(id, 101));
+        if relative {
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                self.ch(name, &format!("relative displacement {l} (joint frame)"), "m", Probe::Item(id, 7 + k));
+            }
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                self.ch(name, &format!("relative rotation {l} (joint frame)"), "rad", Probe::Item(id, 10 + k));
+            }
+        }
+        self.ch(name, "constraint violation", "m", Probe::Item(id, 13));
+    }
+}
+
+/// Optional controls for real-time simulation assembly.
+///
+/// [`AssemblyOptions::default()`] preserves exact Regular, Optimization, and Monte Carlo solver
+/// selection and disables automatic modal reduction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssemblyOptions {
+    /// When `true` and [`recommended_rt_fe_solver`] returns [`LinearSolver::PardisoMkl`]
+    /// (Apple Accelerate `LDL^T`/`LU` on macOS, Pardiso MKL when linked), uses that direct solver
+    /// even for small/medium FEA systems or studies defaulting to `SparseQR`.
+    pub rt_auto_accel_solver: bool,
+    /// When `true`, engages Craig-Bampton modal reduction (`reduce = true`) on eligible unreduced
+    /// linear 6-DOF structural `fe_line` / `fe_shell` parts with sufficient internal DOFs.
+    pub rt_auto_reduce_fea: bool,
+    /// Target fixed-interface normal modes when [`Self::rt_auto_reduce_fea`] triggers (`0` selects 8,
+    /// clamped cleanly to the internal DOF limit).
+    pub rt_modal_modes: i32,
+}
+
+/// Builds the Chrono system for case `case` of the project.
+pub fn assemble(project: &Project, case: usize) -> Result<Built, String> {
+    assemble_impl(project, case, false, None, AssemblyOptions::default())
+}
+
+/// Builds the Chrono system for case `case`, polling `cancel` during meshing and assembly so
+/// stopping a study interrupts long FE meshing or multi-case assembly promptly.
+pub fn assemble_with_cancel(project: &Project, case: usize, cancel: Option<&AtomicBool>) -> Result<Built, String> {
+    assemble_impl(project, case, false, cancel, AssemblyOptions::default())
+}
+
+/// Builds the Chrono system with live-overridable controls and vehicle inputs for real-time simulation.
+pub fn assemble_interactive(project: &Project, case: usize) -> Result<Built, String> {
+    assemble_impl(project, case, true, None, AssemblyOptions::default())
+}
+
+/// Builds the Chrono system with explicit [`AssemblyOptions`] (e.g. for real-time fast profiles).
+pub fn assemble_with_options(
+    project: &Project,
+    case: usize,
+    interactive: bool,
+    cancel: Option<&AtomicBool>,
+    opts: AssemblyOptions,
+) -> Result<Built, String> {
+    assemble_impl(project, case, interactive, cancel, opts)
+}
+
+// helpers used by the vehicle module
+impl Ctx {
+    pub fn add_channel(&mut self, comp: &str, name: &str, unit: &str, probe: Probe) {
+        self.ch(comp, name, unit, probe);
+    }
+    pub fn add_visual(&mut self, v: Visual) {
+        self.visuals.push(v);
+    }
+    pub fn add_log(&mut self, s: String) {
+        self.log.push(s);
+    }
+    pub fn body_seen(&mut self, id: i32) {
+        self.note_body(id);
+    }
+    pub fn add_point(&mut self, p: [f64; 3]) {
+        self.pts.push(p);
+    }
+    pub fn fn_id(&mut self, f: &FnSpec) -> Result<i32, String> {
+        self.func(f)
+    }
+}
+
+#[allow(dead_code)]
+fn _q(q: [f64; 4]) -> [f64; 4] {
+    qconj(q)
+}
+
+/// Peridynamic material models (Chrono::Peridynamics).
+pub const PERI_MATERIALS: &[&str] = &[
+    "Bond-based (ChMatterPeriBB)",
+    "Bond-based implicit (ChMatterPeriBBimplicit)",
+    "Linear elastic state-based (ChMatterPeriLinearElastic)",
+    "Springs (ChMatterPeriSprings)",
+    "Breakable springs (ChMatterPeriSpringsBreakable)",
+    "Liquid (ChMatterPeriLiquid)",
+];
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library;
+    use crate::model::{LinearSolver, Value};
+    use std::collections::BTreeMap;
+
+    fn test_comp(kind: &str, name: &str) -> crate::model::Component {
+        crate::model::Component {
+            id: 1,
+            kind: kind.into(),
+            name: name.into(),
+            pos: [0.0, 0.0],
+            params: BTreeMap::new(),
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: BTreeMap::new(),
+            size: None,
+            image: None,
+            units: BTreeMap::new(),
+            fn_exprs: BTreeMap::new(),
+            sub: None,
+            geom: None,
+            mag_regions: None,
+            material: None,
+            table_links: Default::default(),
+            cad_link: None,
+        }
+    }
+
+    #[test]
+    fn p_rejects_unknown_key_and_returns_valid_default() {
+        let project = Project::default();
+        let mut comp = test_comp("shaft", "Rotor");
+        let p = P { comp: &comp, project: &project, case: 0 };
+
+        // Valid library key returns default from CompDef.
+        let def_inertia = match library::def("shaft").unwrap().param("inertia").unwrap().default {
+            Value::Num(v) => v,
+            _ => panic!("expected numeric default for shaft.inertia"),
+        };
+        assert_eq!(p.try_get("inertia").unwrap(), Value::Num(def_inertia));
+        assert!((p.num("inertia").unwrap() - def_inertia).abs() < 1e-15);
+
+        // Unknown / typo keys fail loudly instead of silently returning 0.0.
+        let err = p.try_get("inretia_typo").unwrap_err();
+        assert!(err.contains("unknown parameter 'inretia_typo'"), "err = {err}");
+        assert!(err.contains("Rotor"), "err = {err}");
+        assert!(err.contains("shaft"), "err = {err}");
+        assert!(p.num("inretia_typo").is_err());
+        assert!(p.int("inretia_typo").is_err());
+        assert!(p.vec3("inretia_typo").is_err());
+        assert!(p.get_opt("inretia_typo").is_none());
+
+        // Explicitly populated component overrides (including legacy params) remain accessible.
+        comp.params.insert("legacy_key".into(), Value::Num(42.0));
+        let p2 = P { comp: &comp, project: &project, case: 0 };
+        assert_eq!(p2.get_opt("legacy_key"), Some(Value::Num(42.0)));
+        assert_eq!(p2.num("legacy_key").unwrap(), 42.0);
+    }
+
+    #[test]
+    fn eval_cache_reuses_cached_body_and_shaft_entries() {
+        let mut sim = Sim::new(false).expect("create sim");
+        let bid = sim
+            .body_add(&BodySpec {
+                pos: [1.25, -2.5, 3.75],
+                vel: [0.5, -0.25, 1.0],
+                mass: 2.0,
+                mass_mode: 2,
+                inertia: [0.1, 0.1, 0.1, 0.0, 0.0, 0.0],
+                ..Default::default()
+            })
+            .expect("add body");
+        let sid = sim.shaft_add(0.5, 0.25, 12.0, false).expect("add shaft");
+        sim.initialize().expect("init sim");
+
+        let mut cache = EvalCache::default();
+        assert!(cache.bodies.is_empty());
+        assert!(cache.bodies_ext.is_empty());
+        assert!(cache.shafts.is_empty());
+
+        // First queries populate the per-sample caches.
+        let x = eval_probe(&mut sim, &mut cache, &Probe::Body(bid, 0));
+        assert!((x - 1.25).abs() < 1e-12);
+        assert_eq!(cache.bodies.len(), 1);
+        let _ = eval_probe(&mut sim, &mut cache, &Probe::BodyExt(bid, 0));
+        assert_eq!(cache.bodies_ext.len(), 1);
+        let w = eval_probe(&mut sim, &mut cache, &Probe::Shaft(sid, 1));
+        assert!((w - 12.0).abs() < 1e-12);
+        assert_eq!(cache.shafts.len(), 1);
+
+        // Mutate the cached entries in-place and confirm subsequent probes read the cache
+        // rather than re-querying FFI.
+        cache.bodies.get_mut(&bid).unwrap()[1] = 99.5;
+        cache.bodies_ext.get_mut(&bid).unwrap()[3] = -77.25;
+        cache.shafts.get_mut(&sid).unwrap()[1] = 33.0;
+
+        assert!((eval_probe(&mut sim, &mut cache, &Probe::Body(bid, 1)) - 99.5).abs() < 1e-12);
+        assert!((eval_probe(&mut sim, &mut cache, &Probe::BodyExt(bid, 3)) - (-77.25)).abs() < 1e-12);
+        assert!((eval_probe(&mut sim, &mut cache, &Probe::Shaft(sid, 1)) - 33.0).abs() < 1e-12);
+    }
+}

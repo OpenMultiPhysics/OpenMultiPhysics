@@ -122,11 +122,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -176,11 +172,7 @@ fn clip_polygon_2d(subject: &[[f64; 2]], clip_poly: &[[f64; 2]]) -> Vec<[f64; 2]
         let n1 = a[0] * b[1] - a[1] * b[0];
         let n2 = p1[0] * p2[1] - p1[1] * p2[0];
         let den = dc[0] * dp[1] - dc[1] * dp[0];
-        if den.abs() < 1e-30 {
-            p1
-        } else {
-            [(n1 * dp[0] - n2 * dc[0]) / den, (n1 * dp[1] - n2 * dc[1]) / den]
-        }
+        if den.abs() < 1e-30 { p1 } else { [(n1 * dp[0] - n2 * dc[0]) / den, (n1 * dp[1] - n2 * dc[1]) / den] }
     };
 
     let mut output = subject.to_vec();
@@ -228,7 +220,13 @@ fn bary_tri_3d(p: [f64; 3], v: [[f64; 3]; 3]) -> [f64; 3] {
     [1.0 - l1 - l2, l1, l2]
 }
 
-fn eval_face_shape(nodes: &[[f64; 3]], face: &ContactFace3d, p: [f64; 3], e1: [f64; 3], e2: [f64; 3]) -> ([usize; 4], usize, [f64; 4]) {
+fn eval_face_shape(
+    nodes: &[[f64; 3]],
+    face: &ContactFace3d,
+    p: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+) -> ([usize; 4], usize, [f64; 4]) {
     match *face {
         ContactFace3d::Tri(t) => {
             let l = bary_tri_3d(p, [nodes[t[0]], nodes[t[1]], nodes[t[2]]]);
@@ -246,18 +244,8 @@ fn eval_face_shape(nodes: &[[f64; 3]], face: &ContactFace3d, p: [f64; 3], e1: [f
                     0.25 * (1.0 + xi) * (1.0 + eta),
                     0.25 * (1.0 - xi) * (1.0 + eta),
                 ];
-                let dxi = [
-                    -0.25 * (1.0 - eta),
-                    0.25 * (1.0 - eta),
-                    0.25 * (1.0 + eta),
-                    -0.25 * (1.0 + eta),
-                ];
-                let deta = [
-                    -0.25 * (1.0 - xi),
-                    -0.25 * (1.0 + xi),
-                    0.25 * (1.0 + xi),
-                    0.25 * (1.0 - xi),
-                ];
+                let dxi = [-0.25 * (1.0 - eta), 0.25 * (1.0 - eta), 0.25 * (1.0 + eta), -0.25 * (1.0 + eta)];
+                let deta = [-0.25 * (1.0 - xi), -0.25 * (1.0 + xi), 0.25 * (1.0 + xi), 0.25 * (1.0 - xi)];
                 let mut rx = -p2[0];
                 let mut ry = -p2[1];
                 let (mut j00, mut j01, mut j10, mut j11) = (0.0, 0.0, 0.0, 0.0);
@@ -389,9 +377,8 @@ impl BondedContact3D {
                         for k in 1..(clipped.len() - 1) {
                             let p1 = clipped[k];
                             let p2 = clipped[k + 1];
-                            let sub_area = 0.5
-                                * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
-                                    .abs();
+                            let sub_area =
+                                0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
                             if sub_area <= 1e-18 {
                                 continue;
                             }
@@ -430,11 +417,7 @@ impl BondedContact3D {
             }
         }
 
-        Ok(Self {
-            gps,
-            slave_nodes,
-            total_area_m2,
-        })
+        Ok(Self { gps, slave_nodes, total_area_m2 })
     }
 
     /// Convenience constructor from `Tri3` slave and master surfaces.
@@ -671,13 +654,7 @@ impl BondedContact3D {
         let mean_area = if n_s > 0 { area.iter().sum::<f64>() / n_s as f64 } else { 0.0 };
         let covered = area.iter().map(|&a| a > 1e-6 * mean_area.max(1e-24)).collect();
 
-        MortarMatrices3D {
-            slave_nodes: self.slave_nodes.clone(),
-            d,
-            m,
-            area,
-            covered,
-        }
+        MortarMatrices3D { slave_nodes: self.slave_nodes.clone(), d, m, area, covered }
     }
 
     /// Solves exact tied contact `K u + G^T lambda = f, G u = 0` via mortar Lagrange multipliers
@@ -773,12 +750,7 @@ impl BondedContact3D {
             max_jump_m = max_jump_m.max(len3(du));
         }
 
-        Ok(MortarTiedSolution3D {
-            u: u_full,
-            lambda_pa,
-            slave_nodes: mats.slave_nodes,
-            max_jump_m,
-        })
+        Ok(MortarTiedSolution3D { u: u_full, lambda_pa, slave_nodes: mats.slave_nodes, max_jump_m })
     }
 }
 
@@ -795,9 +767,7 @@ pub fn extract_tet4_surface_faces(
             let tri = [el[f[0]], el[f[1]], el[f[2]]];
             let mut key = tri;
             key.sort_unstable();
-            map.entry(key)
-                .and_modify(|e| e.1 += 1)
-                .or_insert((tri, 1));
+            map.entry(key).and_modify(|e| e.1 += 1).or_insert((tri, 1));
         }
     }
     let mut out = Vec::new();
@@ -822,23 +792,15 @@ pub fn extract_hex8_surface_faces(
     elems: &[[usize; 8]],
     pred: impl Fn([f64; 3]) -> bool,
 ) -> Vec<ContactFace3d> {
-    const HEX_FACES: [[usize; 4]; 6] = [
-        [0, 3, 2, 1],
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
-    ];
+    const HEX_FACES: [[usize; 4]; 6] =
+        [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
     let mut map: std::collections::HashMap<[usize; 4], ([usize; 4], usize)> = std::collections::HashMap::new();
     for el in elems {
         for f in HEX_FACES {
             let quad = [el[f[0]], el[f[1]], el[f[2]], el[f[3]]];
             let mut key = quad;
             key.sort_unstable();
-            map.entry(key)
-                .and_modify(|e| e.1 += 1)
-                .or_insert((quad, 1));
+            map.entry(key).and_modify(|e| e.1 += 1).or_insert((quad, 1));
         }
     }
     let mut out = Vec::new();

@@ -41,9 +41,7 @@
 //!   (strictly passive for $k_p \ge 0, k_d \ge 0$), while linear and angular momentum are conserved
 //!   identically across every body pair ($\sum\mathbf{F} = \mathbf{0}$, $\sum\mathbf{M}_O = \mathbf{0}$).
 
-use super::{
-    BodyKin, add3, cross3, dot3, qconj, qmul, qrot, quat_from_z, scale3, sub3, unit3, wrap_pi,
-};
+use super::{BodyKin, add3, cross3, dot3, qconj, qmul, qrot, quat_from_z, scale3, sub3, unit3, wrap_pi};
 use crate::assemble::{Anchor, Ctx, P, Visual};
 use crate::chrono::FrameRef;
 use crate::model::Project;
@@ -90,15 +88,7 @@ impl JointDef {
         let local_quat_a = qmul(qconj(kin_a.quat), q0);
         let local_pos_b = qrot(qconj(kin_b.quat), sub3(world_pos, kin_b.pos));
         let local_quat_b = qmul(qconj(kin_b.quat), q0);
-        Self {
-            kind,
-            body_a,
-            body_b,
-            local_pos_a,
-            local_quat_a,
-            local_pos_b,
-            local_quat_b,
-        }
+        Self { kind, body_a, body_b, local_pos_a, local_quat_a, local_pos_b, local_quat_b }
     }
 
     /// Returns a 3D visual [`Anchor`] fixed at this joint's origin on its primary body
@@ -180,12 +170,7 @@ pub struct BodyWrench {
 
 impl Default for BodyWrench {
     fn default() -> Self {
-        Self {
-            body: -1,
-            point: [0.0; 3],
-            force: [0.0; 3],
-            torque: [0.0; 3],
-        }
+        Self { body: -1, point: [0.0; 3], force: [0.0; 3], torque: [0.0; 3] }
     }
 }
 
@@ -253,11 +238,7 @@ pub fn eval_mimic(
     let error = q2 - (params.ratio * q1 + params.offset);
     let error_rate = q2d - params.ratio * q1d;
     let raw_q = -(params.kp * error + params.kd * error_rate);
-    let effort = if params.max_effort > 0.0 {
-        raw_q.clamp(-params.max_effort, params.max_effort)
-    } else {
-        raw_q
-    };
+    let effort = if params.max_effort > 0.0 { raw_q.clamp(-params.max_effort, params.max_effort) } else { raw_q };
     let master_reaction = if params.bilateral { -params.ratio * effort } else { 0.0 };
 
     let mut wrenches = [BodyWrench::default(); 4];
@@ -275,10 +256,7 @@ pub fn eval_mimic(
         effort,
         master_reaction,
         wrenches: (wrenches, n_wrenches),
-        next_state: MimicState {
-            master_unwrap: Some(u1),
-            slave_unwrap: Some(u2),
-        },
+        next_state: MimicState { master_unwrap: Some(u1), slave_unwrap: Some(u2) },
     }
 }
 
@@ -397,8 +375,10 @@ mod tests {
         let jaw1_0 = BodyKin { pos: [-0.05, 0.0, 0.0], ..Default::default() };
         let jaw2_0 = BodyKin { pos: [0.05, 0.0, 0.0], ..Default::default() };
 
-        let master = JointDef::from_initial_world(JointKind::Prismatic, 1, jaw1_0, 0, base0, [-0.05, 0.0, 0.0], [1.0, 0.0, 0.0]);
-        let slave = JointDef::from_initial_world(JointKind::Prismatic, 2, jaw2_0, 0, base0, [0.05, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let master =
+            JointDef::from_initial_world(JointKind::Prismatic, 1, jaw1_0, 0, base0, [-0.05, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let slave =
+            JointDef::from_initial_world(JointKind::Prismatic, 2, jaw2_0, 0, base0, [0.05, 0.0, 0.0], [1.0, 0.0, 0.0]);
 
         // Rotate entire gripper by 90 deg about Z and spin it at omega_z = 2 rad/s,
         // while master jaw moves +0.02 m along rotated +X (world +Y) and slave lags at -0.015 m (error = +0.005 m)
@@ -421,14 +401,7 @@ mod tests {
         let jaw1 = BodyKin { pos: p1, quat: q_base, vel: v1, angvel: omega_b };
         let jaw2 = BodyKin { pos: p2, quat: q_base, vel: v2, angvel: omega_b };
 
-        let params = MimicParams {
-            ratio: -1.0,
-            offset: 0.0,
-            kp: 5000.0,
-            kd: 100.0,
-            max_effort: 0.0,
-            bilateral: true,
-        };
+        let params = MimicParams { ratio: -1.0, offset: 0.0, kp: 5000.0, kd: 100.0, max_effort: 0.0, bilateral: true };
         let bodies = |id: i32| match id {
             0 => base,
             1 => jaw1,
@@ -465,16 +438,25 @@ mod tests {
 
     #[test]
     fn revolute_mimic_unwraps_past_pi_and_preserves_ratio() {
-        let master = JointDef::from_initial_world(JointKind::Revolute, 1, BodyKin::default(), -1, BodyKin::default(), [0.0; 3], [0.0, 0.0, 1.0]);
-        let slave = JointDef::from_initial_world(JointKind::Revolute, 2, BodyKin::default(), -1, BodyKin::default(), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-        let params = MimicParams {
-            ratio: 2.0,
-            offset: 0.1,
-            kp: 100.0,
-            kd: 5.0,
-            max_effort: 0.0,
-            bilateral: true,
-        };
+        let master = JointDef::from_initial_world(
+            JointKind::Revolute,
+            1,
+            BodyKin::default(),
+            -1,
+            BodyKin::default(),
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+        );
+        let slave = JointDef::from_initial_world(
+            JointKind::Revolute,
+            2,
+            BodyKin::default(),
+            -1,
+            BodyKin::default(),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let params = MimicParams { ratio: 2.0, offset: 0.1, kp: 100.0, kd: 5.0, max_effort: 0.0, bilateral: true };
 
         let mut st = MimicState::default();
         // Step master from 0 to 1.5*pi in 12 increments, slave tracking 2*q1 + 0.1 (reaching 3*pi + 0.1)
@@ -497,16 +479,25 @@ mod tests {
     #[test]
     fn revolute_to_prismatic_cross_domain_mimic_and_effort_saturation() {
         // Revolute master (rad) drives prismatic slave (m) with ratio = 0.05 m/rad, clamped to max_effort = 20 N
-        let master = JointDef::from_initial_world(JointKind::Revolute, 1, BodyKin::default(), -1, BodyKin::default(), [0.0; 3], [0.0, 0.0, 1.0]);
-        let slave = JointDef::from_initial_world(JointKind::Prismatic, 2, BodyKin::default(), -1, BodyKin::default(), [0.0; 3], [1.0, 0.0, 0.0]);
-        let params = MimicParams {
-            ratio: 0.05,
-            offset: 0.0,
-            kp: 10_000.0,
-            kd: 0.0,
-            max_effort: 20.0,
-            bilateral: true,
-        };
+        let master = JointDef::from_initial_world(
+            JointKind::Revolute,
+            1,
+            BodyKin::default(),
+            -1,
+            BodyKin::default(),
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+        );
+        let slave = JointDef::from_initial_world(
+            JointKind::Prismatic,
+            2,
+            BodyKin::default(),
+            -1,
+            BodyKin::default(),
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+        );
+        let params = MimicParams { ratio: 0.05, offset: 0.0, kp: 10_000.0, kd: 0.0, max_effort: 20.0, bilateral: true };
         let ev = eval_mimic(&master, &slave, params, MimicState::default(), |id| match id {
             1 => BodyKin { quat: rot_z(1.0), ..Default::default() },
             2 => BodyKin { pos: [0.0, 0.0, 0.0], ..Default::default() }, // error = -0.05 m -> raw +500 N -> clamped +20 N
@@ -519,8 +510,24 @@ mod tests {
 
     #[test]
     fn unilateral_mimic_exerts_zero_master_reaction() {
-        let master = JointDef::from_initial_world(JointKind::Prismatic, 1, BodyKin::default(), -1, BodyKin::default(), [0.0; 3], [1.0, 0.0, 0.0]);
-        let slave = JointDef::from_initial_world(JointKind::Prismatic, 2, BodyKin::default(), -1, BodyKin::default(), [0.0; 3], [1.0, 0.0, 0.0]);
+        let master = JointDef::from_initial_world(
+            JointKind::Prismatic,
+            1,
+            BodyKin::default(),
+            -1,
+            BodyKin::default(),
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+        );
+        let slave = JointDef::from_initial_world(
+            JointKind::Prismatic,
+            2,
+            BodyKin::default(),
+            -1,
+            BodyKin::default(),
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+        );
         let params = MimicParams { ratio: 1.0, offset: 0.0, kp: 100.0, kd: 0.0, max_effort: 0.0, bilateral: false };
         let ev = eval_mimic(&master, &slave, params, MimicState::default(), |id| match id {
             1 => BodyKin { pos: [0.1, 0.0, 0.0], ..Default::default() },

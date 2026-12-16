@@ -49,9 +49,7 @@ pub struct CmaEsState {
 impl CmaEsState {
     pub fn new(dim: usize, x0: Option<&[f64]>, sigma0: f64, pop_override: Option<usize>, seed: u64) -> Self {
         let d = dim.max(1);
-        let lambda = pop_override
-            .unwrap_or_else(|| 4 + (3.0 * (d as f64).ln()).floor() as usize)
-            .max(4);
+        let lambda = pop_override.unwrap_or_else(|| 4 + (3.0 * (d as f64).ln()).floor() as usize).max(4);
         let mean = match x0 {
             Some(x) if x.len() == d => x.iter().map(|&v| v.clamp(0.0, 1.0)).collect(),
             _ => vec![0.5; d],
@@ -75,9 +73,8 @@ impl CmaEsState {
         min_std: Vec<f64>,
     ) -> Self {
         let mu = (lambda / 2).max(1);
-        let raw_w: Vec<f64> = (0..lambda)
-            .map(|i| (((lambda as f64 + 1.0) * 0.5).ln()) - ((i + 1) as f64).ln())
-            .collect();
+        let raw_w: Vec<f64> =
+            (0..lambda).map(|i| (((lambda as f64 + 1.0) * 0.5).ln()) - ((i + 1) as f64).ln()).collect();
         let sum_pos: f64 = raw_w[..mu].iter().sum();
         let sum_pos_sq: f64 = raw_w[..mu].iter().map(|&w| (w / sum_pos).powi(2)).sum();
         let mu_eff = 1.0 / sum_pos_sq;
@@ -86,9 +83,7 @@ impl CmaEsState {
         let cc = (4.0 + mu_eff / df) / (df + 4.0 + 2.0 * mu_eff / df);
         let cs = (mu_eff + 2.0) / (df + mu_eff + 5.0);
         let c1 = 2.0 / ((df + 1.3).powi(2) + mu_eff);
-        let cmu = (1.0 - c1)
-            .min(2.0 * (0.25 + mu_eff - 2.0 + 1.0 / mu_eff) / ((df + 2.0).powi(2) + mu_eff))
-            .max(0.0);
+        let cmu = (1.0 - c1).min(2.0 * (0.25 + mu_eff - 2.0 + 1.0 / mu_eff) / ((df + 2.0).powi(2) + mu_eff)).max(0.0);
         let damps = 1.0 + 2.0 * (((mu_eff - 1.0) / (df + 1.0)).max(0.0).sqrt() - 1.0).max(0.0) + cs;
 
         // Active negative weights for i >= mu (Hansen 2016)
@@ -157,9 +152,7 @@ impl CmaEsState {
         self.pending_raw.clear();
         self.pending_feas.clear();
         for _ in 0..self.lambda {
-            let z: Vec<f64> = (0..d)
-                .map(|_| self.rng.sample::<f64, _>(StandardNormal))
-                .collect();
+            let z: Vec<f64> = (0..d).map(|_| self.rng.sample::<f64, _>(StandardNormal)).collect();
             let dz: Vec<f64> = (0..d).map(|i| self.d_diag[i] * z[i]).collect();
             let mut x_raw = vec![0.0; d];
             let mut x_feas = vec![0.0; d];
@@ -192,24 +185,15 @@ impl CmaEsState {
             .map(|k| {
                 con_vals
                     .get(k)
-                    .map(|cv| {
-                        cv.iter()
-                            .map(|&g| if g.is_finite() { g.max(0.0) } else { 1e6 })
-                            .sum()
-                    })
+                    .map(|cv| cv.iter().map(|&g| if g.is_finite() { g.max(0.0) } else { 1e6 }).sum())
                     .unwrap_or(0.0)
             })
             .collect();
-        let ok_f: Vec<bool> = (0..lam)
-            .map(|k| f_vals[k].is_finite() && f_vals[k] < 1e29)
-            .collect();
+        let ok_f: Vec<bool> = (0..lam).map(|k| f_vals[k].is_finite() && f_vals[k] < 1e29).collect();
 
         // Estimate fitness IQR for adaptive Hansen (2009) boundary penalty scale,
         // excluding failed/sentinel (>= 1e29) runs and preferring feasible samples.
-        let mut finite_f: Vec<f64> = (0..lam)
-            .filter(|&k| ok_f[k] && viols[k] <= 0.0)
-            .map(|k| f_vals[k])
-            .collect();
+        let mut finite_f: Vec<f64> = (0..lam).filter(|&k| ok_f[k] && viols[k] <= 0.0).map(|k| f_vals[k]).collect();
         if finite_f.len() < 4 {
             finite_f = (0..lam).filter(|&k| ok_f[k]).map(|k| f_vals[k]).collect();
         }
@@ -221,8 +205,7 @@ impl CmaEsState {
             if self.gamma_bound <= 0.0 {
                 self.gamma_bound = 2.0 * iqr / self.sigma.powi(2).max(1e-12);
             } else {
-                self.gamma_bound =
-                    0.8 * self.gamma_bound + 0.2 * (2.0 * iqr / self.sigma.powi(2).max(1e-12));
+                self.gamma_bound = 0.8 * self.gamma_bound + 0.2 * (2.0 * iqr / self.sigma.powi(2).max(1e-12));
             }
         } else if self.gamma_bound <= 0.0 {
             self.gamma_bound = 100.0;
@@ -247,11 +230,7 @@ impl CmaEsState {
         // Rank: feasible first ordered by penalized objective, then infeasible ordered by (violation, f)
         records.sort_by(|a, b| {
             b.1.cmp(&a.1).then_with(|| {
-                if a.1 {
-                    a.3.total_cmp(&b.3)
-                } else {
-                    a.2.total_cmp(&b.2).then_with(|| a.3.total_cmp(&b.3))
-                }
+                if a.1 { a.3.total_cmp(&b.3) } else { a.2.total_cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)) }
             })
         });
 
@@ -275,11 +254,7 @@ impl CmaEsState {
                     n_feas += 1;
                 }
             }
-            self.last_gen_f_range = if n_feas >= 2 {
-                Some(fmax_g - fmin_g)
-            } else {
-                None
-            };
+            self.last_gen_f_range = if n_feas >= 2 { Some(fmax_g - fmin_g) } else { None };
         } else if !self.hist_is_feas {
             let best_idx = records[0].0;
             let best_viol = viols[best_idx];
@@ -291,11 +266,7 @@ impl CmaEsState {
             }
             let vmin_g = viols.iter().copied().fold(f64::INFINITY, f64::min);
             let vmax_g = viols.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            self.last_gen_f_range = if lam >= 2 && vmax_g > 0.0 {
-                Some(vmax_g - vmin_g)
-            } else {
-                None
-            };
+            self.last_gen_f_range = if lam >= 2 && vmax_g > 0.0 { Some(vmax_g - vmin_g) } else { None };
         } else {
             self.last_gen_f_range = None;
         }
@@ -331,9 +302,8 @@ impl CmaEsState {
         let ps_norm_sq: f64 = self.ps.iter().map(|&v| v * v).sum();
         let ps_norm = ps_norm_sq.sqrt();
         let gen_f = self.generation as f64;
-        let h_sig_thresh = (1.4 + 2.0 / (d as f64 + 1.0))
-            * self.chi_n
-            * (1.0 - (1.0 - self.cs).powf(2.0 * gen_f)).sqrt();
+        let h_sig_thresh =
+            (1.4 + 2.0 / (d as f64 + 1.0)) * self.chi_n * (1.0 - (1.0 - self.cs).powf(2.0 * gen_f)).sqrt();
         let h_sig = if ps_norm < h_sig_thresh { 1.0 } else { 0.0 };
 
         // Anisotropic evolution path pc
@@ -343,15 +313,14 @@ impl CmaEsState {
         }
 
         // Active covariance update (Hansen 2016 eq. 47)
-        let old_factor = 1.0 + self.c1 * (1.0 - h_sig) * self.cc * (2.0 - self.cc) - self.c1
+        let old_factor = 1.0 + self.c1 * (1.0 - h_sig) * self.cc * (2.0 - self.cc)
+            - self.c1
             - self.cmu * self.weights.iter().sum::<f64>();
         let mut yk_vecs: Vec<Vec<f64>> = Vec::with_capacity(lam);
         let mut eff_weights = Vec::with_capacity(lam);
         for k in 0..lam {
             let idx = records[k].0;
-            let yk: Vec<f64> = (0..d)
-                .map(|c| (self.pending_raw[idx][c] - old_mean[c]) * inv_sig)
-                .collect();
+            let yk: Vec<f64> = (0..d).map(|c| (self.pending_raw[idx][c] - old_mean[c]) * inv_sig).collect();
             let wk = if self.weights[k] >= 0.0 {
                 self.weights[k]
             } else {
@@ -437,13 +406,11 @@ impl CmaEsState {
         let tol_x = 1e-9 * self.sigma0;
         let has_cont = (0..d).any(|i| self.min_std.get(i).copied().unwrap_or(0.0) <= 0.0);
         if has_cont {
-            let tol_x_met = (0..d)
-                .filter(|&i| self.min_std.get(i).copied().unwrap_or(0.0) <= 0.0)
-                .all(|i| {
-                    let std_i = self.sigma * self.c_mat[(i, i)].max(0.0).sqrt();
-                    let pc_i = self.sigma * self.pc[i].abs();
-                    std_i < tol_x && pc_i < tol_x
-                });
+            let tol_x_met = (0..d).filter(|&i| self.min_std.get(i).copied().unwrap_or(0.0) <= 0.0).all(|i| {
+                let std_i = self.sigma * self.c_mat[(i, i)].max(0.0).sqrt();
+                let pc_i = self.sigma * self.pc[i].abs();
+                std_i < tol_x && pc_i < tol_x
+            });
             if tol_x_met {
                 return true;
             }
@@ -471,20 +438,15 @@ impl CmaEsState {
         if self.generation > 0 {
             // NoEffectAxis: adding 0.1 * sigma * D[k] * B[:, k] to mean causes no float change
             let no_effect_axis = (0..d).any(|k| {
-                (0..d).all(|i| {
-                    (self.mean[i] + 0.1 * self.sigma * self.d_diag[k] * self.b_mat[(i, k)])
-                        == self.mean[i]
-                })
+                (0..d).all(|i| (self.mean[i] + 0.1 * self.sigma * self.d_diag[k] * self.b_mat[(i, k)]) == self.mean[i])
             });
             if no_effect_axis {
                 return true;
             }
 
             // NoEffectCoord: adding 0.2 * sigma * sqrt(C[i, i]) to mean[i] causes no float change
-            let no_effect_coord = (0..d).any(|i| {
-                (self.mean[i] + 0.2 * self.sigma * self.c_mat[(i, i)].max(0.0).sqrt())
-                    == self.mean[i]
-            });
+            let no_effect_coord =
+                (0..d).any(|i| (self.mean[i] + 0.2 * self.sigma * self.c_mat[(i, i)].max(0.0).sqrt()) == self.mean[i]);
             if no_effect_coord {
                 return true;
             }

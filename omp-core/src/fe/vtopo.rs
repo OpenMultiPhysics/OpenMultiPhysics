@@ -137,7 +137,15 @@ pub fn merge_small_patches(mesh: &mut Mesh, min_size: f64) -> Vec<(u32, u32)> {
     let mut log = vec![];
     for _ in 0..1000 {
         let Some(g) = patch_graph(mesh) else { break };
-        let Some((small, _)) = g.size.iter().filter(|(_, s)| **s < min_size).map(|(k, s)| (*k, *s)).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))) else { break };
+        let Some((small, _)) = g
+            .size
+            .iter()
+            .filter(|(_, s)| **s < min_size)
+            .map(|(k, s)| (*k, *s))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)))
+        else {
+            break;
+        };
         // neighbour with the longest border (shells: ties go to the larger patch)
         let mut best: Option<(f64, f64, u32)> = None;
         for ((a, b), len) in &g.border {
@@ -237,7 +245,8 @@ pub fn feature_edges(mesh: &Mesh) -> Vec<(u32, u32)> {
             at.entry((a.min(b), a.max(b))).or_default().push(mesh.face_patch[i]);
         }
     }
-    let mut v: Vec<(u32, u32)> = at.into_iter().filter(|(_, ks)| ks.len() == 2 && ks[0] != ks[1]).map(|(e, _)| e).collect();
+    let mut v: Vec<(u32, u32)> =
+        at.into_iter().filter(|(_, ks)| ks.len() == 2 && ks[0] != ks[1]).map(|(e, _)| e).collect();
     v.sort();
     v
 }

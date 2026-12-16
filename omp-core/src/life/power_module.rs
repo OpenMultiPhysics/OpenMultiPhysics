@@ -32,17 +32,15 @@
 //!    solved via [`crate::life::project::series_weibull_quantile`] for module $B_{10}$, $B_1$, and
 //!    reference operating life, identifying the governing (shortest-$B_{10}$) failure mechanism.
 
-use crate::assemble::P;
-use crate::life::monitor::{find_channel, series, to_kelvin, Report};
+use crate::life::monitor::{Report, find_channel, series, to_kelvin};
 use crate::life::presets::resolve_power_module_preset;
 use crate::life::project::{
-    emit_projection, project_from_life_h, select_window, series_weibull_quantile, weibull_eta,
-    weibull_quantile_ratio, ProjectionSpec, WindowMode,
+    ProjectionSpec, WindowMode, emit_projection, project_from_life_h, select_window, series_weibull_quantile,
+    weibull_eta, weibull_quantile_ratio,
 };
 use crate::life::rainflow::{self, TimedCycle};
-use crate::life::thermal::{
-    Bayerer, BayererExponents, Darveaux, Engelmaier, Lesit, NorrisLandzberg, SolderRef,
-};
+use crate::life::thermal::{Bayerer, BayererExponents, Darveaux, Engelmaier, Lesit, NorrisLandzberg, SolderRef};
+use crate::params::P;
 use crate::run::CaseResult;
 
 /// Bond-wire / package-interconnect technology presets for `ctl_life_power_module`.
@@ -67,12 +65,7 @@ pub const PM_SOLDER_MODELS: &[&str] = &[
 ];
 
 /// DBC / AMB ceramic substrate presets for `ctl_life_power_module`.
-pub const PM_DBC_PRESETS: &[&str] = &[
-    "Al2O3 (DBC)",
-    "AlN (DBC)",
-    "Si3N4 (AMB)",
-    "Custom",
-];
+pub const PM_DBC_PRESETS: &[&str] = &["Al2O3 (DBC)", "AlN (DBC)", "Si3N4 (AMB)", "Custom"];
 
 /// DBC / AMB ceramic delamination thermal-cycling parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,13 +244,27 @@ pub fn evaluate_power_module(p: &P, res: &CaseResult) -> Result<Report, String> 
         if cp.k_tech > 0.0 {
             k_tech = cp.k_tech;
         }
-        if let Some(v) = cp.bayerer_k { bay_exp.k = v; }
-        if let Some(v) = cp.beta1 { bay_exp.beta1 = v; }
-        if let Some(v) = cp.beta2 { bay_exp.beta2 = v; }
-        if let Some(v) = cp.beta3 { bay_exp.beta3 = v; }
-        if let Some(v) = cp.beta4 { bay_exp.beta4 = v; }
-        if let Some(v) = cp.beta5 { bay_exp.beta5 = v; }
-        if let Some(v) = cp.beta6 { bay_exp.beta6 = v; }
+        if let Some(v) = cp.bayerer_k {
+            bay_exp.k = v;
+        }
+        if let Some(v) = cp.beta1 {
+            bay_exp.beta1 = v;
+        }
+        if let Some(v) = cp.beta2 {
+            bay_exp.beta2 = v;
+        }
+        if let Some(v) = cp.beta3 {
+            bay_exp.beta3 = v;
+        }
+        if let Some(v) = cp.beta4 {
+            bay_exp.beta4 = v;
+        }
+        if let Some(v) = cp.beta5 {
+            bay_exp.beta5 = v;
+        }
+        if let Some(v) = cp.beta6 {
+            bay_exp.beta6 = v;
+        }
         if cp.solder_exempt {
             solder_exempt = true;
         }
@@ -340,16 +347,18 @@ pub fn evaluate_power_module(p: &P, res: &CaseResult) -> Result<Report, String> 
 
     // --- 3. DBC / AMB ceramic delamination from case/substrate temperature swing
     let dbc_preset = p.choice("dbc_preset");
-    let mut dbc = DbcDelamination::from_preset(
-        &dbc_preset,
-        p.num("dbc_n_ref")?,
-        p.num("dbc_dt_ref")?,
-        p.num("dbc_exp")?,
-    );
+    let mut dbc =
+        DbcDelamination::from_preset(&dbc_preset, p.num("dbc_n_ref")?, p.num("dbc_dt_ref")?, p.num("dbc_exp")?);
     if let Some(ref cp) = custom_pm {
-        if let Some(v) = cp.dbc_n_ref { dbc.n_ref = v; }
-        if let Some(v) = cp.dbc_dt_ref { dbc.dt_ref = v; }
-        if let Some(v) = cp.dbc_exp { dbc.exponent = v; }
+        if let Some(v) = cp.dbc_n_ref {
+            dbc.n_ref = v;
+        }
+        if let Some(v) = cp.dbc_dt_ref {
+            dbc.dt_ref = v;
+        }
+        if let Some(v) = cp.dbc_exp {
+            dbc.exponent = v;
+        }
     }
     let dbc_cycle_dmg = |c: &TimedCycle| -> f64 {
         let nf = dbc.cycles(c.range * dbc_peel_factor);
@@ -408,8 +417,10 @@ pub fn evaluate_power_module(p: &P, res: &CaseResult) -> Result<Report, String> 
     let eta_dbc = weibull_eta(l_dbc_h, ref_q, beta_dbc);
 
     let b10_bw = if l_bw_h.is_finite() { l_bw_h * weibull_quantile_ratio(0.10, ref_q, beta_bw) } else { f64::INFINITY };
-    let b10_sld = if l_sld_h.is_finite() { l_sld_h * weibull_quantile_ratio(0.10, ref_q, beta_sld) } else { f64::INFINITY };
-    let b10_dbc = if l_dbc_h.is_finite() { l_dbc_h * weibull_quantile_ratio(0.10, ref_q, beta_dbc) } else { f64::INFINITY };
+    let b10_sld =
+        if l_sld_h.is_finite() { l_sld_h * weibull_quantile_ratio(0.10, ref_q, beta_sld) } else { f64::INFINITY };
+    let b10_dbc =
+        if l_dbc_h.is_finite() { l_dbc_h * weibull_quantile_ratio(0.10, ref_q, beta_dbc) } else { f64::INFINITY };
 
     // Competing-risks series Weibull module quantiles
     let mechs = [(eta_bw, beta_bw), (eta_sld, beta_sld), (eta_dbc, beta_dbc)];
@@ -434,11 +445,7 @@ pub fn evaluate_power_module(p: &P, res: &CaseResult) -> Result<Report, String> 
 
     let d_total_win = d_bw + d_sld + d_dbc;
     let d_total = d_total_win + d_bw_start + d_sld_start + d_dbc_start;
-    let mod_repeats = if mod_ref_h.is_finite() && span_h > 0.0 {
-        (mod_ref_h * duty) / span_h
-    } else {
-        f64::INFINITY
-    };
+    let mod_repeats = if mod_ref_h.is_finite() && span_h > 0.0 { (mod_ref_h * duty) / span_h } else { f64::INFINITY };
 
     // Cumulative combined damage history aligned to the evaluated window
     let mut hist = vec![0.0; n_all];
@@ -454,13 +461,7 @@ pub fn evaluate_power_module(p: &P, res: &CaseResult) -> Result<Report, String> 
         hist[i] += hist[i - 1];
     }
 
-    let mut r = Report {
-        hist_name: "damage".into(),
-        hist_unit: "-".into(),
-        offset: off,
-        hist,
-        ..Default::default()
-    };
+    let mut r = Report { hist_name: "damage".into(), hist_unit: "-".into(), offset: off, hist, ..Default::default() };
 
     // Use module series Weibull life directly for unified projection metrics
     let mut proj = project_from_life_h(
@@ -508,11 +509,8 @@ pub fn evaluate_power_module(p: &P, res: &CaseResult) -> Result<Report, String> 
     if v_dc_mean > 0.0 {
         r.m("mean DC bus voltage", v_dc_mean, "V");
     }
-    let mean_ton = if total_j > 0.0 {
-        cyc_j.iter().map(|c| c.count * c.t_on_s).sum::<f64>() / total_j
-    } else {
-        t_on_fallback
-    };
+    let mean_ton =
+        if total_j > 0.0 { cyc_j.iter().map(|c| c.count * c.t_on_s).sum::<f64>() / total_j } else { t_on_fallback };
     r.m("mean heating pulse t_on", mean_ton, "s");
 
     let win_tag = match spec.window_mode {

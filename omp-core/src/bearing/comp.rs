@@ -7,10 +7,10 @@
 use super::journal::{Film, JournalBearing};
 use super::law::BodyLaw;
 use super::rolling::{RollingBearing, e_eff};
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Domain, ParamDef, Side, boolean, choice, int, interface, location_params, num};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, ParamDef, Side, interface, location_params};
+use crate::issue::Issue;
 use crate::model::Project;
-use crate::validate::Issue;
+use crate::params::P;
 
 /// Component kinds of this module.
 pub const KINDS: &[&str] = &["bearing_rolling", "bearing_journal"];
@@ -21,7 +21,8 @@ pub fn is_bearing(kind: &str) -> bool {
 }
 
 /// Rolling bearing types.
-pub const ROLLING_TYPES: &[&str] = &["Deep groove ball", "Angular contact ball", "Cylindrical roller", "Tapered roller"];
+pub const ROLLING_TYPES: &[&str] =
+    &["Deep groove ball", "Angular contact ball", "Cylindrical roller", "Tapered roller"];
 const BALL: &[&str] = &["Deep groove ball", "Angular contact ball"];
 const ROLLER: &[&str] = &["Cylindrical roller", "Tapered roller"];
 const ANGLED: &[&str] = &["Angular contact ball", "Tapered roller"];
@@ -30,45 +31,95 @@ const ANGLED: &[&str] = &["Angular contact ball", "Tapered roller"];
 pub const FILM_MODELS: &[&str] = &["Short bearing (Ocvirk, π-film)", "Finite length (Reynolds, finite differences)"];
 const FINITE: &[&str] = &["Finite length (Reynolds, finite differences)"];
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `bearing_rolling` (excluding shared placement params).
+    pub struct BearingRollingParams {
+        bearing_type("type"): choice("Bearing type", "Main", ROLLING_TYPES, "Deep groove ball")
+            .help("Deep groove ball bearings carry axial load in both directions (contact on either groove shoulder), angular contact ball and tapered roller bearings in the +axis direction only (load on the shaft toward +z pushes it off), cylindrical roller bearings radial load only."),
+        z: int("Number of rolling elements", "Main", 9),
+        d: num("Ball / roller diameter", "Main", "m", 0.0127),
+        dm: num("Pitch diameter", "Main", "m", 0.065)
+            .help("Bearing pitch diameter d_m [m] (diameter of the circle through the rolling-element centers; must exceed ball/roller diameter D)."),
+        alpha0: num("Nominal contact angle", "Main", "deg", 25.0)
+            .when("type", ANGLED)
+            .help("Nominal unloaded contact angle α₀ [deg] in (0°, 90°) between the contact normal and the radial plane (sets axial vs. radial load capacity)."),
+        clearance: num("Diametral clearance", "Main", "m", 0.0)
+            .help("Radial internal clearance P_d (diametral); the radial play is P_d/2. Negative values are treated as zero (use the axial displacement of an angular contact pair for preload)."),
+        fi: num("Inner groove conformity r_i/D", "Geometry", "-", 0.52)
+            .when("type", BALL)
+            .help("Inner-raceway groove conformity ratio f_i = r_i / D [-] (> 0.5; typical 0.515–0.53 for ball bearings, controlling osculation and Hertz stress)."),
+        fo: num("Outer groove conformity r_o/D", "Geometry", "-", 0.53)
+            .when("type", BALL)
+            .help("Outer-raceway groove conformity ratio f_o = r_o / D [-] (> 0.5; typical 0.52–0.54 for ball bearings)."),
+        length: num("Effective roller length", "Geometry", "m", 0.012)
+            .when("type", ROLLER),
+        e_mod("E"): num("Young's modulus (rings and elements)", "Contact", "Pa", 2.08e11),
+        nu: num("Poisson's ratio", "Contact", "-", 0.3),
+        k_contact: num("Contact stiffness override", "Contact", "N/m^n", 0.0)
+            .help("K of Q = K δ^n per rolling element (inner and outer contact in series; n = 1.5 for balls, 10/9 for rollers). 0: from Hertz theory (balls) or Palmgren's line-contact formula (rollers)."),
+        c_contact: num("Contact damping per element", "Contact", "N·s/m", 100.0)
+            .help("Viscous damping along the contact normal of every loaded element (lubricant film and ring hysteresis)."),
+        cage: boolean("Elements move with the cage", "Contact", true)
+            .help("The elements orbit at the cage speed (1 - D cos α / d_m)/2 of the shaft speed, so the stiffness varies at the ball-pass frequency (varying compliance). Off: elements at fixed angles."),
+        eta0: num("Lubricant viscosity (film output)", "Lubrication", "Pa·s", 0.0)
+            .help("Viscosity at ambient pressure for the Hamrock–Dowson (balls) / Pan–Hamrock (rollers) minimum film thickness of the most loaded inner-race contact. 0: no film output."),
+        alpha_pv: num("Pressure-viscosity coefficient", "Lubrication", "1/Pa", 2e-8)
+            .help("Barus pressure-viscosity coefficient α [1/Pa] of the lubricant used in the Hamrock–Dowson / Pan–Hamrock EHL film thickness calculation (typical 1.5e-8–2.5e-8 1/Pa for mineral oils)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `bearing_journal` (excluding shared placement params).
+    pub struct BearingJournalParams {
+        d: num("Journal diameter", "Main", "m", 0.05),
+        l: num("Bearing length", "Main", "m", 0.025)
+            .help("Axial length L [m] of the cylindrical bearing film (> 0; short-bearing theory is valid for L/D ≲ 0.5, choose Finite length for larger L/D)."),
+        clearance: num("Radial clearance", "Main", "m", 50e-6),
+        mu: num("Lubricant dynamic viscosity", "Main", "Pa·s", 0.02)
+            .help("Dynamic viscosity μ [Pa·s] (> 0) of the incompressible isoviscous lubricant film at operating temperature."),
+        film: choice("Film model", "Main", FILM_MODELS, FILM_MODELS[0])
+            .help("Short bearing: Ocvirk's closed-form pressure (L/D ≤ 0.5), Gümbel π-film cavitation, fast. Finite length: Reynolds equation on a grid with the Reynolds cavitation condition (any L/D, slower)."),
+        n_theta: int("Grid points around", "Main", 72)
+            .when("film", FINITE)
+            .help("Number of circumferential finite-difference grid points around the 360° film for the Finite length Reynolds solver (minimum 8)."),
+        n_z: int("Grid intervals along", "Main", 16)
+            .when("film", FINITE)
+            .help("Number of axial finite-difference grid intervals across the full bearing length L for the Finite length Reynolds solver (minimum 2; solved on half-length by midplane symmetry)."),
+        k_contact: num("Contact stiffness beyond the clearance", "Support", "N/m", 1e9)
+            .help("Radial metal-to-metal penalty contact stiffness [N/m] engaged when journal eccentricity exceeds the radial clearance c."),
+        k_axial: num("Axial stiffness", "Support", "N/m", 0.0)
+            .help("The film carries radial loads only. A thrust collar or other axial support of the shaft can be given as a linear axial spring here (0: free)."),
+        k_tilt: num("Tilt stiffness", "Support", "N·m/rad", 0.0)
+            .help("Moment support against tilting (0: free; a shaft in two journal bearings needs none)."),
+        friction: boolean("Viscous friction torque", "Support", true),
+    }
+}
+
 fn rolling_params() -> Vec<ParamDef> {
     let mut p = location_params(true, [0.0, 0.0, 1.0]);
-    p.extend(vec![
-        choice("type", "Bearing type", "Main", ROLLING_TYPES, "Deep groove ball").help("Deep groove ball bearings carry axial load in both directions (contact on either groove shoulder), angular contact ball and tapered roller bearings in the +axis direction only (load on the shaft toward +z pushes it off), cylindrical roller bearings radial load only."),
-        int("z", "Number of rolling elements", "Main", 9),
-        num("d", "Ball / roller diameter", "Main", "m", 0.0127),
-        num("dm", "Pitch diameter", "Main", "m", 0.065).help("Bearing pitch diameter d_m [m] (diameter of the circle through the rolling-element centers; must exceed ball/roller diameter D)."),
-        num("alpha0", "Nominal contact angle", "Main", "deg", 25.0).when("type", ANGLED).help("Nominal unloaded contact angle α₀ [deg] in (0°, 90°) between the contact normal and the radial plane (sets axial vs. radial load capacity)."),
-        num("clearance", "Diametral clearance", "Main", "m", 0.0).help("Radial internal clearance P_d (diametral); the radial play is P_d/2. Negative values are treated as zero (use the axial displacement of an angular contact pair for preload)."),
-        num("fi", "Inner groove conformity r_i/D", "Geometry", "-", 0.52).when("type", BALL).help("Inner-raceway groove conformity ratio f_i = r_i / D [-] (> 0.5; typical 0.515–0.53 for ball bearings, controlling osculation and Hertz stress)."),
-        num("fo", "Outer groove conformity r_o/D", "Geometry", "-", 0.53).when("type", BALL).help("Outer-raceway groove conformity ratio f_o = r_o / D [-] (> 0.5; typical 0.52–0.54 for ball bearings)."),
-        num("length", "Effective roller length", "Geometry", "m", 0.012).when("type", ROLLER),
-        num("E", "Young's modulus (rings and elements)", "Contact", "Pa", 2.08e11),
-        num("nu", "Poisson's ratio", "Contact", "-", 0.3),
-        num("k_contact", "Contact stiffness override", "Contact", "N/m^n", 0.0).help("K of Q = K δ^n per rolling element (inner and outer contact in series; n = 1.5 for balls, 10/9 for rollers). 0: from Hertz theory (balls) or Palmgren's line-contact formula (rollers)."),
-        num("c_contact", "Contact damping per element", "Contact", "N·s/m", 100.0).help("Viscous damping along the contact normal of every loaded element (lubricant film and ring hysteresis)."),
-        boolean("cage", "Elements move with the cage", "Contact", true).help("The elements orbit at the cage speed (1 - D cos α / d_m)/2 of the shaft speed, so the stiffness varies at the ball-pass frequency (varying compliance). Off: elements at fixed angles."),
-        num("eta0", "Lubricant viscosity (film output)", "Lubrication", "Pa·s", 0.0).help("Viscosity at ambient pressure for the Hamrock–Dowson (balls) / Pan–Hamrock (rollers) minimum film thickness of the most loaded inner-race contact. 0: no film output."),
-        num("alpha_pv", "Pressure-viscosity coefficient", "Lubrication", "1/Pa", 2e-8).help("Barus pressure-viscosity coefficient α [1/Pa] of the lubricant used in the Hamrock–Dowson / Pan–Hamrock EHL film thickness calculation (typical 1.5e-8–2.5e-8 1/Pa for mineral oils)."),
-    ]);
+    p.extend(BearingRollingParams::param_defs());
     p
 }
 
 fn journal_params() -> Vec<ParamDef> {
     let mut p = location_params(true, [0.0, 0.0, 1.0]);
-    p.extend(vec![
-        num("d", "Journal diameter", "Main", "m", 0.05),
-        num("l", "Bearing length", "Main", "m", 0.025).help("Axial length L [m] of the cylindrical bearing film (> 0; short-bearing theory is valid for L/D ≲ 0.5, choose Finite length for larger L/D)."),
-        num("clearance", "Radial clearance", "Main", "m", 50e-6),
-        num("mu", "Lubricant dynamic viscosity", "Main", "Pa·s", 0.02).help("Dynamic viscosity μ [Pa·s] (> 0) of the incompressible isoviscous lubricant film at operating temperature."),
-        choice("film", "Film model", "Main", FILM_MODELS, FILM_MODELS[0]).help("Short bearing: Ocvirk's closed-form pressure (L/D ≤ 0.5), Gümbel π-film cavitation, fast. Finite length: Reynolds equation on a grid with the Reynolds cavitation condition (any L/D, slower)."),
-        int("n_theta", "Grid points around", "Main", 72).when("film", FINITE).help("Number of circumferential finite-difference grid points around the 360° film for the Finite length Reynolds solver (minimum 8)."),
-        int("n_z", "Grid intervals along", "Main", 16).when("film", FINITE).help("Number of axial finite-difference grid intervals across the full bearing length L for the Finite length Reynolds solver (minimum 2; solved on half-length by midplane symmetry)."),
-        num("k_contact", "Contact stiffness beyond the clearance", "Support", "N/m", 1e9).help("Radial metal-to-metal penalty contact stiffness [N/m] engaged when journal eccentricity exceeds the radial clearance c."),
-        num("k_axial", "Axial stiffness", "Support", "N/m", 0.0).help("The film carries radial loads only. A thrust collar or other axial support of the shaft can be given as a linear axial spring here (0: free)."),
-        num("k_tilt", "Tilt stiffness", "Support", "N·m/rad", 0.0).help("Moment support against tilting (0: free; a shaft in two journal bearings needs none)."),
-        boolean("friction", "Viscous friction torque", "Support", true),
-    ]);
+    p.extend(BearingJournalParams::param_defs());
     p
+}
+
+/// Per-attribute help overrides for the bearing domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `bearing_rolling` and `bearing_journal`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    match kind {
+        "bearing_rolling" | "bearing_journal" => Some(
+            "Bearing between a shaft (A, inner ring) and a housing (B, outer ring), applied as a force law in the load frame (z along the bearing axis). It contributes stiffness and damping matrices (numerical Jacobian), so it needs a direct solver or ADMM (not BB / APGD / PSOR; see [[manual:Studies and solvers]]). The rolling bearing reports the radial and axial load and the speed, the inputs of the ISO 281 Bearing Life monitor.",
+        ),
+        _ => None,
+    }
 }
 
 /// Library entries of the bearing components.
@@ -83,7 +134,10 @@ pub fn defs() -> Vec<CompDef> {
             icon: "◎",
             chrono: "ChLoadBodyBody (force law in Rust)",
             description: "Rolling-element bearing between a shaft (A, inner ring) and a housing (B, outer ring): Hertzian ball (Q = K δ^1.5) or roller (Q = K δ^10/9) contacts summed over the rolling elements, with radial clearance, contact angle, load zone and the elements orbiting with the cage; 5 degrees of freedom (radial, axial, tilt), free rotation about the axis. Outputs the radial and axial load and the speed for the ISO 281 Bearing Life monitor, the most loaded element, the Hertz pressure and the EHL film thickness.",
-            interfaces: vec![interface("A", Domain::Mech, false, Side::Left), interface("B", Domain::Mech, false, Side::Right)],
+            interfaces: vec![
+                interface("A", Domain::Mech, false, Side::Left),
+                interface("B", Domain::Mech, false, Side::Right),
+            ],
             params: rolling_params(),
         },
         CompDef {
@@ -95,7 +149,10 @@ pub fn defs() -> Vec<CompDef> {
             icon: "◯",
             chrono: "ChLoadBodyBody (force law in Rust)",
             description: "Plain hydrodynamic journal bearing between a journal (A) and its bushing (B): oil-film force of the Reynolds equation for the moving journal (Ocvirk short bearing with π-film, or a finite-length finite-difference solution), so that the film stiffness and damping, the attitude angle and oil whirl follow from the motion. Outputs eccentricity ratio, attitude angle, minimum film thickness, Sommerfeld number, friction torque and power loss. Radial loads only: add the axial / tilt support stiffness or other supports.",
-            interfaces: vec![interface("A", Domain::Mech, false, Side::Left), interface("B", Domain::Mech, false, Side::Right)],
+            interfaces: vec![
+                interface("A", Domain::Mech, false, Side::Left),
+                interface("B", Domain::Mech, false, Side::Right),
+            ],
             params: journal_params(),
         },
     ]
@@ -106,41 +163,42 @@ pub fn law_from_params(kind: &str, p: &P) -> Result<Box<dyn BodyLaw>, String> {
     let name = &p.comp.name;
     match kind {
         "bearing_rolling" => {
-            let ty = p.choice("type");
-            let ep = e_eff(p.num("E")?, p.num("nu")?, p.num("E")?, p.num("nu")?);
-            let z = p.int("z")?.max(0) as usize;
-            let (d, dm, clr) = (p.num("d")?, p.num("dm")?, p.num("clearance")?);
-            let angled = ANGLED.contains(&ty.as_str());
-            let alpha0 = if angled { p.num("alpha0")?.to_radians() } else { 0.0 };
-            let mut b = if BALL.contains(&ty.as_str()) {
-                RollingBearing::ball(z, d, dm, alpha0, clr, p.num("fi")?, p.num("fo")?, ep, !angled)
+            let rp = BearingRollingParams::try_read(p)?;
+            let ep = e_eff(rp.e_mod, rp.nu, rp.e_mod, rp.nu);
+            let z = rp.z.max(0) as usize;
+            let angled = ANGLED.contains(&rp.bearing_type.as_str());
+            let alpha0 = if angled { rp.alpha0.to_radians() } else { 0.0 };
+            let mut b = if BALL.contains(&rp.bearing_type.as_str()) {
+                RollingBearing::ball(z, rp.d, rp.dm, alpha0, rp.clearance, rp.fi, rp.fo, ep, !angled)
             } else {
-                RollingBearing::roller(z, d, dm, p.num("length")?, alpha0, clr, ep)
+                RollingBearing::roller(z, rp.d, rp.dm, rp.length, alpha0, rp.clearance, ep)
             };
-            let k = p.num("k_contact")?;
-            if k > 0.0 {
-                b.k = k;
+            if rp.k_contact > 0.0 {
+                b.k = rp.k_contact;
             }
             if !(b.k > 0.0 && b.k.is_finite()) {
-                return Err(format!("{name}: the contact stiffness could not be computed (check the diameters and conformities)"));
+                return Err(format!(
+                    "{name}: the contact stiffness could not be computed (check the diameters and conformities)"
+                ));
             }
-            b.c_contact = p.num("c_contact")?.max(0.0);
-            b.cage = p.boolean("cage");
-            b.eta0 = p.num("eta0")?.max(0.0);
-            b.alpha_pv = p.num("alpha_pv")?.max(0.0);
+            b.c_contact = rp.c_contact.max(0.0);
+            b.cage = rp.cage;
+            b.eta0 = rp.eta0.max(0.0);
+            b.alpha_pv = rp.alpha_pv.max(0.0);
             Ok(Box::new(b))
         }
         "bearing_journal" => {
-            let film = if FINITE.contains(&p.choice("film").as_str()) {
-                Film::Finite { n_theta: p.int("n_theta")?.max(8) as usize, n_z: p.int("n_z")?.max(2) as usize }
+            let jp = BearingJournalParams::try_read(p)?;
+            let film = if FINITE.contains(&jp.film.as_str()) {
+                Film::Finite { n_theta: jp.n_theta.max(8) as usize, n_z: jp.n_z.max(2) as usize }
             } else {
                 Film::Short
             };
-            let mut b = JournalBearing::new(0.5 * p.num("d")?, p.num("l")?, p.num("clearance")?, p.num("mu")?, film);
-            b.k_contact = p.num("k_contact")?.max(0.0);
-            b.k_axial = p.num("k_axial")?.max(0.0);
-            b.k_tilt = p.num("k_tilt")?.max(0.0);
-            b.friction = p.boolean("friction");
+            let mut b = JournalBearing::new(0.5 * jp.d, jp.l, jp.clearance, jp.mu, film);
+            b.k_contact = jp.k_contact.max(0.0);
+            b.k_axial = jp.k_axial.max(0.0);
+            b.k_tilt = jp.k_tilt.max(0.0);
+            b.friction = jp.friction;
             Ok(Box::new(b))
         }
         _ => Err(format!("{name}: '{kind}' is not a bearing")),
@@ -151,8 +209,10 @@ pub fn law_from_params(kind: &str, p: &P) -> Result<Box<dyn BodyLaw>, String> {
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in p.components.iter().filter(|c| is_bearing(&c.kind)) {
         let pp = P { comp: c, project: p, case: 0 };
-        let err = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
-        let warn = |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
+        let err =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
+        let warn =
+            |out: &mut Vec<Issue>, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
         // attributes bound to case parameters are checked when the run builds the law
         let num = |k: &str| -> Option<f64> { pp.num(k).ok() };
         if c.kind == "bearing_rolling" {
@@ -170,27 +230,46 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             if BALL.contains(&ty.as_str()) {
                 for k in ["fi", "fo"] {
                     if num(k).map(|f| !(f > 0.5)).unwrap_or(false) {
-                        err(out, format!("groove conformity '{k}' must be > 0.5 (groove radius larger than the ball radius)"));
+                        err(
+                            out,
+                            format!(
+                                "groove conformity '{k}' must be > 0.5 (groove radius larger than the ball radius)"
+                            ),
+                        );
                     }
                 }
             } else if num("length").map(|l| !(l > 0.0)).unwrap_or(false) {
                 err(out, "the effective roller length must be > 0".into());
             }
             if ANGLED.contains(&ty.as_str()) && num("alpha0").map(|a| !(a > 0.0 && a < 90.0)).unwrap_or(false) {
-                err(out, "the contact angle of an angular contact / tapered bearing must be between 0 and 90 deg".into());
+                err(
+                    out,
+                    "the contact angle of an angular contact / tapered bearing must be between 0 and 90 deg".into(),
+                );
             }
             if num("clearance").map(|v| v < 0.0).unwrap_or(false) {
                 warn(out, "negative clearance (preload) is treated as zero: preload an angular contact pair by its axial position instead".into());
             }
         } else {
-            for (k, what) in [("d", "journal diameter"), ("l", "bearing length"), ("clearance", "radial clearance"), ("mu", "viscosity")] {
+            for (k, what) in [
+                ("d", "journal diameter"),
+                ("l", "bearing length"),
+                ("clearance", "radial clearance"),
+                ("mu", "viscosity"),
+            ] {
                 if num(k).map(|v| !(v > 0.0)).unwrap_or(false) {
                     err(out, format!("the {what} must be > 0"));
                 }
             }
             if let (Some(d), Some(l)) = (num("d"), num("l")) {
                 if d > 0.0 && l / d > 0.5 && !FINITE.contains(&pp.choice("film").as_str()) {
-                    warn(out, format!("L/D = {:.2}: the short-bearing theory overestimates the load capacity for L/D > 0.5 (by 17 % at L/D = 0.5, ε = 0.5); choose the finite-length film model", l / d));
+                    warn(
+                        out,
+                        format!(
+                            "L/D = {:.2}: the short-bearing theory overestimates the load capacity for L/D > 0.5 (by 17 % at L/D = 0.5, ε = 0.5); choose the finite-length film model",
+                            l / d
+                        ),
+                    );
                 }
             }
         }
@@ -212,6 +291,9 @@ mod tests {
                 assert!(def.params.iter().any(|p| p.key == key), "{kind}: {key}");
             }
         }
-        assert!(super::super::rolling::CHANNELS.iter().any(|c| c.0 == "radial force Fr") && super::super::rolling::CHANNELS.iter().any(|c| c.0 == "speed (rpm)"));
+        assert!(
+            super::super::rolling::CHANNELS.iter().any(|c| c.0 == "radial force Fr")
+                && super::super::rolling::CHANNELS.iter().any(|c| c.0 == "speed (rpm)")
+        );
     }
 }

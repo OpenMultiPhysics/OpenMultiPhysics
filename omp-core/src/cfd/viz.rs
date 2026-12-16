@@ -155,7 +155,12 @@ impl LiquidAppearance {
             LiquidAppearance::Oil
         } else if s.contains("glycol") || s.contains("coolant") {
             LiquidAppearance::Coolant
-        } else if s.contains("lox") || s.contains("ln2") || s.contains("lh2") || s.contains("cryo") || s.contains("oxygen") {
+        } else if s.contains("lox")
+            || s.contains("ln2")
+            || s.contains("lh2")
+            || s.contains("cryo")
+            || s.contains("oxygen")
+        {
             LiquidAppearance::Cryogenic
         } else if s.contains("honey") || s.contains("viscous") || s.contains("glycerin") {
             LiquidAppearance::Honey
@@ -466,7 +471,16 @@ impl QField {
             (lo, hi) = (0.0, 0.0);
         }
         let span = hi - lo;
-        let q = v.iter().map(|x| if span > 0.0 && x.is_finite() { (((x - lo) / span) * 65535.0).round().clamp(0.0, 65535.0) as u16 } else { 0 }).collect();
+        let q = v
+            .iter()
+            .map(|x| {
+                if span > 0.0 && x.is_finite() {
+                    (((x - lo) / span) * 65535.0).round().clamp(0.0, 65535.0) as u16
+                } else {
+                    0
+                }
+            })
+            .collect();
         QField { lo, hi, q }
     }
     pub fn len(&self) -> usize {
@@ -515,7 +529,8 @@ impl<'de> Deserialize<'de> for QField {
             q: String,
         }
         let q = Q::deserialize(d)?;
-        let bytes = crate::model::base64_decode(&q.q).ok_or_else(|| serde::de::Error::custom("bad base64 in a CFD volume"))?;
+        let bytes =
+            crate::model::base64_decode(&q.q).ok_or_else(|| serde::de::Error::custom("bad base64 in a CFD volume"))?;
         let mut prev = 0u16;
         let v = bytes
             .chunks_exact(2)
@@ -617,7 +632,13 @@ impl DomainViz {
             comp: self.comp.clone(),
             dim3: self.dim3,
             thermal: self.thermal,
-            plane: format!("{}–{} plane at {} = {} m from the lower face", ax[ha], ax[va], ax[normal], crate::model::fmt_num(at)),
+            plane: format!(
+                "{}–{} plane at {} = {} m from the lower face",
+                ax[ha],
+                ax[va],
+                ax[normal],
+                crate::model::fmt_num(at)
+            ),
             axes: [ha, va, normal],
             extent: [self.size[ha], self.size[va]],
             cells: self.cells,
@@ -648,7 +669,14 @@ impl FieldFrame {
         let vol = self.vol.as_ref()?;
         let n = vol.n;
         let nb = n[0] * n[1] * n[2];
-        if nb == 0 || vol.ux.len() != nb || vol.uy.len() != nb || vol.uz.len() != nb || vol.p.len() != nb || vol.solid.len() != nb || size.iter().any(|s| !(*s > 0.0)) {
+        if nb == 0
+            || vol.ux.len() != nb
+            || vol.uy.len() != nb
+            || vol.uz.len() != nb
+            || vol.p.len() != nb
+            || vol.solid.len() != nb
+            || size.iter().any(|s| !(*s > 0.0))
+        {
             return None;
         }
         let (ha, va) = plane_axes(normal);
@@ -664,7 +692,17 @@ impl FieldFrame {
         let temp = if vol.temp.len() == nb { vol.temp.decode() } else { vec![] };
         let solid: Vec<f32> = vol.solid.iter().map(|s| *s as f32).collect();
         let extra: Vec<Vec<f32>> = vol.extra.iter().map(|q| if q.len() == nb { q.decode() } else { vec![] }).collect();
-        let mut o = FieldFrame { t: self.t, w, h, origin: [lo[ha], lo[va]], lo_n: lo[normal], poses: self.poses.clone(), surf_p: self.surf_p.clone(), particles: self.particles.clone(), ..Default::default() };
+        let mut o = FieldFrame {
+            t: self.t,
+            w,
+            h,
+            origin: [lo[ha], lo[va]],
+            lo_n: lo[normal],
+            poses: self.poses.clone(),
+            surf_p: self.surf_p.clone(),
+            particles: self.particles.clone(),
+            ..Default::default()
+        };
         for f in [&mut o.ua, &mut o.ub, &mut o.un, &mut o.p] {
             f.reserve(w * h);
         }
@@ -730,7 +768,11 @@ pub mod packed {
         let mut bytes = Vec::with_capacity(2 * v.len());
         let mut prev = 0u16;
         for x in v {
-            let q = if span > 0.0 && x.is_finite() { (((x - lo) / span) * 65535.0).round().clamp(0.0, 65535.0) as u16 } else { 0 };
+            let q = if span > 0.0 && x.is_finite() {
+                (((x - lo) / span) * 65535.0).round().clamp(0.0, 65535.0) as u16
+            } else {
+                0
+            };
             bytes.extend_from_slice(&q.wrapping_sub(prev).to_le_bytes());
             prev = q;
         }
@@ -759,7 +801,9 @@ pub mod packed {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
         match Any::deserialize(d)? {
-            Any::Q(q) => decode(q.lo, q.hi, &q.q).ok_or_else(|| serde::de::Error::custom("bad base64 in a CFD field plane")),
+            Any::Q(q) => {
+                decode(q.lo, q.hi, &q.q).ok_or_else(|| serde::de::Error::custom("bad base64 in a CFD field plane"))
+            }
             Any::Plain(v) => Ok(v.into_iter().map(|x| x.unwrap_or(f32::NAN)).collect()),
         }
     }
@@ -782,7 +826,8 @@ pub mod packed_u8 {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         match Any::deserialize(d)? {
-            Any::B(b) => crate::model::base64_decode(&b).ok_or_else(|| serde::de::Error::custom("bad base64 in a CFD solid plane")),
+            Any::B(b) => crate::model::base64_decode(&b)
+                .ok_or_else(|| serde::de::Error::custom("bad base64 in a CFD solid plane")),
             Any::Plain(v) => Ok(v),
         }
     }
@@ -800,7 +845,16 @@ mod tests {
     #[test]
     fn volume_roundtrip() {
         let v: Vec<f32> = (0..1000).map(|i| ((i as f32) * 0.11).cos() * 5.0).collect();
-        let vol = VolFrame { n: [10, 10, 10], ux: QField::new(&v), uy: QField::new(&[1.0; 1000]), uz: QField::default(), p: QField::new(&v), temp: QField::default(), solid: vec![7; 1000], extra: vec![] };
+        let vol = VolFrame {
+            n: [10, 10, 10],
+            ux: QField::new(&v),
+            uy: QField::new(&[1.0; 1000]),
+            uz: QField::default(),
+            p: QField::new(&v),
+            temp: QField::default(),
+            solid: vec![7; 1000],
+            extra: vec![],
+        };
         let js = serde_json::to_string(&vol).unwrap();
         let back: VolFrame = serde_json::from_str(&js).unwrap();
         assert_eq!(back.ux.q, vol.ux.q);
@@ -814,7 +868,16 @@ mod tests {
         let nb = 24;
         // u_x = x of the block center in a box of 4 × 3 × 2 m (unit blocks): linear, so trilinear interpolation is exact
         let ux: Vec<f32> = (0..nb).map(|c| (c % 4) as f32 + 0.5).collect();
-        let vol = VolFrame { n, ux: QField::new(&ux), uy: QField::new(&vec![1.0; nb]), uz: QField::new(&vec![0.0; nb]), p: QField::new(&vec![0.0; nb]), temp: QField::default(), solid: vec![0; nb], extra: vec![] };
+        let vol = VolFrame {
+            n,
+            ux: QField::new(&ux),
+            uy: QField::new(&vec![1.0; nb]),
+            uz: QField::new(&vec![0.0; nb]),
+            p: QField::new(&vec![0.0; nb]),
+            temp: QField::default(),
+            solid: vec![0; nb],
+            extra: vec![],
+        };
         let fr = FieldFrame { vol: Some(Box::new(vol)), ..Default::default() };
         let p = fr.cut_plane([4.0, 3.0, 2.0], [0, 1, 2], 2, 0.5).unwrap();
         let (i, j) = (p.w / 2, p.h / 2);
@@ -834,7 +897,24 @@ mod tests {
     #[test]
     fn packed_planes_roundtrip() {
         let ua: Vec<f32> = (0..500).map(|i| ((i as f32) * 0.37).sin() * 3.0 - 1.0).collect();
-        let fr = FieldFrame { t: 1.5, w: 25, h: 20, origin: [0.1, -0.2], ua: ua.clone(), ub: vec![0.25; 500], un: vec![], p: ua.iter().map(|x| x * 100.0).collect(), temp: vec![], solid: (0..500).map(|i| (i % 256) as u8).collect(), lo_n: 0.0, poses: vec![], surf_p: vec![], vol: None, extra: vec![], particles: vec![] };
+        let fr = FieldFrame {
+            t: 1.5,
+            w: 25,
+            h: 20,
+            origin: [0.1, -0.2],
+            ua: ua.clone(),
+            ub: vec![0.25; 500],
+            un: vec![],
+            p: ua.iter().map(|x| x * 100.0).collect(),
+            temp: vec![],
+            solid: (0..500).map(|i| (i % 256) as u8).collect(),
+            lo_n: 0.0,
+            poses: vec![],
+            surf_p: vec![],
+            vol: None,
+            extra: vec![],
+            particles: vec![],
+        };
         let js = serde_json::to_string(&fr).unwrap();
         let back: FieldFrame = serde_json::from_str(&js).unwrap();
         let span = 6.0;
@@ -843,7 +923,8 @@ mod tests {
         assert!(back.un.is_empty() && back.temp.is_empty());
         assert_eq!(back.solid, fr.solid);
         // older results: plain number arrays
-        let old = r#"{"t":0,"w":2,"h":1,"origin":[0,0],"ua":[1.0,2.0],"ub":[0.0,null],"un":[0,0],"p":[0,0],"solid":[0,255]}"#;
+        let old =
+            r#"{"t":0,"w":2,"h":1,"origin":[0,0],"ua":[1.0,2.0],"ub":[0.0,null],"un":[0,0],"p":[0,0],"solid":[0,255]}"#;
         let o: FieldFrame = serde_json::from_str(old).unwrap();
         assert_eq!(o.ua, vec![1.0, 2.0]);
         assert!(o.ub[1].is_nan());

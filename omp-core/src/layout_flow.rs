@@ -237,7 +237,11 @@ pub struct Quality {
 
 impl Quality {
     pub fn cost(&self) -> f32 {
-        100.0 * self.overlap as f32 + 10.0 * (self.label + self.line_box) as f32 + 3.0 * self.line_line as f32 + 2.0 * self.diagonal as f32 + 0.004 * self.length
+        100.0 * self.overlap as f32
+            + 10.0 * (self.label + self.line_box) as f32
+            + 3.0 * self.line_line as f32
+            + 2.0 * self.diagonal as f32
+            + 0.004 * self.length
     }
 }
 
@@ -400,7 +404,11 @@ fn side_toward_pt(r: &Rc, q: [f32; 2]) -> Sd {
 
 fn hits_obstacles(v: &[[f32; 2]], ca: u32, cb: u32, ids: &[u32], rects: &[Rc], labels: &[Rc]) -> usize {
     (0..ids.len())
-        .filter(|j| ids[*j] != ca && ids[*j] != cb && v.windows(2).any(|w| seg_hits(w[0], w[1], &rects[*j], 1.0) || seg_hits(w[0], w[1], &labels[*j], 0.0)))
+        .filter(|j| {
+            ids[*j] != ca
+                && ids[*j] != cb
+                && v.windows(2).any(|w| seg_hits(w[0], w[1], &rects[*j], 1.0) || seg_hits(w[0], w[1], &labels[*j], 0.0))
+        })
         .count()
 }
 
@@ -625,7 +633,8 @@ pub fn route(p: &mut Project) {
     let mut labels: Vec<Rc> = p.components.iter().map(name_rect).collect();
 
     // Record which connections arrived with deliberate hand-placed waypoints (from `layout_hand`).
-    let hand_pts: Vec<Option<Vec<[f32; 2]>>> = p.connections.iter().map(|c| if c.pts.is_empty() { None } else { Some(c.pts.clone()) }).collect();
+    let hand_pts: Vec<Option<Vec<[f32; 2]>>> =
+        p.connections.iter().map(|c| if c.pts.is_empty() { None } else { Some(c.pts.clone()) }).collect();
 
     // Phase 1: Choose attachment sides `(sa, sb)` for every connection.
     let mut chosen_sides: Vec<Option<(Sd, Sd)>> = vec![None; n_conn];
@@ -739,7 +748,8 @@ pub fn route(p: &mut Project) {
         Sd::T => 2,
         Sd::B => 3,
     };
-    let is_opposite = |a: Sd, b: Sd| matches!((a, b), (Sd::L, Sd::R) | (Sd::R, Sd::L) | (Sd::T, Sd::B) | (Sd::B, Sd::T));
+    let is_opposite =
+        |a: Sd, b: Sd| matches!((a, b), (Sd::L, Sd::R) | (Sd::R, Sd::L) | (Sd::T, Sd::B) | (Sd::B, Sd::T));
     {
         let mut side_total: HashMap<(usize, u8), usize> = HashMap::new();
         let mut pair_cnt: BTreeMap<(usize, u8, usize, u8), usize> = BTreeMap::new();
@@ -758,7 +768,11 @@ pub fn route(p: &mut Project) {
                 if !axis_nbrs[ib].contains(&(ia, vert)) {
                     axis_nbrs[ib].push((ia, vert));
                 }
-                let key = if (ia, sidx(sa)) <= (ib, sidx(sb)) { (ia, sidx(sa), ib, sidx(sb)) } else { (ib, sidx(sb), ia, sidx(sa)) };
+                let key = if (ia, sidx(sa)) <= (ib, sidx(sb)) {
+                    (ia, sidx(sa), ib, sidx(sb))
+                } else {
+                    (ib, sidx(sb), ia, sidx(sa))
+                };
                 *pair_cnt.entry(key).or_default() += 1;
             }
         }
@@ -769,7 +783,11 @@ pub fn route(p: &mut Project) {
                 .filter(|&&(nb, v)| {
                     v == vertical
                         && nb != skip
-                        && if vertical { (rects[nb].cx - rects[idx].cx).abs() <= 2.0 } else { (rects[nb].cy - rects[idx].cy).abs() <= 2.0 }
+                        && if vertical {
+                            (rects[nb].cx - rects[idx].cx).abs() <= 2.0
+                        } else {
+                            (rects[nb].cy - rects[idx].cy).abs() <= 2.0
+                        }
                 })
                 .count()
         };
@@ -795,7 +813,8 @@ pub fn route(p: &mut Project) {
         };
 
         // 1) Multi-wire facing pairs (`cnt >= 2`, center offset up to 100 px) + chain propagation.
-        let mut multi_pairs: Vec<((usize, u8, usize, u8), usize)> = pair_cnt.iter().filter(|&(_, &cnt)| cnt >= 2).map(|(&k, &cnt)| (k, cnt)).collect();
+        let mut multi_pairs: Vec<((usize, u8, usize, u8), usize)> =
+            pair_cnt.iter().filter(|&(_, &cnt)| cnt >= 2).map(|(&k, &cnt)| (k, cnt)).collect();
         multi_pairs.sort_by_key(|&(_, cnt)| std::cmp::Reverse(cnt));
         for ((ia, sa_u, ib, sb_u), cnt) in multi_pairs {
             let dedicated = side_total[&(ia, sa_u)] == cnt && side_total[&(ib, sb_u)] == cnt;
@@ -860,8 +879,11 @@ pub fn route(p: &mut Project) {
                             return false;
                         }
                         let nb_coord = if vertical { rects[nb].cx } else { rects[nb].cy };
-                        let was_aligned = (nb_coord - prev_old_coord).abs() <= 24.0 || (nb_coord - target_coord).abs() <= 48.0;
-                        was_aligned && (nb_coord - target_coord).abs() > 0.5 && aligned_other_count(nb, cur, vertical, &rects) == 0
+                        let was_aligned =
+                            (nb_coord - prev_old_coord).abs() <= 24.0 || (nb_coord - target_coord).abs() <= 48.0;
+                        was_aligned
+                            && (nb_coord - target_coord).abs() > 0.5
+                            && aligned_other_count(nb, cur, vertical, &rects) == 0
                     });
                     let Some((nb, _)) = next_opt else { break };
                     let nb_old = if vertical { rects[nb].cx } else { rects[nb].cy };
@@ -891,13 +913,18 @@ pub fn route(p: &mut Project) {
                     continue;
                 }
                 let vertical = sa_u >= 2;
-                let diff = if vertical { (rects[ia].cx - rects[ib].cx).abs() } else { (rects[ia].cy - rects[ib].cy).abs() };
+                let diff =
+                    if vertical { (rects[ia].cx - rects[ib].cx).abs() } else { (rects[ia].cy - rects[ib].cy).abs() };
                 if diff <= 1.0 || diff > 48.0 {
                     continue;
                 }
                 let aa = aligned_other_count(ia, ib, vertical, &rects);
                 let ab = aligned_other_count(ib, ia, vertical, &rects);
-                let order = if (aa, axis_nbrs[ia].len()) <= (ab, axis_nbrs[ib].len()) { [(ia, ib, aa), (ib, ia, ab)] } else { [(ib, ia, ab), (ia, ib, aa)] };
+                let order = if (aa, axis_nbrs[ia].len()) <= (ab, axis_nbrs[ib].len()) {
+                    [(ia, ib, aa), (ib, ia, ab)]
+                } else {
+                    [(ib, ia, ab), (ia, ib, aa)]
+                };
                 for (move_i, ref_i, aligned_others) in order {
                     if aligned_others > 0 {
                         continue;
@@ -959,7 +986,11 @@ pub fn route(p: &mut Project) {
         let (start, len) = if is_h { (r.t(), r.h) } else { (r.l(), r.w) };
         let pad = (0.08 * len).clamp(6.0, 14.0).min(0.4 * len);
         let (lo, hi) = (start + pad, start + len - pad);
-        v.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal)));
+        v.sort_by(|a, b| {
+            a.2.partial_cmp(&b.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+        });
         side_members.insert((ci, sd_u8), v.iter().map(|x| (x.0, x.1)).collect());
         let m = v.len();
         if m == 1 {
@@ -1112,34 +1143,39 @@ pub fn route(p: &mut Project) {
             let pa = side_pt(&ra, sa, orders[k][0]);
             let pb = side_pt(&rb, sb, orders[k][1]);
 
-            let eval_cand = |pa: [f32; 2], sa: Sd, pb: [f32; 2], sb: Sd, raw: &[[f32; 2]]| -> (f32, usize, Vec<[f32; 2]>) {
-                let cleaned = clean_ortho_pts(pa, raw.to_vec(), pb);
-                let mut v = Vec::with_capacity(cleaned.len() + 2);
-                v.push(pa);
-                v.extend_from_slice(&cleaned);
-                v.push(pb);
-                let hits = hits_obstacles(&v, ca, cb, &ids, &rects, &labels);
-                let own = hits_own_box(&v, &ra, &rb, sa, sb);
-                let mut cross = 0usize;
-                let mut col_ov = 0usize;
-                for (i, other_opt) in current_paths.iter().enumerate() {
-                    if i == k {
-                        continue;
-                    }
-                    let Some(o) = other_opt else { continue };
-                    for s in v.windows(2) {
-                        for t in o.windows(2) {
-                            if seg_cross(s[0], s[1], t[0], t[1]) {
-                                cross += 1;
-                            } else if seg_collinear_overlap(s[0], s[1], t[0], t[1]) {
-                                col_ov += 1;
+            let eval_cand =
+                |pa: [f32; 2], sa: Sd, pb: [f32; 2], sb: Sd, raw: &[[f32; 2]]| -> (f32, usize, Vec<[f32; 2]>) {
+                    let cleaned = clean_ortho_pts(pa, raw.to_vec(), pb);
+                    let mut v = Vec::with_capacity(cleaned.len() + 2);
+                    v.push(pa);
+                    v.extend_from_slice(&cleaned);
+                    v.push(pb);
+                    let hits = hits_obstacles(&v, ca, cb, &ids, &rects, &labels);
+                    let own = hits_own_box(&v, &ra, &rb, sa, sb);
+                    let mut cross = 0usize;
+                    let mut col_ov = 0usize;
+                    for (i, other_opt) in current_paths.iter().enumerate() {
+                        if i == k {
+                            continue;
+                        }
+                        let Some(o) = other_opt else { continue };
+                        for s in v.windows(2) {
+                            for t in o.windows(2) {
+                                if seg_cross(s[0], s[1], t[0], t[1]) {
+                                    cross += 1;
+                                } else if seg_collinear_overlap(s[0], s[1], t[0], t[1]) {
+                                    col_ov += 1;
+                                }
                             }
                         }
                     }
-                }
-                let score = path_len(&v) + 1000.0 * (hits + own) as f32 + 120.0 * col_ov as f32 + 30.0 * cross as f32 + 12.0 * cleaned.len() as f32;
-                (score, hits + own, cleaned)
-            };
+                    let score = path_len(&v)
+                        + 1000.0 * (hits + own) as f32
+                        + 120.0 * col_ov as f32
+                        + 30.0 * cross as f32
+                        + 12.0 * cleaned.len() as f32;
+                    (score, hits + own, cleaned)
+                };
 
             let cands = ortho_candidates(pa, sa, pb, sb, &xs, &ys);
             let mut best_score = f32::INFINITY;
@@ -1270,7 +1306,44 @@ fn is_ground(k: &str) -> bool {
 fn is_satellite_kind(k: &str) -> bool {
     matches!(
         k,
-        "fixed_support" | "force" | "applied_torque" | "torque_source" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" | "th_temperature" | "th_heat_source" | "point_probe" | "energy_probe" | "beam_stress" | "el_voltmeter" | "el_ammeter" | "el_zprobe" | "mag_field_probe" | "mag_magnet" | "gas_mic" | "ac_mic" | "cfd_probe" | "sph_probe" | "ac_plane_wave" | "ac_source" | "gas_source" | "gas_setup" | "vehicle_driver" | "vehicle_terrain" | "vehicle_metrics" | "motor_speed" | "motor_angle" | "prescribed_motion" | "gas_fuel_injector" | "gas_spark_plug"
+        "fixed_support"
+            | "force"
+            | "applied_torque"
+            | "torque_source"
+            | "pressure"
+            | "temperature_bc"
+            | "heat_flux_bc"
+            | "convection_bc"
+            | "voltage_bc"
+            | "space_charge"
+            | "surface_charge"
+            | "dielectric_region"
+            | "th_temperature"
+            | "th_heat_source"
+            | "point_probe"
+            | "energy_probe"
+            | "beam_stress"
+            | "el_voltmeter"
+            | "el_ammeter"
+            | "el_zprobe"
+            | "mag_field_probe"
+            | "mag_magnet"
+            | "gas_mic"
+            | "ac_mic"
+            | "cfd_probe"
+            | "sph_probe"
+            | "ac_plane_wave"
+            | "ac_source"
+            | "gas_source"
+            | "gas_setup"
+            | "vehicle_driver"
+            | "vehicle_terrain"
+            | "vehicle_metrics"
+            | "motor_speed"
+            | "motor_angle"
+            | "prescribed_motion"
+            | "gas_fuel_injector"
+            | "gas_spark_plug"
     )
 }
 
@@ -1278,14 +1351,47 @@ fn is_satellite_kind(k: &str) -> bool {
 pub fn role_size(c: &Component) -> [f32; 2] {
     let k = c.kind.as_str();
     let s: [f32; 2] = match k {
-        "ground" | "el_ground" | "shaft_ground" | "mag_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe" | "mag_field_probe" | "mag_flux_probe" | "energy_probe" | "point_probe" | "beam_stress" | "gas_mic" | "ac_mic" | "cfd_probe" | "sph_probe" | "fixed_support" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "pressure" | "gas_setup" | "vehicle_metrics" => [60.0, 48.0],
+        "ground" | "el_ground" | "shaft_ground" | "mag_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe"
+        | "mag_field_probe" | "mag_flux_probe" | "energy_probe" | "point_probe" | "beam_stress" | "gas_mic"
+        | "ac_mic" | "cfd_probe" | "sph_probe" | "fixed_support" | "voltage_bc" | "space_charge" | "surface_charge"
+        | "dielectric_region" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "pressure" | "gas_setup"
+        | "vehicle_metrics" => [60.0, 48.0],
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom" | "veh_chassis" => [144.0, 100.0],
         "fe_line" | "fe_shell" | "fe_solid" | "peri_solid" | "granular" | "particle_cloud" => [112.0, 72.0],
-        "cfd_domain" | "sph_domain" | "wbm_acoustics" | "ac_domain" | "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d" => [140.0, 96.0],
-        "cfd_rotor" | "cfd_body" | "cfd_liquid" | "cfd_particles" | "sph_body" | "sph_liquid" | "sph_inlet" => [92.0, 68.0],
+        "cfd_domain" | "sph_domain" | "wbm_acoustics" | "ac_domain" | "mag_domain_2d" | "mag_domain_axi"
+        | "mag_domain_3d" => [140.0, 96.0],
+        "cfd_rotor" | "cfd_body" | "cfd_liquid" | "cfd_particles" | "sph_body" | "sph_liquid" | "sph_inlet" => {
+            [92.0, 68.0]
+        }
         "gas_cylinder" | "gas_rotary_rotor" => [104.0, 80.0],
-        "el_foc" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" | "el_vhz" | "el_thermostat" | "ctl_pid" | "gas_ecu" => [104.0, 64.0],
-        "el_inverter3" | "el_hbridge" | "el_pmsm" | "el_induction" | "el_dc_motor" | "el_battery" | "el_saturable_inductor" | "el_solenoid" | "mag_core" | "mag_winding" | "ref_compressor" | "ref_condenser" | "ref_evaporator" | "gas_combustor" | "gas_compressor" | "gas_turbine" | "engine" | "gearbox" | "planetary" | "clutch" | "hydraulic_actuator" | "chem_reactor" | "chem_flame" | "veh_engine" | "veh_driveline" | "veh_transmission" => [96.0, 72.0],
+        "el_foc" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" | "el_vhz" | "el_thermostat" | "ctl_pid"
+        | "gas_ecu" => [104.0, 64.0],
+        "el_inverter3"
+        | "el_hbridge"
+        | "el_pmsm"
+        | "el_induction"
+        | "el_dc_motor"
+        | "el_battery"
+        | "el_saturable_inductor"
+        | "el_solenoid"
+        | "mag_core"
+        | "mag_winding"
+        | "ref_compressor"
+        | "ref_condenser"
+        | "ref_evaporator"
+        | "gas_combustor"
+        | "gas_compressor"
+        | "gas_turbine"
+        | "engine"
+        | "gearbox"
+        | "planetary"
+        | "clutch"
+        | "hydraulic_actuator"
+        | "chem_reactor"
+        | "chem_flame"
+        | "veh_engine"
+        | "veh_driveline"
+        | "veh_transmission" => [96.0, 72.0],
         _ => BOX,
     };
     s
@@ -1395,7 +1501,9 @@ pub fn flow(p: &Project, sizes: &[[f32; 2]]) -> Flow {
     }
     // a ground that touches a satellite (a motor's stator interface) sits with that satellite
     for i in 0..n {
-        if role[i] == Role::GroundHub && nbr[i].iter().any(|j| role[*j] == Role::Sat && !is_ground(&p.components[*j].kind)) {
+        if role[i] == Role::GroundHub
+            && nbr[i].iter().any(|j| role[*j] == Role::Sat && !is_ground(&p.components[*j].kind))
+        {
             role[i] = Role::Sat;
         }
     }
@@ -1404,7 +1512,10 @@ pub fn flow(p: &Project, sizes: &[[f32; 2]]) -> Flow {
         for i in 0..n {
             if matches!(role[i], Role::Sat | Role::Ctrl) && !nbr[i].iter().any(|j| role[*j] == Role::Core) {
                 let k = p.components[i].kind.as_str();
-                if !is_ground(k) && !nbr[i].is_empty() && nbr[i].iter().all(|j| matches!(role[*j], Role::Sat | Role::Ctrl | Role::GroundHub)) {
+                if !is_ground(k)
+                    && !nbr[i].is_empty()
+                    && nbr[i].iter().all(|j| matches!(role[*j], Role::Sat | Role::Ctrl | Role::GroundHub))
+                {
                     role[i] = Role::Core;
                 }
             }
@@ -1459,7 +1570,8 @@ pub fn flow(p: &Project, sizes: &[[f32; 2]]) -> Flow {
     let mut block_boxes: Vec<(usize, [f32; 4], Vec<(usize, [f32; 2])>, Vec<(usize, Vec<[f32; 2]>)>)> = vec![];
     for (bi, core) in blocks.iter().enumerate() {
         let members: Vec<usize> = (0..n).filter(|i| block_of[*i] == Some(bi)).collect();
-        let (placed, bends) = layout_block(p, sizes, &nbr, &lane, &members, core, &role.iter().map(|r| *r as u8).collect::<Vec<_>>());
+        let (placed, bends) =
+            layout_block(p, sizes, &nbr, &lane, &members, core, &role.iter().map(|r| *r as u8).collect::<Vec<_>>());
         let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for (i, q) in &placed {
             x0 = x0.min(q[0] - sizes[*i][0] / 2.0);
@@ -1507,18 +1619,30 @@ pub fn flow(p: &Project, sizes: &[[f32; 2]]) -> Flow {
     Flow { pos, pts }
 }
 
-fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lane], members: &[usize], core: &[usize], role_u8: &[u8]) -> (Vec<(usize, [f32; 2])>, Vec<(usize, Vec<[f32; 2]>)>) {
+fn layout_block(
+    p: &Project,
+    sizes: &[[f32; 2]],
+    nbr: &[Vec<usize>],
+    lane: &[Lane],
+    members: &[usize],
+    core: &[usize],
+    role_u8: &[u8],
+) -> (Vec<(usize, [f32; 2])>, Vec<(usize, Vec<[f32; 2]>)>) {
     // roles as numbers: Core=0, Ctrl=1, Sat=2, GroundHub=3
     let role = |i: usize| role_u8[i];
     let in_core: HashSet<usize> = core.iter().copied().collect();
     // BFS ranks from the leftmost author position
     let auth = |i: usize| p.components[i].pos;
-    let start = *core.iter().min_by(|a, b| (auth(**a)[0], auth(**a)[1], **a).partial_cmp(&(auth(**b)[0], auth(**b)[1], **b)).unwrap()).unwrap();
+    let start = *core
+        .iter()
+        .min_by(|a, b| (auth(**a)[0], auth(**a)[1], **a).partial_cmp(&(auth(**b)[0], auth(**b)[1], **b)).unwrap())
+        .unwrap();
     let mut rank: HashMap<usize, i32> = HashMap::new();
     rank.insert(start, 0);
     let mut q = std::collections::VecDeque::from([start]);
     while let Some(u) = q.pop_front() {
-        let mut ns: Vec<usize> = nbr[u].iter().copied().filter(|j| in_core.contains(j) && !rank.contains_key(j)).collect();
+        let mut ns: Vec<usize> =
+            nbr[u].iter().copied().filter(|j| in_core.contains(j) && !rank.contains_key(j)).collect();
         ns.sort_by(|a, b| auth(*a)[1].partial_cmp(&auth(*b)[1]).unwrap());
         for j in ns {
             rank.insert(j, rank[&u] + 1);
@@ -1583,7 +1707,9 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
         let pref_below = is_ground(k) || matches!(k, "fixed_support" | "vehicle_terrain");
         // slots: 0 up, 1 down, 2 left, 3 right
         let order: [u8; 4] = if pref_below { [1, 2, 0, 3] } else { [0, 3, 1, 2] };
-        let free = |s: u8, taken: &BTreeMap<(usize, u8), bool>| !taken.contains_key(&(h, s)) && !(s == 2 && busy_l) && !(s == 3 && busy_r);
+        let free = |s: u8, taken: &BTreeMap<(usize, u8), bool>| {
+            !taken.contains_key(&(h, s)) && !(s == 2 && busy_l) && !(s == 3 && busy_r)
+        };
         let slot = order.iter().copied().find(|s| free(*s, &taken)).unwrap_or(order[0]);
         taken.insert((h, slot), true);
         match slot {
@@ -1614,7 +1740,18 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
             _ => Ik::Core,
         };
         item_of.insert(i, items.len());
-        items.push(It { comp: Some(i), kind, w: sizes[i][0], h: sizes[i][1], lane: lane[i] as u8 as f32, rank: r - rmin, host: None, above: above.get(&i).copied().unwrap_or(true), y: 0.0, auth: auth(i) });
+        items.push(It {
+            comp: Some(i),
+            kind,
+            w: sizes[i][0],
+            h: sizes[i][1],
+            lane: lane[i] as u8 as f32,
+            rank: r - rmin,
+            host: None,
+            above: above.get(&i).copied().unwrap_or(true),
+            y: 0.0,
+            auth: auth(i),
+        });
     }
     for (i, h) in &host {
         if role(*i) == 2
@@ -1630,7 +1767,12 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
     let mut edges: Vec<(usize, usize)> = vec![]; // between items (cross-column, after dummies) for ordering & relaxation
     let mut chains: Vec<(usize, Vec<usize>)> = vec![]; // connection index → dummy items from a to b
     for (ci, c) in p.connections.iter().enumerate() {
-        let (Some(&ia), Some(&ib)) = (p.components.iter().position(|x| x.id == c.a.comp).and_then(|a| item_of.get(&a)), p.components.iter().position(|x| x.id == c.b.comp).and_then(|a| item_of.get(&a))) else { continue };
+        let (Some(&ia), Some(&ib)) = (
+            p.components.iter().position(|x| x.id == c.a.comp).and_then(|a| item_of.get(&a)),
+            p.components.iter().position(|x| x.id == c.b.comp).and_then(|a| item_of.get(&a)),
+        ) else {
+            continue;
+        };
         let (aa, ab) = (anchor(ia, &items), anchor(ib, &items));
         if aa == ab {
             continue;
@@ -1641,7 +1783,18 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
         for r in items[lo].rank + 1..items[hi].rank {
             let t = (r - items[lo].rank) as f32 / (items[hi].rank - items[lo].rank) as f32;
             let d = items.len();
-            items.push(It { comp: None, kind: Ik::Dummy, w: 8.0, h: 8.0, lane: items[lo].lane + (items[hi].lane - items[lo].lane) * t, rank: r, host: None, above: true, y: 0.0, auth: [0.0; 2] });
+            items.push(It {
+                comp: None,
+                kind: Ik::Dummy,
+                w: 8.0,
+                h: 8.0,
+                lane: items[lo].lane + (items[hi].lane - items[lo].lane) * t,
+                rank: r,
+                host: None,
+                above: true,
+                y: 0.0,
+                auth: [0.0; 2],
+            });
             edges.push((prev, d));
             ds.push(d);
             prev = d;
@@ -1663,7 +1816,9 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
         }
     }
     for c in cols.iter_mut() {
-        c.sort_by(|a, b| (items[*a].lane, items[*a].auth[1]).partial_cmp(&(items[*b].lane, items[*b].auth[1])).unwrap());
+        c.sort_by(|a, b| {
+            (items[*a].lane, items[*a].auth[1]).partial_cmp(&(items[*b].lane, items[*b].auth[1])).unwrap()
+        });
     }
     // adjacency between consecutive columns (non-satellite items)
     let mut prev_n: Vec<Vec<usize>> = vec![vec![]; items.len()];
@@ -1697,7 +1852,11 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
                 .iter()
                 .map(|it| {
                     let ns = nb(*it);
-                    let b = if ns.is_empty() { posi[*it] } else { ns.iter().map(|j| posi[*j]).sum::<f32>() / ns.len() as f32 };
+                    let b = if ns.is_empty() {
+                        posi[*it]
+                    } else {
+                        ns.iter().map(|j| posi[*j]).sum::<f32>() / ns.len() as f32
+                    };
                     (items[*it].lane, b, *it)
                 })
                 .collect();
@@ -1824,7 +1983,8 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
                     let h = it.host.unwrap();
                     items[h].y + if it.above { -1.0 } else { 1.0 } * (items[h].h + it.h) / 2.0
                 } else {
-                    let ns: Vec<f32> = adj[*k].iter().filter(|j| items[**j].kind != Ik::Sat).map(|j| items[*j].y).collect();
+                    let ns: Vec<f32> =
+                        adj[*k].iter().filter(|j| items[**j].kind != Ik::Sat).map(|j| items[*j].y).collect();
                     // satellite pulls are ignored: a host stays on its line
                     if ns.is_empty() { it.y } else { ns.iter().sum::<f32>() / ns.len() as f32 }
                 };
@@ -1852,8 +2012,13 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
                     continue;
                 }
                 let y_cur = items[k].y;
-                let y_min = if j > 0 { items[col[j - 1]].y + sep(&items[col[j - 1]], &items[k]) } else { f32::NEG_INFINITY };
-                let y_max = if j + 1 < col.len() { items[col[j + 1]].y - sep(&items[k], &items[col[j + 1]]) } else { f32::INFINITY };
+                let y_min =
+                    if j > 0 { items[col[j - 1]].y + sep(&items[col[j - 1]], &items[k]) } else { f32::NEG_INFINITY };
+                let y_max = if j + 1 < col.len() {
+                    items[col[j + 1]].y - sep(&items[k], &items[col[j + 1]])
+                } else {
+                    f32::INFINITY
+                };
                 let mut best_y: Option<(f32, f32)> = None;
                 for &nb in prev_n[k].iter().chain(next_n[k].iter()) {
                     if items[nb].kind == Ik::Dummy || items[nb].kind == Ik::Sat {
@@ -1878,7 +2043,10 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
             out.push((i, [cx[it.rank as usize], it.y]));
         }
     }
-    let bends: Vec<(usize, Vec<[f32; 2]>)> = chains.iter().map(|(ci, ds)| (*ci, ds.iter().map(|k| [cx[items[*k].rank as usize], items[*k].y]).collect())).collect();
+    let bends: Vec<(usize, Vec<[f32; 2]>)> = chains
+        .iter()
+        .map(|(ci, ds)| (*ci, ds.iter().map(|k| [cx[items[*k].rank as usize], items[*k].y]).collect()))
+        .collect();
     // ground hubs: beneath the block, at the mean of their neighbours (snapped to a neighbour's X when close)
     let low = out.iter().map(|(i, q)| q[1] + sizes[*i][1] / 2.0).fold(f32::NEG_INFINITY, f32::max);
     let mut hub_x: Vec<(usize, f32, Vec<f32>)> = hubs
@@ -1894,18 +2062,16 @@ fn layout_block(p: &Project, sizes: &[[f32; 2]], nbr: &[Vec<usize>], lane: &[Lan
     for (h, x_mean, nxs) in hub_x {
         let w = sizes[h][0].max(name_w(&p.components[h].name));
         let min_x = last_r + w / 2.0 + 20.0;
-        let x_snap = nxs
-            .iter()
-            .copied()
-            .filter(|&nx| nx >= min_x && (nx - x_mean).abs() <= 28.0)
-            .min_by(|a, b| (a - x_mean).abs().partial_cmp(&(b - x_mean).abs()).unwrap_or(std::cmp::Ordering::Equal));
+        let x_snap =
+            nxs.iter().copied().filter(|&nx| nx >= min_x && (nx - x_mean).abs() <= 28.0).min_by(|a, b| {
+                (a - x_mean).abs().partial_cmp(&(b - x_mean).abs()).unwrap_or(std::cmp::Ordering::Equal)
+            });
         let x = x_snap.unwrap_or_else(|| x_mean.max(min_x));
         last_r = x + w / 2.0;
         out.push((h, [x, low + 70.0 + sizes[h][1] / 2.0]));
     }
     (out, bends)
 }
-
 
 /// 0 for the left and right sides of a box, 1 for the top and bottom.
 pub fn side_axis(s: u8) -> u8 {

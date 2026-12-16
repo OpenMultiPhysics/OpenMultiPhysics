@@ -370,13 +370,27 @@ fn binop(op: char, a: Field, b: Field) -> Result<Field, String> {
         ('^', S(x), S(y)) => S(zip_s(&x, &y, |p, q| p.powf(q))),
         ('+', V(x), V(y)) => V(x.iter().zip(&y).map(|(p, q)| [p[0] + q[0], p[1] + q[1], p[2] + q[2]]).collect()),
         ('-', V(x), V(y)) => V(x.iter().zip(&y).map(|(p, q)| [p[0] - q[0], p[1] - q[1], p[2] - q[2]]).collect()),
-        ('*', S(s), V(v)) | ('*', V(v), S(s)) => V(v.iter().zip(&s).map(|(p, k)| [p[0] * k, p[1] * k, p[2] * k]).collect()),
+        ('*', S(s), V(v)) | ('*', V(v), S(s)) => {
+            V(v.iter().zip(&s).map(|(p, k)| [p[0] * k, p[1] * k, p[2] * k]).collect())
+        }
         ('/', V(v), S(s)) => V(v.iter().zip(&s).map(|(p, k)| [p[0] / k, p[1] / k, p[2] / k]).collect()),
         ('+', T(x), T(y)) => T(x.iter().zip(&y).map(|(p, q)| std::array::from_fn(|k| p[k] + q[k])).collect()),
         ('-', T(x), T(y)) => T(x.iter().zip(&y).map(|(p, q)| std::array::from_fn(|k| p[k] - q[k])).collect()),
-        ('*', S(s), T(t)) | ('*', T(t), S(s)) => T(t.iter().zip(&s).map(|(p, k)| std::array::from_fn(|c| p[c] * k)).collect()),
+        ('*', S(s), T(t)) | ('*', T(t), S(s)) => {
+            T(t.iter().zip(&s).map(|(p, k)| std::array::from_fn(|c| p[c] * k)).collect())
+        }
         ('/', T(t), S(s)) => T(t.iter().zip(&s).map(|(p, k)| std::array::from_fn(|c| p[c] / k)).collect()),
-        ('*', T(t), V(v)) => V(t.iter().zip(&v).map(|(m, x)| [m[0] * x[0] + m[1] * x[1] + m[2] * x[2], m[3] * x[0] + m[4] * x[1] + m[5] * x[2], m[6] * x[0] + m[7] * x[1] + m[8] * x[2]]).collect()),
+        ('*', T(t), V(v)) => V(t
+            .iter()
+            .zip(&v)
+            .map(|(m, x)| {
+                [
+                    m[0] * x[0] + m[1] * x[1] + m[2] * x[2],
+                    m[3] * x[0] + m[4] * x[1] + m[5] * x[2],
+                    m[6] * x[0] + m[7] * x[1] + m[8] * x[2],
+                ]
+            })
+            .collect()),
         ('*', T(x), T(y)) => T(x.iter().zip(&y).map(|(p, q)| matmul9(p, q)).collect()),
         (_, a, b) => return Err(type_err(&name, &a, &b)),
     })
@@ -417,7 +431,11 @@ fn grad_s(dom: &dyn Domain3, f: &[f64]) -> Vec<V3> {
 fn grad_v(dom: &dyn Domain3, v: &[V3]) -> Vec<[f64; 9]> {
     let cols: Vec<Vec<f64>> = (0..3).map(|c| v.iter().map(|a| a[c]).collect()).collect();
     let g: Vec<Vec<V3>> = cols.iter().map(|c| dom.grad_scalar(c)).collect();
-    (0..v.len()).map(|p| [g[0][p][0], g[0][p][1], g[0][p][2], g[1][p][0], g[1][p][1], g[1][p][2], g[2][p][0], g[2][p][1], g[2][p][2]]).collect()
+    (0..v.len())
+        .map(|p| {
+            [g[0][p][0], g[0][p][1], g[0][p][2], g[1][p][0], g[1][p][1], g[1][p][2], g[2][p][0], g[2][p][1], g[2][p][2]]
+        })
+        .collect()
 }
 
 fn eval_ast(ast: &Ast, set: &FieldSet) -> Result<Field, String> {
@@ -435,7 +453,10 @@ fn eval_ast(ast: &Ast, set: &FieldSet) -> Result<Field, String> {
                 "z" => Ok(Field::S((0..n).map(|i| set.domain.point(i)[2]).collect())),
                 _ => {
                     let avail: Vec<&str> = set.fields.keys().map(|s| s.as_str()).collect();
-                    Err(format!("unknown field '{name}' (available: {}; coordinates x y z; constant pi)", avail.join(", ")))
+                    Err(format!(
+                        "unknown field '{name}' (available: {}; coordinates x y z; constant pi)",
+                        avail.join(", ")
+                    ))
                 }
             }
         }
@@ -512,7 +533,15 @@ fn call(name: &str, vals: Vec<Field>, set: &FieldSet) -> Result<Field, String> {
         "floor" => Some(f64::floor),
         "ceil" => Some(f64::ceil),
         "round" => Some(f64::round),
-        "sign" => Some(|x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }),
+        "sign" => Some(|x: f64| {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }),
         _ => None,
     };
     if let Some(g) = f1 {
@@ -579,7 +608,11 @@ fn call(name: &str, vals: Vec<Field>, set: &FieldSet) -> Result<Field, String> {
         "tensor" => {
             arity(name, &vals, 3)?;
             let (a, b, c) = (vector_of(&vals[0], name)?, vector_of(&vals[1], name)?, vector_of(&vals[2], name)?);
-            Ok(Field::T((0..n).map(|i| [a[i][0], a[i][1], a[i][2], b[i][0], b[i][1], b[i][2], c[i][0], c[i][1], c[i][2]]).collect()))
+            Ok(Field::T(
+                (0..n)
+                    .map(|i| [a[i][0], a[i][1], a[i][2], b[i][0], b[i][1], b[i][2], c[i][0], c[i][1], c[i][2]])
+                    .collect(),
+            ))
         }
         "grad" => {
             arity(name, &vals, 1)?;
@@ -651,10 +684,15 @@ fn call(name: &str, vals: Vec<Field>, set: &FieldSet) -> Result<Field, String> {
         }
         "skew" => {
             arity(name, &vals, 1)?;
-            Ok(Field::T(tensor_of(&vals[0], name)?.iter().map(|t| {
-                let tt = transpose9(t);
-                std::array::from_fn(|k| 0.5 * (t[k] - tt[k]))
-            }).collect()))
+            Ok(Field::T(
+                tensor_of(&vals[0], name)?
+                    .iter()
+                    .map(|t| {
+                        let tt = transpose9(t);
+                        std::array::from_fn(|k| 0.5 * (t[k] - tt[k]))
+                    })
+                    .collect(),
+            ))
         }
         "dev" => {
             arity(name, &vals, 1)?;
@@ -662,10 +700,15 @@ fn call(name: &str, vals: Vec<Field>, set: &FieldSet) -> Result<Field, String> {
         }
         "vonmises" => {
             arity(name, &vals, 1)?;
-            Ok(Field::S(tensor_of(&vals[0], name)?.iter().map(|t| {
-                let s = dev9(&sym9(t));
-                (1.5 * s.iter().map(|x| x * x).sum::<f64>()).sqrt()
-            }).collect()))
+            Ok(Field::S(
+                tensor_of(&vals[0], name)?
+                    .iter()
+                    .map(|t| {
+                        let s = dev9(&sym9(t));
+                        (1.5 * s.iter().map(|x| x * x).sum::<f64>()).sqrt()
+                    })
+                    .collect(),
+            ))
         }
         "eig1" | "eig2" | "eig3" => {
             arity(name, &vals, 1)?;

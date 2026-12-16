@@ -37,12 +37,7 @@ pub trait PlcIoBus: Send {
     fn name(&self) -> &str;
 
     /// Latch/write plant sensor inputs (`DI`/`AI`) into the PLC input image for scan time `t_s`.
-    fn write_inputs(
-        &mut self,
-        t_s: f64,
-        dt_s: f64,
-        inputs: &BTreeMap<String, f64>,
-    ) -> Result<(), String>;
+    fn write_inputs(&mut self, t_s: f64, dt_s: f64, inputs: &BTreeMap<String, f64>) -> Result<(), String>;
 
     /// Read committed actuator outputs (`DO`/`AO`) from the PLC output image.
     fn read_outputs(&mut self, t_s: f64) -> Result<BTreeMap<String, f64>, String>;
@@ -84,12 +79,7 @@ impl PlcIoBus for InProcessPlcBus {
         &self.label
     }
 
-    fn write_inputs(
-        &mut self,
-        t_s: f64,
-        dt_s: f64,
-        inputs: &BTreeMap<String, f64>,
-    ) -> Result<(), String> {
+    fn write_inputs(&mut self, t_s: f64, dt_s: f64, inputs: &BTreeMap<String, f64>) -> Result<(), String> {
         let _ = self.runtime.scan(t_s, dt_s, inputs);
         Ok(())
     }
@@ -249,12 +239,7 @@ impl ModbusFrame {
         let mut payload = Vec::with_capacity(4);
         payload.extend_from_slice(&addr.to_be_bytes());
         payload.extend_from_slice(&(if on { 0xFF00u16 } else { 0x0000u16 }).to_be_bytes());
-        Self {
-            transaction_id: tx_id,
-            unit_id,
-            function_code: ModbusFunction::WriteSingleCoil as u8,
-            payload,
-        }
+        Self { transaction_id: tx_id, unit_id, function_code: ModbusFunction::WriteSingleCoil as u8, payload }
     }
 
     /// Build a FC 6 Write Single Register request.
@@ -262,12 +247,7 @@ impl ModbusFrame {
         let mut payload = Vec::with_capacity(4);
         payload.extend_from_slice(&addr.to_be_bytes());
         payload.extend_from_slice(&value.to_be_bytes());
-        Self {
-            transaction_id: tx_id,
-            unit_id,
-            function_code: ModbusFunction::WriteSingleRegister as u8,
-            payload,
-        }
+        Self { transaction_id: tx_id, unit_id, function_code: ModbusFunction::WriteSingleRegister as u8, payload }
     }
 
     /// Build a FC 15 Write Multiple Coils request.
@@ -284,12 +264,7 @@ impl ModbusFrame {
         payload.extend_from_slice(&(coils.len() as u16).to_be_bytes());
         payload.push(byte_count as u8);
         payload.extend_from_slice(&packed);
-        Self {
-            transaction_id: tx_id,
-            unit_id,
-            function_code: ModbusFunction::WriteMultipleCoils as u8,
-            payload,
-        }
+        Self { transaction_id: tx_id, unit_id, function_code: ModbusFunction::WriteMultipleCoils as u8, payload }
     }
 
     /// Build a FC 16 Write Multiple Registers request.
@@ -302,12 +277,7 @@ impl ModbusFrame {
         for &r in regs {
             payload.extend_from_slice(&r.to_be_bytes());
         }
-        Self {
-            transaction_id: tx_id,
-            unit_id,
-            function_code: ModbusFunction::WriteMultipleRegisters as u8,
-            payload,
-        }
+        Self { transaction_id: tx_id, unit_id, function_code: ModbusFunction::WriteMultipleRegisters as u8, payload }
     }
 
     /// Parse coil/discrete-input bits from a FC 1 / FC 2 response payload.
@@ -491,7 +461,13 @@ impl LoopbackModbusTcpBus {
                 FaultMode::StuckHigh => fault.value.unwrap_or(1.0),
                 FaultMode::StuckLow | FaultMode::OpenCircuit => 0.0,
                 FaultMode::ForceValue => fault.value.unwrap_or(0.0),
-                FaultMode::Invert => if (val - 0.0).abs() <= 1e-12 { 1.0 } else { 0.0 },
+                FaultMode::Invert => {
+                    if (val - 0.0).abs() <= 1e-12 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 FaultMode::DelayScans => {
                     let n = fault.delay_scans;
                     if n == 0 {
@@ -513,12 +489,7 @@ impl PlcIoBus for LoopbackModbusTcpBus {
         &self.label
     }
 
-    fn write_inputs(
-        &mut self,
-        t_s: f64,
-        _dt_s: f64,
-        inputs: &BTreeMap<String, f64>,
-    ) -> Result<(), String> {
+    fn write_inputs(&mut self, t_s: f64, _dt_s: f64, inputs: &BTreeMap<String, f64>) -> Result<(), String> {
         let di_list: Vec<(String, u16, f64, f64, f64, f64)> = self
             .bindings
             .iter()
@@ -544,10 +515,7 @@ impl PlcIoBus for LoopbackModbusTcpBus {
             .iter()
             .filter(|b| b.dir == IoDir::Ai)
             .filter_map(|b| {
-                self.reg_map
-                    .ai_regs
-                    .get(&b.tag)
-                    .map(|&addr| (b.tag.clone(), addr, b.scale, b.offset, b.default_val))
+                self.reg_map.ai_regs.get(&b.tag).map(|&addr| (b.tag.clone(), addr, b.scale, b.offset, b.default_val))
             })
             .collect();
 
@@ -569,12 +537,7 @@ impl PlcIoBus for LoopbackModbusTcpBus {
             .bindings
             .iter()
             .filter(|b| b.dir == IoDir::Do)
-            .filter_map(|b| {
-                self.reg_map
-                    .do_coils
-                    .get(&b.tag)
-                    .map(|&addr| (b.tag.clone(), addr, b.scale, b.offset))
-            })
+            .filter_map(|b| self.reg_map.do_coils.get(&b.tag).map(|&addr| (b.tag.clone(), addr, b.scale, b.offset)))
             .collect();
         for (tag, addr, scale, offset) in do_list {
             let tx = self.next_tx();
@@ -590,22 +553,11 @@ impl PlcIoBus for LoopbackModbusTcpBus {
             .bindings
             .iter()
             .filter(|b| b.dir == IoDir::Ao)
-            .filter_map(|b| {
-                self.reg_map
-                    .ao_regs
-                    .get(&b.tag)
-                    .map(|&addr| (b.tag.clone(), addr, b.scale, b.offset))
-            })
+            .filter_map(|b| self.reg_map.ao_regs.get(&b.tag).map(|&addr| (b.tag.clone(), addr, b.scale, b.offset)))
             .collect();
         for (tag, addr, scale, offset) in ao_list {
             let tx = self.next_tx();
-            let req = ModbusFrame::read_req(
-                tx,
-                self.unit_id,
-                ModbusFunction::ReadHoldingRegisters,
-                addr,
-                2,
-            );
+            let req = ModbusFrame::read_req(tx, self.unit_id, ModbusFunction::ReadHoldingRegisters, addr, 2);
             let resp = self.exchange(&req)?;
             let regs = resp.parse_register_response()?;
             if regs.len() < 2 {
@@ -655,11 +607,7 @@ impl ModbusMemoryBank {
                 }
                 let start = u16::from_be_bytes([req.payload[0], req.payload[1]]);
                 let qty = u16::from_be_bytes([req.payload[2], req.payload[3]]) as usize;
-                let bank = if fc == ModbusFunction::ReadCoils {
-                    &self.coils
-                } else {
-                    &self.discrete_inputs
-                };
+                let bank = if fc == ModbusFunction::ReadCoils { &self.coils } else { &self.discrete_inputs };
                 let nbytes = qty.div_ceil(8);
                 let mut payload = vec![0u8; 1 + nbytes];
                 payload[0] = nbytes as u8;
@@ -681,11 +629,8 @@ impl ModbusMemoryBank {
                 }
                 let start = u16::from_be_bytes([req.payload[0], req.payload[1]]);
                 let qty = u16::from_be_bytes([req.payload[2], req.payload[3]]) as usize;
-                let bank = if fc == ModbusFunction::ReadHoldingRegisters {
-                    &self.holding_regs
-                } else {
-                    &self.input_regs
-                };
+                let bank =
+                    if fc == ModbusFunction::ReadHoldingRegisters { &self.holding_regs } else { &self.input_regs };
                 let mut payload = Vec::with_capacity(1 + qty * 2);
                 payload.push((qty * 2) as u8);
                 for i in 0..qty {
@@ -791,19 +736,11 @@ pub struct LoopbackModbusTcpServer {
 impl LoopbackModbusTcpServer {
     /// Bind strictly to `127.0.0.1:<port>` (pass `port = 0` for an ephemeral OS port) and serve
     /// an optional [`PlcRuntime`] that executes a scan whenever inputs are written.
-    pub fn start_loopback(
-        port: u16,
-        runtime: Option<PlcRuntime>,
-        reg_map: ModbusRegisterMap,
-    ) -> Result<Self, String> {
+    pub fn start_loopback(port: u16, runtime: Option<PlcRuntime>, reg_map: ModbusRegisterMap) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .map_err(|e| format!("failed to bind loopback Modbus-TCP server on 127.0.0.1:{port}: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("failed to query loopback server address: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("failed to set nonblocking listener: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("failed to query loopback server address: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| format!("failed to set nonblocking listener: {e}"))?;
 
         let memory = Arc::new(Mutex::new(ModbusMemoryBank::default()));
         let mem_bg = Arc::clone(&memory);
@@ -844,19 +781,11 @@ impl LoopbackModbusTcpServer {
                                         sim_t += dt;
                                         let tr = plc.scan(sim_t, dt, &ext);
                                         for (tag, &a) in &reg_map.do_coils {
-                                            let b = tr
-                                                .io_snapshot
-                                                .get(tag)
-                                                .copied()
-                                                .is_some_and(PlcValue::as_bool);
+                                            let b = tr.io_snapshot.get(tag).copied().is_some_and(PlcValue::as_bool);
                                             bank.coils.insert(a, b);
                                         }
                                         for (tag, &a) in &reg_map.ao_regs {
-                                            let v = tr
-                                                .io_snapshot
-                                                .get(tag)
-                                                .copied()
-                                                .map_or(0.0, PlcValue::as_real);
+                                            let v = tr.io_snapshot.get(tag).copied().map_or(0.0, PlcValue::as_real);
                                             let [hi, lo] = f64_to_f32_regs(v);
                                             bank.holding_regs.insert(a, hi);
                                             bank.holding_regs.insert(a + 1, lo);
@@ -951,27 +880,19 @@ mod tests {
         let f15 = ModbusFrame::write_multiple_coils(7, 1, 10, &[true, false, true, true]);
         let _ = bank.handle_frame(&ModbusFrame::decode(&f15.encode()).unwrap());
         let f1b = ModbusFrame::read_req(8, 1, ModbusFunction::ReadCoils, 10, 4);
-        assert_eq!(
-            bank.handle_frame(&f1b).parse_bit_response(4).unwrap(),
-            vec![true, false, true, true]
-        );
+        assert_eq!(bank.handle_frame(&f1b).parse_bit_response(4).unwrap(), vec![true, false, true, true]);
 
         // FC 16 Write Multiple Registers
         let f16 = ModbusFrame::write_multiple_registers(9, 1, 30, &[0xABCD, 0x0102]);
         let _ = bank.handle_frame(&ModbusFrame::decode(&f16.encode()).unwrap());
         let f3b = ModbusFrame::read_req(10, 1, ModbusFunction::ReadHoldingRegisters, 30, 2);
-        assert_eq!(
-            bank.handle_frame(&f3b).parse_register_response().unwrap(),
-            vec![0xABCD, 0x0102]
-        );
+        assert_eq!(bank.handle_frame(&f3b).parse_register_response().unwrap(), vec![0xABCD, 0x0102]);
     }
 
     #[test]
     fn loopback_modbus_tcp_sil_roundtrip_with_plc_runtime() {
-        let ir = compile_st(
-            "motor_on := start_btn AND NOT estop; speed_out := SEL(motor_on, 0.0, sp_in * 2.0);",
-        )
-        .unwrap();
+        let ir =
+            compile_st("motor_on := start_btn AND NOT estop; speed_out := SEL(motor_on, 0.0, sp_in * 2.0);").unwrap();
         let bindings = vec![
             IoBinding {
                 tag: "start_btn".into(),
@@ -1044,16 +965,9 @@ mod tests {
         let mut srv = LoopbackModbusTcpServer::start_loopback(0, Some(rt), reg_map).unwrap();
         let port = srv.local_addr().port();
 
-        let mut client = LoopbackModbusTcpBus::new(
-            "test_sil",
-            "127.0.0.1",
-            port,
-            1,
-            bindings,
-            vec![],
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let mut client =
+            LoopbackModbusTcpBus::new("test_sil", "127.0.0.1", port, 1, bindings, vec![], Duration::from_secs(2))
+                .unwrap();
 
         let mut inputs = BTreeMap::new();
         inputs.insert("start_btn".into(), 1.0);

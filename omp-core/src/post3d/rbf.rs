@@ -135,7 +135,13 @@ pub struct RbfInterpolator {
 impl RbfInterpolator {
     /// Fits the interpolant. `values[c][i]` is component `c` at point `i`; `radius` is the support
     /// radius (Wendland) or length scale (Gaussian), ignored by the polyharmonic kernel.
-    pub fn fit(points: &[V3], values: &[Vec<f64>], kernel: Kernel, radius: f64, poly: Poly) -> Result<RbfInterpolator, String> {
+    pub fn fit(
+        points: &[V3],
+        values: &[Vec<f64>],
+        kernel: Kernel,
+        radius: f64,
+        poly: Poly,
+    ) -> Result<RbfInterpolator, String> {
         let n = points.len();
         let n_comp = values.len();
         if n == 0 || n_comp == 0 {
@@ -148,7 +154,9 @@ impl RbfInterpolator {
             return Err("RBF: the polyharmonic kernel needs Poly::Linear".into());
         }
         if n > 12000 {
-            return Err(format!("RBF: {n} centres is too many for the dense solver (limit 12000); decimate the data or use consistent mapping"));
+            return Err(format!(
+                "RBF: {n} centres is too many for the dense solver (limit 12000); decimate the data or use consistent mapping"
+            ));
         }
         let m = poly.n_terms();
         if m == 4 && n < 4 {
@@ -167,7 +175,10 @@ impl RbfInterpolator {
         }
         let centre = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
         let span = (0..3).map(|k| 0.5 * (hi[k] - lo[k])).fold(0.0f64, f64::max).max(1e-300);
-        let q: Vec<V3> = points.iter().map(|p| [(p[0] - centre[0]) / span, (p[1] - centre[1]) / span, (p[2] - centre[2]) / span]).collect();
+        let q: Vec<V3> = points
+            .iter()
+            .map(|p| [(p[0] - centre[0]) / span, (p[1] - centre[1]) / span, (p[2] - centre[2]) / span])
+            .collect();
         let rn = if kernel == Kernel::Polyharmonic { 1.0 } else { radius / span };
 
         let dim = n + m;
@@ -175,7 +186,8 @@ impl RbfInterpolator {
         a.par_chunks_mut(dim).enumerate().for_each(|(i, row)| {
             if i < n {
                 for j in 0..n {
-                    let d = ((q[i][0] - q[j][0]).powi(2) + (q[i][1] - q[j][1]).powi(2) + (q[i][2] - q[j][2]).powi(2)).sqrt();
+                    let d = ((q[i][0] - q[j][0]).powi(2) + (q[i][1] - q[j][1]).powi(2) + (q[i][2] - q[j][2]).powi(2))
+                        .sqrt();
                     row[j] = kernel.eval(d / rn);
                 }
                 let pt = poly_terms(q[i], m);
@@ -223,7 +235,11 @@ impl RbfInterpolator {
     pub fn eval(&self, x: V3) -> Vec<f64> {
         let n = self.pts.len();
         let m = self.poly.n_terms();
-        let q = [(x[0] - self.centre[0]) / self.span, (x[1] - self.centre[1]) / self.span, (x[2] - self.centre[2]) / self.span];
+        let q = [
+            (x[0] - self.centre[0]) / self.span,
+            (x[1] - self.centre[1]) / self.span,
+            (x[2] - self.centre[2]) / self.span,
+        ];
         let mut phi_sum: Vec<f64> = vec![0.0; self.n_comp];
         let mut add_point = |i: usize| {
             let p = self.pts[i];

@@ -3,10 +3,10 @@
 //! `faer` CSC sparse LU above a configurable dimension threshold, and helpers for the 2×2 / 4×4
 //! machine models.
 
+use faer::MatMut;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Lu as FaerSparseLu, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::MatMut;
 use num_complex::Complex64;
 
 /// Default unknown-count threshold at or above which `CircuitMatrix` / `ComplexCircuitMatrix`
@@ -595,8 +595,7 @@ impl CircuitMatrix {
                 .collect();
             let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &trips)
                 .map_err(|e| format!("sparse circuit pattern: {e:?}"))?;
-            let s = SymbolicLu::try_new(mat.symbolic())
-                .map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
+            let s = SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
             *diag_slots = build_diag_slots(&mat);
             *csc = Some(mat);
             *sym = Some(s);
@@ -784,7 +783,9 @@ impl CircuitMatrix {
         match &mut self.backend {
             RealBackend::Dense { mat, .. } => mat.a[slot] += v,
             RealBackend::Sparse { csc: Some(mat), .. } => mat.val_mut()[slot] += v,
-            RealBackend::Sparse { csc: None, .. } => panic!("CircuitMatrix::add_slot called before CSC pattern was built"),
+            RealBackend::Sparse { csc: None, .. } => {
+                panic!("CircuitMatrix::add_slot called before CSC pattern was built")
+            }
         }
     }
 
@@ -794,7 +795,9 @@ impl CircuitMatrix {
         match &mut self.backend {
             RealBackend::Dense { mat, .. } => mat.a[slot] = v,
             RealBackend::Sparse { csc: Some(mat), .. } => mat.val_mut()[slot] = v,
-            RealBackend::Sparse { csc: None, .. } => panic!("CircuitMatrix::set_slot called before CSC pattern was built"),
+            RealBackend::Sparse { csc: None, .. } => {
+                panic!("CircuitMatrix::set_slot called before CSC pattern was built")
+            }
         }
     }
 
@@ -889,8 +892,7 @@ impl CircuitMatrix {
             triplets.clear();
             *diag_slots = build_diag_slots(&mat);
             if sym.is_none() {
-                let s = SymbolicLu::try_new(mat.symbolic())
-                    .map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
+                let s = SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
                 *sym = Some(s);
                 self.symbolic_builds += 1;
             }
@@ -1305,7 +1307,11 @@ impl CircuitMatrix {
             }
             RealBackend::Sparse { cache, active, .. } => {
                 let idx = active.ok_or_else(|| "sparse circuit matrix has not been factored".to_string())?;
-                cache[idx].lu.solve_transpose_in_place(MatMut::from_column_major_slice_mut(b.as_mut_slice(), self.n, 1));
+                cache[idx].lu.solve_transpose_in_place(MatMut::from_column_major_slice_mut(
+                    b.as_mut_slice(),
+                    self.n,
+                    1,
+                ));
                 if b.iter().any(|v| !v.is_finite()) {
                     return Err("singular sparse circuit matrix: non-finite transpose solution".to_string());
                 }
@@ -1395,14 +1401,17 @@ impl ComplexCircuitMatrix {
             let trips: Vec<Triplet<usize, usize, Complex64>> = entries
                 .iter()
                 .map(|&(r, c)| {
-                    assert!(r < n && c < n, "ComplexCircuitMatrix::from_pattern index ({r}, {c}) out of bounds for n={n}");
+                    assert!(
+                        r < n && c < n,
+                        "ComplexCircuitMatrix::from_pattern index ({r}, {c}) out of bounds for n={n}"
+                    );
                     Triplet::new(r, c, zero)
                 })
                 .collect();
             let mat = SparseColMat::<usize, Complex64>::try_new_from_triplets(n, n, &trips)
                 .map_err(|e| format!("sparse complex circuit pattern: {e:?}"))?;
-            let s = SymbolicLu::try_new(mat.symbolic())
-                .map_err(|e| format!("sparse complex symbolic LU failed: {e:?}"))?;
+            let s =
+                SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("sparse complex symbolic LU failed: {e:?}"))?;
             *diag_slots = build_diag_slots(&mat);
             *csc = Some(mat);
             *sym = Some(s);
@@ -1597,9 +1606,9 @@ impl ComplexCircuitMatrix {
         assert_eq!(x.len(), self.n, "ComplexCircuitMatrix::mul_vec length mismatch");
         let zero = Complex64::new(0.0, 0.0);
         match &self.backend {
-            ComplexBackend::Dense { a, .. } => (0..self.n)
-                .map(|i| (0..self.n).fold(zero, |acc, j| acc + a[i * self.n + j] * x[j]))
-                .collect(),
+            ComplexBackend::Dense { a, .. } => {
+                (0..self.n).map(|i| (0..self.n).fold(zero, |acc, j| acc + a[i * self.n + j] * x[j])).collect()
+            }
             ComplexBackend::Sparse { csc: Some(mat), .. } => {
                 let (symbolic, vals) = mat.parts();
                 let mut y = vec![zero; self.n];
@@ -1666,7 +1675,9 @@ impl ComplexCircuitMatrix {
                         for &v in &vals[r] {
                             if !v.re.is_finite() || !v.im.is_finite() {
                                 *lu = None;
-                                return Err(format!("singular sparse complex circuit matrix: non-finite entry in column {j}"));
+                                return Err(format!(
+                                    "singular sparse complex circuit matrix: non-finite entry in column {j}"
+                                ));
                             }
                             col_max = col_max.max(v.norm());
                         }
@@ -1758,10 +1769,7 @@ pub fn solve_complex_sparse(
     if rhs.len() != n {
         return Err(format!("solve_complex_sparse: rhs length {} != n {n}", rhs.len()));
     }
-    let t: Vec<Triplet<usize, usize, Complex64>> = triplets
-        .iter()
-        .map(|&(i, j, v)| Triplet::new(i, j, v))
-        .collect();
+    let t: Vec<Triplet<usize, usize, Complex64>> = triplets.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
     let a = SparseColMat::<usize, Complex64>::try_new_from_triplets(n, n, &t)
         .map_err(|e| format!("sparse complex AC matrix assembly failed: {e:?}"))?;
     let symbolic = a.symbolic();
@@ -1779,8 +1787,8 @@ pub fn solve_complex_sparse(
             return Err(format!("singular AC circuit equations: zero column {j}"));
         }
     }
-    let sym = SymbolicLu::try_new(symbolic)
-        .map_err(|e| format!("singular AC circuit equations (symbolic LU): {e:?}"))?;
+    let sym =
+        SymbolicLu::try_new(symbolic).map_err(|e| format!("singular AC circuit equations (symbolic LU): {e:?}"))?;
     let lu = FaerSparseLu::try_new_with_symbolic(sym, a.as_ref())
         .map_err(|e| format!("singular AC circuit equations: {e:?}"))?;
     let mut out = rhs.to_vec();

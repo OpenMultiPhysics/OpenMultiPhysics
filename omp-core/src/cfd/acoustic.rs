@@ -70,8 +70,17 @@ pub fn bessel_j(n: u32, x: f64) -> f64 {
 /// Tonal noise of a rotor: RMS pressure [Pa] of the first `harmonics` blade passing harmonics. `torque`
 /// is the drag torque in the sense in which the rotor turns (positive when the shaft drives it, the
 /// aerodynamic torque opposing the motion), `thrust` the force on the rotor along the thrust axis.
-#[allow(clippy::too_many_arguments)]
-pub fn gutin(blades: usize, omega: f64, radius: f64, thrust: f64, torque: f64, dist: f64, theta: f64, c0: f64, harmonics: usize) -> Vec<f64> {
+pub fn gutin(
+    blades: usize,
+    omega: f64,
+    radius: f64,
+    thrust: f64,
+    torque: f64,
+    dist: f64,
+    theta: f64,
+    c0: f64,
+    harmonics: usize,
+) -> Vec<f64> {
     let w = omega.abs();
     if w < 1e-6 || dist <= 0.0 {
         return vec![0.0; harmonics];
@@ -81,7 +90,9 @@ pub fn gutin(blades: usize, omega: f64, radius: f64, thrust: f64, torque: f64, d
         .map(|m| {
             let mb = (m * blades) as f64;
             let load = (-thrust * theta.cos() + torque * c0 / (w * re * re)).abs();
-            mb * w / (2.0 * 2f64.sqrt() * PI * c0 * dist) * load * bessel_j(mb as u32, mb * w * re * theta.sin() / c0).abs()
+            mb * w / (2.0 * 2f64.sqrt() * PI * c0 * dist)
+                * load
+                * bessel_j(mb as u32, mb * w * re * theta.sin() / c0).abs()
         })
         .collect()
 }
@@ -154,11 +165,30 @@ pub struct RotorSource {
 impl RotorSource {
     /// A rotor with its loads lumped at the effective radius 0.8 R (Gutin): thrust [N], drag torque [N·m]
     /// (positive: the shaft drives the rotor) and the displaced volume of one blade [m³].
-    #[allow(clippy::too_many_arguments)]
-    pub fn compact(blades: usize, hub: [f64; 3], axis: [f64; 3], radius: f64, thrust: f64, torque: f64, blade_vol: f64, c0: f64, rho0: f64) -> RotorSource {
+    pub fn compact(
+        blades: usize,
+        hub: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        thrust: f64,
+        torque: f64,
+        blade_vol: f64,
+        c0: f64,
+        rho0: f64,
+    ) -> RotorSource {
         let re = 0.8 * radius;
         let elems = vec![Element { r: re, thrust, ftan: -torque / re.max(1e-12), volume: blade_vol }];
-        RotorSource { blades, hub, axis: unit(axis), ref_dir: normal_to(unit(axis)), phase: 0.0, spin: 1.0, elems, c0, rho0 }
+        RotorSource {
+            blades,
+            hub,
+            axis: unit(axis),
+            ref_dir: normal_to(unit(axis)),
+            phase: 0.0,
+            spin: 1.0,
+            elems,
+            c0,
+            rho0,
+        }
     }
 
     fn frame(&self) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -228,7 +258,10 @@ impl RotorSource {
                     let ld = scale(er, fa * w);
                     let (lr, lm, ldr) = (dot(l, rh), dot(l, m), dot(ld, rh));
                     let om = 1.0 - mr;
-                    pl[j] += (ldr / (c * r * om * om) + (lr - lm) / (r * r * om * om) + lr * (r * mdr + c * (mr - m2)) / (c * r * r * om * om * om)) / (4.0 * PI);
+                    pl[j] += (ldr / (c * r * om * om)
+                        + (lr - lm) / (r * r * om * om)
+                        + lr * (r * mdr + c * (mr - m2)) / (c * r * r * om * om * om))
+                        / (4.0 * PI);
                     g[j] += el.volume / (4.0 * PI * r * om.abs());
                 }
             }
@@ -350,10 +383,12 @@ impl RotorSource {
 
 /// Free-field pressure [Pa] of point monopoles (p = A e^{−ikr}/r) at `x`.
 pub fn monopole_field(src: &[([f64; 3], C64)], k: f64, x: [f64; 3]) -> C64 {
-    src.iter().map(|(y, a)| {
-        let r = norm(sub(x, *y)).max(1e-12);
-        a * C64::from_polar(1.0 / r, -k * r)
-    }).sum()
+    src.iter()
+        .map(|(y, a)| {
+            let r = norm(sub(x, *y)).max(1e-12);
+            a * C64::from_polar(1.0 / r, -k * r)
+        })
+        .sum()
 }
 
 /// Instantaneous pressure [Pa] of harmonic amplitudes P_m at the blade passing phase `psi` = B·Ω·t [rad].
@@ -531,7 +566,10 @@ pub fn synthesize_tones(knots: &[ToneKnot], blades: usize, fs: f64, f_max: f64) 
         let h = (c.t - a.t).max(1e-12);
         let u = ((t - a.t) / h).clamp(0.0, 1.0);
         let (u2, u3) = (u * u, u * u * u);
-        let psi = (2.0 * u3 - 3.0 * u2 + 1.0) * a.psi + (u3 - 2.0 * u2 + u) * h * a.w + (-2.0 * u3 + 3.0 * u2) * c.psi + (u3 - u2) * h * c.w;
+        let psi = (2.0 * u3 - 3.0 * u2 + 1.0) * a.psi
+            + (u3 - 2.0 * u2 + u) * h * a.w
+            + (-2.0 * u3 + 3.0 * u2) * c.psi
+            + (u3 - u2) * h * c.w;
         let w = (a.w + (c.w - a.w) * u).abs();
         let mut p = 0.0;
         for m in 1..=nh {
@@ -585,7 +623,11 @@ impl Combined {
 pub fn combine_tones(logs: &mut [&mut TonalLog], harmonics: usize) -> Option<Combined> {
     let states: Vec<&ToneState> = logs.iter().filter_map(|l| l.last.as_ref()).collect();
     let t = states.first().map(|s| s.t);
-    let aligned = t.is_some_and(|t| states.len() >= 2 && states.len() == logs.len() && states.iter().all(|s| (s.t - t).abs() <= 1e-9 * (1.0 + t.abs())));
+    let aligned = t.is_some_and(|t| {
+        states.len() >= 2
+            && states.len() == logs.len()
+            && states.iter().all(|s| (s.t - t).abs() <= 1e-9 * (1.0 + t.abs()))
+    });
     if !aligned {
         for l in logs.iter_mut() {
             if let Some(s) = l.last.as_mut() {
@@ -682,9 +724,24 @@ mod tests {
             shape.push((r, chord, sh));
         }
         for (r, chord, sh) in shape {
-            el.push(Element { r, thrust: 2.814 * sh / sum_s, ftan: -0.03244 * sh / sum_sr, volume: blade_volume(chord, 0.1, w) });
+            el.push(Element {
+                r,
+                thrust: 2.814 * sh / sum_s,
+                ftan: -0.03244 * sh / sum_sr,
+                volume: blade_volume(chord, 0.1, w),
+            });
         }
-        let rs = RotorSource { blades: 2, hub: [0.0; 3], axis: [1.0, 0.0, 0.0], ref_dir: [0.0, 1.0, 0.0], phase: 0.0, spin: 1.0, elems: el, c0: 343.0, rho0: 1.204 };
+        let rs = RotorSource {
+            blades: 2,
+            hub: [0.0; 3],
+            axis: [1.0, 0.0, 0.0],
+            ref_dir: [0.0, 1.0, 0.0],
+            phase: 0.0,
+            spin: 1.0,
+            elems: el,
+            c0: 343.0,
+            rho0: 1.204,
+        };
         (rs, 6000.0 * PI / 30.0)
     }
 
@@ -789,7 +846,15 @@ mod tests {
                 let t = k as f64 * 2.5e-4;
                 let mut s = rs.clone();
                 s.phase = w * t;
-                let st = ToneState { t, src: s.clone(), omega: w, p: s.harmonics(w, x, 3, None), mic: x, floor: None, p_common: vec![] };
+                let st = ToneState {
+                    t,
+                    src: s.clone(),
+                    omega: w,
+                    p: s.harmonics(w, x, 3, None),
+                    mic: x,
+                    floor: None,
+                    p_common: vec![],
+                };
                 ToneKnot::from_state(&st)
             })
             .collect();
@@ -820,7 +885,15 @@ mod tests {
                 let t = k as f64 * 2.5e-4;
                 let mut s = rs.clone();
                 s.phase = phi0 - w * t;
-                let st = ToneState { t, src: s.clone(), omega: -w, p: s.harmonics(w, x, 3, None), mic: x, floor: None, p_common: vec![] };
+                let st = ToneState {
+                    t,
+                    src: s.clone(),
+                    omega: -w,
+                    p: s.harmonics(w, x, 3, None),
+                    mic: x,
+                    floor: None,
+                    p_common: vec![],
+                };
                 ToneKnot::from_state(&st)
             })
             .collect();
@@ -856,7 +929,11 @@ mod tests {
         let mut step = 0.0f64;
         for (j, v) in y.iter().enumerate() {
             let t = j as f64 / fs;
-            let want: f64 = q.iter().enumerate().map(|(m, a)| (a * C64::from_polar(1.0, (m + 1) as f64 * b as f64 * phi(t))).re).sum();
+            let want: f64 = q
+                .iter()
+                .enumerate()
+                .map(|(m, a)| (a * C64::from_polar(1.0, (m + 1) as f64 * b as f64 * phi(t))).re)
+                .sum();
             worst = worst.max((*v as f64 - want).abs());
             if j > 0 {
                 step = step.max((*v as f64 - y[j - 1] as f64).abs());
@@ -904,7 +981,13 @@ mod tests {
         let c = combine_tones(&mut refs, 4).unwrap();
         assert_eq!(c.rotors, 2);
         for m in 0..4 {
-            assert!((spl(c.rms[m]) - spl(one[m]) - 6.0206).abs() < 1e-3, "harmonic {}: {} vs {}", m + 1, spl(c.rms[m]), spl(one[m]));
+            assert!(
+                (spl(c.rms[m]) - spl(one[m]) - 6.0206).abs() < 1e-3,
+                "harmonic {}: {} vs {}",
+                m + 1,
+                spl(c.rms[m]),
+                spl(one[m])
+            );
         }
         let (mut logs, _) = mirror_pair(PI / 2.0);
         let one: Vec<f64> = rms(&logs[0].last.as_ref().unwrap().p);
@@ -919,7 +1002,9 @@ mod tests {
         }
         // the combined time signal is the sum of the rotors' signals
         let l = &logs[1].last.as_ref().unwrap();
-        assert!((c.p_sig - signal(&logs[0].last.as_ref().unwrap().p_common, 0.0) - signal(&l.p_common, 0.0)).abs() < 1e-15);
+        assert!(
+            (c.p_sig - signal(&logs[0].last.as_ref().unwrap().p_common, 0.0) - signal(&l.p_common, 0.0)).abs() < 1e-15
+        );
     }
 
     #[test]

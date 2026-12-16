@@ -27,9 +27,26 @@ pub enum Residual {
     /// Σ nᵢ·δ^dᵢ·τ^tᵢ·exp(−δ^lᵢ) (no exponential for lᵢ = 0)
     Power { n: &'static [f64], d: &'static [f64], t: &'static [f64], l: &'static [f64] },
     /// Σ nᵢ·δ^dᵢ·τ^tᵢ·exp(−ηᵢ(δ − εᵢ)² − βᵢ(τ − γᵢ)²)
-    Gaussian { n: &'static [f64], d: &'static [f64], t: &'static [f64], eta: &'static [f64], epsilon: &'static [f64], beta: &'static [f64], gamma: &'static [f64] },
+    Gaussian {
+        n: &'static [f64],
+        d: &'static [f64],
+        t: &'static [f64],
+        eta: &'static [f64],
+        epsilon: &'static [f64],
+        beta: &'static [f64],
+        gamma: &'static [f64],
+    },
     /// Gao et al. (2023) ammonia terms: Σ nᵢ·δ^dᵢ·τ^tᵢ·exp(ηᵢ(δ − εᵢ)² + 1/(bᵢ + βᵢ(τ − γᵢ)²))
-    GaoB { n: &'static [f64], d: &'static [f64], t: &'static [f64], eta: &'static [f64], epsilon: &'static [f64], beta: &'static [f64], gamma: &'static [f64], b: &'static [f64] },
+    GaoB {
+        n: &'static [f64],
+        d: &'static [f64],
+        t: &'static [f64],
+        eta: &'static [f64],
+        epsilon: &'static [f64],
+        beta: &'static [f64],
+        gamma: &'static [f64],
+        b: &'static [f64],
+    },
     /// Non-analytic critical terms of IAPWS-95 and Span–Wagner: Σ nᵢ·Δ^bᵢ·δ·ψ
     NonAnalytic {
         n: &'static [f64],
@@ -134,7 +151,18 @@ pub enum ViscHigher {
     Mbh(Mbh),
     /// 10⁻⁶·τ^pt·δ^pd·Σ cᵢ τ^ctᵢ δ^cdᵢ / Σ qᵢ τ^qtᵢ δ^qdᵢ with τ = T/T_r and δ = ρ_molar/ρ_r (denominator 1
     /// when q is empty)
-    Rational { t_r: f64, rhom_r: f64, pt: f64, pd: f64, c: &'static [f64], ct: &'static [f64], cd: &'static [f64], q: &'static [f64], qt: &'static [f64], qd: &'static [f64] },
+    Rational {
+        t_r: f64,
+        rhom_r: f64,
+        pt: f64,
+        pd: f64,
+        c: &'static [f64],
+        ct: &'static [f64],
+        cd: &'static [f64],
+        q: &'static [f64],
+        qt: &'static [f64],
+        qd: &'static [f64],
+    },
     /// Laesecke & Muzny (2017) carbon dioxide, Eqs. (8)–(9)
     Co2Laesecke,
 }
@@ -171,7 +199,8 @@ pub struct OlchowySengers {
 impl OlchowySengers {
     /// Universal values of Olchowy & Sengers (1989) and Perkins et al. (2013), the defaults of the
     /// coefficient files (CoolProp, MIT).
-    pub const DEFAULT: OlchowySengers = OlchowySengers { r0: 1.03, gamma: 1.239, nu: 0.63, big_gamma: 0.0496, zeta0: 1.94e-10, qd: 2e9, t_ref: 0.0 };
+    pub const DEFAULT: OlchowySengers =
+        OlchowySengers { r0: 1.03, gamma: 1.239, nu: 0.63, big_gamma: 0.0496, zeta0: 1.94e-10, qd: 2e9, t_ref: 0.0 };
 }
 
 /// Dilute-gas thermal conductivity [W/(m·K)].
@@ -214,7 +243,11 @@ pub struct Ecs {
 #[derive(Debug)]
 pub enum Conductivity {
     /// λ = λ₀ + Δλ_r + Δλ_c
-    Standard { dilute: CondDilute, residual: CondResidual, critical: Option<OlchowySengers> },
+    Standard {
+        dilute: CondDilute,
+        residual: CondResidual,
+        critical: Option<OlchowySengers>,
+    },
     /// IAPWS 2011 (Huber et al. 2012), with the critical enhancement
     WaterIapws2011,
     Ecs(Ecs),

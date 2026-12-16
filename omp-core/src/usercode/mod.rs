@@ -1,4 +1,4 @@
-//! User code (E8a): sandboxed WebAssembly and native C-ABI plugins that extend the solvers without recompiling.
+//! User code: sandboxed WebAssembly and native C-ABI plugins that extend the solvers without recompiling.
 //!
 //! A *user-code module* exports a small function table (the plugin ABI, version [`ABI_VERSION`]). The same table is
 //! served by two backends:
@@ -94,7 +94,8 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub const ALL: [Entry; 7] = [Entry::Init, Entry::Step, Entry::Property, Entry::Htc, Entry::Friction, Entry::Source, Entry::Kpi];
+    pub const ALL: [Entry; 7] =
+        [Entry::Init, Entry::Step, Entry::Property, Entry::Htc, Entry::Friction, Entry::Source, Entry::Kpi];
 
     /// Name of the exported function.
     pub fn symbol(self) -> &'static str {
@@ -132,7 +133,9 @@ impl Default for Limits {
             total_fuel: None,
             memory_bytes: 16 << 20,
             max_io: 1 << 20,
-            allow_native: std::env::var(ALLOW_NATIVE_ENV).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false),
+            allow_native: std::env::var(ALLOW_NATIVE_ENV)
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         }
     }
 }
@@ -166,13 +169,22 @@ impl fmt::Display for UserCodeError {
             UserCodeError::Load { module, msg } => write!(f, "user code '{module}': {msg}"),
             UserCodeError::Missing { module, entry } => write!(f, "user code '{module}' does not export '{entry}'"),
             UserCodeError::OutOfFuel { module, entry, fuel } => {
-                write!(f, "user code '{module}': fuel exhausted in {entry} (limit {fuel} per call); the module runs too long or loops")
+                write!(
+                    f,
+                    "user code '{module}': fuel exhausted in {entry} (limit {fuel} per call); the module runs too long or loops"
+                )
             }
-            UserCodeError::BudgetExhausted { module, total } => write!(f, "user code '{module}': total fuel budget of {total} used up"),
+            UserCodeError::BudgetExhausted { module, total } => {
+                write!(f, "user code '{module}': total fuel budget of {total} used up")
+            }
             UserCodeError::Trap { module, entry, msg } => write!(f, "user code '{module}': trap in {entry}: {msg}"),
-            UserCodeError::Guest { module, entry, status } => write!(f, "user code '{module}': {entry} returned status {status}"),
+            UserCodeError::Guest { module, entry, status } => {
+                write!(f, "user code '{module}': {entry} returned status {status}")
+            }
             UserCodeError::Io { module, entry, msg } => write!(f, "user code '{module}': {entry}: {msg}"),
-            UserCodeError::NonFinite { module, entry } => write!(f, "user code '{module}': {entry} returned a non-finite value"),
+            UserCodeError::NonFinite { module, entry } => {
+                write!(f, "user code '{module}': {entry} returned a non-finite value")
+            }
             UserCodeError::NativeDisabled { module } => write!(
                 f,
                 "user code '{module}' is a native plugin; native plugins are not sandboxed and are only loaded when {ALLOW_NATIVE_ENV}=1"

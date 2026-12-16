@@ -69,14 +69,10 @@ pub fn build_review_report(eval: &EvalReport, intent: &DesignIntent) -> PcbRevie
     let mut findings = Vec::new();
     let rules = rule_library();
     let rule_info = |id: &str| -> (&'static str, &'static str) {
-        rules
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| (r.physics, r.reference))
-            .unwrap_or((
-                "Computed physics KPI exceeded design-intent threshold.",
-                "OpenMultiPhysics PCB physics engine",
-            ))
+        rules.iter().find(|r| r.id == id).map(|r| (r.physics, r.reference)).unwrap_or((
+            "Computed physics KPI exceeded design-intent threshold.",
+            "OpenMultiPhysics PCB physics engine",
+        ))
     };
 
     // 1. L0 rule violations.
@@ -143,11 +139,7 @@ pub fn build_review_report(eval: &EvalReport, intent: &DesignIntent) -> PcbRevie
 
     // 2. L1 PDN DC IR drop finding.
     if let Some(pdn) = &eval.l1_pdn_dc {
-        let ir_lim = intent
-            .rails
-            .first()
-            .map(|r| r.max_ir_drop_mv)
-            .unwrap_or(50.0);
+        let ir_lim = intent.rails.first().map(|r| r.max_ir_drop_mv).unwrap_or(50.0);
         if pdn.worst_ir_drop_mv > ir_lim {
             findings.push(ReviewFinding {
                 severity: Severity::High,
@@ -173,11 +165,7 @@ pub fn build_review_report(eval: &EvalReport, intent: &DesignIntent) -> PcbRevie
 
     // 3. L1 Board thermal finding.
     if let Some(th) = &eval.l1_thermal {
-        let t_lim = intent
-            .thermal_limits
-            .iter()
-            .map(|t| t.t_max_c)
-            .fold(105.0_f64, f64::min);
+        let t_lim = intent.thermal_limits.iter().map(|t| t.t_max_c).fold(105.0_f64, f64::min);
         if th.t_max_c > t_lim {
             findings.push(ReviewFinding {
                 severity: Severity::Critical,
@@ -230,14 +218,8 @@ pub fn build_review_report(eval: &EvalReport, intent: &DesignIntent) -> PcbRevie
     });
 
     let unchecked_intent = intent.unchecked_items();
-    let n_crit = findings
-        .iter()
-        .filter(|f| f.severity == Severity::Critical)
-        .count();
-    let n_high = findings
-        .iter()
-        .filter(|f| f.severity == Severity::High)
-        .count();
+    let n_crit = findings.iter().filter(|f| f.severity == Severity::Critical).count();
+    let n_high = findings.iter().filter(|f| f.severity == Severity::High).count();
     let summary_line = format!(
         "Board '{}' ({:?}): {} findings ({} critical, {} high), {} unchecked intent items, {:.1} ms wall.",
         eval.board_name,

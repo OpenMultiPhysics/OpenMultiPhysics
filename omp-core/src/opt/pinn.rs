@@ -8,7 +8,7 @@
 //! Adam: D. P. Kingma, J. Ba, "Adam: A method for stochastic optimization", ICLR 2015; decoupled weight decay (AdamW):
 //! I. Loshchilov, F. Hutter, "Decoupled weight decay regularization", ICLR 2019.
 
-use crate::opt::lbfgsb::{minimize_box, LbfgsbConfig};
+use crate::opt::lbfgsb::{LbfgsbConfig, minimize_box};
 use crate::opt::onnx_npu::{CompiledPinnInference, InferenceBackend};
 use crate::opt::schema::{SurrogateDiagnostics, SurrogateKind};
 use rand::{Rng, SeedableRng};
@@ -77,15 +77,10 @@ pub enum PdeResidual {
 impl fmt::Debug for PdeResidual {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SteadyHeat1D { q_over_k } => f
-                .debug_struct("SteadyHeat1D")
-                .field("q_over_k", q_over_k)
-                .finish(),
-            Self::DampedOscillator { omega_n, zeta } => f
-                .debug_struct("DampedOscillator")
-                .field("omega_n", omega_n)
-                .field("zeta", zeta)
-                .finish(),
+            Self::SteadyHeat1D { q_over_k } => f.debug_struct("SteadyHeat1D").field("q_over_k", q_over_k).finish(),
+            Self::DampedOscillator { omega_n, zeta } => {
+                f.debug_struct("DampedOscillator").field("omega_n", omega_n).field("zeta", zeta).finish()
+            }
             Self::Custom(_) => f.write_str("PdeResidual::Custom(<fn>)"),
         }
     }
@@ -95,40 +90,21 @@ impl fmt::Debug for PdeResidual {
 #[derive(Clone)]
 pub enum ConservationSpec {
     /// Neumann / flux boundary conditions `grad u(x_k) . n_k = targets[k]`.
-    NeumannBc {
-        points: Vec<Vec<f64>>,
-        normals: Vec<Vec<f64>>,
-        targets: Vec<f64>,
-    },
+    NeumannBc { points: Vec<Vec<f64>>, normals: Vec<Vec<f64>>, targets: Vec<f64> },
     /// Global integral balance `(sum_k weights[k] * u(points[k]) - target)^2`.
-    IntegralSum {
-        points: Vec<Vec<f64>>,
-        weights: Vec<f64>,
-        target: f64,
-    },
+    IntegralSum { points: Vec<Vec<f64>>, weights: Vec<f64>, target: f64 },
     /// Pointwise custom conservation residual `r(x, u, du_dx, diag_d2u_dx2) = 0`.
-    Residual {
-        points: Vec<Vec<f64>>,
-        eval: Arc<dyn Fn(&[f64], f64, &[f64], &[f64]) -> f64 + Send + Sync>,
-    },
+    Residual { points: Vec<Vec<f64>>, eval: Arc<dyn Fn(&[f64], f64, &[f64], &[f64]) -> f64 + Send + Sync> },
 }
 
 impl fmt::Debug for ConservationSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NeumannBc { points, .. } => f
-                .debug_struct("NeumannBc")
-                .field("n_points", &points.len())
-                .finish(),
-            Self::IntegralSum { points, target, .. } => f
-                .debug_struct("IntegralSum")
-                .field("n_points", &points.len())
-                .field("target", target)
-                .finish(),
-            Self::Residual { points, .. } => f
-                .debug_struct("Residual")
-                .field("n_points", &points.len())
-                .finish(),
+            Self::NeumannBc { points, .. } => f.debug_struct("NeumannBc").field("n_points", &points.len()).finish(),
+            Self::IntegralSum { points, target, .. } => {
+                f.debug_struct("IntegralSum").field("n_points", &points.len()).field("target", target).finish()
+            }
+            Self::Residual { points, .. } => f.debug_struct("Residual").field("n_points", &points.len()).finish(),
         }
     }
 }
@@ -333,22 +309,14 @@ fn forward_val_slice(
         let fout = dims[l + 1];
         let w_off = offsets[l];
         let b_off = w_off + fout * fin;
-        let (src, dst): (&[f64], &mut [f64]) = if l % 2 == 0 {
-            (&*buf_a, &mut *buf_b)
-        } else {
-            (&*buf_b, &mut *buf_a)
-        };
+        let (src, dst): (&[f64], &mut [f64]) = if l % 2 == 0 { (&*buf_a, &mut *buf_b) } else { (&*buf_b, &mut *buf_a) };
         for r in 0..fout {
             let mut z = th[b_off + r];
             let row = w_off + r * fin;
             for c in 0..fin {
                 z += th[row + c] * src[c];
             }
-            dst[r] = if l + 1 < n_layers {
-                act_val(z, act)
-            } else {
-                z
-            };
+            dst[r] = if l + 1 < n_layers { act_val(z, act) } else { z };
         }
     }
     if n_layers % 2 == 0 { buf_a[0] } else { buf_b[0] }
@@ -660,7 +628,6 @@ fn fd_step(v: f64, scale: f64) -> f64 {
     1e-6 * v.abs().max(1e-3 * scale.abs()).max(1e-30)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_custom_residual_with_sens(
     f: &(dyn Fn(&[f64], f64, &[f64], &[f64]) -> f64 + Send + Sync),
     x: &[f64],
@@ -703,7 +670,6 @@ fn eval_custom_residual_with_sens(
     (r, dr_du)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_pde_with_sens(
     pde: &PdeResidual,
     x: &[f64],
@@ -734,23 +700,12 @@ fn eval_pde_with_sens(
             dr_du2[0] = 1.0;
             (r, w2)
         }
-        PdeResidual::Custom(f) => eval_custom_residual_with_sens(
-            f.as_ref(),
-            x,
-            u,
-            du,
-            d2u,
-            y_std,
-            alpha,
-            du_work,
-            d2u_work,
-            dr_du1,
-            dr_du2,
-        ),
+        PdeResidual::Custom(f) => {
+            eval_custom_residual_with_sens(f.as_ref(), x, u, du, d2u, y_std, alpha, du_work, d2u_work, dr_du1, dr_du2)
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_collocation_point(
     dims: &[usize],
     layer_offsets: &[usize],
@@ -819,7 +774,6 @@ impl MlpPinn {
 
     /// Trains a physics-informed neural network minimizing the composite data, PDE collocation,
     /// Dirichlet BC, and optional conservation losses via AdamW followed by L-BFGS-B polish.
-    #[allow(clippy::too_many_arguments)]
     pub fn fit(
         dim: usize,
         x_data: &[Vec<f64>],
@@ -831,21 +785,9 @@ impl MlpPinn {
         cons: Option<&ConservationSpec>,
         cfg: &PinnConfig,
     ) -> Result<Self, String> {
-        Self::fit_inner(
-            dim,
-            x_data,
-            y_data,
-            collocation,
-            bc_x,
-            bc_y,
-            pde,
-            cons,
-            cfg,
-            true,
-        )
+        Self::fit_inner(dim, x_data, y_data, collocation, bc_x, bc_y, pde, cons, cfg, true)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fit_inner(
         dim: usize,
         x_data: &[Vec<f64>],
@@ -912,10 +854,7 @@ impl MlpPinn {
                     if points.len() != normals.len() || points.len() != targets.len() {
                         return Err("NeumannBc points/normals/targets length mismatch".into());
                     }
-                    if normals
-                        .iter()
-                        .any(|n| n.len() != dim || n.iter().any(|v| !v.is_finite()))
-                    {
+                    if normals.iter().any(|n| n.len() != dim || n.iter().any(|v| !v.is_finite())) {
                         return Err("NeumannBc normals must match dimension and be finite".into());
                     }
                     if targets.iter().any(|v| !v.is_finite()) {
@@ -1016,20 +955,14 @@ impl MlpPinn {
             is_weight.extend(std::iter::repeat_n(false, fout));
         }
 
-        let to_hat = |x: &[f64]| -> Vec<f64> {
-            (0..dim)
-                .map(|j| alpha[j] * (x[j] - x_lo[j]) - 1.0)
-                .collect()
-        };
+        let to_hat = |x: &[f64]| -> Vec<f64> { (0..dim).map(|j| alpha[j] * (x[j] - x_lo[j]) - 1.0).collect() };
         let x_data_hat: Vec<Vec<f64>> = x_data.iter().map(|r| to_hat(r)).collect();
         let bc_x_hat: Vec<Vec<f64>> = bc_x.iter().map(|r| to_hat(r)).collect();
         let col_hat: Vec<Vec<f64>> = collocation.iter().map(|r| to_hat(r)).collect();
         let cons_x_hat: Vec<Vec<f64>> = match cons {
             Some(ConservationSpec::NeumannBc { points, .. })
             | Some(ConservationSpec::IntegralSum { points, .. })
-            | Some(ConservationSpec::Residual { points, .. }) => {
-                points.iter().map(|r| to_hat(r)).collect()
-            }
+            | Some(ConservationSpec::Residual { points, .. }) => points.iter().map(|r| to_hat(r)).collect(),
             None => Vec::new(),
         };
 
@@ -1067,19 +1000,14 @@ impl MlpPinn {
             match pde_res {
                 PdeResidual::DampedOscillator { omega_n, zeta } => {
                     let a0 = alpha[0];
-                    (y_std * (a0 * a0 + 2.0 * zeta.abs() * omega_n.abs() * a0 + omega_n * omega_n))
-                        .max(1e-30)
+                    (y_std * (a0 * a0 + 2.0 * zeta.abs() * omega_n.abs() * a0 + omega_n * omega_n)).max(1e-30)
                 }
-                PdeResidual::SteadyHeat1D { .. } | PdeResidual::Custom(_) => {
-                    (y_std * max_alpha * max_alpha).max(1e-30)
-                }
+                PdeResidual::SteadyHeat1D { .. } | PdeResidual::Custom(_) => (y_std * max_alpha * max_alpha).max(1e-30),
             }
         } else {
             (y_std * max_alpha * max_alpha).max(1e-30)
         };
-        let cons_res_scale = cfg
-            .residual_scale
-            .unwrap_or_else(|| (y_std * max_alpha * max_alpha).max(1e-30));
+        let cons_res_scale = cfg.residual_scale.unwrap_or_else(|| (y_std * max_alpha * max_alpha).max(1e-30));
 
         let mut ws0 = Workspace0::new(&dims);
         let mut ws2 = Workspace2::new(&dims);
@@ -1091,15 +1019,7 @@ impl MlpPinn {
             if !x_data_hat.is_empty() && cfg.lambda_data > 0.0 {
                 let w_inv = cfg.lambda_data / x_data_hat.len() as f64;
                 for (xh, &y_tgt_hat) in x_data_hat.iter().zip(y_data_hat.iter()) {
-                    let u0 = forward_0jet_ws(
-                        &dims,
-                        &layer_offsets,
-                        &act_offsets,
-                        cfg.activation,
-                        th,
-                        xh,
-                        &mut ws0,
-                    );
+                    let u0 = forward_0jet_ws(&dims, &layer_offsets, &act_offsets, cfg.activation, th, xh, &mut ws0);
                     let diff = u0 - y_tgt_hat;
                     loss += w_inv * diff * diff;
                     backward_0jet_ws(
@@ -1117,15 +1037,7 @@ impl MlpPinn {
             if !bc_x_hat.is_empty() && cfg.lambda_bc > 0.0 {
                 let w_inv = cfg.lambda_bc / bc_x_hat.len() as f64;
                 for (xh, &y_tgt_hat) in bc_x_hat.iter().zip(bc_y_hat.iter()) {
-                    let u0 = forward_0jet_ws(
-                        &dims,
-                        &layer_offsets,
-                        &act_offsets,
-                        cfg.activation,
-                        th,
-                        xh,
-                        &mut ws0,
-                    );
+                    let u0 = forward_0jet_ws(&dims, &layer_offsets, &act_offsets, cfg.activation, th, xh, &mut ws0);
                     let diff = u0 - y_tgt_hat;
                     loss += w_inv * diff * diff;
                     backward_0jet_ws(
@@ -1216,24 +1128,12 @@ impl MlpPinn {
                 let out_act_off = act_offsets[n_layers];
                 let out_j_off = dim * (out_act_off - dim);
                 match cs {
-                    ConservationSpec::NeumannBc { points, normals, targets }
-                        if !points.is_empty() =>
-                    {
+                    ConservationSpec::NeumannBc { points, normals, targets } if !points.is_empty() => {
                         let w_inv = cfg.lambda_cons / points.len() as f64;
-                        for ((xh, nvec), (&tgt, &flux_scale_k)) in cons_x_hat
-                            .iter()
-                            .zip(normals.iter())
-                            .zip(targets.iter().zip(neumann_flux_scales.iter()))
+                        for ((xh, nvec), (&tgt, &flux_scale_k)) in
+                            cons_x_hat.iter().zip(normals.iter()).zip(targets.iter().zip(neumann_flux_scales.iter()))
                         {
-                            forward_2jet_ws(
-                                &dims,
-                                &layer_offsets,
-                                &act_offsets,
-                                cfg.activation,
-                                th,
-                                xh,
-                                &mut ws2,
-                            );
+                            forward_2jet_ws(&dims, &layer_offsets, &act_offsets, cfg.activation, th, xh, &mut ws2);
                             let mut flux = 0.0;
                             for j in 0..dim {
                                 flux += y_std * alpha[j] * ws2.a1[out_j_off + j] * nvec[j];
@@ -1245,20 +1145,10 @@ impl MlpPinn {
                                 ws2.bu1[j] = fac * alpha[j] * nvec[j];
                             }
                             ws2.bu2.fill(0.0);
-                            backward_2jet_ws(
-                                &dims,
-                                &layer_offsets,
-                                &act_offsets,
-                                th,
-                                &mut ws2,
-                                0.0,
-                                &mut g_theta,
-                            );
+                            backward_2jet_ws(&dims, &layer_offsets, &act_offsets, th, &mut ws2, 0.0, &mut g_theta);
                         }
                     }
-                    ConservationSpec::IntegralSum { points, weights: qw, .. }
-                        if !points.is_empty() =>
-                    {
+                    ConservationSpec::IntegralSum { points, weights: qw, .. } if !points.is_empty() => {
                         // Pass 1: value-only forward to form normalized integral residual
                         let mut sum_u_hat = 0.0;
                         for (xh, &wt) in cons_x_hat.iter().zip(qw.iter()) {
@@ -1281,38 +1171,15 @@ impl MlpPinn {
                             if wt == 0.0 {
                                 continue;
                             }
-                            let _ = forward_0jet_ws(
-                                &dims,
-                                &layer_offsets,
-                                &act_offsets,
-                                cfg.activation,
-                                th,
-                                xh,
-                                &mut ws0,
-                            );
-                            backward_0jet_ws(
-                                &dims,
-                                &layer_offsets,
-                                &act_offsets,
-                                th,
-                                &mut ws0,
-                                fac * wt,
-                                &mut g_theta,
-                            );
+                            let _ =
+                                forward_0jet_ws(&dims, &layer_offsets, &act_offsets, cfg.activation, th, xh, &mut ws0);
+                            backward_0jet_ws(&dims, &layer_offsets, &act_offsets, th, &mut ws0, fac * wt, &mut g_theta);
                         }
                     }
                     ConservationSpec::Residual { points, eval } if !points.is_empty() => {
                         let w_inv = cfg.lambda_cons / points.len() as f64;
                         for (xp, xh) in points.iter().zip(cons_x_hat.iter()) {
-                            forward_2jet_ws(
-                                &dims,
-                                &layer_offsets,
-                                &act_offsets,
-                                cfg.activation,
-                                th,
-                                xh,
-                                &mut ws2,
-                            );
+                            forward_2jet_ws(&dims, &layer_offsets, &act_offsets, cfg.activation, th, xh, &mut ws2);
                             let u0 = ws2.acts[out_act_off];
                             let u = y_mean + y_std * u0;
                             for j in 0..dim {
@@ -1340,15 +1207,7 @@ impl MlpPinn {
                                 ws2.bu1[j] = fac * alpha[j] * ws2.dr_du1[j];
                                 ws2.bu2[j] = fac * alpha[j] * alpha[j] * ws2.dr_du2[j];
                             }
-                            backward_2jet_ws(
-                                &dims,
-                                &layer_offsets,
-                                &act_offsets,
-                                th,
-                                &mut ws2,
-                                bu0,
-                                &mut g_theta,
-                            );
+                            backward_2jet_ws(&dims, &layer_offsets, &act_offsets, th, &mut ws2, bu0, &mut g_theta);
                         }
                     }
                     _ => {}
@@ -1426,9 +1285,7 @@ impl MlpPinn {
         }
 
         if !best_loss.is_finite() {
-            return Err(format!(
-                "MlpPinn training failed: non-finite loss (skipped {nan_grad_epochs} AdamW epochs)"
-            ));
+            return Err(format!("MlpPinn training failed: non-finite loss (skipped {nan_grad_epochs} AdamW epochs)"));
         }
 
         let model = Self {
@@ -1468,17 +1325,9 @@ impl MlpPinn {
                 y_min = y_min.min(y);
                 y_max = y_max.max(y);
             }
-            let raw_q2 = if sst > 1e-60 && (y_max - y_min) > 1e-14 * ym.abs() {
-                1.0 - sse / sst
-            } else {
-                1.0
-            };
+            let raw_q2 = if sst > 1e-60 && (y_max - y_min) > 1e-14 * ym.abs() { 1.0 - sse / sst } else { 1.0 };
             let q2 = if raw_q2.is_finite() { raw_q2 } else { -1.0 };
-            let rmse = if sse.is_finite() {
-                (sse / n as f64).sqrt()
-            } else {
-                y_std
-            };
+            let rmse = if sse.is_finite() { (sse / n as f64).sqrt() } else { y_std };
             let span = (y_max - y_min).max(y_std).max(1e-30);
             (q2, rmse / span)
         };
@@ -1514,21 +1363,9 @@ impl MlpPinn {
                             }
                         }
                         let mut fold_cfg = cfg.clone();
-                        fold_cfg.seed = cfg
-                            .seed
-                            .wrapping_add((f as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                        let fold_model = Self::fit_inner(
-                            dim,
-                            &tr_x,
-                            &tr_y,
-                            collocation,
-                            bc_x,
-                            bc_y,
-                            pde,
-                            cons,
-                            &fold_cfg,
-                            false,
-                        )?;
+                        fold_cfg.seed = cfg.seed.wrapping_add((f as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                        let fold_model =
+                            Self::fit_inner(dim, &tr_x, &tr_y, collocation, bc_x, bc_y, pde, cons, &fold_cfg, false)?;
                         let mut preds = Vec::with_capacity(val_end - val_start);
                         for &idx in &perm[val_start..val_end] {
                             preds.push((idx, fold_model.predict(&x_data[idx])));
@@ -1562,37 +1399,18 @@ impl MlpPinn {
             && !collocation.is_empty()
         {
             let prmse = model.eval_pde_rmse(collocation, pde_res);
-            let nrmse = if prmse.is_finite() {
-                prmse
-            } else {
-                best_loss.max(0.0).sqrt()
-            };
+            let nrmse = if prmse.is_finite() { prmse } else { best_loss.max(0.0).sqrt() };
             ((1.0 - best_loss).clamp(-1.0, 1.0), nrmse, 0usize)
         } else {
-            (
-                (1.0 - best_loss).clamp(-1.0, 1.0),
-                best_loss.max(0.0).sqrt(),
-                0usize,
-            )
+            ((1.0 - best_loss).clamp(-1.0, 1.0), best_loss.max(0.0).sqrt(), 0usize)
         };
 
-        Ok(Self {
-            q2_fit,
-            nrmse_fit,
-            cv_folds,
-            ..model
-        })
+        Ok(Self { q2_fit, nrmse_fit, cv_folds, ..model })
     }
 
     #[inline]
     fn normalize_x_into(&self, x: &[f64], dst: &mut [f64]) {
-        assert_eq!(
-            x.len(),
-            self.dim,
-            "MlpPinn input dimension mismatch: expected {}, got {}",
-            self.dim,
-            x.len()
-        );
+        assert_eq!(x.len(), self.dim, "MlpPinn input dimension mismatch: expected {}, got {}", self.dim, x.len());
         for j in 0..self.dim {
             dst[j] = 2.0 * ((x[j] - self.x_lo[j]) / self.x_span[j]) - 1.0;
         }
@@ -1601,14 +1419,7 @@ impl MlpPinn {
     #[inline]
     fn predict_bufs(&self, x: &[f64], buf_a: &mut [f64], buf_b: &mut [f64]) -> f64 {
         self.normalize_x_into(x, &mut buf_a[..self.dim]);
-        let u0 = forward_val_slice(
-            &self.dims,
-            &self.layer_offsets,
-            self.activation,
-            &self.theta,
-            buf_a,
-            buf_b,
-        );
+        let u0 = forward_val_slice(&self.dims, &self.layer_offsets, self.activation, &self.theta, buf_a, buf_b);
         self.y_mean + self.y_std * u0
     }
 
@@ -1648,20 +1459,12 @@ impl MlpPinn {
     /// `bias` has length `fout`.
     pub fn layer_weights_bias(&self, layer: usize) -> (usize, usize, &[f64], &[f64]) {
         let n_layers = self.num_layers();
-        assert!(
-            layer < n_layers,
-            "MlpPinn layer index {layer} out of bounds (num_layers = {n_layers})"
-        );
+        assert!(layer < n_layers, "MlpPinn layer index {layer} out of bounds (num_layers = {n_layers})");
         let fin = self.dims[layer];
         let fout = self.dims[layer + 1];
         let w_off = self.layer_offsets[layer];
         let b_off = w_off + fout * fin;
-        (
-            fin,
-            fout,
-            &self.theta[w_off..b_off],
-            &self.theta[b_off..b_off + fout],
-        )
+        (fin, fout, &self.theta[w_off..b_off], &self.theta[b_off..b_off + fout])
     }
 
     /// Preferred inference backend used by [`SurrogateModel::predict_batch`](crate::opt::surrogate::SurrogateModel::predict_batch).
@@ -1698,8 +1501,7 @@ impl MlpPinn {
     /// Exports this network to an `.onnx` file on disk (IR version 8, opset 17, float32).
     pub fn export_onnx(&self, path: &Path) -> Result<(), String> {
         let bytes = self.to_onnx_bytes();
-        std::fs::write(path, bytes)
-            .map_err(|e| format!("failed to write ONNX model to '{}': {e}", path.display()))
+        std::fs::write(path, bytes).map_err(|e| format!("failed to write ONNX model to '{}': {e}", path.display()))
     }
 
     /// Compiles a batched inference handle targeting `backend` (ONNX Runtime NPU/CPU when
@@ -1711,8 +1513,7 @@ impl MlpPinn {
     /// Returns a lazily compiled, cached [`CompiledPinnInference`] handle for this model's
     /// configured [`InferenceBackend`].
     pub(crate) fn compiled_inference(&self) -> &CompiledPinnInference {
-        self.compiled_cache
-            .get_or_init(|| self.compile_inference(self.inference_backend))
+        self.compiled_cache.get_or_init(|| self.compile_inference(self.inference_backend))
     }
 
     fn predict_with_grad_bufs(
@@ -1732,11 +1533,8 @@ impl MlpPinn {
             let fout = self.dims[l + 1];
             let w_off = self.layer_offsets[l];
             let b_off = w_off + fout * fin;
-            let (src, dst): (&[f64], &mut [f64]) = if l % 2 == 0 {
-                (&*buf_a, &mut *buf_b)
-            } else {
-                (&*buf_b, &mut *buf_a)
-            };
+            let (src, dst): (&[f64], &mut [f64]) =
+                if l % 2 == 0 { (&*buf_a, &mut *buf_b) } else { (&*buf_b, &mut *buf_a) };
             if l + 1 < n_layers {
                 let s1_off = self.act_offsets[l + 1] - d;
                 for r in 0..fout {
@@ -1818,15 +1616,7 @@ impl MlpPinn {
 
         let mut x_hat = vec![0.0; d];
         self.normalize_x_into(x, &mut x_hat);
-        forward_2jet_ws(
-            &self.dims,
-            &self.layer_offsets,
-            &self.act_offsets,
-            self.activation,
-            &self.theta,
-            &x_hat,
-            ws2,
-        );
+        forward_2jet_ws(&self.dims, &self.layer_offsets, &self.act_offsets, self.activation, &self.theta, &x_hat, ws2);
         let u = self.y_mean + self.y_std * ws2.acts[out_act_off];
         for j in 0..d {
             let a = 2.0 / self.x_span[j];
@@ -1890,16 +1680,9 @@ impl MlpPinn {
             ));
         }
         if self.nan_grad_epochs > 0 {
-            parts.push(format!(
-                "{} AdamW epochs skipped due to non-finite loss/gradient",
-                self.nan_grad_epochs
-            ));
+            parts.push(format!("{} AdamW epochs skipped due to non-finite loss/gradient", self.nan_grad_epochs));
         }
-        let warning = if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("; "))
-        };
+        let warning = if parts.is_empty() { None } else { Some(parts.join("; ")) };
         SurrogateDiagnostics {
             output_name: output_name.to_string(),
             kind: SurrogateKind::MlpPinn,

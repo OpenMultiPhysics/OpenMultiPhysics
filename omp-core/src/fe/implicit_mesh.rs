@@ -41,9 +41,8 @@
 
 use super::geom::{MultiDomain, SdfEval, V2, V3};
 use super::mesh2d::{
-    DEPTH, TriMesh, WARP, area, collapse_short_edges_multiregion_2d_with_pins, d2,
-    edge_root_fn_2d, ek, smooth_multiregion_2d_with_pins, tri_quality,
-    tri_to_quad_multiregion_uv_with, triple_point_2d_tri,
+    DEPTH, TriMesh, WARP, area, collapse_short_edges_multiregion_2d_with_pins, d2, edge_root_fn_2d, ek,
+    smooth_multiregion_2d_with_pins, tri_quality, tri_to_quad_multiregion_uv_with, triple_point_2d_tri,
 };
 use super::mesh3d::cleave_multiregion_3d_core;
 use super::{ElemShape, Mesh, MeshParams, tet_volume};
@@ -147,11 +146,7 @@ pub struct ImplicitMesh2dOpts {
 
 impl Default for ImplicitMesh2dOpts {
     fn default() -> Self {
-        Self {
-            refine_passes: 6,
-            thin_feature_size: None,
-            sector_pin: None,
-        }
+        Self { refine_passes: 6, thin_feature_size: None, sector_pin: None }
     }
 }
 
@@ -309,9 +304,7 @@ fn classify_sector_point(p: V2, spec: &SectorPinSpec, tol: f64) -> u8 {
 
 /// Builds a polar-structured conforming background triangulation on
 /// `[r_in, r_out] × [theta_start, theta_end]`, returning `(tri_mesh, pin_tags, locked_edges)`.
-fn build_polar_background(
-    spec: &SectorPinSpec,
-) -> Result<(TriMesh, Vec<u8>, HashSet<(u32, u32)>), String> {
+fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, HashSet<(u32, u32)>), String> {
     validate_sector_spec(spec)?;
     let full = is_full_annulus(spec);
     let dtheta = spec.theta_end - spec.theta_start;
@@ -385,11 +378,7 @@ fn build_polar_background(
     } else {
         // Degenerate inner radius r_in == 0: fan around the single center vertex 0.
         tm.v.push(spec.center);
-        let center_tag = if full {
-            PIN_INNER
-        } else {
-            PIN_INNER | PIN_TH_LO | PIN_TH_HI
-        };
+        let center_tag = if full { PIN_INNER } else { PIN_INNER | PIN_TH_LO | PIN_TH_HI };
         pin_tags.push(center_tag);
         for i in 1..=n_rad {
             let r = spec.r_out * (i as f64 / n_rad as f64);
@@ -491,11 +480,7 @@ fn refine_edge_respecting_locks(tm: &mut TriMesh, e0: (u32, u32), locked: &HashS
                 continue;
             }
         }
-        let ts_slice: &[u32] = if use_overflow {
-            &overflow
-        } else {
-            &ts_buf[..ts_len]
-        };
+        let ts_slice: &[u32] = if use_overflow { &overflow } else { &ts_buf[..ts_len] };
 
         // Propagate to the longest unlocked edge of any incident triangle whose longest edge is
         // longer than `e` and unlocked; triangles whose longest edge is locked are bisected
@@ -563,22 +548,8 @@ fn tri6_min_jacobian_ratio(pts: &[V2; 6]) -> f64 {
         let l0 = 1.0 - r - s;
         let l1 = r;
         let l2 = s;
-        let dnr = [
-            1.0 - 4.0 * l0,
-            4.0 * l1 - 1.0,
-            0.0,
-            4.0 * (l0 - l1),
-            4.0 * l2,
-            -4.0 * l2,
-        ];
-        let dns = [
-            1.0 - 4.0 * l0,
-            0.0,
-            4.0 * l2 - 1.0,
-            -4.0 * l1,
-            4.0 * l1,
-            4.0 * (l0 - l2),
-        ];
+        let dnr = [1.0 - 4.0 * l0, 4.0 * l1 - 1.0, 0.0, 4.0 * (l0 - l1), 4.0 * l2, -4.0 * l2];
+        let dns = [1.0 - 4.0 * l0, 0.0, 4.0 * l2 - 1.0, -4.0 * l1, 4.0 * l1, 4.0 * (l0 - l2)];
         let (mut xr, mut yr, mut xs, mut ys) = (0.0, 0.0, 0.0, 0.0);
         for k in 0..6 {
             xr += dnr[k] * pts[k][0];
@@ -673,23 +644,17 @@ fn project_interface_2d<S: SdfEval<V2>>(
         if f.abs() < 1e-8 * h {
             break;
         }
-        let gx = (dom.interface_fn(ra, rb, [x[0] + eps, x[1]])
-            - dom.interface_fn(ra, rb, [x[0] - eps, x[1]]))
-            / (2.0 * eps);
-        let gy = (dom.interface_fn(ra, rb, [x[0], x[1] + eps])
-            - dom.interface_fn(ra, rb, [x[0], x[1] - eps]))
-            / (2.0 * eps);
+        let gx =
+            (dom.interface_fn(ra, rb, [x[0] + eps, x[1]]) - dom.interface_fn(ra, rb, [x[0] - eps, x[1]])) / (2.0 * eps);
+        let gy =
+            (dom.interface_fn(ra, rb, [x[0], x[1] + eps]) - dom.interface_fn(ra, rb, [x[0], x[1] - eps])) / (2.0 * eps);
         let gg = gx * gx + gy * gy;
         if gg < 1e-20 {
             return None;
         }
         x = [x[0] - gx * f / gg, x[1] - gy * f / gg];
     }
-    if d2(x, seed) < 0.25 * h && dom.interface_fn(ra, rb, x).abs() < 1e-4 * h {
-        Some(x)
-    } else {
-        None
-    }
+    if d2(x, seed) < 0.25 * h && dom.interface_fn(ra, rb, x).abs() < 1e-4 * h { Some(x) } else { None }
 }
 
 // ------------------------------------------------------------------ 2D implicit multi-region mesher
@@ -717,10 +682,7 @@ pub fn mesh_implicit_multiregion_2d(
     }
     let lin = params.shape.linear();
     if lin != ElemShape::Tri3 && lin != ElemShape::Quad4 {
-        return Err(format!(
-            "2D implicit meshing requires Tri3, Tri6, Quad4, or Quad8 (got {:?})",
-            params.shape
-        ));
+        return Err(format!("2D implicit meshing requires Tri3, Tri6, Quad4, or Quad8 (got {:?})", params.shape));
     }
     let check_cancel = || super::cancelled() || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     if check_cancel() {
@@ -814,8 +776,7 @@ pub fn mesh_implicit_multiregion_2d(
         hmin = hmin.min((tf / 3.0).max(h * 0.005));
     }
     let g = params.growth.max(1.0);
-    let need_refine = opts.refine_passes > 0
-        && (hmin < 0.99 * h || opts.thin_feature_size.is_some_and(|tf| tf > 0.0));
+    let need_refine = opts.refine_passes > 0 && (hmin < 0.99 * h || opts.thin_feature_size.is_some_and(|tf| tf > 0.0));
     if need_refine {
         let mut start = 0usize;
         for _pass in 0..opts.refine_passes {
@@ -991,9 +952,7 @@ pub fn mesh_implicit_multiregion_2d(
             }
         }
         if s1.len() == 2 {
-            let ok = nb[v].iter().all(|&w| {
-                nb[w as usize].iter().all(|&u| s1.contains(&labels[u as usize]))
-            });
+            let ok = nb[v].iter().all(|&w| nb[w as usize].iter().all(|&u| s1.contains(&labels[u as usize])));
             if ok {
                 let (a, b) = (s1[0].min(s1[1]), s1[0].max(s1[1]));
                 pure_pair[v] = Some((a, b));
@@ -1004,19 +963,12 @@ pub fn mesh_implicit_multiregion_2d(
 
     let mut zero_pair: Vec<Option<(usize, usize)>> = vec![None; n_grid_v];
     let mut warp_cuts: HashMap<(u32, u32), V2> = HashMap::new();
-    order.sort_by(|&a, &b| {
-        psi_dist[a as usize]
-            .total_cmp(&psi_dist[b as usize])
-            .then(a.cmp(&b))
-    });
+    order.sort_by(|&a, &b| psi_dist[a as usize].total_cmp(&psi_dist[b as usize]).then(a.cmp(&b)));
 
     for v in order {
         let vu = v as usize;
         let (a, b) = pure_pair[vu].unwrap();
-        if nb[vu]
-            .iter()
-            .any(|&w| zero_pair[w as usize].is_some_and(|p| p != (a, b)))
-        {
+        if nb[vu].iter().any(|&w| zero_pair[w as usize].is_some_and(|p| p != (a, b))) {
             continue;
         }
         let x0 = verts[vu];
@@ -1027,9 +979,9 @@ pub fn mesh_implicit_multiregion_2d(
                 continue;
             }
             let key = ek(v, w);
-            let c = *warp_cuts.entry(key).or_insert_with(|| {
-                edge_root_fn_2d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0
-            });
+            let c = *warp_cuts
+                .entry(key)
+                .or_insert_with(|| edge_root_fn_2d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
             let frac = d2(c, x0) / d2(verts[wu], x0).max(1e-300);
             if frac < WARP && best.is_none_or(|bn| frac < bn.0) {
                 best = Some((frac, c));
@@ -1053,11 +1005,7 @@ pub fn mesh_implicit_multiregion_2d(
         let mut ok = true;
         for &ti in &vt[vu] {
             let t = cand[ti];
-            let p = [
-                verts[t[0] as usize],
-                verts[t[1] as usize],
-                verts[t[2] as usize],
-            ];
+            let p = [verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]];
             let ar = area(p[0], p[1], p[2]);
             if !ar.is_finite() || ar <= 1e-18 || tri_quality(p[0], p[1], p[2]) <= 1e-3 {
                 ok = false;
@@ -1066,10 +1014,7 @@ pub fn mesh_implicit_multiregion_2d(
             let has_other = t.iter().any(|&k| k != v && zero_pair[k as usize].is_none());
             if !has_other {
                 let size = (d2(p[0], p[1]) + d2(p[1], p[2]) + d2(p[2], p[0])) / 3.0;
-                let cen = [
-                    (p[0][0] + p[1][0] + p[2][0]) / 3.0,
-                    (p[0][1] + p[1][1] + p[2][1]) / 3.0,
-                ];
+                let cen = [(p[0][0] + p[1][0] + p[2][0]) / 3.0, (p[0][1] + p[1][1] + p[2][1]) / 3.0];
                 let [pa, pb] = dom.psi_subset([a, b], cen);
                 if pa.min(pb) < -DEPTH * size {
                     ok = false;
@@ -1086,95 +1031,80 @@ pub fn mesh_implicit_multiregion_2d(
 
     // 5. Conforming multi-label triangle cleaving
     let mut edge_cut_id: HashMap<(u32, u32), u32> = HashMap::new();
-    let get_edge_cut = |u: u32,
-                        v: u32,
-                        verts: &mut Vec<V2>,
-                        tags: &mut Vec<u8>,
-                        cache: &mut HashMap<(u32, u32), u32>|
-     -> u32 {
-        let key = ek(u, v);
-        if let Some(&id) = cache.get(&key) {
-            return id;
-        }
-        let (ua, va) = (key.0 as usize, key.1 as usize);
-        let pa = verts[ua];
-        let pb = verts[va];
-        let shared_pin = tags[ua] & tags[va];
-        let pt = if let Some(spec) = opts.sector_pin
-            && shared_pin != 0
-        {
-            // Evaluate along an inwardly nudged line parallel to the pinned sector curve so
-            // SDFs clipped to the sector keep a non-degenerate interface crossing.
-            let mid = [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5];
-            let n = sector_inward_normal(mid, shared_pin, &spec);
-            let eps = (1e-6 * d2(pa, pb)).max(1e-12 * spec.r_out.max(1.0));
-            let pa_in = [pa[0] + eps * n[0], pa[1] + eps * n[1]];
-            let pb_in = [pb[0] + eps * n[0], pb[1] + eps * n[1]];
-            let (_, t_raw) = edge_root_fn_2d(&dom, labels[ua], labels[va], pa_in, pb_in);
-            let t = t_raw.clamp(1e-6, 1.0 - 1e-6);
-            let q = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
-            if (shared_pin & (PIN_TH_LO | PIN_TH_HI)) != 0 {
-                q
-            } else if (shared_pin & PIN_OUTER) != 0 {
-                project_to_circle(q, spec.center, spec.r_out)
-            } else if (shared_pin & PIN_INNER) != 0 && spec.r_in > 0.0 {
-                project_to_circle(q, spec.center, spec.r_in)
+    let get_edge_cut =
+        |u: u32, v: u32, verts: &mut Vec<V2>, tags: &mut Vec<u8>, cache: &mut HashMap<(u32, u32), u32>| -> u32 {
+            let key = ek(u, v);
+            if let Some(&id) = cache.get(&key) {
+                return id;
+            }
+            let (ua, va) = (key.0 as usize, key.1 as usize);
+            let pa = verts[ua];
+            let pb = verts[va];
+            let shared_pin = tags[ua] & tags[va];
+            let pt = if let Some(spec) = opts.sector_pin
+                && shared_pin != 0
+            {
+                // Evaluate along an inwardly nudged line parallel to the pinned sector curve so
+                // SDFs clipped to the sector keep a non-degenerate interface crossing.
+                let mid = [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5];
+                let n = sector_inward_normal(mid, shared_pin, &spec);
+                let eps = (1e-6 * d2(pa, pb)).max(1e-12 * spec.r_out.max(1.0));
+                let pa_in = [pa[0] + eps * n[0], pa[1] + eps * n[1]];
+                let pb_in = [pb[0] + eps * n[0], pb[1] + eps * n[1]];
+                let (_, t_raw) = edge_root_fn_2d(&dom, labels[ua], labels[va], pa_in, pb_in);
+                let t = t_raw.clamp(1e-6, 1.0 - 1e-6);
+                let q = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
+                if (shared_pin & (PIN_TH_LO | PIN_TH_HI)) != 0 {
+                    q
+                } else if (shared_pin & PIN_OUTER) != 0 {
+                    project_to_circle(q, spec.center, spec.r_out)
+                } else if (shared_pin & PIN_INNER) != 0 && spec.r_in > 0.0 {
+                    project_to_circle(q, spec.center, spec.r_in)
+                } else {
+                    q
+                }
             } else {
-                q
-            }
-        } else {
-            let (mut pt, t) = edge_root_fn_2d(&dom, labels[ua], labels[va], pa, pb);
-            if t < 1e-6 {
-                pt = [pa[0] + (pb[0] - pa[0]) * 1e-6, pa[1] + (pb[1] - pa[1]) * 1e-6];
-            } else if t > 1.0 - 1e-6 {
-                pt = [
-                    pa[0] + (pb[0] - pa[0]) * (1.0 - 1e-6),
-                    pa[1] + (pb[1] - pa[1]) * (1.0 - 1e-6),
-                ];
-            }
-            pt
+                let (mut pt, t) = edge_root_fn_2d(&dom, labels[ua], labels[va], pa, pb);
+                if t < 1e-6 {
+                    pt = [pa[0] + (pb[0] - pa[0]) * 1e-6, pa[1] + (pb[1] - pa[1]) * 1e-6];
+                } else if t > 1.0 - 1e-6 {
+                    pt = [pa[0] + (pb[0] - pa[0]) * (1.0 - 1e-6), pa[1] + (pb[1] - pa[1]) * (1.0 - 1e-6)];
+                }
+                pt
+            };
+            let idx = verts.len() as u32;
+            verts.push(pt);
+            tags.push(shared_pin);
+            cache.insert(key, idx);
+            idx
         };
-        let idx = verts.len() as u32;
-        verts.push(pt);
-        tags.push(shared_pin);
-        cache.insert(key, idx);
-        idx
-    };
 
     let mut out_tris: Vec<[u32; 3]> = Vec::new();
     let mut out_regs: Vec<usize> = Vec::new();
     let mut rejected = 0usize;
-    let emit = |t: [u32; 3],
-                reg: usize,
-                verts: &[V2],
-                out_t: &mut Vec<[u32; 3]>,
-                out_r: &mut Vec<usize>,
-                rej: &mut usize| {
-        if reg >= dom.m {
-            return;
-        }
-        if area(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) <= 0.0 {
-            *rej += 1;
-            return;
-        }
-        out_t.push(t);
-        out_r.push(reg);
-    };
-    let emit_quad = |q: [u32; 4],
-                     reg: usize,
-                     verts: &[V2],
-                     out_t: &mut Vec<[u32; 3]>,
-                     out_r: &mut Vec<usize>,
-                     rej: &mut usize| {
-        let m = *q.iter().min().unwrap();
-        if m == q[0] || m == q[2] {
-            emit([q[0], q[1], q[2]], reg, verts, out_t, out_r, rej);
-            emit([q[0], q[2], q[3]], reg, verts, out_t, out_r, rej);
-        } else {
-            emit([q[1], q[2], q[3]], reg, verts, out_t, out_r, rej);
-            emit([q[1], q[3], q[0]], reg, verts, out_t, out_r, rej);
-        }
-    };
+    let emit =
+        |t: [u32; 3], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
+            if reg >= dom.m {
+                return;
+            }
+            if area(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) <= 0.0 {
+                *rej += 1;
+                return;
+            }
+            out_t.push(t);
+            out_r.push(reg);
+        };
+    let emit_quad =
+        |q: [u32; 4], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
+            let m = *q.iter().min().unwrap();
+            if m == q[0] || m == q[2] {
+                emit([q[0], q[1], q[2]], reg, verts, out_t, out_r, rej);
+                emit([q[0], q[2], q[3]], reg, verts, out_t, out_r, rej);
+            } else {
+                emit([q[1], q[2], q[3]], reg, verts, out_t, out_r, rej);
+                emit([q[1], q[3], q[0]], reg, verts, out_t, out_r, rej);
+            }
+        };
 
     for t in cand {
         let mut z_vs = [0u32; 3];
@@ -1201,10 +1131,8 @@ pub fn mesh_implicit_multiregion_2d(
             }
             if na == 0 && nb_c == 0 {
                 let cen = [
-                    (verts[t[0] as usize][0] + verts[t[1] as usize][0] + verts[t[2] as usize][0])
-                        / 3.0,
-                    (verts[t[0] as usize][1] + verts[t[1] as usize][1] + verts[t[2] as usize][1])
-                        / 3.0,
+                    (verts[t[0] as usize][0] + verts[t[1] as usize][0] + verts[t[2] as usize][0]) / 3.0,
+                    (verts[t[0] as usize][1] + verts[t[1] as usize][1] + verts[t[2] as usize][1]) / 3.0,
                 ];
                 let l = dom.label(cen);
                 emit(t, l, &verts, &mut out_tris, &mut out_regs, &mut rejected);
@@ -1216,31 +1144,13 @@ pub fn mesh_implicit_multiregion_2d(
                 let zi = t.iter().position(|&k| k == z_vs[0]).unwrap();
                 let (z, u, w) = (t[zi], t[(zi + 1) % 3], t[(zi + 2) % 3]);
                 let c = get_edge_cut(u, w, &mut verts, &mut pin_tags, &mut edge_cut_id);
-                emit(
-                    [z, u, c],
-                    labels[u as usize],
-                    &verts,
-                    &mut out_tris,
-                    &mut out_regs,
-                    &mut rejected,
-                );
-                emit(
-                    [z, c, w],
-                    labels[w as usize],
-                    &verts,
-                    &mut out_tris,
-                    &mut out_regs,
-                    &mut rejected,
-                );
+                emit([z, u, c], labels[u as usize], &verts, &mut out_tris, &mut out_regs, &mut rejected);
+                emit([z, c, w], labels[w as usize], &verts, &mut out_tris, &mut out_regs, &mut rejected);
             }
             continue;
         }
 
-        let ls = [
-            labels[t[0] as usize],
-            labels[t[1] as usize],
-            labels[t[2] as usize],
-        ];
+        let ls = [labels[t[0] as usize], labels[t[1] as usize], labels[t[2] as usize]];
         let mut uniq = [0usize; 3];
         let mut n_uniq = 0usize;
         for &l in &ls {
@@ -1253,38 +1163,19 @@ pub fn mesh_implicit_multiregion_2d(
             emit(t, uniq[0], &verts, &mut out_tris, &mut out_regs, &mut rejected);
         } else if n_uniq == 2 {
             let c0 = ls.iter().filter(|&&l| l == uniq[0]).count();
-            let (maj, mn) = if c0 == 2 {
-                (uniq[0], uniq[1])
-            } else {
-                (uniq[1], uniq[0])
-            };
+            let (maj, mn) = if c0 == 2 { (uniq[0], uniq[1]) } else { (uniq[1], uniq[0]) };
             let bi = ls.iter().position(|&l| l == mn).unwrap();
             let (b_v, a0, a1) = (t[bi], t[(bi + 1) % 3], t[(bi + 2) % 3]);
             let ca = get_edge_cut(b_v, a0, &mut verts, &mut pin_tags, &mut edge_cut_id);
             let cb = get_edge_cut(b_v, a1, &mut verts, &mut pin_tags, &mut edge_cut_id);
             emit([b_v, ca, cb], mn, &verts, &mut out_tris, &mut out_regs, &mut rejected);
-            emit_quad(
-                [a0, a1, cb, ca],
-                maj,
-                &verts,
-                &mut out_tris,
-                &mut out_regs,
-                &mut rejected,
-            );
+            emit_quad([a0, a1, cb, ca], maj, &verts, &mut out_tris, &mut out_regs, &mut rejected);
         } else {
             let (v0, v1, v2) = (t[0], t[1], t[2]);
             let c01 = get_edge_cut(v0, v1, &mut verts, &mut pin_tags, &mut edge_cut_id);
             let c12 = get_edge_cut(v1, v2, &mut verts, &mut pin_tags, &mut edge_cut_id);
             let c20 = get_edge_cut(v2, v0, &mut verts, &mut pin_tags, &mut edge_cut_id);
-            let tp = triple_point_2d_tri(
-                &dom,
-                ls,
-                [
-                    verts[v0 as usize],
-                    verts[v1 as usize],
-                    verts[v2 as usize],
-                ],
-            );
+            let tp = triple_point_2d_tri(&dom, ls, [verts[v0 as usize], verts[v1 as usize], verts[v2 as usize]]);
             let ti = verts.len() as u32;
             verts.push(tp);
             pin_tags.push(0);
@@ -1306,21 +1197,15 @@ pub fn mesh_implicit_multiregion_2d(
 
     // 6. Post-cleaving edge collapse & interface-preserving smoothing (respecting pinned vertices)
     let pinned: Vec<bool> = pin_tags.iter().map(|&tag| tag != 0).collect();
-    collapse_short_edges_multiregion_2d_with_pins(
-        &verts,
-        &mut out_tris,
-        &mut out_regs,
-        &dom,
-        &pinned,
-    );
+    collapse_short_edges_multiregion_2d_with_pins(&verts, &mut out_tris, &mut out_regs, &dom, &pinned);
     smooth_multiregion_2d_with_pins(&mut verts, &out_tris, &out_regs, &dom, &pinned);
 
     // 7. Optional Quad4 conversion preserving exact pinned sector arcs & radial rays
     let (final_uv, final_elems, final_reg_idx, shape) = if quad {
         let (qv, qelems, qregs) = if let Some(spec) = opts.sector_pin {
             let pin_mid = |a: u32, b: u32, pa: V2, pb: V2| -> Option<V2> {
-                let shared = pin_tags.get(a as usize).copied().unwrap_or(0)
-                    & pin_tags.get(b as usize).copied().unwrap_or(0);
+                let shared =
+                    pin_tags.get(a as usize).copied().unwrap_or(0) & pin_tags.get(b as usize).copied().unwrap_or(0);
                 if shared == 0 {
                     return None;
                 }
@@ -1341,12 +1226,7 @@ pub fn mesh_implicit_multiregion_2d(
         };
         (qv, qelems, qregs, ElemShape::Quad4)
     } else {
-        (
-            verts,
-            out_tris.into_iter().map(|t| t.to_vec()).collect(),
-            out_regs,
-            ElemShape::Tri3,
-        )
+        (verts, out_tris.into_iter().map(|t| t.to_vec()).collect(), out_regs, ElemShape::Tri3)
     };
 
     let mut m = Mesh {
@@ -1357,9 +1237,7 @@ pub fn mesh_implicit_multiregion_2d(
         ..Default::default()
     };
     if rejected > 0 {
-        m.warnings.push(format!(
-            "rejected {rejected} non-positive cut triangle(s) in implicit multi-region 2D mesh"
-        ));
+        m.warnings.push(format!("rejected {rejected} non-positive cut triangle(s) in implicit multi-region 2D mesh"));
     }
     m.compact();
 
@@ -1372,11 +1250,8 @@ pub fn mesh_implicit_multiregion_2d(
         // project accurately onto curved interfaces without distorting straight interior edges.
         let mut edge_regs: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
         let lin_faces = target_shape.linear().faces();
-        let reg_id_to_idx: HashMap<u32, usize> = regions
-            .iter()
-            .enumerate()
-            .map(|(idx, &(rid, _))| (rid, idx))
-            .collect();
+        let reg_id_to_idx: HashMap<u32, usize> =
+            regions.iter().enumerate().map(|(idx, &(rid, _))| (rid, idx)).collect();
         for (ei, e) in m.elems.iter().enumerate() {
             let r_idx = reg_id_to_idx.get(&m.elem_region[ei]).copied().unwrap_or(0);
             for f in lin_faces {
@@ -1496,11 +1371,7 @@ pub fn mesh_implicit_multiregion_2d(
 /// Extracts sorted inner arc nodes, outer arc nodes, outer arc edges (in
 /// [`crate::mag::sliding::SlidingInterface`] `[n0, n1, mid_or_u32max]` format), and exact
 /// radius-matched periodic node pairs `(low_angle_node, high_angle_node)` from a 2D sector mesh.
-pub fn extract_sector_boundary_sets(
-    mesh: &Mesh,
-    spec: &SectorPinSpec,
-    tol: f64,
-) -> SectorBoundarySets {
+pub fn extract_sector_boundary_sets(mesh: &Mesh, spec: &SectorPinSpec, tol: f64) -> SectorBoundarySets {
     let tol = tol.abs();
     let full = is_full_annulus(spec);
     let mut inner: Vec<(f64, usize)> = Vec::new();
@@ -1517,8 +1388,7 @@ pub fn extract_sector_boundary_sets(
         let p = [n[0], n[1]];
         let (r, th) = sector_polar(p, spec);
         let ang_tol = (tol / r.max(1e-12)).max(1e-9);
-        let in_sector =
-            full || (th >= spec.theta_start - ang_tol && th <= spec.theta_end + ang_tol);
+        let in_sector = full || (th >= spec.theta_start - ang_tol && th <= spec.theta_end + ang_tol);
 
         if (r - spec.r_in).abs() <= tol && (spec.r_in <= tol || in_sector) {
             inner.push((th, idx));
@@ -1590,11 +1460,7 @@ pub fn extract_sector_boundary_sets(
             .iter()
             .filter_map(|bf| {
                 if bf.nodes.len() >= 2 {
-                    let mid = if bf.nodes.len() >= 3 {
-                        bf.nodes[2]
-                    } else {
-                        u32::MAX
-                    };
+                    let mid = if bf.nodes.len() >= 3 { bf.nodes[2] } else { u32::MAX };
                     Some([bf.nodes[0], bf.nodes[1], mid])
                 } else {
                     None
@@ -1614,19 +1480,14 @@ pub fn extract_sector_boundary_sets(
                 let b = e[f[1]];
                 let mid = mids
                     .iter()
-                    .position(|me| {
-                        (me[0] == f[0] && me[1] == f[1]) || (me[0] == f[1] && me[1] == f[0])
-                    })
+                    .position(|me| (me[0] == f[0] && me[1] == f[1]) || (me[0] == f[1] && me[1] == f[0]))
                     .map(|mi| e[n_lin + mi])
                     .unwrap_or(u32::MAX);
                 let ent = edge_cnt.entry(ek(a, b)).or_insert((0, [a, b, mid]));
                 ent.0 += 1;
             }
         }
-        edge_cnt
-            .into_values()
-            .filter_map(|(cnt, ed)| (cnt == 1).then_some(ed))
-            .collect()
+        edge_cnt.into_values().filter_map(|(cnt, ed)| (cnt == 1).then_some(ed)).collect()
     };
 
     let ang_tol_out = (tol / spec.r_out.max(1e-12)).max(1e-9);
@@ -1703,10 +1564,7 @@ pub fn mesh_implicit_multiregion_3d(
         return Err("at least one 3D region is required".into());
     }
     if params.shape != ElemShape::Tet4 && params.shape != ElemShape::Tet10 {
-        return Err(format!(
-            "3D implicit meshing requires Tet4 or Tet10 (got {:?})",
-            params.shape
-        ));
+        return Err(format!("3D implicit meshing requires Tet4 or Tet10 (got {:?})", params.shape));
     }
     let (lo, hi) = bbox;
     for k in 0..3 {
@@ -1745,9 +1603,7 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 fn face_key_and_parity(f: [u32; 3]) -> ([u32; 3], bool) {
     let mut k = f;
     k.sort_unstable();
-    let even = (f[0] == k[0] && f[1] == k[1])
-        || (f[0] == k[1] && f[1] == k[2])
-        || (f[0] == k[2] && f[1] == k[0]);
+    let even = (f[0] == k[0] && f[1] == k[1]) || (f[0] == k[1] && f[1] == k[2]) || (f[0] == k[2] && f[1] == k[0]);
     (k, even)
 }
 
@@ -1755,12 +1611,7 @@ fn face_key_and_parity(f: [u32; 3]) -> ([u32; 3], bool) {
 /// matching [`ElemShape::faces`] for [`ElemShape::Tet4`].
 #[inline]
 fn oriented_tet_faces(el: &[u32]) -> [[u32; 3]; 4] {
-    [
-        [el[1], el[2], el[3]],
-        [el[0], el[3], el[2]],
-        [el[0], el[1], el[3]],
-        [el[0], el[2], el[1]],
-    ]
+    [[el[1], el[2], el[3]], [el[0], el[3], el[2]], [el[0], el[1], el[3]], [el[0], el[2], el[1]]]
 }
 
 /// Final post-pass on 3D implicit `Tet4`/`Tet10` meshes:
@@ -1781,15 +1632,12 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
         return Err("implicit 3D meshing produced no elements".into());
     }
 
-    let sorted_tet_faces = |el: &[u32]| -> [[u32; 3]; 4] {
-        oriented_tet_faces(el).map(|f| face_key_and_parity(f).0)
-    };
+    let sorted_tet_faces = |el: &[u32]| -> [[u32; 3]; 4] { oriented_tet_faces(el).map(|f| face_key_and_parity(f).0) };
 
     // Pass 1: classify elements, record face incidence across non-degenerate tets, and collect
     // outward face winding parities of all initially positive-volume tetrahedra.
     let mut non_degen_face_cnt: HashMap<[u32; 3], usize> = HashMap::with_capacity(mesh.elems.len() * 2);
-    let mut kept_face_parities: HashMap<[u32; 3], Vec<bool>> =
-        HashMap::with_capacity(mesh.elems.len() * 2);
+    let mut kept_face_parities: HashMap<[u32; 3], Vec<bool>> = HashMap::with_capacity(mesh.elems.len() * 2);
     let mut kept_elems: Vec<Vec<u32>> = Vec::with_capacity(mesh.elems.len());
     let mut kept_regs: Vec<u32> = Vec::with_capacity(mesh.elems.len());
     let mut kept_vols: Vec<f64> = Vec::with_capacity(mesh.elems.len());
@@ -1860,9 +1708,7 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
             && v_fixed > MIN_TET_VOL
             && fixed_faces.iter().all(|&(key, parity)| {
                 let cnt_ok = non_degen_face_cnt.get(&key).copied().unwrap_or(0) <= 2;
-                let winding_ok = kept_face_parities
-                    .get(&key)
-                    .is_none_or(|ps| ps.iter().all(|&nbr_p| nbr_p != parity));
+                let winding_ok = kept_face_parities.get(&key).is_none_or(|ps| ps.iter().all(|&nbr_p| nbr_p != parity));
                 cnt_ok && winding_ok
             });
         if parity_safe {
@@ -1912,11 +1758,8 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
                 total_vol += kept_vols[ei];
             }
             if comp_vol.len() > 1 && total_vol > 0.0 {
-                let main_root = comp_vol
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
-                    .map(|(&r, _)| r)
-                    .unwrap();
+                let main_root =
+                    comp_vol.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map(|(&r, _)| r).unwrap();
                 let vol_thresh = SLIVER_VOL_FRAC * total_vol;
                 let mut next_elems = Vec::with_capacity(ne);
                 let mut next_regs = Vec::with_capacity(ne);
@@ -1964,11 +1807,8 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
                 total_vol += kept_vols[ei];
             }
             if fcomp_vol.len() > 1 && total_vol > 0.0 {
-                let main_root = fcomp_vol
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
-                    .map(|(&r, _)| r)
-                    .unwrap();
+                let main_root =
+                    fcomp_vol.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map(|(&r, _)| r).unwrap();
                 let vol_thresh = SLIVER_VOL_FRAC * total_vol;
                 let mut next_elems = Vec::with_capacity(ne);
                 let mut next_regs = Vec::with_capacity(ne);
@@ -2027,11 +1867,7 @@ mod tests {
         let pa = [p[0] - a[0], p[1] - a[1]];
         let ba = [b[0] - a[0], b[1] - a[1]];
         let denom = ba[0] * ba[0] + ba[1] * ba[1];
-        let h = if denom > 1e-30 {
-            ((pa[0] * ba[0] + pa[1] * ba[1]) / denom).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let h = if denom > 1e-30 { ((pa[0] * ba[0] + pa[1] * ba[1]) / denom).clamp(0.0, 1.0) } else { 0.0 };
         (pa[0] - ba[0] * h).hypot(pa[1] - ba[1] * h) - r
     }
 
@@ -2047,11 +1883,7 @@ mod tests {
 
     /// 3D axis-aligned box SDF centered at `c` with half-extents `half`.
     fn sdf_box_3d(p: [f64; 3], c: [f64; 3], half: [f64; 3]) -> f64 {
-        let q = [
-            (p[0] - c[0]).abs() - half[0],
-            (p[1] - c[1]).abs() - half[1],
-            (p[2] - c[2]).abs() - half[2],
-        ];
+        let q = [(p[0] - c[0]).abs() - half[0], (p[1] - c[1]).abs() - half[1], (p[2] - c[2]).abs() - half[2]];
         let out = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2) + q[2].max(0.0).powi(2)).sqrt();
         out + q[0].max(q[1].max(q[2])).min(0.0)
     }
@@ -2080,17 +1912,11 @@ mod tests {
                         [n[0], n[1]]
                     });
                     assert!(area(pts[0], pts[1], pts[2]) > 0.0, "inverted Tri6 corner triangle");
-                    assert!(
-                        tri6_min_jacobian_ratio(&pts) > 0.0,
-                        "folded Tri6 quadratic Jacobian"
-                    );
+                    assert!(tri6_min_jacobian_ratio(&pts) > 0.0, "folded Tri6 quadratic Jacobian");
                 }
                 ElemShape::Quad4 => {
                     let p = |k: usize| [mesh.nodes[e[k] as usize][0], mesh.nodes[e[k] as usize][1]];
-                    assert!(
-                        area(p(0), p(1), p(2)) > 0.0 && area(p(0), p(2), p(3)) > 0.0,
-                        "inverted Quad4 element"
-                    );
+                    assert!(area(p(0), p(1), p(2)) > 0.0 && area(p(0), p(2), p(3)) > 0.0, "inverted Quad4 element");
                 }
                 ElemShape::Quad8 => {
                     let pts: [V2; 8] = std::array::from_fn(|k| {
@@ -2101,19 +1927,13 @@ mod tests {
                         area(pts[0], pts[1], pts[2]) > 0.0 && area(pts[0], pts[2], pts[3]) > 0.0,
                         "inverted Quad8 corner quad"
                     );
-                    assert!(
-                        quad8_min_jacobian_ratio(&pts) > 0.0,
-                        "folded Quad8 quadratic Jacobian"
-                    );
+                    assert!(quad8_min_jacobian_ratio(&pts) > 0.0, "folded Quad8 quadratic Jacobian");
                 }
                 other => panic!("unexpected 2D shape {other:?}"),
             }
         }
         for (&edge, &cnt) in &edge_use {
-            assert!(
-                cnt == 1 || cnt == 2,
-                "non-manifold edge {edge:?} shared by {cnt} elements"
-            );
+            assert!(cnt == 1 || cnt == 2, "non-manifold edge {edge:?} shared by {cnt} elements");
         }
     }
 
@@ -2139,35 +1959,19 @@ mod tests {
         };
         let regs: &[(u32, &(dyn Fn([f64; 2]) -> f64 + Sync))] = &[(1, &airgap), (2, &rotor_steel)];
         let bbox = ([0.0, 0.0], [spec.r_out, spec.r_out]);
-        let opts = ImplicitMesh2dOpts {
-            refine_passes: 2,
-            thin_feature_size: None,
-            sector_pin: Some(spec),
-        };
+        let opts = ImplicitMesh2dOpts { refine_passes: 2, thin_feature_size: None, sector_pin: Some(spec) };
 
         for shape in [ElemShape::Tri3, ElemShape::Tri6, ElemShape::Quad4, ElemShape::Quad8] {
-            let params = MeshParams {
-                shape,
-                size: 0.005,
-                min_size: 0.005,
-                growth: 1.3,
-            };
-            let mesh = mesh_implicit_multiregion_2d(regs, bbox, &params, &opts, None)
-                .expect("sector mesh should succeed");
+            let params = MeshParams { shape, size: 0.005, min_size: 0.005, growth: 1.3 };
+            let mesh =
+                mesh_implicit_multiregion_2d(regs, bbox, &params, &opts, None).expect("sector mesh should succeed");
             assert_valid_2d_mesh(&mesh);
             assert_eq!(mesh.regions_present(), vec![1, 2]);
 
             let sets = extract_sector_boundary_sets(&mesh, &spec, 1e-6);
-            let expected_edges = if matches!(shape, ElemShape::Quad4 | ElemShape::Quad8) {
-                2 * spec.n_arc
-            } else {
-                spec.n_arc
-            };
-            assert_eq!(
-                sets.outer_arc_edges.len(),
-                expected_edges,
-                "outer arc edge count mismatch for {shape:?}"
-            );
+            let expected_edges =
+                if matches!(shape, ElemShape::Quad4 | ElemShape::Quad8) { 2 * spec.n_arc } else { spec.n_arc };
+            assert_eq!(sets.outer_arc_edges.len(), expected_edges, "outer arc edge count mismatch for {shape:?}");
             let expected_arc_nodes = match shape {
                 ElemShape::Tri3 => spec.n_arc + 1,
                 ElemShape::Tri6 | ElemShape::Quad4 => 2 * spec.n_arc + 1,
@@ -2189,11 +1993,7 @@ mod tests {
             for &nid in &sets.inner_arc_nodes {
                 let p = mesh.nodes[nid];
                 let r = p[0].hypot(p[1]);
-                assert!(
-                    (r - spec.r_in).abs() < 1e-12,
-                    "inner arc node {nid} off r_in: err={}",
-                    (r - spec.r_in).abs()
-                );
+                assert!((r - spec.r_in).abs() < 1e-12, "inner arc node {nid} off r_in: err={}", (r - spec.r_in).abs());
             }
             for ed in &sets.outer_arc_edges {
                 if matches!(shape, ElemShape::Tri6 | ElemShape::Quad8) {
@@ -2217,20 +2017,13 @@ mod tests {
             }
 
             // Every node on theta_start must pair 1-to-1 with a node at identical radius on theta_end
-            assert!(
-                sets.periodic_pairs.len() >= spec.n_rad + 1,
-                "expected at least n_rad + 1 periodic pairs"
-            );
+            assert!(sets.periodic_pairs.len() >= spec.n_rad + 1, "expected at least n_rad + 1 periodic pairs");
             let mut n_lo = 0usize;
             let mut n_hi = 0usize;
-            let (u_lo, n_lo_v) = (
-                [spec.theta_start.cos(), spec.theta_start.sin()],
-                [-spec.theta_start.sin(), spec.theta_start.cos()],
-            );
-            let (u_hi, n_hi_v) = (
-                [spec.theta_end.cos(), spec.theta_end.sin()],
-                [-spec.theta_end.sin(), spec.theta_end.cos()],
-            );
+            let (u_lo, n_lo_v) =
+                ([spec.theta_start.cos(), spec.theta_start.sin()], [-spec.theta_start.sin(), spec.theta_start.cos()]);
+            let (u_hi, n_hi_v) =
+                ([spec.theta_end.cos(), spec.theta_end.sin()], [-spec.theta_end.sin(), spec.theta_end.cos()]);
             for p in &mesh.nodes {
                 let proj_lo = p[0] * u_lo[0] + p[1] * u_lo[1];
                 let perp_lo = p[0] * n_lo_v[0] + p[1] * n_lo_v[1];
@@ -2244,18 +2037,11 @@ mod tests {
                 }
             }
             assert_eq!(n_lo, n_hi, "unmatched periodic wall node counts for {shape:?}");
-            assert_eq!(
-                sets.periodic_pairs.len(),
-                n_lo,
-                "zero unpaired periodic nodes required for {shape:?}"
-            );
+            assert_eq!(sets.periodic_pairs.len(), n_lo, "zero unpaired periodic nodes required for {shape:?}");
             for &(lo_id, hi_id) in &sets.periodic_pairs {
                 let r_lo = mesh.nodes[lo_id][0].hypot(mesh.nodes[lo_id][1]);
                 let r_hi = mesh.nodes[hi_id][0].hypot(mesh.nodes[hi_id][1]);
-                assert!(
-                    (r_lo - r_hi).abs() < 1e-10,
-                    "periodic pair radial mismatch: {r_lo} vs {r_hi}"
-                );
+                assert!((r_lo - r_hi).abs() < 1e-10, "periodic pair radial mismatch: {r_lo} vs {r_hi}");
             }
         }
     }
@@ -2294,26 +2080,13 @@ mod tests {
             m_top.min(m_bot)
         };
 
-        let regs: &[(u32, &(dyn Fn([f64; 2]) -> f64 + Sync))] = &[
-            (10, &airgap),
-            (20, &iron),
-            (30, &pockets),
-            (40, &magnets),
-        ];
+        let regs: &[(u32, &(dyn Fn([f64; 2]) -> f64 + Sync))] =
+            &[(10, &airgap), (20, &iron), (30, &pockets), (40, &magnets)];
         let bbox = ([0.0, -spec.r_out], [spec.r_out, spec.r_out]);
-        let opts = ImplicitMesh2dOpts {
-            refine_passes: 3,
-            thin_feature_size: Some(0.0025),
-            sector_pin: Some(spec),
-        };
+        let opts = ImplicitMesh2dOpts { refine_passes: 3, thin_feature_size: Some(0.0025), sector_pin: Some(spec) };
 
         for shape in [ElemShape::Tri3, ElemShape::Tri6] {
-            let params = MeshParams {
-                shape,
-                size: 0.003,
-                min_size: 0.0012,
-                growth: 1.35,
-            };
+            let params = MeshParams { shape, size: 0.003, min_size: 0.0012, growth: 1.35 };
             let mesh = mesh_implicit_multiregion_2d(regs, bbox, &params, &opts, None)
                 .expect("multi-region sector mesh should succeed");
             assert_valid_2d_mesh(&mesh);
@@ -2342,18 +2115,11 @@ mod tests {
             // Subtract spherical cavity
             blended.max(-cav)
         };
-        let core_insert = |p: [f64; 3]| {
-            ((p[0] - 0.026).powi(2) + p[1].powi(2) + p[2].powi(2)).sqrt() - 0.011
-        };
+        let core_insert = |p: [f64; 3]| ((p[0] - 0.026).powi(2) + p[1].powi(2) + p[2].powi(2)).sqrt() - 0.011;
 
         let regs: &[(u32, &(dyn Fn([f64; 3]) -> f64 + Sync))] = &[(1, &housing), (2, &core_insert)];
         let bbox = ([-0.045, -0.035, -0.035], [0.062, 0.035, 0.035]);
-        let params = MeshParams {
-            shape: ElemShape::Tet4,
-            size: 0.012,
-            min_size: 0.008,
-            growth: 1.4,
-        };
+        let params = MeshParams { shape: ElemShape::Tet4, size: 0.012, min_size: 0.008, growth: 1.4 };
         let mesh = mesh_implicit_multiregion_3d(regs, bbox, &params, 2, None)
             .expect("3D implicit multi-region mesh should succeed");
 
@@ -2373,8 +2139,7 @@ mod tests {
             );
             assert!(v > 0.0, "non-positive tet volume {v}");
             total_vol += v;
-            for f in [[e[0], e[1], e[2]], [e[0], e[1], e[3]], [e[0], e[2], e[3]], [e[1], e[2], e[3]]]
-            {
+            for f in [[e[0], e[1], e[2]], [e[0], e[1], e[3]], [e[0], e[2], e[3]], [e[1], e[2], e[3]]] {
                 let mut key = f;
                 key.sort_unstable();
                 *face_cnt.entry(key).or_insert(0) += 1;
@@ -2385,10 +2150,7 @@ mod tests {
         // Every internal face shared by 2 tets; every boundary face edge shared by 2 boundary faces
         let mut bedge_cnt: HashMap<(u32, u32), usize> = HashMap::new();
         for (f, cnt) in face_cnt {
-            assert!(
-                cnt == 1 || cnt == 2,
-                "non-manifold tet face {f:?} shared by {cnt} tets"
-            );
+            assert!(cnt == 1 || cnt == 2, "non-manifold tet face {f:?} shared by {cnt} tets");
             if cnt == 1 {
                 for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
                     *bedge_cnt.entry(ek(a, b)).or_insert(0) += 1;
@@ -2397,10 +2159,7 @@ mod tests {
         }
         assert!(!bedge_cnt.is_empty(), "expected closed boundary surface");
         for (edge, cnt) in bedge_cnt {
-            assert_eq!(
-                cnt, 2,
-                "boundary edge {edge:?} shared by {cnt} boundary faces (expected watertight 2)"
-            );
+            assert_eq!(cnt, 2, "boundary edge {edge:?} shared by {cnt} boundary faces (expected watertight 2)");
         }
     }
 
@@ -2420,12 +2179,7 @@ mod tests {
         };
         let regs: &[(u32, &(dyn Fn([f64; 3]) -> f64 + Sync))] = &[(1, &shell_with_speck)];
         let bbox = ([-0.125, -0.095, -0.085], [0.165, 0.095, 0.085]);
-        let params = MeshParams {
-            shape: ElemShape::Tet4,
-            size: 0.020,
-            min_size: 0.007,
-            growth: 1.4,
-        };
+        let params = MeshParams { shape: ElemShape::Tet4, size: 0.020, min_size: 0.007, growth: 1.4 };
         let mesh = mesh_implicit_multiregion_3d(regs, bbox, &params, 2, None)
             .expect("thin-wall shell mesh should succeed without pinchoff or inversions");
         assert!(!mesh.elems.is_empty());
@@ -2439,15 +2193,8 @@ mod tests {
             assert!(v.is_finite() && v > 1e-18, "invalid tet volume {v:e}");
         }
         // Verify the tiny floating droplet at x = 0.145 was pruned (or never emitted)
-        let max_x = mesh
-            .nodes
-            .iter()
-            .map(|p| p[0])
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            max_x < 0.13,
-            "expected tiny floating speck at x=0.145 to be pruned, got max_x={max_x}"
-        );
+        let max_x = mesh.nodes.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x < 0.13, "expected tiny floating speck at x=0.145 to be pruned, got max_x={max_x}");
 
         // Deterministic check of sanitize_implicit_tet_mesh: repairs an inverted tet, drops a
         // zero-volume sliver, and prunes a tiny disconnected floating tet (< 0.5% volume).

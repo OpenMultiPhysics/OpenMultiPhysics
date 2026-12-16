@@ -210,22 +210,35 @@ pub fn segment_triangles(verts: &[V3], tris: &[[u32; 3]], crease_deg: f64, min_f
     }
     let diag = norm(sub(hi, lo)).max(1e-300);
     let total_q = total.max(1e-300);
-    let cen = |wc: &[f64; 3], pc: &[f64; 3], a: f64, cnt: usize| -> V3 { if a > 0.0 { scale(*wc, 1.0 / a) } else { scale(*pc, 1.0 / cnt.max(1) as f64) } };
+    let cen = |wc: &[f64; 3], pc: &[f64; 3], a: f64, cnt: usize| -> V3 {
+        if a > 0.0 { scale(*wc, 1.0 / a) } else { scale(*pc, 1.0 / cnt.max(1) as f64) }
+    };
     let ckey = |c: V3| -> [i64; 3] { [0, 1, 2].map(|k| (((c[k] - lo[k]) / diag) * 1e5).round() as i64) };
     let akey = |a: f64| -> i64 { ((a / total_q) * 1e9).round() as i64 };
     // merge tiny regions, smallest first, into the neighbour with the longest shared boundary
     let thr = min_fraction.max(0.0) * total;
     let mut rp: Vec<usize> = (0..nreg).collect();
-    let tkey = |r: usize, r_area: &[f64], r_wc: &[[f64; 3]], r_pc: &[[f64; 3]], r_n: &[usize]| (r_area[r].to_bits(), ckey(cen(&r_wc[r], &r_pc[r], r_area[r], r_n[r])), r);
-    let mut tiny: BTreeSet<(u64, [i64; 3], usize)> = (0..nreg).filter(|r| r_area[*r] < thr).map(|r| tkey(r, &r_area, &r_wc, &r_pc, &r_n)).collect();
+    let tkey = |r: usize, r_area: &[f64], r_wc: &[[f64; 3]], r_pc: &[[f64; 3]], r_n: &[usize]| {
+        (r_area[r].to_bits(), ckey(cen(&r_wc[r], &r_pc[r], r_area[r], r_n[r])), r)
+    };
+    let mut tiny: BTreeSet<(u64, [i64; 3], usize)> =
+        (0..nreg).filter(|r| r_area[*r] < thr).map(|r| tkey(r, &r_area, &r_wc, &r_pc, &r_n)).collect();
     while let Some(first) = tiny.pop_first() {
         let a = first.2;
         let best = adj[a]
             .iter()
             .map(|(b, l)| (*b, *l))
             .max_by(|x, y| {
-                let kx = (((x.1 / diag) * 1e6).round() as i64, akey(r_area[x.0]), ckey(cen(&r_wc[x.0], &r_pc[x.0], r_area[x.0], r_n[x.0])));
-                let ky = (((y.1 / diag) * 1e6).round() as i64, akey(r_area[y.0]), ckey(cen(&r_wc[y.0], &r_pc[y.0], r_area[y.0], r_n[y.0])));
+                let kx = (
+                    ((x.1 / diag) * 1e6).round() as i64,
+                    akey(r_area[x.0]),
+                    ckey(cen(&r_wc[x.0], &r_pc[x.0], r_area[x.0], r_n[x.0])),
+                );
+                let ky = (
+                    ((y.1 / diag) * 1e6).round() as i64,
+                    akey(r_area[y.0]),
+                    ckey(cen(&r_wc[y.0], &r_pc[y.0], r_area[y.0], r_n[y.0])),
+                );
                 kx.cmp(&ky).then(y.0.cmp(&x.0))
             })
             .map(|(b, _)| b);
@@ -329,7 +342,8 @@ fn eigen3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 /// Solves the 4 × 4 system `a x = b` (Gaussian elimination with pivoting); None if singular.
 fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     for c in 0..4 {
-        let p = (c..4).max_by(|i, j| a[*i][c].abs().partial_cmp(&a[*j][c].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
+        let p =
+            (c..4).max_by(|i, j| a[*i][c].abs().partial_cmp(&a[*j][c].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
         if a[p][c].abs() < 1e-12 {
             return None;
         }
@@ -457,8 +471,16 @@ pub fn describe(verts: &[V3], tris: &[[u32; 3]], patch_of: &[u32], origin: &Patc
                     _ => format!("patch {k}"),
                 },
             };
-            let name = if kind == SurfKind::Other || idx.is_empty() { base } else { format!("{base} ({})", kind.name()) };
-            PatchInfo { id: k as u32, name, kind, area: a, centroid: if a > 0.0 { scale(wc, 1.0 / a) } else { [0.0; 3] }, tris: idx.len() }
+            let name =
+                if kind == SurfKind::Other || idx.is_empty() { base } else { format!("{base} ({})", kind.name()) };
+            PatchInfo {
+                id: k as u32,
+                name,
+                kind,
+                area: a,
+                centroid: if a > 0.0 { scale(wc, 1.0 / a) } else { [0.0; 3] },
+                tris: idx.len(),
+            }
         })
         .collect()
 }
@@ -508,7 +530,14 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn circle(n: usize, r: f64) -> Vec<[f64; 2]> {
-        (0..n).map(|i| [r * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos(), r * (2.0 * std::f64::consts::PI * i as f64 / n as f64).sin()]).collect()
+        (0..n)
+            .map(|i| {
+                [
+                    r * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos(),
+                    r * (2.0 * std::f64::consts::PI * i as f64 / n as f64).sin(),
+                ]
+            })
+            .collect()
     }
 
     /// ASCII STL text of one solid.
@@ -543,7 +572,9 @@ mod tests {
     /// Rounded rectangle 2a × 2b with corner radius `r`, `k` chords per corner.
     fn rounded_rect(a: f64, b: f64, r: f64, k: usize) -> Vec<[f64; 2]> {
         let mut p = vec![];
-        for (cx, cy, a0) in [(a - r, b - r, 0.0), (-(a - r), b - r, 90.0), (-(a - r), -(b - r), 180.0), (a - r, -(b - r), 270.0)] {
+        for (cx, cy, a0) in
+            [(a - r, b - r, 0.0), (-(a - r), b - r, 90.0), (-(a - r), -(b - r), 180.0), (a - r, -(b - r), 270.0)]
+        {
             for i in 0..=k {
                 let t = (a0 + 90.0 * i as f64 / k as f64).to_radians();
                 p.push([cx + r * t.cos(), cy + r * t.sin()]);
@@ -638,7 +669,8 @@ mod tests {
         for (i, p) in v.iter().enumerate() {
             v2[perm[i] as usize] = *p;
         }
-        let t2: Vec<[u32; 3]> = t.iter().rev().map(|tr| [perm[tr[0] as usize], perm[tr[1] as usize], perm[tr[2] as usize]]).collect();
+        let t2: Vec<[u32; 3]> =
+            t.iter().rev().map(|tr| [perm[tr[0] as usize], perm[tr[1] as usize], perm[tr[2] as usize]]).collect();
         let p2 = segment_triangles(&v2, &t2, 15.0, MIN_PATCH_AREA_FRACTION);
         let info2 = describe(&v2, &t2, &p2, &PatchOrigin::Segmented);
         assert_eq!(info.len(), info2.len());
@@ -673,7 +705,10 @@ mod tests {
         let (nlat, nlon) = (12usize, 24usize);
         for i in 1..nlat {
             for j in 0..nlon {
-                let (th, ph) = (std::f64::consts::PI * i as f64 / nlat as f64, 2.0 * std::f64::consts::PI * j as f64 / nlon as f64);
+                let (th, ph) = (
+                    std::f64::consts::PI * i as f64 / nlat as f64,
+                    2.0 * std::f64::consts::PI * j as f64 / nlon as f64,
+                );
                 sv.push([th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()]);
             }
         }

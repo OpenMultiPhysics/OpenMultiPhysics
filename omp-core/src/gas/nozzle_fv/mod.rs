@@ -32,7 +32,7 @@ use super::nozzle::{self, Chamber, Contour, G0};
 use super::thermo::Mech;
 use crate::cfd::viz::QField;
 use crate::run::{Curve, CurveDomain};
-use grid::{add, cross, dot, norm, scale, sub, Bc, Grid, V3};
+use grid::{Bc, Grid, V3, add, cross, dot, norm, scale, sub};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use solver::{Acc, Ambient, Inflow, Solver};
@@ -279,7 +279,15 @@ fn performance_cores() -> usize {
             let mut v: i32 = 0;
             let mut sz = std::mem::size_of::<i32>();
             // SAFETY: reads one i32 into a local of the size passed
-            let r = unsafe { libc::sysctlbyname(name.as_ptr(), &mut v as *mut i32 as *mut libc::c_void, &mut sz, std::ptr::null_mut(), 0) };
+            let r = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    &mut v as *mut i32 as *mut libc::c_void,
+                    &mut sz,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
             if r == 0 && v > 0 {
                 return v as usize;
             }
@@ -299,7 +307,12 @@ fn solver_pool(nc: usize) -> (usize, Option<Arc<rayon::ThreadPool>>) {
     } else if let Some(e) = env("RAYON_NUM_THREADS") {
         n = n.min(e);
     }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("nozzle-fv-{i}")).build().ok().map(Arc::new);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .thread_name(|i| format!("nozzle-fv-{i}"))
+        .build()
+        .ok()
+        .map(Arc::new);
     (n, pool)
 }
 
@@ -347,7 +360,16 @@ pub struct AmbientState {
 impl FvRt {
     /// Builds the grid and the initial flow. `chamber`: the initial state of the chamber volume and `pb` the
     /// initial back pressure (for the steady quasi-1D initialization).
-    pub fn new(comp: &str, wall: Contour, sp: &Spec, mech: Arc<Mech>, species: Vec<usize>, chamber: &Chamber, amb0: &AmbientState, log: &mut Vec<String>) -> Result<FvRt, String> {
+    pub fn new(
+        comp: &str,
+        wall: Contour,
+        sp: &Spec,
+        mech: Arc<Mech>,
+        species: Vec<usize>,
+        chamber: &Chamber,
+        amb0: &AmbientState,
+        log: &mut Vec<String>,
+    ) -> Result<FvRt, String> {
         let pb = amb0.p;
         let t_build = std::time::Instant::now();
         let (x_t, r_t) = wall.throat();
@@ -382,7 +404,8 @@ impl FvRt {
         let dump = dump::Dump::from_env();
         let is_fixed = std::env::var("OMP_NOZZLE_PREC").as_deref() == Ok("fixed");
         let steady_sol = if sp.init_steady {
-            match nozzle::solve(&mech, None, chamber, &wall, false, pb, &nozzle::Opts { n: 300, ..Default::default() }) {
+            match nozzle::solve(&mech, None, chamber, &wall, false, pb, &nozzle::Opts { n: 300, ..Default::default() })
+            {
                 Ok(st) => {
                     log.push(format!("{comp}: initial flow from the steady quasi-1D frozen solution of the chamber's initial state ({} Pa, {} K)", crate::model::fmt_num(chamber.p0), crate::model::fmt_num(chamber.t0)));
                     Some(st)
@@ -398,7 +421,8 @@ impl FvRt {
         let use_reduced = sp.chem == nozzle::CHEM_FROZEN && dump.is_none() && !is_fixed;
         let cfl = sp.cfl.clamp(0.05, 0.9);
         let (mut s, smap) = if use_reduced {
-            let y_noz = steady_sol.as_ref().and_then(|st| st.st.first().map(|c| c.y.clone())).unwrap_or_else(|| sp.y0.clone());
+            let y_noz =
+                steady_sol.as_ref().and_then(|st| st.st.first().map(|c| c.y.clone())).unwrap_or_else(|| sp.y0.clone());
             let (one_stream, y_a, y_b) = if g.ni_ext > 0 && !same_comp(&y_noz, &amb0.y, 1e-12) {
                 (false, y_noz, amb0.y.clone())
             } else {
@@ -439,10 +463,21 @@ impl FvRt {
             nozzle::CHEM_KIN => match kinetics::Kinetics::load(&mech) {
                 Ok(k) => {
                     log.push(format!("{comp}: finite-rate chemistry with {} reactions of {} (native kinetics, ROS2 per cell every {} flow step(s))", k.n_reactions(), mech.file, sp.n_chem.max(1)));
-                    ChemFv::Kin { k, h: vec![0.0; nc], every: sp.n_chem.max(1), count: 0, dt_acc: 0.0, checked: false, failed: 0 }
+                    ChemFv::Kin {
+                        k,
+                        h: vec![0.0; nc],
+                        every: sp.n_chem.max(1),
+                        count: 0,
+                        dt_acc: 0.0,
+                        checked: false,
+                        failed: 0,
+                    }
                 }
                 Err(e) => {
-                    notes.push(format!("warning: the kinetics of {} could not be read ({e}): shifting equilibrium instead", mech.file));
+                    notes.push(format!(
+                        "warning: the kinetics of {} could not be read ({e}): shifting equilibrium instead",
+                        mech.file
+                    ));
                     ChemFv::Equil { tab: None, builds: 0, frozen: 0 }
                 }
             },
@@ -640,7 +675,14 @@ impl FvRt {
             }
             if *one_stream {
                 let mix = self.s.two_stream.as_ref().expect("two_stream").mix_a;
-                let inf_s = Inflow { p0: inflow.p0, t0: inflow.t0, y: vec![1.0], mix, h0: mix.h(inflow.t0), rho0: inflow.p0 / (mix.r * inflow.t0) };
+                let inf_s = Inflow {
+                    p0: inflow.p0,
+                    t0: inflow.t0,
+                    y: vec![1.0],
+                    mix,
+                    h0: mix.h(inflow.t0),
+                    rho0: inflow.p0 / (mix.r * inflow.t0),
+                };
                 let amb_s = Ambient { y: vec![1.0], ..amb.clone() };
                 return (inf_s, amb_s);
             }
@@ -688,7 +730,8 @@ impl FvRt {
         }
         let mut subset_expand: Option<(Vec<usize>, Vec<usize>)> = None;
         if let SpeciesMap::Subset { keep } = &self.smap {
-            let missing = (0..full_ns).any(|k| (inflow.y[k] > 0.0 || (need_amb && amb.y[k] > 0.0)) && keep.binary_search(&k).is_err());
+            let missing = (0..full_ns)
+                .any(|k| (inflow.y[k] > 0.0 || (need_amb && amb.y[k] > 0.0)) && keep.binary_search(&k).is_err());
             if missing {
                 let mut new_keep = keep.clone();
                 for k in 0..full_ns {
@@ -726,7 +769,7 @@ impl FvRt {
 
     /// Header of the development dump ([`dump`]): sizes, settings, scheme constants and the thermodynamics.
     fn dump_header(&self, mech: &Mech) -> serde_json::Value {
-        use serde_json::{json, Map, Value};
+        use serde_json::{Map, Value, json};
         let s = &self.s;
         let g = &s.g;
         let mut m = Map::new();
@@ -753,7 +796,12 @@ impl FvRt {
         put("x_throat", json!(self.x_t));
         put("a_throat", json!(self.at));
         put("a_exit", json!(self.ae));
-        put("cap_policy", json!("per study step (steps.jsonl): v_cap = max(1.5 sqrt(2 (h0 - h(300 K))), 3000) of the inflow mixture, t_cap = clamp(2.5 T0, 6000, T_MAX)"));
+        put(
+            "cap_policy",
+            json!(
+                "per study step (steps.jsonl): v_cap = max(1.5 sqrt(2 (h0 - h(300 K))), 3000) of the inflow mixture, t_cap = clamp(2.5 T0, 6000, T_MAX)"
+            ),
+        );
         put("constants", solver::scheme_constants());
         put("double_flux", json!(s.double_flux));
         put("chem", json!(self.chem_name));
@@ -761,7 +809,12 @@ impl FvRt {
         put("thermo", dump::thermo_json(mech));
         put("bits", dump::bits_json());
         put("b_kind_codes", json!({"0": "Inlet", "1": "Wall", "2": "Outlet", "3": "Wedge", "4": "Base", "5": "Far"}));
-        put("u_layout", json!("per cell nv values: rho Y_k (ns), rho u, rho v, rho w, rho E; E = e(T, Y) + |u|^2/2 with the heats of formation; nozzle frame (x = flow axis)"));
+        put(
+            "u_layout",
+            json!(
+                "per cell nv values: rho Y_k (ns), rho u, rho v, rho w, rho E; E = e(T, Y) + |u|^2/2 with the heats of formation; nozzle frame (x = flow axis)"
+            ),
+        );
         let mut f = Map::new();
         for (k, v) in [
             ("vol.f64", "[nc]"),
@@ -814,7 +867,12 @@ impl FvRt {
         std::mem::take(&mut self.msgs)
     }
 
-    fn advance_logged(&mut self, rt: &mut super::net::Runtime, dt: f64, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    fn advance_logged(
+        &mut self,
+        rt: &mut super::net::Runtime,
+        dt: f64,
+        log: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
         let t0 = std::time::Instant::now();
         let mech = rt.mech.clone();
         let vc = &rt.vols[self.vol_in];
@@ -847,7 +905,8 @@ impl FvRt {
                 true
             }
         };
-        let amb = Ambient { p: vb.p, t: vb.t, y: vb.y.clone(), asym: self.asym, dir: [0.0, 1.0, 0.0], push, vel: self.v_amb };
+        let amb =
+            Ambient { p: vb.p, t: vb.t, y: vb.y.clone(), asym: self.asym, dir: [0.0, 1.0, 0.0], push, vel: self.v_amb };
         self.h_sens = inflow.h0 - inflow.mix.h(298.15);
         for n in self.notes.drain(..) {
             log(format!("{}: {n}", self.comp));
@@ -859,7 +918,8 @@ impl FvRt {
         self.s.v_cap = (1.5 * ve).max(3000.0);
         self.s.t_cap = (2.5 * inflow.t0).clamp(6000.0, solver::T_MAX);
         if self.dump.is_some() {
-            let header = if self.dump.as_ref().is_some_and(|d| !d.started()) { Some(self.dump_header(&mech)) } else { None };
+            let header =
+                if self.dump.as_ref().is_some_and(|d| !d.started()) { Some(self.dump_header(&mech)) } else { None };
             if let Some(d) = self.dump.as_mut() {
                 if let Some(h) = header {
                     d.start(&self.comp, self.dump_case, &self.s, h);
@@ -911,8 +971,16 @@ impl FvRt {
 
     /// Explicit flow sub-steps (with conservative power-of-2 LTS and chemistry) over a study step of length `dt`;
     /// log lines are collected in `log`. Runs inside the solver's thread pool.
-    #[allow(clippy::too_many_arguments)]
-    fn substeps(&mut self, mech: &Mech, inflow: &Inflow, amb: &Ambient, dt: f64, t_rt: f64, acc: &mut Acc, log: &mut Vec<String>) -> Result<(), String> {
+    fn substeps(
+        &mut self,
+        mech: &Mech,
+        inflow: &Inflow,
+        amb: &Ambient,
+        dt: f64,
+        t_rt: f64,
+        acc: &mut Acc,
+        log: &mut Vec<String>,
+    ) -> Result<(), String> {
         let mut tt = 0.0;
         let mut guard = 0usize;
         let l_cap = match &self.chem {
@@ -932,7 +1000,11 @@ impl FvRt {
             }
             .map_err(|e| format!("{}: t = {} s: {e}", self.comp, crate::model::fmt_num(t_abs)))?;
             if acc.retries > before && acc.retries <= 3 {
-                log.push(format!("{}: a flow sub-step at t = {} s was repeated at first order (non-physical state)", self.comp, crate::model::fmt_num(t_abs)));
+                log.push(format!(
+                    "{}: a flow sub-step at t = {} s was repeated at first order (non-physical state)",
+                    self.comp,
+                    crate::model::fmt_num(t_abs)
+                ));
             }
             tt += h;
             let mut run_kin = false;
@@ -940,7 +1012,10 @@ impl FvRt {
                 ChemFv::Equil { tab: Some(_), frozen, .. } => {
                     *frozen = eq_frozen;
                     if eq_bad > 0 {
-                        log.push(format!("warning: {}: equilibrium gave {eq_bad} non-physical cell state(s)", self.comp));
+                        log.push(format!(
+                            "warning: {}: equilibrium gave {eq_bad} non-physical cell state(s)",
+                            self.comp
+                        ));
                     }
                 }
                 ChemFv::Kin { .. } => run_kin = true,
@@ -989,7 +1064,9 @@ impl FvRt {
                     self.s.reset_eq_cache();
                 }
                 if *builds == 20 {
-                    log(format!("warning: {comp}: the chamber's element composition keeps changing: the equilibrium table is no longer rebuilt"));
+                    log(format!(
+                        "warning: {comp}: the chamber's element composition keeps changing: the equilibrium table is no longer rebuilt"
+                    ));
                 }
             }
         }
@@ -1048,7 +1125,10 @@ impl FvRt {
                 let nf = nfail.into_inner();
                 if nf > 0 && *failed < 5 {
                     *failed += 1;
-                    log(format!("warning: {}: the kinetics did not converge in {nf} cell(s); their composition was left unchanged", self.comp));
+                    log(format!(
+                        "warning: {}: the kinetics did not converge in {nf} cell(s); their composition was left unchanged",
+                        self.comp
+                    ));
                 }
                 let bad = s.set_composition(&y);
                 if bad > 0 {
@@ -1098,7 +1178,12 @@ impl FvRt {
     fn exit_faces(&self) -> Vec<(usize, V3)> {
         let g = &self.s.g;
         if g.station[g.ni].is_empty() {
-            g.b_kind.iter().enumerate().filter(|(_, k)| **k == Bc::Outlet).map(|(b, _)| (g.b_own[b] as usize, g.b_a[b])).collect()
+            g.b_kind
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| **k == Bc::Outlet)
+                .map(|(b, _)| (g.b_own[b] as usize, g.b_a[b]))
+                .collect()
         } else {
             g.station[g.ni].iter().map(|f| (g.f_own[*f as usize] as usize, g.f_a[*f as usize])).collect()
         }
@@ -1173,7 +1258,36 @@ impl FvRt {
         let mb = add(self.to_body(m_t), cross(self.pos, fb));
         let mass = s.mass() * w;
         let mut o = vec![
-            pc, pc * 1e-5, tc, mdot_t, mdot_e, thrust, isp, cstar, cf, m_th, m_e, p_e, t_e, u_e, pb, shock.0, shock.1, mdot_in, thrust_cv, mass, side, f[1], f[2], side_m, fb[0], fb[1], fb[2], mb[0], mb[1], mb[2],
+            pc,
+            pc * 1e-5,
+            tc,
+            mdot_t,
+            mdot_e,
+            thrust,
+            isp,
+            cstar,
+            cf,
+            m_th,
+            m_e,
+            p_e,
+            t_e,
+            u_e,
+            pb,
+            shock.0,
+            shock.1,
+            mdot_in,
+            thrust_cv,
+            mass,
+            side,
+            f[1],
+            f[2],
+            side_m,
+            fb[0],
+            fb[1],
+            fb[2],
+            mb[0],
+            mb[1],
+            mb[2],
         ];
         let mech = &rt.mech;
         for &k in &self.species {
@@ -1217,7 +1331,8 @@ impl FvRt {
         let s = &self.s;
         let nc = s.g.nc;
         let mut v: Vec<QField> = vec![];
-        let col = |f: &dyn Fn(usize) -> f64| -> QField { QField::new(&(0..nc).map(|c| f(c) as f32).collect::<Vec<f32>>()) };
+        let col =
+            |f: &dyn Fn(usize) -> f64| -> QField { QField::new(&(0..nc).map(|c| f(c) as f32).collect::<Vec<f32>>()) };
         v.push(col(&|c| s.p[c]));
         v.push(col(&|c| s.t[c]));
         v.push(col(&|c| s.rho[c]));
@@ -1232,16 +1347,34 @@ impl FvRt {
     }
 
     /// Final metrics, profile curves and the comparison with the steady quasi-1D analysis.
-    pub fn finish(&mut self, rt: &super::net::Runtime, metrics: &mut Vec<(String, String, f64, String)>, curves: &mut Vec<Curve>, log: &mut dyn FnMut(String)) {
+    pub fn finish(
+        &mut self,
+        rt: &super::net::Runtime,
+        metrics: &mut Vec<(String, String, f64, String)>,
+        curves: &mut Vec<Curve>,
+        log: &mut dyn FnMut(String),
+    ) {
         let name = self.comp.clone();
         let mech = rt.mech.clone();
         for (i, (n, u)) in NAMES.iter().enumerate() {
-            if matches!(*n, "thrust" | "specific impulse" | "characteristic velocity c*" | "thrust coefficient" | "chamber pressure" | "exit Mach number" | "side force" | "side moment (throat)" | "thrust (exit momentum)") {
+            if matches!(
+                *n,
+                "thrust"
+                    | "specific impulse"
+                    | "characteristic velocity c*"
+                    | "thrust coefficient"
+                    | "chamber pressure"
+                    | "exit Mach number"
+                    | "side force"
+                    | "side moment (throat)"
+                    | "thrust (exit momentum)"
+            ) {
                 metrics.push((name.clone(), format!("{n} (final, transient)"), self.out[i], u.to_string()));
             }
         }
         if let Some(d) = self.dump.as_mut() {
-            let extra = serde_json::json!({"t": rt.t, "wall_time": self.wall_time, "threads": self.threads, "rev": self.rev});
+            let extra =
+                serde_json::json!({"t": rt.t, "wall_time": self.wall_time, "threads": self.threads, "rev": self.rev});
             d.finish(&self.s, extra);
         }
         // mass conservation over the run
@@ -1275,16 +1408,32 @@ impl FvRt {
                 crate::model::fmt_num(self.s.e_sync * self.rev),
                 (self.s.e_sync * self.rev / ein.abs().max(1e-30)).abs()
             ));
-            metrics.push((name.clone(), "double-flux energy re-synchronization (relative to the inflow)".into(), (self.s.e_sync * self.rev / ein.abs().max(1e-30)).abs(), "-".into()));
+            metrics.push((
+                name.clone(),
+                "double-flux energy re-synchronization (relative to the inflow)".into(),
+                (self.s.e_sync * self.rev / ein.abs().max(1e-30)).abs(),
+                "-".into(),
+            ));
         }
         if self.s.capped > 0 {
-            log(format!("{name}: {} cell update(s) of near-vacuum cells were held at the speed cap {} m/s or the temperature cap {} K", self.s.capped, crate::model::fmt_num(self.s.v_cap.round()), crate::model::fmt_num(self.s.t_cap.round())));
+            log(format!(
+                "{name}: {} cell update(s) of near-vacuum cells were held at the speed cap {} m/s or the temperature cap {} K",
+                self.s.capped,
+                crate::model::fmt_num(self.s.v_cap.round()),
+                crate::model::fmt_num(self.s.t_cap.round())
+            ));
         }
         if self.s.floored > 0 {
-            log(format!("{name}: {} cell update(s) reached the temperature floor of {} K (expansion of cold gas towards a low back pressure); their internal energy was raised to it", self.s.floored, solver::T_FLOOR));
+            log(format!(
+                "{name}: {} cell update(s) reached the temperature floor of {} K (expansion of cold gas towards a low back pressure); their internal energy was raised to it",
+                self.s.floored,
+                solver::T_FLOOR
+            ));
         }
         match &self.chem {
-            ChemFv::Equil { frozen, .. } if *frozen > 0 => log(format!("{name}: {frozen} cell(s) outside the equilibrium table's element composition stayed frozen in the last step")),
+            ChemFv::Equil { frozen, .. } if *frozen > 0 => log(format!(
+                "{name}: {frozen} cell(s) outside the equilibrium table's element composition stayed frozen in the last step"
+            )),
             _ => {}
         }
         // final profiles along x
@@ -1292,12 +1441,44 @@ impl FvRt {
         let s = &self.s;
         let x0 = self.wall.x0();
         let xs: Vec<f64> = (1..g.ni).map(|i| g.xs[i] - x0).collect();
-        let curve = |comp: &str, nm: &str, unit: &str, x: &[f64], y: Vec<f64>, log_y: bool| Curve { comp: comp.into(), name: nm.into(), x_name: "x from nozzle inlet".into(), x_unit: "m".into(), unit: unit.into(), x: x.to_vec(), y, log_x: false, log_y, domain: CurveDomain::Nozzle };
+        let curve = |comp: &str, nm: &str, unit: &str, x: &[f64], y: Vec<f64>, log_y: bool| Curve {
+            comp: comp.into(),
+            name: nm.into(),
+            x_name: "x from nozzle inlet".into(),
+            x_unit: "m".into(),
+            unit: unit.into(),
+            x: x.to_vec(),
+            y,
+            log_x: false,
+            log_y,
+            domain: CurveDomain::Nozzle,
+        };
         let mach = |c: usize| norm(s.vel[c]) / s.c[c];
         let comp_fv = format!("{name} ({})", if g.wedge { "2D axisymmetric" } else { "3D" });
-        curves.push(curve(&comp_fv, "Mach number", "-", &xs, (1..g.ni).map(|i| self.station_mean(i, mach)).collect(), false));
-        curves.push(curve(&comp_fv, "pressure", "Pa", &xs, (1..g.ni).map(|i| self.station_mean(i, |c| s.p[c])).collect(), true));
-        curves.push(curve(&comp_fv, "temperature", "K", &xs, (1..g.ni).map(|i| self.station_mean(i, |c| s.t[c])).collect(), false));
+        curves.push(curve(
+            &comp_fv,
+            "Mach number",
+            "-",
+            &xs,
+            (1..g.ni).map(|i| self.station_mean(i, mach)).collect(),
+            false,
+        ));
+        curves.push(curve(
+            &comp_fv,
+            "pressure",
+            "Pa",
+            &xs,
+            (1..g.ni).map(|i| self.station_mean(i, |c| s.p[c])).collect(),
+            true,
+        ));
+        curves.push(curve(
+            &comp_fv,
+            "temperature",
+            "K",
+            &xs,
+            (1..g.ni).map(|i| self.station_mean(i, |c| s.t[c])).collect(),
+            false,
+        ));
         // along the axis through the external region too (the plume), along the wall of the nozzle
         let xa: Vec<f64> = (0..g.ni_tot()).map(|i| 0.5 * (g.xs[i] + g.xs[i + 1]) - x0).collect();
         let axis: Vec<usize> = (0..g.ni_tot()).map(|i| g.cell(i, 0, 0)).collect();
@@ -1313,7 +1494,9 @@ impl FvRt {
         let ch = Chamber { p0: vc.p, t0: vc.t, y0: vc.y.clone() };
         let pb = rt.vols[self.vol_out].p;
         if ch.p0 <= 2.0 * pb.max(1.0) {
-            log(format!("{name}: steady quasi-1D comparison skipped: the chamber pressure is too low for a choked nozzle"));
+            log(format!(
+                "{name}: steady quasi-1D comparison skipped: the chamber pressure is too low for a choked nozzle"
+            ));
             return;
         }
         let equil = !matches!(self.chem, ChemFv::Frozen);
@@ -1331,8 +1514,22 @@ impl FvRt {
         };
         let _ = self.kinetic;
         let lbl = format!("{name} (quasi-1D steady, {})", q.model.label());
-        curves.push(curve(&lbl, "Mach number", "-", &q.x.iter().map(|v| v - x0).collect::<Vec<_>>(), q.mach.clone(), false));
-        curves.push(curve(&lbl, "pressure", "Pa", &q.x.iter().map(|v| v - x0).collect::<Vec<_>>(), q.st.iter().map(|v| v.p).collect(), true));
+        curves.push(curve(
+            &lbl,
+            "Mach number",
+            "-",
+            &q.x.iter().map(|v| v - x0).collect::<Vec<_>>(),
+            q.mach.clone(),
+            false,
+        ));
+        curves.push(curve(
+            &lbl,
+            "pressure",
+            "Pa",
+            &q.x.iter().map(|v| v - x0).collect::<Vec<_>>(),
+            q.st.iter().map(|v| v.p).collect(),
+            true,
+        ));
         let (f, _) = self.loads(pb);
         let cf_fv = -f[0] / (ch.p0 * self.at);
         let i_cf = NAMES.iter().position(|(n, _)| *n == "thrust coefficient").unwrap();
@@ -1381,7 +1578,12 @@ impl FvRt {
 
 /// Field names of the frames.
 fn field_meta(mech: &Mech, species: &[usize]) -> Vec<crate::cfd::viz::ExtraMeta> {
-    let m = |n: &str, u: &str, g: &str, signed: bool| crate::cfd::viz::ExtraMeta { name: n.into(), unit: u.into(), group: g.into(), signed };
+    let m = |n: &str, u: &str, g: &str, signed: bool| crate::cfd::viz::ExtraMeta {
+        name: n.into(),
+        unit: u.into(),
+        group: g.into(),
+        signed,
+    };
     let mut v = vec![
         m("pressure", "Pa", "Flow", false),
         m("temperature", "K", "Flow", false),

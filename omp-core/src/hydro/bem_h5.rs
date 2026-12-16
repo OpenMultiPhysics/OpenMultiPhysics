@@ -32,9 +32,7 @@
 //! - Newman, J. N. (1977). *Marine Hydrodynamics*. MIT Press.
 
 use crate::hdf5::{AttrValue, DType, Hdf5Writer};
-use crate::hydro::bem::{
-    BemConfig, BemFreqPoint, BemResult, HydrostaticsResult, WettedMesh, solve_bem,
-};
+use crate::hydro::bem::{BemConfig, BemFreqPoint, BemResult, HydrostaticsResult, WettedMesh, solve_bem};
 use num_complex::Complex64;
 use std::f64::consts::PI;
 use std::fs::File;
@@ -169,11 +167,7 @@ pub fn invert_cummins_rirf(
         return Err("invert_cummins_rirf: times must contain at least 2 points".into());
     }
     if rirf.len() != times.len() {
-        return Err(format!(
-            "invert_cummins_rirf: rirf len {} != times len {}",
-            rirf.len(),
-            times.len()
-        ));
+        return Err(format!("invert_cummins_rirf: rirf len {} != times len {}", rirf.len(), times.len()));
     }
     for w in times.windows(2) {
         if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
@@ -216,19 +210,13 @@ pub fn extend_damping_high_freq_tail(
     validate_omega_grid(omegas, b_matrix.len())?;
     let w_last = *omegas.last().unwrap();
     if !(tail_end_omega.is_finite() && tail_end_omega > w_last) {
-        return Err(format!(
-            "tail_end_omega ({tail_end_omega}) must exceed omega_max ({w_last})"
-        ));
+        return Err(format!("tail_end_omega ({tail_end_omega}) must exceed omega_max ({w_last})"));
     }
     if n_tail_steps == 0 {
         return Ok((omegas.to_vec(), b_matrix.to_vec()));
     }
     let b_last = *b_matrix.last().unwrap();
-    let max_abs_last = b_last
-        .iter()
-        .flat_map(|row| row.iter())
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
+    let max_abs_last = b_last.iter().flat_map(|row| row.iter()).map(|v| v.abs()).fold(0.0_f64, f64::max);
     if max_abs_last <= 1e-18 || w_last <= 0.0 {
         return Ok((omegas.to_vec(), b_matrix.to_vec()));
     }
@@ -309,13 +297,7 @@ pub fn export_bem_to_bemio_h5(
     hydrostatics: &HydrostaticsResult,
     path: &Path,
 ) -> Result<BemioExportSummary, String> {
-    export_bem_to_bemio_h5_with_options(
-        mesh,
-        bem_result,
-        hydrostatics,
-        path,
-        &BemioExportOptions::default(),
-    )
+    export_bem_to_bemio_h5_with_options(mesh, bem_result, hydrostatics, path, &BemioExportOptions::default())
 }
 
 /// Exports 3D Panel BEM results to a HydroChrono / BEMIO `.h5` file with explicit export options.
@@ -383,13 +365,7 @@ pub fn export_bem_to_bemio_h5_with_options(
     let b_mats: Vec<[[f64; 6]; 6]> = finite_pts.iter().map(|p| p.damping).collect();
     let exc_vecs: Vec<[Complex64; 6]> = finite_pts
         .iter()
-        .map(|p| {
-            if opts.use_direct_excitation {
-                p.excitation_direct
-            } else {
-                p.excitation_haskind
-            }
-        })
+        .map(|p| if opts.use_direct_excitation { p.excitation_direct } else { p.excitation_haskind })
         .collect();
 
     // Uniform RIRF grid [0, dt, ..., t_end]
@@ -405,9 +381,8 @@ pub fn export_bem_to_bemio_h5_with_options(
 
     // Uniform symmetric excitation IRF grid [-t_end, ..., +t_end]
     let n_exc_half = (opts.exc_irf_t_end / opts.exc_irf_dt).floor() as usize;
-    let exc_t: Vec<f64> = (-(n_exc_half as isize)..=(n_exc_half as isize))
-        .map(|k| k as f64 * opts.exc_irf_dt)
-        .collect();
+    let exc_t: Vec<f64> =
+        (-(n_exc_half as isize)..=(n_exc_half as isize)).map(|k| k as f64 * opts.exc_irf_dt).collect();
     let exc_irf = compute_excitation_irf(&omegas, &exc_vecs, &exc_t)?;
 
     // Pack non-dimensional arrays in row-major order expected by H5FileInfo (h5_reader.cpp).
@@ -478,42 +453,57 @@ pub fn export_bem_to_bemio_h5_with_options(
         write_str_scalar(w, "/bem_data/code", "OMP-BEM")?;
 
         w.ensure_group("/simulation_parameters")?;
-        write_f64(w, "/simulation_parameters/rho", &[1, 1], &[rho], &[
-            ("description", AttrValue::Str("Water density".into())),
-            ("units", AttrValue::Str("kg/m^3".into())),
-        ])?;
-        write_f64(w, "/simulation_parameters/g", &[1, 1], &[g], &[
-            ("description", AttrValue::Str("Gravitational acceleration".into())),
-            ("units", AttrValue::Str("m/s^2".into())),
-        ])?;
+        write_f64(
+            w,
+            "/simulation_parameters/rho",
+            &[1, 1],
+            &[rho],
+            &[("description", AttrValue::Str("Water density".into())), ("units", AttrValue::Str("kg/m^3".into()))],
+        )?;
+        write_f64(
+            w,
+            "/simulation_parameters/g",
+            &[1, 1],
+            &[g],
+            &[
+                ("description", AttrValue::Str("Gravitational acceleration".into())),
+                ("units", AttrValue::Str("m/s^2".into())),
+            ],
+        )?;
         match opts.water_depth {
             Some(d) if d.is_finite() && d > 0.0 => {
-                write_f64(w, "/simulation_parameters/water_depth", &[1, 1], &[d], &[
-                    ("description", AttrValue::Str("Water depth".into())),
-                    ("units", AttrValue::Str("m".into())),
-                ])?;
+                write_f64(
+                    w,
+                    "/simulation_parameters/water_depth",
+                    &[1, 1],
+                    &[d],
+                    &[("description", AttrValue::Str("Water depth".into())), ("units", AttrValue::Str("m".into()))],
+                )?;
             }
             _ => {
                 write_str_scalar(w, "/simulation_parameters/water_depth", "infinite")?;
             }
         }
-        write_f64(w, "/simulation_parameters/w", &[n_freq as u64, 1], &omegas, &[
-            ("description", AttrValue::Str("Wave frequencies".into())),
-            ("units", AttrValue::Str("rad/s".into())),
-        ])?;
-        write_f64(w, "/simulation_parameters/T", &[n_freq as u64, 1], &periods, &[
-            ("description", AttrValue::Str("Wave periods".into())),
-            ("units", AttrValue::Str("s".into())),
-        ])?;
+        write_f64(
+            w,
+            "/simulation_parameters/w",
+            &[n_freq as u64, 1],
+            &omegas,
+            &[("description", AttrValue::Str("Wave frequencies".into())), ("units", AttrValue::Str("rad/s".into()))],
+        )?;
+        write_f64(
+            w,
+            "/simulation_parameters/T",
+            &[n_freq as u64, 1],
+            &periods,
+            &[("description", AttrValue::Str("Wave periods".into())), ("units", AttrValue::Str("s".into()))],
+        )?;
         write_f64(
             w,
             "/simulation_parameters/wave_dir",
             &[1, 1],
             &[opts.wave_heading_deg],
-            &[
-                ("description", AttrValue::Str("Wave direction".into())),
-                ("units", AttrValue::Str("deg".into())),
-            ],
+            &[("description", AttrValue::Str("Wave direction".into())), ("units", AttrValue::Str("deg".into()))],
         )?;
         write_f64(w, "/simulation_parameters/scaled", &[1, 1], &[0.0], &[])?;
 
@@ -526,24 +516,21 @@ pub fn export_bem_to_bemio_h5_with_options(
             &format!("{bp}/properties/disp_vol"),
             &[1, 1],
             &[hydrostatics.displaced_volume],
-            &[
-                ("description", AttrValue::Str("Displaced volume".into())),
-                ("units", AttrValue::Str("m^3".into())),
-            ],
+            &[("description", AttrValue::Str("Displaced volume".into())), ("units", AttrValue::Str("m^3".into()))],
         )?;
-        write_f64(w, &format!("{bp}/properties/cg"), &[3, 1], &cg, &[
-            ("description", AttrValue::Str("Center of gravity".into())),
-            ("units", AttrValue::Str("m".into())),
-        ])?;
+        write_f64(
+            w,
+            &format!("{bp}/properties/cg"),
+            &[3, 1],
+            &cg,
+            &[("description", AttrValue::Str("Center of gravity".into())), ("units", AttrValue::Str("m".into()))],
+        )?;
         write_f64(
             w,
             &format!("{bp}/properties/cb"),
             &[3, 1],
             &hydrostatics.center_of_buoyancy,
-            &[
-                ("description", AttrValue::Str("Center of buoyancy".into())),
-                ("units", AttrValue::Str("m".into())),
-            ],
+            &[("description", AttrValue::Str("Center of buoyancy".into())), ("units", AttrValue::Str("m".into()))],
         )?;
         write_f64(w, &format!("{bp}/properties/dof"), &[1, 1], &[6.0], &[])?;
         write_f64(w, &format!("{bp}/properties/dof_start"), &[1, 1], &[1.0], &[])?;
@@ -551,14 +538,22 @@ pub fn export_bem_to_bemio_h5_with_options(
 
         let hc = format!("{bp}/hydro_coeffs");
         w.ensure_group(&hc)?;
-        write_f64(w, &format!("{hc}/linear_restoring_stiffness"), &[6, 6], &c_hs_nd, &[
-            ("description", AttrValue::Str("Hydrostatic stiffness matrix".into())),
-        ])?;
+        write_f64(
+            w,
+            &format!("{hc}/linear_restoring_stiffness"),
+            &[6, 6],
+            &c_hs_nd,
+            &[("description", AttrValue::Str("Hydrostatic stiffness matrix".into()))],
+        )?;
 
         w.ensure_group(&format!("{hc}/added_mass"))?;
-        write_f64(w, &format!("{hc}/added_mass/inf_freq"), &[6, 6], &a_inf_nd, &[
-            ("description", AttrValue::Str("Infinite frequency added mass".into())),
-        ])?;
+        write_f64(
+            w,
+            &format!("{hc}/added_mass/inf_freq"),
+            &[6, 6],
+            &a_inf_nd,
+            &[("description", AttrValue::Str("Infinite frequency added mass".into()))],
+        )?;
         write_f64(
             w,
             &format!("{hc}/added_mass/all"),
@@ -595,19 +590,37 @@ pub fn export_bem_to_bemio_h5_with_options(
 
         w.ensure_group(&format!("{hc}/excitation/impulse_response_fun"))?;
         let exc_dims = [6u64, n_dir as u64, n_freq as u64];
-        write_f64(w, &format!("{hc}/excitation/mag"), &exc_dims, &exc_mag_nd, &[
-            ("description", AttrValue::Str("Magnitude of excitation force".into())),
-        ])?;
-        write_f64(w, &format!("{hc}/excitation/phase"), &exc_dims, &exc_phase, &[
-            ("description", AttrValue::Str("Phase angle of excitation force".into())),
-            ("units", AttrValue::Str("rad".into())),
-        ])?;
-        write_f64(w, &format!("{hc}/excitation/re"), &exc_dims, &exc_re_nd, &[
-            ("description", AttrValue::Str("Real component of excitation force".into())),
-        ])?;
-        write_f64(w, &format!("{hc}/excitation/im"), &exc_dims, &exc_im_nd, &[
-            ("description", AttrValue::Str("Imaginary component of excitation force".into())),
-        ])?;
+        write_f64(
+            w,
+            &format!("{hc}/excitation/mag"),
+            &exc_dims,
+            &exc_mag_nd,
+            &[("description", AttrValue::Str("Magnitude of excitation force".into()))],
+        )?;
+        write_f64(
+            w,
+            &format!("{hc}/excitation/phase"),
+            &exc_dims,
+            &exc_phase,
+            &[
+                ("description", AttrValue::Str("Phase angle of excitation force".into())),
+                ("units", AttrValue::Str("rad".into())),
+            ],
+        )?;
+        write_f64(
+            w,
+            &format!("{hc}/excitation/re"),
+            &exc_dims,
+            &exc_re_nd,
+            &[("description", AttrValue::Str("Real component of excitation force".into()))],
+        )?;
+        write_f64(
+            w,
+            &format!("{hc}/excitation/im"),
+            &exc_dims,
+            &exc_im_nd,
+            &[("description", AttrValue::Str("Imaginary component of excitation force".into()))],
+        )?;
         write_f64(
             w,
             &format!("{hc}/excitation/impulse_response_fun/t"),
@@ -629,14 +642,7 @@ pub fn export_bem_to_bemio_h5_with_options(
         Ok(())
     })?;
 
-    Ok(BemioExportSummary {
-        rho,
-        g,
-        cg,
-        n_freqs: n_freq,
-        n_rirf_times: n_rirf,
-        n_exc_times: n_exc_t,
-    })
+    Ok(BemioExportSummary { rho, g, cg, n_freqs: n_freq, n_rirf_times: n_rirf, n_exc_times: n_exc_t })
 }
 
 // ---------------------------------------------------------------------------
@@ -648,10 +654,7 @@ fn validate_omega_grid(omegas: &[f64], data_len: usize) -> Result<(), String> {
         return Err("omega grid must not be empty".into());
     }
     if data_len != omegas.len() {
-        return Err(format!(
-            "frequency array len ({data_len}) does not match omegas len ({})",
-            omegas.len()
-        ));
+        return Err(format!("frequency array len ({data_len}) does not match omegas len ({})", omegas.len()));
     }
     if omegas.iter().any(|w| !w.is_finite() || *w < 0.0) {
         return Err("omegas must be finite and non-negative".into());
@@ -718,10 +721,7 @@ fn sinc_and_linear_moment(z: f64) -> (f64, f64) {
     }
 }
 
-fn infer_env_and_cg(
-    hydro: &HydrostaticsResult,
-    opts: &BemioExportOptions,
-) -> Result<(f64, f64, [f64; 3]), String> {
+fn infer_env_and_cg(hydro: &HydrostaticsResult, opts: &BemioExportOptions) -> Result<(f64, f64, [f64; 3]), String> {
     let rho = opts.rho.unwrap_or_else(|| {
         if hydro.displaced_volume > 1e-12 && hydro.displaced_mass > 0.0 {
             hydro.displaced_mass / hydro.displaced_volume
@@ -805,8 +805,7 @@ where
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
     }
     let seq = TMP_H5_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("bemio.h5");
@@ -890,17 +889,8 @@ mod tests {
         let mesh = WettedMesh::hemisphere(r, 6, 12);
         let hydro = compute_hydrostatics(&mesh, cg, rho, g);
         let omegas: Vec<f64> = (1..=10).map(|k| k as f64 * 0.25).collect();
-        let bem_res = solve_bem(
-            &mesh,
-            &BemConfig {
-                rho,
-                g,
-                free_surface: true,
-                ref_point: cg,
-                omegas,
-                ..Default::default()
-            },
-        );
+        let bem_res =
+            solve_bem(&mesh, &BemConfig { rho, g, free_surface: true, ref_point: cg, omegas, ..Default::default() });
 
         let out_path = std::env::temp_dir().join(format!("omp_unit_hemi_bemio_{}.h5", std::process::id()));
         let sum = export_bem_to_bemio_h5(&mesh, &bem_res, &hydro, &out_path).unwrap();

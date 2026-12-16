@@ -28,13 +28,39 @@ pub const NC: usize = 10;
 /// Default coefficients of the mass flow (SI: °C → kg/s): a synthetic R-134a map of a 10 cm³ compressor at
 /// 3000 rpm and 11.1 K suction superheat, least-squares fitted to a displacement compressor model
 /// (η_v = 0.95·(1 − 0.04·(π^(1/1.1) − 1)), η_is = 0.65) over T_s −20…15 °C, T_d 30…65 °C (error < 0.1 % in flow).
-pub const DEFAULT_MDOT: [f64; NC] = [6.305808e-03, 2.318128e-04, -7.910862e-06, 3.488435e-06, -1.520514e-08, -1.154002e-07, 2.644151e-08, -8.053730e-10, -3.772888e-10, -4.248504e-10];
+pub const DEFAULT_MDOT: [f64; NC] = [
+    6.305808e-03,
+    2.318128e-04,
+    -7.910862e-06,
+    3.488435e-06,
+    -1.520514e-08,
+    -1.154002e-07,
+    2.644151e-08,
+    -8.053730e-10,
+    -3.772888e-10,
+    -4.248504e-10,
+];
 /// Default coefficients of the power (SI: °C → W) of the same compressor (error < 1 %).
-pub const DEFAULT_POWER: [f64; NC] = [-1.824120e+00, -8.305052e+00, 8.206258e+00, -2.562375e-01, 3.035041e-01, -2.601095e-02, -2.053272e-03, 3.340171e-03, -3.179596e-04, -1.441414e-04];
+pub const DEFAULT_POWER: [f64; NC] = [
+    -1.824120e+00,
+    -8.305052e+00,
+    8.206258e+00,
+    -2.562375e-01,
+    3.035041e-01,
+    -2.601095e-02,
+    -2.053272e-03,
+    3.340171e-03,
+    -3.179596e-04,
+    -1.441414e-04,
+];
 
 /// Parses ten coefficients from a text (separated by commas, semicolons, spaces or line breaks).
 pub fn parse_coeffs(text: &str) -> Result<[f64; NC], String> {
-    let v: Result<Vec<f64>, _> = text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f64>()).collect();
+    let v: Result<Vec<f64>, _> = text
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<f64>())
+        .collect();
     let v = v.map_err(|e| format!("not a number in the coefficient list ({e})"))?;
     if v.len() != NC {
         return Err(format!("{} coefficients given, an AHRI 540 polynomial has {NC}", v.len()));
@@ -46,7 +72,15 @@ pub fn parse_coeffs(text: &str) -> Result<[f64; NC], String> {
 
 /// Evaluates the ten-coefficient polynomial at (`ts`, `td`).
 pub fn poly(c: &[f64; NC], ts: f64, td: f64) -> f64 {
-    c[0] + c[1] * ts + c[2] * td + c[3] * ts * ts + c[4] * ts * td + c[5] * td * td + c[6] * ts * ts * ts + c[7] * td * ts * ts + c[8] * ts * td * td + c[9] * td * td * td
+    c[0] + c[1] * ts
+        + c[2] * td
+        + c[3] * ts * ts
+        + c[4] * ts * td
+        + c[5] * td * td
+        + c[6] * ts * ts * ts
+        + c[7] * td * ts * ts
+        + c[8] * ts * td * td
+        + c[9] * td * td * td
 }
 
 /// A compressor map.
@@ -73,7 +107,11 @@ impl Map {
     /// Mass flow [kg/s] and power [W] of the map at the saturated suction and discharge temperatures [K],
     /// at the rated speed and superheat (polynomial values below zero are cut to zero).
     pub fn rated(&self, ts: f64, td: f64) -> (f64, f64) {
-        let (s, d) = if self.imperial { ((ts - 273.15) * 1.8 + 32.0, (td - 273.15) * 1.8 + 32.0) } else { (ts - 273.15, td - 273.15) };
+        let (s, d) = if self.imperial {
+            ((ts - 273.15) * 1.8 + 32.0, (td - 273.15) * 1.8 + 32.0)
+        } else {
+            (ts - 273.15, td - 273.15)
+        };
         let m = poly(&self.mdot, s, d) * if self.imperial { 0.453_592_37 / 3600.0 } else { 1.0 };
         let p = poly(&self.power, s, d);
         (m.max(0.0) * self.scale, p.max(0.0) * self.scale)

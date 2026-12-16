@@ -94,7 +94,12 @@ impl Liquid {
     pub fn check(&self, t: f64) -> Result<(), String> {
         let lo = self.t_freeze().max(self.data.t_min);
         if !(t >= lo - 1e-9 && t <= self.data.t_max + 1e-9) {
-            return Err(format!("{} ({:.0} %): T = {t:.2} K outside {lo:.2}–{:.2} K (freezing point – upper limit)", self.data.name, 100.0 * self.x, self.data.t_max));
+            return Err(format!(
+                "{} ({:.0} %): T = {t:.2} K outside {lo:.2}–{:.2} K (freezing point – upper limit)",
+                self.data.name,
+                100.0 * self.x,
+                self.data.t_max
+            ));
         }
         Ok(())
     }
@@ -155,7 +160,15 @@ impl Liquid {
         let cp = self.cp(t);
         let k = self.conductivity(t);
         let mu = self.viscosity(t);
-        Ok(LiquidProps { rho, cp, k, mu, h: self.int_cp(t) + (p - P_REF) / rho, s: self.int_cp_over_t(t), pr: cp * mu / k })
+        Ok(LiquidProps {
+            rho,
+            cp,
+            k,
+            mu,
+            h: self.int_cp(t) + (p - P_REF) / rho,
+            s: self.int_cp_over_t(t),
+            pr: cp * mu / k,
+        })
     }
 
     /// Temperature [K] of specific enthalpy h [J/kg] at p [Pa] (Newton on h(T)).

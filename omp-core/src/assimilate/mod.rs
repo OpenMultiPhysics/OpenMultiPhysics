@@ -70,7 +70,13 @@ impl FnModel {
         observe: impl Fn(&[f64], &mut [f64]) + Send + Sync + 'static,
         q: Vec<f64>,
     ) -> FnModel {
-        FnModel { nx, ny, step: Box::new(step), observe: Box::new(observe), noise: Box::new(move |dt: f64| DMat::diag(&q.iter().map(|v| v * dt).collect::<Vec<f64>>())) }
+        FnModel {
+            nx,
+            ny,
+            step: Box::new(step),
+            observe: Box::new(observe),
+            noise: Box::new(move |dt: f64| DMat::diag(&q.iter().map(|v| v * dt).collect::<Vec<f64>>())),
+        }
     }
 }
 

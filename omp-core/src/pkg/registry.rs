@@ -6,8 +6,8 @@
 //! prefix>` (package `vendor/foo` is the repository `<prefix>/vendor/foo`, the version is the tag, `+` written `_`).
 
 use super::{PkgManifest, check_name, manifest_file};
-use crate::hash::sha256_hex;
 use crate::cloud::client::{HttpReply, agent, http_request};
+use crate::hash::sha256_hex;
 use semver::Version;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -51,7 +51,8 @@ fn copy_package_files(src: &Path, m: &PkgManifest, dest: &Path) -> Result<(), St
         }
         std::fs::copy(src.join(&f.path), &to).map_err(|e| format!("{}: {e}", src.join(&f.path).display()))?;
     }
-    std::fs::write(dest.join(manifest_file()), serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    std::fs::write(dest.join(manifest_file()), serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------- folder
@@ -79,7 +80,11 @@ impl DirRegistry {
             if an.starts_with('.') {
                 continue;
             }
-            let has_versions = |d: &Path| std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok()).any(|e| e.path().join(manifest_file()).is_file())).unwrap_or(false);
+            let has_versions = |d: &Path| {
+                std::fs::read_dir(d)
+                    .map(|r| r.filter_map(|e| e.ok()).any(|e| e.path().join(manifest_file()).is_file()))
+                    .unwrap_or(false)
+            };
             if has_versions(&a.path()) {
                 out.push(an.clone());
             } else if let Ok(r2) = std::fs::read_dir(a.path()) {
@@ -103,7 +108,11 @@ impl Registry for DirRegistry {
     fn versions(&self, name: &str) -> Result<Vec<Version>, String> {
         check_name(name)?;
         let Ok(rd) = std::fs::read_dir(self.pkg_dir(name)) else { return Ok(vec![]) };
-        let mut v: Vec<Version> = rd.filter_map(|e| e.ok()).filter(|e| e.path().join(manifest_file()).is_file()).filter_map(|e| Version::parse(&e.file_name().to_string_lossy()).ok()).collect();
+        let mut v: Vec<Version> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join(manifest_file()).is_file())
+            .filter_map(|e| Version::parse(&e.file_name().to_string_lossy()).ok())
+            .collect();
         v.sort();
         Ok(v)
     }
@@ -111,7 +120,8 @@ impl Registry for DirRegistry {
     fn manifest(&self, name: &str, v: &Version) -> Result<PkgManifest, String> {
         check_name(name)?;
         let p = self.ver_dir(name, v).join(manifest_file());
-        serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))
+        serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+            .map_err(|e| format!("{}: {e}", p.display()))
     }
 
     fn fetch(&self, name: &str, v: &Version, dest: &Path) -> Result<(), String> {
@@ -125,7 +135,10 @@ impl Registry for DirRegistry {
         let v = Version::parse(&m.version).map_err(|e| format!("version '{}': {e}", m.version))?;
         let dest = self.ver_dir(&m.name, &v);
         if dest.exists() {
-            return Err(format!("{} {} is already published here: versions are immutable, bump the version", m.name, m.version));
+            return Err(format!(
+                "{} {} is already published here: versions are immutable, bump the version",
+                m.name, m.version
+            ));
         }
         std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         let r = copy_package_files(src, m, &dest);
@@ -142,7 +155,11 @@ impl Registry for DirRegistry {
             let vs = self.versions(&n)?;
             let Some(last) = vs.last() else { continue };
             let m = self.manifest(&n, last)?;
-            if q.is_empty() || n.to_lowercase().contains(&q) || m.description.to_lowercase().contains(&q) || m.kind.to_lowercase().contains(&q) {
+            if q.is_empty()
+                || n.to_lowercase().contains(&q)
+                || m.description.to_lowercase().contains(&q)
+                || m.kind.to_lowercase().contains(&q)
+            {
                 out.push((n, last.clone(), m.description));
             }
         }
@@ -168,7 +185,11 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     c.args(args).env("GIT_TERMINAL_PROMPT", "0");
     let o = c.output().map_err(|e| format!("cannot run git: {e}"))?;
     if !o.status.success() {
-        return Err(format!("git {} failed: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&o.stderr).trim()));
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
@@ -209,7 +230,9 @@ impl GitRegistry {
 
     fn dir(&self) -> Result<DirRegistry, String> {
         self.sync()?;
-        Ok(DirRegistry { root: if self.sub.is_empty() { self.checkout.clone() } else { self.checkout.join(&self.sub) } })
+        Ok(DirRegistry {
+            root: if self.sub.is_empty() { self.checkout.clone() } else { self.checkout.join(&self.sub) },
+        })
     }
 }
 
@@ -233,7 +256,11 @@ impl Registry for GitRegistry {
     fn publish(&self, src: &Path, m: &PkgManifest) -> Result<(), String> {
         let d = self.dir()?;
         d.publish(src, m)?;
-        let rel = if self.sub.is_empty() { format!("{}/{}", m.name, m.version) } else { format!("{}/{}/{}", self.sub, m.name, m.version) };
+        let rel = if self.sub.is_empty() {
+            format!("{}/{}", m.name, m.version)
+        } else {
+            format!("{}/{}/{}", self.sub, m.name, m.version)
+        };
         git(Some(&self.checkout), &["add", "--", &rel])?;
         git(Some(&self.checkout), &["commit", "--quiet", "-m", &format!("publish {} {}", m.name, m.version)])?;
         git(Some(&self.checkout), &["push", "--quiet"])?;
@@ -306,7 +333,12 @@ impl OciRegistry {
         }
         let local = host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[::1]");
         let http = local || std::env::var("OMP_PKG_OCI_INSECURE").is_ok_and(|v| v == "1");
-        Ok(OciRegistry { base: format!("{}://{host}", if http { "http" } else { "https" }), prefix: prefix.to_string(), agent: agent(Duration::from_secs(120)), token: Mutex::new(std::env::var("OMP_PKG_OCI_TOKEN").ok().filter(|s| !s.is_empty())) })
+        Ok(OciRegistry {
+            base: format!("{}://{host}", if http { "http" } else { "https" }),
+            prefix: prefix.to_string(),
+            agent: agent(Duration::from_secs(120)),
+            token: Mutex::new(std::env::var("OMP_PKG_OCI_TOKEN").ok().filter(|s| !s.is_empty())),
+        })
     }
 
     fn repo(&self, name: &str) -> String {
@@ -320,7 +352,15 @@ impl OciRegistry {
     }
 
     /// A request with the registry's authentication; a 401 with a Bearer challenge fetches a token and retries once.
-    fn req(&self, method: &str, url: &str, extra: &[(String, String)], body: Option<&[u8]>, max: u64, scope: &str) -> Result<HttpReply, String> {
+    fn req(
+        &self,
+        method: &str,
+        url: &str,
+        extra: &[(String, String)],
+        body: Option<&[u8]>,
+        max: u64,
+        scope: &str,
+    ) -> Result<HttpReply, String> {
         let mut attempt = 0;
         loop {
             let mut h: Vec<(String, String)> = extra.to_vec();
@@ -336,25 +376,40 @@ impl OciRegistry {
             attempt += 1;
             let Some(ch) = r.header("www-authenticate") else { return Ok(r) };
             let Some(rest) = ch.strip_prefix("Bearer ").or_else(|| ch.strip_prefix("bearer ")) else { return Ok(r) };
-            let field = |k: &str| split_params(rest).iter().find_map(|p| p.trim().strip_prefix(&format!("{k}=\"")).map(|v| v.trim_end_matches('"').to_string()));
+            let field = |k: &str| {
+                split_params(rest).iter().find_map(|p| {
+                    p.trim().strip_prefix(&format!("{k}=\"")).map(|v| v.trim_end_matches('"').to_string())
+                })
+            };
             let Some(realm) = field("realm") else { return Ok(r) };
             let mut turl = format!("{realm}?scope={}", field("scope").unwrap_or_else(|| scope.to_string()));
             if let Some(s) = field("service") {
                 turl.push_str(&format!("&service={s}"));
             }
-            let th: Vec<(String, String)> = self.basic().map(|b| vec![("Authorization".to_string(), b)]).unwrap_or_default();
+            let th: Vec<(String, String)> =
+                self.basic().map(|b| vec![("Authorization".to_string(), b)]).unwrap_or_default();
             let tr = http_request(&self.agent, "GET", &turl, &th, None, 1 << 20)?;
             if tr.status != 200 {
                 return Ok(r);
             }
             let v: serde_json::Value = serde_json::from_slice(&tr.body).map_err(|e| e.to_string())?;
-            let t = v["token"].as_str().or_else(|| v["access_token"].as_str()).ok_or("the registry's token reply has no token")?;
+            let t = v["token"]
+                .as_str()
+                .or_else(|| v["access_token"].as_str())
+                .ok_or("the registry's token reply has no token")?;
             *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.to_string());
         }
     }
 
     fn blob(&self, repo: &str, digest: &str) -> Result<Vec<u8>, String> {
-        let r = self.req("GET", &format!("{}/v2/{repo}/blobs/{digest}", self.base), &[], None, 2 << 30, &format!("repository:{repo}:pull"))?;
+        let r = self.req(
+            "GET",
+            &format!("{}/v2/{repo}/blobs/{digest}", self.base),
+            &[],
+            None,
+            2 << 30,
+            &format!("repository:{repo}:pull"),
+        )?;
         if r.status != 200 {
             return Err(format!("blob {digest}: HTTP {}", r.status));
         }
@@ -378,7 +433,14 @@ impl OciRegistry {
         let loc = start.header("location").ok_or("the registry sent no upload location")?;
         let loc = if loc.starts_with("http") { loc.to_string() } else { format!("{}{loc}", self.base) };
         let url = format!("{loc}{}digest={digest}", if loc.contains('?') { "&" } else { "?" });
-        let put = self.req("PUT", &url, &[("Content-Type".into(), "application/octet-stream".into())], Some(data), 1 << 20, &scope)?;
+        let put = self.req(
+            "PUT",
+            &url,
+            &[("Content-Type".into(), "application/octet-stream".into())],
+            Some(data),
+            1 << 20,
+            &scope,
+        )?;
         if put.status != 201 && put.status != 200 {
             return Err(format!("blob upload failed: HTTP {} {}", put.status, put.error_text()));
         }
@@ -387,7 +449,14 @@ impl OciRegistry {
 
     fn manifest_doc(&self, name: &str, v: &Version) -> Result<serde_json::Value, String> {
         let repo = self.repo(name);
-        let r = self.req("GET", &format!("{}/v2/{repo}/manifests/{}", self.base, tag_of(v)), &[("Accept".into(), OCI_MANIFEST.into())], None, 8 << 20, &format!("repository:{repo}:pull"))?;
+        let r = self.req(
+            "GET",
+            &format!("{}/v2/{repo}/manifests/{}", self.base, tag_of(v)),
+            &[("Accept".into(), OCI_MANIFEST.into())],
+            None,
+            8 << 20,
+            &format!("repository:{repo}:pull"),
+        )?;
         if r.status != 200 {
             return Err(format!("{name} {v}: HTTP {} {}", r.status, r.error_text()));
         }
@@ -403,7 +472,14 @@ impl Registry for OciRegistry {
     fn versions(&self, name: &str) -> Result<Vec<Version>, String> {
         check_name(name)?;
         let repo = self.repo(name);
-        let r = self.req("GET", &format!("{}/v2/{repo}/tags/list", self.base), &[], None, 8 << 20, &format!("repository:{repo}:pull"))?;
+        let r = self.req(
+            "GET",
+            &format!("{}/v2/{repo}/tags/list", self.base),
+            &[],
+            None,
+            8 << 20,
+            &format!("repository:{repo}:pull"),
+        )?;
         if r.status == 404 {
             return Ok(vec![]);
         }
@@ -411,7 +487,12 @@ impl Registry for OciRegistry {
             return Err(format!("{name}: HTTP {} {}", r.status, r.error_text()));
         }
         let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
-        let mut out: Vec<Version> = v["tags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).filter_map(|t| Version::parse(&t.replace('_', "+")).ok()).collect()).unwrap_or_default();
+        let mut out: Vec<Version> = v["tags"]
+            .as_array()
+            .map(|a| {
+                a.iter().filter_map(|t| t.as_str()).filter_map(|t| Version::parse(&t.replace('_', "+")).ok()).collect()
+            })
+            .unwrap_or_default();
         out.sort();
         Ok(out)
     }
@@ -440,14 +521,18 @@ impl Registry for OciRegistry {
             }
             std::fs::write(&to, data).map_err(|e| format!("{}: {e}", to.display()))?;
         }
-        std::fs::write(dest.join(manifest_file()), serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        std::fs::write(dest.join(manifest_file()), serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
     }
 
     fn publish(&self, src: &Path, m: &PkgManifest) -> Result<(), String> {
         check_name(&m.name)?;
         let v = Version::parse(&m.version).map_err(|e| format!("version '{}': {e}", m.version))?;
         if self.versions(&m.name)?.contains(&v) {
-            return Err(format!("{} {} is already published: versions are immutable, bump the version", m.name, m.version));
+            return Err(format!(
+                "{} {} is already published: versions are immutable, bump the version",
+                m.name, m.version
+            ));
         }
         let repo = self.repo(&m.name);
         let mut layers = vec![];
@@ -465,7 +550,14 @@ impl Registry for OciRegistry {
             "annotations": {"org.opencontainers.image.title": m.name, "org.opencontainers.image.version": m.version, "org.opencontainers.image.description": m.description},
         });
         let body = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-        let r = self.req("PUT", &format!("{}/v2/{repo}/manifests/{}", self.base, tag_of(&v)), &[("Content-Type".into(), OCI_MANIFEST.into())], Some(&body), 1 << 20, &format!("repository:{repo}:pull,push"))?;
+        let r = self.req(
+            "PUT",
+            &format!("{}/v2/{repo}/manifests/{}", self.base, tag_of(&v)),
+            &[("Content-Type".into(), OCI_MANIFEST.into())],
+            Some(&body),
+            1 << 20,
+            &format!("repository:{repo}:pull,push"),
+        )?;
         if r.status != 201 && r.status != 200 {
             return Err(format!("publishing the manifest failed: HTTP {} {}", r.status, r.error_text()));
         }
@@ -473,9 +565,13 @@ impl Registry for OciRegistry {
     }
 
     fn search(&self, query: &str) -> Result<Vec<(String, Version, String)>, String> {
-        let r = self.req("GET", &format!("{}/v2/_catalog?n=1000", self.base), &[], None, 8 << 20, "registry:catalog:*")?;
+        let r =
+            self.req("GET", &format!("{}/v2/_catalog?n=1000", self.base), &[], None, 8 << 20, "registry:catalog:*")?;
         if r.status != 200 {
-            return Err(format!("this OCI registry does not list its repositories (HTTP {}): install by exact name", r.status));
+            return Err(format!(
+                "this OCI registry does not list its repositories (HTTP {}): install by exact name",
+                r.status
+            ));
         }
         let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
         let q = query.to_lowercase();

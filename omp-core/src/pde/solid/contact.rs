@@ -162,8 +162,18 @@ impl Mortar2d {
             let jac = dx[0].hypot(dx[1]);
             full[i] += jac * thickness;
             full[i + 1] += jac * thickness;
-            let xs = |xi: f64| [0.5 * (1.0 - xi) * xa[0] + 0.5 * (1.0 + xi) * xb[0], 0.5 * (1.0 - xi) * xa[1] + 0.5 * (1.0 + xi) * xb[1]];
-            let nv = |xi: f64| [0.5 * (1.0 - xi) * na[0] + 0.5 * (1.0 + xi) * nb[0], 0.5 * (1.0 - xi) * na[1] + 0.5 * (1.0 + xi) * nb[1]];
+            let xs = |xi: f64| {
+                [
+                    0.5 * (1.0 - xi) * xa[0] + 0.5 * (1.0 + xi) * xb[0],
+                    0.5 * (1.0 - xi) * xa[1] + 0.5 * (1.0 + xi) * xb[1],
+                ]
+            };
+            let nv = |xi: f64| {
+                [
+                    0.5 * (1.0 - xi) * na[0] + 0.5 * (1.0 + xi) * nb[0],
+                    0.5 * (1.0 - xi) * na[1] + 0.5 * (1.0 + xi) * nb[1],
+                ]
+            };
             let dn = [0.5 * (nb[0] - na[0]), 0.5 * (nb[1] - na[1])];
             // slave parameter of a master node projected along the interpolated slave normal
             let proj_master = |xm: [f64; 2]| -> Option<f64> {
@@ -261,7 +271,19 @@ impl Mortar2d {
                 g
             })
             .collect();
-        Ok(Mortar2d { slave: slave.to_vec(), master: master.to_vec(), normal, tangent, gps, d, m, area, g0, covered, basis })
+        Ok(Mortar2d {
+            slave: slave.to_vec(),
+            master: master.to_vec(),
+            normal,
+            tangent,
+            gps,
+            d,
+            m,
+            area,
+            g0,
+            covered,
+            basis,
+        })
     }
 
     fn row(&self, j: usize, dir: [f64; 2]) -> Vec<(usize, f64)> {
@@ -302,7 +324,13 @@ impl Mortar2d {
     /// `slip_rate(x)`: magnitude of the relative sliding velocity (m/s) at the interface point x.
     /// Returns the loads and the total generated power Q = ∫ q_f dγ · t (W): Σ loads = Q exactly, and
     /// Q = μ v N for uniform sliding at speed v under the normal force N.
-    pub fn frictional_heat(&self, traction: &[f64], slip_rate: &dyn Fn([f64; 2]) -> f64, f_slave: f64, n_nodes: usize) -> (Vec<f64>, f64) {
+    pub fn frictional_heat(
+        &self,
+        traction: &[f64],
+        slip_rate: &dyn Fn([f64; 2]) -> f64,
+        f_slave: f64,
+        n_nodes: usize,
+    ) -> (Vec<f64>, f64) {
         let mut q = vec![0.0f64; n_nodes];
         let mut total = 0.0f64;
         let fs = f_slave.clamp(0.0, 1.0);
@@ -349,7 +377,12 @@ impl Mortar2d {
 
     /// Total flux across the interface from slave to master ∫ h (φ_s − φ_m) dγ (W or A), and the
     /// dissipated power ∫ h (φ_s − φ_m)² dγ (W; Joule heating of an electrical contact).
-    pub fn interface_flux(&self, h: &dyn Fn(f64, [f64; 2]) -> f64, pressure: Option<&[f64]>, phi: &[f64]) -> (f64, f64) {
+    pub fn interface_flux(
+        &self,
+        h: &dyn Fn(f64, [f64; 2]) -> f64,
+        pressure: Option<&[f64]>,
+        phi: &[f64],
+    ) -> (f64, f64) {
         let (mut q, mut pw) = (0.0f64, 0.0f64);
         for g in &self.gps {
             let p = pressure.map(|l| self.gp_pressure(g, l)).unwrap_or(0.0);
@@ -436,7 +469,6 @@ impl ContactState {
 /// Solves K u = f + Gᵀ λ_n + Tᵀ λ_τ with the contact conditions on `mortar` and prescribed DOFs
 /// `fixed`, by the primal-dual active set method. `prev`: converged state of the previous load step
 /// (friction is incremental: slip is measured from `prev.u`; sets start from `prev`).
-#[allow(clippy::too_many_arguments)]
 pub fn solve_contact(
     ndof: usize,
     k: &[(u32, u32, f64)],
@@ -494,7 +526,9 @@ pub fn solve_contact(
             sign = p.lambda_t.iter().map(|l| if *l < 0.0 { -1.0 } else { 1.0 }).collect();
         }
         None => {
-            active = (0..ns).map(|j| mortar.covered[j] && (mortar.g0[j] + row_dot(&grow[j], &ud)) <= 1e-12 * mortar.area[j]).collect();
+            active = (0..ns)
+                .map(|j| mortar.covered[j] && (mortar.g0[j] + row_dot(&grow[j], &ud)) <= 1e-12 * mortar.area[j])
+                .collect();
             stick = vec![has_fric; ns];
             sign = vec![1.0; ns];
         }

@@ -57,7 +57,16 @@ use crate::pde::direct::DirectSolver;
 // ------------------------------------------------------------------------------------------------
 
 /// Scalar of the generic residual: `f64` or a forward-mode [`Dual`].
-pub trait Real: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> + AddAssign + SubAssign {
+pub trait Real:
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+    + AddAssign
+    + SubAssign
+{
     fn c(v: f64) -> Self;
     fn re(self) -> f64;
     fn sqrt_(self) -> Self;
@@ -303,8 +312,16 @@ struct Geo<T> {
 
 impl AdjointProblem {
     /// Sets up the problem on a 2D mesh; the state starts at rest with p = 0.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(mesh: Mesh, rho: f64, mu: f64, nut: Option<Vec<f64>>, u_ref: f64, convection: Convection, bc: Vec<AdjBc>, objective: Objective) -> Result<Self, String> {
+    pub fn new(
+        mesh: Mesh,
+        rho: f64,
+        mu: f64,
+        nut: Option<Vec<f64>>,
+        u_ref: f64,
+        convection: Convection,
+        bc: Vec<AdjBc>,
+        objective: Objective,
+    ) -> Result<Self, String> {
         if mesh.dim != 2 {
             return Err("adjoint: 2D meshes only".into());
         }
@@ -669,7 +686,9 @@ impl AdjointProblem {
             let o = m.owner[f];
             flux[f] = match self.bk[i] {
                 Bk::Sym => zero,
-                Bk::Outlet(_) => dot2([u[o], v[o]], g.s[f]) - g.dr[o] * g.dc[f] * ((pb[i] - p[o]) - dot2(gp[o], g.d[f])),
+                Bk::Outlet(_) => {
+                    dot2([u[o], v[o]], g.s[f]) - g.dr[o] * g.dc[f] * ((pb[i] - p[o]) - dot2(gp[o], g.d[f]))
+                }
                 _ => dot2([ub[i], vb[i]], g.s[f]),
             };
         }
@@ -739,8 +758,10 @@ impl AdjointProblem {
                         let i = f - ni;
                         let o = m.owner[f];
                         let fv = [
-                            pb[i] * g.s[f][0] - g.nuf[f] * (g.dc[f] * (ub[i] - u[o]) + dot2(gu[o], g.t[f])) + cv * flux[f] * ub[i],
-                            pb[i] * g.s[f][1] - g.nuf[f] * (g.dc[f] * (vb[i] - v[o]) + dot2(gv[o], g.t[f])) + cv * flux[f] * vb[i],
+                            pb[i] * g.s[f][0] - g.nuf[f] * (g.dc[f] * (ub[i] - u[o]) + dot2(gu[o], g.t[f]))
+                                + cv * flux[f] * ub[i],
+                            pb[i] * g.s[f][1] - g.nuf[f] * (g.dc[f] * (vb[i] - v[o]) + dot2(gv[o], g.t[f]))
+                                + cv * flux[f] * vb[i],
                         ];
                         s += dot2(fv, e);
                     }
@@ -981,7 +1002,9 @@ impl AdjointProblem {
                     if nn == usize::MAX {
                         continue;
                     }
-                    let s = lambda[3 * c] * r[3 * c].d + lambda[3 * c + 1] * r[3 * c + 1].d + lambda[3 * c + 2] * r[3 * c + 2].d;
+                    let s = lambda[3 * c] * r[3 * c].d
+                        + lambda[3 * c + 1] * r[3 * c + 1].d
+                        + lambda[3 * c + 2] * r[3 * c + 2].d;
                     dj_dx[nn][k] += s;
                 }
             }
@@ -1009,7 +1032,8 @@ impl AdjointProblem {
     /// Directional derivative dJ/dx · ẋ of a converged state for node velocities `xdot` [m per unit
     /// design change], from one dual evaluation: ∂J/∂x ẋ + λᵀ (∂R/∂x ẋ).
     pub fn directional(&self, sens: &Sensitivity, xdot: &[V3]) -> f64 {
-        let pd: Vec<[Dual; 2]> = self.points.iter().zip(xdot).map(|(p, d)| [Dual::new(p[0], d[0]), Dual::new(p[1], d[1])]).collect();
+        let pd: Vec<[Dual; 2]> =
+            self.points.iter().zip(xdot).map(|(p, d)| [Dual::new(p[0], d[0]), Dual::new(p[1], d[1])]).collect();
         let (r, j) = self.eval(&pd, &self.state_dual(), 1.0, true);
         j.d + r.iter().zip(&sens.adjoint).map(|(a, l)| a.d * l).sum::<f64>()
     }

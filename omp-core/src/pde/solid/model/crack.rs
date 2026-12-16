@@ -1,16 +1,15 @@
 //! `solid_crack_2d`: linear-elastic fracture mechanics of a cracked plate in tension: stress intensity
 //! factors from the domain J integral and the interaction integral on a quarter-point spider mesh.
 
-use super::{Checks, FieldMesh, Out, PLANES, count, iso, iso_alpha, map_temp, plane, plane_fields_thermal, pos};
-use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, ParamDef, choice, int, num};
+use super::params::{CRACK_CONFIGS, SolidCrack2dParams};
+use super::{Checks, FieldMesh, Out, check_pos, clamp_count, iso, iso_alpha, map_temp, plane_fields_thermal, plane_of};
+use crate::comp_def::{Cat, CompDef, Dim};
+use crate::params::P;
 use crate::pde::solid::fracture::{CrackTip, domain_integrals, k_from_j, tada_center_crack, tada_edge_crack};
 use crate::pde::solid::mat::PlaneKind;
 use crate::pde::solid::mesh2d::{ElemKind, graded, spider_mesh};
 use crate::pde::solid::solid2d::{Solid2d, fix_nodes, solve_dirichlet};
 use std::f64::consts::PI;
-
-const CONFIGS: &[&str] = &["Centre crack (tension)", "Edge crack (tension)"];
 
 pub(super) const NOTES: &str = "Stress intensity factors of a through crack in a plate under remote tension σ (plane stress or strain).\n\n\
 • Centre crack: plate 2b × 2h with a central crack 2a; quarter model x, y ≥ 0. Edge crack: plate b × 2h with an edge crack a; half \
@@ -25,23 +24,6 @@ solution). K from J: K = √(E′ J), E′ = E (plane stress) or E / (1 − ν²
 0.5 % for λ ≤ 0.6). Both hold for h/b ≥ 1 (centre: h/b ≥ 3 for 0.1 %).";
 
 pub(super) fn def() -> CompDef {
-    let (g_geo, g_mat, g_mesh) = ("Geometry and load", "Material", "Mesh and J domains");
-    let params: Vec<ParamDef> = vec![
-        choice("config", "Specimen", g_geo, CONFIGS, "Centre crack (tension)"),
-        num("b", "Width b (centre crack: half-width)", g_geo, "m", 1.0),
-        num("h", "Half-height h", g_geo, "m", 3.0),
-        num("a", "Crack length a (centre crack: half-length)", g_geo, "m", 0.5),
-        num("sigma", "Remote tension σ", g_geo, "Pa", 100.0e6),
-        num("e", "Young's modulus E", g_mat, "Pa", 200.0e9),
-        num("nu", "Poisson's ratio ν", g_mat, "-", 0.3),
-        num("alpha", "Thermal expansion α", g_mat, "1/K", 12.0e-6),
-        num("t_ref", "Reference temperature T_ref", g_mat, "K", 293.15),
-        choice("plane", "Plane state", g_mat, PLANES, "Plane strain"),
-        num("thickness", "Thickness", g_mat, "m", 1.0),
-        int("n_rings", "Rings around the tip", g_mesh, 22).help("Radial element rings of the spider mesh (graded towards the tip)."),
-        int("n_rays", "Rays per boundary side", g_mesh, 14).help("Element rays from the tip to each side of the outer boundary (the side opposite the tip gets 4/7 of them)."),
-        num("r_domain", "Largest J-domain radius / a", g_mesh, "-", 0.6).help("Three domains are evaluated: [0.04, 0.2], [0.1, 0.4] and [0.2, 0.6] of this × a / 0.6."),
-    ];
     CompDef {
         kind: super::CRACK,
         name: "Crack 2D (LEFM: J integral, K_I, K_II)",
@@ -54,28 +36,31 @@ pub(super) fn def() -> CompDef {
                       domain J integral and the interaction integral on a quarter-point spider mesh. Checks against the Tada handbook. \
                       Wire 'part' to the cracked FE part (with supports/loads) and 'thermal' to thermal BCs on the model map (also runs standalone).",
         interfaces: super::part_interfaces(),
-        params,
+        params: SolidCrack2dParams::param_defs(),
     }
 }
 
 pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(), String> {
-    let (b, h, a, sigma) = (pos(p, "b")?, pos(p, "h")?, pos(p, "a")?, p.num("sigma")?);
+    let cp = SolidCrack2dParams::try_read(p)?;
+    let name = &p.comp.name;
+    let (b, h, a, sigma) =
+        (check_pos(name, "b", cp.b)?, check_pos(name, "h", cp.h)?, check_pos(name, "a", cp.a)?, cp.sigma);
     if a >= b {
-        return Err(format!("{}: the crack must be shorter than the width", p.comp.name));
+        return Err(format!("{name}: the crack must be shorter than the width"));
     }
-    let (d, e, nu) = iso(p, "e", "nu")?;
-    let alpha = iso_alpha(p, "alpha")?;
-    let t_ref = pos(p, "t_ref")?;
+    let pk = plane_of(&cp.plane);
+    let (d, e, nu) = iso(p, "e", "nu", cp.e, cp.nu, pk)?;
+    let alpha = iso_alpha(p, "alpha", cp.alpha);
+    let t_ref = check_pos(name, "t_ref", cp.t_ref)?;
     let t_op = map_temp(p).unwrap_or(t_ref);
     let dt = t_op - t_ref;
-    let pk = plane(p);
     let eps_th0 = if pk == PlaneKind::Strain { (1.0 + nu) * alpha * dt } else { alpha * dt };
     let eps_th = [eps_th0, eps_th0, 0.0];
     let sz_th = if pk == PlaneKind::Strain { -e * alpha * dt } else { 0.0 };
-    let t = pos(p, "thickness")?;
-    let edge = p.choice("config") == CONFIGS[1];
-    let nr = count(p, "n_rings", 4, 200)?;
-    let ny = count(p, "n_rays", 2, 200)?;
+    let t = check_pos(name, "thickness", cp.thickness)?;
+    let edge = cp.config == CRACK_CONFIGS[1];
+    let nr = clamp_count(cp.n_rings, 4, 200);
+    let ny = clamp_count(cp.n_rays, 2, 200);
     let boundary = [[b, 0.0], [b, h], [0.0, h], [0.0, 0.0]];
     let rhos = graded(0.0, 1.0, nr, 1.25);
     let mesh = spider_mesh([a, 0.0], &boundary, &[ny, (ny * 4).div_ceil(7).max(1), ny], &rhos, ElemKind::Q8, true)?;
@@ -109,22 +94,34 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
     };
     let k_ref = sigma * (PI * a).sqrt() * if edge { tada_edge_crack(a / b) } else { tada_center_crack(a / b) };
     let tip = CrackTip { tip: [a, 0.0], dir: [1.0, 0.0] };
-    let rd = p.num("r_domain")?.clamp(0.05, 0.95) / 0.6;
+    let rd = cp.r_domain.clamp(0.05, 0.95) / 0.6;
     let lim = (b - a).min(a).min(h);
     let mut ks = Vec::new();
     for (i, (ri, ro)) in [(0.04, 0.2), (0.1, 0.4), (0.2, 0.6)].iter().enumerate() {
         let (ri, ro) = ((ri * rd * a).min(0.5 * lim), (ro * rd * a).min(0.95 * lim));
         let r = domain_integrals(&solid, &u_mech, &tip, ri, ro, e, nu, pk, true);
         let kj = k_from_j(r.j, e, nu, pk);
-        log(format!("{}: domain {} [{ri:.4e}, {ro:.4e}] m (T = {t_op:.2} K): J = {:.5e} J/m², K_J = {kj:.5e}, K_I = {:.5e}, K_II = {:.3e} Pa√m (Tada {k_ref:.5e})", p.comp.name, i + 1, r.j, r.k1, r.k2));
+        log(format!(
+            "{}: domain {} [{ri:.4e}, {ro:.4e}] m (T = {t_op:.2} K): J = {:.5e} J/m², K_J = {kj:.5e}, K_I = {:.5e}, K_II = {:.3e} Pa√m (Tada {k_ref:.5e})",
+            p.comp.name,
+            i + 1,
+            r.j,
+            r.k1,
+            r.k2
+        ));
         out.metric(format!("K_I domain {}", i + 1), r.k1, "Pa·√m");
         out.metric(format!("J domain {}", i + 1), r.j, "J/m²");
         ks.push((r.k1, r.k2, r.j, kj));
     }
     let nd = ks.len() as f64;
-    let (k1, k2, j, kj) = ks.iter().fold((0.0, 0.0, 0.0, 0.0), |s, q| (s.0 + q.0 / nd, s.1 + q.1 / nd, s.2 + q.2 / nd, s.3 + q.3 / nd));
+    let (k1, k2, j, kj) =
+        ks.iter().fold((0.0, 0.0, 0.0, 0.0), |s, q| (s.0 + q.0 / nd, s.1 + q.1 / nd, s.2 + q.2 / nd, s.3 + q.3 / nd));
     let top_nodes = m.nodes_where(|q| (q[1] - h).abs() < tol);
-    let top_uy = if top_nodes.is_empty() { 0.0 } else { top_nodes.iter().map(|&n| u[2 * n + 1]).sum::<f64>() / top_nodes.len() as f64 };
+    let top_uy = if top_nodes.is_empty() {
+        0.0
+    } else {
+        top_nodes.iter().map(|&n| u[2 * n + 1]).sum::<f64>() / top_nodes.len() as f64
+    };
     let max_u = (0..m.n_nodes()).map(|i| u[2 * i].hypot(u[2 * i + 1])).fold(0.0_f64, f64::max);
     out.both("K_I (interaction integral)", "Pa·√m", k1);
     out.both("K_II (interaction integral)", "Pa·√m", k2);
@@ -137,12 +134,28 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
     out.metric("K_I Tada handbook", k_ref, "Pa·√m");
     out.metric("K_I deviation from Tada", k1 / k_ref - 1.0, "-");
     out.metric("K_J deviation from Tada", kj / k_ref - 1.0, "-");
-    out.metric("domain dependence of K_I (max − min) / mean", (ks.iter().map(|q| q.0).fold(f64::MIN, f64::max) - ks.iter().map(|q| q.0).fold(f64::MAX, f64::min)) / k1.abs().max(1e-300), "-");
+    out.metric(
+        "domain dependence of K_I (max − min) / mean",
+        (ks.iter().map(|q| q.0).fold(f64::MIN, f64::max) - ks.iter().map(|q| q.0).fold(f64::MAX, f64::min))
+            / k1.abs().max(1e-300),
+        "-",
+    );
     // crack opening profile (upper face, full opening 2v)
-    let mut prof: Vec<(f64, f64)> = m.nodes_where(|q| q[1].abs() < tol && q[0] <= a + tol).into_iter().map(|n| (m.nodes[n][0], 2.0 * u[2 * n + 1])).collect();
+    let mut prof: Vec<(f64, f64)> = m
+        .nodes_where(|q| q[1].abs() < tol && q[0] <= a + tol)
+        .into_iter()
+        .map(|n| (m.nodes[n][0], 2.0 * u[2 * n + 1]))
+        .collect();
     prof.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
     prof.dedup_by(|x, y| (x.0 - y.0).abs() < tol);
-    out.curve("crack opening 2v", "x", "m", "m", prof.iter().map(|q| q.0).collect(), prof.iter().map(|q| q.1).collect());
+    out.curve(
+        "crack opening 2v",
+        "x",
+        "m",
+        "m",
+        prof.iter().map(|q| q.0).collect(),
+        prof.iter().map(|q| q.1).collect(),
+    );
     let fm = FieldMesh::from_mesh2d(m);
     out.fields(&fm, &[0.0], &[plane_fields_thermal(&solid, &u, pk, nu, eps_th, sz_th)], "");
     Ok(())
@@ -156,7 +169,7 @@ pub(super) fn validate(p: &P, v: &mut Checks) {
         v.err("the crack length must be smaller than the width b".into());
     } else {
         let lam = a / b;
-        let edge = p.choice("config") == CONFIGS[1];
+        let edge = p.choice("config") == CRACK_CONFIGS[1];
         if edge && lam > 0.6 {
             v.warn("a/b > 0.6: the Tada edge-crack formula loses accuracy (reference only)".into());
         }

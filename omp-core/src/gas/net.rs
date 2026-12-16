@@ -19,7 +19,7 @@
 //!   is operator-split once per study step. Shaft speeds and piston motions are read from Chrono
 //!   at the start of the step; the mean gas torques and forces of the step act on Chrono during it.
 
-use super::chem::{cached_eq_table, Chem, ChemKind};
+use super::chem::{Chem, ChemKind, cached_eq_table};
 use super::equil::Warm;
 use super::nozzle_fv::eqtab::EqTable;
 use super::rotary::{RotaryRotor, RotaryStats};
@@ -245,17 +245,76 @@ pub struct Track {
 }
 
 pub enum FlowKind {
-    Orifice { area: f64, open: FnSpec },
-    Valve { area: f64, f: FnSpec, cam: Option<(usize, f64)>, check: bool },
-    Nozzle { at: f64, ae: f64, thrust: f64, t_int: f64, body: Option<(i32, i32)>, ue: f64, me: f64 },
-    Compressor { r_tip: f64, area: f64, len: f64, psi0: f64, hh: f64, w: f64, eta_max: f64, phi_opt: f64, phi_w: f64, shaft: usize, off: usize, eta: f64, pr: f64, power: f64, power_int: f64, power_mean: f64, phi: f64 },
-    Turbine { area: f64, r_tip: f64, eta_max: f64, bsr_opt: f64, shaft: usize, eta: f64, pr: f64, power: f64, power_int: f64, power_mean: f64 },
-    Injector { flow: FnSpec, y: Vec<f64>, h: f64, total: f64 },
-    Source { q: FnSpec },
+    Orifice {
+        area: f64,
+        open: FnSpec,
+    },
+    Valve {
+        area: f64,
+        f: FnSpec,
+        cam: Option<(usize, f64)>,
+        check: bool,
+    },
+    Nozzle {
+        at: f64,
+        ae: f64,
+        thrust: f64,
+        t_int: f64,
+        body: Option<(i32, i32)>,
+        ue: f64,
+        me: f64,
+    },
+    Compressor {
+        r_tip: f64,
+        area: f64,
+        len: f64,
+        psi0: f64,
+        hh: f64,
+        w: f64,
+        eta_max: f64,
+        phi_opt: f64,
+        phi_w: f64,
+        shaft: usize,
+        off: usize,
+        eta: f64,
+        pr: f64,
+        power: f64,
+        power_int: f64,
+        power_mean: f64,
+        phi: f64,
+    },
+    Turbine {
+        area: f64,
+        r_tip: f64,
+        eta_max: f64,
+        bsr_opt: f64,
+        shaft: usize,
+        eta: f64,
+        pr: f64,
+        power: f64,
+        power_int: f64,
+        power_mean: f64,
+    },
+    Injector {
+        flow: FnSpec,
+        y: Vec<f64>,
+        h: f64,
+        total: f64,
+    },
+    Source {
+        q: FnSpec,
+    },
     /// intake (0) or exhaust (1) valve of a cylinder
-    CylValve { cyl: usize, which: usize },
+    CylValve {
+        cyl: usize,
+        which: usize,
+    },
     /// intake (0) or exhaust (1) port of a Wankel rotary rotor (couples 3 chambers to one port node)
-    RotaryPort { rotor: usize, which: usize, g_ch: [f64; 3] },
+    RotaryPort {
+        rotor: usize,
+        which: usize,
+        g_ch: [f64; 3],
+    },
     /// butterfly throttle body
     Throttle(super::engine::Throttle),
     /// timed fuel injector (port or direct)
@@ -284,9 +343,20 @@ pub struct Flow {
 #[derive(Clone, Debug)]
 pub enum Comb {
     Motored,
-    Wiebe { soc: f64, dur: f64, a: f64, m: f64, eta: f64 },
+    Wiebe {
+        soc: f64,
+        dur: f64,
+        a: f64,
+        m: f64,
+        eta: f64,
+    },
     /// spark ignition: start and duration of the Wiebe burn from the spark plug each cycle
-    Spark { dur0: f64, a: f64, m: f64, eta: f64 },
+    Spark {
+        dur0: f64,
+        a: f64,
+        m: f64,
+        eta: f64,
+    },
     Kinetics(ChemKind),
 }
 
@@ -305,7 +375,20 @@ pub enum Kin {
     Crank(usize),
     /// 3D piston body: axis (unit, toward the head, absolute initial frame), TDC coordinate,
     /// state of the step start (coordinate, rate, acceleration), force integral, load functions
-    Piston { body: i32, block: Option<i32>, axis: [f64; 3], s_tdc: f64, s0: f64, v0: f64, a0: f64, f_int: f64, fns: (i32, i32), shaft: Option<usize>, th_prev: f64, w_est: f64 },
+    Piston {
+        body: i32,
+        block: Option<i32>,
+        axis: [f64; 3],
+        s_tdc: f64,
+        s0: f64,
+        v0: f64,
+        a0: f64,
+        f_int: f64,
+        fns: (i32, i32),
+        shaft: Option<usize>,
+        th_prev: f64,
+        w_est: f64,
+    },
 }
 
 pub struct Cyl {
@@ -526,11 +609,8 @@ fn orifice_psi(pr: f64, g: f64) -> (f64, f64, f64) {
         (slope * (1.0 - pr), slope, slope)
     } else {
         let (psi, r_ig) = eval_f(pr);
-        let dpsi = if psi > 1e-12 {
-            (((g + 1.0) * r_ig - 2.0 * r_ig * r_ig / pr) / ((g - 1.0) * psi)).max(0.0)
-        } else {
-            0.0
-        };
+        let dpsi =
+            if psi > 1e-12 { (((g + 1.0) * r_ig - 2.0 * r_ig * r_ig / pr) / ((g - 1.0) * psi)).max(0.0) } else { 0.0 };
         (psi, psi + pr * dpsi, dpsi)
     }
 }
@@ -559,11 +639,7 @@ fn nozzle_psi(pr: f64, g: f64, ar: f64) -> (f64, f64) {
     let slope = f(lin) / (1.0 - lin);
     let pr = pr.clamp(crit, 1.0);
     let open = if pr > lin { slope * (1.0 - pr) } else { f(pr) };
-    if ar * open >= psi_c {
-        (psi_c, 0.0)
-    } else {
-        (ar * open, ar * slope)
-    }
+    if ar * open >= psi_c { (psi_c, 0.0) } else { (ar * open, ar * slope) }
 }
 
 /// Area–Mach relation A/A* of isentropic flow.
@@ -607,7 +683,13 @@ pub struct Up {
 }
 
 fn minmod(a: f64, b: f64) -> f64 {
-    if a * b <= 0.0 { 0.0 } else if a.abs() < b.abs() { a } else { b }
+    if a * b <= 0.0 {
+        0.0
+    } else if a.abs() < b.abs() {
+        a
+    } else {
+        b
+    }
 }
 
 /// HLLC flux [mass, momentum, energy] between states (ρ, u, p, c, ρE).
@@ -625,7 +707,8 @@ fn hllc(l: (f64, f64, f64, f64, f64), r: (f64, f64, f64, f64, f64)) -> [f64; 3] 
         return fr;
     }
     let den = rl * (sl - ul) - rr * (sr - ur);
-    let ss = if den.abs() > 1e-300 { (pr - pl + rl * ul * (sl - ul) - rr * ur * (sr - ur)) / den } else { 0.5 * (ul + ur) };
+    let ss =
+        if den.abs() > 1e-300 { (pr - pl + rl * ul * (sl - ul) - rr * ur * (sr - ur)) / den } else { 0.5 * (ul + ur) };
     let star = |rk: f64, uk: f64, pk: f64, ek: f64, sk: f64, fk: [f64; 3]| -> [f64; 3] {
         let f = rk * (sk - uk) / (sk - ss);
         let us = [f, f * ss, f * (ek / rk + (ss - uk) * (ss + pk / (rk * (sk - uk))))];
@@ -656,7 +739,11 @@ fn sonic_outflow_p(q: &Prim, u_out: f64, z: f64, pv: f64) -> f64 {
     let mut p = 0.5 * (lo + hi);
     for _ in 0..24 {
         let (f, df) = eval(p);
-        if f > 0.0 { lo = p } else { hi = p }
+        if f > 0.0 {
+            lo = p
+        } else {
+            hi = p
+        }
         if (hi - lo) <= 1e-12 * p.max(1.0) || f.abs() <= 1e-11 * q.c {
             break;
         }
@@ -686,7 +773,16 @@ fn open_end(q: &Prim, mix: &Mix, u_out: f64, pv: f64, tv: f64, hv: f64, vm: &Mix
         let r2 = q.rho * (g + 1.0) * m2 / ((g - 1.0) * m2 + 2.0);
         u_out *= q.rho / r2;
         let t2 = p2 / (r2 * mix.r);
-        q = Prim { rho: r2, u: u_out.copysign(q.u), p: p2, t: t2, c: (g * p2 / r2).sqrt(), gamma: g, h: mix.h(t2), cp: mix.cp(t2) };
+        q = Prim {
+            rho: r2,
+            u: u_out.copysign(q.u),
+            p: p2,
+            t: t2,
+            c: (g * p2 / r2).sqrt(),
+            gamma: g,
+            h: mix.h(t2),
+            cp: mix.cp(t2),
+        };
     }
     let z = q.rho * q.c;
     let u_star = u_out + (q.p - pv) / z;
@@ -739,7 +835,11 @@ fn open_end(q: &Prim, mix: &Mix, u_out: f64, pv: f64, tv: f64, hv: f64, vm: &Mix
             let (f, df, us, pra) = eval_in(p);
             last_us = us;
             last_pra = pra;
-            if f > 0.0 { lo = p } else { hi = p }
+            if f > 0.0 {
+                lo = p
+            } else {
+                hi = p
+            }
             if (hi - lo) <= 1e-12 * pv || f.abs() <= 1e-11 * (us + 1.0) {
                 break;
             }
@@ -761,7 +861,6 @@ fn open_end(q: &Prim, mix: &Mix, u_out: f64, pv: f64, tv: f64, hv: f64, vm: &Mix
 ///
 /// Returns `(mo_kg_s, fmom_N, fen_W, g_vol)` where `mo_kg_s > 0` leaves the pipe into the volume
 /// and `g_vol = |∂ṁ/∂p_vol|` bounds only the volume's stability step (pipe end contributes 0).
-#[allow(clippy::too_many_arguments)]
 fn orifice_char_vol(
     q: &Prim,
     mix: &Mix,
@@ -834,12 +933,7 @@ fn orifice_char_vol(
                     fh = fm;
                 }
                 if (hi - lo) <= 1e-11 * p_wall || fm.abs() <= 1e-10 * (mp + 1e-9) {
-                    return (
-                        mp,
-                        (rm * um * um + ps_best) * a_end,
-                        mp * (mix.h(tm) + 0.5 * um * um),
-                        gm,
-                    );
+                    return (mp, (rm * um * um + ps_best) * a_end, mp * (mix.h(tm) + 0.5 * um * um), gm);
                 }
                 // Safeguarded secant / bisection
                 let denom = fh - fl;
@@ -995,7 +1089,6 @@ impl Pipe {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn derive_cell(
         comp: &str,
         n: usize,
@@ -1140,7 +1233,15 @@ impl Pipe {
         let t_wall = self.t_wall;
 
         #[inline(always)]
-        fn face_state(prim: &[Prim], mix: &[Mix], sl_rho: &[f64], sl_u: &[f64], sl_p: &[f64], i: usize, side: f64) -> (f64, f64, f64, f64, f64) {
+        fn face_state(
+            prim: &[Prim],
+            mix: &[Mix],
+            sl_rho: &[f64],
+            sl_u: &[f64],
+            sl_p: &[f64],
+            i: usize,
+            side: f64,
+        ) -> (f64, f64, f64, f64, f64) {
             let q = &prim[i];
             let hs = 0.5 * side;
             let rho = (q.rho + hs * sl_rho[i]).max(1e-6 * q.rho);
@@ -1152,16 +1253,11 @@ impl Pipe {
             let dt_f = tt - q.t;
             // Linearized e(T) = e(T_c) + c_v(T_c)*(T - T_c) = h(T_c) + c_p(T_c)*(T - T_c) - p/rho
             // avoids touching the 656-byte Mix polynomial for smooth gradients (|dT| < 50 K).
-            let e = if dt_f.abs() < 50.0 {
-                q.h + q.cp * dt_f - p_over_rho
-            } else {
-                mix[i].e(tt)
-            };
+            let e = if dt_f.abs() < 50.0 { q.h + q.cp * dt_f - p_over_rho } else { mix[i].e(tt) };
             (rho, u, pr, (q.gamma * p_over_rho).sqrt(), rho * (e + 0.5 * u * u))
         }
 
         #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
         fn cell_sources(
             i: usize,
             q: &Prim,
@@ -1313,7 +1409,23 @@ impl Pipe {
                     let (mut qs, mut has) = (0.0, 0.0);
                     for j in 0..len {
                         let i = c0 + j;
-                        cell_sources(i, &prim[i], inv_vol[i], af, ac, dh, dx, need_visc, friction, k_len, t_wall, &mut ru_c[j], &mut re_c[j], &mut qs, &mut has);
+                        cell_sources(
+                            i,
+                            &prim[i],
+                            inv_vol[i],
+                            af,
+                            ac,
+                            dh,
+                            dx,
+                            need_visc,
+                            friction,
+                            k_len,
+                            t_wall,
+                            &mut ru_c[j],
+                            &mut re_c[j],
+                            &mut qs,
+                            &mut has,
+                        );
                     }
                     (qs, has)
                 })
@@ -1353,7 +1465,23 @@ impl Pipe {
         // Sources: area change, friction, wall heat
         let (mut q_sum, mut ha_sum) = (0.0, 0.0);
         for i in 0..n {
-            cell_sources(i, &prim[i], inv_vol[i], af, ac, dh, dx, need_visc, friction, k_len, t_wall, &mut self.r_ru[i], &mut self.r_re[i], &mut q_sum, &mut ha_sum);
+            cell_sources(
+                i,
+                &prim[i],
+                inv_vol[i],
+                af,
+                ac,
+                dh,
+                dx,
+                need_visc,
+                friction,
+                k_len,
+                t_wall,
+                &mut self.r_ru[i],
+                &mut self.r_re[i],
+                &mut q_sum,
+                &mut ha_sum,
+            );
         }
         self.q_now = q_sum;
         self.ha_now = ha_sum;
@@ -1633,8 +1761,16 @@ impl Runtime {
     // --------------------------------------------------------------------------------- set-up
 
     /// Adds a volume with initial state (p, T, Y); returns its index.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_vol(&mut self, comp: &str, tag: &str, v: f64, p: f64, t: f64, y: Vec<f64>, fixed: Option<(FnSpec, FnSpec)>) -> usize {
+    pub fn add_vol(
+        &mut self,
+        comp: &str,
+        tag: &str,
+        v: f64,
+        p: f64,
+        t: f64,
+        y: Vec<f64>,
+        fixed: Option<(FnSpec, FnSpec)>,
+    ) -> usize {
         let off = if fixed.is_some() { usize::MAX } else { self.x.len() };
         let mix = self.mech.mix(&y);
         let rho = p / (mix.r * t);
@@ -1643,12 +1779,45 @@ impl Runtime {
             self.x.push(m * mix.e(t));
             self.x.extend(y.iter().map(|yk| yk * m));
         }
-        self.vols.push(Vol { comp: comp.into(), tag: tag.into(), fixed, v, dvdt: 0.0, off, p, t, rho, m, h: mix.h(t), y, mix: Some(mix), wall: None, chem: ChemKind::None, chem_t0: 0.0, q_wall: 0.0, ha_now: 0.0, q_int: 0.0, ha_int: 0.0, q_mean: 0.0, ha_mean: 0.0, hrr: 0.0, junction: false, cyl: None, thru: 0.0, mdot_acc: 0.0, hdot_acc: 0.0, mdot_int: 0.0, hdot_int: 0.0, mdot_mean: 0.0, hdot_mean: 0.0, report: true });
+        self.vols.push(Vol {
+            comp: comp.into(),
+            tag: tag.into(),
+            fixed,
+            v,
+            dvdt: 0.0,
+            off,
+            p,
+            t,
+            rho,
+            m,
+            h: mix.h(t),
+            y,
+            mix: Some(mix),
+            wall: None,
+            chem: ChemKind::None,
+            chem_t0: 0.0,
+            q_wall: 0.0,
+            ha_now: 0.0,
+            q_int: 0.0,
+            ha_int: 0.0,
+            q_mean: 0.0,
+            ha_mean: 0.0,
+            hrr: 0.0,
+            junction: false,
+            cyl: None,
+            thru: 0.0,
+            mdot_acc: 0.0,
+            hdot_acc: 0.0,
+            mdot_int: 0.0,
+            hdot_int: 0.0,
+            mdot_mean: 0.0,
+            hdot_mean: 0.0,
+            report: true,
+        });
         self.vols.len() - 1
     }
 
     /// Adds a pipe from its face areas (n + 1) and length; initial uniform state.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_pipe(&mut self, comp: &str, len: f64, af: Vec<f64>, p: f64, t: f64, u: f64, y: &[f64]) -> usize {
         let n = af.len() - 1;
         let dx = len / n as f64;
@@ -1757,12 +1926,44 @@ impl Runtime {
             FlowKind::Compressor { r_tip, area, len, psi0, hh, w, eta_max, phi_opt, phi_w, shaft, .. } => {
                 let off = self.x.len();
                 self.x.push(0.0);
-                FlowKind::Compressor { r_tip, area, len, psi0, hh, w, eta_max, phi_opt, phi_w, shaft, off, eta: 0.0, pr: 1.0, power: 0.0, power_int: 0.0, power_mean: 0.0, phi: 0.0 }
+                FlowKind::Compressor {
+                    r_tip,
+                    area,
+                    len,
+                    psi0,
+                    hh,
+                    w,
+                    eta_max,
+                    phi_opt,
+                    phi_w,
+                    shaft,
+                    off,
+                    eta: 0.0,
+                    pr: 1.0,
+                    power: 0.0,
+                    power_int: 0.0,
+                    power_mean: 0.0,
+                    phi: 0.0,
+                }
             }
             k => k,
         };
         self.topo_ready = false;
-        self.flows.push(Flow { comp: comp.into(), a, b, cd, kind, mdot: 0.0, g_a: 0.0, g_b: 0.0, char_bc: None, mdot_int: 0.0, mdot_mean: 0.0, report: true, mdot_set: None });
+        self.flows.push(Flow {
+            comp: comp.into(),
+            a,
+            b,
+            cd,
+            kind,
+            mdot: 0.0,
+            g_a: 0.0,
+            g_b: 0.0,
+            char_bc: None,
+            mdot_int: 0.0,
+            mdot_mean: 0.0,
+            report: true,
+            mdot_set: None,
+        });
         self.flows.len() - 1
     }
 
@@ -1783,7 +1984,17 @@ impl Runtime {
         // with the characteristic boundary flux — they still inject into the end cell via add_to).
         let mut counts = vec![[0usize; 2]; self.pipes.len()];
         let is_pressure_flow = |k: &FlowKind| {
-            matches!(k, FlowKind::Orifice { .. } | FlowKind::Valve { .. } | FlowKind::CylValve { .. } | FlowKind::RotaryPort { .. } | FlowKind::Throttle(_) | FlowKind::Nozzle { .. } | FlowKind::Turbine { .. } | FlowKind::Compressor { .. })
+            matches!(
+                k,
+                FlowKind::Orifice { .. }
+                    | FlowKind::Valve { .. }
+                    | FlowKind::CylValve { .. }
+                    | FlowKind::RotaryPort { .. }
+                    | FlowKind::Throttle(_)
+                    | FlowKind::Nozzle { .. }
+                    | FlowKind::Turbine { .. }
+                    | FlowKind::Compressor { .. }
+            )
         };
         for f in &self.flows {
             if !is_pressure_flow(&f.kind) {
@@ -1797,7 +2008,14 @@ impl Runtime {
             }
         }
         for f in self.flows.iter_mut() {
-            let eligible_kind = matches!(f.kind, FlowKind::Orifice { .. } | FlowKind::Valve { .. } | FlowKind::CylValve { .. } | FlowKind::RotaryPort { .. } | FlowKind::Throttle(_));
+            let eligible_kind = matches!(
+                f.kind,
+                FlowKind::Orifice { .. }
+                    | FlowKind::Valve { .. }
+                    | FlowKind::CylValve { .. }
+                    | FlowKind::RotaryPort { .. }
+                    | FlowKind::Throttle(_)
+            );
             if !eligible_kind {
                 continue;
             }
@@ -1842,11 +2060,7 @@ impl Runtime {
             let tx = 2.0 * (y * v[2] - z * v[1]);
             let ty = 2.0 * (z * v[0] - x * v[2]);
             let tz = 2.0 * (x * v[1] - y * v[0]);
-            [
-                v[0] + w * tx + (y * tz - z * ty),
-                v[1] + w * ty + (z * tx - x * tz),
-                v[2] + w * tz + (x * ty - y * tx),
-            ]
+            [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)]
         };
         for s in self.shafts.iter_mut() {
             if let Some((sid, _)) = s.chrono {
@@ -1876,11 +2090,8 @@ impl Runtime {
                         vel[k] -= g[7 + k];
                         acc[k] -= g[13 + k];
                     }
-                    let wxr = [
-                        w[1] * pos[2] - w[2] * pos[1],
-                        w[2] * pos[0] - w[0] * pos[2],
-                        w[0] * pos[1] - w[1] * pos[0],
-                    ];
+                    let wxr =
+                        [w[1] * pos[2] - w[2] * pos[1], w[2] * pos[0] - w[0] * pos[2], w[0] * pos[1] - w[1] * pos[0]];
                     for k in 0..3 {
                         vel[k] -= wxr[k];
                     }
@@ -1929,7 +2140,11 @@ impl Runtime {
             m += self.x[o + 1 + k].max(0.0);
         }
         if !(m > 0.0) || !m.is_finite() {
-            return Err(format!("{}{}: the gas volume emptied (mass {m:e} kg): reduce the time step or check the flow areas", v.comp, if v.tag.is_empty() { String::new() } else { format!(" {}", v.tag) }));
+            return Err(format!(
+                "{}{}: the gas volume emptied (mass {m:e} kg): reduce the time step or check the flow areas",
+                v.comp,
+                if v.tag.is_empty() { String::new() } else { format!(" {}", v.tag) }
+            ));
         }
         let inv_m = 1.0 / m;
         for k in 0..ns {
@@ -2000,16 +2215,9 @@ impl Runtime {
         let mech = &self.mech;
         if self.use_parallel_pipes() {
             let min_len = self.pipe_par_min_len();
-            self.pipes
-                .par_iter_mut()
-                .with_min_len(min_len)
-                .try_for_each(|p| {
-                    if include_coarse || !p.lts_coarse {
-                        p.derive_cells(mech, ns, false)
-                    } else {
-                        Ok(())
-                    }
-                })?;
+            self.pipes.par_iter_mut().with_min_len(min_len).try_for_each(|p| {
+                if include_coarse || !p.lts_coarse { p.derive_cells(mech, ns, false) } else { Ok(()) }
+            })?;
         } else {
             for p in self.pipes.iter_mut() {
                 if include_coarse || !p.lts_coarse {
@@ -2072,7 +2280,16 @@ impl Runtime {
                 let uo = (s * q.u).max(0.0);
                 let m2 = (uo / q.c).powi(2);
                 let g = q.gamma;
-                Up { p: q.p, p0: q.p * (1.0 + 0.5 * (g - 1.0) * m2).powf(g / (g - 1.0)), t0: q.t + uo * uo / (2.0 * q.cp), h0: q.h + 0.5 * q.u * q.u, rho: q.rho, gamma: g, r: p.mixes[c].r, m: q.rho * p.ac[c] * p.dx }
+                Up {
+                    p: q.p,
+                    p0: q.p * (1.0 + 0.5 * (g - 1.0) * m2).powf(g / (g - 1.0)),
+                    t0: q.t + uo * uo / (2.0 * q.cp),
+                    h0: q.h + 0.5 * q.u * q.u,
+                    rho: q.rho,
+                    gamma: g,
+                    r: p.mixes[c].r,
+                    m: q.rho * p.ac[c] * p.dx,
+                }
             }
         }
     }
@@ -2093,7 +2310,16 @@ impl Runtime {
     }
 
     /// Adds `dm` [kg/s] (signed, into the node) carrying total enthalpy `h0` and composition `y`.
-    pub(super) fn add_to(r: &mut [f64], vols: &mut [Vol], pipes: &mut [Pipe], ns: usize, n: NodeRef, dm: f64, h0: f64, y: &[f64]) {
+    pub(super) fn add_to(
+        r: &mut [f64],
+        vols: &mut [Vol],
+        pipes: &mut [Pipe],
+        ns: usize,
+        n: NodeRef,
+        dm: f64,
+        h0: f64,
+        y: &[f64],
+    ) {
         match n {
             NodeRef::Vol(i) => {
                 let v = &mut vols[i];
@@ -2350,7 +2576,8 @@ impl Runtime {
                 let iv = self.pipes[pi].inv_vol[i];
                 let mix_r = self.pipes[pi].mixes[i].r;
                 if let Some((u, y)) = &fup
-                    && u.p0 > q.p && inj > 0.0
+                    && u.p0 > q.p
+                    && inj > 0.0
                 {
                     let (psi, _, _) = orifice_psi(q.p / u.p0, u.gamma);
                     let md = inj * dx * u.p0 / (u.r * u.t0).sqrt() * psi;
@@ -2365,7 +2592,8 @@ impl Runtime {
                     refilled.push((i, q.p));
                 }
                 if let Some(pe) = pex
-                    && q.p > pe && out > 0.0
+                    && q.p > pe
+                    && out > 0.0
                 {
                     let (psi, _, _) = orifice_psi(pe / q.p, q.gamma);
                     let md = out * dx * q.p / (mix_r * q.t).sqrt() * psi;
@@ -2427,7 +2655,8 @@ impl Runtime {
             // if !pipe_is_a (vol→pipe is a→b), inflow is allowed and outflow blocked.
             let check_block_out = check && !pipe_is_a;
             let check_block_in = check && pipe_is_a;
-            let (mo, fmom, fen, g_vol) = orifice_char_vol(&q, &mix, s * q.u, a_end, v.p, v.t, v.h, &vm, cda, check_block_out, check_block_in);
+            let (mo, fmom, fen, g_vol) =
+                orifice_char_vol(&q, &mix, s * q.u, a_end, v.p, v.t, v.h, &vm, cda, check_block_out, check_block_in);
             if mo >= 0.0 {
                 self.fy_buf.copy_from_slice(&p.y[c * ns..(c + 1) * ns]);
             } else {
@@ -2579,7 +2808,11 @@ impl Runtime {
                 //  p_s2e < pb < p_sub: choked throat, normal shock in the diverging section, subsonic exit at pb
                 //  pb <= p_s2e (shock at the exit plane): supersonic exit at the isentropic pressure p_s
                 let (me, pe, a_exit) = if !diverging {
-                    if pr < crit { (1.0, p_of(1.0), ae) } else { (((2.0 / (g - 1.0)) * (pr.powf(-(g - 1.0) / g) - 1.0)).max(0.0).sqrt(), pb, ae.max(at)) }
+                    if pr < crit {
+                        (1.0, p_of(1.0), ae)
+                    } else {
+                        (((2.0 / (g - 1.0)) * (pr.powf(-(g - 1.0) / g) - 1.0)).max(0.0).sqrt(), pb, ae.max(at))
+                    }
                 } else {
                     let (m_sub, m_sup) = nozzle_mach(ar, g);
                     let p_sub = p_of(m_sub);
@@ -2590,7 +2823,8 @@ impl Runtime {
                     } else if pb > p_s2e {
                         // adiabatic flow behind the shock keeps T0; mass conservation at the exit plane,
                         // ṁ sqrt(R T0) / (A_e pb sqrt γ) = M (1 + (γ−1)/2 M²)^½, is a quadratic in M²
-                        let psi_c = (2.0 * g / (g - 1.0) * (crit.powf(2.0 / g) - crit.powf((g + 1.0) / g))).max(0.0).sqrt();
+                        let psi_c =
+                            (2.0 * g / (g - 1.0) * (crit.powf(2.0 / g) - crit.powf((g + 1.0) / g))).max(0.0).sqrt();
                         let phi = cd * at * psi_c * up.p0 / (ae * pb * g.sqrt());
                         let m2 = ((1.0 + 4.0 * a_h * phi * phi).sqrt() - 1.0) / (2.0 * a_h);
                         (m2.max(0.0).sqrt(), pb, ae)
@@ -2659,7 +2893,8 @@ impl Runtime {
                 }
             }
             FlowKind::Compressor { r_tip, area, len, psi0, hh, w: ww, eta_max, phi_opt, phi_w, shaft, off, .. } => {
-                let (r_tip, area, len, psi0, hh, ww, eta_max, phi_opt, phi_w, shaft, off) = (*r_tip, *area, *len, *psi0, *hh, *ww, *eta_max, *phi_opt, *phi_w, *shaft, *off);
+                let (r_tip, area, len, psi0, hh, ww, eta_max, phi_opt, phi_w, shaft, off) =
+                    (*r_tip, *area, *len, *psi0, *hh, *ww, *eta_max, *phi_opt, *phi_w, *shaft, *off);
                 let (a, b) = (self.flows[fi].a, self.flows[fi].b.unwrap());
                 let (ua, ub) = (self.up(a), self.up(b));
                 let (_, w) = self.shafts[shaft].at(tau);
@@ -2689,7 +2924,11 @@ impl Runtime {
                 let pr_c = ((ua.p0 + dp.max(0.0)) / ua.p0).max(1.0);
                 let eta_cap = eta_max.clamp(1e-3, 1.0);
                 let eta_floor = 0.3_f64.min(eta_cap);
-                let eta = if s.is_finite() { (eta_cap * (1.0 - ((phi - phi_opt) / phi_w).powi(2))).clamp(eta_floor, eta_cap) } else { eta_floor };
+                let eta = if s.is_finite() {
+                    (eta_cap * (1.0 - ((phi - phi_opt) / phi_w).powi(2))).clamp(eta_floor, eta_cap)
+                } else {
+                    eta_floor
+                };
                 let tis = mix.t_isentropic(ua.t0, ua.p0, ua.p0 * pr_c);
                 let dh_req = (mix.h(tis) - mix.h(ua.t0)).max(0.0) / eta;
                 // load torque against the rotation; near standstill the torque is bounded and the gas
@@ -2785,7 +3024,8 @@ impl Runtime {
         let (model, tw, mult) = c.ht;
         let sp = c.stroke * c.omega.abs() / PI;
         let phi = c.cycle_deg(c.theta);
-        let open = (0..2).any(|w| if c.ext[w].is_some() { c.lift[w] > 1e-5 } else { lift_of(phi, &c.valves[w], c.period) > 0.0 });
+        let open = (0..2)
+            .any(|w| if c.ext[w].is_some() { c.lift[w] > 1e-5 } else { lift_of(phi, &c.valves[w], c.period) > 0.0 });
         let h = match model {
             1 => {
                 let mut w = if open { 6.18 } else { 2.28 } * sp;
@@ -2858,7 +3098,9 @@ impl Runtime {
                 let (model, tw, mult) = c.ht;
                 let sp = c.stroke * c.omega.abs() / PI;
                 let phi = c.cycle_deg(c.theta);
-                let open = (0..2).any(|w| if c.ext[w].is_some() { c.lift[w] > 1e-5 } else { lift_of(phi, &c.valves[w], c.period) > 0.0 });
+                let open = (0..2).any(|w| {
+                    if c.ext[w].is_some() { c.lift[w] > 1e-5 } else { lift_of(phi, &c.valves[w], c.period) > 0.0 }
+                });
                 let h = match model {
                     1 => {
                         let mut w = if open { 6.18 } else { 2.28 } * sp;
@@ -2900,7 +3142,16 @@ impl Runtime {
                     self.fy_buf.resize(ns, 0.0);
                 }
                 self.fy_buf.copy_from_slice(y);
-                Self::add_to(&mut self.r, &mut self.vols, &mut self.pipes, ns, NodeRef::Vol(vi), out.di_md, out.di_hf, &self.fy_buf);
+                Self::add_to(
+                    &mut self.r,
+                    &mut self.vols,
+                    &mut self.pipes,
+                    ns,
+                    NodeRef::Vol(vi),
+                    out.di_md,
+                    out.di_hf,
+                    &self.fy_buf,
+                );
             }
             let c = &mut self.cyls[ci];
             c.torque = out.torque;
@@ -2965,7 +3216,8 @@ impl Runtime {
                 let vi = vols[j0];
                 let v = &self.vols[vi];
                 let vm = v.mix.unwrap();
-                let (mo, fmom, fen, g_vol) = orifice_char_vol(&q, &mix, s * q.u, a_end, v.p, v.t, v.h, &vm, cdas[j0], false, false);
+                let (mo, fmom, fen, g_vol) =
+                    orifice_char_vol(&q, &mix, s * q.u, a_end, v.p, v.t, v.h, &vm, cdas[j0], false, false);
                 if mo >= 0.0 {
                     self.fy_buf.copy_from_slice(&p.y[c * ns..(c + 1) * ns]);
                 } else {
@@ -3213,11 +3465,7 @@ impl Runtime {
 
             // Apply exact conservative flux to pipe end (pi, e)
             let fmom = (rs * u_signed * u_signed + ps_best) * a_end;
-            let fen = if mo >= 0.0 {
-                mo * (mix.h(ts) + 0.5 * u_signed * u_signed)
-            } else {
-                mo * h_port
-            };
+            let fen = if mo >= 0.0 { mo * (mix.h(ts) + 0.5 * u_signed * u_signed) } else { mo * h_port };
             {
                 let pp = &mut self.pipes[pi];
                 pp.bnd_ru[e] += -s * fmom * iv;
@@ -3255,11 +3503,8 @@ impl Runtime {
             }
             let ch_node = NodeRef::Vol(vols[j]);
             let (ua, ub) = (self.up(ch_node), self.up(port_node));
-            let (from, to, up, pd, sign) = if ua.p0 >= ub.p0 {
-                (ch_node, port_node, ua, ub.p, 1.0)
-            } else {
-                (port_node, ch_node, ub, ua.p, -1.0)
-            };
+            let (from, to, up, pd, sign) =
+                if ua.p0 >= ub.p0 { (ch_node, port_node, ua, ub.p, 1.0) } else { (port_node, ch_node, ub, ua.p, -1.0) };
             let (psi, slope_up, slope_dn) = orifice_psi(pd / up.p0, up.gamma);
             let k = cda * up.p0 / (up.r * up.t0).sqrt();
             let md = k * psi;
@@ -3620,17 +3865,14 @@ impl Runtime {
         let mech = &self.mech;
         if self.use_parallel_pipes() {
             let min_len = self.pipe_par_min_len();
-            self.pipes
-                .par_iter_mut()
-                .with_min_len(min_len)
-                .try_for_each(|p| {
-                    if !p.lts_coarse {
-                        p.rk2_stage1(h, ns);
-                        p.derive_cells(mech, ns, false)?;
-                        p.interior_rates(ns, false);
-                    }
-                    Ok(())
-                })
+            self.pipes.par_iter_mut().with_min_len(min_len).try_for_each(|p| {
+                if !p.lts_coarse {
+                    p.rk2_stage1(h, ns);
+                    p.derive_cells(mech, ns, false)?;
+                    p.interior_rates(ns, false);
+                }
+                Ok(())
+            })
         } else {
             for p in self.pipes.iter_mut() {
                 if !p.lts_coarse {
@@ -3648,16 +3890,13 @@ impl Runtime {
         let mech = &self.mech;
         if self.use_parallel_pipes() {
             let min_len = self.pipe_par_min_len();
-            self.pipes
-                .par_iter_mut()
-                .with_min_len(min_len)
-                .try_for_each(|p| {
-                    if !p.lts_coarse {
-                        p.rk2_stage2(h, ns);
-                        p.derive_cells(mech, ns, false)?;
-                    }
-                    Ok(())
-                })
+            self.pipes.par_iter_mut().with_min_len(min_len).try_for_each(|p| {
+                if !p.lts_coarse {
+                    p.rk2_stage2(h, ns);
+                    p.derive_cells(mech, ns, false)?;
+                }
+                Ok(())
+            })
         } else {
             for p in self.pipes.iter_mut() {
                 if !p.lts_coarse {
@@ -3738,7 +3977,9 @@ impl Runtime {
             match &mut f.kind {
                 FlowKind::Nozzle { thrust, t_int, .. } => *t_int += w * *thrust,
                 FlowKind::Injector { total, .. } => *total += w * f.mdot,
-                FlowKind::Compressor { power, power_int, .. } | FlowKind::Turbine { power, power_int, .. } => *power_int += w * *power,
+                FlowKind::Compressor { power, power_int, .. } | FlowKind::Turbine { power, power_int, .. } => {
+                    *power_int += w * *power
+                }
                 _ => {}
             }
         }
@@ -3851,7 +4092,9 @@ impl Runtime {
                 // no floor on the step: the acoustic CFL and the stability limits of the flows are binding. A step
                 // that collapses (a stiff or unstable state) stops the run instead of crawling for ever
                 if h_min < 1e-12 && h_min < left {
-                    return Err(format!("gas dynamics: the stable time step collapsed to {h_min:.2e} s at t = {tt:.6} s (stiff or unstable state)"));
+                    return Err(format!(
+                        "gas dynamics: the stable time step collapsed to {h_min:.2e} s at t = {tt:.6} s (stiff or unstable state)"
+                    ));
                 }
 
                 // Decide between uniform fused SSP-RK2 and conservative power-of-2 Local Time Stepping (LTS)
@@ -3867,7 +4110,8 @@ impl Runtime {
                             1
                         };
                         // Keep non-characteristic End::Flow pipes on stride 1
-                        if (p.ends[0] == End::Flow && !p.char_valve[0]) || (p.ends[1] == End::Flow && !p.char_valve[1]) {
+                        if (p.ends[0] == End::Flow && !p.char_valve[0]) || (p.ends[1] == End::Flow && !p.char_valve[1])
+                        {
                             st = 1;
                         }
                         self.lts_strides[pi] = st;
@@ -3954,7 +4198,9 @@ impl Runtime {
                             let h_now = self.max_step_active(rem);
                             let hm = h_now.min(h_target).min(rem);
                             if hm < 1e-12 && hm < rem {
-                                return Err(format!("gas dynamics: the stable time step collapsed to {hm:.2e} s at t = {tt:.6} s (stiff or unstable state)"));
+                                return Err(format!(
+                                    "gas dynamics: the stable time step collapsed to {hm:.2e} s at t = {tt:.6} s (stiff or unstable state)"
+                                ));
                             }
                             hm
                         };
@@ -4089,7 +4335,11 @@ impl Runtime {
             p.q_mean = p.q_int / dt;
             p.ha_mean = p.ha_int / dt;
             if let Some(tr) = &mut p.track {
-                let (i, pmax) = p.prim.iter().enumerate().fold((0, f64::NEG_INFINITY), |a, (i, q)| if q.p > a.1 { (i, q.p) } else { a });
+                let (i, pmax) = p
+                    .prim
+                    .iter()
+                    .enumerate()
+                    .fold((0, f64::NEG_INFINITY), |a, (i, q)| if q.p > a.1 { (i, q.p) } else { a });
                 let mean = p.prim.iter().map(|q| q.p).sum::<f64>() / p.n as f64;
                 if pmax < 1.5 * mean {
                     // no travelling pressure peak: nothing to track
@@ -4110,7 +4360,9 @@ impl Runtime {
         }
         for f in self.flows.iter_mut() {
             f.mdot_mean = f.mdot_int / dt;
-            if let FlowKind::Compressor { power_int, power_mean, .. } | FlowKind::Turbine { power_int, power_mean, .. } = &mut f.kind {
+            if let FlowKind::Compressor { power_int, power_mean, .. }
+            | FlowKind::Turbine { power_int, power_mean, .. } = &mut f.kind
+            {
                 *power_mean = *power_int / dt;
             }
         }
@@ -4205,7 +4457,16 @@ impl Runtime {
                 c.cycles += 1;
                 if c.cycles >= 2 {
                     let period_s = c.period.to_radians() / c.omega.abs().max(1e-9);
-                    c.last = Some(CycleStats { imep: c.cyc_work / c.vd(), work: c.cyc_work, fuel_energy: c.cyc_fuel, fuel_supplied: c.cyc_supplied, pmax: c.cyc_pmax.0, pmax_deg: c.cyc_pmax.1, ca50: c.cyc_ca50.unwrap_or(f64::NAN), period_s });
+                    c.last = Some(CycleStats {
+                        imep: c.cyc_work / c.vd(),
+                        work: c.cyc_work,
+                        fuel_energy: c.cyc_fuel,
+                        fuel_supplied: c.cyc_supplied,
+                        pmax: c.cyc_pmax.0,
+                        pmax_deg: c.cyc_pmax.1,
+                        ca50: c.cyc_ca50.unwrap_or(f64::NAN),
+                        period_s,
+                    });
                 }
                 c.cyc_work = 0.0;
                 c.cyc_fuel = 0.0;
@@ -4344,7 +4605,9 @@ impl Runtime {
                     let r = &self.rotors[ri];
                     let ch = &r.ch[j];
                     let (soc_l, soc_t, dur, a, m, eta) = match (&r.comb, &r.spark) {
-                        (Comb::Wiebe { soc, dur, a, m, eta }, _) => (*soc, *soc + r.spark_split_deg, *dur, *a, *m, *eta),
+                        (Comb::Wiebe { soc, dur, a, m, eta }, _) => {
+                            (*soc, *soc + r.spark_split_deg, *dur, *a, *m, *eta)
+                        }
                         (Comb::Spark { a, m, eta, .. }, Some(_)) => match ch.soc_l {
                             Some(sl) => (sl, ch.soc_t.unwrap_or(sl), ch.dur_burn, *a, *m, *eta),
                             None => continue,
@@ -4358,7 +4621,8 @@ impl Runtime {
                 if crossed(alpha0, alpha1, soc_start, 1080.0) {
                     let v = &self.vols[vi];
                     let fuels = self.chem.fuel_species();
-                    let burn: Vec<(usize, f64)> = fuels.iter().map(|k| (*k, v.y[*k] * v.m)).filter(|x| x.1 > 0.0).collect();
+                    let burn: Vec<(usize, f64)> =
+                        fuels.iter().map(|k| (*k, v.y[*k] * v.m)).filter(|x| x.1 > 0.0).collect();
                     let supplied: f64 = burn.iter().map(|(k, m)| m * self.mech.lhv(*k)).sum();
                     let ch = &mut self.rotors[ri].ch[j];
                     ch.burn = burn;
@@ -4423,10 +4687,10 @@ impl Runtime {
                 matches!(self.vols[vi].chem, ChemKind::OneStep { .. })
                     || (self.vols[vi].chem == ChemKind::Detailed && !self.chem.has_cantera())
             });
-            let all_fast_eq = self.chem.has_fast_equil()
-                && active_vols.iter().all(|&vi| self.vols[vi].chem == ChemKind::Equilibrium);
-            let has_detailed_ct = self.chem.has_cantera()
-                && active_vols.iter().any(|&vi| self.vols[vi].chem == ChemKind::Detailed);
+            let all_fast_eq =
+                self.chem.has_fast_equil() && active_vols.iter().all(|&vi| self.vols[vi].chem == ChemKind::Equilibrium);
+            let has_detailed_ct =
+                self.chem.has_cantera() && active_vols.iter().any(|&vi| self.vols[vi].chem == ChemKind::Detailed);
 
             if all_onestep {
                 let model = self.chem.one_step_model();
@@ -4566,8 +4830,8 @@ impl Runtime {
                     let vols = &self.vols;
                     let x = &self.x;
                     let active_slice = &active_vols;
-                    let worker_outs: Vec<Result<Vec<(usize, Vec<f64>, f64, f64)>, String>> = self
-                        .chem_workers[..n_workers]
+                    let worker_outs: Vec<Result<Vec<(usize, Vec<f64>, f64, f64)>, String>> = self.chem_workers
+                        [..n_workers]
                         .par_iter_mut()
                         .enumerate()
                         .map(|(wi, chem_w)| {
@@ -4711,9 +4975,7 @@ impl Runtime {
                                 }
                             }
                         };
-                        if need_build
-                            && let Some(tab) = cached_eq_table(&self.mech, &y_scratch)
-                        {
+                        if need_build && let Some(tab) = cached_eq_table(&self.mech, &y_scratch) {
                             p.eq_tab = Some(tab);
                             p.eq_tab_builds += 1;
                             p.eq_tab_cooldown = 10 * p.eq_tab_builds;
@@ -4936,7 +5198,9 @@ impl Runtime {
                     }
                     changed_pipes = true;
                 }
-                ChemKind::OneStep { .. } | ChemKind::Detailed if matches!(kind, ChemKind::OneStep { .. }) || !self.chem.has_cantera() => {
+                ChemKind::OneStep { .. } | ChemKind::Detailed
+                    if matches!(kind, ChemKind::OneStep { .. }) || !self.chem.has_cantera() =>
+                {
                     let (scale, ea) = match kind {
                         ChemKind::OneStep { scale, ea } => (scale, ea),
                         _ => (1.0, None),
@@ -4948,7 +5212,11 @@ impl Runtime {
                     let t_rate_of = |q: Prim, fill_i: f64| -> f64 {
                         match (feed, kind) {
                             (Some(u), ChemKind::OneStep { .. }) => {
-                                if q.p > 2.5 * fill_i { q.t } else { q.t.min(u.t0) }
+                                if q.p > 2.5 * fill_i {
+                                    q.t
+                                } else {
+                                    q.t.min(u.t0)
+                                }
                             }
                             _ => q.t,
                         }
@@ -4968,10 +5236,8 @@ impl Runtime {
                         let fill = &p.fill;
                         let y_all = &p.y;
                         let chunk = (n / budget).max(32);
-                        p.u_ry
-                            .par_chunks_mut(chunk * ns)
-                            .enumerate()
-                            .try_for_each(|(ci, ury_c)| -> Result<(), String> {
+                        p.u_ry.par_chunks_mut(chunk * ns).enumerate().try_for_each(
+                            |(ci, ury_c)| -> Result<(), String> {
                                 let i0 = ci * chunk;
                                 let len = ury_c.len() / ns;
                                 let mut y_loc = vec![0.0; ns];
@@ -4984,7 +5250,11 @@ impl Runtime {
                                     }
                                     y_loc.copy_from_slice(&y_all[i * ns..(i + 1) * ns]);
                                     let e = q.h - q.p / q.rho;
-                                    let t_off = if feed.is_some() && matches!(kind, ChemKind::OneStep { .. }) { t_rate - q.t } else { 0.0 };
+                                    let t_off = if feed.is_some() && matches!(kind, ChemKind::OneStep { .. }) {
+                                        t_rate - q.t
+                                    } else {
+                                        0.0
+                                    };
                                     model.one_step_off(mech, q.t, t_off, q.rho, e, &mut y_loc, dt, scale, ea)?;
                                     let dst = &mut ury_c[j * ns..(j + 1) * ns];
                                     for k in 0..ns {
@@ -4992,7 +5262,8 @@ impl Runtime {
                                     }
                                 }
                                 Ok(())
-                            })?;
+                            },
+                        )?;
                     } else {
                         for i in 0..n {
                             let q = p.prim[i];
@@ -5003,7 +5274,11 @@ impl Runtime {
                             let base = i * ns;
                             y_scratch.copy_from_slice(&p.y[base..base + ns]);
                             let e = q.h - q.p / q.rho;
-                            let t_off = if feed.is_some() && matches!(kind, ChemKind::OneStep { .. }) { t_rate - q.t } else { 0.0 };
+                            let t_off = if feed.is_some() && matches!(kind, ChemKind::OneStep { .. }) {
+                                t_rate - q.t
+                            } else {
+                                0.0
+                            };
                             model.one_step_off(mech, q.t, t_off, q.rho, e, &mut y_scratch, dt, scale, ea)?;
                             for k in 0..ns {
                                 p.u_ry[base + k] = y_scratch[k] * q.rho;
@@ -5045,7 +5320,9 @@ impl Runtime {
     pub fn make_labels(&mut self) {
         let mut v: Vec<(String, String, String)> = vec![];
         let sp: Vec<String> = self.report_species.iter().map(|k| self.mech.species[*k].name.clone()).collect();
-        let lab = |v: &mut Vec<(String, String, String)>, c: &str, tag: &str, n: &str, u: &str| v.push((c.to_string(), if tag.is_empty() { n.to_string() } else { format!("{tag} {n}") }, u.to_string()));
+        let lab = |v: &mut Vec<(String, String, String)>, c: &str, tag: &str, n: &str, u: &str| {
+            v.push((c.to_string(), if tag.is_empty() { n.to_string() } else { format!("{tag} {n}") }, u.to_string()))
+        };
         for vol in &self.vols {
             if vol.report && vol.fixed.is_some() {
                 // boundary reservoir (Ambient / Open End): its state and what flows out of it into the network
@@ -5122,7 +5399,8 @@ impl Runtime {
                     lab(&mut v, c, "", &format!("{n} valve lift"), "m");
                 }
                 FlowKind::RotaryPort { which, .. } => {
-                    let n = if *which == 0 { "intake mass flow (into rotor)" } else { "exhaust mass flow (out of rotor)" };
+                    let n =
+                        if *which == 0 { "intake mass flow (into rotor)" } else { "exhaust mass flow (out of rotor)" };
                     lab(&mut v, c, "", n, "kg/s");
                 }
                 FlowKind::Nozzle { .. } => {
@@ -5132,12 +5410,19 @@ impl Runtime {
                     lab(&mut v, c, "", "exit Mach number", "-");
                 }
                 FlowKind::Compressor { .. } => {
-                    for (n, u) in [("mass flow", "kg/s"), ("pressure ratio", "-"), ("efficiency", "-"), ("power", "W"), ("flow coefficient", "-")] {
+                    for (n, u) in [
+                        ("mass flow", "kg/s"),
+                        ("pressure ratio", "-"),
+                        ("efficiency", "-"),
+                        ("power", "W"),
+                        ("flow coefficient", "-"),
+                    ] {
                         lab(&mut v, c, "", n, u);
                     }
                 }
                 FlowKind::Turbine { .. } => {
-                    for (n, u) in [("mass flow", "kg/s"), ("pressure ratio", "-"), ("efficiency", "-"), ("power", "W")] {
+                    for (n, u) in [("mass flow", "kg/s"), ("pressure ratio", "-"), ("efficiency", "-"), ("power", "W")]
+                    {
                         lab(&mut v, c, "", n, u);
                     }
                 }
@@ -5176,7 +5461,9 @@ impl Runtime {
                 lab(&mut v, c, "", n, u);
             }
             if cy.spark.is_some() {
-                for (n, u) in [("spark advance", "deg BTDC"), ("charge equivalence ratio", "-"), ("knock integral", "-")] {
+                for (n, u) in
+                    [("spark advance", "deg BTDC"), ("charge equivalence ratio", "-"), ("knock integral", "-")]
+                {
                     lab(&mut v, c, "", n, u);
                 }
             }
@@ -5205,7 +5492,9 @@ impl Runtime {
                 lab(&mut v, c, "", n, u);
             }
             if r.spark.is_some() {
-                for (n, u) in [("spark advance", "deg BTDC"), ("charge equivalence ratio", "-"), ("knock integral", "-")] {
+                for (n, u) in
+                    [("spark advance", "deg BTDC"), ("charge equivalence ratio", "-"), ("knock integral", "-")]
+                {
                     lab(&mut v, c, "", n, u);
                 }
             }
@@ -5322,7 +5611,9 @@ impl Runtime {
         self.r.fill(0.0);
         for f in self.flows.iter_mut() {
             f.mdot_mean = f.mdot;
-            if let FlowKind::Compressor { power, power_mean, .. } | FlowKind::Turbine { power, power_mean, .. } = &mut f.kind {
+            if let FlowKind::Compressor { power, power_mean, .. } | FlowKind::Turbine { power, power_mean, .. } =
+                &mut f.kind
+            {
                 *power_mean = *power;
             }
         }
@@ -5390,7 +5681,11 @@ impl Runtime {
             }
             let mid = p.n / 2;
             o.push(if p.n % 2 == 0 && mid > 0 { 0.5 * (p.prim[mid - 1].p + p.prim[mid].p) } else { p.prim[mid].p });
-            o.push(if p.n % 2 == 0 && mid > 0 { 0.5 * (p.prim[mid - 1].rho + p.prim[mid].rho) } else { p.prim[mid].rho });
+            o.push(if p.n % 2 == 0 && mid > 0 {
+                0.5 * (p.prim[mid - 1].rho + p.prim[mid].rho)
+            } else {
+                p.prim[mid].rho
+            });
             for (_, c) in &p.probes {
                 o.push(p.prim[*c].p);
                 o.push(p.prim[*c].rho);
@@ -5433,7 +5728,9 @@ impl Runtime {
                     o.push(*total);
                 }
                 FlowKind::Throttle(th) => o.extend([f.mdot_mean, th.frac * 100.0, th.angle(), th.area()]),
-                FlowKind::FuelInj(inj) => o.extend([f.mdot_mean, inj.inj_rate, inj.film * 1e6, if inj.cut { 0.0 } else { inj.mass * 1e6 }]),
+                FlowKind::FuelInj(inj) => {
+                    o.extend([f.mdot_mean, inj.inj_rate, inj.film * 1e6, if inj.cut { 0.0 } else { inj.mass * 1e6 }])
+                }
                 _ => o.push(f.mdot_mean),
             }
         }
@@ -5461,7 +5758,8 @@ impl Runtime {
             let v1 = &self.vols[r.vols[1]];
             let v2 = &self.vols[r.vols[2]];
             let q_loss: f64 = r.vols.iter().map(|&vi| -self.vols[vi].q_mean).sum();
-            let (imep, bmep, ind_power) = r.last.as_ref().map(|s| (s.imep, s.bmep, s.ind_power)).unwrap_or((0.0, 0.0, 0.0));
+            let (imep, bmep, ind_power) =
+                r.last.as_ref().map(|s| (s.imep, s.bmep, s.ind_power)).unwrap_or((0.0, 0.0, 0.0));
             o.extend([
                 v0.p,
                 v1.p,
@@ -5483,7 +5781,19 @@ impl Runtime {
             }
         }
         for e in &self.ecus {
-            o.extend([e.rpm, e.pedal_now, e.throttle_cmd, e.map_p * 1e-5, e.map_t, e.advance, e.fuel_mass * 1e6, e.pulse_ms, if e.lambda_meas.is_finite() { e.lambda_meas } else { 0.0 }, e.trim * 100.0, if e.rev_cut || e.decel_cut { 1.0 } else { 0.0 }]);
+            o.extend([
+                e.rpm,
+                e.pedal_now,
+                e.throttle_cmd,
+                e.map_p * 1e-5,
+                e.map_t,
+                e.advance,
+                e.fuel_mass * 1e6,
+                e.pulse_ms,
+                if e.lambda_meas.is_finite() { e.lambda_meas } else { 0.0 },
+                e.trim * 100.0,
+                if e.rev_cut || e.decel_cut { 1.0 } else { 0.0 },
+            ]);
         }
         for m in &self.mics {
             o.push(m.p);
@@ -5497,7 +5807,12 @@ impl Runtime {
         for c in &self.cyls {
             if let Some(sp) = &c.spark {
                 out.push((c.comp.clone(), "spark advance (final)".into(), sp.advance, "deg BTDC".into()));
-                out.push((c.comp.clone(), "knock integral (last combustion)".into(), sp.knock_last.max(sp.knock), "-".into()));
+                out.push((
+                    c.comp.clone(),
+                    "knock integral (last combustion)".into(),
+                    sp.knock_last.max(sp.knock),
+                    "-".into(),
+                ));
                 if let Some(a) = sp.knock_onset_last.or(sp.knock_onset) {
                     out.push((c.comp.clone(), "knock onset (integral = 1)".into(), a, "deg".into()));
                 }
@@ -5507,7 +5822,12 @@ impl Runtime {
         for r in &self.rotors {
             if let Some(sp) = &r.spark {
                 out.push((r.comp.clone(), "spark advance (final)".into(), sp.advance, "deg BTDC".into()));
-                out.push((r.comp.clone(), "knock integral (last combustion)".into(), sp.knock_last.max(sp.knock), "-".into()));
+                out.push((
+                    r.comp.clone(),
+                    "knock integral (last combustion)".into(),
+                    sp.knock_last.max(sp.knock),
+                    "-".into(),
+                ));
                 if let Some(a) = sp.knock_onset_last.or(sp.knock_onset) {
                     out.push((r.comp.clone(), "knock onset (integral = 1)".into(), a, "deg".into()));
                 }
@@ -5555,7 +5875,12 @@ impl Runtime {
                 if s.fuel_energy > 0.0 {
                     out.push((n.clone(), "fuel energy released per cycle".into(), s.fuel_energy, "J".into()));
                     if fired && s.work <= s.fuel_energy {
-                        out.push((n.clone(), "indicated efficiency (per energy released)".into(), s.work / s.fuel_energy, "-".into()));
+                        out.push((
+                            n.clone(),
+                            "indicated efficiency (per energy released)".into(),
+                            s.work / s.fuel_energy,
+                            "-".into(),
+                        ));
                     }
                 }
                 if s.fuel_supplied > 0.0 {
@@ -5571,24 +5896,40 @@ impl Runtime {
             if let FlowKind::Nozzle { .. } = &f.kind {
                 let i = self.labels.iter().position(|l| l.0 == f.comp && l.1 == "thrust");
                 let _ = i;
-                out.push((f.comp.clone(), "final thrust".into(), self.out_of(&f.comp, "thrust").unwrap_or(0.0), "N".into()));
+                out.push((
+                    f.comp.clone(),
+                    "final thrust".into(),
+                    self.out_of(&f.comp, "thrust").unwrap_or(0.0),
+                    "N".into(),
+                ));
             }
         }
         for p in &self.pipes {
             if let Some(tr) = &p.track
-                && tr.hist.len() > 4 {
-                    // mean speed over the second half of the run
-                    let (a, b) = (tr.hist[tr.hist.len() / 2], tr.hist[tr.hist.len() - 1]);
-                    if b.0 > a.0 {
-                        out.push((p.comp.clone(), "rotating wave speed".into(), ((b.1 - a.1) / (b.0 - a.0)).abs(), "m/s".into()));
-                    }
+                && tr.hist.len() > 4
+            {
+                // mean speed over the second half of the run
+                let (a, b) = (tr.hist[tr.hist.len() / 2], tr.hist[tr.hist.len() - 1]);
+                if b.0 > a.0 {
+                    out.push((
+                        p.comp.clone(),
+                        "rotating wave speed".into(),
+                        ((b.1 - a.1) / (b.0 - a.0)).abs(),
+                        "m/s".into(),
+                    ));
                 }
+            }
         }
         for m in &self.mics {
             let v: Vec<f64> = m.p_hist.iter().filter(|x| x.0 >= m.t_start).map(|x| x.1).collect();
             if v.len() > 4 {
                 let rms = (v.iter().map(|p| p * p).sum::<f64>() / v.len() as f64).sqrt();
-                out.push((m.comp.clone(), "overall sound pressure level".into(), 20.0 * (rms.max(1e-12) / 2e-5).log10(), "dB".into()));
+                out.push((
+                    m.comp.clone(),
+                    "overall sound pressure level".into(),
+                    20.0 * (rms.max(1e-12) / 2e-5).log10(),
+                    "dB".into(),
+                ));
             }
         }
     }

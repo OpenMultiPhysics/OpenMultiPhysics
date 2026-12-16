@@ -33,7 +33,7 @@ use super::morph;
 use super::ops::ConvScheme;
 use super::solver::{FlowSolver, PatchBc, Turbulence};
 use crate::assemble::P;
-use crate::library::{boolean, choice, num, ParamDef};
+use crate::library::{ParamDef, boolean, choice, num};
 use crate::model::Component;
 use crate::run::CaseResult;
 use crate::validate::Issue;
@@ -102,7 +102,12 @@ pub fn bump_of(p: &P) -> Result<Option<Bump>, String> {
     }
     let h_ch = p.num("height")?;
     let r = p.num("morph_radius")?;
-    Ok(Some(Bump { h: p.num("bump_h")?, x0: p.num("bump_x0")?, w: p.num("bump_w")?, radius: if r > 0.0 { r } else { 1.5 * h_ch } }))
+    Ok(Some(Bump {
+        h: p.num("bump_h")?,
+        x0: p.num("bump_x0")?,
+        w: p.num("bump_w")?,
+        radius: if r > 0.0 { r } else { 1.5 * h_ch },
+    }))
 }
 
 /// φ, ∂φ/∂x₀, ∂φ/∂w at x.
@@ -177,7 +182,14 @@ pub fn validate(p: &P, c: &Component, steady: bool, out: &mut Vec<Issue>) {
         err(out, "bump on the bottom wall: needs a channel with inlet and outlet and walls at y = 0 and H (not periodic, not half)".into());
     }
     if !(b.w > 0.0 && b.x0 - b.w > 0.0 && b.x0 + b.w < l) {
-        err(out, format!("bump on the bottom wall: x₀ ± w = {:.4} … {:.4} m must lie inside the channel (0 … {l} m)", b.x0 - b.w, b.x0 + b.w));
+        err(
+            out,
+            format!(
+                "bump on the bottom wall: x₀ ± w = {:.4} … {:.4} m must lie inside the channel (0 … {l} m)",
+                b.x0 - b.w,
+                b.x0 + b.w
+            ),
+        );
     }
     if b.h.abs() > 0.5 * h {
         err(out, format!("bump on the bottom wall: height {} m exceeds half the channel height", b.h));
@@ -215,7 +227,10 @@ pub fn post_steady(p: &P, sv: &FlowSolver, res: &mut CaseResult, log: &mut dyn F
         return Ok(());
     }
     if sv.mesh.n_cells() > MAX_ADJ_CELLS {
-        log(format!("{name}: adjoint shape sensitivities skipped ({} cells, limit {MAX_ADJ_CELLS})", sv.mesh.n_cells()));
+        log(format!(
+            "{name}: adjoint shape sensitivities skipped ({} cells, limit {MAX_ADJ_CELLS})",
+            sv.mesh.n_cells()
+        ));
         return Ok(());
     }
     // the base mesh of the morph (same call as the component's mesh generation)
@@ -279,7 +294,9 @@ pub fn post_steady(p: &P, sv: &FlowSolver, res: &mut CaseResult, log: &mut dyn F
         }
     };
     if !(rn <= 10.0 * tol) {
-        return Err(format!("{name}: adjoint primal did not converge (max |R| = {rn:.2e} after {it} Newton iterations)"));
+        return Err(format!(
+            "{name}: adjoint primal did not converge (max |R| = {rn:.2e} after {it} Newton iterations)"
+        ));
     }
     log(format!("{name}: adjoint primal converged in {it} Newton iterations (max |R| = {rn:.1e})"));
     let comp = name.as_str();

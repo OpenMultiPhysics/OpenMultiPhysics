@@ -33,7 +33,7 @@ use super::equil::{Equil, Warm};
 use super::net::{End, Runtime};
 use super::thermo::{self, Mech, Mix, P_REF, RU};
 use crate::assemble::P;
-use crate::library::{boolean, choice, int, num, interface, vec3, Cat, CompDef, Dim, Domain, Side};
+use crate::library::{Cat, CompDef, Dim, Domain, Side, boolean, choice, int, interface, num, vec3};
 use crate::model::{Component, Project, Value};
 use crate::run::{Curve, CurveDomain};
 use crate::validate::Issue;
@@ -134,7 +134,11 @@ pub fn def() -> CompDef {
         icon: "⊲",
         chrono: "Gas network: rocket nozzle on an axisymmetric wall contour: quasi-1D finite-volume pipe (HLLC; Cantera equilibrium and kinetics) or 2D axisymmetric / 3D finite-volume reacting Euler solver (HLLC / HLLE, least-squares reconstruction, SSP-RK2; equilibrium table, native kinetics), steady frozen / shifting-equilibrium / finite-rate analysis",
         description: "Converging–diverging rocket nozzle with an axisymmetric wall contour r(x): a built-in Rao bell or cone, or the profile 'wall' of a 2D geometry (lines, arcs, curves). Wire 'in' to the combustion chamber (Combustor or Volume: its gas is the stagnation state) and 'out' to an Ambient (back pressure). Transient compressible flow with frozen, shifting-equilibrium or finite-rate chemistry, quasi-1D (axial profiles in the Flow view) or 2D axisymmetric / 3D finite volumes (cell fields of p, T, ρ, velocity, Mach number and species per frame; divergence loss, oblique and internal shocks; in 3D a side load from a circumferentially varying back pressure): start-up, the starting shock in the divergent section, choked throat, thrust ṁ·u_e + (p_e − p_b)·A_e, Isp, c*, C_F, exit Mach number. With 'mount' wired to a body the thrust pushes it along the thrust direction; the 2D / 3D models apply force and moment in the body frame (they follow a gimballed body). The multi-dimensional models are inviscid: no boundary layer, separation or turbulence. At the end of the run a steady analysis compares frozen, shifting-equilibrium and finite-rate flow, locates a normal shock (Rankine–Hugoniot) and checks the ideal-rocket equations.",
-        interfaces: vec![interface("in", Domain::Gas, false, Side::Left), interface("out", Domain::Gas, false, Side::Right), interface("mount", Domain::Mech, false, Side::Top)],
+        interfaces: vec![
+            interface("in", Domain::Gas, false, Side::Left),
+            interface("out", Domain::Gas, false, Side::Right),
+            interface("mount", Domain::Mech, false, Side::Top),
+        ],
         params,
     }
 }
@@ -166,11 +170,17 @@ impl Contour {
         for q in p {
             let rr = q[1].abs();
             if rr < 1e-9 {
-                return Err(format!("the wall radius is zero at x = {} m: draw the wall above the axis (r > 0)", crate::model::fmt_num(q[0])));
+                return Err(format!(
+                    "the wall radius is zero at x = {} m: draw the wall above the axis (r > 0)",
+                    crate::model::fmt_num(q[0])
+                ));
             }
             if let Some(&xl) = x.last() {
                 if q[0] < xl - 1e-9 * span {
-                    return Err(format!("the wall profile turns back at x = {} m: r must be a single-valued function of x", crate::model::fmt_num(q[0])));
+                    return Err(format!(
+                        "the wall profile turns back at x = {} m: r must be a single-valued function of x",
+                        crate::model::fmt_num(q[0])
+                    ));
                 }
                 if q[0] <= xl + 1e-12 * span {
                     continue;
@@ -263,7 +273,18 @@ pub struct BellSpec {
 
 impl Default for BellSpec {
     fn default() -> Self {
-        BellSpec { rt: 0.025, eps: 40.0, cr: 4.0, theta_c: 30.0, l_cyl: 0.02, conical: false, half: 15.0, l_frac: 0.8, theta_n: 33.0, theta_e: 9.0 }
+        BellSpec {
+            rt: 0.025,
+            eps: 40.0,
+            cr: 4.0,
+            theta_c: 30.0,
+            l_cyl: 0.02,
+            conical: false,
+            half: 15.0,
+            l_frac: 0.8,
+            theta_n: 33.0,
+            theta_e: 9.0,
+        }
     }
 }
 
@@ -284,7 +305,10 @@ pub fn bell_geom(s: &BellSpec) -> Result<crate::geom2d::Geom2D, String> {
     let arc1 = |a: f64| [-r1 * a.sin(), rt + r1 * (1.0 - a.cos())];
     let p1 = arc1(tc);
     if rc <= p1[1] + 1e-9 * rt {
-        return Err(format!("the contraction ratio is too small for a {}° converging cone with a 1.5 r_t throat arc", s.theta_c));
+        return Err(format!(
+            "the contraction ratio is too small for a {}° converging cone with a 1.5 r_t throat arc",
+            s.theta_c
+        ));
     }
     let xc = p1[0] - (rc - p1[1]) / tc.tan();
     let start = [xc - s.l_cyl.max(0.0), rc];
@@ -317,18 +341,32 @@ pub fn bell_geom(s: &BellSpec) -> Result<crate::geom2d::Geom2D, String> {
         let qx = (re - m2 * xe - pn[1] + m1 * pn[0]) / (m1 - m2);
         let qr = pn[1] + m1 * (qx - pn[0]);
         if !(qx > pn[0] && qx < xe) {
-            return Err(format!("θn = {}°, θe = {}° do not fit a bell of {} × the 15° cone length: change the angles or the length fraction", s.theta_n, s.theta_e, s.l_frac));
+            return Err(format!(
+                "θn = {}°, θe = {}° do not fit a bell of {} × the 15° cone length: change the angles or the length fraction",
+                s.theta_n, s.theta_e, s.l_frac
+            ));
         }
         segs.push(Seg::Quad { c: [qx, qr], to: [xe, re] });
     }
-    Ok(Geom2D { features: vec![Feature { name: "wall".into(), enabled: true, op: BoolOp::Add, shape: Shape::Sketch { start, segs, closed: false } }] })
+    Ok(Geom2D {
+        features: vec![Feature {
+            name: "wall".into(),
+            enabled: true,
+            op: BoolOp::Add,
+            shape: Shape::Sketch { start, segs, closed: false },
+        }],
+    })
 }
 
 /// Sampled wall of a geometry: the profile "wall", resampled finely relative to its smallest radius.
 pub fn wall_of(g: &crate::geom2d::Geom2D) -> Result<Contour, String> {
     let pts = g.profile("wall").ok_or_else(|| {
         let names = g.profile_names();
-        if names.is_empty() { "the geometry has no open profile: draw the wall as an open sketch or polyline named 'wall'".to_string() } else { format!("the geometry has no open profile named 'wall' (open profiles: {})", names.join(", ")) }
+        if names.is_empty() {
+            "the geometry has no open profile: draw the wall as an open sketch or polyline named 'wall'".to_string()
+        } else {
+            format!("the geometry has no open profile named 'wall' (open profiles: {})", names.join(", "))
+        }
     })?;
     let rmin = pts.iter().map(|q| q[1].abs()).filter(|r| *r > 0.0).fold(f64::INFINITY, f64::min);
     let pts = if rmin.is_finite() { g.profile_tol("wall", (2e-3 * rmin).max(1e-7)).unwrap_or(pts) } else { pts };
@@ -360,10 +398,8 @@ pub fn contour_of(p: &P) -> Result<Contour, String> {
             .geom
             .as_ref()
             .ok_or_else(|| "bind a 2D Geometry Asset with an open profile named 'wall'".to_string())?;
-        let asset = p
-            .project
-            .geometry(gr.asset_id)
-            .ok_or_else(|| format!("geometry asset #{} not found", gr.asset_id))?;
+        let asset =
+            p.project.geometry(gr.asset_id).ok_or_else(|| format!("geometry asset #{} not found", gr.asset_id))?;
         let env = crate::geom::eval::case_env(&p.project.cases, p.case);
         let out = crate::geom::eval::eval_asset(asset, &env, Some(&p.project.geometries))?;
         let pname = gr.profile.as_deref().filter(|s| !s.is_empty()).unwrap_or("wall");
@@ -373,7 +409,8 @@ pub fn contour_of(p: &P) -> Result<Contour, String> {
                 && let Some(pts) = g2.profile(pname)
             {
                 let rmin = pts.iter().map(|q| q[1].abs()).filter(|r| *r > 0.0).fold(f64::INFINITY, f64::min);
-                let pts = if rmin.is_finite() { g2.profile_tol(pname, (2e-3 * rmin).max(1e-7)).unwrap_or(pts) } else { pts };
+                let pts =
+                    if rmin.is_finite() { g2.profile_tol(pname, (2e-3 * rmin).max(1e-7)).unwrap_or(pts) } else { pts };
                 Contour::new(&pts)
             } else {
                 let pts2: Vec<[f64; 2]> = pts3.iter().map(|q| [q[0], q[1]]).collect();
@@ -382,7 +419,8 @@ pub fn contour_of(p: &P) -> Result<Contour, String> {
         } else {
             let names: Vec<&str> = out.preview.open_profiles.keys().map(String::as_str).collect();
             Err(if names.is_empty() {
-                "the bound geometry has no open profile: draw the wall as an open sketch or polyline named 'wall'".to_string()
+                "the bound geometry has no open profile: draw the wall as an open sketch or polyline named 'wall'"
+                    .to_string()
             } else {
                 format!("the bound geometry has no open profile named '{pname}' (open profiles: {})", names.join(", "))
             })
@@ -481,10 +519,19 @@ impl Eq {
         let gas = Gas::new(&path, phase)?;
         let names = gas.species_names();
         if names.len() != mech_names.len() {
-            return Err(format!("Cantera reports {} species in {file} but the thermodynamic data has {}", names.len(), mech_names.len()));
+            return Err(format!(
+                "Cantera reports {} species in {file} but the thermodynamic data has {}",
+                names.len(),
+                mech_names.len()
+            ));
         }
         let map = if names != mech_names {
-            Some(mech_names.iter().map(|n| names.iter().position(|x| x == n).ok_or(format!("species {n} not found by Cantera"))).collect::<Result<Vec<_>, _>>()?)
+            Some(
+                mech_names
+                    .iter()
+                    .map(|n| names.iter().position(|x| x == n).ok_or(format!("species {n} not found by Cantera")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
         } else {
             None
         };
@@ -621,7 +668,18 @@ struct Isen<'a> {
 
 impl<'a> Isen<'a> {
     fn new(mech: &'a Mech, eq: Option<&'a Eq>, equil: bool, s: f64, h0: f64, t: f64, y: &[f64]) -> Isen<'a> {
-        Isen { mech, eq, equil, s, h0, fz: Fz::new(mech, y), y0: y.to_vec(), t_last: t, y_last: y.to_vec(), warm: Warm::default() }
+        Isen {
+            mech,
+            eq,
+            equil,
+            s,
+            h0,
+            fz: Fz::new(mech, y),
+            y0: y.to_vec(),
+            t_last: t,
+            y_last: y.to_vec(),
+            warm: Warm::default(),
+        }
     }
 
     fn state(&mut self, p: f64) -> Result<State, String> {
@@ -754,7 +812,10 @@ fn table(iso: &mut Isen, p0: f64, ratio_max: f64) -> Result<Table, String> {
             break;
         }
         if cold {
-            return Err(format!("the expansion to area ratio {} leaves the thermodynamic data (T < 150 K)", crate::model::fmt_num(ratio_max)));
+            return Err(format!(
+                "the expansion to area ratio {} leaves the thermodynamic data (T < 150 K)",
+                crate::model::fmt_num(ratio_max)
+            ));
         }
         // fine steps near the stagnation state (G ∝ √Δp), then uniform in ln p
         l -= l_step;
@@ -782,11 +843,13 @@ fn at_ratio(iso: &mut Isen, tb: &Table, ratio: f64, supersonic: bool) -> Result<
     let lt = tb.throat.p.ln();
     // bracket from the table (G rises towards the throat on both branches)
     let (a, b, seed) = if supersonic {
-        let j = (tb.it + 1..tb.g.len()).find(|j| tb.g[*j] < target).ok_or("area ratio beyond the tabulated expansion")?;
+        let j =
+            (tb.it + 1..tb.g.len()).find(|j| tb.g[*j] < target).ok_or("area ratio beyond the tabulated expansion")?;
         let hi = if j == tb.it + 1 { lt } else { tb.lp[j - 1].min(lt) };
         (tb.lp[j], hi, j)
     } else {
-        let j = (0..=tb.it).rev().find(|j| tb.g[*j] < target).ok_or("contraction ratio beyond the tabulated isentrope")?;
+        let j =
+            (0..=tb.it).rev().find(|j| tb.g[*j] < target).ok_or("contraction ratio beyond the tabulated isentrope")?;
         let lo = if j == tb.it { lt } else { tb.lp[j + 1].max(lt) };
         (lo, tb.lp[j], j)
     };
@@ -800,7 +863,11 @@ fn at_ratio(iso: &mut Isen, tb: &Table, ratio: f64, supersonic: bool) -> Result<
 
 /// Normal shock (Rankine–Hugoniot): mass, momentum and energy across it, with the downstream density from
 /// `eos(p, h) -> (ρ, T, Y)` (frozen through the shock or equilibrium on both sides). Fixed-point on ρ₁/ρ₂.
-fn normal_shock(s1: &State, mut eos: impl FnMut(f64, f64) -> Result<(f64, f64, Vec<f64>), String>, mech: &Mech) -> Result<State, String> {
+fn normal_shock(
+    s1: &State,
+    mut eos: impl FnMut(f64, f64) -> Result<(f64, f64, Vec<f64>), String>,
+    mech: &Mech,
+) -> Result<State, String> {
     let (r1, u1, p1, h1) = (s1.rho, s1.u, s1.p, s1.h);
     let mut e = 0.2;
     let mut last = None;
@@ -897,7 +964,15 @@ pub struct Steady {
 }
 
 /// Steady frozen or shifting-equilibrium flow along the contour with back pressure `pb`.
-pub fn solve(mech: &Mech, eq: Option<&Eq>, ch: &Chamber, wall: &Contour, equil: bool, pb: f64, opt: &Opts) -> Result<Steady, String> {
+pub fn solve(
+    mech: &Mech,
+    eq: Option<&Eq>,
+    ch: &Chamber,
+    wall: &Contour,
+    equil: bool,
+    pb: f64,
+    opt: &Opts,
+) -> Result<Steady, String> {
     let fz0 = Fz::new(mech, &ch.y0);
     let h0 = fz0.mix.h(ch.t0);
     let s0 = fz0.s(ch.t0, ch.p0);
@@ -1037,7 +1112,8 @@ pub fn solve(mech: &Mech, eq: Option<&Eq>, ch: &Chamber, wall: &Contour, equil: 
                     break;
                 }
             }
-            let l = illinois(|l| is2.state(l.exp()).map(|s| (s.g() - target) / gn), lo.ln(), hi.ln(), 1e-12).or_else(|_| Ok::<f64, String>(s2.p.ln()))?;
+            let l = illinois(|l| is2.state(l.exp()).map(|s| (s.g() - target) / gn), lo.ln(), hi.ln(), 1e-12)
+                .or_else(|_| Ok::<f64, String>(s2.p.ln()))?;
             is2.state(l.exp())?
         } else {
             at_ratio(&mut iso, &tb, r, true)?
@@ -1118,7 +1194,15 @@ fn frozen_at_g(fz: &Fz, s: f64, h0: f64, g: f64, y: &[f64], supersonic: bool, t_
 /// half step, Cantera constant-(ρ, e) reactor for dx/u, frozen expansion to the full step) on stations
 /// clustered quadratically towards the start. First order in the step (Lie projection on ṁ, h₀ per step;
 /// observed 1.5–1.7 on clustered stations).
-pub fn solve_kinetic(mech: &Mech, eq: &mut Eq, ch: &Chamber, wall: &Contour, eqs: &Steady, pb: f64, opt: &Opts) -> Result<Steady, String> {
+pub fn solve_kinetic(
+    mech: &Mech,
+    eq: &mut Eq,
+    ch: &Chamber,
+    wall: &Contour,
+    eqs: &Steady,
+    pb: f64,
+    opt: &Opts,
+) -> Result<Steady, String> {
     let (xt, rt) = wall.throat();
     let at = PI * rt * rt;
     let ae = wall.exit_area();
@@ -1308,7 +1392,17 @@ pub fn ideal(g: f64, r: f64, t0: f64, p0: f64, at: f64, eps: f64, pb: f64) -> Id
     let cf_mom = (2.0 * g * g / (g - 1.0) * k * (1.0 - (pe / p0).powf((g - 1.0) / g))).sqrt();
     let cf = cf_mom + (pe - pb) / p0 * eps;
     let cf_vac = cf_mom + pe / p0 * eps;
-    Ideal { gamma: g, cstar, mach_e: me, pe, cf, cf_vac, mdot: p0 * at / cstar, isp: cstar * cf / G0, isp_vac: cstar * cf_vac / G0 }
+    Ideal {
+        gamma: g,
+        cstar,
+        mach_e: me,
+        pe,
+        cf,
+        cf_vac,
+        mdot: p0 * at / cstar,
+        isp: cstar * cf / G0,
+        isp_vac: cstar * cf_vac / G0,
+    }
 }
 
 // ------------------------------------------------------------------------------------- runtime
@@ -1401,7 +1495,11 @@ pub fn build(rt: &mut Runtime, p: &P, oxidizer: &str, log: &mut Vec<String>) -> 
         crate::model::fmt_num(rc * rc / (r_t * r_t)),
         crate::model::fmt_num(wall.len() / n as f64 * 1e3)
     ));
-    let opts = Opts { n: p.int("n_steady").unwrap_or(200).max(10) as usize, n_kin: p.int("n_kin").unwrap_or(200).max(4) as usize, m_freeze: p.num("m_freeze").unwrap_or(1.1).max(1.0) };
+    let opts = Opts {
+        n: p.int("n_steady").unwrap_or(200).max(10) as usize,
+        n_kin: p.int("n_kin").unwrap_or(200).max(4) as usize,
+        m_freeze: p.num("m_freeze").unwrap_or(1.1).max(1.0),
+    };
     Ok(NozzleRt {
         comp: name,
         pipe: pi,
@@ -1432,7 +1530,10 @@ impl NozzleRt {
         let (xt, _) = w.throat();
         let stride = w.x.len().div_ceil(400).max(1);
         let it = w.x.iter().position(|x| *x >= xt).unwrap_or(0);
-        let wall: Vec<[f32; 2]> = (0..w.x.len()).filter(|i| i % stride == 0 || *i == it || *i == w.x.len() - 1).map(|i| [(w.x[i] - x0) as f32, w.r[i] as f32]).collect();
+        let wall: Vec<[f32; 2]> = (0..w.x.len())
+            .filter(|i| i % stride == 0 || *i == it || *i == w.x.len() - 1)
+            .map(|i| [(w.x[i] - x0) as f32, w.r[i] as f32])
+            .collect();
         let frame = pg.outline.as_ref().map(|o| o.frame).unwrap_or_else(|| {
             let n = pg.path.len().max(1) as f32;
             let c = pg.path.iter().fold([0.0f32; 2], |a, q| [a[0] + q[0] / n, a[1] + q[1] / n]);
@@ -1444,7 +1545,12 @@ impl NozzleRt {
             axisymmetric: true,
             throat: Some(xt),
             marks: vec![("throat".into(), xt), ("exit".into(), w.len() as f32)],
-            dyn_marks: vec![DynMark { label: "normal shock".into(), comp: self.comp.clone(), channel: "shock position (from throat)".into(), offset: xt }],
+            dyn_marks: vec![DynMark {
+                label: "normal shock".into(),
+                comp: self.comp.clone(),
+                channel: "shock position (from throat)".into(),
+                offset: xt,
+            }],
             back_pressure: Some((self.comp.clone(), "back pressure".into())),
             stations: vec![],
             frame,
@@ -1511,7 +1617,25 @@ impl NozzleRt {
             }
         }
         self.thrust = thrust;
-        let mut o = vec![pc, pc * 1e-5, tc, mdot_t, mdot_e, thrust, isp, cstar, cf, qt.u / qt.c, qe.u / qe.c, qe.p, qe.t, qe.u, pb, shock.0, shock.1];
+        let mut o = vec![
+            pc,
+            pc * 1e-5,
+            tc,
+            mdot_t,
+            mdot_e,
+            thrust,
+            isp,
+            cstar,
+            cf,
+            qt.u / qt.c,
+            qe.u / qe.c,
+            qe.p,
+            qe.t,
+            qe.u,
+            pb,
+            shock.0,
+            shock.1,
+        ];
         for k in &self.species {
             o.push(rt.x_frac(&p.y[(n - 1) * rt.ns..n * rt.ns], *k));
         }
@@ -1531,11 +1655,25 @@ impl NozzleRt {
     }
 
     /// Steady analysis of the final chamber state: curves, metrics and log lines.
-    pub fn finish(&mut self, rt: &Runtime, metrics: &mut Vec<(String, String, f64, String)>, curves: &mut Vec<Curve>, log: &mut dyn FnMut(String)) {
+    pub fn finish(
+        &mut self,
+        rt: &Runtime,
+        metrics: &mut Vec<(String, String, f64, String)>,
+        curves: &mut Vec<Curve>,
+        log: &mut dyn FnMut(String),
+    ) {
         let name = self.comp.clone();
         // transient result at the end of the run
         for (i, (n, u)) in NAMES.iter().enumerate() {
-            if matches!(*n, "thrust" | "specific impulse" | "characteristic velocity c*" | "thrust coefficient" | "chamber pressure" | "exit Mach number") {
+            if matches!(
+                *n,
+                "thrust"
+                    | "specific impulse"
+                    | "characteristic velocity c*"
+                    | "thrust coefficient"
+                    | "chamber pressure"
+                    | "exit Mach number"
+            ) {
                 metrics.push((name.clone(), format!("{n} (final, transient)"), self.out[i], u.to_string()));
             }
         }
@@ -1547,7 +1685,10 @@ impl NozzleRt {
         let pb = vb.map(|v| rt.vols[v].p).unwrap_or(0.0);
         let mech = rt.mech.clone();
         if ch.p0 <= 2.0 * pb.max(1.0) {
-            log(format!("{name}: steady analysis skipped: the chamber pressure {} Pa is too low for a choked nozzle", crate::model::fmt_num(ch.p0)));
+            log(format!(
+                "{name}: steady analysis skipped: the chamber pressure {} Pa is too low for a choked nozzle",
+                crate::model::fmt_num(ch.p0)
+            ));
             return;
         }
         let x0 = self.wall.x0();
@@ -1611,10 +1752,13 @@ impl NozzleRt {
             curves.push(curve(&comp, "temperature", "K", &s.x[..], s.st.iter().map(|q| q.t).collect(), false));
             curves.push(curve(&comp, "velocity", "m/s", &s.x[..], s.st.iter().map(|q| q.u).collect(), false));
             for (k, n) in &sp {
-                let xk: Vec<f64> = s.st.iter().map(|q| {
-                    let w = mech.mean_w(&q.y);
-                    q.y[*k] * w / mech.species[*k].w
-                }).collect();
+                let xk: Vec<f64> =
+                    s.st.iter()
+                        .map(|q| {
+                            let w = mech.mean_w(&q.y);
+                            q.y[*k] * w / mech.species[*k].w
+                        })
+                        .collect();
                 curves.push(curve(&comp, &format!("X {n}"), "-", &s.x[..], xk, false));
             }
             let mut m = |n: &str, v: f64, u: &str| metrics.push((comp.clone(), n.into(), v, u.into()));
@@ -1648,7 +1792,10 @@ impl NozzleRt {
                 crate::model::fmt_num(s.at_pb.isp),
                 crate::model::fmt_num(pb),
                 crate::model::fmt_num(s.vacuum.isp),
-                s.shock.as_ref().map(|sh| format!(", normal shock at A/A_t = {}", crate::model::fmt_num(sh.area_ratio))).unwrap_or_default()
+                s.shock
+                    .as_ref()
+                    .map(|sh| format!(", normal shock at A/A_t = {}", crate::model::fmt_num(sh.area_ratio)))
+                    .unwrap_or_default()
             ));
             for n in &s.notes {
                 log(format!("{name} ({}): {n}", s.model.label()));
@@ -1678,11 +1825,23 @@ impl NozzleRt {
 
 /// Model checks of the rocket nozzles.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
-    let wired = |id: u32, interface: &str| p.connections.iter().any(|c| (c.a.comp == id && c.a.interface == interface) || (c.b.comp == id && c.b.interface == interface));
+    let wired = |id: u32, interface: &str| {
+        p.connections
+            .iter()
+            .any(|c| (c.a.comp == id && c.a.interface == interface) || (c.b.comp == id && c.b.interface == interface))
+    };
     let peers = |id: u32, interface: &str| -> Vec<&Component> {
         p.connections
             .iter()
-            .filter_map(|c| if c.a.comp == id && c.a.interface == interface { Some(c.b.comp) } else if c.b.comp == id && c.b.interface == interface { Some(c.a.comp) } else { None })
+            .filter_map(|c| {
+                if c.a.comp == id && c.a.interface == interface {
+                    Some(c.b.comp)
+                } else if c.b.comp == id && c.b.interface == interface {
+                    Some(c.a.comp)
+                } else {
+                    None
+                }
+            })
             .filter_map(|i| p.comp(i))
             .collect()
     };
@@ -1700,15 +1859,21 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             err(e);
         }
         let mut warn = |m: String| out.push(Issue { error: false, comp: id, conn: None, msg: m });
-        if wired(c.id, "in") && !peers(c.id, "in").iter().any(|x| matches!(x.kind.as_str(), "gas_combustor" | "gas_volume")) {
-            warn("'in' is not wired to a Combustor or Volume: the stagnation state is taken from the first cell".into());
+        if wired(c.id, "in")
+            && !peers(c.id, "in").iter().any(|x| matches!(x.kind.as_str(), "gas_combustor" | "gas_volume"))
+        {
+            warn(
+                "'in' is not wired to a Combustor or Volume: the stagnation state is taken from the first cell".into(),
+            );
         }
         let chem = match c.params.get("chem") {
             Some(Value::Choice(s)) => s.clone(),
             _ => CHEM_EQ.to_string(),
         };
         if chem != CHEM_FROZEN && !cantera::available() {
-            warn(format!("'{chem}' needs Cantera (scripts/build_cantera.sh): without it equilibrium is complete combustion and kinetics a global one-step rate"));
+            warn(format!(
+                "'{chem}' needs Cantera (scripts/build_cantera.sh): without it equilibrium is complete combustion and kinetics a global one-step rate"
+            ));
         }
         if p.study.kind != crate::model::StudyKind::Transient {
             warn("the rocket nozzle runs in the Transient study only".into());
@@ -1721,13 +1886,22 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             continue;
         }
         let mut err = |m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
-        if wired(c.id, "in") && !peers(c.id, "in").iter().any(|x| matches!(x.kind.as_str(), "gas_combustor" | "gas_volume")) {
-            err(format!("the {model} model needs a Combustor or Volume at 'in': its gas is the stagnation state of the inflow"));
+        if wired(c.id, "in")
+            && !peers(c.id, "in").iter().any(|x| matches!(x.kind.as_str(), "gas_combustor" | "gas_volume"))
+        {
+            err(format!(
+                "the {model} model needs a Combustor or Volume at 'in': its gas is the stagnation state of the inflow"
+            ));
         }
-        if wired(c.id, "out") && !peers(c.id, "out").iter().any(|x| matches!(x.kind.as_str(), "gas_ambient" | "gas_volume" | "gas_combustor")) {
+        if wired(c.id, "out")
+            && !peers(c.id, "out")
+                .iter()
+                .any(|x| matches!(x.kind.as_str(), "gas_ambient" | "gas_volume" | "gas_combustor"))
+        {
             err(format!("the {model} model needs an Ambient or Volume at 'out' (the back pressure)"));
         }
-        let (nx, nr, nt) = (pp.int("n_ax").unwrap_or(120), pp.int("n_rad").unwrap_or(30), pp.int("n_theta").unwrap_or(24));
+        let (nx, nr, nt) =
+            (pp.int("n_ax").unwrap_or(120), pp.int("n_rad").unwrap_or(30), pp.int("n_theta").unwrap_or(24));
         if nx < 20 || nr < 4 {
             err("at least 20 axial and 4 radial cells".into());
         }
@@ -1745,12 +1919,17 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             warn("the Courant number is clamped to 0.05 … 0.9 (0.3–0.6 recommended)".into());
         }
         let ext = match c.params.get("domain") {
-            Some(Value::Choice(d)) if d == DOMAIN_EXT => Some((pp.int("ext_nx").unwrap_or(40).max(2) as usize, pp.int("ext_nr").unwrap_or(12).max(1) as usize)),
+            Some(Value::Choice(d)) if d == DOMAIN_EXT => {
+                Some((pp.int("ext_nx").unwrap_or(40).max(2) as usize, pp.int("ext_nr").unwrap_or(12).max(1) as usize))
+            }
             _ => None,
         };
         if ext.is_some() {
             if pp.num("ext_len").unwrap_or(10.0) < 1.0 || pp.num("ext_rad").unwrap_or(3.0) < 1.2 {
-                warn("the external region should reach at least 1 exit radius downstream and 1.2 exit radii outwards".into());
+                warn(
+                    "the external region should reach at least 1 exit radius downstream and 1.2 exit radii outwards"
+                        .into(),
+                );
             }
             if !dim3
                 && let Ok(v) = pp.vec3("v_amb")
@@ -1760,11 +1939,15 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 let along = (v[0] * d[0] + v[1] * d[1] + v[2] * d[2]) / l;
                 let cross = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] - along * along).max(0.0).sqrt();
                 if cross > 1e-6 {
-                    warn(format!("the 2D axisymmetric model uses only the axial component of the ambient flow velocity: the cross flow of {} m/s is ignored (use 3D)", crate::model::fmt_num(cross)));
+                    warn(format!(
+                        "the 2D axisymmetric model uses only the axial component of the ambient flow velocity: the cross flow of {} m/s is ignored (use 3D)",
+                        crate::model::fmt_num(cross)
+                    ));
                 }
             }
         }
-        let cells = super::nozzle_fv::grid::n_cells(nx.max(8) as usize, nr.max(3) as usize, nt.max(8) as usize, !dim3, ext);
+        let cells =
+            super::nozzle_fv::grid::n_cells(nx.max(8) as usize, nr.max(3) as usize, nt.max(8) as usize, !dim3, ext);
         if cells > 250_000 {
             warn(format!("{cells} cells: expect a long run (the explicit time step is set by the smallest cell)"));
         }
@@ -1779,7 +1962,16 @@ mod tests {
 
     /// Equilibrium products of gaseous H2/O2 at O/F = 6, 7 MPa (Gibbs minimization with the h2o2.yaml
     /// NASA-7 data, independent numpy calculation): T0 = 3595.217 K. Mass fractions of H2, H, O, O2, OH, H2O, HO2, H2O2.
-    const Y_CH: [(&str, f64); 8] = [("H2", 0.038108), ("H", 0.003341), ("O", 0.006622), ("O2", 0.012951), ("OH", 0.069539), ("H2O", 0.869274), ("HO2", 0.000120), ("H2O2", 0.000044)];
+    const Y_CH: [(&str, f64); 8] = [
+        ("H2", 0.038108),
+        ("H", 0.003341),
+        ("O", 0.006622),
+        ("O2", 0.012951),
+        ("OH", 0.069539),
+        ("H2O", 0.869274),
+        ("HO2", 0.000120),
+        ("H2O2", 0.000044),
+    ];
 
     fn chamber(mech: &Mech) -> Chamber {
         let mut y = vec![0.0; mech.n()];

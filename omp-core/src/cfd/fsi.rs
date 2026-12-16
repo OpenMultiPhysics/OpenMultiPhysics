@@ -12,7 +12,7 @@
 //!   voxelized shape of the simplified coupling), the distribution of a resultant force and torque over the nodes and
 //!   closed surfaces of the part for the voxelizer.
 
-use super::geom::{add, cross, dot, norm, qconj, qmul, qrot, scale, sub, unit, Tri, V3};
+use super::geom::{Tri, V3, add, cross, dot, norm, qconj, qmul, qrot, scale, sub, unit};
 use crate::assemble::NodeSet;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -181,7 +181,10 @@ impl Flex {
     /// `set.nodes`).
     pub fn new(set: &NodeSet, states: &[[f64; 13]]) -> Result<Flex, String> {
         if set.mp.is_some() {
-            return Err(format!("{}: CFD fluid loads need an FE part with 'Elastic (corotational / ANCF)' physics (not a multiphysics part)", set.label));
+            return Err(format!(
+                "{}: CFD fluid loads need an FE part with 'Elastic (corotational / ANCF)' physics (not a multiphysics part)",
+                set.label
+            ));
         }
         let kind = match set.part_dim {
             1 => FlexKind::Line,
@@ -203,14 +206,20 @@ impl Flex {
                     segs.push([a, b]);
                 }
                 if segs.is_empty() {
-                    return Err(format!("{}: the connection area contains no complete line elements (select all nodes of the elements that are in the flow)", set.label));
+                    return Err(format!(
+                        "{}: the connection area contains no complete line elements (select all nodes of the elements that are in the flow)",
+                        set.label
+                    ));
                 }
             }
             _ => {
                 for (fnodes, av) in &set.facets {
                     let nrm = unit(*av);
                     for t in facet_tris(fnodes) {
-                        let (Some(&a), Some(&b), Some(&c)) = (index.get(&t[0]), index.get(&t[1]), index.get(&t[2])) else { continue };
+                        let (Some(&a), Some(&b), Some(&c)) = (index.get(&t[0]), index.get(&t[1]), index.get(&t[2]))
+                        else {
+                            continue;
+                        };
                         let (pa, pb, pc) = (ref_pos[a as usize], ref_pos[b as usize], ref_pos[c as usize]);
                         let ar = 0.5 * norm(cross(sub(pb, pa), sub(pc, pa)));
                         for k in [a, b, c] {
@@ -220,7 +229,10 @@ impl Flex {
                     }
                 }
                 if tris.is_empty() {
-                    return Err(format!("{}: the connection area contains no surface faces (solids: boundary faces, shells: elements whose nodes are all in the area); select the whole wetted surface", set.label));
+                    return Err(format!(
+                        "{}: the connection area contains no surface faces (solids: boundary faces, shells: elements whose nodes are all in the area); select the whole wetted surface",
+                        set.label
+                    ));
                 }
             }
         }
@@ -344,10 +356,17 @@ impl Flex {
                     return (x, v);
                 }
                 let r = self.section_offset(n, s, off);
-                let w = if self.rot { add(scale(self.wn[n[0] as usize], 1.0 - s), scale(self.wn[n[1] as usize], s)) } else { [0.0; 3] };
+                let w = if self.rot {
+                    add(scale(self.wn[n[0] as usize], 1.0 - s), scale(self.wn[n[1] as usize], s))
+                } else {
+                    [0.0; 3]
+                };
                 (add(x, r), add(v, cross(w, r)))
             }
-            Anchor::Rigid(p) => (add(self.c, qrot(self.q, sub(p, self.ref_c))), add(self.v, cross(self.w, qrot(self.q, sub(p, self.ref_c))))),
+            Anchor::Rigid(p) => (
+                add(self.c, qrot(self.q, sub(p, self.ref_c))),
+                add(self.v, cross(self.w, qrot(self.q, sub(p, self.ref_c)))),
+            ),
         }
     }
 
@@ -382,7 +401,8 @@ impl Flex {
         }
         for (a, fk) in m.at.iter().zip(f) {
             if let Anchor::Seg(n, s, off) = *a
-                && off != [0.0; 2] {
+                && off != [0.0; 2]
+            {
                 let t = cross(self.section_offset(n, s, off), *fk);
                 out[n[0] as usize] = add(out[n[0] as usize], scale(t, 1.0 - s));
                 out[n[1] as usize] = add(out[n[1] as usize], scale(t, s));
@@ -410,8 +430,10 @@ impl Flex {
         let mut m = Markers { two_sided: self.kind == FlexKind::Shell, ..Default::default() };
         if !dim3 && self.kind != FlexKind::Line {
             for (t, a, b) in self.slice(z0) {
-                let pa = bary([self.ref_pos[t[0] as usize], self.ref_pos[t[1] as usize], self.ref_pos[t[2] as usize]], a);
-                let pb = bary([self.ref_pos[t[0] as usize], self.ref_pos[t[1] as usize], self.ref_pos[t[2] as usize]], b);
+                let pa =
+                    bary([self.ref_pos[t[0] as usize], self.ref_pos[t[1] as usize], self.ref_pos[t[2] as usize]], a);
+                let pb =
+                    bary([self.ref_pos[t[0] as usize], self.ref_pos[t[1] as usize], self.ref_pos[t[2] as usize]], b);
                 let l = norm(sub(pb, pa));
                 let nr = self.tris.iter().find(|x| x.0 == t).map(|x| x.1).unwrap_or([0.0; 3]);
                 let n2 = unit([nr[0], nr[1], 0.0]);
@@ -446,7 +468,11 @@ impl Flex {
                             for k in 0..nr {
                                 let th = 2.0 * PI * (k as f64 + 0.5) / nr as f64;
                                 let off = [0.5 * wy * th.cos(), 0.5 * wy * th.sin()];
-                                m.push(Anchor::Seg(*s, f, off), ds * perim / nr as f64, add(scale(ey, th.cos()), scale(ez, th.sin())));
+                                m.push(
+                                    Anchor::Seg(*s, f, off),
+                                    ds * perim / nr as f64,
+                                    add(scale(ey, th.cos()), scale(ez, th.sin())),
+                                );
                             }
                         } else {
                             // the four sides of the rectangle
@@ -459,7 +485,11 @@ impl Flex {
                                 let k = ((len / h).ceil() as usize).max(1);
                                 for j in 0..k {
                                     let u = (j as f64 + 0.5) / k as f64 * len;
-                                    m.push(Anchor::Seg(*s, f, [c0[0] + d[0] * u, c0[1] + d[1] * u]), ds * len / k as f64, nrm);
+                                    m.push(
+                                        Anchor::Seg(*s, f, [c0[0] + d[0] * u, c0[1] + d[1] * u]),
+                                        ds * len / k as f64,
+                                        nrm,
+                                    );
                                 }
                             }
                         }
@@ -548,7 +578,11 @@ impl Flex {
     pub fn distribute(&self, f: V3, tq: V3) -> Vec<V3> {
         let ws: f64 = self.weight.iter().sum::<f64>().max(1e-300);
         let alpha = solve3_reg(self.j_tensor(self.c), tq);
-        self.pos.iter().zip(&self.weight).map(|(x, w)| scale(add(scale(f, 1.0 / ws), cross(alpha, sub(*x, self.c))), *w)).collect()
+        self.pos
+            .iter()
+            .zip(&self.weight)
+            .map(|(x, w)| scale(add(scale(f, 1.0 / ws), cross(alpha, sub(*x, self.c))), *w))
+            .collect()
     }
 
     /// Nodal buoyancy [N] in a fluid of density `rho` under the gravity `g`, at the current shape: solids from the
@@ -658,7 +692,8 @@ impl Flex {
             }
             FlexKind::Line => {
                 let (circ, wy, wz, _) = self.section;
-                let (ry, rz) = if circ { (0.5 * wy.max(t), 0.5 * wy.max(t)) } else { (0.5 * wy.max(t), 0.5 * wz.max(t)) };
+                let (ry, rz) =
+                    if circ { (0.5 * wy.max(t), 0.5 * wy.max(t)) } else { (0.5 * wy.max(t), 0.5 * wz.max(t)) };
                 let ns = if circ { 10 } else { 4 };
                 for s in &self.segs {
                     let (a, b) = (p(s[0]), p(s[1]));
@@ -667,7 +702,8 @@ impl Flex {
                         (0..ns)
                             .map(|k| {
                                 let th = 2.0 * PI * (k as f64 + if circ { 0.0 } else { 0.5 }) / ns as f64;
-                                let (cy, cz) = if circ { (th.cos(), th.sin()) } else { (th.cos().signum(), th.sin().signum()) };
+                                let (cy, cz) =
+                                    if circ { (th.cos(), th.sin()) } else { (th.cos().signum(), th.sin().signum()) };
                                 add(c, add(scale(ey, ry * cy), scale(ez, rz * cz)))
                             })
                             .collect()
@@ -690,7 +726,8 @@ impl Flex {
     /// the barycentric coordinates of the two ends of its intersection segment.
     pub fn slice(&self, z0: f64) -> Vec<([u32; 3], [f64; 3], [f64; 3])> {
         let mut out = vec![];
-        let span = self.ref_pos.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max) - self.ref_pos.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        let span = self.ref_pos.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max)
+            - self.ref_pos.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
         let eps = 1e-9 * span.max(1e-9);
         for (t, _) in &self.tris {
             // nodes exactly on the plane count as slightly above it (no doubled points)
@@ -722,7 +759,9 @@ impl Flex {
         let rel = |q: V3| -> [f64; 2] { [q[0] - self.ref_c[0], q[1] - self.ref_c[1]] };
         let (p, r) = match self.kind {
             FlexKind::Line => {
-                let chain = chain(&self.segs).ok_or_else(|| format!("{}: the line elements must form one unbranched chain for a 2D CFD domain", self.label))?;
+                let chain = chain(&self.segs).ok_or_else(|| {
+                    format!("{}: the line elements must form one unbranched chain for a 2D CFD domain", self.label)
+                })?;
                 (chain.iter().map(|k| rel(self.ref_pos[*k as usize])).collect::<Vec<_>>(), 0.5 * self.section.1.max(t))
             }
             _ => {
@@ -730,17 +769,29 @@ impl Flex {
                     .slice(z0)
                     .iter()
                     .map(|(tr, a, b)| {
-                        let p3 = [self.ref_pos[tr[0] as usize], self.ref_pos[tr[1] as usize], self.ref_pos[tr[2] as usize]];
+                        let p3 =
+                            [self.ref_pos[tr[0] as usize], self.ref_pos[tr[1] as usize], self.ref_pos[tr[2] as usize]];
                         [rel(bary(p3, *a)), rel(bary(p3, *b))]
                     })
                     .collect();
                 let loops = join_segments(&segs);
                 if loops.is_empty() {
-                    return Err(format!("{}: the part does not cross the plane z = {} m of the 2D CFD domain", self.label, z0));
+                    return Err(format!(
+                        "{}: the part does not cross the plane z = {} m of the 2D CFD domain",
+                        self.label, z0
+                    ));
                 }
                 if self.kind == FlexKind::Solid {
-                    let area = |l: &Vec<[f64; 2]>| -> f64 { (0..l.len()).map(|i| l[i][0] * l[(i + 1) % l.len()][1] - l[(i + 1) % l.len()][0] * l[i][1]).sum::<f64>().abs() };
-                    let best = loops.into_iter().max_by(|a, b| area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+                    let area = |l: &Vec<[f64; 2]>| -> f64 {
+                        (0..l.len())
+                            .map(|i| l[i][0] * l[(i + 1) % l.len()][1] - l[(i + 1) % l.len()][0] * l[i][1])
+                            .sum::<f64>()
+                            .abs()
+                    };
+                    let best = loops
+                        .into_iter()
+                        .max_by(|a, b| area(a).partial_cmp(&area(b)).unwrap_or(std::cmp::Ordering::Equal))
+                        .unwrap();
                     return Ok(best);
                 }
                 (loops.into_iter().max_by_key(|l| l.len()).unwrap(), 0.5 * t)
@@ -815,7 +866,8 @@ fn join_segments(segs: &[[[f64; 2]; 2]]) -> Vec<Vec<[f64; 2]>> {
     let mut used = vec![false; segs.len()];
     let mut out = vec![];
     // open polylines start at ends used once, then the closed loops
-    let mut starts: Vec<usize> = (0..segs.len()).filter(|i| at[&key(segs[*i][0])].len() == 1 || at[&key(segs[*i][1])].len() == 1).collect();
+    let mut starts: Vec<usize> =
+        (0..segs.len()).filter(|i| at[&key(segs[*i][0])].len() == 1 || at[&key(segs[*i][1])].len() == 1).collect();
     starts.extend(0..segs.len());
     for st in starts {
         if used[st] {
@@ -823,7 +875,8 @@ fn join_segments(segs: &[[[f64; 2]; 2]]) -> Vec<Vec<[f64; 2]>> {
         }
         used[st] = true;
         let s = segs[st];
-        let (mut line, mut end) = if at[&key(s[1])].len() == 1 { (vec![s[1], s[0]], s[0]) } else { (vec![s[0], s[1]], s[1]) };
+        let (mut line, mut end) =
+            if at[&key(s[1])].len() == 1 { (vec![s[1], s[0]], s[0]) } else { (vec![s[0], s[1]], s[1]) };
         while let Some(&nx) = at.get(&key(end)).and_then(|v| v.iter().find(|i| !used[**i])) {
             used[nx] = true;
             let q = segs[nx];
@@ -899,7 +952,10 @@ fn max_eigvec4(mut a: [[f64; 4]; 4], prev: [f64; 4]) -> [f64; 4] {
         row[i] = 1.0;
     }
     for _ in 0..60 {
-        let off: f64 = (0..4).flat_map(|i| (0..4).filter(move |j| *j != i).map(move |j| (i, j))).map(|(i, j)| a[i][j] * a[i][j]).sum();
+        let off: f64 = (0..4)
+            .flat_map(|i| (0..4).filter(move |j| *j != i).map(move |j| (i, j)))
+            .map(|(i, j)| a[i][j] * a[i][j])
+            .sum();
         if off < 1e-28 * scale_a * scale_a {
             break;
         }
@@ -944,9 +1000,18 @@ fn solve3_reg(j: [[f64; 3]; 3], b: V3) -> V3 {
     if tr <= 1e-300 {
         return [0.0; 3];
     }
-    let eps = 1e-6 * tr;
-    let m = [[j[0][0] + eps, j[0][1], j[0][2]], [j[1][0], j[1][1] + eps, j[1][2]], [j[2][0], j[2][1], j[2][2] + eps]];
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let det3 = |m: [[f64; 3]; 3]| -> f64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let scale3 = (tr / 3.0).powi(3);
+    let m = if det3(j).abs() > 1e-12 * scale3 {
+        j
+    } else {
+        let eps = 1e-6 * tr;
+        [[j[0][0] + eps, j[0][1], j[0][2]], [j[1][0], j[1][1] + eps, j[1][2]], [j[2][0], j[2][1], j[2][2] + eps]]
+    };
+    let det = det3(m);
     if det.abs() < 1e-300 {
         return [0.0; 3];
     }
@@ -955,7 +1020,7 @@ fn solve3_reg(j: [[f64; 3]; 3], b: V3) -> V3 {
         for r in 0..3 {
             c[r][k] = b[r];
         }
-        c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1]) - c[0][1] * (c[1][0] * c[2][2] - c[1][2] * c[2][0]) + c[0][2] * (c[1][0] * c[2][1] - c[1][1] * c[2][0])
+        det3(c)
     };
     [col(0) / det, col(1) / det, col(2) / det]
 }
@@ -989,7 +1054,8 @@ mod tests {
         // unit square plate of two triangles
         let pos = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
         let set = set_of(vec![10, 11, 12, 13], pos.clone(), vec![(vec![10, 11, 12, 13], [0.0, 0.0, 1.0])], 2);
-        let st: Vec<[f64; 13]> = pos.iter().map(|p| [p[0], p[1], p[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        let st: Vec<[f64; 13]> =
+            pos.iter().map(|p| [p[0], p[1], p[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
         let mut f = Flex::new(&set, &st).unwrap();
         let m = f.markers(0.1, true, 0.1, 0.0);
         let a: f64 = m.area.iter().sum();

@@ -25,22 +25,16 @@
 //!   the unit budget, leaving $(1 - D_{\text{start}})_+$ for repeating steady-state cycles at rate $\dot{D}_{\text{ss}}$:
 //!   $$L_{\text{ref}} = \frac{(1 - D_{\text{start}})_+}{\dot{D}_{\text{ss}}}$$
 
-use crate::assemble::P;
-use crate::library::{choice, num, text, ParamDef};
+use crate::comp_def::{ParamDef, choice, num, text};
 use crate::life::monitor::Report;
-use crate::life::presets::{
-    builtin_operating_preset, resolve_projection_preset, ProjectionPreset, OPERATING_PRESETS,
-};
+use crate::life::presets::{OPERATING_PRESETS, ProjectionPreset, builtin_operating_preset, resolve_projection_preset};
+use crate::params::P;
 
 /// Default operating hours in a calendar year (continuous 24/7 operation).
 pub const HOURS_PER_YEAR: f64 = 8760.0;
 
 /// Window selection choices for life monitors.
-pub const WINDOW_MODES: &[&str] = &[
-    "Full run (after t_skip)",
-    "Last steady-state period",
-    "Startup + steady state",
-];
+pub const WINDOW_MODES: &[&str] = &["Full run (after t_skip)", "Last steady-state period", "Startup + steady state"];
 
 /// Evaluation window strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +129,8 @@ impl ProjectionSpec {
         let preset_applied = if let Some(pr) = builtin_operating_preset(&op_choice) {
             apply_preset(&mut s, &pr);
             true
-        } else if op_choice == OPERATING_PRESETS[5] || !user_preset.trim().is_empty() || !preset_json.trim().is_empty() {
+        } else if op_choice == OPERATING_PRESETS[5] || !user_preset.trim().is_empty() || !preset_json.trim().is_empty()
+        {
             if let Some(pr) = resolve_projection_preset(&user_preset, &preset_json) {
                 apply_preset(&mut s, &pr);
                 true
@@ -153,11 +148,12 @@ impl ProjectionSpec {
                 .and_then(|_| p.num(k).ok())
                 .is_some_and(|v| v.is_finite() && (v - lib_default).abs() > 1e-9 * lib_default.abs().max(1.0))
         };
-        let is_non_default_choice = |k: &str, lib_default: &str| -> bool {
-            p.get_opt(k).is_some() && p.choice(k) != lib_default
-        };
+        let is_non_default_choice =
+            |k: &str, lib_default: &str| -> bool { p.get_opt(k).is_some() && p.choice(k) != lib_default };
 
-        if p.get_opt("window_mode").is_some() && (!preset_applied || is_non_default_choice("window_mode", WINDOW_MODES[0])) {
+        if p.get_opt("window_mode").is_some()
+            && (!preset_applied || is_non_default_choice("window_mode", WINDOW_MODES[0]))
+        {
             s.window_mode = WindowMode::from_choice(&p.choice("window_mode"));
         }
         let cp = p.get_opt("cycle_period").and_then(|_| p.num("cycle_period").ok()).unwrap_or(0.0);
@@ -324,14 +320,9 @@ pub fn series_weibull_quantile(mechanisms: &[(f64, f64)], target_q: f64) -> f64 
         let (eta, beta) = active[0];
         return eta * h_target.powf(1.0 / beta);
     }
-    let hazard = |t: f64| -> f64 {
-        active.iter().map(|&(eta, beta)| (t / eta).powf(beta)).sum()
-    };
+    let hazard = |t: f64| -> f64 { active.iter().map(|&(eta, beta)| (t / eta).powf(beta)).sum() };
     // Exact upper bound: minimum single-mechanism quantile (since sum >= single term).
-    let hi = active
-        .iter()
-        .map(|&(eta, beta)| eta * h_target.powf(1.0 / beta))
-        .fold(f64::INFINITY, f64::min);
+    let hi = active.iter().map(|&(eta, beta)| eta * h_target.powf(1.0 / beta)).fold(f64::INFINITY, f64::min);
     let beta_min = active.iter().map(|&(_, b)| b).fold(f64::INFINITY, f64::min);
     let mut lo = hi / (active.len() as f64).powf(1.0 / beta_min.max(0.1));
     while hazard(lo) > h_target && lo > 1e-300 {
@@ -382,12 +373,7 @@ pub struct ProjectedLife {
 
 /// Project a single window's damage `damage` over duration `span_s` [s] to operating life and
 /// Weibull reliability quantiles.
-pub fn project_life(
-    damage: f64,
-    span_s: f64,
-    cycles_in_span: Option<f64>,
-    spec: &ProjectionSpec,
-) -> ProjectedLife {
+pub fn project_life(damage: f64, span_s: f64, cycles_in_span: Option<f64>, spec: &ProjectionSpec) -> ProjectedLife {
     let duty = spec.duty_factor.clamp(1e-6, 1.0);
     let op_h = spec.op_hours_per_year.max(1.0);
     if !(damage > 0.0) || !(span_s > 0.0) {
@@ -418,16 +404,9 @@ pub fn project_life(
     let b10_yr = b10_h / op_h;
     let b1_h = operating_time_h * weibull_quantile_ratio(0.01, spec.ref_quantile, spec.weibull_beta);
     let weibull_eta_h = weibull_eta(operating_time_h, spec.ref_quantile, spec.weibull_beta);
-    let life_margin = if spec.design_life_years > 0.0 {
-        Some(operating_life_yr / spec.design_life_years)
-    } else {
-        None
-    };
-    let b10_margin = if spec.design_life_years > 0.0 {
-        Some(b10_yr / spec.design_life_years)
-    } else {
-        None
-    };
+    let life_margin =
+        if spec.design_life_years > 0.0 { Some(operating_life_yr / spec.design_life_years) } else { None };
+    let b10_margin = if spec.design_life_years > 0.0 { Some(b10_yr / spec.design_life_years) } else { None };
     ProjectedLife {
         damage,
         damage_rate_per_h,
@@ -513,11 +492,8 @@ pub fn project_from_life_h(
         };
     }
     let operating_time_h = life_h / duty;
-    let damage_rate_per_h = if span_s > 0.0 && damage > 0.0 {
-        (damage / (span_s / 3600.0)) * duty
-    } else {
-        1.0 / operating_time_h
-    };
+    let damage_rate_per_h =
+        if span_s > 0.0 && damage > 0.0 { (damage / (span_s / 3600.0)) * duty } else { 1.0 / operating_time_h };
     let annual_damage = damage_rate_per_h * op_h;
     let operating_life_yr = operating_time_h / op_h;
     let cycle_life = cycles_in_span.filter(|&c| c > 0.0 && repeats.is_finite()).map(|c| c * repeats);
@@ -525,16 +501,9 @@ pub fn project_from_life_h(
     let b10_yr = b10_h / op_h;
     let b1_h = operating_time_h * weibull_quantile_ratio(0.01, spec.ref_quantile, spec.weibull_beta);
     let weibull_eta_h = weibull_eta(operating_time_h, spec.ref_quantile, spec.weibull_beta);
-    let life_margin = if spec.design_life_years > 0.0 {
-        Some(operating_life_yr / spec.design_life_years)
-    } else {
-        None
-    };
-    let b10_margin = if spec.design_life_years > 0.0 {
-        Some(b10_yr / spec.design_life_years)
-    } else {
-        None
-    };
+    let life_margin =
+        if spec.design_life_years > 0.0 { Some(operating_life_yr / spec.design_life_years) } else { None };
+    let b10_margin = if spec.design_life_years > 0.0 { Some(b10_yr / spec.design_life_years) } else { None };
     ProjectedLife {
         damage,
         damage_rate_per_h,

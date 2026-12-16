@@ -112,7 +112,7 @@
 //! ```
 
 pub mod ad;
-pub(crate) mod adjoint_dispatch;
+pub mod adjoint_dispatch;
 pub mod bo;
 pub mod calibrate;
 pub mod cmaes;
@@ -135,14 +135,13 @@ pub mod schema;
 pub mod surrogate;
 
 pub use engine::{
-    optimize_fn, optimize_fn_grad, optimize_fn_multifidelity, optimize_grad_provider, partial_opt_result,
-    project_for_case, run_doe, run_doe_cases, run_monte_carlo, run_monte_carlo_cases, run_optimization,
-    run_optimization_cases, screen_from_result, train_surrogates_from_result, McMsg, OptMsg,
+    McMsg, OptMsg, optimize_fn, optimize_fn_grad, optimize_fn_multifidelity, optimize_grad_provider,
+    partial_opt_result, project_for_case, run_doe, run_doe_cases, run_monte_carlo, run_monte_carlo_cases,
+    run_optimization, run_optimization_cases, screen_from_result, train_surrogates_from_result,
 };
 pub use onnx_npu::{
-    encode_json_mlp_onnx, probe_npu_runtime, CompiledPinnInference, InferenceBackend,
-    JsonMlpLayerSpec, JsonMlpSpec, NpuRuntimeInfo, OnnxModelSession, PolicyActivation,
-    WeightMatrix,
+    CompiledPinnInference, InferenceBackend, JsonMlpLayerSpec, JsonMlpSpec, NpuRuntimeInfo, OnnxModelSession,
+    PolicyActivation, WeightMatrix, encode_json_mlp_onnx, probe_npu_runtime,
 };
 pub use schema::*;
 
@@ -159,7 +158,8 @@ pub(crate) fn opt_par_install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let host = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let env_n = |name: &str| std::env::var(name).ok().and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+        let env_n =
+            |name: &str| std::env::var(name).ok().and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n > 0);
         let threads = match env_n("OMP_OPT_THREADS") {
             Some(n) => n.min(host),
             None => (host / 2).clamp(1, 4).min(env_n("RAYON_NUM_THREADS").unwrap_or(usize::MAX)),
@@ -167,11 +167,7 @@ pub(crate) fn opt_par_install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         if threads <= 1 {
             None
         } else {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|i| format!("omp-opt-{i}"))
-                .build()
-                .ok()
+            rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("omp-opt-{i}")).build().ok()
         }
     });
     match pool {

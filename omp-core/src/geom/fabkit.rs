@@ -37,11 +37,7 @@ fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn v3_unit(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if n > 1e-12 && n.is_finite() {
-        [a[0] / n, a[1] / n, a[2] / n]
-    } else {
-        fallback
-    }
+    if n > 1e-12 && n.is_finite() { [a[0] / n, a[1] / n, a[2] / n] } else { fallback }
 }
 
 /// Discovers the local FabKit OpenUSD asset cache directory using the following search order:
@@ -119,11 +115,7 @@ fn cache_key_for_zip(zip_path: &Path) -> String {
     let canon = zip_path.canonicalize().unwrap_or_else(|_| zip_path.to_path_buf());
     let (len, mtime_ns) = std::fs::metadata(&canon)
         .map(|m| {
-            let ns = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
+            let ns = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
             (m.len(), ns)
         })
         .unwrap_or((0, 0));
@@ -136,8 +128,8 @@ fn cache_key_for_zip(zip_path: &Path) -> String {
 /// `<cache_dir>/.cache/<asset_id>/`, bodies default to `collide = false`, and redundant
 /// companion `*_Limits` joints on actuated drives are omitted (`drop_driven_limits = true`).
 pub fn load_fabkit_template(asset_id: &str) -> Result<Project, String> {
-    let zip_path = fabkit_zip_path(asset_id)
-        .ok_or_else(|| format!("FabKit asset '{asset_id}' not found in local cache"))?;
+    let zip_path =
+        fabkit_zip_path(asset_id).ok_or_else(|| format!("FabKit asset '{asset_id}' not found in local cache"))?;
     let key = cache_key_for_zip(&zip_path);
     let cache = TEMPLATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -146,8 +138,8 @@ pub fn load_fabkit_template(asset_id: &str) -> Result<Project, String> {
         return Ok(hit.clone());
     }
 
-    let bytes = std::fs::read(&zip_path)
-        .map_err(|e| format!("cannot read FabKit archive {}: {e}", zip_path.display()))?;
+    let bytes =
+        std::fs::read(&zip_path).map_err(|e| format!("cannot read FabKit archive {}: {e}", zip_path.display()))?;
     let mut h: u64 = 0xcbf29ce484222325;
     for b in key.as_bytes() {
         h ^= *b as u64;
@@ -420,11 +412,7 @@ fn unique_comp_name(proj: &Project, exclude_id: u32, desired: &str) -> String {
 ///
 /// Returns `None` cleanly if the asset is not present in the local FabKit cache (enabling
 /// seamless offline fallback in demos).
-pub fn merge_fabkit_into_project(
-    proj: &mut Project,
-    asset_id: &str,
-    opts: &FabKitMergeOpts,
-) -> Option<MergedFabKit> {
+pub fn merge_fabkit_into_project(proj: &mut Project, asset_id: &str, opts: &FabKitMergeOpts) -> Option<MergedFabKit> {
     let tpl = load_fabkit_template(asset_id).ok()?;
     Some(merge_template_into_project(proj, asset_id, &tpl, opts))
 }
@@ -439,27 +427,11 @@ fn merge_template_into_project(
 ) -> MergedFabKit {
     let has_rot = opts.rot_deg.iter().any(|a| a.abs() > 1e-12);
     let q_w = if has_rot { euler_quat(opts.rot_deg) } else { [1.0, 0.0, 0.0, 0.0] };
-    let xf_pt = |p: [f64; 3]| -> [f64; 3] {
-        if has_rot {
-            v3_add(opts.pos, qrot(q_w, p))
-        } else {
-            v3_add(opts.pos, p)
-        }
-    };
-    let xf_dir = |d: [f64; 3]| -> [f64; 3] {
-        if has_rot {
-            v3_unit(qrot(q_w, d), d)
-        } else {
-            d
-        }
-    };
-    let xf_rot = |rot_deg: [f64; 3]| -> [f64; 3] {
-        if has_rot {
-            quat_euler(qmul(q_w, euler_quat(rot_deg)))
-        } else {
-            rot_deg
-        }
-    };
+    let xf_pt =
+        |p: [f64; 3]| -> [f64; 3] { if has_rot { v3_add(opts.pos, qrot(q_w, p)) } else { v3_add(opts.pos, p) } };
+    let xf_dir = |d: [f64; 3]| -> [f64; 3] { if has_rot { v3_unit(qrot(q_w, d), d) } else { d } };
+    let xf_rot =
+        |rot_deg: [f64; 3]| -> [f64; 3] { if has_rot { quat_euler(qmul(q_w, euler_quat(rot_deg))) } else { rot_deg } };
 
     // 1. Remap / deduplicate PBR materials into `proj.materials`
     let mut mat_map: HashMap<String, String> = HashMap::with_capacity(tpl.materials.len());
@@ -544,11 +516,8 @@ fn merge_template_into_project(
         } else {
             tc.name.as_str()
         };
-        let desired_name = if opts.prefix.is_empty() {
-            tpl_leaf.to_string()
-        } else {
-            format!("{}{}", opts.prefix, tpl_leaf)
-        };
+        let desired_name =
+            if opts.prefix.is_empty() { tpl_leaf.to_string() } else { format!("{}{}", opts.prefix, tpl_leaf) };
         let final_name = unique_comp_name(proj, cid, &desired_name);
         proj.rename(cid, &final_name);
 
@@ -658,10 +627,8 @@ fn merge_template_into_project(
                 continue;
             }
             if !connected.contains(&cid) {
-                let already_fixed = proj
-                    .comp(cid)
-                    .and_then(|c| c.params.get("fixed"))
-                    .is_some_and(|v| matches!(v, Value::Bool(true)));
+                let already_fixed =
+                    proj.comp(cid).and_then(|c| c.params.get("fixed")).is_some_and(|v| matches!(v, Value::Bool(true)));
                 if !already_fixed {
                     proj.set(cid, "fixed", Value::Bool(true));
                 }
@@ -679,12 +646,7 @@ fn merge_template_into_project(
         }
     }
 
-    MergedFabKit {
-        asset_id: asset_id.to_string(),
-        root_body,
-        bodies,
-        joints,
-    }
+    MergedFabKit { asset_id: asset_id.to_string(), root_body, bodies, joints }
 }
 
 #[cfg(test)]
@@ -772,12 +734,14 @@ def Xform "Arm" (
         // set_joint_passive converts motor_rot -> revolute & remaps rotor/stator -> A/B
         let jid = merged.set_joint_passive(&mut proj, "Shoulder").expect("passive Shoulder");
         assert_eq!(proj.comp(jid).unwrap().kind, "revolute");
-        assert!(proj.connections.iter().any(|c| (c.a.comp == jid && c.a.interface == "A") || (c.b.comp == jid && c.b.interface == "A")));
+        assert!(
+            proj.connections
+                .iter()
+                .any(|c| (c.a.comp == jid && c.a.interface == "A") || (c.b.comp == jid && c.b.interface == "A"))
+        );
 
         // set_motor converts revolute -> motor_rot & remaps A/B -> rotor/stator
-        let jid2 = merged
-            .set_motor(&mut proj, "Shoulder", "Speed", FnSpec::Const { v: 1.5 })
-            .expect("motor Shoulder");
+        let jid2 = merged.set_motor(&mut proj, "Shoulder", "Speed", FnSpec::Const { v: 1.5 }).expect("motor Shoulder");
         assert_eq!(jid2, jid);
         assert_eq!(proj.comp(jid).unwrap().kind, "motor_rot");
         assert!(proj.connections.iter().any(|c| (c.a.comp == jid && c.a.interface == "rotor") || (c.b.comp == jid && c.b.interface == "rotor")));

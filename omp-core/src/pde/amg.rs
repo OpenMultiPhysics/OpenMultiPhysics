@@ -665,7 +665,8 @@ fn spectral_radius_dinv_a(a: &CsrMatrix<f64>, diag: &[f64]) -> f64 {
             v.iter().map(|x| x.abs()).sum::<f64>() / diag[i].abs()
         })
         .fold(0.0f64, f64::max);
-    let mut x: Vec<f64> = (0..n).map(|i| 1.0 + 0.5 * (((i as u64).wrapping_mul(2654435761) % 1000) as f64 / 1000.0 - 0.5)).collect();
+    let mut x: Vec<f64> =
+        (0..n).map(|i| 1.0 + 0.5 * (((i as u64).wrapping_mul(2654435761) % 1000) as f64 / 1000.0 - 0.5)).collect();
     let mut y = vec![0.0; n];
     let mut lam = 0.0;
     for _ in 0..20 {

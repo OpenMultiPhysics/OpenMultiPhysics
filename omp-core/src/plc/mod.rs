@@ -35,46 +35,40 @@ pub mod sfc;
 pub mod sil;
 pub mod st;
 
-pub use fb::{
-    Ctd, Ctu, Ctud, DiscretePid, FTrig, FunctionBlock, RTrig, Ramp, Rs, SafetyRelay, Sr, Tof, Ton,
-    Tp,
-};
+pub use fb::{Ctd, Ctu, Ctud, DiscretePid, FTrig, FunctionBlock, RTrig, Ramp, Rs, SafetyRelay, Sr, Tof, Ton, Tp};
 pub use ir::{
-    BinaryOp, Expr, FaultMode, FaultSpec, FbDecl, IoBinding, IoDir, PlcRuntime, PlcType, PlcValue,
-    ProgramIr, ScanTrace, Stmt, UnaryOp, VarDecl,
+    BinaryOp, Expr, FaultMode, FaultSpec, FbDecl, IoBinding, IoDir, PlcRuntime, PlcType, PlcValue, ProgramIr,
+    ScanTrace, Stmt, UnaryOp, VarDecl,
 };
 pub use ladder::{
-    CompareOp, LadderCoil, LadderElement, LadderProgram, LadderRung, compile_ladder,
-    compile_ladder_program, parse_ascii_ladder, parse_ladder,
+    CompareOp, LadderCoil, LadderElement, LadderProgram, LadderRung, compile_ladder, compile_ladder_program,
+    parse_ascii_ladder, parse_ladder,
 };
 pub use sfc::{
-    SfcAction, SfcActionQualifier, SfcProgram, SfcStep, SfcTransition, compile_sfc,
-    compile_sfc_program, parse_sfc, parse_sfc_text,
+    SfcAction, SfcActionQualifier, SfcProgram, SfcStep, SfcTransition, compile_sfc, compile_sfc_program, parse_sfc,
+    parse_sfc_text,
 };
 pub use sil::{
-    InProcessPlcBus, LoopbackModbusTcpBus, LoopbackModbusTcpServer, ModbusFrame, ModbusFunction,
-    ModbusMemoryBank, ModbusRegisterMap, PlcIoBus, validate_loopback_host,
+    InProcessPlcBus, LoopbackModbusTcpBus, LoopbackModbusTcpServer, ModbusFrame, ModbusFunction, ModbusMemoryBank,
+    ModbusRegisterMap, PlcIoBus, validate_loopback_host,
 };
 pub use st::{StError, compile_st, parse_iec_time_literal, parse_st_expr};
 
-use crate::assemble::{Built, Ctx, EvalCache, P, Probe, eval_probe};
+use crate::assemble::{Built, Ctx, Probe, eval_probe};
+use crate::comp_def::{Cat, CompDef, Dim};
 use crate::control::TARGETS;
-use crate::library::{Cat, CompDef, Dim, ParamDef, boolean, choice, int, num, text};
+use crate::issue::Issue;
 use crate::model::{Component, Project, Value};
+use crate::params::P;
 use crate::run::CaseResult;
-use crate::validate::Issue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// PLC programming language / execution mode choices for `ctl_plc`.
-pub const PLC_LANGS: &[&str] = &[
-    "Structured Text (ST)",
-    "Ladder Logic (LD)",
-    "Sequential Function Chart (SFC)",
-    "Modbus-TCP SIL (127.0.0.1)",
-];
+pub const PLC_LANGS: &[&str] =
+    &["Structured Text (ST)", "Ladder Logic (LD)", "Sequential Function Chart (SFC)", "Modbus-TCP SIL (127.0.0.1)"];
 
 /// Standard V&V disclaimer for automated interlock verification reports.
 pub const PLC_VV_DISCLAIMER: &str = "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and Professional Engineer (PE) sign-off.";
@@ -84,43 +78,35 @@ pub fn is_plc(kind: &str) -> bool {
     kind == "ctl_plc"
 }
 
-fn params() -> Vec<ParamDef> {
-    vec![
-        choice("lang", "Language / Mode", "Program", PLC_LANGS, PLC_LANGS[0]).help(
-            "PLC execution mode: in-process IEC 61131-3 Structured Text (ST), Ladder Logic (LD), Sequential Function Chart (SFC), or local loopback Modbus-TCP SIL client (127.0.0.1 only) for OpenPLC / SoftPLC virtual commissioning.",
-        ),
-        text(
-            "program",
-            "PLC Program",
-            "Program",
-            "(* Default pass-through ST program *)\nsafety_ok := TRUE;",
-        )
-        .help("IEC 61131-3 program source: ST statements/PROGRAM block, Ladder JSON or ASCII rungs ('RUNG ... -> (...)'), or SFC JSON/text ('STEP ... / TRANS ...')."),
-        text("io_map", "I/O Tag Bindings (JSON)", "I/O", "[]").help(
-            "JSON array of IoBinding entries mapping PLC tags (DI/DO/AI/AO) to model channels ('target_component' + 'target_channel'). Auto-populated by bind_plc_io_profile() from SimReady assets.",
-        ),
-        num("scan_ms", "Scan cycle period", "Timing", "ms", 10.0)
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ctl_plc`.
+    pub struct PlcParams {
+        lang: choice("Language / Mode", "Program", PLC_LANGS, PLC_LANGS[0])
+            .help("PLC execution mode: in-process IEC 61131-3 Structured Text (ST), Ladder Logic (LD), Sequential Function Chart (SFC), or local loopback Modbus-TCP SIL client (127.0.0.1 only) for OpenPLC / SoftPLC virtual commissioning."),
+        program: text("PLC Program", "Program", "(* Default pass-through ST program *)\nsafety_ok := TRUE;")
+            .help("IEC 61131-3 program source: ST statements/PROGRAM block, Ladder JSON or ASCII rungs ('RUNG ... -> (...)'), or SFC JSON/text ('STEP ... / TRANS ...')."),
+        io_map: text("I/O Tag Bindings (JSON)", "I/O", "[]")
+            .help("JSON array of IoBinding entries mapping PLC tags (DI/DO/AI/AO) to model channels ('target_component' + 'target_channel'). Auto-populated by bind_plc_io_profile() from SimReady assets."),
+        scan_ms: num("Scan cycle period", "Timing", "ms", 10.0)
             .help("Cyclic PLC scan period T_scan [ms] (input latch -> program eval -> output commit)."),
-        num("watchdog_ms", "Scan watchdog limit", "Timing", "ms", 50.0)
+        watchdog_ms: num("Scan watchdog limit", "Timing", "ms", 50.0)
             .help("Scan execution watchdog threshold [ms]; scans exceeding this increment scan_overruns."),
-        text("faults", "Fault Injection (JSON)", "Faults", "[]").help(
-            "JSON array of timed fault overrides, e.g. [{\"tag\": \"zone_2_pe\", \"mode\": \"stuck_high\", \"t_start\": 2.0, \"t_end\": 5.0}]. Modes: stuck_high, stuck_low, open_circuit, force_value, invert, delay_scans.",
-        ),
-        boolean("safety_gate", "Fail-safe output gate on safety_ok=false", "Safety", false).help(
-            "When enabled, forces all bound DO/AO outputs to their safe default_val whenever safety_ok is false.",
-        ),
-        boolean("emit_io_channels", "Emit per-tag I/O result channels", "Diagnostics", true)
+        faults: text("Fault Injection (JSON)", "Faults", "[]")
+            .help("JSON array of timed fault overrides, e.g. [{\"tag\": \"zone_2_pe\", \"mode\": \"stuck_high\", \"t_start\": 2.0, \"t_end\": 5.0}]. Modes: stuck_high, stuck_low, open_circuit, force_value, invert, delay_scans."),
+        safety_gate: boolean("Fail-safe output gate on safety_ok=false", "Safety", false)
+            .help("When enabled, forces all bound DO/AO outputs to their safe default_val whenever safety_ok is false."),
+        emit_io_channels: boolean("Emit per-tag I/O result channels", "Diagnostics", true)
             .help("Record io:<tag>, tmr:<inst>.ET, and cnt:<inst>.CV channels in CaseResult."),
-        text("sil_host", "Modbus-TCP SIL host (loopback only)", "SIL", "127.0.0.1")
+        sil_host: text("Modbus-TCP SIL host (loopback only)", "SIL", "127.0.0.1")
             .when("lang", &PLC_LANGS[3..4])
             .help("Local loopback address only (127.0.0.1, ::1, or localhost) for OpenPLC / SoftPLC SIL commissioning."),
-        int("sil_port", "Modbus-TCP SIL port", "SIL", 502)
+        sil_port: int("Modbus-TCP SIL port", "SIL", 502)
             .when("lang", &PLC_LANGS[3..4])
             .help("Local TCP port of the loopback SoftPLC / OpenPLC Modbus-TCP server."),
-        int("sil_unit_id", "Modbus-TCP unit ID", "SIL", 1)
+        sil_unit_id: int("Modbus-TCP unit ID", "SIL", 1)
             .when("lang", &PLC_LANGS[3..4])
             .help("Modbus unit / slave identifier (1..247)."),
-    ]
+    }
 }
 
 /// Component library definition for `ctl_plc`.
@@ -135,8 +121,19 @@ pub fn defs() -> Vec<CompDef> {
         chrono: "Cyclic-scan IEC 61131-3 PLC (ST / Ladder / SFC / loopback Modbus-TCP SIL) with standard FBs, two-channel safety relay, and timed fault injection",
         description: "Pure-Rust IEC 61131-3 Programmable Logic Controller (PLC) digital twin for virtual commissioning across physics domains. Executes deterministic cyclic scans (input-image latch -> program evaluation -> output-image commit) every scan_ms milliseconds, reading DI/AI channels ('Component | channel') and driving DO/AO component inputs across mechanics, circuits, thermal, hydraulics, gas, refrigerant, and robotics. Supports Structured Text (ST), Ladder Logic (LD) with per-rung energization trace, Sequential Function Charts (SFC) with active-step trace, standard IEC 61131-3 function blocks (TON, TOF, TP, CTU, CTD, CTUD, R_TRIG, F_TRIG, SR, RS, SafetyRelay, PID, Ramp), timed fault injection for CaseSetup safety sweeps, SimReady PlcIoProfile auto-wiring, standalone interlock verification, and local loopback Modbus-TCP (127.0.0.1) SIL co-simulation. Channels: safety_ok, active_sfc_step, rung_mask, scan_count, scan_overruns, scan_time_ms, io:<tag>, tmr:<inst>.ET, cnt:<inst>.CV.",
         interfaces: vec![],
-        params: params(),
+        params: PlcParams::param_defs(),
     }]
+}
+
+/// Per-attribute help overrides for `ctl_plc` (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for `ctl_plc`.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    let n = notes(kind);
+    (!n.is_empty()).then_some(n)
 }
 
 /// Detailed component reference text shown in the documentation browser (`docs.rs`).
@@ -160,11 +157,7 @@ pub fn notes(kind: &str) -> &'static str {
 /// - Preserves existing bindings for other tags so multiple SimReady assets can be bound onto a
 ///   single PLC without overwriting one another (re-binding the same tag updates it in place).
 /// - Updates `scan_ms` when `profile.scan_ms > 0.0` (taking the minimum if a slower period was set).
-pub fn bind_plc_io_profile(
-    plc_comp: &mut Component,
-    profile: &omp_cad::PlcIoProfile,
-    prefix: &str,
-) {
+pub fn bind_plc_io_profile(plc_comp: &mut Component, profile: &omp_cad::PlcIoProfile, prefix: &str) {
     let mut bindings = parse_io_map_param(plc_comp).unwrap_or_default();
     let norm_prefix = normalize_prefix(prefix);
 
@@ -281,19 +274,12 @@ pub fn compile_program_for_lang(lang: &str, program: &str) -> Result<ProgramIr, 
 
 /// Returns `true` if any `ctl_plc` component drives attribute `key` of component `comp` via a `DO`/`AO` binding.
 pub fn drives(project: &Project, comp: &str, key: &str) -> bool {
-    project
-        .components
-        .iter()
-        .filter(|c| c.kind == "ctl_plc")
-        .any(|c| {
-            parse_io_map_param(c).is_ok_and(|list| {
-                list.iter().any(|b| {
-                    b.dir.is_output()
-                        && b.target_component.trim() == comp
-                        && b.target_channel.trim() == key
-                })
-            })
+    project.components.iter().filter(|c| c.kind == "ctl_plc").any(|c| {
+        parse_io_map_param(c).is_ok_and(|list| {
+            list.iter()
+                .any(|b| b.dir.is_output() && b.target_component.trim() == comp && b.target_channel.trim() == key)
         })
+    })
 }
 
 /// Model-check validation for all `ctl_plc` components (`validate.rs` hook).
@@ -307,8 +293,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             Some(Value::Text(s)) => s.clone(),
             _ => String::new(),
         };
-        let is_sil = lang.to_ascii_lowercase().contains("modbus")
-            || lang.to_ascii_lowercase().contains("sil");
+        let is_sil = lang.to_ascii_lowercase().contains("modbus") || lang.to_ascii_lowercase().contains("sil");
 
         if is_sil {
             let host = match c.params.get("sil_host") {
@@ -427,9 +412,7 @@ fn resolve_target_domain(project: &Project, comp_name: &str, key: &str) -> Resul
         "el_foc" | "el_dc_ctrl" | "el_vhz" => TargetDomain::Drive,
         "mag_mmf" | "mag_winding" => TargetDomain::Magnetic,
         "spatial_tendon" => TargetDomain::Tendon,
-        "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => {
-            TargetDomain::Chrono
-        }
+        "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => TargetDomain::Chrono,
         k if crate::hyd::is_hyd(k) => TargetDomain::Hyd,
         _ => TargetDomain::Source,
     })
@@ -438,15 +421,15 @@ fn resolve_target_domain(project: &Project, comp_name: &str, key: &str) -> Resul
 fn drive_plc_target(b: &mut Built, dom: TargetDomain, fid: i32, comp: &str, key: &str, u: f64) -> bool {
     match dom {
         TargetDomain::None => true,
-        TargetDomain::Thermal => b.thermal.as_mut().is_some_and(|th| th.set_input(comp, key, u)),
-        TargetDomain::Source => b.circuit.as_mut().is_some_and(|rt| rt.set_source(comp, u)),
-        TargetDomain::Drive => b.circuit.as_mut().is_some_and(|rt| rt.set_reference(comp, u)),
-        TargetDomain::Compressor => b.refrig.as_mut().is_some_and(|r| r.set_speed(comp, u)),
-        TargetDomain::Valve => b.refrig.as_mut().is_some_and(|r| r.set_opening(comp, u)),
-        TargetDomain::Hyd => b.hyd.as_mut().is_some_and(|h| h.set_input(comp, key, u)),
-        TargetDomain::Gas => b.gas.as_mut().is_some_and(|g| g.net.set_input(comp, key, u)),
-        TargetDomain::Magnetic => b.mag.as_mut().is_some_and(|m| m.set_input(comp, key, u)),
-        TargetDomain::Tendon => b.tendon.as_mut().is_some_and(|td| td.set_input(comp, key, u)),
+        TargetDomain::Thermal => b.thermal_mut().is_some_and(|th| th.set_input(comp, key, u)),
+        TargetDomain::Source => b.circuit_mut().is_some_and(|rt| rt.set_source(comp, u)),
+        TargetDomain::Drive => b.circuit_mut().is_some_and(|rt| rt.set_reference(comp, u)),
+        TargetDomain::Compressor => b.refrig_mut().is_some_and(|r| r.set_speed(comp, u)),
+        TargetDomain::Valve => b.refrig_mut().is_some_and(|r| r.set_opening(comp, u)),
+        TargetDomain::Hyd => b.hyd_mut().is_some_and(|h| h.set_input(comp, key, u)),
+        TargetDomain::Gas => b.gas_mut().is_some_and(|g| g.net.set_input(comp, key, u)),
+        TargetDomain::Magnetic => b.mag_mut().is_some_and(|m| m.set_input(comp, key, u)),
+        TargetDomain::Tendon => b.tendon_mut().is_some_and(|td| td.set_input(comp, key, u)),
         TargetDomain::Chrono => {
             if fid >= 0 {
                 b.sim.function_set_const(fid, u);
@@ -521,12 +504,13 @@ impl PlcSystemRt {
         for c in project.components.iter().filter(|c| c.kind == "ctl_plc") {
             let p = P { comp: c, project, case };
             let ctx = |e: String| format!("{}: {e}", c.name);
-            let lang = p.choice("lang");
-            let prog_src = p.text("program");
-            let scan_ms = p.num("scan_ms").map_err(ctx)?.max(1e-3);
-            let watchdog_ms = p.num("watchdog_ms").map_err(ctx)?.max(scan_ms);
-            let safety_gate = p.boolean("safety_gate");
-            let emit_io = p.boolean("emit_io_channels");
+            let pp = PlcParams::try_read(&p).map_err(ctx)?;
+            let lang = pp.lang;
+            let prog_src = pp.program;
+            let scan_ms = pp.scan_ms.max(1e-3);
+            let watchdog_ms = pp.watchdog_ms.max(scan_ms);
+            let safety_gate = pp.safety_gate;
+            let emit_io = pp.emit_io_channels;
             let bindings = parse_io_map_param(c).map_err(ctx)?;
             let faults = parse_faults_param(c).map_err(ctx)?;
 
@@ -542,50 +526,40 @@ impl PlcSystemRt {
                 }
             }
 
-            let is_sil = lang.to_ascii_lowercase().contains("modbus")
-                || lang.to_ascii_lowercase().contains("sil");
+            let is_sil = lang.to_ascii_lowercase().contains("modbus") || lang.to_ascii_lowercase().contains("sil");
 
-            let (bus, timer_names, counter_names): (Box<dyn PlcIoBus>, Vec<String>, Vec<String>) =
-                if is_sil {
-                    let host = p.text("sil_host");
-                    let port = p.int("sil_port").map_err(ctx)?.clamp(1, 65535) as u16;
-                    let unit_id = p.int("sil_unit_id").map_err(ctx)?.clamp(0, 255) as u8;
-                    let sil = LoopbackModbusTcpBus::new(
-                        c.name.clone(),
-                        &host,
-                        port,
-                        unit_id,
-                        bindings.clone(),
-                        faults.clone(),
-                        Duration::from_secs(2),
-                    )
-                    .map_err(ctx)?;
-                    (Box::new(sil), Vec::new(), Vec::new())
-                } else {
-                    let ir = compile_program_for_lang(&lang, &prog_src).map_err(ctx)?;
-                    let rt = PlcRuntime::new(
-                        ir,
-                        bindings.clone(),
-                        faults.clone(),
-                        scan_ms * 1e-3,
-                        watchdog_ms * 1e-3,
-                        safety_gate,
-                    )
-                    .map_err(ctx)?;
-                    let t_names: Vec<String> = rt
-                        .fbs
-                        .iter()
-                        .filter(|(_, fb)| fb.timer_status().is_some())
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    let c_names: Vec<String> = rt
-                        .fbs
-                        .iter()
-                        .filter(|(_, fb)| fb.counter_status().is_some())
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    (Box::new(InProcessPlcBus::new(c.name.clone(), rt)), t_names, c_names)
-                };
+            let (bus, timer_names, counter_names): (Box<dyn PlcIoBus>, Vec<String>, Vec<String>) = if is_sil {
+                let host = pp.sil_host;
+                let port = pp.sil_port.clamp(1, 65535) as u16;
+                let unit_id = pp.sil_unit_id.clamp(0, 255) as u8;
+                let sil = LoopbackModbusTcpBus::new(
+                    c.name.clone(),
+                    &host,
+                    port,
+                    unit_id,
+                    bindings.clone(),
+                    faults.clone(),
+                    Duration::from_secs(2),
+                )
+                .map_err(ctx)?;
+                (Box::new(sil), Vec::new(), Vec::new())
+            } else {
+                let ir = compile_program_for_lang(&lang, &prog_src).map_err(ctx)?;
+                let rt = PlcRuntime::new(
+                    ir,
+                    bindings.clone(),
+                    faults.clone(),
+                    scan_ms * 1e-3,
+                    watchdog_ms * 1e-3,
+                    safety_gate,
+                )
+                .map_err(ctx)?;
+                let t_names: Vec<String> =
+                    rt.fbs.iter().filter(|(_, fb)| fb.timer_status().is_some()).map(|(k, _)| k.clone()).collect();
+                let c_names: Vec<String> =
+                    rt.fbs.iter().filter(|(_, fb)| fb.counter_status().is_some()).map(|(k, _)| k.clone()).collect();
+                (Box::new(InProcessPlcBus::new(c.name.clone(), rt)), t_names, c_names)
+            };
 
             let mut inputs = Vec::new();
             let mut outputs = Vec::new();
@@ -599,18 +573,11 @@ impl PlcSystemRt {
                         default_val: b.default_val,
                     });
                 } else {
-                    let dom = resolve_target_domain(
-                        project,
-                        b.target_component.trim(),
-                        b.target_channel.trim(),
-                    )
-                    .map_err(ctx)?;
+                    let dom = resolve_target_domain(project, b.target_component.trim(), b.target_channel.trim())
+                        .map_err(ctx)?;
                     let fid = if dom == TargetDomain::Chrono {
                         cx.driven
-                            .get(&(
-                                b.target_component.trim().to_string(),
-                                b.target_channel.trim().to_string(),
-                            ))
+                            .get(&(b.target_component.trim().to_string(), b.target_channel.trim().to_string()))
                             .copied()
                             .unwrap_or(-1)
                     } else {
@@ -681,11 +648,7 @@ impl PlcSystemRt {
             });
         }
 
-        if instances.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Self { instances }))
-        }
+        if instances.is_empty() { Ok(None) } else { Ok(Some(Self { instances })) }
     }
 
     /// Reset all PLC instances back to power-up state (`t = 0`).
@@ -738,30 +701,8 @@ impl PlcSystemRt {
             // Sample plant input channels into external input map
             let mut ext_inputs = BTreeMap::new();
             {
-                let Built {
-                    sim,
-                    channels,
-                    circuit,
-                    thermal,
-                    gas,
-                    cfd,
-                    sph,
-                    refrig,
-                    hyd,
-                    mag,
-                    ..
-                } = b;
-                let mut cache = EvalCache {
-                    circuit: circuit.as_ref().map_or(&[], |c| c.circuit.out.as_slice()),
-                    thermal: thermal.as_ref().map_or(&[], |th| th.out.as_slice()),
-                    gas: gas.as_ref().map_or(&[], |g| g.net.out.as_slice()),
-                    cfd: cfd.as_ref().map_or(&[], |c| c.out.as_slice()),
-                    sph: sph.as_ref().map_or(&[], |s| s.out.as_slice()),
-                    refrig: refrig.as_ref().map_or(&[], |r| r.out.as_slice()),
-                    hyd: hyd.as_ref().map_or(&[], |h| h.out.as_slice()),
-                    mag: mag.as_ref().map_or(&[], |m| m.out.as_slice()),
-                    ..EvalCache::default()
-                };
+                let Built { sim, channels, domains, .. } = b;
+                let mut cache = domains.eval_cache(Default::default());
                 for inp in &inst.inputs {
                     let val = match inp.resolved_ch {
                         Some(ch_idx) => eval_probe(sim, &mut cache, &channels[ch_idx].probe),
@@ -774,10 +715,7 @@ impl PlcSystemRt {
             let dt_s = inst.prev_scan_t.map(|tp| (t - tp).max(0.0)).unwrap_or(0.0);
             inst.prev_scan_t = Some(t);
 
-            let out_map = inst
-                .bus
-                .step_scan(t, dt_s, &ext_inputs)
-                .map_err(|e| format!("{}: {e}", inst.comp))?;
+            let out_map = inst.bus.step_scan(t, dt_s, &ext_inputs).map_err(|e| format!("{}: {e}", inst.comp))?;
 
             // Advance next scan deadline onto the fixed scan_period_s grid
             let mut nx = inst.next_scan_t + inst.scan_period_s;
@@ -790,14 +728,7 @@ impl PlcSystemRt {
             for out_link in &inst.outputs {
                 if let Some(&u) = out_map.get(&out_link.tag) {
                     if u.is_finite() {
-                        let _ = drive_plc_target(
-                            b,
-                            out_link.dom,
-                            out_link.fid,
-                            &out_link.comp,
-                            &out_link.key,
-                            u,
-                        );
+                        let _ = drive_plc_target(b, out_link.dom, out_link.fid, &out_link.comp, &out_link.key, u);
                     }
                 }
             }
@@ -927,7 +858,13 @@ pub fn run_interlock_verification(
         let tr = &rt.last_trace;
         for (tag, &expected) in &stp.expect {
             let actual = match tag.as_str() {
-                "safety_ok" => if tr.safety_ok { 1.0 } else { 0.0 },
+                "safety_ok" => {
+                    if tr.safety_ok {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 "active_sfc_step" => tr.active_sfc_step as f64,
                 "rung_mask" => tr.rung_mask as f64,
                 "scan_overruns" => tr.overrun_count as f64,
@@ -941,11 +878,7 @@ pub fn run_interlock_verification(
             let ok = actual.is_finite() && (actual - expected).abs() <= 1e-6 * expected.abs().max(1.0);
             checks.push(InterlockCheck {
                 step_index: s_idx,
-                label: if stp.label.is_empty() {
-                    format!("step_{s_idx}")
-                } else {
-                    stp.label.clone()
-                },
+                label: if stp.label.is_empty() { format!("step_{s_idx}") } else { stp.label.clone() },
                 tag: tag.clone(),
                 expected,
                 actual,
@@ -970,16 +903,9 @@ pub fn run_interlock_verification(
 
 /// MCP helper backing `plc_inspect_io`: returns configured I/O bindings, active faults, and
 /// latest simulated channel values from `results` for one or all `ctl_plc` components.
-pub fn mcp_inspect_io(
-    project: &Project,
-    results: &[CaseResult],
-    comp_name: Option<&str>,
-) -> Result<Json, String> {
-    let plcs: Vec<&Component> = project
-        .components
-        .iter()
-        .filter(|c| c.kind == "ctl_plc" && comp_name.is_none_or(|n| c.name == n))
-        .collect();
+pub fn mcp_inspect_io(project: &Project, results: &[CaseResult], comp_name: Option<&str>) -> Result<Json, String> {
+    let plcs: Vec<&Component> =
+        project.components.iter().filter(|c| c.kind == "ctl_plc" && comp_name.is_none_or(|n| c.name == n)).collect();
     if plcs.is_empty() {
         return Err(match comp_name {
             Some(n) => format!("no ctl_plc component named '{n}'"),
@@ -1064,12 +990,10 @@ pub fn mcp_set_program(
     };
 
     if let Some(io) = io_map_json {
-        let _: Vec<IoBinding> =
-            serde_json::from_str(io).map_err(|e| format!("invalid io_map JSON: {e}"))?;
+        let _: Vec<IoBinding> = serde_json::from_str(io).map_err(|e| format!("invalid io_map JSON: {e}"))?;
     }
     if let Some(f) = faults_json {
-        let _: Vec<FaultSpec> =
-            serde_json::from_str(f).map_err(|e| format!("invalid faults JSON: {e}"))?;
+        let _: Vec<FaultSpec> = serde_json::from_str(f).map_err(|e| format!("invalid faults JSON: {e}"))?;
     }
 
     // Compile before mutating the component so a failed update never persists broken state.
@@ -1110,11 +1034,12 @@ pub fn mcp_validate_interlocks(
         .iter()
         .find(|c| c.kind == "ctl_plc" && c.name == comp_name)
         .ok_or_else(|| format!("no ctl_plc component named '{comp_name}'"))?;
-    let steps: Vec<InterlockStep> = serde_json::from_value(steps_json.clone())
-        .map_err(|e| format!("invalid steps array: {e}"))?;
+    let steps: Vec<InterlockStep> =
+        serde_json::from_value(steps_json.clone()).map_err(|e| format!("invalid steps array: {e}"))?;
     let extra_faults: Vec<FaultSpec> = match faults_json {
-        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-            .map_err(|e| format!("invalid faults array: {e}"))?,
+        Some(v) if !v.is_null() => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("invalid faults array: {e}"))?
+        }
         _ => Vec::new(),
     };
     let report = run_interlock_verification(comp, &steps, &extra_faults)?;
@@ -1291,8 +1216,7 @@ mod tests {
                 threshold: 0.5,
             },
         ];
-        plc.params
-            .insert("io_map".into(), Value::Text(serde_json::to_string(&io).unwrap()));
+        plc.params.insert("io_map".into(), Value::Text(serde_json::to_string(&io).unwrap()));
 
         let steps = vec![
             InterlockStep {

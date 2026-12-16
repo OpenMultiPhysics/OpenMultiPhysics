@@ -66,7 +66,12 @@ impl RtTap {
             .map(|(c, name)| ChannelInfo { name, unit: c.unit.clone(), min: Some(c.min), max: Some(c.max) })
             .collect();
         let out_names = unique(init.channels.iter().map(|(comp, ch, _)| format!("{comp} | {ch}")).collect());
-        let outputs: Vec<ChannelInfo> = init.channels.iter().zip(&out_names).map(|((_, _, unit), name)| ChannelInfo::new(name.clone(), unit.clone())).collect();
+        let outputs: Vec<ChannelInfo> = init
+            .channels
+            .iter()
+            .zip(&out_names)
+            .map(|((_, _, unit), name)| ChannelInfo::new(name.clone(), unit.clone()))
+            .collect();
         let hello = Hello {
             model: cfg.model.clone(),
             dt: init.dt,
@@ -76,7 +81,13 @@ impl RtTap {
             inputs: inputs.clone(),
             outputs,
         };
-        let p = Packet { topic: topics.hello(), payload: hello.to_json().into_bytes(), text: true, retain: true, kind: PacketKind::Hello };
+        let p = Packet {
+            topic: topics.hello(),
+            payload: hello.to_json().into_bytes(),
+            text: true,
+            retain: true,
+            kind: PacketKind::Hello,
+        };
         let _ = tx.publish(&p);
         RtTap {
             tx,
@@ -115,7 +126,10 @@ impl RtTap {
     pub fn on_event(&mut self, ev: &RtEvent) {
         let RtEvent::Frame(f) = ev else { return };
         let now = Instant::now();
-        if self.last_frame.is_some_and(|t| now.duration_since(t) < Duration::from_secs_f64(1.0 / self.cfg.rate_hz.max(1e-3))) {
+        if self
+            .last_frame
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs_f64(1.0 / self.cfg.rate_hz.max(1e-3)))
+        {
             return;
         }
         self.last_frame = Some(now);
@@ -123,13 +137,20 @@ impl RtTap {
         if self.cfg.per_channel {
             for (v, slug) in f.sample.iter().zip(&self.slugs) {
                 let (payload, text) = self.cfg.format.encode_scalar(*v);
-                let p = Packet { topic: self.topics.channel(slug), payload, text, retain: false, kind: PacketKind::Scalar };
+                let p =
+                    Packet { topic: self.topics.channel(slug), payload, text, retain: false, kind: PacketKind::Scalar };
                 let _ = self.tx.publish(&p);
             }
         }
         let frame = Frame::dense(Kind::Data, self.seq, f.sim_time, f.sample.clone());
         if let Ok((payload, text)) = self.cfg.format.encode_frame(&frame) {
-            let _ = self.tx.publish(&Packet { topic: self.topics.y(), payload, text, retain: false, kind: PacketKind::Data });
+            let _ = self.tx.publish(&Packet {
+                topic: self.topics.y(),
+                payload,
+                text,
+                retain: false,
+                kind: PacketKind::Data,
+            });
         }
     }
 
@@ -149,7 +170,8 @@ impl RtTap {
                 Message::Named { kind: Kind::Input, values, .. } => {
                     for (name, v) in values {
                         let t = name.trim();
-                        if let Some(i) = self.inputs.iter().position(|c| c.name == t || c.name.eq_ignore_ascii_case(t)) {
+                        if let Some(i) = self.inputs.iter().position(|c| c.name == t || c.name.eq_ignore_ascii_case(t))
+                        {
                             to_set.push((i, v));
                         }
                     }

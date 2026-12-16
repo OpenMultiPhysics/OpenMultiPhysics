@@ -24,11 +24,7 @@ unsafe extern "C" {
         kind: i32,
         out_actual_kind: *mut i32,
     ) -> *mut c_void;
-    fn omp_pde_sparse_refactor(
-        handle: *mut c_void,
-        vals: *const c_double,
-        nnz: c_int,
-    ) -> c_int;
+    fn omp_pde_sparse_refactor(handle: *mut c_void, vals: *const c_double, nnz: c_int) -> c_int;
     fn omp_pde_sparse_solve(
         handle: *mut c_void,
         n: i32,
@@ -50,13 +46,7 @@ unsafe extern "C" {
         c_col: *mut c_double,
         ldc: i32,
     ) -> i32;
-    fn omp_pde_dense_solve(
-        n: i32,
-        nrhs: i32,
-        a_col_inout: *mut c_double,
-        b_col_inout: *mut c_double,
-        spd: i32,
-    ) -> i32;
+    fn omp_pde_dense_solve(n: i32, nrhs: i32, a_col_inout: *mut c_double, b_col_inout: *mut c_double, spd: i32) -> i32;
 }
 
 /// Minimum matrix dimension `n` for automatic native sparse-direct dispatch (`OMP_PDE_BACKEND=auto`).
@@ -339,9 +329,7 @@ impl NativeSparseFactor {
                     return Err(format!("native sparse factor: row index {r} out of range 0..{n}"));
                 }
                 if r <= prev_row {
-                    return Err(format!(
-                        "native sparse factor: row indices not strictly increasing in column {j}"
-                    ));
+                    return Err(format!("native sparse factor: row indices not strictly increasing in column {j}"));
                 }
                 if lower_only && r < j as i32 {
                     return Err(format!(
@@ -384,11 +372,7 @@ impl NativeSparseFactor {
             )
         };
         if handle.is_null() {
-            return Err(format!(
-                "native {} sparse {:?} factorization failed",
-                backend.as_str(),
-                kind
-            ));
+            return Err(format!("native {} sparse {:?} factorization failed", backend.as_str(), kind));
         }
         let actual_kind = match actual_raw {
             0 => ActualFactorKind::Cholesky,
@@ -397,14 +381,7 @@ impl NativeSparseFactor {
             3 => ActualFactorKind::Qr,
             _ => ActualFactorKind::Lu,
         };
-        Ok(Self {
-            handle,
-            n,
-            nnz: vals.len(),
-            kind,
-            backend,
-            actual_kind,
-        })
+        Ok(Self { handle, n, nnz: vals.len(), kind, backend, actual_kind })
     }
 
     /// Updates numeric CSC values in place and refactorizes, reusing the cached symbolic
@@ -414,17 +391,10 @@ impl NativeSparseFactor {
     /// original factorization call.
     pub fn refactor(&mut self, vals: &[f64]) -> Result<(), String> {
         if vals.len() != self.nnz {
-            return Err(format!(
-                "native sparse refactor: vals length {} != expected nnz {}",
-                vals.len(),
-                self.nnz
-            ));
+            return Err(format!("native sparse refactor: vals length {} != expected nnz {}", vals.len(), self.nnz));
         }
         if vals.len() > c_int::MAX as usize {
-            return Err(format!(
-                "native sparse refactor: nnz {} exceeds c_int::MAX",
-                vals.len()
-            ));
+            return Err(format!("native sparse refactor: nnz {} exceeds c_int::MAX", vals.len()));
         }
         let rc = unsafe { omp_pde_sparse_refactor(self.handle, vals.as_ptr(), vals.len() as c_int) };
         if rc != 0 {
@@ -481,11 +451,7 @@ impl NativeSparseFactor {
     /// Apple Accelerate AMX/SME and Intel oneMKL Pardiso).
     pub fn solve_mat(&self, b: &Mat<f64>) -> Result<Mat<f64>, String> {
         if b.nrows() != self.n {
-            return Err(format!(
-                "native sparse solve_mat: row count {} != matrix size {}",
-                b.nrows(),
-                self.n
-            ));
+            return Err(format!("native sparse solve_mat: row count {} != matrix size {}", b.nrows(), self.n));
         }
         let nrhs = b.ncols();
         if nrhs == 0 {
@@ -503,20 +469,10 @@ impl NativeSparseFactor {
             }
         }
         let mut sol_col = vec![0.0f64; n * nrhs];
-        let rc = unsafe {
-            omp_pde_sparse_solve(
-                self.handle,
-                n as i32,
-                nrhs as i32,
-                rhs_col.as_ptr(),
-                sol_col.as_mut_ptr(),
-            )
-        };
+        let rc =
+            unsafe { omp_pde_sparse_solve(self.handle, n as i32, nrhs as i32, rhs_col.as_ptr(), sol_col.as_mut_ptr()) };
         if rc != 0 {
-            return Err(format!(
-                "native {} sparse multi-RHS solve failed (code {rc})",
-                self.backend.as_str()
-            ));
+            return Err(format!("native {} sparse multi-RHS solve failed (code {rc})", self.backend.as_str()));
         }
         Ok(Mat::<f64>::from_fn(n, nrhs, |i, j| sol_col[j * n + i]))
     }
@@ -598,11 +554,7 @@ pub(crate) fn csr_to_csc_with_map(
     lower_only: bool,
 ) -> Result<(Vec<i64>, Vec<i32>, Vec<f64>, Vec<usize>), String> {
     if csr.nrows() != csr.ncols() {
-        return Err(format!(
-            "native sparse factor: matrix must be square ({}x{})",
-            csr.nrows(),
-            csr.ncols()
-        ));
+        return Err(format!("native sparse factor: matrix must be square ({}x{})", csr.nrows(), csr.ncols()));
     }
     let n = csr.nrows();
     if n == 0 || n > i32::MAX as usize {
@@ -657,11 +609,7 @@ pub fn dense_matmul(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
     dense_matmul_with_backend(a, b, None)
 }
 
-pub(crate) fn dense_matmul_with_backend(
-    a: &Mat<f64>,
-    b: &Mat<f64>,
-    requested: Option<CpuMatrixBackend>,
-) -> Mat<f64> {
+pub(crate) fn dense_matmul_with_backend(a: &Mat<f64>, b: &Mat<f64>, requested: Option<CpuMatrixBackend>) -> Mat<f64> {
     assert_eq!(a.ncols(), b.nrows(), "dense_matmul: inner dimensions differ");
     let m = a.nrows();
     let k = a.ncols();
@@ -757,13 +705,7 @@ pub(crate) fn dense_solve_with_backend(
             }
         }
         let rc = unsafe {
-            omp_pde_dense_solve(
-                n as i32,
-                nrhs as i32,
-                a_col.as_mut_ptr(),
-                b_col.as_mut_ptr(),
-                if spd { 1 } else { 0 },
-            )
+            omp_pde_dense_solve(n as i32, nrhs as i32, a_col.as_mut_ptr(), b_col.as_mut_ptr(), if spd { 1 } else { 0 })
         };
         if rc == 0 {
             if b_col.iter().any(|v| !v.is_finite()) {
@@ -993,38 +935,21 @@ mod tests {
     #[test]
     fn factor_from_csc_rejects_malformed_input() {
         // Non-monotonic col_ptr (exceeds nnz and decreases)
-        assert!(
-            NativeSparseFactor::factor_from_csc(2, &[0, 3, 2], &[0, 1], &[1.0, 1.0], SparseKind::Lu).is_err()
-        );
+        assert!(NativeSparseFactor::factor_from_csc(2, &[0, 3, 2], &[0, 1], &[1.0, 1.0], SparseKind::Lu).is_err());
         // Out-of-bounds positive row_idx
-        assert!(
-            NativeSparseFactor::factor_from_csc(2, &[0, 1, 2], &[0, 2], &[1.0, 1.0], SparseKind::Lu).is_err()
-        );
+        assert!(NativeSparseFactor::factor_from_csc(2, &[0, 1, 2], &[0, 2], &[1.0, 1.0], SparseKind::Lu).is_err());
         // Negative row_idx
-        assert!(
-            NativeSparseFactor::factor_from_csc(2, &[0, 1, 2], &[-1, 1], &[1.0, 1.0], SparseKind::Lu).is_err()
-        );
+        assert!(NativeSparseFactor::factor_from_csc(2, &[0, 1, 2], &[-1, 1], &[1.0, 1.0], SparseKind::Lu).is_err());
         // Non-strictly-increasing (duplicate / unsorted) row_idx within a column
-        assert!(
-            NativeSparseFactor::factor_from_csc(2, &[0, 2, 2], &[1, 0], &[1.0, 1.0], SparseKind::Lu).is_err()
-        );
-        assert!(
-            NativeSparseFactor::factor_from_csc(2, &[0, 2, 2], &[0, 0], &[1.0, 1.0], SparseKind::Lu).is_err()
-        );
+        assert!(NativeSparseFactor::factor_from_csc(2, &[0, 2, 2], &[1, 0], &[1.0, 1.0], SparseKind::Lu).is_err());
+        assert!(NativeSparseFactor::factor_from_csc(2, &[0, 2, 2], &[0, 0], &[1.0, 1.0], SparseKind::Lu).is_err());
         // Upper-triangle entry in symmetric Cholesky / LDLT mode
         assert!(
-            NativeSparseFactor::factor_from_csc(
-                2,
-                &[0, 1, 3],
-                &[0, 0, 1],
-                &[2.0, 0.5, 2.0],
-                SparseKind::Cholesky
-            )
-            .is_err()
+            NativeSparseFactor::factor_from_csc(2, &[0, 1, 3], &[0, 0, 1], &[2.0, 0.5, 2.0], SparseKind::Cholesky)
+                .is_err()
         );
         assert!(
-            NativeSparseFactor::factor_from_csc(2, &[0, 1, 3], &[0, 0, 1], &[2.0, 0.5, 2.0], SparseKind::Ldlt)
-                .is_err()
+            NativeSparseFactor::factor_from_csc(2, &[0, 1, 3], &[0, 0, 1], &[2.0, 0.5, 2.0], SparseKind::Ldlt).is_err()
         );
     }
 
@@ -1066,8 +991,7 @@ mod tests {
 
             let a0 = build_csr(shifts[0], 1.0);
             let (col_ptr, row_idx, vals0, csr_to_csc) = csr_to_csc_with_map(&a0, lower_only).unwrap();
-            let mut factor =
-                NativeSparseFactor::factor_from_csc(n, &col_ptr, &row_idx, &vals0, kind).unwrap();
+            let mut factor = NativeSparseFactor::factor_from_csc(n, &col_ptr, &row_idx, &vals0, kind).unwrap();
             let b0 = a0.mul_vec(&x_true);
             let x0 = factor.solve(&b0).unwrap();
             let err0 = x0.iter().zip(&x_true).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);

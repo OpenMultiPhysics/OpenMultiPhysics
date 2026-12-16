@@ -215,7 +215,8 @@ impl FuelCellSolver {
                     FuelCellTech::Pemwe => (self.cfg.p_anode_pa * self.cfg.y_o2 / P_REF).max(1e-6),
                     _ => 1.0,
                 };
-                e0 + (R_GAS * t / (2.0 * FARADAY)) * (p_h2_atm * p_o2_atm.sqrt() / self.cfg.water_activity.max(1e-3)).ln()
+                e0 + (R_GAS * t / (2.0 * FARADAY))
+                    * (p_h2_atm * p_o2_atm.sqrt() / self.cfg.water_activity.max(1e-3)).ln()
             }
             FuelCellTech::Sofc => {
                 // Steam product basis: Delta G0(T) ≈ -246,000 + 54.8 * T [J/mol] => E0(T) = 1.275 - 2.84e-4 * T
@@ -289,9 +290,7 @@ impl FuelCellSolver {
             FuelCellTech::Pemfc | FuelCellTech::Sofc => {
                 i_stack * n_cells_f / (2.0 * FARADAY * self.cfg.faraday_eff.clamp(0.1, 1.0))
             }
-            FuelCellTech::Pemwe => {
-                self.cfg.faraday_eff.clamp(0.0, 1.0) * i_stack * n_cells_f / (2.0 * FARADAY)
-            }
+            FuelCellTech::Pemwe => self.cfg.faraday_eff.clamp(0.0, 1.0) * i_stack * n_cells_f / (2.0 * FARADAY),
         };
         let mdot_h2 = n_dot_h2 * M_H2;
         let mdot_o2 = 0.5 * n_dot_h2 * M_O2;
@@ -326,16 +325,8 @@ impl FuelCellSolver {
                 let p_in_tot = p_stack / (1.0 - self.cfg.bop_parasitic_frac.clamp(0.0, 0.9)).max(0.1);
                 let h2_hhv_w = mdot_h2 * HHV_H2_J_KG;
                 let spec_kwh_kg = if mdot_h2 > 1e-15 { (p_in_tot / 1000.0) / (mdot_h2 * 3600.0) } else { 0.0 };
-                let e_s = if p_stack + q_amb > 1e-12 {
-                    (h2_hhv_w / (p_stack + q_amb)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let e_b = if p_in_tot + q_amb > 1e-12 {
-                    (h2_hhv_w / (p_in_tot + q_amb)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let e_s = if p_stack + q_amb > 1e-12 { (h2_hhv_w / (p_stack + q_amb)).clamp(0.0, 1.0) } else { 0.0 };
+                let e_b = if p_in_tot + q_amb > 1e-12 { (h2_hhv_w / (p_in_tot + q_amb)).clamp(0.0, 1.0) } else { 0.0 };
                 (q, p_in_tot, e_s, e_b, spec_kwh_kg)
             }
         };
@@ -415,10 +406,18 @@ impl FuelCellChannel1d {
                     let v_mid = seg_solver.evaluate(mid).cell_voltage_v;
                     match self.base.tech {
                         FuelCellTech::Pemwe => {
-                            if v_mid < v_target { lo = mid; } else { hi = mid; }
+                            if v_mid < v_target {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
                         }
                         _ => {
-                            if v_mid > v_target { lo = mid; } else { hi = mid; }
+                            if v_mid > v_target {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
                         }
                     }
                 }
@@ -442,10 +441,18 @@ impl FuelCellChannel1d {
             let (mj, _, _, _) = eval_v(v_mid);
             match self.base.tech {
                 FuelCellTech::Pemwe => {
-                    if mj < j_mean_a_m2 { v_lo = v_mid; } else { v_hi = v_mid; }
+                    if mj < j_mean_a_m2 {
+                        v_lo = v_mid;
+                    } else {
+                        v_hi = v_mid;
+                    }
                 }
                 _ => {
-                    if mj > j_mean_a_m2 { v_lo = v_mid; } else { v_hi = v_mid; }
+                    if mj > j_mean_a_m2 {
+                        v_lo = v_mid;
+                    } else {
+                        v_hi = v_mid;
+                    }
                 }
             }
         }

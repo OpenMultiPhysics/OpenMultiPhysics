@@ -30,14 +30,7 @@ pub fn derive_mass_props(preview: &PreviewMesh, density: f64) -> Option<DerivedM
         surface_area: preview.props.area,
         mass: v * density,
         centroid: preview.props.centroid,
-        inertia: [
-            i[0] * scale,
-            i[1] * scale,
-            i[2] * scale,
-            i[3] * scale,
-            i[4] * scale,
-            i[5] * scale,
-        ],
+        inertia: [i[0] * scale, i[1] * scale, i[2] * scale, i[3] * scale, i[4] * scale, i[5] * scale],
     })
 }
 
@@ -136,16 +129,8 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
         "fe_shell" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" | "mag_domain_2d" | "mag_domain_axi" => {
             Some(&[GeomDim::D2])
         }
-        "fe_solid"
-        | "conveyor"
-        | "peri_solid"
-        | "particle_cloud"
-        | "granular"
-        | "body"
-        | "floor"
-        | "vehicle_terrain"
-        | "cfd_rotor"
-        | "mag_domain_3d" => Some(&[GeomDim::D3]),
+        "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" | "body" | "floor"
+        | "vehicle_terrain" | "cfd_rotor" | "mag_domain_3d" => Some(&[GeomDim::D3]),
         "ac_domain" => {
             if str_param("adim") == "3D" {
                 Some(&[GeomDim::D3])
@@ -153,9 +138,7 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
                 Some(&[GeomDim::D2])
             }
         }
-        "ac_obstacle" | "ac_block" | "cfd_body" | "cfd_liquid" | "cfd_particles" => {
-            Some(&[GeomDim::D3, GeomDim::D2])
-        }
+        "ac_obstacle" | "ac_block" | "cfd_body" | "cfd_liquid" | "cfd_particles" => Some(&[GeomDim::D3, GeomDim::D2]),
         "cfd_domain" => {
             if str_param("dim").starts_with("2D") {
                 Some(&[GeomDim::D2])
@@ -189,12 +172,7 @@ pub fn project_interfaces(
 }
 
 /// Refreshes cached interface definitions on a [`GeomRef`] from its referenced [`GeometryAsset`].
-pub fn sync_geom_ref(
-    asset: &GeometryAsset,
-    comp_kind: &str,
-    params: &BTreeMap<String, Value>,
-    geom_ref: &mut GeomRef,
-) {
+pub fn sync_geom_ref(asset: &GeometryAsset, comp_kind: &str, params: &BTreeMap<String, Value>, geom_ref: &mut GeomRef) {
     geom_ref.interfaces = project_interfaces(asset, comp_kind, params);
 }
 
@@ -346,8 +324,7 @@ pub fn rename_feature(p: &mut Project, asset_id: u32, old: &str, new: &str) {
         }
         for feat in &mut asset.features {
             match &mut feat.shape {
-                GeomOp::Extrude2D { profile: target, .. }
-                | GeomOp::Revolve2D { profile: target, .. } => {
+                GeomOp::Extrude2D { profile: target, .. } | GeomOp::Revolve2D { profile: target, .. } => {
                     if let ExtrudeTarget::Profile { asset_id: pid, profile } = target.as_mut()
                         && *pid == asset_id
                         && profile.as_deref() == Some(old)
@@ -386,23 +363,15 @@ pub fn prune_dangling_geom_connections(p: &mut Project) -> usize {
     let prune_scope = |comps: &[Component], conns: &mut Vec<Connection>| -> usize {
         let valid: BTreeMap<u32, BTreeSet<String>> = comps
             .iter()
-            .filter(|c| {
-                c.sub.is_none()
-                    && (c.geom.is_some() || super::convert::default_asset_for(&c.kind).is_some())
-            })
+            .filter(|c| c.sub.is_none() && (c.geom.is_some() || super::convert::default_asset_for(&c.kind).is_some()))
             .map(|c| {
-                let names = crate::library::interfaces_of(c)
-                    .into_iter()
-                    .map(|i| i.name)
-                    .collect();
+                let names = crate::library::interfaces_of(c).into_iter().map(|i| i.name).collect();
                 (c.id, names)
             })
             .collect();
         let before = conns.len();
         conns.retain(|cn| {
-            [&cn.a, &cn.b]
-                .iter()
-                .all(|r| valid.get(&r.comp).is_none_or(|set| set.contains(&r.interface)))
+            [&cn.a, &cn.b].iter().all(|r| valid.get(&r.comp).is_none_or(|set| set.contains(&r.interface)))
         });
         before - conns.len()
     };

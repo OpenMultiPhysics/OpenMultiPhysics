@@ -193,7 +193,10 @@ pub fn contains(subs: &[SubDef], outer: &str, inner: &str) -> bool {
             return true;
         }
         let Some(d) = subs.iter().find(|d| d.name == outer) else { return false };
-        d.components.iter().filter_map(|c| c.sub.as_ref()).any(|s| s.def == inner || walk(subs, &s.def, inner, depth + 1))
+        d.components
+            .iter()
+            .filter_map(|c| c.sub.as_ref())
+            .any(|s| s.def == inner || walk(subs, &s.def, inner, depth + 1))
     }
     walk(subs, outer, inner, 0)
 }
@@ -230,7 +233,12 @@ fn port_defs(subs: &[SubDef], name: &str, depth: usize) -> Vec<InterfaceDef> {
                 None => library::interfaces_of(comp),
             };
             let i = inner.into_iter().find(|x| x.name == pt.interface)?;
-            Some(InterfaceDef { name: pt.name.clone(), domain: i.domain, owner: i.owner, side: pt.side.unwrap_or(i.side) })
+            Some(InterfaceDef {
+                name: pt.name.clone(),
+                domain: i.domain,
+                owner: i.owner,
+                side: pt.side.unwrap_or(i.side),
+            })
         })
         .collect()
 }
@@ -284,9 +292,16 @@ fn scopes_mut(p: &mut Project) -> Vec<(&mut Vec<Component>, &mut Vec<Connection>
 
 /// Removes the connections that end at an interface that does not exist (a port that was deleted or renamed).
 fn prune_connections(p: &mut Project) {
-    let ports: BTreeMap<String, BTreeSet<String>> = p.subs.iter().map(|d| (d.name.clone(), port_defs(&p.subs, &d.name, 0).into_iter().map(|x| x.name).collect())).collect();
+    let ports: BTreeMap<String, BTreeSet<String>> = p
+        .subs
+        .iter()
+        .map(|d| (d.name.clone(), port_defs(&p.subs, &d.name, 0).into_iter().map(|x| x.name).collect()))
+        .collect();
     for (comps, conns) in scopes_mut(p) {
-        let bad: BTreeMap<u32, &BTreeSet<String>> = comps.iter().filter_map(|c| c.sub.as_ref().and_then(|s| ports.get(&s.def)).map(|set| (c.id, set))).collect();
+        let bad: BTreeMap<u32, &BTreeSet<String>> = comps
+            .iter()
+            .filter_map(|c| c.sub.as_ref().and_then(|s| ports.get(&s.def)).map(|set| (c.id, set)))
+            .collect();
         conns.retain(|cn| [&cn.a, &cn.b].iter().all(|r| bad.get(&r.comp).is_none_or(|set| set.contains(&r.interface))));
     }
 }
@@ -384,7 +399,9 @@ impl ScopeMap {
             return Ok(InterfaceRef { comp: id, interface: r.interface.clone() });
         }
         if let Some(pm) = self.ports.get(&r.comp) {
-            return pm.get(&r.interface).cloned().ok_or_else(|| format!("'{}' has no port '{}'", self.names.get(&r.comp).cloned().unwrap_or_default(), r.interface));
+            return pm.get(&r.interface).cloned().ok_or_else(|| {
+                format!("'{}' has no port '{}'", self.names.get(&r.comp).cloned().unwrap_or_default(), r.interface)
+            });
         }
         // an unknown component stays as it is: the model check reports it
         Ok(r.clone())
@@ -442,11 +459,12 @@ fn collect_nested_asset_ids(asset: &crate::geom::GeometryAsset, out: &mut Vec<u3
     fn walk_feats(feats: &[crate::geom::GeomFeature], out: &mut Vec<u32>) {
         for f in feats {
             match &f.shape {
-                crate::geom::GeomOp::Extrude2D { profile, .. }
-                | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
-                    crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, out),
-                    crate::geom::ExtrudeTarget::Profile { asset_id, .. } => out.push(*asset_id),
-                },
+                crate::geom::GeomOp::Extrude2D { profile, .. } | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+                    match profile.as_ref() {
+                        crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, out),
+                        crate::geom::ExtrudeTarget::Profile { asset_id, .. } => out.push(*asset_id),
+                    }
+                }
                 _ => {}
             }
         }
@@ -458,15 +476,16 @@ fn remap_nested_asset_ids(asset: &mut crate::geom::GeometryAsset, map: &BTreeMap
     fn walk_feats(feats: &mut [crate::geom::GeomFeature], map: &BTreeMap<u32, u32>) {
         for f in feats {
             match &mut f.shape {
-                crate::geom::GeomOp::Extrude2D { profile, .. }
-                | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_mut() {
-                    crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, map),
-                    crate::geom::ExtrudeTarget::Profile { asset_id, .. } => {
-                        if let Some(&nid) = map.get(asset_id) {
-                            *asset_id = nid;
+                crate::geom::GeomOp::Extrude2D { profile, .. } | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+                    match profile.as_mut() {
+                        crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, map),
+                        crate::geom::ExtrudeTarget::Profile { asset_id, .. } => {
+                            if let Some(&nid) = map.get(asset_id) {
+                                *asset_id = nid;
+                            }
                         }
                     }
-                },
+                }
                 _ => {}
             }
         }
@@ -698,12 +717,7 @@ fn subst_features_params(feats: &mut [crate::geom::GeomFeature], subs: &BTreeMap
 
 /// Clone-on-write specialization of `asset_id` in `proj.geometries` when `subs` overrides parameters
 /// referenced in `ParamNum`/`ParamV3` expressions (recursing into `ExtrudeTarget::Profile` references).
-fn specialize_asset(
-    proj: &mut Project,
-    asset_id: u32,
-    subs: &BTreeMap<String, Value>,
-    label: &str,
-) -> u32 {
+fn specialize_asset(proj: &mut Project, asset_id: u32, subs: &BTreeMap<String, Value>, label: &str) -> u32 {
     if subs.is_empty() {
         return asset_id;
     }
@@ -739,7 +753,11 @@ fn apply_params(def: &SubDef, inst: &Component, comps: &mut [Component]) -> BTre
         map.insert(sp.name.clone(), v.clone());
         let unit = inst.units.get(&sp.name);
         let prefix = format!("{}.", sp.name);
-        let exprs: Vec<(String, String)> = inst.fn_exprs.iter().filter_map(|(k, t)| k.strip_prefix(&prefix).map(|rest| (rest.to_string(), t.clone()))).collect();
+        let exprs: Vec<(String, String)> = inst
+            .fn_exprs
+            .iter()
+            .filter_map(|(k, t)| k.strip_prefix(&prefix).map(|rest| (rest.to_string(), t.clone())))
+            .collect();
         for t in &sp.targets {
             let Some(c) = comps.iter_mut().find(|c| c.id == t.comp) else { continue };
             c.params.insert(t.key.clone(), v.clone());
@@ -809,7 +827,10 @@ impl Flattener<'_> {
             if self.stack.len() >= MAX_DEPTH || self.stack.contains(&r.def) {
                 return Err(format!("{path}: subassembly '{}' contains itself", r.def));
             }
-            let def = subs.iter().find(|d| d.name == r.def).ok_or_else(|| format!("{path}: unknown subassembly '{}'", r.def))?;
+            let def = subs
+                .iter()
+                .find(|d| d.name == r.def)
+                .ok_or_else(|| format!("{path}: unknown subassembly '{}'", r.def))?;
             let fid_spec = SwappableFidelitySpec {
                 default_fidelity: def.default_fidelity.clone(),
                 variants: def.variants.clone(),
@@ -829,11 +850,8 @@ impl Flattener<'_> {
             let target_box = [inst_box[0] * xform.scale * 1.2, inst_box[1] * xform.scale * 1.2];
             let fit = (target_box[0] / src_span[0]).min(target_box[1] / src_span[1]);
             let local_scale = fit.clamp(0.55, 1.0);
-            let child_xform = LayoutXform {
-                origin: inst_world,
-                src_center,
-                scale: (xform.scale * local_scale).clamp(0.45, 1.0),
-            };
+            let child_xform =
+                LayoutXform { origin: inst_world, src_center, scale: (xform.scale * local_scale).clamp(0.45, 1.0) };
             let mut ch = chain.to_vec();
             ch.push(c.id);
             self.stack.push(def.name.clone());
@@ -905,7 +923,8 @@ pub fn flatten_for_case(p: &Project, case: usize) -> Result<Flat, String> {
         scripts: root.scripts.clone(),
         assemblies: root.assemblies.clone(),
     };
-    let mut fx = Flattener { subs: &root.subs, out, comp_trace: BTreeMap::new(), conn_trace: vec![], stack: vec![], case };
+    let mut fx =
+        Flattener { subs: &root.subs, out, comp_trace: BTreeMap::new(), conn_trace: vec![], stack: vec![], case };
     let empty_params = BTreeMap::new();
     fx.scope(&root.components, &root.connections, "", &[], &empty_params, LayoutXform::identity())?;
     let mut used: BTreeSet<u32> = BTreeSet::new();
@@ -1089,7 +1108,8 @@ pub fn exit_to(p: &mut Project, depth: usize) {
 // ---------------------------------------------------------------------------------------------
 
 fn open_def_index(p: &Project) -> Result<usize, String> {
-    let name = current_def(p).ok_or("open a subassembly first (enter it): ports and parameters belong to the subassembly being edited")?;
+    let name = current_def(p)
+        .ok_or("open a subassembly first (enter it): ports and parameters belong to the subassembly being edited")?;
     p.subs.iter().position(|d| d.name == name).ok_or_else(|| format!("no subassembly '{name}'"))
 }
 
@@ -1121,7 +1141,8 @@ pub fn expose_port(p: &mut Project, comp: u32, interface: &str, name: Option<&st
 /// Rewrites the connections and box places of every instance of `def` for a renamed (`new`: Some) or removed port.
 fn retarget_port(p: &mut Project, def: &str, old: &str, new: Option<&str>) {
     for (comps, conns) in scopes_mut(p) {
-        let ids: BTreeSet<u32> = comps.iter().filter(|c| c.sub.as_ref().is_some_and(|s| s.def == def)).map(|c| c.id).collect();
+        let ids: BTreeSet<u32> =
+            comps.iter().filter(|c| c.sub.as_ref().is_some_and(|s| s.def == def)).map(|c| c.id).collect();
         if ids.is_empty() {
             continue;
         }
@@ -1141,7 +1162,10 @@ fn retarget_port(p: &mut Project, def: &str, old: &str, new: Option<&str>) {
                 }
             }
             None => {
-                conns.retain(|cn| !((ids.contains(&cn.a.comp) && cn.a.interface == old) || (ids.contains(&cn.b.comp) && cn.b.interface == old)));
+                conns.retain(|cn| {
+                    !((ids.contains(&cn.a.comp) && cn.a.interface == old)
+                        || (ids.contains(&cn.b.comp) && cn.b.interface == old))
+                });
                 for c in comps.iter_mut().filter(|c| ids.contains(&c.id)) {
                     c.interface_places.remove(old);
                 }
@@ -1231,13 +1255,25 @@ fn target_value(p: &Project, t: &SubTarget) -> Result<(Value, Option<&'static Pa
     match &c.sub {
         Some(r) => {
             let d = self::def(p, &r.def).ok_or_else(|| format!("no subassembly '{}'", r.def))?;
-            let sp = d.params.iter().find(|x| x.name == t.key).ok_or_else(|| format!("{} has no exposed parameter '{}'; parameters: {}", c.name, t.key, d.params.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+            let sp = d.params.iter().find(|x| x.name == t.key).ok_or_else(|| {
+                format!(
+                    "{} has no exposed parameter '{}'; parameters: {}",
+                    c.name,
+                    t.key,
+                    d.params.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")
+                )
+            })?;
             let v = c.params.get(&t.key).cloned().unwrap_or_else(|| sp.default.clone());
-            Ok((v, target_def(&p.subs, &d.components, sp.targets.first().ok_or("parameter without target")?, 0).map(|pd| &pd.kind)))
+            Ok((
+                v,
+                target_def(&p.subs, &d.components, sp.targets.first().ok_or("parameter without target")?, 0)
+                    .map(|pd| &pd.kind),
+            ))
         }
         None => {
             let def = library::def(&c.kind).ok_or_else(|| format!("{}: unknown component type", c.name))?;
-            let pd = def.param(&t.key).ok_or_else(|| format!("{} ({}) has no attribute '{}'", c.name, c.kind, t.key))?;
+            let pd =
+                def.param(&t.key).ok_or_else(|| format!("{} ({}) has no attribute '{}'", c.name, c.kind, t.key))?;
             Ok((c.params.get(&t.key).cloned().unwrap_or_else(|| pd.default.clone()), Some(&pd.kind)))
         }
     }
@@ -1254,7 +1290,13 @@ fn same_variant(a: &Value, b: &Value) -> bool {
 
 /// Exposes attribute `key` of component `comp` (open level) as a parameter of the open definition. Several attributes
 /// of the same kind can share one parameter name. Returns the parameter name.
-pub fn expose_param(p: &mut Project, comp: u32, key: &str, name: Option<&str>, label: Option<&str>) -> Result<String, String> {
+pub fn expose_param(
+    p: &mut Project,
+    comp: u32,
+    key: &str,
+    name: Option<&str>,
+    label: Option<&str>,
+) -> Result<String, String> {
     let di = open_def_index(p)?;
     let t = SubTarget { comp, key: key.to_string() };
     let (value, _) = target_value(p, &t)?;
@@ -1266,13 +1308,21 @@ pub fn expose_param(p: &mut Project, comp: u32, key: &str, name: Option<&str>, l
     let params = &mut p.subs[di].params;
     if let Some(sp) = params.iter_mut().find(|x| x.name == pname) {
         if !same_variant(&sp.default, &value) {
-            return Err(format!("parameter '{pname}' holds a different kind of value than {cname}.{key}: choose another name"));
+            return Err(format!(
+                "parameter '{pname}' holds a different kind of value than {cname}.{key}: choose another name"
+            ));
         }
         sp.targets.push(t);
         return Ok(pname);
     }
     // a name taken by another attribute's parameter is not reused silently when it came from the key
-    params.push(SubParam { name: pname.clone(), label: label.unwrap_or("").to_string(), help: String::new(), default: value, targets: vec![t] });
+    params.push(SubParam {
+        name: pname.clone(),
+        label: label.unwrap_or("").to_string(),
+        help: String::new(),
+        default: value,
+        targets: vec![t],
+    });
     // existing instances take the default
     let def = p.subs[di].name.clone();
     let dv = p.subs[di].params.last().map(|x| x.default.clone()).unwrap_or(Value::Num(0.0));
@@ -1312,7 +1362,8 @@ pub fn unexpose_param(p: &mut Project, comp: u32, key: &str) -> Result<(), Strin
 /// Sets the default value of exposed parameter `name` of definition `def`.
 pub fn set_param_default(p: &mut Project, def: &str, name: &str, v: Value) -> Result<(), String> {
     let d = p.subs.iter_mut().find(|d| d.name == def).ok_or_else(|| format!("no subassembly '{def}'"))?;
-    d.params.iter_mut().find(|x| x.name == name).ok_or_else(|| format!("'{def}' has no parameter '{name}'"))?.default = v;
+    d.params.iter_mut().find(|x| x.name == name).ok_or_else(|| format!("'{def}' has no parameter '{name}'"))?.default =
+        v;
     Ok(())
 }
 
@@ -1349,7 +1400,8 @@ pub fn rename_param(p: &mut Project, def: &str, old: &str, new: &str) -> Result<
     if d.params.iter().any(|x| x.name == new) {
         return Err(format!("'{def}' has a parameter '{new}' already"));
     }
-    d.params.iter_mut().find(|x| x.name == old).ok_or_else(|| format!("'{def}' has no parameter '{old}'"))?.name = new.clone();
+    d.params.iter_mut().find(|x| x.name == old).ok_or_else(|| format!("'{def}' has no parameter '{old}'"))?.name =
+        new.clone();
     let (po, pn) = (format!("{old}."), format!("{new}."));
     // targets that are instances of definitions use their parameter names as keys: unaffected here (they name the
     // parameters of another definition)
@@ -1361,7 +1413,8 @@ pub fn rename_param(p: &mut Project, def: &str, old: &str, new: &str) -> Result<
             if let Some(u) = c.units.remove(old) {
                 c.units.insert(new.clone(), u);
             }
-            let moved: Vec<(String, String)> = c.fn_exprs.iter().filter(|(k, _)| k.starts_with(&po)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let moved: Vec<(String, String)> =
+                c.fn_exprs.iter().filter(|(k, _)| k.starts_with(&po)).map(|(k, v)| (k.clone(), v.clone())).collect();
             for (k, v) in moved {
                 c.fn_exprs.remove(&k);
                 c.fn_exprs.insert(format!("{pn}{}", &k[po.len()..]), v);
@@ -1442,7 +1495,8 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
     let center = [((lo[0] + hi[0]) / 2.0 / 10.0).round() * 10.0, ((lo[1] + hi[1]) / 2.0 / 10.0).round() * 10.0];
     let inst_id = p.next_id;
     p.next_id += 1;
-    let inst_name = unique_comp_name(&p.components.iter().filter(|c| !sel.contains(&c.id)).cloned().collect::<Vec<_>>(), &def_name);
+    let inst_name =
+        unique_comp_name(&p.components.iter().filter(|c| !sel.contains(&c.id)).cloned().collect::<Vec<_>>(), &def_name);
 
     // connections: inside -> definition, crossing -> ports, outside -> unchanged
     let mut ports: Vec<SubPort> = vec![];
@@ -1467,7 +1521,8 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
     // the open definition's own ports and parameters that referred to grouped components
     let mut params: Vec<SubParam> = vec![];
     if let Ok(di) = open_def_index(p) {
-        let moved: Vec<usize> = p.subs[di].ports.iter().enumerate().filter(|(_, pt)| sel.contains(&pt.comp)).map(|(i, _)| i).collect();
+        let moved: Vec<usize> =
+            p.subs[di].ports.iter().enumerate().filter(|(_, pt)| sel.contains(&pt.comp)).map(|(i, _)| i).collect();
         for i in moved {
             let (c, iface) = (p.subs[di].ports[i].comp, p.subs[di].ports[i].interface.clone());
             let port = ensure_port(&mut ports, &members, c, &iface);
@@ -1481,7 +1536,13 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
             }
             sp.targets.retain(|t| !sel.contains(&t.comp));
             sp.targets.push(SubTarget { comp: inst_id, key: sp.name.clone() });
-            params.push(SubParam { name: sp.name.clone(), label: sp.label.clone(), help: sp.help.clone(), default: sp.default.clone(), targets: moved });
+            params.push(SubParam {
+                name: sp.name.clone(),
+                label: sp.label.clone(),
+                help: sp.help.clone(),
+                default: sp.default.clone(),
+                targets: moved,
+            });
         }
     }
 
@@ -1493,7 +1554,9 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
         renamed += rewrite_refs(c, &|n| inner_names.contains(n).then(|| format!("{inst_name}{SEP}{n}")));
     }
     if renamed > 0 {
-        notes.push(format!("{renamed} reference(s) by name from other components now name the path inside '{inst_name}'"));
+        notes.push(format!(
+            "{renamed} reference(s) by name from other components now name the path inside '{inst_name}'"
+        ));
     }
     p.components.retain(|c| !sel.contains(&c.id));
 
@@ -1563,7 +1626,11 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
             hi[k] = hi[k].max(c.pos[k] + s[k] / 2.0);
         }
     }
-    let shift = if comps.is_empty() { [0.0; 2] } else { [ic.pos[0] - (lo[0] + hi[0]) / 2.0, ic.pos[1] - (lo[1] + hi[1]) / 2.0] };
+    let shift = if comps.is_empty() {
+        [0.0; 2]
+    } else {
+        [ic.pos[0] - (lo[0] + hi[0]) / 2.0, ic.pos[1] - (lo[1] + hi[1]) / 2.0]
+    };
     for c in comps.iter_mut() {
         let id = p.next_id;
         p.next_id += 1;
@@ -1586,7 +1653,12 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
     }
     let map = |c: u32| idmap.get(&c).copied().unwrap_or(c);
     // connections: the instance's ports -> inner interfaces
-    let port_of = |port: &str| d.ports.iter().find(|x| x.name == port).map(|pt| InterfaceRef { comp: map(pt.comp), interface: pt.interface.clone() });
+    let port_of = |port: &str| {
+        d.ports
+            .iter()
+            .find(|x| x.name == port)
+            .map(|pt| InterfaceRef { comp: map(pt.comp), interface: pt.interface.clone() })
+    };
     let mut conns: Vec<Connection> = vec![];
     for mut cn in std::mem::take(&mut p.connections) {
         let mut dead = false;
@@ -1618,7 +1690,8 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
     p.components.extend(comps);
     // a definition that is open loses what referred to the instance
     if let Ok(di) = open_def_index(p) {
-        let ports: Vec<(usize, SubPort)> = p.subs[di].ports.iter().cloned().enumerate().filter(|(_, pt)| pt.comp == inst).collect();
+        let ports: Vec<(usize, SubPort)> =
+            p.subs[di].ports.iter().cloned().enumerate().filter(|(_, pt)| pt.comp == inst).collect();
         for (i, pt) in ports {
             match d.ports.iter().find(|x| x.name == pt.interface) {
                 Some(inner) => {
@@ -1653,7 +1726,12 @@ pub fn delete_def(p: &mut Project, name: &str) -> Result<(), String> {
         return Err(format!("'{name}' is open"));
     }
     let root = rooted(p);
-    let used = root.components.iter().any(|c| c.sub.as_ref().is_some_and(|s| s.def == name)) || root.subs.iter().filter(|d| d.name != name).any(|d| d.components.iter().any(|c| c.sub.as_ref().is_some_and(|s| s.def == name)));
+    let used = root.components.iter().any(|c| c.sub.as_ref().is_some_and(|s| s.def == name))
+        || root
+            .subs
+            .iter()
+            .filter(|d| d.name != name)
+            .any(|d| d.components.iter().any(|c| c.sub.as_ref().is_some_and(|s| s.def == name)));
     if used {
         return Err(format!("'{name}' is still used by instances; explode or delete them first"));
     }
@@ -1723,7 +1801,12 @@ pub struct SubFile {
     pub geometries: Vec<crate::geom::GeometryAsset>,
 }
 
-fn param_names(v: &Value, fn_exprs: &BTreeMap<String, String>, cases: &crate::model::CaseSetup, out: &mut BTreeSet<String>) {
+fn param_names(
+    v: &Value,
+    fn_exprs: &BTreeMap<String, String>,
+    cases: &crate::model::CaseSetup,
+    out: &mut BTreeSet<String>,
+) {
     let mut add = |text: &str| {
         let t = text.trim();
         if cases.has_param(t) {
@@ -1758,13 +1841,7 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
     }
     visit(&root.subs, name, &mut order, 0);
     let defs: Vec<SubDef> = order.iter().filter_map(|n| root.subs.iter().find(|d| &d.name == n).cloned()).collect();
-    fn visit_geom(
-        root: &Project,
-        aid: u32,
-        seen: &mut BTreeSet<u32>,
-        order: &mut Vec<u32>,
-        depth: usize,
-    ) {
+    fn visit_geom(root: &Project, aid: u32, seen: &mut BTreeSet<u32>, order: &mut Vec<u32>, depth: usize) {
         if depth > MAX_DEPTH || !seen.insert(aid) {
             return;
         }
@@ -1786,10 +1863,8 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
             }
         }
     }
-    let geometries: Vec<crate::geom::GeometryAsset> = geom_ids
-        .iter()
-        .filter_map(|&aid| root.geometry(aid).cloned())
-        .collect();
+    let geometries: Vec<crate::geom::GeometryAsset> =
+        geom_ids.iter().filter_map(|&aid| root.geometry(aid).cloned()).collect();
     let mut names = BTreeSet::new();
     for d in &defs {
         let sub_param_names: BTreeSet<&str> = d.params.iter().map(|sp| sp.name.as_str()).collect();
@@ -1824,7 +1899,12 @@ pub fn export_def(p: &Project, name: &str) -> Result<SubFile, String> {
         .params
         .iter()
         .filter(|x| names.contains(&x.name))
-        .map(|x| FileCaseParam { name: x.name.clone(), unit: x.unit.clone(), description: x.description.clone(), value: x.values.first().copied().unwrap_or(0.0) })
+        .map(|x| FileCaseParam {
+            name: x.name.clone(),
+            unit: x.unit.clone(),
+            description: x.description.clone(),
+            value: x.values.first().copied().unwrap_or(0.0),
+        })
         .collect();
     let choice_case_params = root
         .cases
@@ -1862,7 +1942,8 @@ pub fn save_def(p: &Project, name: &str, path: &Path) -> Result<(), String> {
 /// Reads a subassembly file.
 pub fn read_file(path: &Path) -> Result<SubFile, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut f: SubFile = serde_json::from_str(&s).map_err(|e| format!("{}: not a subassembly file ({e})", path.display()))?;
+    let mut f: SubFile =
+        serde_json::from_str(&s).map_err(|e| format!("{}: not a subassembly file ({e})", path.display()))?;
     if !f.format.starts_with("omp-subassembly") {
         return Err(format!("{}: not a subassembly file", path.display()));
     }
@@ -1917,11 +1998,7 @@ pub fn import(p: &mut Project, mut f: SubFile) -> Result<String, String> {
             cmp.id = old_id;
             (cmp == asset).then_some(ex.id)
         });
-        let new_id = if let Some(eid) = existing_id {
-            eid
-        } else {
-            p.add_geometry(asset)
-        };
+        let new_id = if let Some(eid) = existing_id { eid } else { p.add_geometry(asset) };
         geom_map.insert(old_id, new_id);
     }
     let mut map: BTreeMap<String, String> = BTreeMap::new();
@@ -1959,13 +2036,23 @@ pub fn import(p: &mut Project, mut f: SubFile) -> Result<String, String> {
     for cp in f.case_params {
         if !p.cases.has_param(&cp.name) {
             let n = p.cases.cases.len();
-            p.cases.params.push(CaseParam { name: cp.name, unit: cp.unit, description: cp.description, values: vec![cp.value; n] });
+            p.cases.params.push(CaseParam {
+                name: cp.name,
+                unit: cp.unit,
+                description: cp.description,
+                values: vec![cp.value; n],
+            });
         }
     }
     for cp in f.choice_case_params {
         if !p.cases.has_param(&cp.name) {
             let n = p.cases.cases.len();
-            p.cases.choice_params.push(ChoiceCaseParam { name: cp.name, description: cp.description, options: cp.options, values: vec![cp.value; n] });
+            p.cases.choice_params.push(ChoiceCaseParam {
+                name: cp.name,
+                description: cp.description,
+                options: cp.options,
+                values: vec![cp.value; n],
+            });
         }
     }
     crate::geom::sync::sync_geometries(p);
@@ -1980,7 +2067,8 @@ pub fn user_dir() -> PathBuf {
 
 /// File name (without folder) a subassembly is stored under.
 fn file_name_of(name: &str) -> String {
-    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let safe: String =
+        name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     format!("{safe}.{FILE_EXT}")
 }
 

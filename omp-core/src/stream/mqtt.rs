@@ -7,8 +7,8 @@
 //! broker is away and subscribes again on every connect); `publish` only queues and drops when disconnected or the queue
 //! is full, so the stepping thread never waits for the network. Telemetry uses QoS 0; retained packets QoS 1.
 
-use super::transport::{Packet, Transport};
 use super::StreamError;
+use super::transport::{Packet, Transport};
 use bytes::BytesMut;
 use rumqttc::{Client, ClientError, Event, MqttOptions, Packet as MqttPacket, Publish, QoS};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,7 +102,8 @@ impl MqttTransport {
                         }
                         if let Ok(list) = retained_w.lock() {
                             for (topic, payload) in list.iter() {
-                                let _ = worker_client.try_publish(topic.clone(), QoS::AtLeastOnce, true, payload.clone());
+                                let _ =
+                                    worker_client.try_publish(topic.clone(), QoS::AtLeastOnce, true, payload.clone());
                             }
                         }
                     }
@@ -196,7 +197,9 @@ pub fn encode_publish(topic: &str, payload: &[u8], retain: bool) -> Result<Vec<u
     let mut p = Publish::new(topic, QoS::AtMostOnce, payload.to_vec());
     p.retain = retain;
     let mut buf = BytesMut::new();
-    MqttPacket::Publish(p).write(&mut buf, MAX_PACKET).map_err(|e| StreamError::Codec(format!("MQTT encode: {e:?}")))?;
+    MqttPacket::Publish(p)
+        .write(&mut buf, MAX_PACKET)
+        .map_err(|e| StreamError::Codec(format!("MQTT encode: {e:?}")))?;
     Ok(buf.to_vec())
 }
 

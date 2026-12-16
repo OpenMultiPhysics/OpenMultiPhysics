@@ -18,16 +18,21 @@
 use super::cases::{self, Profile};
 use super::direct::{AmgCg, DirectLu};
 use super::linalg::{LinearSolver, Pcg};
-use super::mesh::{dot, norm, sub, triangles_2d, Mesh, V3};
+use super::mesh::{Mesh, V3, dot, norm, sub, triangles_2d};
 use super::ops::{self, ConvScheme, TimeScheme};
+use super::params::{FvmFlow2dCoreParams, FvmFlow2dSolverParams};
 use super::radiation_do::{Quadrature, Spectral};
-use super::solver::{Algorithm, Boussinesq, FlowSolver, Init, PatchBc, Residuals, Settings, Thermal, Turbulence, WallTreatment, AUTO_DIRECT_MAX_CELLS_2D};
+use super::solver::{
+    AUTO_DIRECT_MAX_CELLS_2D, Algorithm, Boussinesq, FlowSolver, Init, PatchBc, Residuals, Settings, Thermal,
+    Turbulence, WallTreatment,
+};
 use super::turb::{GekoCoeffs, Hybrid, Sgs, Transition, TurbOptions};
-use crate::assemble::P;
-use crate::library::{boolean, choice, int, interface, num, vec3, Cat, CompDef, Dim, Domain, ParamDef, Side};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, ParamDef, Side, interface};
+use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
+use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::{Issue, analysis_map};
+use crate::validate::analysis_map;
 use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,7 +48,8 @@ pub const HYBRID: &[&str] = &["RANS", "DDES shielding"];
 pub const SGS: &[&str] = &["WALE", "Smagorinsky"];
 pub const WALL_TREAT: &[&str] = &["Automatic (wall functions)", "Low-Re (resolve to y⁺ ≈ 1)"];
 pub const ALGORITHMS: &[&str] = &["SIMPLEC", "SIMPLE"];
-pub const SCHEMES: &[&str] = &["Linear upwind (2nd order)", "Bounded central (Gamma)", "Central (2nd order)", "Upwind (1st order)"];
+pub const SCHEMES: &[&str] =
+    &["Linear upwind (2nd order)", "Bounded central (Gamma)", "Central (2nd order)", "Upwind (1st order)"];
 pub const P_SOLVERS: &[&str] = &["Auto", "DIC-PCG", "CG + AMG", "Direct (sparse LU)"];
 pub const TIME_SCHEMES: &[&str] = &["Euler (1st order)", "BDF2 (2nd order)"];
 pub const PROFILES: &[&str] = &["Uniform", "Parabolic (laminar, fully developed)", "Power law 1/7 (turbulent)"];
@@ -53,39 +59,17 @@ pub const RADIATION: &[&str] = &["None", "Discrete ordinates (gray)"];
 pub const RAD_QUAD: &[&str] = &["S4", "S6", "S8"];
 pub const SIDE_BC: &[&str] = &["Wall", "Velocity inlet", "Pressure outlet", "Symmetry", "Moving wall"];
 
-const CHANNEL: &[&str] = &["Channel"];
-const STEP: &[&str] = &["Backward-facing step"];
-const GEOM: &[&str] = &["Geometry"];
-const CH_CAV: &[&str] = &["Channel", "Lid-driven cavity"];
-const PLATE: &[&str] = &["Flat plate"];
-const CH_CAV_PLATE: &[&str] = &["Channel", "Lid-driven cavity", "Flat plate"];
-const STEP_PLATE: &[&str] = &["Backward-facing step", "Flat plate"];
-const WITH_INLET: &[&str] = &["Channel", "Backward-facing step", "Geometry", "Flat plate"];
-const WITH_MOVING: &[&str] = &["Lid-driven cavity", "Geometry"];
-const TURBULENT: &[&str] = &["k-ω SST", "GEKO (generalised k-ω)", "Reynolds stress (SSG/LRR-ω)"];
-const TWO_EQ: &[&str] = &["k-ω SST", "GEKO (generalised k-ω)"];
-const GEKO: &[&str] = &["GEKO (generalised k-ω)"];
-const DDES: &[&str] = &["DDES shielding"];
-const TRUE: &[&str] = &["true"];
-const TRANSIENT: &[&str] = &["Transient"];
-const RAD_ON: &[&str] = &["Discrete ordinates (gray)"];
+/// Sides of a bound geometry: (name, attribute).
+const SIDES: [(&str, &str); 5] =
+    [("left", "bc_left"), ("right", "bc_right"), ("bottom", "bc_bottom"), ("top", "bc_top"), ("other", "bc_other")];
 
-/// Sides of a bound geometry: (name, attribute, label, default).
-const SIDES: [(&str, &str, &str, &str); 5] = [
-    ("left", "bc_left", "Left side (x min)", "Velocity inlet"),
-    ("right", "bc_right", "Right side (x max)", "Pressure outlet"),
-    ("bottom", "bc_bottom", "Bottom side (y min)", "Wall"),
-    ("top", "bc_top", "Top side (y max)", "Wall"),
-    ("other", "bc_other", "Other edges (holes, curves)", "Wall"),
-];
-
-/// Per-side wall emissivity of a bound geometry: (side, attribute, label). Values ≤ 0 fall back to `rad_eps`.
-const RAD_EPS_SIDES: [(&str, &str, &str); 5] = [
-    ("left", "rad_eps_left", "Emissivity, left side"),
-    ("right", "rad_eps_right", "Emissivity, right side"),
-    ("bottom", "rad_eps_bottom", "Emissivity, bottom side"),
-    ("top", "rad_eps_top", "Emissivity, top side"),
-    ("other", "rad_eps_other", "Emissivity, other edges"),
+/// Per-side wall emissivity of a bound geometry: (side, attribute). Values ≤ 0 fall back to `rad_eps`.
+const RAD_EPS_SIDES: [(&str, &str); 5] = [
+    ("left", "rad_eps_left"),
+    ("right", "rad_eps_right"),
+    ("bottom", "rad_eps_bottom"),
+    ("top", "rad_eps_top"),
+    ("other", "rad_eps_other"),
 ];
 
 pub fn is_fvm(kind: &str) -> bool {
@@ -104,158 +88,26 @@ pub fn fvm_only(p: &Project) -> bool {
 
 /// Library definition.
 pub fn defs() -> Vec<CompDef> {
-    let g_dom = "Domain";
-    let g_fl = "Fluid";
-    let g_mod = "Model";
-    let g_bc = "Boundary conditions";
-    let g_sol = "Solver";
-    let g_out = "Output";
-    let mut params: Vec<ParamDef> = vec![
-        choice("shape", "Geometry", g_dom, SHAPES, "Channel").help(
-            "Channel [0, L] × [0, H]: inlet at x = 0, outlet at x = L, walls at y = 0 and H (or periodic in x, or symmetry at y = 0). \
-             Lid-driven cavity [0, L] × [0, H]: the top wall moves with the wall velocity. Backward-facing step: step of height h at x = 0 \
-             on the bottom wall, inlet at x = −L_up, outlet at x = L_down. Geometry: the bound 2D geometry asset meshed with triangles, \
-             with a boundary condition per side of its bounding box. Flat plate: zero-pressure-gradient plate of length L on y = 0 from the \
-             leading edge x = 0, inlet at x = −L_up, slip planes upstream of the plate and at y = H, outlet at x = L; cells cluster at the \
-             wall and the leading edge (skin friction versus Re_x against Blasius and Schlichting).",
-        ),
-        num("length", "Length L", g_dom, "m", 2.0).when("shape", CH_CAV_PLATE).help("Flat plate: plate length (leading edge to outlet)."),
-        num("height", "Height H", g_dom, "m", 0.1).when("shape", CH_CAV_PLATE).help(
-            "Full channel height (half channel: the half height, symmetry plane at y = 0). Flat plate: height of the domain above the plate \
-             (several boundary-layer thicknesses).",
-        ),
-        boolean("periodic", "Periodic in x (fully developed)", g_dom, false).when("shape", CHANNEL).help("Streamwise periodic channel driven by the pressure gradient below (no inlet / outlet)."),
-        num("dpdx", "Driving pressure gradient −dp/dx", g_dom, "Pa/m", 1.0).when("shape", CHANNEL).when("periodic", TRUE).help("Streamwise driving pressure drop per unit length −dp/dx applied as a uniform body force (−dp/dx)/ρ in a periodic channel [Pa/m]."),
-        boolean("half", "Half channel (symmetry at y = 0)", g_dom, false).when("shape", CHANNEL).help("Models only the upper half of a symmetric channel with a slip symmetry plane at y = 0 and a wall at y = H."),
-        int("nx", "Cells along x", g_dom, 100).when("shape", CH_CAV_PLATE).help("Flat plate: cells along the plate (about 1/12 of them are added upstream)."),
-        int("ny", "Cells along y", g_dom, 20).when("shape", CH_CAV_PLATE).help("Number of finite-volume cells across the channel, cavity, or boundary-layer height (y direction)."),
-        num("y1", "First cell height at the plate", g_dom, "m", 5e-5).when("shape", PLATE).help(
-            "Cells grow geometrically from the plate. Low-Re wall treatment and the γ transition model need a first-cell y⁺ ≲ 1 (reported as a metric).",
-        ),
-        num("grading", "Cell size ratio centre / wall", g_dom, "-", 1.0).when("shape", CH_CAV).help("1: uniform; > 1 clusters the cells at the walls (turbulent channels: choose it for the first-cell y⁺ wanted)."),
-        num("step_h", "Step height h", g_dom, "m", 0.0127).when("shape", STEP).help("Height h of the backward-facing step drop on the bottom wall at x = 0 [m]."),
-        num("chan_h", "Channel height downstream", g_dom, "m", 0.1143).when("shape", STEP).help("Height behind the step (the inlet channel is this minus h)."),
-        num("l_up", "Inlet length upstream", g_dom, "m", 0.0508).when("shape", STEP_PLATE).help("Domain length upstream of the step (x = 0) or the flat-plate leading edge [m]."),
-        num("l_down", "Outlet length downstream", g_dom, "m", 0.381).when("shape", STEP).help("Channel length downstream of the step from x = 0 to the outlet [m]."),
-        int("n_step", "Cells across the step", g_dom, 15).when("shape", STEP).help("Mesh density: the other directions scale with it (15: about 3 200 cells, 30: about 12 700)."),
-        num("mesh_h", "Mesh size", g_dom, "m", 0.01).when("shape", GEOM).help("Target triangle edge length of the geometry mesh."),
-        num("depth", "Out-of-plane depth", g_dom, "m", 1.0).help("Thickness in z: flows, forces and heat flows are per depth × depth."),
-        num("rho", "Density ρ", g_fl, "kg/m³", 1.2),
-        num("mu", "Dynamic viscosity μ", g_fl, "Pa·s", 1.8e-5).help("Fluid dynamic viscosity μ [Pa·s]. Sets kinematic viscosity ν = μ/ρ and the flow Reynolds number."),
-        num("cp", "Specific heat c_p", g_fl, "J/(kg·K)", 1006.0).when("energy", TRUE).help("Constant-pressure specific heat capacity of the fluid for the energy equation [J/(kg·K)]."),
-        num("k_th", "Thermal conductivity k", g_fl, "W/(m·K)", 0.026).when("energy", TRUE).help("Fluid molecular thermal conductivity k for heat diffusion in the energy equation [W/(m·K)]."),
-        num("beta", "Thermal expansion coefficient β", g_fl, "1/K", 3.4e-3).when("energy", TRUE).when("boussinesq", TRUE).help("Volumetric thermal expansion coefficient β in the Boussinesq buoyancy source −β(T − T_ref)g [1/K] (≈ 1/T_ref for an ideal gas)."),
-        choice("turbulence", "Turbulence model", g_mod, TURB, "Laminar").help(
-            "Laminar; Menter's k-ω SST (2003); GEKO, the generalised k-ω model with tunable coefficients (defaults close to SST); \
-             or the SSG/LRR-ω Reynolds-stress model (six stress equations: anisotropy, curvature and secondary flows).",
-        ),
-        num("geko_csep", "GEKO C_SEP (separation)", g_mod, "-", 1.75).when("turbulence", GEKO).help("0.7 … 2.5: larger values separate earlier in adverse pressure gradients."),
-        num("geko_cnw", "GEKO C_NW (near wall)", g_mod, "-", 0.5).when("turbulence", GEKO).help("−2.0 … 2.0: larger values raise wall shear and heat transfer in non-equilibrium flows."),
-        num("geko_cmix", "GEKO C_MIX (mixing layers)", g_mod, "-", 0.3).when("turbulence", GEKO).help(
-            "0.0 … 1.0: spreading of free shear layers. Default 0.3 matches the coupled correlation \
-             C_MIX,cor(C_SEP) = 0.35·sign(C_SEP − 1)·√|C_SEP − 1| ≈ 0.30 at C_SEP = 1.75; raise C_MIX together with C_SEP \
-             to maintain mixing-layer spreading.",
-        ),
-        num("geko_cjet", "GEKO C_JET (jets)", g_mod, "-", 0.9).when("turbulence", GEKO).help(
-            "0.0 … 1.0: jet sub-model of the free-shear-layer term: larger values reduce the spreading rate of jets while keeping \
-             that of mixing layers.",
-        ),
-        num("geko_ccorner", "GEKO C_CORNER (corner flow / QCR)", g_mod, "-", 1.0).when("turbulence", GEKO).help(
-            "0.0 … 1.5: scales Spalart (2000) QCR2000 quadratic Reynolds stress C_cr1 = 0.3·C_CORNER for normal-stress \
-             anisotropy and corner secondary flows (0 disables QCR; 1 is standard QCR2000).",
-        ),
-        num("geko_ccurv", "GEKO C_CURV (curvature / rotation)", g_mod, "-", 1.0).when("turbulence", GEKO).help(
-            "0.0 … 1.5: scales Smirnov & Menter (2009) Spalart–Shur streamline curvature / rotation factor on k and ω \
-             production (0 disables curvature correction; 1 is standard SST-RC sensitivity).",
-        ),
-        boolean("transition", "Laminar-turbulent transition (γ model)", g_mod, false).when("turbulence", TWO_EQ).help(
-            "Menter's one-equation intermittency model (2015): onset from the local free-stream turbulence and pressure gradient. \
-             Needs a wall-resolving mesh (first-cell y⁺ ≲ 1, Low-Re wall treatment) and a realistic inlet turbulence intensity and length scale.",
-        ),
-        choice("hybrid", "Scale resolution", g_mod, HYBRID, "RANS").when("turbulence", TWO_EQ).when("@study", TRANSIENT).help(
-            "DDES shielding: RANS in the shielded boundary layers, LES with the subgrid model below elsewhere (ν_t = f_s ν_RANS + (1 − f_s) ν_LES). \
-             Needs a fine mesh, a time step with a Courant number below about 1 and central convection; a 2D model only resolves 2D eddies.",
-        ),
-        choice("sgs", "LES subgrid model", g_mod, SGS, "WALE").when("turbulence", TWO_EQ).when("@study", TRANSIENT).when("hybrid", DDES).help("Subgrid-scale eddy viscosity used in the LES region outside DDES-shielded boundary layers: WALE (vanishes automatically at walls) or standard Smagorinsky."),
-        choice("wall_treat", "Wall treatment", g_mod, WALL_TREAT, "Automatic (wall functions)").when("turbulence", TURBULENT).help(
-            "Automatic: blends the viscous-sublayer and log-law ω, wall viscosity from Reichardt's law of the wall and log-law production weighted in smoothly above y⁺ ≈ 11, valid for any first-cell y⁺. \
-             Low-Re: integrates to the wall (first-cell y⁺ ≲ 1).",
-        ),
-        boolean("energy", "Energy equation (temperature)", g_mod, false).help("Solves the scalar temperature transport equation with convection, molecular/turbulent thermal diffusion, and optional buoyancy or radiation."),
-        boolean("boussinesq", "Buoyancy (Boussinesq)", g_mod, false).when("energy", TRUE).help("Momentum source −β (T − T_ref) g."),
-        num("t_ref", "Reference temperature", g_mod, "K", 293.15).when("energy", TRUE).when("boussinesq", TRUE).help("Reference temperature T_ref at which the Boussinesq buoyancy force −β(T − T_ref)g is zero [K]."),
-        vec3("gravity", "Gravity (model plane)", g_mod, "m/s²", [0.0, -9.81, 0.0]).when("energy", TRUE).when("boussinesq", TRUE).help("Gravity in the x-y plane of the 2D model (independent of the study gravity, which points along −z for 3D models)."),
-        choice("radiation", "Radiation", g_mod, RADIATION, "None").when("energy", TRUE).help(
-            "Discrete ordinates: radiative transfer through a gray absorbing, emitting and isotropically scattering medium, coupled to the energy \
-             equation by the source −∇·q_r (temperatures are absolute, in K). Fixed-temperature walls are diffuse gray at the wall temperature; \
-             adiabatic and heat-flux walls re-radiate what they absorb (zero net radiative flux, the thermal condition stays the total wall heat \
-             flux); inlets and outlets are openings to black surroundings at the inlet / outlet temperature; symmetry planes reflect.",
-        ),
-        choice("rad_quad", "Angular quadrature", g_mod, RAD_QUAD, "S6").when("energy", TRUE).when("radiation", RAD_ON).help(
-            "Level-symmetric S_N: 12 (S4), 24 (S6) or 40 (S8) directions in 2D. Higher orders reduce the ray effect of small hot surfaces and narrow openings.",
-        ),
-        num("rad_kappa", "Absorption coefficient κ", g_mod, "1/m", 1.0).when("energy", TRUE).when("radiation", RAD_ON).help(
-            "Gray absorption coefficient of the medium: about 0 for dry air, 0.1 … 1 for combustion gases (path length and composition), more for sooty flames.",
-        ),
-        num("rad_sigma_s", "Scattering coefficient σ_s", g_mod, "1/m", 0.0).when("energy", TRUE).when("radiation", RAD_ON).help("Isotropic scattering by particles or droplets."),
-        int("rad_interval", "Radiation update interval", g_mod, 10).when("energy", TRUE).when("radiation", RAD_ON).help(
-            "Static study: flow iterations per radiation solve. Transient study: time steps per radiation solve (1 unless the temperature changes slowly).",
-        ),
-        num("u_in", "Inlet mean velocity", g_bc, "m/s", 1.0).when("shape", WITH_INLET).help("Inlet bulk (or free-stream for power-law) speed normal to the inlet patch [m/s]."),
-        choice("profile", "Inlet profile", g_bc, PROFILES, "Uniform").when("shape", WITH_INLET).help("Profile across the inlet with the given mean (power law: maximum) velocity."),
-        num("delta_in", "Inlet boundary-layer thickness", g_bc, "m", 0.019).when("shape", WITH_INLET).when("profile", &["Power law 1/7 (turbulent)"]).help("Thickness δ of the incoming 1/7-power-law turbulent boundary layer on the walls of the inlet patch [m]."),
-        num("tu", "Inlet turbulence intensity", g_bc, "-", 0.02).when("turbulence", TURBULENT).help("k = 1.5 (I U)²."),
-        num("l_turb", "Inlet turbulence length scale", g_bc, "m", 0.001).when("turbulence", TURBULENT).help("ω = √k / (C_μ^¼ ℓ)."),
-        num("p_out", "Outlet static pressure", g_bc, "Pa", 0.0).when("shape", WITH_INLET).help("Fixed gauge static pressure prescribed at pressure-outlet patches [Pa]."),
-        vec3("u_wall", "Moving wall velocity", g_bc, "m/s", [1.0, 0.0, 0.0]).when("shape", WITH_MOVING).help("Velocity of the cavity lid / of the 'Moving wall' sides (tangential part used)."),
-        num("t_in", "Inlet / initial temperature", g_bc, "K", 293.15).when("energy", TRUE).help("Temperature of fluid entering inlet patches and initial uniform domain temperature [K]."),
-        choice("wall_thermal", "Wall thermal condition", g_bc, WALL_THERMAL, "Adiabatic").when("energy", TRUE).help("Thermal boundary condition applied on solid walls: Adiabatic (zero heat flux), Fixed temperature, or prescribed Heat flux into the fluid."),
-        num("t_wall", "Wall temperature", g_bc, "K", 323.15).when("energy", TRUE).when("wall_thermal", &["Fixed temperature"]).help("Prescribed isothermal wall temperature [K] (used when no thermal boundary is wired to 'thermal'; a wired Fixed Temperature / Convection boundary always takes precedence)."),
-        choice("q_wall_mode", "Wall heat input", g_bc, HEAT_SPEC, "Flux density (W/m²)").when("energy", TRUE).when("wall_thermal", &["Heat flux"]).help("Whether 'q_wall' (and a wired Heat Flow Source `th_heat_source`) specifies uniform wall heat flux density q'' [W/m²] or total wall power P [W] divided uniformly across the total wall area A_wall [m²]. A wired `heat_flux_bc` is always read as flux density [W/m²]."),
-        num("q_wall", "Wall heat flux / power into the fluid", g_bc, "W/m² or W", 100.0).when("energy", TRUE).when("wall_thermal", &["Heat flux"]).help("Prescribed wall heat flux density [W/m²] or total wall power [W] entering the fluid according to 'Wall heat input' (positive heats the fluid; a wired thermal boundary on 'thermal' always takes precedence)."),
-        num("rad_eps", "Wall emissivity ε", g_bc, "-", 0.8).when("energy", TRUE).when("radiation", RAD_ON).help(
-            "Emissivity of fixed-temperature walls, in (0, 1] (Geometry: of every side without its own emissivity below). Adiabatic and heat-flux \
-             walls re-radiate everything they absorb, whatever their emissivity.",
-        ),
-    ];
-    for (_, key, label, def) in SIDES {
-        params.push(choice(key, label, g_bc, SIDE_BC, def).when("shape", GEOM).help(
-            "Boundary condition assigned to this bounding-box side (or interior/curved edges) of the bound 2D geometry: Wall (no-slip), Velocity inlet, Pressure outlet, Symmetry (zero normal velocity and shear), or Moving wall.",
-        ));
-    }
-    for (_, key, label) in RAD_EPS_SIDES {
-        params.push(num(key, label, g_bc, "-", -1.0).when("shape", GEOM).when("energy", TRUE).when("radiation", RAD_ON).help(
-            "Emissivity of this side where it is a fixed-temperature wall, in (0, 1]. 0 or negative: the wall emissivity ε above.",
-        ));
-    }
+    let mut params: Vec<ParamDef> = FvmFlow2dCoreParams::param_defs();
     params.extend(super::shape_adjoint::params("Shape (adjoint)"));
     params.extend(super::cavitation::flow2d_params("Cavitation"));
     for p in &mut params {
         if p.help.is_empty() {
             match p.key {
-                "bump_x0" => p.help = "Streamwise x coordinate of the cos² bottom-wall bump peak [m]. The interval [x₀ − w, x₀ + w] must stay inside the channel.",
-                "rho_vap" => p.help = "Saturated vapour density ρ_v used by the homogeneous cavitation mass-transfer model [kg/m³] (water at 20 °C: 0.0173 kg/m³).",
-                "cav_rb" => p.help = "Nucleus radius r_nuc (Schnerr-Sauer) or bubble radius R_B (Zwart-Gerber-Belamri) used to initiate cavitation growth [m] (default 1 μm).",
+                "bump_x0" => {
+                    p.help = "Streamwise x coordinate of the cos² bottom-wall bump peak [m]. The interval [x₀ − w, x₀ + w] must stay inside the channel."
+                }
+                "rho_vap" => {
+                    p.help = "Saturated vapour density ρ_v used by the homogeneous cavitation mass-transfer model [kg/m³] (water at 20 °C: 0.0173 kg/m³)."
+                }
+                "cav_rb" => {
+                    p.help = "Nucleus radius r_nuc (Schnerr-Sauer) or bubble radius R_B (Zwart-Gerber-Belamri) used to initiate cavitation growth [m] (default 1 μm)."
+                }
                 _ => {}
             }
         }
     }
-    params.extend([
-        choice("algorithm", "Pressure-velocity coupling (steady)", g_sol, ALGORITHMS, "SIMPLEC").help("Static study. The Transient study uses PISO."),
-        choice("scheme", "Convection scheme", g_sol, SCHEMES, "Linear upwind (2nd order)").help("Momentum and temperature; k and ω use upwind."),
-        num("alpha_u", "Velocity under-relaxation", g_sol, "-", 0.7).help("Static study. 0.7 is robust on any mesh; 0.9 converges about three times faster on quadrilaterals."),
-        num("alpha_p", "Pressure under-relaxation (SIMPLE)", g_sol, "-", 0.3).when("algorithm", &["SIMPLE"]).help("Under-relaxation factor for the pressure correction in steady SIMPLE, in [0.01, 1] [-]. Lower values stabilize difficult flows at the cost of slower convergence."),
-        int("max_iter", "Maximum iterations (steady)", g_sol, 3000).help("Upper limit on steady SIMPLE/SIMPLEC outer iterations if the residual tolerance is not reached earlier."),
-        num("tol", "Residual tolerance (steady)", g_sol, "-", 1e-6).help("Iterations stop when all normalised residuals are below it."),
-        int("n_nonorth", "Non-orthogonal correctors", g_sol, 0).help("Extra pressure corrections on skewed meshes (one is added automatically above 5° non-orthogonality)."),
-        choice("p_solver", "Pressure solver", g_sol, P_SOLVERS, "Auto").help("Auto: direct sparse Cholesky/LU up to 15,000 cells, CG + AMG above. DIC-PCG: iterative baseline. CG + AMG: large meshes. Direct: exact, for small/medium meshes."),
-        choice("time_scheme", "Time scheme", g_sol, TIME_SCHEMES, "BDF2 (2nd order)").when("@study", TRANSIENT).help("Implicit time-integration scheme for transient PISO: 2nd-order BDF2 (recommended for time accuracy) or 1st-order backward Euler (more dissipative)."),
-        int("n_corr", "PISO correctors (minimum)", g_sol, 2).when("@study", TRANSIENT).help("More are added (up to 20) until the continuity error is below 1e-6."),
-        boolean("init_rest", "Start from rest", g_sol, false).help("Initial velocity zero (else the inlet velocity everywhere)."),
-        vec3("probe", "Probe point", g_out, "m", [1.0, 0.05, 0.0]).help("Point whose velocity, pressure (and temperature) are recorded (x, y)."),
-        num("profile_x", "Profile station x", g_out, "m", 1.0).help("x of the velocity profile curve u(y)."),
-        boolean("store_fields", "Store fields", g_out, true).help("Velocity, pressure, turbulence and temperature fields for the Fields view."),
-    ]);
+    params.extend(FvmFlow2dSolverParams::param_defs());
     vec![CompDef {
         kind: KIND,
         name: "Flow 2D (finite volume, incompressible)",
@@ -318,6 +170,8 @@ struct Setup {
     probe: V3,
     profile_x: f64,
     store_fields: bool,
+    max_iter: usize,
+    tol: f64,
     /// full channel height (hydraulic diameter 2H) or half height (4H); step height
     h_ref: f64,
     /// inlet mean velocity (inlet cases), wall speed (cavity)
@@ -332,10 +186,9 @@ fn fail(name: &str, msg: impl std::fmt::Display) -> String {
     format!("{name}: {msg}")
 }
 
-fn pos(p: &P, key: &str) -> Result<f64, String> {
-    let v = p.num(key)?;
+fn check_pos(name: &str, key: &str, v: f64) -> Result<f64, String> {
     if !(v > 0.0 && v.is_finite()) {
-        return Err(fail(&p.comp.name, format!("'{key}' must be positive (got {v})")));
+        return Err(fail(name, format!("'{key}' must be positive (got {v})")));
     }
     Ok(v)
 }
@@ -343,18 +196,16 @@ fn pos(p: &P, key: &str) -> Result<f64, String> {
 /// Mesh of a bound 2D geometry asset (triangles) with the patches left / right / bottom / top / other.
 fn geometry_mesh(p: &P, h: f64, depth: f64) -> Result<Mesh, String> {
     let name = &p.comp.name;
-    let connected_geom = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["fluid"],
-        &["cfd_domain"],
-    )
-    .into_iter()
-    .find_map(|c| c.geom.as_ref());
+    let connected_geom = analysis_map::connected_by_kinds(p.project, p.comp.id, &["fluid"], &["cfd_domain"])
+        .into_iter()
+        .find_map(|c| c.geom.as_ref());
     let gr = p.comp.geom.as_ref().or(connected_geom).ok_or_else(|| {
         fail(name, "shape 'Geometry' needs a bound 2D geometry asset (on this component or a connected cfd_domain)")
     })?;
-    let asset = p.project.geometry(gr.asset_id).ok_or_else(|| fail(name, format!("the bound geometry asset {} does not exist", gr.asset_id)))?;
+    let asset = p
+        .project
+        .geometry(gr.asset_id)
+        .ok_or_else(|| fail(name, format!("the bound geometry asset {} does not exist", gr.asset_id)))?;
     if asset.dim != crate::geom::GeomDim::D2 {
         return Err(fail(name, format!("the geometry '{}' is not 2D", asset.name)));
     }
@@ -446,35 +297,25 @@ fn inlet_velocities(mesh: &Mesh, patch: usize, u_mean: f64, prof: Profile) -> Ve
 
 fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
     let name = p.comp.name.clone();
-    let shape = p.choice("shape");
+    let cp = FvmFlow2dCoreParams::try_read(p)?;
+    let sp = FvmFlow2dSolverParams::try_read(p)?;
+    let shape = cp.shape.clone();
     if !SHAPES.contains(&shape.as_str()) {
         return Err(fail(&name, format!("unknown geometry '{shape}'")));
     }
-    let depth = pos(p, "depth")?;
-    let periodic = shape == "Channel" && p.boolean("periodic");
-    let half = shape == "Channel" && p.boolean("half");
-    let turb_ix = TURB.iter().position(|x| *x == p.choice("turbulence")).unwrap_or(0);
+    let depth = check_pos(&name, "depth", cp.depth)?;
+    let periodic = shape == "Channel" && cp.periodic;
+    let half = shape == "Channel" && cp.half;
+    let turb_ix = TURB.iter().position(|x| *x == cp.turbulence).unwrap_or(0);
     let turbulent = turb_ix > 0;
-    let energy = p.boolean("energy");
-    let connected_cfd = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["fluid"],
-        &["cfd_domain"],
-    )
-    .into_iter()
-    .next();
-    let connected_inlet = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["fluid"],
-        &["cfd_inlet"],
-    )
-    .into_iter()
-    .next();
+    let energy = cp.energy;
+    let connected_cfd =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["fluid"], &["cfd_domain"]).into_iter().next();
+    let connected_inlet =
+        analysis_map::connected_by_kinds(p.project, p.comp.id, &["fluid"], &["cfd_inlet"]).into_iter().next();
     let (mesh, h_ref) = match shape.as_str() {
         "Channel" | "Lid-driven cavity" => {
-            let (mut l, mut h) = (pos(p, "length")?, pos(p, "height")?);
+            let (mut l, mut h) = (check_pos(&name, "length", cp.length)?, check_pos(&name, "height", cp.height)?);
             if let Some(dom) = connected_cfd
                 && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
             {
@@ -485,26 +326,46 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
                     h = by;
                 }
             }
-            let (nx, ny) = (p.int("nx")?.max(1) as usize, p.int("ny")?.max(1) as usize);
+            let (nx, ny) = (cp.nx.max(1) as usize, cp.ny.max(1) as usize);
             if nx * ny > MAX_CELLS {
                 return Err(fail(&name, format!("{} cells (limit {MAX_CELLS})", nx * ny)));
             }
-            let g = pos(p, "grading")?;
-            let m = if shape == "Channel" { cases::channel(l, h, nx, ny, g, periodic, half, depth) } else { cases::cavity(l, h, nx, ny, g, depth) };
+            let g = check_pos(&name, "grading", cp.grading)?;
+            let m = if shape == "Channel" {
+                cases::channel(l, h, nx, ny, g, periodic, half, depth)
+            } else {
+                cases::cavity(l, h, nx, ny, g, depth)
+            };
             (m.map_err(|e| fail(&name, e))?, h)
         }
         "Backward-facing step" => {
-            let hs = pos(p, "step_h")?;
-            let ht = pos(p, "chan_h")?;
-            let n = p.int("n_step")?.max(4) as usize;
-            let m = cases::backward_step(hs, ht, pos(p, "l_up")?, pos(p, "l_down")?, n, depth).map_err(|e| fail(&name, e))?;
+            let hs = check_pos(&name, "step_h", cp.step_h)?;
+            let ht = check_pos(&name, "chan_h", cp.chan_h)?;
+            let n = cp.n_step.max(4) as usize;
+            let m = cases::backward_step(
+                hs,
+                ht,
+                check_pos(&name, "l_up", cp.l_up)?,
+                check_pos(&name, "l_down", cp.l_down)?,
+                n,
+                depth,
+            )
+            .map_err(|e| fail(&name, e))?;
             if m.n_cells() > MAX_CELLS {
-                return Err(fail(&name, format!("{} cells (limit {MAX_CELLS}): fewer cells across the step", m.n_cells())));
+                return Err(fail(
+                    &name,
+                    format!("{} cells (limit {MAX_CELLS}): fewer cells across the step", m.n_cells()),
+                ));
             }
             (m, hs)
         }
         "Flat plate" => {
-            let (mut l, mut h, l_up, y1) = (pos(p, "length")?, pos(p, "height")?, pos(p, "l_up")?, pos(p, "y1")?);
+            let (mut l, mut h, l_up, y1) = (
+                check_pos(&name, "length", cp.length)?,
+                check_pos(&name, "height", cp.height)?,
+                check_pos(&name, "l_up", cp.l_up)?,
+                check_pos(&name, "y1", cp.y1)?,
+            );
             if let Some(dom) = connected_cfd
                 && let Some([bx, by, _]) = analysis_map::part_bbox_dims(p.project, p.case, dom)
             {
@@ -517,21 +378,23 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
                     h = by;
                 }
             }
-            let (nx, ny) = (p.int("nx")?.max(4) as usize, p.int("ny")?.max(4) as usize);
+            let (nx, ny) = (cp.nx.max(4) as usize, cp.ny.max(4) as usize);
             let nx_up = (nx / 12).max(6);
             if (nx + nx_up) * ny > MAX_CELLS {
                 return Err(fail(&name, format!("{} cells (limit {MAX_CELLS})", (nx + nx_up) * ny)));
             }
             // first streamwise cell at the leading edge: a tenth of the mean cell length
-            let m = cases::flat_plate(l_up, l, h, nx_up, nx, ny, y1.min(0.5 * h / ny as f64), 0.1 * l / nx as f64, depth).map_err(|e| fail(&name, e))?;
+            let m =
+                cases::flat_plate(l_up, l, h, nx_up, nx, ny, y1.min(0.5 * h / ny as f64), 0.1 * l / nx as f64, depth)
+                    .map_err(|e| fail(&name, e))?;
             (m, l)
         }
-        _ => (geometry_mesh(p, pos(p, "mesh_h")?, depth)?, 0.0),
+        _ => (geometry_mesh(p, check_pos(&name, "mesh_h", cp.mesh_h)?, depth)?, 0.0),
     };
     let mesh = super::shape_adjoint::morph_mesh(p, mesh).map_err(|e| fail(&name, e))?;
-    let mut rho = pos(p, "rho")?;
-    let mut mu = pos(p, "mu")?;
-    let mut u_in = p.num("u_in")?;
+    let mut rho = check_pos(&name, "rho", cp.rho)?;
+    let mut mu = check_pos(&name, "mu", cp.mu)?;
+    let mut u_in = cp.u_in;
     if let Some(dom) = connected_cfd {
         let f_preset = analysis_map::eval_comp_choice(p.project, p.case, dom, "fluid");
         if let Some([r_p, nu_p, _, _, _]) = crate::cfd::defs::fluid_props(&f_preset) {
@@ -577,27 +440,28 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
     {
         u_in = spd;
     }
-    let prof = match PROFILES.iter().position(|x| *x == p.choice("profile")).unwrap_or(0) {
+    let prof = match PROFILES.iter().position(|x| *x == cp.profile).unwrap_or(0) {
         1 => Profile::Parabolic,
-        2 => Profile::PowerLaw { delta: pos(p, "delta_in")? },
+        2 => Profile::PowerLaw { delta: check_pos(&name, "delta_in", cp.delta_in)? },
         _ => Profile::Uniform,
     };
-    let (k_in, w_in) = if turbulent { cases::inlet_k_omega(u_in, p.num("tu")?.max(1e-4), pos(p, "l_turb")?) } else { (0.0, 1.0) };
-    let t_in = if energy { p.num("t_in")? } else { 293.15 };
+    let (k_in, w_in) = if turbulent {
+        cases::inlet_k_omega(u_in, cp.tu.max(1e-4), check_pos(&name, "l_turb", cp.l_turb)?)
+    } else {
+        (0.0, 1.0)
+    };
+    let t_in = if energy { cp.t_in } else { 293.15 };
     let patch_kinds: Vec<&str> = mesh
         .patches
         .iter()
         .map(|patch| match (shape.as_str(), patch.name.as_str()) {
-            ("Geometry", side) => {
-                let key = SIDES.iter().find(|s| s.0 == side).map(|s| s.1).unwrap_or("bc_other");
-                match SIDE_BC.iter().position(|x| *x == p.choice(key)).unwrap_or(0) {
-                    1 => "inlet",
-                    2 => "outlet",
-                    3 => "symmetry",
-                    4 => "lid",
-                    _ => "wall",
-                }
-            }
+            ("Geometry", side) => match SIDE_BC.iter().position(|x| *x == cp.side_bc(side)).unwrap_or(0) {
+                1 => "inlet",
+                2 => "outlet",
+                3 => "symmetry",
+                4 => "lid",
+                _ => "wall",
+            },
             (_, "inlet") => "inlet",
             (_, "outlet") => "outlet",
             (_, "symmetry") => "symmetry",
@@ -623,41 +487,37 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         );
         // Wired thermal boundary components take precedence over local/default `t_wall` and `q_wall`
         // unless `t_wall` / `q_wall` is directly driven by a parametric case sweep.
-        match WALL_THERMAL.iter().position(|x| *x == p.choice("wall_thermal")).unwrap_or(0) {
+        match WALL_THERMAL.iter().position(|x| *x == cp.wall_thermal).unwrap_or(0) {
             1 => {
                 let tw = if !analysis_map::is_param_driven(p.comp, "t_wall")
-                    && let Some(tv) = th_bcs
-                        .iter()
-                        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+                    && let Some(tv) = th_bcs.iter().find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
                 {
                     tv
                 } else {
-                    p.num("t_wall")?
+                    cp.t_wall
                 };
                 Thermal::Temperature(tw)
             }
             2 => {
-                let power_mode = HEAT_SPEC.iter().position(|x| *x == p.choice("q_wall_mode")).unwrap_or(0) == 1;
+                let power_mode = HEAT_SPEC.iter().position(|x| *x == cp.q_wall_mode).unwrap_or(0) == 1;
                 let to_flux = |val: f64| if power_mode && wall_area > 0.0 { val / wall_area } else { val };
                 let qw = if !analysis_map::is_param_driven(p.comp, "q_wall")
                     && let Some(qv) = th_bcs.iter().find_map(|c| match c.kind.as_str() {
                         "heat_flux_bc" => analysis_map::eval_fn0(p.project, p.case, c, "q"),
                         "th_heat_source" => analysis_map::eval_fn0(p.project, p.case, c, "P").map(to_flux),
                         _ => None,
-                    })
-                {
+                    }) {
                     qv
                 } else {
-                    to_flux(p.num("q_wall")?)
+                    to_flux(cp.q_wall)
                 };
                 Thermal::HeatFlux(qw)
             }
             _ => Thermal::Adiabatic,
         }
     };
-    let u_wall = p.vec3("u_wall")?;
-    let u_wall = [u_wall[0], u_wall[1], 0.0];
-    let p_out = p.num("p_out")?;
+    let u_wall = [cp.u_wall[0], cp.u_wall[1], 0.0];
+    let p_out = cp.p_out;
     let mut bcs = Vec::with_capacity(mesh.patches.len());
     let (mut inlets, mut outlets, mut walls) = (vec![], vec![], vec![]);
     for (pi, &kind) in patch_kinds.iter().enumerate() {
@@ -695,21 +555,29 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         },
         turb: TurbOptions {
             geko: GekoCoeffs {
-                c_sep: p.num("geko_csep")?.clamp(0.7, 2.5),
-                c_nw: p.num("geko_cnw")?.clamp(-2.0, 2.0),
-                c_mix: p.num("geko_cmix")?.clamp(0.0, 1.0),
-                c_jet: p.num("geko_cjet")?.clamp(0.0, 1.0),
-                c_corner: p.num("geko_ccorner")?.clamp(0.0, 1.5),
-                c_curv: p.num("geko_ccurv")?.clamp(0.0, 1.5),
+                c_sep: cp.geko_csep.clamp(0.7, 2.5),
+                c_nw: cp.geko_cnw.clamp(-2.0, 2.0),
+                c_mix: cp.geko_cmix.clamp(0.0, 1.0),
+                c_jet: cp.geko_cjet.clamp(0.0, 1.0),
+                c_corner: cp.geko_ccorner.clamp(0.0, 1.5),
+                c_curv: cp.geko_ccurv.clamp(0.0, 1.5),
             },
-            transition: if (turb_ix == 1 || turb_ix == 2) && p.boolean("transition") { Transition::Gamma } else { Transition::None },
-            hybrid: if (turb_ix == 1 || turb_ix == 2) && study == StudyKind::Transient && is_ddes(&p.choice("hybrid")) { Hybrid::Ddes } else { Hybrid::Rans },
-            sgs: if p.choice("sgs") == SGS[1] { Sgs::Smagorinsky } else { Sgs::Wale },
+            transition: if (turb_ix == 1 || turb_ix == 2) && cp.transition {
+                Transition::Gamma
+            } else {
+                Transition::None
+            },
+            hybrid: if (turb_ix == 1 || turb_ix == 2) && study == StudyKind::Transient && is_ddes(&cp.hybrid) {
+                Hybrid::Ddes
+            } else {
+                Hybrid::Rans
+            },
+            sgs: if cp.sgs == SGS[1] { Sgs::Smagorinsky } else { Sgs::Wale },
             ..TurbOptions::default()
         },
-        wall: if p.choice("wall_treat") == WALL_TREAT[1] { WallTreatment::LowRe } else { WallTreatment::Automatic },
-        algorithm: if p.choice("algorithm") == "SIMPLE" { Algorithm::Simple } else { Algorithm::Simplec },
-        scheme: match SCHEMES.iter().position(|x| *x == p.choice("scheme")).unwrap_or(0) {
+        wall: if cp.wall_treat == WALL_TREAT[1] { WallTreatment::LowRe } else { WallTreatment::Automatic },
+        algorithm: if sp.algorithm == "SIMPLE" { Algorithm::Simple } else { Algorithm::Simplec },
+        scheme: match SCHEMES.iter().position(|x| *x == sp.scheme).unwrap_or(0) {
             1 => ConvScheme::BoundedCentral,
             2 => ConvScheme::Central,
             3 => ConvScheme::Upwind,
@@ -719,29 +587,41 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         ..Settings::default()
     };
     if energy {
-        set.cp = pos(p, "cp")?;
-        set.conductivity = pos(p, "k_th")?;
-        if p.boolean("boussinesq") {
-            let g = p.vec3("gravity")?;
-            set.boussinesq = Some(Boussinesq { beta: p.num("beta")?, t_ref: p.num("t_ref")?, g: [g[0], g[1], 0.0] });
+        set.cp = check_pos(&name, "cp", cp.cp)?;
+        set.conductivity = check_pos(&name, "k_th", cp.k_th)?;
+        if cp.boussinesq {
+            let g = cp.gravity;
+            set.boussinesq = Some(Boussinesq { beta: cp.beta, t_ref: cp.t_ref, g: [g[0], g[1], 0.0] });
         }
     }
-    set.alpha_u = p.num("alpha_u")?.clamp(0.05, 1.0);
-    set.alpha_p = p.num("alpha_p")?.clamp(0.01, 1.0);
-    let user_nonorth = p.int("n_nonorth")?.max(0) as usize;
+    set.alpha_u = sp.alpha_u.clamp(0.05, 1.0);
+    set.alpha_p = sp.alpha_p.clamp(0.01, 1.0);
+    let user_nonorth = sp.n_nonorth.max(0) as usize;
     set.n_nonorth = user_nonorth.max(if mesh.max_nonorth_deg > 5.0 { 1 } else { 0 });
     if study == StudyKind::Transient {
-        set.time_scheme = if p.choice("time_scheme") == TIME_SCHEMES[0] { TimeScheme::Euler } else { TimeScheme::Bdf2 };
-        set.n_corr = p.int("n_corr")?.max(1) as usize;
+        set.time_scheme = if sp.time_scheme == TIME_SCHEMES[0] { TimeScheme::Euler } else { TimeScheme::Bdf2 };
+        set.n_corr = sp.n_corr.max(1) as usize;
     }
     if periodic {
-        set.body_force = [p.num("dpdx")? / rho, 0.0, 0.0];
+        set.body_force = [cp.dpdx / rho, 0.0, 0.0];
     }
-    let rest = p.boolean("init_rest") || inlets.is_empty();
-    let init = Init { u: if rest { [0.0; 3] } else { [u_in, 0.0, 0.0] }, p: p_out, k: if turbulent { k_in.max(1e-8) } else { 0.0 }, omega: if turbulent { w_in.max(1e-3) } else { 1.0 }, t: t_in };
-    let u_ref = if shape == "Lid-driven cavity" { norm(u_wall) } else if inlets.is_empty() { 0.0 } else { u_in.abs() };
+    let rest = sp.init_rest || inlets.is_empty();
+    let init = Init {
+        u: if rest { [0.0; 3] } else { [u_in, 0.0, 0.0] },
+        p: p_out,
+        k: if turbulent { k_in.max(1e-8) } else { 0.0 },
+        omega: if turbulent { w_in.max(1e-3) } else { 1.0 },
+        t: t_in,
+    };
+    let u_ref = if shape == "Lid-driven cavity" {
+        norm(u_wall)
+    } else if inlets.is_empty() {
+        0.0
+    } else {
+        u_in.abs()
+    };
     let mut solver = FlowSolver::new(mesh, set, bcs, init).map_err(|e| fail(&name, e))?;
-    let ps: Box<dyn LinearSolver> = match p.choice("p_solver").as_str() {
+    let ps: Box<dyn LinearSolver> = match sp.p_solver.as_str() {
         "DIC-PCG" => Box::new(Pcg),
         "CG + AMG" => Box::new(AmgCg::default()),
         "Direct (sparse LU)" => Box::new(DirectLu),
@@ -754,30 +634,32 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         }
     };
     solver.p_solver = ps;
-    if energy && p.choice("radiation") == RADIATION[1] {
-        let n = match RAD_QUAD.iter().position(|x| *x == p.choice("rad_quad")).unwrap_or(1) {
+    if energy && cp.radiation == RADIATION[1] {
+        let n = match RAD_QUAD.iter().position(|x| *x == cp.rad_quad).unwrap_or(1) {
             0 => 4,
             2 => 8,
             _ => 6,
         };
-        let kappa = p.num("rad_kappa")?;
-        let sigma_s = p.num("rad_sigma_s")?;
+        let kappa = cp.rad_kappa;
+        let sigma_s = cp.rad_sigma_s;
         if !(kappa >= 0.0 && sigma_s >= 0.0) {
             return Err(fail(&name, "radiation: the absorption and scattering coefficients must not be negative"));
         }
-        let eps = p.num("rad_eps")?;
+        let eps = cp.rad_eps;
         if !(eps > 0.0 && eps <= 1.0) {
             return Err(fail(&name, format!("radiation: the wall emissivity {eps} lies outside (0, 1]")));
         }
         // per patch: the side's own emissivity on a bound geometry, else rad_eps
         let mut emissivity = Vec::with_capacity(solver.mesh.patches.len());
         for patch in &solver.mesh.patches {
-            let side_key = if shape == "Geometry" { RAD_EPS_SIDES.iter().find(|s| s.0 == patch.name).map(|s| s.1) } else { None };
-            let e = match side_key {
-                Some(k) => {
-                    let v = p.num(k)?;
+            let side_eps = if shape == "Geometry" { cp.rad_eps_side(&patch.name) } else { None };
+            let e = match side_eps {
+                Some(v) => {
                     if v > 1.0 {
-                        return Err(fail(&name, format!("radiation: the emissivity {v} of side '{}' lies outside (0, 1]", patch.name)));
+                        return Err(fail(
+                            &name,
+                            format!("radiation: the emissivity {v} of side '{}' lies outside (0, 1]", patch.name),
+                        ));
                     }
                     if v > 0.0 { v } else { eps }
                 }
@@ -785,17 +667,21 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             };
             emissivity.push(e);
         }
-        let interval = p.int("rad_interval")?.max(1) as usize;
-        solver.enable_radiation(Quadrature::LevelSymmetric(n), Spectral::Gray { kappa }, sigma_s, emissivity, interval).map_err(|e| fail(&name, e))?;
+        let interval = cp.rad_interval.max(1) as usize;
+        solver
+            .enable_radiation(Quadrature::LevelSymmetric(n), Spectral::Gray { kappa }, sigma_s, emissivity, interval)
+            .map_err(|e| fail(&name, e))?;
     }
-    let probe = p.vec3("probe")?;
+    let probe = sp.probe;
     Ok(Setup {
         name,
         shape,
         solver,
         probe: [probe[0], probe[1], 0.0],
-        profile_x: p.num("profile_x")?,
-        store_fields: p.boolean("store_fields"),
+        profile_x: sp.profile_x,
+        store_fields: sp.store_fields,
+        max_iter: sp.max_iter.max(1) as usize,
+        tol: sp.tol.max(1e-14),
         h_ref,
         u_ref,
         inlets,
@@ -815,12 +701,32 @@ fn metric(res: &mut CaseResult, comp: &str, name: impl Into<String>, v: f64, uni
     res.metrics.push((comp.to_string(), name.into(), v, unit.to_string()));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn curve(res: &mut CaseResult, comp: &str, name: impl Into<String>, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool) {
+fn curve(
+    res: &mut CaseResult,
+    comp: &str,
+    name: impl Into<String>,
+    x_name: &str,
+    x_unit: &str,
+    unit: &str,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    log_y: bool,
+) {
     if x.len() < 2 {
         return;
     }
-    res.curves.push(Curve { comp: comp.into(), name: name.into(), x_name: x_name.into(), x_unit: x_unit.into(), unit: unit.into(), x, y, log_x: false, log_y, domain: CurveDomain::Other });
+    res.curves.push(Curve {
+        comp: comp.into(),
+        name: name.into(),
+        x_name: x_name.into(),
+        x_unit: x_unit.into(),
+        unit: unit.into(),
+        x,
+        y,
+        log_x: false,
+        log_y,
+        domain: CurveDomain::Other,
+    });
 }
 
 /// Scalar result quantities recorded per output time: (name, unit).
@@ -860,17 +766,28 @@ fn channel_values(s: &Setup) -> Vec<f64> {
     let sv = &s.solver;
     let set = &sv.set;
     let mesh = &sv.mesh;
-    let mut v = vec![sv.sample(0, s.probe), sv.sample(1, s.probe), sv.sample(3, s.probe), sv.speed().iter().copied().fold(0.0, f64::max)];
+    let mut v = vec![
+        sv.sample(0, s.probe),
+        sv.sample(1, s.probe),
+        sv.sample(3, s.probe),
+        sv.speed().iter().copied().fold(0.0, f64::max),
+    ];
     if set.turbulent() {
         v.push(sv.sample(4, s.probe));
     }
     if set.energy {
         v.push(sv.sample(6, s.probe));
-        let q: f64 = s.walls.iter().flat_map(|&w| mesh.patches[w].faces()).map(|f| sv.wall_heat_flux(f) * mesh.mag_sf[f]).sum();
+        let q: f64 =
+            s.walls.iter().flat_map(|&w| mesh.patches[w].faces()).map(|f| sv.wall_heat_flux(f) * mesh.mag_sf[f]).sum();
         v.push(q);
         if let Some(rad) = &sv.radiation {
             // radiative heat flows into the domain [W]; balance: emission of the medium = Σ net flux into the boundaries
-            let flow = |ps: &[usize]| -> f64 { ps.iter().flat_map(|&w| mesh.patches[w].faces()).map(|f| sv.wall_radiative_flux(f) * mesh.mag_sf[f]).sum() };
+            let flow = |ps: &[usize]| -> f64 {
+                ps.iter()
+                    .flat_map(|&w| mesh.patches[w].faces())
+                    .map(|f| sv.wall_radiative_flux(f) * mesh.mag_sf[f])
+                    .sum()
+            };
             let qw = flow(&s.walls);
             let open = flow(&s.inlets) + flow(&s.outlets);
             let (pm, pb) = rad.last.as_ref().map_or((0.0, 0.0), |r| (r.power_medium, r.power_boundary));
@@ -885,7 +802,10 @@ fn channel_values(s: &Setup) -> Vec<f64> {
     if !s.inlets.is_empty() && !s.outlets.is_empty() {
         let pm = |ps: &[usize]| {
             let a: f64 = ps.iter().flat_map(|&i| mesh.patches[i].faces()).map(|f| mesh.mag_sf[f]).sum();
-            ps.iter().map(|&i| sv.patch_mean_pressure(i) * mesh.patches[i].faces().map(|f| mesh.mag_sf[f]).sum::<f64>()).sum::<f64>() / a.max(1e-300)
+            ps.iter()
+                .map(|&i| sv.patch_mean_pressure(i) * mesh.patches[i].faces().map(|f| mesh.mag_sf[f]).sum::<f64>())
+                .sum::<f64>()
+                / a.max(1e-300)
         };
         v.push(pm(&s.inlets) - pm(&s.outlets));
     }
@@ -957,8 +877,11 @@ fn reconstruct(sv: &FlowSolver, which: usize, pts: &[(usize, V3)]) -> Vec<f64> {
 /// Bottom-wall faces (outward normal along −y) of the wall patches, sorted by x.
 fn bottom_faces(s: &Setup) -> Vec<usize> {
     let mesh = &s.solver.mesh;
-    let mut v: Vec<usize> = s.walls.iter().flat_map(|&w| mesh.patches[w].faces()).filter(|&f| mesh.normal(f)[1] < -0.7).collect();
-    v.sort_by(|a, b| mesh.face_center[*a][0].partial_cmp(&mesh.face_center[*b][0]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut v: Vec<usize> =
+        s.walls.iter().flat_map(|&w| mesh.patches[w].faces()).filter(|&f| mesh.normal(f)[1] < -0.7).collect();
+    v.sort_by(|a, b| {
+        mesh.face_center[*a][0].partial_cmp(&mesh.face_center[*b][0]).unwrap_or(std::cmp::Ordering::Equal)
+    });
     v
 }
 
@@ -972,13 +895,43 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
     let col: Vec<(usize, V3)> = column(mesh, s.profile_x).into_iter().map(|(c, x, _)| (c, x)).collect();
     if col.len() > 1 {
         let ys: Vec<f64> = col.iter().map(|c| c.1[1]).collect();
-        curve(res, name, format!("u(y) at x = {} m", crate::model::fmt_num(s.profile_x)), "y", "m", "m/s", ys.clone(), reconstruct(sv, 0, &col), false);
+        curve(
+            res,
+            name,
+            format!("u(y) at x = {} m", crate::model::fmt_num(s.profile_x)),
+            "y",
+            "m",
+            "m/s",
+            ys.clone(),
+            reconstruct(sv, 0, &col),
+            false,
+        );
         if set.turbulent() {
             let nut: Vec<f64> = col.iter().map(|c| sv.f.nut[c.0]).collect();
-            curve(res, name, format!("ν_t(y) at x = {} m", crate::model::fmt_num(s.profile_x)), "y", "m", "m²/s", ys.clone(), nut, false);
+            curve(
+                res,
+                name,
+                format!("ν_t(y) at x = {} m", crate::model::fmt_num(s.profile_x)),
+                "y",
+                "m",
+                "m²/s",
+                ys.clone(),
+                nut,
+                false,
+            );
         }
         if set.energy {
-            curve(res, name, format!("T(y) at x = {} m", crate::model::fmt_num(s.profile_x)), "y", "m", "K", ys, reconstruct(sv, 6, &col), false);
+            curve(
+                res,
+                name,
+                format!("T(y) at x = {} m", crate::model::fmt_num(s.profile_x)),
+                "y",
+                "m",
+                "K",
+                ys,
+                reconstruct(sv, 6, &col),
+                false,
+            );
         }
     }
     // wall shear along the bottom wall
@@ -989,7 +942,17 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
         curve(res, name, "wall shear stress τ_x along the bottom wall", "x", "m", "Pa", xs.clone(), tx.clone(), false);
         if set.energy && sv.radiation.is_some() {
             let qr: Vec<f64> = bf.iter().map(|&f| sv.wall_radiative_flux(f)).collect();
-            curve(res, name, "radiative heat flux from the bottom wall into the domain", "x", "m", "W/m²", xs.clone(), qr, false);
+            curve(
+                res,
+                name,
+                "radiative heat flux from the bottom wall into the domain",
+                "x",
+                "m",
+                "W/m²",
+                xs.clone(),
+                qr,
+                false,
+            );
         }
         if set.turbulent() {
             let yp: Vec<f64> = bf.iter().map(|&f| sv.y_plus(f)).collect();
@@ -1007,7 +970,11 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
             metric(res, name, "reattachment length x_r", xr, "m");
             metric(res, name, "reattachment length x_r / h", xr / s.h_ref, "-");
             if xr > 0.0 {
-                log(format!("{name}: reattachment at x_r = {} m = {:.2} h (Driver & Seegmiller 1985: 6.26 h at Re_h = 37 400)", crate::model::fmt_num(xr), xr / s.h_ref));
+                log(format!(
+                    "{name}: reattachment at x_r = {} m = {:.2} h (Driver & Seegmiller 1985: 6.26 h at Re_h = 37 400)",
+                    crate::model::fmt_num(xr),
+                    xr / s.h_ref
+                ));
             } else {
                 log(format!("{name}: no recirculation/reattachment detected along floor (x_r = 0 m)"));
             }
@@ -1023,7 +990,13 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
             let half = mesh.patch("symmetry").is_some();
             let h = s.h_ref;
             let walls_area: f64 = s.walls.iter().flat_map(|&w| mesh.patches[w].faces()).map(|f| mesh.mag_sf[f]).sum();
-            let tau: f64 = s.walls.iter().flat_map(|&w| mesh.patches[w].faces()).map(|f| sv.wall_shear(f)[0] * mesh.mag_sf[f]).sum::<f64>() / walls_area.max(1e-300);
+            let tau: f64 = s
+                .walls
+                .iter()
+                .flat_map(|&w| mesh.patches[w].faces())
+                .map(|f| sv.wall_shear(f)[0] * mesh.mag_sf[f])
+                .sum::<f64>()
+                / walls_area.max(1e-300);
             let ut = (tau.abs() / set.rho).sqrt();
             let delta = if half { h } else { 0.5 * h };
             metric(res, name, "mean wall shear stress", tau, "Pa");
@@ -1048,7 +1021,8 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
             }
             // local Nusselt number along the bottom wall (fixed wall temperature)
             if set.energy
-                && let Some(PatchBc::Wall { thermal: Thermal::Temperature(tw), .. }) = s.walls.first().map(|&w| &sv.bc[w])
+                && let Some(PatchBc::Wall { thermal: Thermal::Temperature(tw), .. }) =
+                    s.walls.first().map(|&w| &sv.bc[w])
                 && bf.len() > 1
             {
                 let dh = if half { 4.0 * h } else { 2.0 * h };
@@ -1081,7 +1055,10 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
             }
         }
         "Lid-driven cavity" => {
-            let (lx, ly) = (mesh.points.iter().map(|q| q[0]).fold(f64::MIN, f64::max), mesh.points.iter().map(|q| q[1]).fold(f64::MIN, f64::max));
+            let (lx, ly) = (
+                mesh.points.iter().map(|q| q[0]).fold(f64::MIN, f64::max),
+                mesh.points.iter().map(|q| q[1]).fold(f64::MIN, f64::max),
+            );
             let cu = column(mesh, 0.5 * lx).into_iter().map(|(c, x, _)| (c, x)).collect::<Vec<_>>();
             let rv = row(mesh, 0.5 * ly);
             let uw = s.u_ref.max(1e-300);
@@ -1089,8 +1066,28 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
             metric(res, name, "Reynolds number U L / ν", re, "-");
             let uc = reconstruct(sv, 0, &cu);
             let vr = reconstruct(sv, 1, &rv);
-            curve(res, name, "u / U on the vertical centreline", "y / H", "-", "-", cu.iter().map(|c| c.1[1] / ly).collect(), uc.iter().map(|v| v / uw).collect(), false);
-            curve(res, name, "v / U on the horizontal centreline", "x / L", "-", "-", rv.iter().map(|c| c.1[0] / lx).collect(), vr.iter().map(|v| v / uw).collect(), false);
+            curve(
+                res,
+                name,
+                "u / U on the vertical centreline",
+                "y / H",
+                "-",
+                "-",
+                cu.iter().map(|c| c.1[1] / ly).collect(),
+                uc.iter().map(|v| v / uw).collect(),
+                false,
+            );
+            curve(
+                res,
+                name,
+                "v / U on the horizontal centreline",
+                "x / L",
+                "-",
+                "-",
+                rv.iter().map(|c| c.1[0] / lx).collect(),
+                vr.iter().map(|v| v / uw).collect(),
+                false,
+            );
             if let Some(m) = uc.iter().copied().reduce(f64::min) {
                 metric(res, name, "minimum u / U on the vertical centreline", m / uw, "-");
             }
@@ -1099,25 +1096,83 @@ fn final_outputs(s: &Setup, res: &mut CaseResult, log: &mut dyn FnMut(String)) {
                 let pv: Vec<V3> = cases::GHIA_RE100_V[1..16].iter().map(|&(x, _)| [x * lx, 0.5 * ly, 0.0]).collect();
                 let us = sv.sample_many(0, &pu);
                 let vs = sv.sample_many(1, &pv);
-                let eu = us.iter().zip(&cases::GHIA_RE100_U[1..16]).map(|(a, b)| (a / uw - b.1).abs()).fold(0.0, f64::max);
-                let ev = vs.iter().zip(&cases::GHIA_RE100_V[1..16]).map(|(a, b)| (a / uw - b.1).abs()).fold(0.0, f64::max);
+                let eu =
+                    us.iter().zip(&cases::GHIA_RE100_U[1..16]).map(|(a, b)| (a / uw - b.1).abs()).fold(0.0, f64::max);
+                let ev =
+                    vs.iter().zip(&cases::GHIA_RE100_V[1..16]).map(|(a, b)| (a / uw - b.1).abs()).fold(0.0, f64::max);
                 metric(res, name, "max |u/U − Ghia 1982| (vertical centreline)", eu, "-");
                 metric(res, name, "max |v/U − Ghia 1982| (horizontal centreline)", ev, "-");
-                curve(res, name, "Ghia et al. 1982: u / U on the vertical centreline", "y / H", "-", "-", cases::GHIA_RE100_U.iter().rev().map(|p| p.0).collect(), cases::GHIA_RE100_U.iter().rev().map(|p| p.1).collect(), false);
-                curve(res, name, "Ghia et al. 1982: v / U on the horizontal centreline", "x / L", "-", "-", cases::GHIA_RE100_V.iter().rev().map(|p| p.0).collect(), cases::GHIA_RE100_V.iter().rev().map(|p| p.1).collect(), false);
-                log(format!("{name}: Re = 100, max deviation from Ghia et al. (1982): u {eu:.4}, v {ev:.4} (of the lid speed)"));
+                curve(
+                    res,
+                    name,
+                    "Ghia et al. 1982: u / U on the vertical centreline",
+                    "y / H",
+                    "-",
+                    "-",
+                    cases::GHIA_RE100_U.iter().rev().map(|p| p.0).collect(),
+                    cases::GHIA_RE100_U.iter().rev().map(|p| p.1).collect(),
+                    false,
+                );
+                curve(
+                    res,
+                    name,
+                    "Ghia et al. 1982: v / U on the horizontal centreline",
+                    "x / L",
+                    "-",
+                    "-",
+                    cases::GHIA_RE100_V.iter().rev().map(|p| p.0).collect(),
+                    cases::GHIA_RE100_V.iter().rev().map(|p| p.1).collect(),
+                    false,
+                );
+                log(format!(
+                    "{name}: Re = 100, max deviation from Ghia et al. (1982): u {eu:.4}, v {ev:.4} (of the lid speed)"
+                ));
             }
         }
         "Flat plate" => {
             // skin friction along the plate against the laminar and turbulent correlations
             let u0 = s.u_ref.max(1e-300);
             let q = 0.5 * set.rho * u0 * u0;
-            let pts: Vec<(f64, f64)> = bf.iter().map(|&f| (mesh.face_center[f][0] * u0 / nu, sv.wall_shear(f)[0] / q)).filter(|p| p.0 > 0.0).collect();
+            let pts: Vec<(f64, f64)> = bf
+                .iter()
+                .map(|&f| (mesh.face_center[f][0] * u0 / nu, sv.wall_shear(f)[0] / q))
+                .filter(|p| p.0 > 0.0)
+                .collect();
             if pts.len() > 1 {
                 let rex: Vec<f64> = pts.iter().map(|p| p.0).collect();
-                curve(res, name, "skin friction C_f along the plate", "Re_x", "-", "-", rex.clone(), pts.iter().map(|p| p.1).collect(), true);
-                curve(res, name, "C_f laminar (Blasius 0.664/√Re_x)", "Re_x", "-", "-", rex.clone(), rex.iter().map(|r| cases::cf_blasius(*r)).collect(), true);
-                curve(res, name, "C_f turbulent (Schlichting)", "Re_x", "-", "-", rex.clone(), rex.iter().map(|r| cases::cf_schlichting(*r)).collect(), true);
+                curve(
+                    res,
+                    name,
+                    "skin friction C_f along the plate",
+                    "Re_x",
+                    "-",
+                    "-",
+                    rex.clone(),
+                    pts.iter().map(|p| p.1).collect(),
+                    true,
+                );
+                curve(
+                    res,
+                    name,
+                    "C_f laminar (Blasius 0.664/√Re_x)",
+                    "Re_x",
+                    "-",
+                    "-",
+                    rex.clone(),
+                    rex.iter().map(|r| cases::cf_blasius(*r)).collect(),
+                    true,
+                );
+                curve(
+                    res,
+                    name,
+                    "C_f turbulent (Schlichting)",
+                    "Re_x",
+                    "-",
+                    "-",
+                    rex.clone(),
+                    rex.iter().map(|r| cases::cf_schlichting(*r)).collect(),
+                    true,
+                );
                 let re_l = *rex.last().unwrap_or(&0.0);
                 metric(res, name, "plate Reynolds number Re_L", re_l, "-");
                 // transition onset: first Re_x > 3·10⁴ where C_f exceeds 1.3 × Blasius
@@ -1174,7 +1229,12 @@ fn vertex_fields(sv: &FlowSolver) -> Vec<(&'static str, &'static str, Vec<f32>)>
     let sp: Vec<f64> = ux.iter().zip(&uy).map(|(a, b)| (a * a + b * b).sqrt()).collect();
     let pr: Vec<f64> = pt(3, &sv.f.p).iter().map(|v| v * sv.set.rho).collect();
     let f32v = |v: &[f64]| v.iter().map(|x| *x as f32).collect::<Vec<f32>>();
-    let mut out = vec![("speed |u|", "m/s", f32v(&sp)), ("velocity u_x", "m/s", f32v(&ux)), ("velocity u_y", "m/s", f32v(&uy)), ("pressure p", "Pa", f32v(&pr))];
+    let mut out = vec![
+        ("speed |u|", "m/s", f32v(&sp)),
+        ("velocity u_x", "m/s", f32v(&ux)),
+        ("velocity u_y", "m/s", f32v(&uy)),
+        ("pressure p", "Pa", f32v(&pr)),
+    ];
     if sv.set.turbulent() {
         out.push(("turbulent kinetic energy k", "m²/s²", f32v(&pt(4, &sv.f.k))));
         out.push(("specific dissipation ω", "1/s", f32v(&pt(5, &sv.f.omega))));
@@ -1203,7 +1263,14 @@ fn vertex_fields(sv: &FlowSolver) -> Vec<(&'static str, &'static str, Vec<f32>)>
     out
 }
 
-fn push_fields(res: &mut CaseResult, comp: &str, fm: &FieldMesh, probe: V3, times: &[f64], frames: Vec<Vec<(&'static str, &'static str, Vec<f32>)>>) {
+fn push_fields(
+    res: &mut CaseResult,
+    comp: &str,
+    fm: &FieldMesh,
+    probe: V3,
+    times: &[f64],
+    frames: Vec<Vec<(&'static str, &'static str, Vec<f32>)>>,
+) {
     let Some(first) = frames.first() else { return };
     for (k, (fname, unit, _)) in first.iter().enumerate() {
         let values: Vec<Vec<[f32; 2]>> = frames.iter().map(|fr| fr[k].2.iter().map(|&v| [v, 0.0]).collect()).collect();
@@ -1225,8 +1292,15 @@ fn push_fields(res: &mut CaseResult, comp: &str, fm: &FieldMesh, probe: V3, time
 
 // ------------------------------------------------------------------------------------ studies
 
-#[allow(clippy::too_many_arguments)]
-fn steady(s: &mut Setup, max_iter: usize, tol: f64, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+fn steady(
+    s: &mut Setup,
+    max_iter: usize,
+    tol: f64,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let mut hist: Vec<(usize, Residuals)> = Vec::new();
     let mut stopped = false;
@@ -1249,7 +1323,13 @@ fn steady(s: &mut Setup, max_iter: usize, tol: f64, res: &mut CaseResult, cancel
         return Err(fail(&s.name, e));
     }
     if !last.max().is_finite() {
-        return Err(fail(&s.name, format!("the steady iterations diverged after {it} iterations: lower the velocity under-relaxation (now {}) or refine the mesh", s.solver.set.alpha_u)));
+        return Err(fail(
+            &s.name,
+            format!(
+                "the steady iterations diverged after {it} iterations: lower the velocity under-relaxation (now {}) or refine the mesh",
+                s.solver.set.alpha_u
+            ),
+        ));
     }
     let name = s.name.clone();
     log(format!(
@@ -1281,7 +1361,8 @@ fn steady(s: &mut Setup, max_iter: usize, tol: f64, res: &mut CaseResult, cancel
     metric(res, &name, "cells", s.solver.mesh.n_cells() as f64, "-");
     // residual history
     let xs: Vec<f64> = hist.iter().map(|h| h.0 as f64).collect();
-    let mut series: Vec<(&str, Vec<f64>)> = vec![("u", hist.iter().map(|h| h.1.u).collect()), ("p", hist.iter().map(|h| h.1.p).collect())];
+    let mut series: Vec<(&str, Vec<f64>)> =
+        vec![("u", hist.iter().map(|h| h.1.u).collect()), ("p", hist.iter().map(|h| h.1.p).collect())];
     if s.solver.set.turbulent() {
         series.push(("k", hist.iter().map(|h| h.1.k).collect()));
         series.push(("ω", hist.iter().map(|h| h.1.omega).collect()));
@@ -1290,7 +1371,17 @@ fn steady(s: &mut Setup, max_iter: usize, tol: f64, res: &mut CaseResult, cancel
         series.push(("T", hist.iter().map(|h| h.1.t).collect()));
     }
     for (n, y) in series {
-        curve(res, &name, format!("residual {n}"), "iteration", "-", "-", xs.clone(), y.iter().map(|v| v.max(1e-30)).collect(), true);
+        curve(
+            res,
+            &name,
+            format!("residual {n}"),
+            "iteration",
+            "-",
+            "-",
+            xs.clone(),
+            y.iter().map(|v| v.max(1e-30)).collect(),
+            true,
+        );
     }
     final_outputs(s, res, log);
     if s.store_fields {
@@ -1300,7 +1391,14 @@ fn steady(s: &mut Setup, max_iter: usize, tol: f64, res: &mut CaseResult, cancel
     Ok(())
 }
 
-fn transient(s: &mut Setup, project: &Project, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+fn transient(
+    s: &mut Setup,
+    project: &Project,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let st = &project.study;
     let (t_end, dt) = (st.t_end, st.dt);
     if !(t_end > 0.0 && dt > 0.0) {
@@ -1335,7 +1433,13 @@ fn transient(s: &mut Setup, project: &Project, res: &mut CaseResult, cancel: &At
             return Err(fail(&name, e));
         }
         if !r.max().is_finite() || !s.solver.f.u[0].iter().all(|v| v.is_finite()) {
-            return Err(fail(&name, format!("the time step diverged at t = {} s: reduce the time step (Courant number)", crate::model::fmt_num(s.solver.time))));
+            return Err(fail(
+                &name,
+                format!(
+                    "the time step diverged at t = {} s: reduce the time step (Courant number)",
+                    crate::model::fmt_num(s.solver.time)
+                ),
+            ));
         }
         progress((s.solver.time / t_end) as f32);
         let t = s.solver.time;
@@ -1409,7 +1513,9 @@ fn log_radiation(sv: &FlowSolver, name: &str, log: &mut dyn FnMut(String)) {
         crate::model::fmt_num(r.power_boundary)
     ));
     if !r.converged {
-        log(format!("warning: {name}: the radiation source iteration did not converge: raise the absorption coefficient or check for nearly closed reflecting enclosures"));
+        log(format!(
+            "warning: {name}: the radiation source iteration did not converge: raise the absorption coefficient or check for nearly closed reflecting enclosures"
+        ));
     }
 }
 
@@ -1450,17 +1556,34 @@ fn run_one(
         m.n_faces(),
         m.max_nonorth_deg,
         turb_label(&s.solver.set),
-        if study == StudyKind::Transient { "PISO" } else if s.solver.set.algorithm == Algorithm::Simple { "SIMPLE" } else { "SIMPLEC" },
-        if s.u_ref > 0.0 && s.h_ref > 0.0 { format!(", Re = {:.4} (reference velocity × length / ν)", s.u_ref * s.h_ref / s.solver.set.nu()) } else { String::new() }
+        if study == StudyKind::Transient {
+            "PISO"
+        } else if s.solver.set.algorithm == Algorithm::Simple {
+            "SIMPLE"
+        } else {
+            "SIMPLEC"
+        },
+        if s.u_ref > 0.0 && s.h_ref > 0.0 {
+            format!(", Re = {:.4} (reference velocity × length / ν)", s.u_ref * s.h_ref / s.solver.set.nu())
+        } else {
+            String::new()
+        }
     ));
     match study {
         StudyKind::Static => {
-            let max_iter = p.int("max_iter")?.max(1) as usize;
-            let tol = p.num("tol")?.max(1e-14);
+            let max_iter = s.max_iter;
+            let tol = s.tol;
             steady(&mut s, max_iter, tol, res, cancel, progress, log)?
         }
         StudyKind::Transient => transient(&mut s, project, res, cancel, progress, log)?,
-        other => return Err(fail(&s.name, format!("the {other:?} study does not apply to the finite-volume flow solver: use Static (steady) or Transient"))),
+        other => {
+            return Err(fail(
+                &s.name,
+                format!(
+                    "the {other:?} study does not apply to the finite-volume flow solver: use Static (steady) or Transient"
+                ),
+            ));
+        }
     }
     if study == StudyKind::Static {
         super::shape_adjoint::post_steady(&p, &s.solver, res, log)?;
@@ -1471,7 +1594,14 @@ fn run_one(
 
 /// Runs every `fvm_flow_2d` component of the model for `case` with the study of the project, writing
 /// channels, metrics, curves and fields into `res`.
-pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), log: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_fvm(&c.kind)).collect();
     let study = project.study.kind;
     let budget = crate::run::thread_budget();
@@ -1496,26 +1626,28 @@ pub fn run(project: &Project, case: usize, res: &mut CaseResult, cancel: &Atomic
     std::thread::scope(|scope| {
         for _ in 0..n_workers {
             scope.spawn(move || {
-                crate::run::with_thread_budget(Some(sub_budget), || loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= comps_ref.len() {
-                        break;
+                crate::run::with_thread_budget(Some(sub_budget), || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= comps_ref.len() {
+                            break;
+                        }
+                        let mut local_res = crate::run::empty_result(project, case);
+                        let mut local_logs = Vec::new();
+                        let mut noop_prog = |_: f32| {};
+                        let r = run_one(
+                            comps_ref[idx],
+                            project,
+                            case,
+                            study,
+                            &mut local_res,
+                            cancel,
+                            &mut noop_prog,
+                            &mut |line| local_logs.push(line),
+                        )
+                        .map(|()| (local_res, local_logs));
+                        *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     }
-                    let mut local_res = crate::run::empty_result(project, case);
-                    let mut local_logs = Vec::new();
-                    let mut noop_prog = |_: f32| {};
-                    let r = run_one(
-                        comps_ref[idx],
-                        project,
-                        case,
-                        study,
-                        &mut local_res,
-                        cancel,
-                        &mut noop_prog,
-                        &mut |line| local_logs.push(line),
-                    )
-                    .map(|()| (local_res, local_logs));
-                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                 });
             });
         }
@@ -1554,8 +1686,12 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     if comps.is_empty() {
         return;
     }
-    let err = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
-    let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
+    let err = |out: &mut Vec<Issue>, c: &Component, msg: String| {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg })
+    };
+    let warn = |out: &mut Vec<Issue>, c: &Component, msg: String| {
+        out.push(Issue { error: false, comp: Some(c.id), conn: None, msg })
+    };
     if !fvm_only(project) {
         for &c in &comps {
             err(out, c, "Flow 2D (finite volume) must either run standalone or have all other model components wired to it on the model map".into());
@@ -1617,14 +1753,9 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "Geometry" => {
-                let has_connected_geom = analysis_map::connected_by_kinds(
-                    project,
-                    c.id,
-                    &["fluid"],
-                    &["cfd_domain"],
-                )
-                .iter()
-                .any(|dc| dc.geom.is_some());
+                let has_connected_geom = analysis_map::connected_by_kinds(project, c.id, &["fluid"], &["cfd_domain"])
+                    .iter()
+                    .any(|dc| dc.geom.is_some());
                 if c.geom.is_none() && !has_connected_geom {
                     err(out, c, "geometry 'Geometry' needs a bound 2D geometry asset (on this component or a connected cfd_domain)".into());
                 }
@@ -1633,7 +1764,11 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 }
                 let kinds: Vec<String> = SIDES.iter().map(|s| p.choice(s.1)).collect();
                 if !kinds.iter().any(|k| k == "Pressure outlet") {
-                    warn(out, c, "no side is a pressure outlet: the pressure level is fixed in one cell (closed domain)".into());
+                    warn(
+                        out,
+                        c,
+                        "no side is a pressure outlet: the pressure level is fixed in one cell (closed domain)".into(),
+                    );
                 }
             }
             other => err(out, c, format!("unknown geometry '{other}'")),
@@ -1654,10 +1789,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 err(out, c, format!("the wall emissivity must lie in (0, 1] (got {eps})"));
             }
             if shape == "Geometry" {
-                for (side, key, _) in RAD_EPS_SIDES {
+                for (side, key) in RAD_EPS_SIDES {
                     let v = p.num(key).unwrap_or(-1.0);
                     if v > 1.0 || !v.is_finite() {
-                        err(out, c, format!("the emissivity of side '{side}' must lie in (0, 1], or be 0 / negative for the wall emissivity (got {v})"));
+                        err(
+                            out,
+                            c,
+                            format!(
+                                "the emissivity of side '{side}' must lie in (0, 1], or be 0 / negative for the wall emissivity (got {v})"
+                            ),
+                        );
                     }
                 }
             }
@@ -1665,7 +1806,12 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             if kappa < 0.0 || sigma_s < 0.0 {
                 err(out, c, "the absorption and scattering coefficients must not be negative".into());
             } else if kappa == 0.0 && !fixed_t {
-                warn(out, c, "radiation in a transparent medium (κ = 0) with re-radiating walls does not change the temperature".into());
+                warn(
+                    out,
+                    c,
+                    "radiation in a transparent medium (κ = 0) with re-radiating walls does not change the temperature"
+                        .into(),
+                );
             }
         }
         let au = p.num("alpha_u").unwrap_or(0.7);
@@ -1683,7 +1829,13 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             );
         }
         if turb_choice != TURB[0] && shape == "Lid-driven cavity" {
-            warn(out, c, format!("{turb_choice} in a closed cavity: turbulence decays without a source unless the Reynolds number is high"));
+            warn(
+                out,
+                c,
+                format!(
+                    "{turb_choice} in a closed cavity: turbulence decays without a source unless the Reynolds number is high"
+                ),
+            );
         }
         if TURB.iter().position(|x| *x == turb_choice).is_some_and(|i| i == 1 || i == 2) {
             if p.boolean("transition") && p.choice("wall_treat") != WALL_TREAT[1] {
@@ -1721,7 +1873,11 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         }
         if study == StudyKind::Transient && project.study.dt > 0.0 {
             // rough Courant estimate from the reference velocity and the smallest built-in cell size
-            let u = if shape == "Lid-driven cavity" { p.vec3("u_wall").map(norm).unwrap_or(0.0) } else { p.num("u_in").unwrap_or(0.0).abs() };
+            let u = if shape == "Lid-driven cavity" {
+                p.vec3("u_wall").map(norm).unwrap_or(0.0)
+            } else {
+                p.num("u_in").unwrap_or(0.0).abs()
+            };
             let h = match shape.as_str() {
                 "Channel" | "Lid-driven cavity" => {
                     let nx = p.int("nx").unwrap_or(1).max(1) as f64;
@@ -1733,7 +1889,13 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             };
             let co = u * project.study.dt / h;
             if co.is_finite() && co > 5.0 {
-                warn(out, c, format!("time step gives a Courant number of about {co:.0} (based on the mean cell size): PISO is accurate below about 1"));
+                warn(
+                    out,
+                    c,
+                    format!(
+                        "time step gives a Courant number of about {co:.0} (based on the mean cell size): PISO is accurate below about 1"
+                    ),
+                );
             }
         }
     }

@@ -18,32 +18,30 @@ pub mod lpbf_inherent_strain;
 pub mod weld_birth;
 
 pub use induction_quench::{
-    CurieMaterial, InductionQuenchConfig, InductionQuenchResult, InductionQuenchSolver,
-    koistinen_marburger, skin_depth,
+    CurieMaterial, InductionQuenchConfig, InductionQuenchResult, InductionQuenchSolver, koistinen_marburger, skin_depth,
 };
 pub use lpbf_inherent_strain::{
-    CompensationStep, InherentStrain, Lpbf2dResult, Lpbf2dSolver, Lpbf3dMesh, Lpbf3dResult,
-    Lpbf3dSolver, LpbfMaterial, RecoaterClearanceReport,
-};
-pub use weld_birth::{
-    ProcessRegime, ProcessWindowCell, TorchState, WeldBirthSolver, WeldBondedInterface,
-    WeldElemKind, WeldElems, WeldHeatSource, WeldHeatSourceKind, WeldHistoryPoint,
-    WeldMaterial, WeldMesh3d, WeldProcessConfig, WeldProcessResult, WeldSnapshot,
-    WeldWaypoint, eagar_tsai_3d_temperature, j2_radial_return, process_window_map,
-    rosenthal_3d_t85, rosenthal_3d_temperature,
+    CompensationStep, InherentStrain, Lpbf2dResult, Lpbf2dSolver, Lpbf3dMesh, Lpbf3dResult, Lpbf3dSolver, LpbfMaterial,
+    RecoaterClearanceReport,
 };
 use weld_birth::weld_mesh_surface;
-
-use crate::assemble::P;
-use crate::library::{
-    Cat, CompDef, Dim, Domain, Physics, Side, boolean, choice, func, int, interface, num, text,
-    vec3,
+pub use weld_birth::{
+    ProcessRegime, ProcessWindowCell, TorchState, WeldBirthSolver, WeldBondedInterface, WeldElemKind, WeldElems,
+    WeldHeatSource, WeldHeatSourceKind, WeldHistoryPoint, WeldMaterial, WeldMesh3d, WeldProcessConfig,
+    WeldProcessResult, WeldSnapshot, WeldWaypoint, eagar_tsai_3d_temperature, j2_radial_return, process_window_map,
+    rosenthal_3d_t85, rosenthal_3d_temperature,
 };
+
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Physics, Side, interface};
+use crate::exec::STOPPED;
+use crate::issue::Issue;
 use crate::model::{Component, FnSpec, Project};
+use crate::params::P;
 use crate::pde::solid::mat::PlaneKind;
 use crate::pde::solid::mesh2d::{ElemKind, Mesh2d};
-use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain, STOPPED};
-use crate::validate::{Issue, analysis_map};
+use crate::result::{ChannelMeta, Curve, CurveDomain};
+use crate::run::CaseResult;
+use crate::validate::analysis_map;
 use crate::wbm_link::FieldResult;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,13 +54,8 @@ pub const HEAT_SOURCE_MOVING: &str = "heat_source_moving";
 /// All AM and welding component kinds.
 pub const KINDS: &[&str] = &[WELD_PROCESS, AM_LPBF, AM_QUENCH, HEAT_SOURCE_MOVING];
 
-const WELD_MATERIALS: &[&str] = &[
-    "S355 structural steel",
-    "316L stainless steel",
-    "Ti-6Al-4V",
-    "Inconel 718",
-    "Al 6061",
-];
+const WELD_MATERIALS: &[&str] =
+    &["S355 structural steel", "316L stainless steel", "Ti-6Al-4V", "Inconel 718", "Al 6061"];
 const WELD_ELEMS: &[&str] = &["Hex8", "Tet4"];
 const HEAT_MODELS: &[&str] = &["Goldak double-ellipsoid", "Gaussian surface"];
 const WELD_CLAMPS: &[&str] = &["Cantilever (x=0 fixed)", "Ends clamped", "Four corners pinned"];
@@ -112,20 +105,234 @@ pub fn physics(kind: &str) -> Vec<Physics> {
 /// Model-reference notes for `omp::docs`.
 pub fn notes(kind: &str) -> &'static str {
     match kind {
-        WELD_PROCESS => "3D staggered thermo-elastoplastic welding process simulation with quiet element birth.\n\n\
+        WELD_PROCESS => {
+            "3D staggered thermo-elastoplastic welding process simulation with quiet element birth.\n\n\
 - Heat source: moving 3D Goldak (1984) double-ellipsoid or Gaussian surface source along a piecewise-linear 3D path (supporting arc-loss power drops and interpass pauses).\n\
 - Thermal step: temperature-dependent k(T) and cp(T), smooth enthalpy latent heat L_f across [T_solidus, T_liquidus], free-surface convection and Stefan-Boltzmann radiation.\n\
 - Mechanical step: 3D small-strain J2 radial-return elastoplasticity (E(T), sigma_y(T), alpha(T), linear isotropic hardening H) with solidification thermal-strain reset at T_solidus.\n\
-- Outputs: T_max, T_weld, melt_length (and unmelted arc-loss gap), t_85 cooling time, fusion depth/width, distortion, von Mises stress, and full 3D nodal FE fields.",
-        AM_LPBF => "Layer-by-layer LPBF additive manufacturing inherent-strain FEM solver (Keller & Ploshikhin 2014; Liang et al. 2018).\n\n\
+- Outputs: T_max, T_weld, melt_length (and unmelted arc-loss gap), t_85 cooling time, fusion depth/width, distortion, von Mises stress, and full 3D nodal FE fields."
+        }
+        AM_LPBF => {
+            "Layer-by-layer LPBF additive manufacturing inherent-strain FEM solver (Keller & Ploshikhin 2014; Liang et al. 2018).\n\n\
 - Activation: incremental layer-by-layer element birth with anisotropic inherent plastic strain, followed by sacrificial support removal (springback).\n\
-- Diagnostics: per-layer upward curl vs. powder-layer thickness for recoater-blade collision screening, plus iterative fixed-point pre-distortion compensation.",
-        AM_QUENCH => "Coupled axisymmetric induction heating and spray quench heat-treatment solver.\n\n\
+- Diagnostics: per-layer upward curl vs. powder-layer thickness for recoater-blade collision screening, plus iterative fixed-point pre-distortion compensation."
+        }
+        AM_QUENCH => {
+            "Coupled axisymmetric induction heating and spray quench heat-treatment solver.\n\n\
 - Electromagnetics & Curie shift: skin-depth attenuation delta(T, H) dropping permeability sharply above T_Curie, shifting eddy heating inward.\n\
-- Phase transformation: austenitization above Ac1/Ac3 followed by Koistinen-Marburger (1959) martensite transformation and Blondeau (1975) HV/HRC hardness.",
-        HEAT_SOURCE_MOVING => "Moving 3D Goldak double-ellipsoid / Gaussian surface welding or laser heat source.\n\n\
-- Wire to a thermal FE part as a spatially tracked heat load, or run standalone for Rosenthal (1946) / Eagar-Tsai (1983) single-bead thermal window sizing.",
+- Phase transformation: austenitization above Ac1/Ac3 followed by Koistinen-Marburger (1959) martensite transformation and Blondeau (1975) HV/HRC hardness."
+        }
+        HEAT_SOURCE_MOVING => {
+            "Moving 3D Goldak double-ellipsoid / Gaussian surface welding or laser heat source.\n\n\
+- Wire to a thermal FE part as a spatially tracked heat load, or run standalone for Rosenthal (1946) / Eagar-Tsai (1983) single-bead thermal window sizing."
+        }
         _ => "",
+    }
+}
+
+/// Per-attribute help overrides for the AM/welding domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Component documentation notes for AM/welding kinds.
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    let n = notes(kind);
+    (!n.is_empty()).then_some(n)
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `weld_process`.
+    pub struct WeldProcessParams {
+        material: choice("Alloy", "Material", WELD_MATERIALS, WELD_MATERIALS[0])
+            .help("Alloy preset supplying temperature-dependent thermal conductivity k(T), specific heat cp(T), latent heat, Young's modulus E(T), yield strength, and thermal expansion."),
+        elem_kind: choice("Element type", "Mesh", WELD_ELEMS, WELD_ELEMS[0])
+            .help("3D finite-element topology for the weld plate mesh: structured Hex8 bricks (supports quiet bead birth) or Tet4 tetrahedra."),
+        length: num("Plate length (x)", "Mesh", "m", 0.080)
+            .help("Workpiece plate length along the x welding travel direction [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
+        width: num("Plate width (y)", "Mesh", "m", 0.040)
+            .help("Workpiece plate width transverse to the weld seam along y [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
+        thickness: num("Plate thickness (z)", "Mesh", "m", 0.006)
+            .help("Workpiece plate thickness along z [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
+        bead_birth: boolean("Quiet bead birth", "Mesh", true)
+            .help("Deposit weld-bead elements sequentially behind the torch with solidification strain reset at T_solidus"),
+        bead_width: num("Bead width", "Mesh", "m", 0.006)
+            .when("bead_birth", &["true"])
+            .help("Transverse width of the deposited weld reinforcement bead [m] when quiet bead birth is enabled on Hex8 meshes."),
+        bead_height: num("Bead height", "Mesh", "m", 0.002)
+            .when("bead_birth", &["true"])
+            .help("Crown height of the deposited weld bead above the base plate [m]; also sets the torch vertical reference position."),
+        nx: int("Elements along x", "Mesh", 16)
+            .help("Number of finite elements along the plate length x (clamped to 2..64). Finer resolution improves melt-pool and thermal-gradient accuracy."),
+        ny: int("Elements along y", "Mesh", 8)
+            .help("Number of finite elements across the plate width y (clamped to 2..32)."),
+        nz: int("Plate layers along z", "Mesh", 3)
+            .help("Number of finite-element layers through the base-plate thickness z (clamped to 1..16)."),
+        heat_model: choice("Heat source", "Source", HEAT_MODELS, HEAT_MODELS[0])
+            .help("Spatial heat-input distribution: volumetric Goldak (1984) double-ellipsoid or 2D Gaussian surface heat flux."),
+        power: num("Torch power Q", "Source", "W", 2400.0)
+            .help("Nominal gross arc or laser power Q [W] before absorptivity scaling (effective power is eta * Q)."),
+        eta: num("Absorptivity η", "Source", "-", 0.80)
+            .help("Process thermal efficiency / absorptivity eta in (0, 1] multiplying gross torch power (typically 0.7-0.85 for GMAW/GTAW, 0.3-0.7 for conduction-mode laser)."),
+        speed: num("Travel speed v", "Source", "m/s", 0.008)
+            .help("Torch travel speed v along the weld path [m/s]. Sets heat input per unit length (eta * Q / v) and cooling time t_85."),
+        a: num("Pool half-width b", "Source", "m", 0.003)
+            .help("Transverse half-width b of the Goldak double-ellipsoid melt pool [m], or the Gaussian surface beam radius [m]."),
+        b: num("Pool depth c", "Source", "m", 0.0025)
+            .help("Penetration depth semi-axis c of the Goldak double-ellipsoid heat source [m]."),
+        c_f: num("Front half-length a_f", "Source", "m", 0.002)
+            .when("heat_model", &HEAT_MODELS[..1])
+            .help("Front longitudinal semi-axis a_f of the Goldak double-ellipsoid ahead of the torch center [m]."),
+        c_r: num("Rear half-length a_r", "Source", "m", 0.006)
+            .when("heat_model", &HEAT_MODELS[..1])
+            .help("Rear longitudinal semi-axis a_r of the Goldak double-ellipsoid trailing the torch center [m] (typically 2-4 times a_f)."),
+        f_f: num("Front heat fraction f_f", "Source", "-", 0.6)
+            .when("heat_model", &HEAT_MODELS[..1])
+            .help("Rear heat fraction f_r = 2 - f_f automatically satisfies f_f + f_r = 2"),
+        arc_dropout: boolean("Simulate arc-loss dropout", "Source", false)
+            .help("When enabled, zeroes torch power between the dropout start and end path fractions to test lack-of-fusion gap detection."),
+        dropout_frac_start: num("Dropout start fraction", "Source", "-", 0.40)
+            .when("arc_dropout", &["true"])
+            .help("Normalized weld-path fraction in [0.05, 0.90] where simulated arc power drops to zero."),
+        dropout_frac_end: num("Dropout end fraction", "Source", "-", 0.60)
+            .when("arc_dropout", &["true"])
+            .help("Normalized weld-path fraction in (start, 0.98] where simulated arc power resumes."),
+        waypoints: text("Custom waypoints (t,x,y,z,nx,ny,nz,P;...)", "Source", "")
+            .help("Optional semicolon-separated piecewise-linear torch waypoints (s, m, -, W)"),
+        t_init: num("Initial temperature", "Boundary & Time", "K", 293.15)
+            .help("Initial uniform plate and ambient preheat temperature [K]."),
+        h_conv: num("Air convection h", "Boundary & Time", "W/(m²·K)", 20.0)
+            .help("Free-surface convective heat transfer coefficient to ambient air [W/(m²·K)] applied on exposed plate faces."),
+        h_fixture: num("Bottom clamp heat sink h", "Boundary & Time", "W/(m²·K)", 250.0)
+            .help("Contact heat transfer coefficient to the backing plate or clamping fixture on the bottom face [W/(m²·K)]."),
+        clamp_mode: choice("Clamping restraint", "Boundary & Time", WELD_CLAMPS, WELD_CLAMPS[0])
+            .help("Mechanical fixture boundary condition restraining rigid-body motion and controlling welding distortion and residual stress."),
+        t_cool: num("Post-weld cooling time", "Boundary & Time", "s", 4.0)
+            .help("Additional cooling duration [s] simulated after the torch finishes its travel path so thermal contraction and residual stress develop."),
+        dt: num("Time step dt", "Boundary & Time", "s", 0.25)
+            .help("Implicit staggered thermo-mechanical time step [s] (clamped to 1e-3..10 s). Smaller steps resolve fast torch motion and solidification."),
+        record_frames: boolean("Store transient field frames", "Output", true)
+            .help("Save time-indexed 3D temperature, displacement, and von Mises stress snapshots for playback in the field viewer; disable to store only the final state."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `am_lpbf`.
+    pub struct AmLpbfParams {
+        material: choice("Alloy", "Material", LPBF_MATERIALS, LPBF_MATERIALS[0])
+            .help("Additive alloy preset providing elastic modulus E, Poisson's ratio, and CTE for the inherent-strain FEM build simulation."),
+        dim: choice("Formulation", "Model", LPBF_DIMS, LPBF_DIMS[0])
+            .help("Structural FEM dimensionality: full 3D Hex8 brick mesh or fast 2D Q4 plane-strain / plane-stress cross-section."),
+        specimen: choice("Geometry", "Model", LPBF_SPECIMENS, LPBF_SPECIMENS[0])
+            .help("Build specimen configuration: Cantilever overhang (benchmark for support-release springback) or Solid prism anchored across its full base."),
+        length: num("Part length L", "Geometry", "m", 0.040)
+            .help("Build part length along x [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
+        width: num("Part width W", "Geometry", "m", 0.008)
+            .when("dim", &LPBF_DIMS[..1])
+            .help("Build part width along y [m] (3D Hex8 formulation only)."),
+        height: num("Part height H", "Geometry", "m", 0.012)
+            .help("Total build height along the vertical build direction z [m]."),
+        nx: int("Elements along length", "Mesh", 16)
+            .help("Number of finite elements along the part length x (clamped to 4..64)."),
+        ny: int("Elements along width", "Mesh", 2)
+            .when("dim", &LPBF_DIMS[..1])
+            .help("Number of finite elements along the part width y in 3D Hex8 builds (clamped to 1..16)."),
+        n_layers: int("Activated build layers", "Mesh", 4)
+            .help("Number of lumped super-layers activated sequentially in the inherent-strain FEM build (clamped to 1..32)."),
+        layer_thickness: num("Physical powder layer thickness", "Process", "m", 4.0e-5)
+            .help("Used to screen upward curl against recoater blade clearance"),
+        eps_xx: num("Inherent strain ε*_xx", "Process", "-", -0.004)
+            .help("Calibrated inherent plastic strain component along the x scan/length axis [-]; negative values represent thermal shrinkage."),
+        eps_yy: num("Inherent strain ε*_yy", "Process", "-", -0.002)
+            .help("Calibrated inherent plastic strain component along the y transverse axis [-]; negative values represent thermal shrinkage."),
+        eps_zz: num("Inherent strain ε*_zz", "Process", "-", -0.001)
+            .help("Calibrated inherent plastic strain component along the vertical z build direction [-]."),
+        release_supports: boolean("Release sacrificial overhang supports", "Process", true)
+            .when("specimen", &LPBF_SPECIMENS[..1])
+            .help("Remove sacrificial support elements and vertical base restraints under the cantilever overhang after build completion to compute springback."),
+        compensate: boolean("Run pre-distortion compensation", "Compensation", true)
+            .help("Iteratively update the nominal CAD mesh in the opposite direction of predicted distortion so the built part springs back closer to target geometry."),
+        comp_iters: int("Compensation iterations", "Compensation", 4)
+            .when("compensate", &["true"])
+            .help("Maximum fixed-point pre-distortion compensation iterations (clamped to 1..12)."),
+        comp_alpha: num("Relaxation factor α", "Compensation", "-", 1.0)
+            .when("compensate", &["true"])
+            .help("Fixed-point update damping factor alpha in [0.1, 1.5] scaling each geometry compensation step (1.0 = full negative-displacement update)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `am_quench`.
+    pub struct AmQuenchParams {
+        steel: choice("Steel grade", "Material", QUENCH_STEELS, QUENCH_STEELS[0])
+            .help("Hardening steel grade providing Curie temperature, electrical resistivity, Ac1/Ac3 austenitization temperatures, Ms martensite start, and hardness parameters."),
+        radius: num("Shaft outer radius R", "Geometry", "m", 0.020)
+            .help("Outer radius R of the cylindrical shaft [m]. Overridden by a wired cylindrical FE solid or body when not parameter-driven."),
+        length: num("Shaft length L", "Geometry", "m", 0.120)
+            .help("Axial length L of the cylindrical shaft [m], used for axial conduction and scanning-coil travel."),
+        nr: int("Radial shells", "Mesh", 50)
+            .help("Number of axisymmetric radial finite-volume shells from centerline to outer surface (clamped to 8..200); finer spacing resolves thin electromagnetic skin depths."),
+        nz: int("Axial slices (1=1D radial, >1=scanning coil)", "Mesh", 1)
+            .help("Number of axial slices along the shaft length (clamped to 1..80). Set to 1 for a fast 1D radial cross-section or > 1 for 2D axisymmetric scanning-coil heating."),
+        freq_hz: num("Induction frequency f", "Coil", "Hz", 25_000.0)
+            .help("Alternating induction coil frequency f [Hz] (minimum 50 Hz). Higher frequencies decrease electromagnetic skin depth delta and produce shallower hardened cases."),
+        h_surface: num("Surface magnetic field H_s", "Coil", "A/m", 1.8e5)
+            .help("Peak tangential magnetic field strength H_s imposed at the shaft outer surface under the coil [A/m]; induced eddy-current heating scales with H_s²."),
+        coil_width: num("Coil axial width", "Coil", "m", 0.020)
+            .help("Active axial width of the induction heating coil [m] over which H_s is applied in 2D axisymmetric (nz > 1) runs."),
+        scan_speed: num("Axial scan speed", "Coil", "m/s", 0.0)
+            .help("Axial traverse velocity of the induction coil along the shaft [m/s] (0 = stationary single-shot heating)."),
+        nonlinear_bh: boolean("Nonlinear B(H,T) saturation", "Coil", false)
+            .help("Enable field- and temperature-dependent ferromagnetic B(H, T) saturation permeability instead of a constant sub-Curie permeability."),
+        t_heat: num("Heating time", "Schedule", "s", 3.0)
+            .help("Duration of energized induction heating [s] before power is switched off and spray quenching begins."),
+        t_quench: num("Quench time", "Schedule", "s", 5.0)
+            .help("Duration of post-heating spray quenching [s] during which austenite transforms to martensite below Ms."),
+        dt: num("Time step dt", "Schedule", "s", 0.01)
+            .help("Time-integration step size [s] (clamped to 1e-4..1 s) for the coupled eddy-heating and cooling transient."),
+        h_air: num("Air convection h", "Cooling", "W/(m²·K)", 20.0)
+            .help("Surface convective heat transfer coefficient in ambient air during the induction heating stage [W/(m²·K)]."),
+        h_quench: num("Spray quench h", "Cooling", "W/(m²·K)", 8000.0)
+            .help("Surface convective heat transfer coefficient during spray quenching [W/(m²·K)] (typically 3000-15000 W/(m²·K) for water/polymer sprays)."),
+        t_init: num("Initial temperature", "Cooling", "K", 293.15)
+            .help("Initial uniform shaft temperature before induction heating begins [K]."),
+        t_quench_fluid: num("Quenchant temperature", "Cooling", "K", 293.15)
+            .help("Bulk temperature of the spray quench medium [K]."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `heat_source_moving`.
+    pub struct HeatSourceMovingParams {
+        heat_model: choice("Heat source model", "Source", HEAT_MODELS, HEAT_MODELS[0])
+            .help("Spatial heat-input model: volumetric Goldak (1984) double-ellipsoid or 2D Gaussian surface flux."),
+        power: func("Torch power P(t)", "Source", "time [s]", "W", FnSpec::Const { v: 2400.0 })
+            .help("Time-varying gross torch or laser power P(t) [W] before absorptivity scaling (effective power is eta * P(t))."),
+        eta: num("Absorptivity η", "Source", "-", 0.80)
+            .help("Thermal efficiency / absorptivity eta in (0, 1] multiplying torch power P(t)."),
+        speed: num("Travel speed v", "Trajectory", "m/s", 0.008)
+            .help("Constant torch travel speed v [m/s] along the straight segment from start_pos to end_pos when custom waypoints are empty."),
+        start_pos: vec3("Start position", "Trajectory", "m", [0.010, 0.020, 0.006])
+            .help("Starting 3D coordinates (x, y, z) [m] of the torch path when custom waypoints are not provided."),
+        end_pos: vec3("End position", "Trajectory", "m", [0.070, 0.020, 0.006])
+            .help("Ending 3D coordinates (x, y, z) [m] of the torch path when custom waypoints are not provided."),
+        up: vec3("Torch normal (+up)", "Trajectory", "-", [0.0, 0.0, 1.0])
+            .help("Unit surface-normal vector pointing away from the workpiece (+up) to orient the melt-pool depth axis."),
+        a: num("Pool half-width b", "Goldak", "m", 0.003)
+            .help("Transverse half-width b of the Goldak double-ellipsoid [m], or beam radius [m] for the Gaussian surface model."),
+        b: num("Pool depth c", "Goldak", "m", 0.0025)
+            .help("Penetration depth semi-axis c of the Goldak double-ellipsoid [m]."),
+        c_f: num("Front half-length a_f", "Goldak", "m", 0.002)
+            .when("heat_model", &HEAT_MODELS[..1])
+            .help("Front longitudinal semi-axis a_f of the Goldak double-ellipsoid ahead of the torch [m]."),
+        c_r: num("Rear half-length a_r", "Goldak", "m", 0.006)
+            .when("heat_model", &HEAT_MODELS[..1])
+            .help("Rear longitudinal semi-axis a_r of the Goldak double-ellipsoid behind the torch [m]."),
+        f_f: num("Front heat fraction f_f", "Goldak", "-", 0.6)
+            .when("heat_model", &HEAT_MODELS[..1])
+            .help("Rear heat fraction f_r = 2 - f_f"),
+        waypoints: text("Optional waypoints (t,x,y,z,nx,ny,nz,P;...)", "Trajectory", "")
+            .help("Overrides start/end straight path when non-empty"),
     }
 }
 
@@ -145,67 +352,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("part", Domain::Mech, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("material", "Alloy", "Material", WELD_MATERIALS, WELD_MATERIALS[0])
-                    .help("Alloy preset supplying temperature-dependent thermal conductivity k(T), specific heat cp(T), latent heat, Young's modulus E(T), yield strength, and thermal expansion."),
-                choice("elem_kind", "Element type", "Mesh", WELD_ELEMS, WELD_ELEMS[0])
-                    .help("3D finite-element topology for the weld plate mesh: structured Hex8 bricks (supports quiet bead birth) or Tet4 tetrahedra."),
-                num("length", "Plate length (x)", "Mesh", "m", 0.080)
-                    .help("Workpiece plate length along the x welding travel direction [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
-                num("width", "Plate width (y)", "Mesh", "m", 0.040)
-                    .help("Workpiece plate width transverse to the weld seam along y [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
-                num("thickness", "Plate thickness (z)", "Mesh", "m", 0.006)
-                    .help("Workpiece plate thickness along z [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
-                boolean("bead_birth", "Quiet bead birth", "Mesh", true).help("Deposit weld-bead elements sequentially behind the torch with solidification strain reset at T_solidus"),
-                num("bead_width", "Bead width", "Mesh", "m", 0.006).when("bead_birth", &["true"])
-                    .help("Transverse width of the deposited weld reinforcement bead [m] when quiet bead birth is enabled on Hex8 meshes."),
-                num("bead_height", "Bead height", "Mesh", "m", 0.002).when("bead_birth", &["true"])
-                    .help("Crown height of the deposited weld bead above the base plate [m]; also sets the torch vertical reference position."),
-                int("nx", "Elements along x", "Mesh", 16)
-                    .help("Number of finite elements along the plate length x (clamped to 2..64). Finer resolution improves melt-pool and thermal-gradient accuracy."),
-                int("ny", "Elements along y", "Mesh", 8)
-                    .help("Number of finite elements across the plate width y (clamped to 2..32)."),
-                int("nz", "Plate layers along z", "Mesh", 3)
-                    .help("Number of finite-element layers through the base-plate thickness z (clamped to 1..16)."),
-                choice("heat_model", "Heat source", "Source", HEAT_MODELS, HEAT_MODELS[0])
-                    .help("Spatial heat-input distribution: volumetric Goldak (1984) double-ellipsoid or 2D Gaussian surface heat flux."),
-                num("power", "Torch power Q", "Source", "W", 2400.0)
-                    .help("Nominal gross arc or laser power Q [W] before absorptivity scaling (effective power is eta * Q)."),
-                num("eta", "Absorptivity η", "Source", "-", 0.80)
-                    .help("Process thermal efficiency / absorptivity eta in (0, 1] multiplying gross torch power (typically 0.7-0.85 for GMAW/GTAW, 0.3-0.7 for conduction-mode laser)."),
-                num("speed", "Travel speed v", "Source", "m/s", 0.008)
-                    .help("Torch travel speed v along the weld path [m/s]. Sets heat input per unit length (eta * Q / v) and cooling time t_85."),
-                num("a", "Pool half-width b", "Source", "m", 0.003)
-                    .help("Transverse half-width b of the Goldak double-ellipsoid melt pool [m], or the Gaussian surface beam radius [m]."),
-                num("b", "Pool depth c", "Source", "m", 0.0025)
-                    .help("Penetration depth semi-axis c of the Goldak double-ellipsoid heat source [m]."),
-                num("c_f", "Front half-length a_f", "Source", "m", 0.002).when("heat_model", &HEAT_MODELS[..1])
-                    .help("Front longitudinal semi-axis a_f of the Goldak double-ellipsoid ahead of the torch center [m]."),
-                num("c_r", "Rear half-length a_r", "Source", "m", 0.006).when("heat_model", &HEAT_MODELS[..1])
-                    .help("Rear longitudinal semi-axis a_r of the Goldak double-ellipsoid trailing the torch center [m] (typically 2-4 times a_f)."),
-                num("f_f", "Front heat fraction f_f", "Source", "-", 0.6).when("heat_model", &HEAT_MODELS[..1]).help("Rear heat fraction f_r = 2 - f_f automatically satisfies f_f + f_r = 2"),
-                boolean("arc_dropout", "Simulate arc-loss dropout", "Source", false)
-                    .help("When enabled, zeroes torch power between the dropout start and end path fractions to test lack-of-fusion gap detection."),
-                num("dropout_frac_start", "Dropout start fraction", "Source", "-", 0.40).when("arc_dropout", &["true"])
-                    .help("Normalized weld-path fraction in [0.05, 0.90] where simulated arc power drops to zero."),
-                num("dropout_frac_end", "Dropout end fraction", "Source", "-", 0.60).when("arc_dropout", &["true"])
-                    .help("Normalized weld-path fraction in (start, 0.98] where simulated arc power resumes."),
-                text("waypoints", "Custom waypoints (t,x,y,z,nx,ny,nz,P;...)", "Source", "").help("Optional semicolon-separated piecewise-linear torch waypoints (s, m, -, W)"),
-                num("t_init", "Initial temperature", "Boundary & Time", "K", 293.15)
-                    .help("Initial uniform plate and ambient preheat temperature [K]."),
-                num("h_conv", "Air convection h", "Boundary & Time", "W/(m²·K)", 20.0)
-                    .help("Free-surface convective heat transfer coefficient to ambient air [W/(m²·K)] applied on exposed plate faces."),
-                num("h_fixture", "Bottom clamp heat sink h", "Boundary & Time", "W/(m²·K)", 250.0)
-                    .help("Contact heat transfer coefficient to the backing plate or clamping fixture on the bottom face [W/(m²·K)]."),
-                choice("clamp_mode", "Clamping restraint", "Boundary & Time", WELD_CLAMPS, WELD_CLAMPS[0])
-                    .help("Mechanical fixture boundary condition restraining rigid-body motion and controlling welding distortion and residual stress."),
-                num("t_cool", "Post-weld cooling time", "Boundary & Time", "s", 4.0)
-                    .help("Additional cooling duration [s] simulated after the torch finishes its travel path so thermal contraction and residual stress develop."),
-                num("dt", "Time step dt", "Boundary & Time", "s", 0.25)
-                    .help("Implicit staggered thermo-mechanical time step [s] (clamped to 1e-3..10 s). Smaller steps resolve fast torch motion and solidification."),
-                boolean("record_frames", "Store transient field frames", "Output", true)
-                    .help("Save time-indexed 3D temperature, displacement, and von Mises stress snapshots for playback in the field viewer; disable to store only the final state."),
-            ],
+            params: WeldProcessParams::param_defs(),
         },
         CompDef {
             kind: AM_LPBF,
@@ -220,41 +367,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("part", Domain::Mech, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("material", "Alloy", "Material", LPBF_MATERIALS, LPBF_MATERIALS[0])
-                    .help("Additive alloy preset providing elastic modulus E, Poisson's ratio, and CTE for the inherent-strain FEM build simulation."),
-                choice("dim", "Formulation", "Model", LPBF_DIMS, LPBF_DIMS[0])
-                    .help("Structural FEM dimensionality: full 3D Hex8 brick mesh or fast 2D Q4 plane-strain / plane-stress cross-section."),
-                choice("specimen", "Geometry", "Model", LPBF_SPECIMENS, LPBF_SPECIMENS[0])
-                    .help("Build specimen configuration: Cantilever overhang (benchmark for support-release springback) or Solid prism anchored across its full base."),
-                num("length", "Part length L", "Geometry", "m", 0.040)
-                    .help("Build part length along x [m]. Overridden by a wired FE part's bounding box when not parameter-driven."),
-                num("width", "Part width W", "Geometry", "m", 0.008).when("dim", &LPBF_DIMS[..1])
-                    .help("Build part width along y [m] (3D Hex8 formulation only)."),
-                num("height", "Part height H", "Geometry", "m", 0.012)
-                    .help("Total build height along the vertical build direction z [m]."),
-                int("nx", "Elements along length", "Mesh", 16)
-                    .help("Number of finite elements along the part length x (clamped to 4..64)."),
-                int("ny", "Elements along width", "Mesh", 2).when("dim", &LPBF_DIMS[..1])
-                    .help("Number of finite elements along the part width y in 3D Hex8 builds (clamped to 1..16)."),
-                int("n_layers", "Activated build layers", "Mesh", 4)
-                    .help("Number of lumped super-layers activated sequentially in the inherent-strain FEM build (clamped to 1..32)."),
-                num("layer_thickness", "Physical powder layer thickness", "Process", "m", 4.0e-5).help("Used to screen upward curl against recoater blade clearance"),
-                num("eps_xx", "Inherent strain ε*_xx", "Process", "-", -0.004)
-                    .help("Calibrated inherent plastic strain component along the x scan/length axis [-]; negative values represent thermal shrinkage."),
-                num("eps_yy", "Inherent strain ε*_yy", "Process", "-", -0.002)
-                    .help("Calibrated inherent plastic strain component along the y transverse axis [-]; negative values represent thermal shrinkage."),
-                num("eps_zz", "Inherent strain ε*_zz", "Process", "-", -0.001)
-                    .help("Calibrated inherent plastic strain component along the vertical z build direction [-]."),
-                boolean("release_supports", "Release sacrificial overhang supports", "Process", true).when("specimen", &LPBF_SPECIMENS[..1])
-                    .help("Remove sacrificial support elements and vertical base restraints under the cantilever overhang after build completion to compute springback."),
-                boolean("compensate", "Run pre-distortion compensation", "Compensation", true)
-                    .help("Iteratively update the nominal CAD mesh in the opposite direction of predicted distortion so the built part springs back closer to target geometry."),
-                int("comp_iters", "Compensation iterations", "Compensation", 4).when("compensate", &["true"])
-                    .help("Maximum fixed-point pre-distortion compensation iterations (clamped to 1..12)."),
-                num("comp_alpha", "Relaxation factor α", "Compensation", "-", 1.0).when("compensate", &["true"])
-                    .help("Fixed-point update damping factor alpha in [0.1, 1.5] scaling each geometry compensation step (1.0 = full negative-displacement update)."),
-            ],
+            params: AmLpbfParams::param_defs(),
         },
         CompDef {
             kind: AM_QUENCH,
@@ -270,42 +383,7 @@ pub fn defs() -> Vec<CompDef> {
                 interface("magnetic", Domain::Magnetic, false, Side::Top),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
-            params: vec![
-                choice("steel", "Steel grade", "Material", QUENCH_STEELS, QUENCH_STEELS[0])
-                    .help("Hardening steel grade providing Curie temperature, electrical resistivity, Ac1/Ac3 austenitization temperatures, Ms martensite start, and hardness parameters."),
-                num("radius", "Shaft outer radius R", "Geometry", "m", 0.020)
-                    .help("Outer radius R of the cylindrical shaft [m]. Overridden by a wired cylindrical FE solid or body when not parameter-driven."),
-                num("length", "Shaft length L", "Geometry", "m", 0.120)
-                    .help("Axial length L of the cylindrical shaft [m], used for axial conduction and scanning-coil travel."),
-                int("nr", "Radial shells", "Mesh", 50)
-                    .help("Number of axisymmetric radial finite-volume shells from centerline to outer surface (clamped to 8..200); finer spacing resolves thin electromagnetic skin depths."),
-                int("nz", "Axial slices (1=1D radial, >1=scanning coil)", "Mesh", 1)
-                    .help("Number of axial slices along the shaft length (clamped to 1..80). Set to 1 for a fast 1D radial cross-section or > 1 for 2D axisymmetric scanning-coil heating."),
-                num("freq_hz", "Induction frequency f", "Coil", "Hz", 25_000.0)
-                    .help("Alternating induction coil frequency f [Hz] (minimum 50 Hz). Higher frequencies decrease electromagnetic skin depth delta and produce shallower hardened cases."),
-                num("h_surface", "Surface magnetic field H_s", "Coil", "A/m", 1.8e5)
-                    .help("Peak tangential magnetic field strength H_s imposed at the shaft outer surface under the coil [A/m]; induced eddy-current heating scales with H_s²."),
-                num("coil_width", "Coil axial width", "Coil", "m", 0.020)
-                    .help("Active axial width of the induction heating coil [m] over which H_s is applied in 2D axisymmetric (nz > 1) runs."),
-                num("scan_speed", "Axial scan speed", "Coil", "m/s", 0.0)
-                    .help("Axial traverse velocity of the induction coil along the shaft [m/s] (0 = stationary single-shot heating)."),
-                boolean("nonlinear_bh", "Nonlinear B(H,T) saturation", "Coil", false)
-                    .help("Enable field- and temperature-dependent ferromagnetic B(H, T) saturation permeability instead of a constant sub-Curie permeability."),
-                num("t_heat", "Heating time", "Schedule", "s", 3.0)
-                    .help("Duration of energized induction heating [s] before power is switched off and spray quenching begins."),
-                num("t_quench", "Quench time", "Schedule", "s", 5.0)
-                    .help("Duration of post-heating spray quenching [s] during which austenite transforms to martensite below Ms."),
-                num("dt", "Time step dt", "Schedule", "s", 0.01)
-                    .help("Time-integration step size [s] (clamped to 1e-4..1 s) for the coupled eddy-heating and cooling transient."),
-                num("h_air", "Air convection h", "Cooling", "W/(m²·K)", 20.0)
-                    .help("Surface convective heat transfer coefficient in ambient air during the induction heating stage [W/(m²·K)]."),
-                num("h_quench", "Spray quench h", "Cooling", "W/(m²·K)", 8000.0)
-                    .help("Surface convective heat transfer coefficient during spray quenching [W/(m²·K)] (typically 3000-15000 W/(m²·K) for water/polymer sprays)."),
-                num("t_init", "Initial temperature", "Cooling", "K", 293.15)
-                    .help("Initial uniform shaft temperature before induction heating begins [K]."),
-                num("t_quench_fluid", "Quenchant temperature", "Cooling", "K", 293.15)
-                    .help("Bulk temperature of the spray quench medium [K]."),
-            ],
+            params: AmQuenchParams::param_defs(),
         },
         CompDef {
             kind: HEAT_SOURCE_MOVING,
@@ -317,32 +395,7 @@ pub fn defs() -> Vec<CompDef> {
             chrono: "AM & Welding solver: moving Goldak / Gaussian heat source",
             description: "Moving 3D Goldak double-ellipsoid or Gaussian surface heat source along a piecewise-linear path. Wire to a thermal FE part in Chrono co-simulation or run standalone for Rosenthal/Eagar-Tsai sizing.",
             interfaces: vec![interface("region", Domain::Mech, false, Side::Right)],
-            params: vec![
-                choice("heat_model", "Heat source model", "Source", HEAT_MODELS, HEAT_MODELS[0])
-                    .help("Spatial heat-input model: volumetric Goldak (1984) double-ellipsoid or 2D Gaussian surface flux."),
-                func("power", "Torch power P(t)", "Source", "time [s]", "W", FnSpec::Const { v: 2400.0 })
-                    .help("Time-varying gross torch or laser power P(t) [W] before absorptivity scaling (effective power is eta * P(t))."),
-                num("eta", "Absorptivity η", "Source", "-", 0.80)
-                    .help("Thermal efficiency / absorptivity eta in (0, 1] multiplying torch power P(t)."),
-                num("speed", "Travel speed v", "Trajectory", "m/s", 0.008)
-                    .help("Constant torch travel speed v [m/s] along the straight segment from start_pos to end_pos when custom waypoints are empty."),
-                vec3("start_pos", "Start position", "Trajectory", "m", [0.010, 0.020, 0.006])
-                    .help("Starting 3D coordinates (x, y, z) [m] of the torch path when custom waypoints are not provided."),
-                vec3("end_pos", "End position", "Trajectory", "m", [0.070, 0.020, 0.006])
-                    .help("Ending 3D coordinates (x, y, z) [m] of the torch path when custom waypoints are not provided."),
-                vec3("up", "Torch normal (+up)", "Trajectory", "-", [0.0, 0.0, 1.0])
-                    .help("Unit surface-normal vector pointing away from the workpiece (+up) to orient the melt-pool depth axis."),
-                num("a", "Pool half-width b", "Goldak", "m", 0.003)
-                    .help("Transverse half-width b of the Goldak double-ellipsoid [m], or beam radius [m] for the Gaussian surface model."),
-                num("b", "Pool depth c", "Goldak", "m", 0.0025)
-                    .help("Penetration depth semi-axis c of the Goldak double-ellipsoid [m]."),
-                num("c_f", "Front half-length a_f", "Goldak", "m", 0.002).when("heat_model", &HEAT_MODELS[..1])
-                    .help("Front longitudinal semi-axis a_f of the Goldak double-ellipsoid ahead of the torch [m]."),
-                num("c_r", "Rear half-length a_r", "Goldak", "m", 0.006).when("heat_model", &HEAT_MODELS[..1])
-                    .help("Rear longitudinal semi-axis a_r of the Goldak double-ellipsoid behind the torch [m]."),
-                num("f_f", "Front heat fraction f_f", "Goldak", "-", 0.6).when("heat_model", &HEAT_MODELS[..1]).help("Rear heat fraction f_r = 2 - f_f"),
-                text("waypoints", "Optional waypoints (t,x,y,z,nx,ny,nz,P;...)", "Trajectory", "").help("Overrides start/end straight path when non-empty"),
-            ],
+            params: HeatSourceMovingParams::param_defs(),
         },
     ]
 }
@@ -432,19 +485,16 @@ pub fn parse_waypoints(spec: &str) -> Result<Vec<WeldWaypoint>, String> {
                 "waypoint '{s}' must have 8 comma-separated numbers: t,x,y,z,nx,ny,nz,P (entries separated by ';')"
             ));
         }
-        out.push(WeldWaypoint::new(
-            cols[0],
-            [cols[1], cols[2], cols[3]],
-            [cols[4], cols[5], cols[6]],
-            cols[7],
-        ));
+        out.push(WeldWaypoint::new(cols[0], [cols[1], cols[2], cols[3]], [cols[4], cols[5], cols[6]], cols[7]));
     }
     if out.len() < 2 {
         return Err("waypoints must contain at least 2 entries formatted as 't,x,y,z,nx,ny,nz,P; ...'".into());
     }
     for w in out.windows(2) {
         if w[1].t_s < w[0].t_s {
-            return Err("waypoint timestamps must be non-decreasing (first column 't' in 't,x,y,z,nx,ny,nz,P; ...')".into());
+            return Err(
+                "waypoint timestamps must be non-decreasing (first column 't' in 't,x,y,z,nx,ny,nz,P; ...')".into()
+            );
         }
     }
     Ok(out)
@@ -452,35 +502,34 @@ pub fn parse_waypoints(spec: &str) -> Result<Vec<WeldWaypoint>, String> {
 
 /// Evaluates an attached `heat_source_moving` component into a [`WeldHeatSource`] (helper shared with `assemble.rs`).
 pub fn heat_source_from_component(p: &P<'_>, t_end_hint_s: f64) -> Result<WeldHeatSource, String> {
-    let model = p.choice("heat_model");
-    let eta = p.num("eta")?.clamp(1e-3, 1.0);
-    let speed = p.num("speed")?.max(1e-6);
-    let a = p.num("a")?.max(1e-5);
-    let b = p.num("b")?.max(1e-5);
+    let hp = HeatSourceMovingParams::try_read(p)?;
+    let model = hp.heat_model;
+    let eta = hp.eta.clamp(1e-3, 1.0);
+    let speed = hp.speed.max(1e-6);
+    let a = hp.a.max(1e-5);
+    let b = hp.b.max(1e-5);
     let kind = if model == HEAT_MODELS[1] {
         WeldHeatSourceKind::GaussianSurface { radius_m: a }
     } else {
         WeldHeatSourceKind::GoldakDoubleEllipsoid {
-            a_front_m: p.num("c_f")?.max(1e-5),
-            a_rear_m: p.num("c_r")?.max(1e-5),
+            a_front_m: hp.c_f.max(1e-5),
+            a_rear_m: hp.c_r.max(1e-5),
             b_half_m: a,
             c_depth_m: b,
-            f_front: Some(p.num("f_f")?.clamp(0.05, 1.95)),
+            f_front: Some(hp.f_f.clamp(0.05, 1.95)),
         }
     };
-    let wp_str = p.text("waypoints");
+    let wp_str = hp.waypoints;
     let waypoints = if !wp_str.trim().is_empty() {
         parse_waypoints(&wp_str)?
     } else {
-        let p0 = p.vec3("start_pos")?;
-        let p1 = p.vec3("end_pos")?;
-        let up = p.vec3("up")?;
-        let dist = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
-            .sqrt()
-            .max(1e-9);
+        let p0 = hp.start_pos;
+        let p1 = hp.end_pos;
+        let up = hp.up;
+        let dist = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt().max(1e-9);
         let t_travel = (dist / speed).max(1e-4);
         let t_span = t_travel.max(t_end_hint_s.min(t_travel));
-        let p_fn = p.func("power");
+        let p_fn = hp.power;
         let n_seg = match p_fn {
             FnSpec::Const { .. } => 2,
             _ => 24,
@@ -489,22 +538,12 @@ pub fn heat_source_from_component(p: &P<'_>, t_end_hint_s: f64) -> Result<WeldHe
         for k in 0..=n_seg {
             let s = k as f64 / n_seg as f64;
             let t = s * t_span;
-            let pos = [
-                p0[0] + s * (p1[0] - p0[0]),
-                p0[1] + s * (p1[1] - p0[1]),
-                p0[2] + s * (p1[2] - p0[2]),
-            ];
+            let pos = [p0[0] + s * (p1[0] - p0[0]), p0[1] + s * (p1[1] - p0[1]), p0[2] + s * (p1[2] - p0[2])];
             pts.push(WeldWaypoint::new(t, pos, up, p_fn.eval(t).max(0.0)));
         }
         pts
     };
-    Ok(WeldHeatSource {
-        kind,
-        efficiency: eta,
-        waypoints,
-        max_zeta_above_m: None,
-        normalize_volumetric: false,
-    })
+    Ok(WeldHeatSource { kind, efficiency: eta, waypoints, max_zeta_above_m: None, normalize_volumetric: false })
 }
 
 /// Runs all self-contained AM & welding process components (`weld_process`, `am_lpbf`, `am_quench`)
@@ -518,11 +557,8 @@ pub fn run_standalone_am_components(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let comps: Vec<&Component> = project
-        .components
-        .iter()
-        .filter(|c| matches!(c.kind.as_str(), WELD_PROCESS | AM_LPBF | AM_QUENCH))
-        .collect();
+    let comps: Vec<&Component> =
+        project.components.iter().filter(|c| matches!(c.kind.as_str(), WELD_PROCESS | AM_LPBF | AM_QUENCH)).collect();
     if comps.is_empty() {
         return Ok(());
     }
@@ -634,9 +670,7 @@ fn elem_scalar_to_nodes(mesh: &WeldMesh3d, elem_vals: &[f64]) -> Vec<f64> {
             }
         }
     }
-    (0..nn)
-        .map(|i| if cnt[i] > 0 { sum[i] / cnt[i] as f64 } else { 0.0 })
-        .collect()
+    (0..nn).map(|i| if cnt[i] > 0 { sum[i] / cnt[i] as f64 } else { 0.0 }).collect()
 }
 
 fn run_weld_process(
@@ -649,24 +683,20 @@ fn run_weld_process(
         return Err(STOPPED.into());
     }
     let comp = p.comp.name.clone();
-    let mut mat = match p.choice("material").as_str() {
+    let wp = WeldProcessParams::try_read(p)?;
+    let mut mat = match wp.material.as_str() {
         "316L stainless steel" => WeldMaterial::stainless_316l(),
         "Ti-6Al-4V" => WeldMaterial::ti6al4v(),
         "Inconel 718" => WeldMaterial::inconel_718(),
         "Al 6061" => WeldMaterial::aluminum_6061(),
         _ => WeldMaterial::structural_steel_s355(),
     };
-    let mut lx = p.num("length")?.max(1e-3);
-    let mut ly = p.num("width")?.max(1e-3);
-    let mut lz = p.num("thickness")?.max(5e-4);
+    let mut lx = wp.length.max(1e-3);
+    let mut ly = wp.width.max(1e-3);
+    let mut lz = wp.thickness.max(5e-4);
 
     // Extract plate dimensions and explicit material overrides from connected fe_solid on 'part'
-    let parts = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell"],
-    );
+    let parts = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell"]);
     if let Some(part) = parts.first() {
         if let Some([bx, by, bz]) = analysis_map::part_bbox_dims(p.project, p.case, part) {
             if !analysis_map::is_param_driven(p.comp, "length") && bx > 1e-3 {
@@ -722,15 +752,15 @@ fn run_weld_process(
         }
     }
 
-    let nx = (p.int("nx")? as usize).clamp(2, 64);
-    let ny = (p.int("ny")? as usize).clamp(2, 32);
-    let nz = (p.int("nz")? as usize).clamp(1, 16);
-    let bead_birth = p.boolean("bead_birth");
-    let use_tet = p.choice("elem_kind") == WELD_ELEMS[1];
+    let nx = (wp.nx as usize).clamp(2, 64);
+    let ny = (wp.ny as usize).clamp(2, 32);
+    let nz = (wp.nz as usize).clamp(1, 16);
+    let bead_birth = wp.bead_birth;
+    let use_tet = wp.elem_kind == WELD_ELEMS[1];
 
     let mut mesh = if bead_birth && !use_tet {
-        let bw = p.num("bead_width")?.clamp(1e-4, 0.8 * ly);
-        let bh = p.num("bead_height")?.clamp(1e-4, lz);
+        let bw = wp.bead_width.clamp(1e-4, 0.8 * ly);
+        let bh = wp.bead_height.clamp(1e-4, lz);
         let ny_half = (ny / 2).max(1);
         WeldMesh3d::structured_hex8_plate_with_bead(lx, ly, lz, nx, ny_half, nz, bw, bh)
     } else if use_tet {
@@ -739,29 +769,22 @@ fn run_weld_process(
         WeldMesh3d::structured_hex8_plate(lx, ly, lz, nx, ny, nz)
     };
 
-    let mut power = p.num("power")?.max(0.0);
-    let mut eta = p.num("eta")?.clamp(1e-3, 1.0);
-    let mut speed = p.num("speed")?.max(1e-5);
-    let mut a = p.num("a")?.max(1e-5);
-    let mut b = p.num("b")?.max(1e-5);
-    let mut c_f = p.num("c_f").unwrap_or(a).max(1e-5);
-    let mut c_r = p.num("c_r").unwrap_or(2.0 * a).max(1e-5);
-    let mut f_f = p.num("f_f").unwrap_or(0.6).clamp(0.05, 1.95);
-    let mut heat_model_str = p.choice("heat_model");
-    let mut wp_str = p.text("waypoints");
+    let mut power = wp.power.max(0.0);
+    let mut eta = wp.eta.clamp(1e-3, 1.0);
+    let mut speed = wp.speed.max(1e-5);
+    let mut a = wp.a.max(1e-5);
+    let mut b = wp.b.max(1e-5);
+    let mut c_f = wp.c_f.max(1e-5);
+    let mut c_r = wp.c_r.max(1e-5);
+    let mut f_f = wp.f_f.clamp(0.05, 1.95);
+    let mut heat_model_str = wp.heat_model;
+    let mut wp_str = wp.waypoints;
 
     // Extract arc/laser parameters from connected heat_source_moving (respecting Value::Param)
-    let moving_srcs = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &[HEAT_SOURCE_MOVING],
-    );
+    let moving_srcs = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &[HEAT_SOURCE_MOVING]);
     if let Some(src_c) = moving_srcs.first() {
         let ps = P { comp: src_c, project: p.project, case: p.case };
-        if !analysis_map::is_param_driven(p.comp, "power")
-            && analysis_map::has_non_default_param(src_c, "power")
-        {
+        if !analysis_map::is_param_driven(p.comp, "power") && analysis_map::has_non_default_param(src_c, "power") {
             let pv = ps.func("power").eval(0.0);
             if pv.is_finite() && pv >= 0.0 {
                 power = pv;
@@ -836,7 +859,7 @@ fn run_weld_process(
         }
     };
 
-    let bead_h = if bead_birth && !use_tet { p.num("bead_height")?.max(1e-4) } else { 0.0 };
+    let bead_h = if bead_birth && !use_tet { wp.bead_height.max(1e-4) } else { 0.0 };
     let z_torch = bead_h;
     let mut source = if !wp_str.trim().is_empty() {
         WeldHeatSource {
@@ -846,11 +869,11 @@ fn run_weld_process(
             max_zeta_above_m: None,
             normalize_volumetric: false,
         }
-    } else if p.boolean("arc_dropout") {
+    } else if wp.arc_dropout {
         let x0 = 0.08 * lx;
         let x3 = 0.92 * lx;
-        let f_s = p.num("dropout_frac_start")?.clamp(0.05, 0.9);
-        let f_e = p.num("dropout_frac_end")?.clamp(f_s + 0.02, 0.98);
+        let f_s = wp.dropout_frac_start.clamp(0.05, 0.9);
+        let f_e = wp.dropout_frac_end.clamp(f_s + 0.02, 0.98);
         let x1 = x0 + f_s * (x3 - x0);
         let x2 = x0 + f_e * (x3 - x0);
         let y_mid = 0.0;
@@ -897,7 +920,7 @@ fn run_weld_process(
 
     // Boundary clamps (plate z in [-lz, 0], y in [-ly/2, ly/2])
     let mut fixed_dofs = Vec::new();
-    let clamp = p.choice("clamp_mode");
+    let clamp = wp.clamp_mode;
     for (nid, pt) in mesh.nodes.iter().enumerate() {
         let fix = if clamp == WELD_CLAMPS[1] {
             pt[0] <= 1e-7 || pt[0] >= lx - 1e-7
@@ -915,10 +938,10 @@ fn run_weld_process(
         }
     }
 
-    let mut t_init = p.num("t_init")?;
+    let mut t_init = wp.t_init;
     let mut t_amb = t_init;
-    let mut h_conv = p.num("h_conv")?.max(0.0);
-    let mut h_fix = p.num("h_fixture")?.max(0.0);
+    let mut h_conv = wp.h_conv.max(0.0);
+    let mut h_fix = wp.h_fixture.max(0.0);
 
     // Extract convection h / ambient T and initial/preheat T from connected thermal BCs
     let conv_bcs = analysis_map::connected_by_kinds(
@@ -956,9 +979,7 @@ fn run_weld_process(
         &["temperature_bc", "th_temperature"],
     );
     if !analysis_map::is_param_driven(p.comp, "t_init")
-        && let Some(tv) = temp_bcs
-            .iter()
-            .find_map(|tc| analysis_map::eval_comp_temp(p.project, p.case, tc))
+        && let Some(tv) = temp_bcs.iter().find_map(|tc| analysis_map::eval_comp_temp(p.project, p.case, tc))
     {
         t_init = tv;
         if h_vals.is_empty() {
@@ -971,13 +992,13 @@ fn run_weld_process(
         t_ambient_k: t_amb,
         h_conv_w_m2k: h_conv,
         bottom_fixture_conv: if h_fix > 0.0 { Some((h_fix, t_amb)) } else { None },
-        t_end_s: t_travel + p.num("t_cool")?.max(0.1),
-        dt_s: p.num("dt")?.clamp(1e-3, 10.0),
+        t_end_s: t_travel + wp.t_cool.max(0.1),
+        dt_s: wp.dt.clamp(1e-3, 10.0),
         fixed_dofs,
         fixed_temps: Vec::new(),
         max_newton_iters: 20,
         mech_rel_tol: 1e-6,
-        store_snapshots: p.boolean("record_frames"),
+        store_snapshots: wp.record_frames,
     };
 
     let solver = WeldBirthSolver::new(mesh.clone(), mat.clone(), source.clone(), cfg);
@@ -1018,26 +1039,17 @@ fn run_weld_process(
     let last_t = *times.last().unwrap_or(&0.0);
     if !wr.snapshots.is_empty() {
         let snap_t: Vec<f64> = wr.snapshots.iter().map(|s| s.t_s).collect();
-        let temp_frames: Vec<Vec<[f32; 2]>> = wr
-            .snapshots
-            .iter()
-            .map(|s| s.temp_k.iter().map(|&v| [v as f32, 0.0]).collect())
-            .collect();
+        let temp_frames: Vec<Vec<[f32; 2]>> =
+            wr.snapshots.iter().map(|s| s.temp_k.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
         let disp_frames: Vec<Vec<[f32; 2]>> = wr
             .snapshots
             .iter()
             .map(|s| {
-                s.u_m
-                    .chunks_exact(3)
-                    .map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32, 0.0])
-                    .collect()
+                s.u_m.chunks_exact(3).map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32, 0.0]).collect()
             })
             .collect();
-        let vm_frames: Vec<Vec<[f32; 2]>> = wr
-            .snapshots
-            .iter()
-            .map(|s| s.vm_stress_node_pa.iter().map(|&v| [v as f32, 0.0]).collect())
-            .collect();
+        let vm_frames: Vec<Vec<[f32; 2]>> =
+            wr.snapshots.iter().map(|s| s.vm_stress_node_pa.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
         for (fname, unit, values) in [
             ("Temperature", "K", temp_frames),
             ("Displacement |u|", "m", disp_frames),
@@ -1102,10 +1114,9 @@ fn run_weld_process(
     }
 
     let pbar_node = elem_scalar_to_nodes(&mesh, &wr.pbar_elem);
-    for (fname, unit, vals) in [
-        ("Peak Temperature", "K", &wr.temp_peak_k),
-        ("Equivalent Plastic Strain", "-", &pbar_node),
-    ] {
+    for (fname, unit, vals) in
+        [("Peak Temperature", "K", &wr.temp_peak_k), ("Equivalent Plastic Strain", "-", &pbar_node)]
+    {
         res.fields.push(FieldResult {
             comp: comp.clone(),
             name: fname.into(),
@@ -1137,23 +1148,19 @@ fn run_weld_process(
 
 fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let comp = p.comp.name.clone();
-    let mut mat = match p.choice("material").as_str() {
+    let lp = AmLpbfParams::try_read(p)?;
+    let mut mat = match lp.material.as_str() {
         "Inconel 718" => LpbfMaterial::inconel_718(),
         "316L Stainless Steel" => LpbfMaterial::stainless_316l(),
         "AlSi10Mg" => LpbfMaterial::alsi10mg(),
         _ => LpbfMaterial::ti6al4v(),
     };
-    let mut lx = p.num("length")?.max(1e-3);
-    let mut ly = p.num("width").unwrap_or(0.008).max(1e-3);
-    let mut lz = p.num("height")?.max(1e-3);
+    let mut lx = lp.length.max(1e-3);
+    let mut ly = lp.width.max(1e-3);
+    let mut lz = lp.height.max(1e-3);
 
     // Extract build-part dimensions and explicit alloy overrides from connected fe_solid on 'part'
-    let parts = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "fe_shell"],
-    );
+    let parts = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "fe_shell"]);
     if let Some(part) = parts.first() {
         if let Some([bx, by, bz]) = analysis_map::part_bbox_dims(p.project, p.case, part) {
             if !analysis_map::is_param_driven(p.comp, "length") && bx > 1e-3 {
@@ -1193,17 +1200,17 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
     if let Some(tb) = bed_temp_k {
         res.metrics.push((comp.clone(), "bed_temperature".into(), tb, "K".into()));
     }
-    let nx = (p.int("nx")? as usize).clamp(4, 64);
-    let ny = (p.int("ny").unwrap_or(2) as usize).clamp(1, 16);
-    let n_layers = (p.int("n_layers")? as usize).clamp(1, 32);
-    let t_layer = p.num("layer_thickness")?.max(1e-7);
-    let eps = InherentStrain::new(p.num("eps_xx")?, p.num("eps_yy")?, p.num("eps_zz")?);
-    let is_cantilever = p.choice("specimen") == LPBF_SPECIMENS[0];
-    let release_supp = is_cantilever && p.boolean("release_supports");
-    let do_comp = p.boolean("compensate");
-    let comp_iters = (p.int("comp_iters").unwrap_or(4) as usize).clamp(1, 12);
-    let comp_alpha = p.num("comp_alpha").unwrap_or(1.0).clamp(0.1, 1.5);
-    let dim = p.choice("dim");
+    let nx = (lp.nx as usize).clamp(4, 64);
+    let ny = (lp.ny as usize).clamp(1, 16);
+    let n_layers = (lp.n_layers as usize).clamp(1, 32);
+    let t_layer = lp.layer_thickness.max(1e-7);
+    let eps = InherentStrain::new(lp.eps_xx, lp.eps_yy, lp.eps_zz);
+    let is_cantilever = lp.specimen == LPBF_SPECIMENS[0];
+    let release_supp = is_cantilever && lp.release_supports;
+    let do_comp = lp.compensate;
+    let comp_iters = (lp.comp_iters as usize).clamp(1, 12);
+    let comp_alpha = lp.comp_alpha.clamp(0.1, 1.5);
+    let dim = lp.dim;
 
     if dim == LPBF_DIMS[0] {
         let mesh = WeldMesh3d::structured_hex8_plate(lx, ly, lz, nx, ny, n_layers);
@@ -1247,13 +1254,7 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
         push_scalar(res, &comp, "max_vm_stress", "Pa", max_vm);
         push_scalar(res, &comp, "recoater_max_upward", "m", recoater.max_upward_protrusion_m);
         push_scalar(res, &comp, "recoater_min_clearance", "m", recoater.min_clearance_m);
-        push_scalar(
-            res,
-            &comp,
-            "recoater_collision_risk",
-            "-",
-            if recoater.collision_risk { 1.0 } else { 0.0 },
-        );
+        push_scalar(res, &comp, "recoater_collision_risk", "-", if recoater.collision_risk { 1.0 } else { 0.0 });
 
         let lx_axis: Vec<f64> = (1..=recoater.layer_max_upward_m.len()).map(|k| k as f64).collect();
         if lx_axis.len() >= 2 {
@@ -1374,13 +1375,7 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
         push_scalar(res, &comp, "max_vm_stress", "Pa", max_vm);
         push_scalar(res, &comp, "recoater_max_upward", "m", recoater.max_upward_protrusion_m);
         push_scalar(res, &comp, "recoater_min_clearance", "m", recoater.min_clearance_m);
-        push_scalar(
-            res,
-            &comp,
-            "recoater_collision_risk",
-            "-",
-            if recoater.collision_risk { 1.0 } else { 0.0 },
-        );
+        push_scalar(res, &comp, "recoater_collision_risk", "-", if recoater.collision_risk { 1.0 } else { 0.0 });
 
         if do_comp {
             let (_, hist) = solver.compensate_geometry(comp_iters, comp_alpha, 1e-8)?;
@@ -1396,16 +1391,9 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
             tris.push([e[0] as u32, e[1] as u32, e[2] as u32]);
             tris.push([e[0] as u32, e[2] as u32, e[3] as u32]);
         }
-        let lines: Vec<[[f32; 3]; 2]> = mesh
-            .boundary_edges()
-            .iter()
-            .map(|ed| [verts[ed.nodes[0]], verts[ed.nodes[1]]])
-            .collect();
-        let u_mag: Vec<[f32; 2]> = r
-            .u_released
-            .chunks_exact(2)
-            .map(|u| [u[0].hypot(u[1]) as f32, 0.0])
-            .collect();
+        let lines: Vec<[[f32; 3]; 2]> =
+            mesh.boundary_edges().iter().map(|ed| [verts[ed.nodes[0]], verts[ed.nodes[1]]]).collect();
+        let u_mag: Vec<[f32; 2]> = r.u_released.chunks_exact(2).map(|u| [u[0].hypot(u[1]) as f32, 0.0]).collect();
         res.fields.push(FieldResult {
             comp: comp.clone(),
             name: "Displacement |u|".into(),
@@ -1430,28 +1418,24 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
 
 fn run_quench(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let comp = p.comp.name.clone();
-    let mat = match p.choice("steel").as_str() {
+    let qp = AmQuenchParams::try_read(p)?;
+    let mat = match qp.steel.as_str() {
         "AISI 4140" => CurieMaterial::steel_4140(),
         "AISI 52100" => CurieMaterial::steel_52100(),
         _ => CurieMaterial::steel_1045(),
     };
-    let nr = (p.int("nr")? as usize).clamp(8, 200);
-    let nz = (p.int("nz")? as usize).clamp(1, 80);
-    let mut radius = p.num("radius")?.max(1e-3);
-    let mut len = p.num("length")?.max(1e-3);
-    let mut freq_hz = p.num("freq_hz")?.max(50.0);
-    let mut h_air = p.num("h_air")?.max(0.0);
-    let mut h_quench = p.num("h_quench")?.max(0.0);
-    let mut t_init = p.num("t_init")?;
-    let mut t_quench_fluid = p.num("t_quench_fluid")?;
+    let nr = (qp.nr as usize).clamp(8, 200);
+    let nz = (qp.nz as usize).clamp(1, 80);
+    let mut radius = qp.radius.max(1e-3);
+    let mut len = qp.length.max(1e-3);
+    let mut freq_hz = qp.freq_hz.max(50.0);
+    let mut h_air = qp.h_air.max(0.0);
+    let mut h_quench = qp.h_quench.max(0.0);
+    let mut t_init = qp.t_init;
+    let mut t_quench_fluid = qp.t_quench_fluid;
 
     // Extract shaft cylinder radius & length from connected fe_solid / body on 'part'
-    let parts = analysis_map::connected_by_kinds(
-        p.project,
-        p.comp.id,
-        &["part"],
-        &["fe_solid", "body"],
-    );
+    let parts = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["fe_solid", "body"]);
     if let Some(part) = parts.first()
         && let Some((r_cyl, l_cyl)) = analysis_map::part_cylinder_dims(p.project, p.case, part)
     {
@@ -1545,20 +1529,20 @@ fn run_quench(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
         nr,
         nz,
         freq_hz,
-        h_surface: p.num("h_surface")?.max(1.0),
-        coil_width: p.num("coil_width")?.max(1e-3),
+        h_surface: qp.h_surface.max(1.0),
+        coil_width: qp.coil_width.max(1e-3),
         z_start: 0.5 * len,
-        scan_speed: p.num("scan_speed")?.max(0.0),
-        t_heat: p.num("t_heat")?.max(1e-3),
-        t_quench: p.num("t_quench")?.max(1e-3),
-        dt: p.num("dt")?.clamp(1e-4, 1.0),
+        scan_speed: qp.scan_speed.max(0.0),
+        t_heat: qp.t_heat.max(1e-3),
+        t_quench: qp.t_quench.max(1e-3),
+        dt: qp.dt.clamp(1e-4, 1.0),
         h_air,
         h_quench,
         t_init,
         t_quench_fluid,
         emissivity: 0.75,
         trailing_quench_offset: None,
-        nonlinear_bh: p.boolean("nonlinear_bh"),
+        nonlinear_bh: qp.nonlinear_bh,
     };
     let solver = InductionQuenchSolver { mat, cfg: cfg.clone() };
     let r = solver.solve()?;
@@ -1585,8 +1569,7 @@ fn run_quench(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
     let surf_hrc = *hrc_mid.last().unwrap_or(&0.0);
     let surf_hv = *hv_mid.last().unwrap_or(&0.0);
     let peak_surf_t = *peak_mid.last().unwrap_or(&cfg.t_init);
-    let rel_bal = (r.energy_induced_j - r.energy_lost_j - r.energy_stored_j).abs()
-        / r.energy_induced_j.abs().max(1.0);
+    let rel_bal = (r.energy_induced_j - r.energy_lost_j - r.energy_stored_j).abs() / r.energy_induced_j.abs().max(1.0);
 
     push_scalar(res, &comp, "delta_cold", "m", r.delta_cold_m);
     push_scalar(res, &comp, "delta_hot", "m", r.delta_hot_m);
@@ -1645,14 +1628,11 @@ fn run_quench(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
         }
     }
     let outer = nr - 1;
-    let lines: Vec<[[f32; 3]; 2]> = (0..n_th)
-        .map(|k| [verts[outer * n_th + k], verts[outer * n_th + (k + 1) % n_th]])
-        .collect();
-    for (fname, unit, vals) in [
-        ("Peak Temperature", "K", val_t),
-        ("Martensite Fraction", "-", val_fm),
-        ("Hardness HRC", "HRC", val_hrc),
-    ] {
+    let lines: Vec<[[f32; 3]; 2]> =
+        (0..n_th).map(|k| [verts[outer * n_th + k], verts[outer * n_th + (k + 1) % n_th]]).collect();
+    for (fname, unit, vals) in
+        [("Peak Temperature", "K", val_t), ("Martensite Fraction", "-", val_fm), ("Hardness HRC", "HRC", val_hrc)]
+    {
         res.fields.push(FieldResult {
             comp: comp.clone(),
             name: fname.into(),
@@ -1684,10 +1664,11 @@ fn run_moving_source_standalone(
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let comp = p.comp.name.clone();
+    let hp = HeatSourceMovingParams::try_read(p)?;
     let src = heat_source_from_component(p, t_end_hint_s)?;
     let mat = WeldMaterial::structural_steel_s355();
-    let speed = p.num("speed")?.max(1e-5);
-    let a = p.num("a")?.max(1e-5);
+    let speed = hp.speed.max(1e-5);
+    let a = hp.a.max(1e-5);
     let t_end = src.waypoints.last().map(|w| w.t_s).unwrap_or(1.0).max(1e-3);
     let n_pts = 41usize;
     let mut times = Vec::with_capacity(n_pts);

@@ -19,11 +19,9 @@ pub use actuator::{
     simulate_actuator_duty_cycle,
 };
 pub use excavation::{
-    BladeTool, DigCycleSample, DigCycleSummary, McKyesAliResult, SoilProps, mckyes_ali_3d_force,
-    simulate_dig_cycle,
+    BladeTool, DigCycleSample, DigCycleSummary, McKyesAliResult, SoilProps, mckyes_ali_3d_force, simulate_dig_cycle,
 };
 pub use wind_wec::{
-    KaimalWindParams, WindSeries, WecContactSpec, WecSample, WecSummary,
-    iec_turbulence_length_scale_m, kaimal_psd_u, kaimal_psd_v, kaimal_psd_w,
-    simulate_wec_transient, synthesize_kaimal_wind,
+    KaimalWindParams, WecContactSpec, WecSample, WecSummary, WindSeries, iec_turbulence_length_scale_m, kaimal_psd_u,
+    kaimal_psd_v, kaimal_psd_w, simulate_wec_transient, synthesize_kaimal_wind,
 };

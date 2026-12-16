@@ -50,14 +50,10 @@ impl RealDirectLu {
     pub fn refactor_values(&mut self, a: &CsrMatrix<f64>) -> Result<(), String> {
         let same_pattern = match self {
             RealDirectLu::Faer { row_ptr, col_idx, .. } => {
-                a.nrows() == a.ncols()
-                    && a.row_ptr() == row_ptr.as_slice()
-                    && a.col_idx() == col_idx.as_slice()
+                a.nrows() == a.ncols() && a.row_ptr() == row_ptr.as_slice() && a.col_idx() == col_idx.as_slice()
             }
             RealDirectLu::Native { row_ptr, col_idx, .. } => {
-                a.nrows() == a.ncols()
-                    && a.row_ptr() == row_ptr.as_slice()
-                    && a.col_idx() == col_idx.as_slice()
+                a.nrows() == a.ncols() && a.row_ptr() == row_ptr.as_slice() && a.col_idx() == col_idx.as_slice()
             }
         };
         if same_pattern {
@@ -100,9 +96,7 @@ fn csr_to_faer_with_map(a: &CsrMatrix<f64>) -> (SparseColMat<usize, f64>, Vec<us
             let j = ci[k];
             let range = symbolic.col_range(j);
             let rows = &symbolic.row_idx()[range.clone()];
-            let pos = rows
-                .binary_search(&i)
-                .expect("CSR entry present in faer CSC conversion");
+            let pos = rows.binary_search(&i).expect("CSR entry present in faer CSC conversion");
             csr_to_csc[k] = range.start + pos;
         }
     }
@@ -225,19 +219,11 @@ impl Scalar for f64 {
     fn direct_lu(a: &CsrMatrix<f64>) -> Result<Self::DirectLu, String> {
         Self::direct_lu_with_backend(a, None)
     }
-    fn direct_lu_with_backend(
-        a: &CsrMatrix<f64>,
-        backend: Option<CpuMatrixBackend>,
-    ) -> Result<Self::DirectLu, String> {
+    fn direct_lu_with_backend(a: &CsrMatrix<f64>, backend: Option<CpuMatrixBackend>) -> Result<Self::DirectLu, String> {
         if accel::should_use_native_sparse_for(a.nrows(), backend)
             && let Ok((col_ptr, row_idx, csc_vals, csr_to_csc)) = csr_to_csc_with_map(a, false)
-            && let Ok(factor) = NativeSparseFactor::factor_from_csc_validated(
-                a.nrows(),
-                &col_ptr,
-                &row_idx,
-                &csc_vals,
-                SparseKind::Lu,
-            )
+            && let Ok(factor) =
+                NativeSparseFactor::factor_from_csc_validated(a.nrows(), &col_ptr, &row_idx, &csc_vals, SparseKind::Lu)
         {
             return Ok(RealDirectLu::Native {
                 factor,
@@ -456,7 +442,13 @@ impl<T: Scalar> CsrMatrix<T> {
     /// Builds a matrix from raw CSR arrays. Rows are sorted by column and duplicate entries summed, so the input
     /// only needs a valid `row_ptr` (length `nrows + 1`, non-decreasing, ending at `col_idx.len()`) and in-range
     /// column indices.
-    pub fn new(nrows: usize, ncols: usize, row_ptr: Vec<usize>, col_idx: Vec<usize>, vals: Vec<T>) -> Result<Self, String> {
+    pub fn new(
+        nrows: usize,
+        ncols: usize,
+        row_ptr: Vec<usize>,
+        col_idx: Vec<usize>,
+        vals: Vec<T>,
+    ) -> Result<Self, String> {
         if row_ptr.len() != nrows + 1 {
             return Err(format!("CSR: row_ptr has length {}, expected {}", row_ptr.len(), nrows + 1));
         }

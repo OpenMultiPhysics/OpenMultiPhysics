@@ -54,7 +54,8 @@ impl BoundaryGeom {
         if dim < 2 {
             return None;
         }
-        let mut bg = BoundaryGeom { pts: mesh.nodes.clone(), facets: vec![], normals: vec![], dim, ref_n: [0.0, 0.0, 1.0] };
+        let mut bg =
+            BoundaryGeom { pts: mesh.nodes.clone(), facets: vec![], normals: vec![], dim, ref_n: [0.0, 0.0, 1.0] };
         if dim == 2 {
             let nc = mesh.shape.n_corners();
             let mut s = [0.0; 3];
@@ -63,7 +64,11 @@ impl BoundaryGeom {
                     continue;
                 }
                 let p = |k: usize| mesh.nodes[e[k] as usize];
-                let a = if nc == 3 { cross(sub(p(1), p(0)), sub(p(2), p(0))) } else { cross(sub(p(2), p(0)), sub(p(3), p(1))) };
+                let a = if nc == 3 {
+                    cross(sub(p(1), p(0)), sub(p(2), p(0)))
+                } else {
+                    cross(sub(p(2), p(0)), sub(p(3), p(1)))
+                };
                 s = [s[0] + a[0], s[1] + a[1], s[2] + a[2]];
             }
             bg.ref_n = unit(s);
@@ -75,9 +80,16 @@ impl BoundaryGeom {
             }
         } else {
             for f in &mesh.bfaces {
-                let tris: Vec<[u32; 3]> = if f.nodes.len() >= 4 && mesh.facet_corners() == 4 { vec![[f.nodes[0], f.nodes[1], f.nodes[2]], [f.nodes[0], f.nodes[2], f.nodes[3]]] } else { vec![[f.nodes[0], f.nodes[1], f.nodes[2]]] };
+                let tris: Vec<[u32; 3]> = if f.nodes.len() >= 4 && mesh.facet_corners() == 4 {
+                    vec![[f.nodes[0], f.nodes[1], f.nodes[2]], [f.nodes[0], f.nodes[2], f.nodes[3]]]
+                } else {
+                    vec![[f.nodes[0], f.nodes[1], f.nodes[2]]]
+                };
                 for t in tris {
-                    let n = unit(cross(sub(bg.pts[t[1] as usize], bg.pts[t[0] as usize]), sub(bg.pts[t[2] as usize], bg.pts[t[0] as usize])));
+                    let n = unit(cross(
+                        sub(bg.pts[t[1] as usize], bg.pts[t[0] as usize]),
+                        sub(bg.pts[t[2] as usize], bg.pts[t[0] as usize]),
+                    ));
                     bg.facets.push(t.to_vec());
                     bg.normals.push(n);
                 }
@@ -91,7 +103,8 @@ impl BoundaryGeom {
     pub fn from_polyline(pts: &[V3], closed: bool) -> BoundaryGeom {
         let n = pts.len();
         let m = if closed { n } else { n.saturating_sub(1) };
-        let mut bg = BoundaryGeom { pts: pts.to_vec(), facets: vec![], normals: vec![], dim: 2, ref_n: [0.0, 0.0, 1.0] };
+        let mut bg =
+            BoundaryGeom { pts: pts.to_vec(), facets: vec![], normals: vec![], dim: 2, ref_n: [0.0, 0.0, 1.0] };
         for i in 0..m {
             let (a, b) = (i as u32, ((i + 1) % n) as u32);
             let t = sub(pts[b as usize], pts[a as usize]);
@@ -432,7 +445,17 @@ fn default_passes() -> u32 {
 
 impl Default for SizingSpec {
     fn default() -> Self {
-        SizingSpec { h_max: 0.0, h_min: 0.0, growth: default_growth(), curvature_angle_deg: 0.0, crease_deg: default_crease(), proximity_cells: 0.0, singular_corners: false, singular_h_tip: 0.0, max_passes: default_passes() }
+        SizingSpec {
+            h_max: 0.0,
+            h_min: 0.0,
+            growth: default_growth(),
+            curvature_angle_deg: 0.0,
+            crease_deg: default_crease(),
+            proximity_cells: 0.0,
+            singular_corners: false,
+            singular_h_tip: 0.0,
+            max_passes: default_passes(),
+        }
     }
 }
 

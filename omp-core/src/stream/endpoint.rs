@@ -31,7 +31,10 @@ pub fn register_scheme(prefixes: &[&str], connect: ConnectFn) {
 /// The connect function registered for the scheme of `spec`, if any.
 fn registered(spec: &str) -> Option<ConnectFn> {
     let g = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
-    g.iter().rev().find(|(prefixes, _)| prefixes.iter().any(|p| !p.is_empty() && spec.starts_with(p.as_str()))).map(|(_, f)| *f)
+    g.iter()
+        .rev()
+        .find(|(prefixes, _)| prefixes.iter().any(|p| !p.is_empty() && spec.starts_with(p.as_str())))
+        .map(|(_, f)| *f)
 }
 
 /// The prefixes added by [`register_scheme`], for messages.
@@ -87,7 +90,10 @@ pub fn open(spec: &str, topics: &Topics) -> Result<Box<dyn Transport>, StreamErr
             match k {
                 "client_id" => cfg.client_id = v.to_string(),
                 "qos" => cfg.qos = v.parse().map_err(|_| StreamError::Io(format!("qos '{v}' must be 0 or 1")))?,
-                "keep_alive" => cfg.keep_alive_s = v.parse().map_err(|_| StreamError::Io(format!("keep_alive '{v}' must be seconds")))?,
+                "keep_alive" => {
+                    cfg.keep_alive_s =
+                        v.parse().map_err(|_| StreamError::Io(format!("keep_alive '{v}' must be seconds")))?
+                }
                 other => return Err(StreamError::Io(format!("unknown MQTT option '{other}'"))),
             }
         }

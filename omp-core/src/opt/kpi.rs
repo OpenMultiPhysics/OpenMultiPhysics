@@ -252,11 +252,7 @@ impl Parser {
         if ch == '(' {
             self.i += 1;
             let v = self.sum()?;
-            return if self.eat(')') {
-                Ok(v)
-            } else {
-                Err("missing ')'".into())
-            };
+            return if self.eat(')') { Ok(v) } else { Err("missing ')'".into()) };
         }
         if ch == '"' {
             self.i += 1;
@@ -405,9 +401,7 @@ fn check_node(n: &MeasNode) -> Result<(), String> {
                     Ok(())
                 }
                 "min" | "max" if args.len() == 1 => check_str(&args[0], "channel"),
-                "final" | "initial" | "integral" | "peak_freq" | "peak_amp" => {
-                    check_str(&args[0], "channel")
-                }
+                "final" | "initial" | "integral" | "peak_freq" | "peak_amp" => check_str(&args[0], "channel"),
                 "mean" | "rms" => {
                     if args.len() != 1 && args.len() != 3 {
                         return Err(format!("{f}() takes 1 or 3 arguments, not {}", args.len()));
@@ -449,10 +443,7 @@ fn check_node(n: &MeasNode) -> Result<(), String> {
                     }
                     Ok(())
                 }
-                "cad_min_clearance"
-                | "cad_interference_volume"
-                | "cad_total_mass"
-                | "dfm_min_wall_thickness" => {
+                "cad_min_clearance" | "cad_interference_volume" | "cad_total_mass" | "dfm_min_wall_thickness" => {
                     if let Some(a0) = args.first() {
                         check_str(a0, "assembly or part")?;
                     }
@@ -834,15 +825,12 @@ fn resolve_named<T>(
         return Ok(exact[0]);
     }
     if exact.len() > 1 {
-        let opts: Vec<String> = exact.iter().map(|&i| format!("{}.{}", comp_fn(&items[i]), name_fn(&items[i]))).collect();
+        let opts: Vec<String> =
+            exact.iter().map(|&i| format!("{}.{}", comp_fn(&items[i]), name_fn(&items[i]))).collect();
         return Err(format!("{kind} '{q}' is ambiguous ({}); specify \"Comp.name\"", opts.join(", ")));
     }
-    let ci: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| name_fn(it).eq_ignore_ascii_case(q))
-        .map(|(i, _)| i)
-        .collect();
+    let ci: Vec<usize> =
+        items.iter().enumerate().filter(|(_, it)| name_fn(it).eq_ignore_ascii_case(q)).map(|(i, _)| i).collect();
     if ci.len() == 1 {
         return Ok(ci[0]);
     }
@@ -853,7 +841,10 @@ fn resolve_named<T>(
     Err(format!("{kind} '{q}' not found"))
 }
 
-pub(crate) fn resolve_channel<'a>(res: &'a CaseResult, query: &str) -> Result<(usize, &'a ChannelMeta, &'a [f64]), String> {
+pub(crate) fn resolve_channel<'a>(
+    res: &'a CaseResult,
+    query: &str,
+) -> Result<(usize, &'a ChannelMeta, &'a [f64]), String> {
     let idx = resolve_named(&res.channels, |c| &c.comp, |c| &c.name, query, "channel")?;
     let vals = res.data.get(idx).ok_or_else(|| format!("channel '{query}' has no data array"))?;
     Ok((idx, &res.channels[idx], vals.as_slice()))
@@ -1028,11 +1019,8 @@ fn bin_average_pwl(pts: &[(f64, f64)], m: usize, t0: f64, t1: f64, dt_u: f64) ->
         }
         if k + 1 < pts.len() && b > cur_t {
             let seg_dt = pts[k + 1].0 - pts[k].0;
-            let y_b = if seg_dt <= 0.0 {
-                pts[k].1
-            } else {
-                pts[k].1 + (pts[k + 1].1 - pts[k].1) * ((b - pts[k].0) / seg_dt)
-            };
+            let y_b =
+                if seg_dt <= 0.0 { pts[k].1 } else { pts[k].1 + (pts[k + 1].1 - pts[k].1) * ((b - pts[k].0) / seg_dt) };
             area += 0.5 * (cur_y + y_b) * (b - cur_t);
         }
         cursor = k;
@@ -1277,12 +1265,7 @@ impl Ev<'_> {
                 .metrics
                 .iter()
                 .find(|m| m.0 == comp && m.1 == name)
-                .or_else(|| {
-                    self.res
-                        .metrics
-                        .iter()
-                        .find(|m| m.0.trim() == comp && m.1.trim() == name)
-                })
+                .or_else(|| self.res.metrics.iter().find(|m| m.0.trim() == comp && m.1.trim() == name))
                 .or_else(|| {
                     self.res
                         .metrics
@@ -1337,12 +1320,7 @@ impl Ev<'_> {
                 if self.strict { DimInfo::Known(Dim::NONE) } else { DimInfo::Any },
                 if self.strict { Some(si_unit(Dim::NONE)) } else { None },
             )),
-            MeasNode::Const(v) => Ok(q_plain(
-                *v,
-                Some(*v),
-                DimInfo::Known(Dim::NONE),
-                Some(si_unit(Dim::NONE)),
-            )),
+            MeasNode::Const(v) => Ok(q_plain(*v, Some(*v), DimInfo::Known(Dim::NONE), Some(si_unit(Dim::NONE)))),
             MeasNode::Str(_) => Err("unexpected string literal outside reduction function".into()),
             MeasNode::Var(name) => {
                 let Some((_, v)) = self.params.iter().rev().find(|(k, _)| k == name) else {
@@ -1356,13 +1334,9 @@ impl Ev<'_> {
             }
             MeasNode::Neg(a) => {
                 let q = self.ev(a)?;
-                let unit = q.unit.map(|u| {
-                    if u.offset != 0.0 {
-                        UnitVal { dim: u.dim, factor: u.factor, offset: 0.0 }
-                    } else {
-                        u
-                    }
-                });
+                let unit = q
+                    .unit
+                    .map(|u| if u.offset != 0.0 { UnitVal { dim: u.dim, factor: u.factor, offset: 0.0 } } else { u });
                 let tv = self.tape_unary(q.tv, -1.0);
                 let tsi = self.tape_unary(q.tsi, -1.0);
                 Ok(Q { v: -q.v, si: q.si.map(|s| -s), d: q.d, unit, tv, tsi })
@@ -1372,7 +1346,8 @@ impl Ev<'_> {
                 if let DimInfo::Known(d) = q.d
                     && !d.is_none()
                 {
-                    self.problems.push(format!("[{text}] is written after a value that already has dimension {}", d.describe()));
+                    self.problems
+                        .push(format!("[{text}] is written after a value that already has dimension {}", d.describe()));
                 }
                 let v_si = q.v * u.factor + u.offset;
                 let tv = self.tape_unary(q.tv, u.factor);
@@ -1434,7 +1409,14 @@ impl Ev<'_> {
                                     && ua.offset == 0.0
                                     && ub.offset == 0.0
                                 {
-                                    (qa.v * qb.v, Some(UnitVal { dim: kd, factor: ua.factor * ub.factor, offset: 0.0 }), qa.tv, qa.v, qb.tv, qb.v)
+                                    (
+                                        qa.v * qb.v,
+                                        Some(UnitVal { dim: kd, factor: ua.factor * ub.factor, offset: 0.0 }),
+                                        qa.tv,
+                                        qa.v,
+                                        qb.tv,
+                                        qb.v,
+                                    )
                                 } else {
                                     (v_si, Some(si_unit(kd)), qa.tsi, sa, qb.tsi, sb)
                                 };
@@ -1461,7 +1443,14 @@ impl Ev<'_> {
                                     && ua.offset == 0.0
                                     && ub.offset == 0.0
                                 {
-                                    (qa.v / qb.v, Some(UnitVal { dim: kd, factor: ua.factor / ub.factor, offset: 0.0 }), qa.tv, qa.v, qb.tv, qb.v)
+                                    (
+                                        qa.v / qb.v,
+                                        Some(UnitVal { dim: kd, factor: ua.factor / ub.factor, offset: 0.0 }),
+                                        qa.tv,
+                                        qa.v,
+                                        qb.tv,
+                                        qb.v,
+                                    )
                                 } else {
                                     (v_si, Some(si_unit(kd)), qa.tsi, sa, qb.tsi, sb)
                                 };
@@ -1483,7 +1472,10 @@ impl Ev<'_> {
                             if qa.v > 0.0 {
                                 v * qa.v.ln()
                             } else {
-                                return Err("pow() with non-positive base and active exponent parameter is not differentiable".into());
+                                return Err(
+                                    "pow() with non-positive base and active exponent parameter is not differentiable"
+                                        .into(),
+                                );
                             }
                         } else {
                             0.0
@@ -1809,11 +1801,7 @@ impl Ev<'_> {
                 }
                 let ch = Self::str_arg(args, 0, "thd")?;
                 let f0 = self.freq_arg(&args[1], "thd")?;
-                let t_start = if args.len() == 3 {
-                    Some(self.time_arg(&args[2], "thd")?)
-                } else {
-                    None
-                };
+                let t_start = if args.len() == 3 { Some(self.time_arg(&args[2], "thd")?) } else { None };
                 let (_, _, vals) = resolve_channel(self.res, ch)?;
                 let pts = finite_pairs(&self.res.time, vals, ch)?;
                 let t_first = pts[0].0;
@@ -1833,7 +1821,8 @@ impl Ev<'_> {
                     return Err("thd(): time window has zero span".into());
                 }
                 let seg = clip_time_window(&pts, t_a, t_b);
-                let y_dc: f64 = seg.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum::<f64>() / actual_span;
+                let y_dc: f64 =
+                    seg.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum::<f64>() / actual_span;
                 let w0 = TAU * f0;
                 let (mut sq_sum, mut cos_sum, mut sin_sum) = (0.0, 0.0, 0.0);
                 for w in seg.windows(2) {
@@ -1900,14 +1889,7 @@ impl Ev<'_> {
                     let raw_id = self.tape_multi(raw_edges);
                     let si_id = self.tape_unary(raw_id, u.factor);
                     if self.strict || u.offset != 0.0 {
-                        Ok(Q {
-                            v: sum_si,
-                            si: Some(sum_si),
-                            d: dim,
-                            unit: Some(si_unit(dim_k)),
-                            tv: si_id,
-                            tsi: si_id,
-                        })
+                        Ok(Q { v: sum_si, si: Some(sum_si), d: dim, unit: Some(si_unit(dim_k)), tv: si_id, tsi: si_id })
                     } else {
                         Ok(Q {
                             v: sum_raw,
@@ -1920,14 +1902,7 @@ impl Ev<'_> {
                     }
                 } else {
                     let raw_id = self.tape_multi(raw_edges);
-                    Ok(Q {
-                        v: sum_raw,
-                        si: None,
-                        d: DimInfo::Any,
-                        unit: None,
-                        tv: raw_id,
-                        tsi: 0,
-                    })
+                    Ok(Q { v: sum_raw, si: None, d: DimInfo::Any, unit: None, tv: raw_id, tsi: 0 })
                 }
             }
             "at_time" => {
@@ -2001,15 +1976,8 @@ impl Ev<'_> {
                         y
                     }
                 };
-                let max_dev = pts
-                    .iter()
-                    .map(|&(_, y)| (to_cmp(y) - target).abs())
-                    .fold(0.0f64, f64::max);
-                let ref_scale = if target.abs() > 1e-9 {
-                    target.abs()
-                } else {
-                    max_dev.max(1e-9)
-                };
+                let max_dev = pts.iter().map(|&(_, y)| (to_cmp(y) - target).abs()).fold(0.0f64, f64::max);
+                let ref_scale = if target.abs() > 1e-9 { target.abs() } else { max_dev.max(1e-9) };
                 let band = band_q.v * ref_scale;
                 let last_out = pts.iter().rposition(|&(_, y)| (to_cmp(y) - target).abs() > band);
                 let settled = match last_out {
@@ -2023,11 +1991,8 @@ impl Ev<'_> {
                     Some(k) => {
                         let e_k = to_cmp(pts[k].1) - target;
                         let e_next = to_cmp(pts[k + 1].1) - target;
-                        let alpha = if e_k > band {
-                            (e_k - band) / (e_k - e_next)
-                        } else {
-                            (-band - e_k) / (e_next - e_k)
-                        };
+                        let alpha =
+                            if e_k > band { (e_k - band) / (e_k - e_next) } else { (-band - e_k) / (e_next - e_k) };
                         let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
                         pts[k].0 + alpha * (pts[k + 1].0 - pts[k].0)
                     }
@@ -2091,7 +2056,11 @@ impl Ev<'_> {
                 }
                 let (_, _, vals) = resolve_channel(self.res, ch)?;
                 let fv = finite_values(vals, ch)?;
-                let t: Vec<f64> = if self.res.time.len() == fv.len() { self.res.time.clone() } else { (0..fv.len()).map(|i| i as f64).collect() };
+                let t: Vec<f64> = if self.res.time.len() == fv.len() {
+                    self.res.time.clone()
+                } else {
+                    (0..fv.len()).map(|i| i as f64).collect()
+                };
                 let hook = crate::usercode::KpiHook::new(spec, &params).map_err(|e| e.to_string())?;
                 let v = hook.eval(&t, &fv).map_err(|e| e.to_string())?;
                 Ok(from_unit(v, "", self.strict))
@@ -2121,7 +2090,9 @@ impl Ev<'_> {
                         (pf, pa, u, None)
                     } else {
                         let amp_name = format!("{} amplitude", meta.name);
-                        if let Some((spec_idx, spec)) = self.res.spectra.iter().enumerate().find(|(_, s)| s.comp == meta.comp && s.name == amp_name) {
+                        if let Some((spec_idx, spec)) =
+                            self.res.spectra.iter().enumerate().find(|(_, s)| s.comp == meta.comp && s.name == amp_name)
+                        {
                             let pts = finite_pairs(&spec.freq, &spec.data, ch)?;
                             let (best_fi, &(pf, pa)) = pts
                                 .iter()
@@ -2169,9 +2140,15 @@ impl Ev<'_> {
                 let fv = finite_values(&spec.data, ch)?;
                 let unit = spec.unit.clone();
                 let (best_fi, v) = if f == "spectrum_max" {
-                    fv.iter().copied().enumerate().fold((0usize, f64::NEG_INFINITY), |acc, (i, y)| if y > acc.1 { (i, y) } else { acc })
+                    fv.iter()
+                        .copied()
+                        .enumerate()
+                        .fold((0usize, f64::NEG_INFINITY), |acc, (i, y)| if y > acc.1 { (i, y) } else { acc })
                 } else {
-                    fv.iter().copied().enumerate().fold((0usize, f64::INFINITY), |acc, (i, y)| if y < acc.1 { (i, y) } else { acc })
+                    fv.iter()
+                        .copied()
+                        .enumerate()
+                        .fold((0usize, f64::INFINITY), |acc, (i, y)| if y < acc.1 { (i, y) } else { acc })
                 };
                 Ok(self.leaf_from_unit(v, &unit, KpiLeaf::SpectrumSample { spec_idx, freq_idx: best_fi }))
             }
@@ -2181,7 +2158,10 @@ impl Ev<'_> {
                 self.check_no_deriv(fq, "spectrum_at() frequency")?;
                 let freq = match (fq.d, fq.si) {
                     (DimInfo::Known(d), _) if d != FREQ_DIM && !d.is_none() => {
-                        self.problems.push(format!("spectrum_at() frequency argument must be a frequency, got {}", d.describe()));
+                        self.problems.push(format!(
+                            "spectrum_at() frequency argument must be a frequency, got {}",
+                            d.describe()
+                        ));
                         fq.v
                     }
                     (DimInfo::Known(d), Some(si)) if d == FREQ_DIM => si,
@@ -2194,7 +2174,9 @@ impl Ev<'_> {
                 let x_hi = pts[pts.len() - 1].0;
                 let tol = 1e-9 * (x_hi - x_lo).abs().max(x_hi.abs()).max(1.0);
                 if !freq.is_finite() || freq < x_lo - tol || freq > x_hi + tol {
-                    return Err(format!("spectrum_at(): frequency {freq} is outside spectrum '{ch}' range [{x_lo}, {x_hi}]"));
+                    return Err(format!(
+                        "spectrum_at(): frequency {freq} is outside spectrum '{ch}' range [{x_lo}, {x_hi}]"
+                    ));
                 }
                 let (v, i0, w0, i1, w1) = interp_xy_weights(&pts, freq);
                 let mut weighted = vec![];
@@ -2209,60 +2191,30 @@ impl Ev<'_> {
                 Ok(self.weighted_from_unit(v, &unit, weighted))
             }
             "cad_min_clearance" => {
-                let target = if args.len() == 1 {
-                    Some(Self::str_arg(args, 0, "cad_min_clearance")?)
-                } else {
-                    None
-                };
+                let target = if args.len() == 1 { Some(Self::str_arg(args, 0, "cad_min_clearance")?) } else { None };
                 let v = cad_min_clearance(self.res, target)?;
                 let comp = target.unwrap_or("CAD").to_string();
-                Ok(self.leaf_from_unit(
-                    v,
-                    "m",
-                    KpiLeaf::Metric { comp, name: "min_clearance".into() },
-                ))
+                Ok(self.leaf_from_unit(v, "m", KpiLeaf::Metric { comp, name: "min_clearance".into() }))
             }
             "cad_interference_volume" => {
-                let target = if args.len() == 1 {
-                    Some(Self::str_arg(args, 0, "cad_interference_volume")?)
-                } else {
-                    None
-                };
+                let target =
+                    if args.len() == 1 { Some(Self::str_arg(args, 0, "cad_interference_volume")?) } else { None };
                 let v = cad_interference_volume(self.res, target)?;
                 let comp = target.unwrap_or("CAD").to_string();
-                Ok(self.leaf_from_unit(
-                    v,
-                    "m^3",
-                    KpiLeaf::Metric { comp, name: "interference_volume".into() },
-                ))
+                Ok(self.leaf_from_unit(v, "m^3", KpiLeaf::Metric { comp, name: "interference_volume".into() }))
             }
             "cad_total_mass" => {
-                let target = if args.len() == 1 {
-                    Some(Self::str_arg(args, 0, "cad_total_mass")?)
-                } else {
-                    None
-                };
+                let target = if args.len() == 1 { Some(Self::str_arg(args, 0, "cad_total_mass")?) } else { None };
                 let v = cad_total_mass(self.res, target)?;
                 let comp = target.unwrap_or("CAD").to_string();
-                Ok(self.leaf_from_unit(
-                    v,
-                    "kg",
-                    KpiLeaf::Metric { comp, name: "total_mass".into() },
-                ))
+                Ok(self.leaf_from_unit(v, "kg", KpiLeaf::Metric { comp, name: "total_mass".into() }))
             }
             "dfm_min_wall_thickness" => {
-                let target = if args.len() == 1 {
-                    Some(Self::str_arg(args, 0, "dfm_min_wall_thickness")?)
-                } else {
-                    None
-                };
+                let target =
+                    if args.len() == 1 { Some(Self::str_arg(args, 0, "dfm_min_wall_thickness")?) } else { None };
                 let v = dfm_min_wall_thickness(self.res, target)?;
                 let comp = target.unwrap_or("CAD").to_string();
-                Ok(self.leaf_from_unit(
-                    v,
-                    "m",
-                    KpiLeaf::Metric { comp, name: "dfm_min_wall_thickness".into() },
-                ))
+                Ok(self.leaf_from_unit(v, "m", KpiLeaf::Metric { comp, name: "dfm_min_wall_thickness".into() }))
             }
             "workcell_joint_margin" => {
                 if args.len() == 3 {
@@ -2276,20 +2228,13 @@ impl Ev<'_> {
                     let v = workcell_joint_margin(self.res, Some(ch), Some((lo_q.v, hi_q.v)))?;
                     Ok(from_unit(v, &unit, self.strict))
                 } else {
-                    let target = if args.len() == 1 {
-                        Some(Self::str_arg(args, 0, "workcell_joint_margin")?)
-                    } else {
-                        None
-                    };
+                    let target =
+                        if args.len() == 1 { Some(Self::str_arg(args, 0, "workcell_joint_margin")?) } else { None };
                     let v = workcell_joint_margin(self.res, target, None)?;
-                    let unit = lookup_metric_unit(self.res, target, "workcell_joint_margin")
-                        .unwrap_or_else(|| "rad".into());
+                    let unit =
+                        lookup_metric_unit(self.res, target, "workcell_joint_margin").unwrap_or_else(|| "rad".into());
                     let comp = target.unwrap_or("Workcell").to_string();
-                    Ok(self.leaf_from_unit(
-                        v,
-                        &unit,
-                        KpiLeaf::Metric { comp, name: "workcell_joint_margin".into() },
-                    ))
+                    Ok(self.leaf_from_unit(v, &unit, KpiLeaf::Metric { comp, name: "workcell_joint_margin".into() }))
                 }
             }
             _ => {
@@ -2335,7 +2280,8 @@ impl Ev<'_> {
                         out_unit = Some(si_unit(Dim::NONE));
                         DimInfo::Known(Dim::NONE)
                     }
-                    "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "ln" | "log10" => {
+                    "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "ln"
+                    | "log10" => {
                         self.dimless(f, qs[0]);
                         out_unit = Some(si_unit(Dim::NONE));
                         DimInfo::Known(Dim::NONE)
@@ -2440,94 +2386,106 @@ impl Ev<'_> {
                         }
                         _ => {}
                     }
-                    let scalar_part = |name: &str, vals: &[f64], taps: &[usize], tape: &mut KpiTape| -> Result<usize, String> {
-                        let any_active = taps.iter().any(|&id| KpiTape::has_deriv(id));
-                        if !any_active {
-                            return Ok(0);
-                        }
-                        match name {
-                            "sqrt" => {
-                                if vals[0] <= 0.0 {
-                                    return Err("sqrt() at <= 0 is not differentiable".into());
+                    let scalar_part =
+                        |name: &str, vals: &[f64], taps: &[usize], tape: &mut KpiTape| -> Result<usize, String> {
+                            let any_active = taps.iter().any(|&id| KpiTape::has_deriv(id));
+                            if !any_active {
+                                return Ok(0);
+                            }
+                            match name {
+                                "sqrt" => {
+                                    if vals[0] <= 0.0 {
+                                        return Err("sqrt() at <= 0 is not differentiable".into());
+                                    }
+                                    Ok(tape.unary(taps[0], 0.5 / vals[0].sqrt()))
                                 }
-                                Ok(tape.unary(taps[0], 0.5 / vals[0].sqrt()))
-                            }
-                            "abs" => Ok(tape.unary(taps[0], if vals[0] > 0.0 { 1.0 } else if vals[0] < 0.0 { -1.0 } else { 0.0 })),
-                            "sin" => Ok(tape.unary(taps[0], vals[0].cos())),
-                            "cos" => Ok(tape.unary(taps[0], -vals[0].sin())),
-                            "tan" => {
-                                let c = vals[0].cos();
-                                Ok(tape.unary(taps[0], 1.0 / (c * c)))
-                            }
-                            "asin" => Ok(tape.unary(taps[0], 1.0 / (1.0 - vals[0] * vals[0]).sqrt())),
-                            "acos" => Ok(tape.unary(taps[0], -1.0 / (1.0 - vals[0] * vals[0]).sqrt())),
-                            "atan" => Ok(tape.unary(taps[0], 1.0 / (1.0 + vals[0] * vals[0]))),
-                            "sinh" => Ok(tape.unary(taps[0], vals[0].cosh())),
-                            "cosh" => Ok(tape.unary(taps[0], vals[0].sinh())),
-                            "tanh" => {
-                                let c = vals[0].cosh();
-                                Ok(tape.unary(taps[0], 1.0 / (c * c)))
-                            }
-                            "exp" => Ok(tape.unary(taps[0], vals[0].exp())),
-                            "ln" => Ok(tape.unary(taps[0], 1.0 / vals[0])),
-                            "log10" => Ok(tape.unary(taps[0], 1.0 / (vals[0] * std::f64::consts::LN_10))),
-                            "atan2" => {
-                                let r2 = vals[0] * vals[0] + vals[1] * vals[1];
-                                Ok(tape.binary(taps[0], vals[1] / r2, taps[1], -vals[0] / r2))
-                            }
-                            "hypot" => {
-                                let h = vals[0].hypot(vals[1]);
-                                if h <= 0.0 {
-                                    Ok(0)
-                                } else {
-                                    Ok(tape.binary(taps[0], vals[0] / h, taps[1], vals[1] / h))
+                                "abs" => Ok(tape.unary(
+                                    taps[0],
+                                    if vals[0] > 0.0 {
+                                        1.0
+                                    } else if vals[0] < 0.0 {
+                                        -1.0
+                                    } else {
+                                        0.0
+                                    },
+                                )),
+                                "sin" => Ok(tape.unary(taps[0], vals[0].cos())),
+                                "cos" => Ok(tape.unary(taps[0], -vals[0].sin())),
+                                "tan" => {
+                                    let c = vals[0].cos();
+                                    Ok(tape.unary(taps[0], 1.0 / (c * c)))
                                 }
+                                "asin" => Ok(tape.unary(taps[0], 1.0 / (1.0 - vals[0] * vals[0]).sqrt())),
+                                "acos" => Ok(tape.unary(taps[0], -1.0 / (1.0 - vals[0] * vals[0]).sqrt())),
+                                "atan" => Ok(tape.unary(taps[0], 1.0 / (1.0 + vals[0] * vals[0]))),
+                                "sinh" => Ok(tape.unary(taps[0], vals[0].cosh())),
+                                "cosh" => Ok(tape.unary(taps[0], vals[0].sinh())),
+                                "tanh" => {
+                                    let c = vals[0].cosh();
+                                    Ok(tape.unary(taps[0], 1.0 / (c * c)))
+                                }
+                                "exp" => Ok(tape.unary(taps[0], vals[0].exp())),
+                                "ln" => Ok(tape.unary(taps[0], 1.0 / vals[0])),
+                                "log10" => Ok(tape.unary(taps[0], 1.0 / (vals[0] * std::f64::consts::LN_10))),
+                                "atan2" => {
+                                    let r2 = vals[0] * vals[0] + vals[1] * vals[1];
+                                    Ok(tape.binary(taps[0], vals[1] / r2, taps[1], -vals[0] / r2))
+                                }
+                                "hypot" => {
+                                    let h = vals[0].hypot(vals[1]);
+                                    if h <= 0.0 {
+                                        Ok(0)
+                                    } else {
+                                        Ok(tape.binary(taps[0], vals[0] / h, taps[1], vals[1] / h))
+                                    }
+                                }
+                                "pow" => {
+                                    let val = vals[0].powf(vals[1]);
+                                    let da = if vals[1] == 0.0 { 0.0 } else { vals[1] * vals[0].powf(vals[1] - 1.0) };
+                                    let db = if KpiTape::has_deriv(taps[1]) {
+                                        if vals[0] > 0.0 {
+                                            val * vals[0].ln()
+                                        } else {
+                                            return Err(
+                                                "pow() base <= 0 wrt active exponent is not differentiable".into()
+                                            );
+                                        }
+                                    } else {
+                                        0.0
+                                    };
+                                    Ok(tape.binary(taps[0], da, taps[1], db))
+                                }
+                                "min" => {
+                                    let idx = vals
+                                        .iter()
+                                        .enumerate()
+                                        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(0);
+                                    Ok(taps[idx])
+                                }
+                                "max" => {
+                                    let idx = vals
+                                        .iter()
+                                        .enumerate()
+                                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(0);
+                                    Ok(taps[idx])
+                                }
+                                "if" => {
+                                    let idx = if vals[0] != 0.0 { 1 } else { 2 };
+                                    Ok(taps[idx])
+                                }
+                                _ => Ok(0),
                             }
-                            "pow" => {
-                                let val = vals[0].powf(vals[1]);
-                                let da = if vals[1] == 0.0 { 0.0 } else { vals[1] * vals[0].powf(vals[1] - 1.0) };
-                                let db = if KpiTape::has_deriv(taps[1]) {
-                                    if vals[0] > 0.0 { val * vals[0].ln() } else { return Err("pow() base <= 0 wrt active exponent is not differentiable".into()); }
-                                } else {
-                                    0.0
-                                };
-                                Ok(tape.binary(taps[0], da, taps[1], db))
-                            }
-                            "min" => {
-                                let idx = vals
-                                    .iter()
-                                    .enumerate()
-                                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                                    .map(|(i, _)| i)
-                                    .unwrap_or(0);
-                                Ok(taps[idx])
-                            }
-                            "max" => {
-                                let idx = vals
-                                    .iter()
-                                    .enumerate()
-                                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                                    .map(|(i, _)| i)
-                                    .unwrap_or(0);
-                                Ok(taps[idx])
-                            }
-                            "if" => {
-                                let idx = if vals[0] != 0.0 { 1 } else { 2 };
-                                Ok(taps[idx])
-                            }
-                            _ => Ok(0),
-                        }
-                    };
+                        };
                     if use_si_for_v {
                         for i in 0..qs.len() {
                             v_taps[i] = if qs[i].si.is_some() { qs[i].tsi } else { qs[i].tv };
                         }
                     }
-                    let tv = if let Some(t) = self.tape.as_mut() {
-                        scalar_part(f, &vs, &v_taps, t)?
-                    } else {
-                        0
-                    };
+                    let tv = if let Some(t) = self.tape.as_mut() { scalar_part(f, &vs, &v_taps, t)? } else { 0 };
                     let tsi = if qs.iter().all(|q| q.si.is_some()) {
                         let sis: Vec<f64> = qs.iter().map(|q| q.si.unwrap()).collect();
                         let si_taps: Vec<usize> = qs.iter().map(|q| q.tsi).collect();
@@ -2577,22 +2535,12 @@ fn eval_measurement_core(
     let node = parse_measurement(text)?;
     check_node(&node)?;
     let strict = has_units(&node);
-    let mut ev = Ev {
-        res,
-        params,
-        strict,
-        problems: vec![],
-        tape: with_grads.then(KpiTape::default),
-    };
+    let mut ev = Ev { res, params, strict, problems: vec![], tape: with_grads.then(KpiTape::default) };
     let q = ev.ev(&node)?;
     if !ev.problems.is_empty() {
         return Err(ev.problems.join("; "));
     }
-    let target = if target_unit.trim().is_empty() {
-        None
-    } else {
-        units::parse_unit(target_unit).ok()
-    };
+    let target = if target_unit.trim().is_empty() { None } else { units::parse_unit(target_unit).ok() };
     let mut value = q.v;
     let mut root_id = q.tv;
     let mut root_scale = 1.0;
@@ -2622,18 +2570,11 @@ fn eval_measurement_core(
     if !value.is_finite() {
         return Err("measurement expression evaluated to a non-finite number".into());
     }
-    let leaf_grads = ev
-        .tape
-        .map(|tape| tape.backprop(root_id, root_scale))
-        .unwrap_or_default();
+    let leaf_grads = ev.tape.map(|tape| tape.backprop(root_id, root_scale)).unwrap_or_default();
     Ok(EvaluatedMeasurement { value, leaf_grads })
 }
 
-pub fn eval_objective_raw(
-    obj: &Objective,
-    res: &CaseResult,
-    params: &[(String, f64)],
-) -> Result<f64, String> {
+pub fn eval_objective_raw(obj: &Objective, res: &CaseResult, params: &[(String, f64)]) -> Result<f64, String> {
     eval_measurement(&obj.expr, res, params, &obj.unit)
 }
 
@@ -2645,11 +2586,7 @@ pub fn objective_to_min(goal: OptGoal, raw: f64) -> f64 {
     }
 }
 
-pub fn eval_constraint_margin(
-    con: &Constraint,
-    res: &CaseResult,
-    params: &[(String, f64)],
-) -> Result<f64, String> {
+pub fn eval_constraint_margin(con: &Constraint, res: &CaseResult, params: &[(String, f64)]) -> Result<f64, String> {
     let val = eval_measurement(&con.expr, res, params, "")?;
     let g = match con.op {
         CmpOp::Le => (val - con.limit) - con.tol,
@@ -2686,11 +2623,7 @@ fn lookup_cad_metric(
                 && m.1.trim().eq_ignore_ascii_case(metric_name)
                 && m.2.is_finite()
         })
-        .or_else(|| {
-            res.metrics
-                .iter()
-                .find(|m| m.1.trim().eq_ignore_ascii_case(metric_name) && m.2.is_finite())
-        })
+        .or_else(|| res.metrics.iter().find(|m| m.1.trim().eq_ignore_ascii_case(metric_name) && m.2.is_finite()))
         .map(|m| (m.2, m.3.clone()))
 }
 
@@ -2700,32 +2633,26 @@ fn lookup_metric_unit(res: &CaseResult, scope: Option<&str>, metric_name: &str) 
 
 /// Minimum surface-to-surface clearance across assembly instances (`m`; `0.0` when clashing).
 pub fn cad_min_clearance(res: &CaseResult, assembly: Option<&str>) -> Result<f64, String> {
-    lookup_cad_metric(res, assembly, "CAD", "min_clearance")
-        .map(|(v, _)| v)
-        .ok_or_else(|| match assembly {
-            Some(a) => format!("cad_min_clearance: no clearance metric recorded for '{a}'"),
-            None => "cad_min_clearance: no CAD clearance metric recorded in CaseResult".into(),
-        })
+    lookup_cad_metric(res, assembly, "CAD", "min_clearance").map(|(v, _)| v).ok_or_else(|| match assembly {
+        Some(a) => format!("cad_min_clearance: no clearance metric recorded for '{a}'"),
+        None => "cad_min_clearance: no CAD clearance metric recorded in CaseResult".into(),
+    })
 }
 
 /// Total estimated volumetric interference across assembly instances (`m^3`; `0.0` when clash-free).
 pub fn cad_interference_volume(res: &CaseResult, assembly: Option<&str>) -> Result<f64, String> {
-    lookup_cad_metric(res, assembly, "CAD", "interference_volume")
-        .map(|(v, _)| v)
-        .ok_or_else(|| match assembly {
-            Some(a) => format!("cad_interference_volume: no interference metric recorded for '{a}'"),
-            None => "cad_interference_volume: no CAD interference metric recorded in CaseResult".into(),
-        })
+    lookup_cad_metric(res, assembly, "CAD", "interference_volume").map(|(v, _)| v).ok_or_else(|| match assembly {
+        Some(a) => format!("cad_interference_volume: no interference metric recorded for '{a}'"),
+        None => "cad_interference_volume: no CAD interference metric recorded in CaseResult".into(),
+    })
 }
 
 /// Total CAD assembly mass across all active instances (`kg`).
 pub fn cad_total_mass(res: &CaseResult, assembly: Option<&str>) -> Result<f64, String> {
-    lookup_cad_metric(res, assembly, "CAD", "total_mass")
-        .map(|(v, _)| v)
-        .ok_or_else(|| match assembly {
-            Some(a) => format!("cad_total_mass: no total mass metric recorded for '{a}'"),
-            None => "cad_total_mass: no CAD total mass metric recorded in CaseResult".into(),
-        })
+    lookup_cad_metric(res, assembly, "CAD", "total_mass").map(|(v, _)| v).ok_or_else(|| match assembly {
+        Some(a) => format!("cad_total_mass: no total mass metric recorded for '{a}'"),
+        None => "cad_total_mass: no CAD total mass metric recorded in CaseResult".into(),
+    })
 }
 
 /// Minimum signed safety margin to joint travel limits:
@@ -2738,34 +2665,26 @@ pub fn workcell_joint_margin(
 ) -> Result<f64, String> {
     if let (Some(ch), Some((lo, hi))) = (channel, limits) {
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return Err(format!(
-                "workcell_joint_margin: invalid joint limits [{lo}, {hi}] (require lo < hi)"
-            ));
+            return Err(format!("workcell_joint_margin: invalid joint limits [{lo}, {hi}] (require lo < hi)"));
         }
         let (_, _, vals) = resolve_channel(res, ch)?;
         let fv = finite_values(vals, ch)?;
-        let margin = fv
-            .iter()
-            .fold(f64::INFINITY, |m, &q| m.min(q - lo).min(hi - q));
+        let margin = fv.iter().fold(f64::INFINITY, |m, &q| m.min(q - lo).min(hi - q));
         return Ok(margin);
     }
-    lookup_cad_metric(res, channel, "Workcell", "workcell_joint_margin")
-        .map(|(v, _)| v)
-        .ok_or_else(|| match channel {
-            Some(c) => format!("workcell_joint_margin: no joint margin metric recorded for '{c}'"),
-            None => "workcell_joint_margin: no workcell joint margin metric recorded in CaseResult".into(),
-        })
+    lookup_cad_metric(res, channel, "Workcell", "workcell_joint_margin").map(|(v, _)| v).ok_or_else(|| match channel {
+        Some(c) => format!("workcell_joint_margin: no joint margin metric recorded for '{c}'"),
+        None => "workcell_joint_margin: no workcell joint margin metric recorded in CaseResult".into(),
+    })
 }
 
 /// Minimum wall thickness (`m`) measured via opposing-normal inward ray casting on evaluated
 /// CAD solids / geometry assets.
 pub fn dfm_min_wall_thickness(res: &CaseResult, part: Option<&str>) -> Result<f64, String> {
-    lookup_cad_metric(res, part, "CAD", "dfm_min_wall_thickness")
-        .map(|(v, _)| v)
-        .ok_or_else(|| match part {
-            Some(p) => format!("dfm_min_wall_thickness: no wall-thickness metric recorded for '{p}'"),
-            None => "dfm_min_wall_thickness: no DFM wall-thickness metric recorded in CaseResult".into(),
-        })
+    lookup_cad_metric(res, part, "CAD", "dfm_min_wall_thickness").map(|(v, _)| v).ok_or_else(|| match part {
+        Some(p) => format!("dfm_min_wall_thickness: no wall-thickness metric recorded for '{p}'"),
+        None => "dfm_min_wall_thickness: no DFM wall-thickness metric recorded in CaseResult".into(),
+    })
 }
 
 /// Computes minimum opposing-normal wall thickness (`m`) of a closed triangle mesh using
@@ -2777,23 +2696,15 @@ pub fn estimate_mesh_min_wall_thickness(verts: &[[f64; 3]], tris: &[[u32; 3]]) -
     }
     let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross3 = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
+    let cross3 =
+        |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     let len3 = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
 
-    let mut tri_geom: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3])> =
-        Vec::with_capacity(tris.len());
+    let mut tri_geom: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3])> = Vec::with_capacity(tris.len());
     for &[i0, i1, i2] in tris {
-        let (Some(&p0), Some(&p1), Some(&p2)) = (
-            verts.get(i0 as usize),
-            verts.get(i1 as usize),
-            verts.get(i2 as usize),
-        ) else {
+        let (Some(&p0), Some(&p1), Some(&p2)) =
+            (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize))
+        else {
             continue;
         };
         let cr = cross3(sub3(p1, p0), sub3(p2, p0));
@@ -2802,11 +2713,7 @@ pub fn estimate_mesh_min_wall_thickness(verts: &[[f64; 3]], tris: &[[u32; 3]]) -
             continue;
         }
         let n = [cr[0] / cl, cr[1] / cl, cr[2] / cl];
-        let c = [
-            (p0[0] + p1[0] + p2[0]) / 3.0,
-            (p0[1] + p1[1] + p2[1]) / 3.0,
-            (p0[2] + p1[2] + p2[2]) / 3.0,
-        ];
+        let c = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
         tri_geom.push((p0, p1, p2, c, n));
     }
     if tri_geom.len() < 4 {
@@ -2893,12 +2800,7 @@ pub fn compute_project_cad_kpi_metrics(
                     out.push((asm.name.clone(), "min_clearance".into(), asm_clear, "m".into()));
                 }
                 global_inter_vol += asm_ivol;
-                out.push((
-                    asm.name.clone(),
-                    "interference_volume".into(),
-                    asm_ivol,
-                    "m^3".into(),
-                ));
+                out.push((asm.name.clone(), "interference_volume".into(), asm_ivol, "m^3".into()));
 
                 let mut asm_wall = f64::INFINITY;
                 for (pid, solid) in &ev.solids {
@@ -2909,12 +2811,7 @@ pub fn compute_project_cad_kpi_metrics(
                     }
                 }
                 if asm_wall.is_finite() {
-                    out.push((
-                        asm.name.clone(),
-                        "dfm_min_wall_thickness".into(),
-                        asm_wall,
-                        "m".into(),
-                    ));
+                    out.push((asm.name.clone(), "dfm_min_wall_thickness".into(), asm_wall, "m".into()));
                 }
             }
         }
@@ -2926,12 +2823,7 @@ pub fn compute_project_cad_kpi_metrics(
                 && let Some(wt) = estimate_mesh_min_wall_thickness(&pm.verts, &pm.tris)
             {
                 global_min_wall = global_min_wall.min(wt);
-                out.push((
-                    g.name.clone(),
-                    "dfm_min_wall_thickness".into(),
-                    wt,
-                    "m".into(),
-                ));
+                out.push((g.name.clone(), "dfm_min_wall_thickness".into(), wt, "m".into()));
             }
         }
     }
@@ -2959,23 +2851,13 @@ pub fn compute_project_cad_kpi_metrics(
         out.push(("CAD".into(), "min_clearance".into(), global_min_clearance, "m".into()));
     }
     if !project.assemblies.is_empty() {
-        out.push((
-            "CAD".into(),
-            "interference_volume".into(),
-            global_inter_vol,
-            "m^3".into(),
-        ));
+        out.push(("CAD".into(), "interference_volume".into(), global_inter_vol, "m^3".into()));
     }
     if has_asm_mass {
         out.push(("CAD".into(), "total_mass".into(), global_mass, "kg".into()));
     }
     if global_min_wall.is_finite() {
-        out.push((
-            "CAD".into(),
-            "dfm_min_wall_thickness".into(),
-            global_min_wall,
-            "m".into(),
-        ));
+        out.push(("CAD".into(), "dfm_min_wall_thickness".into(), global_min_wall, "m".into()));
     }
 
     // Workcell joint travel margins for any joint with active travel limits.
@@ -2997,26 +2879,16 @@ pub fn compute_project_cad_kpi_metrics(
         }
         let ch_idx = res.channels.iter().position(|ch| {
             ch.comp == c.name
-                && matches!(
-                    ch.name.to_ascii_lowercase().as_str(),
-                    "angle" | "position" | "displacement" | "stroke"
-                )
+                && matches!(ch.name.to_ascii_lowercase().as_str(), "angle" | "position" | "displacement" | "stroke")
         });
         if let Some(idx) = ch_idx
             && let Some(vals) = res.data.get(idx)
             && !vals.is_empty()
             && vals.iter().all(|v| v.is_finite())
         {
-            let margin = vals
-                .iter()
-                .fold(f64::INFINITY, |m, &x| m.min(x - lo).min(hi - x));
+            let margin = vals.iter().fold(f64::INFINITY, |m, &x| m.min(x - lo).min(hi - x));
             let unit = res.channels[idx].unit.clone();
-            out.push((
-                c.name.clone(),
-                "workcell_joint_margin".into(),
-                margin,
-                unit.clone(),
-            ));
+            out.push((c.name.clone(), "workcell_joint_margin".into(), margin, unit.clone()));
             if margin < min_joint_margin {
                 min_joint_margin = margin;
                 min_joint_unit = unit;
@@ -3024,12 +2896,7 @@ pub fn compute_project_cad_kpi_metrics(
         }
     }
     if min_joint_margin.is_finite() {
-        out.push((
-            "Workcell".into(),
-            "workcell_joint_margin".into(),
-            min_joint_margin,
-            min_joint_unit,
-        ));
+        out.push(("Workcell".into(), "workcell_joint_margin".into(), min_joint_margin, min_joint_unit));
     }
 
     out

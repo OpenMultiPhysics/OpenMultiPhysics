@@ -67,7 +67,14 @@ fn default_fraction() -> f64 {
 
 impl Default for InflationSpec {
     fn default() -> Self {
-        InflationSpec { first_height: 0.0, total_thickness: 0.0, growth: default_growth(), layers: default_layers(), collision_fraction: default_fraction(), wall: vec![] }
+        InflationSpec {
+            first_height: 0.0,
+            total_thickness: 0.0,
+            growth: default_growth(),
+            layers: default_layers(),
+            collision_fraction: default_fraction(),
+            wall: vec![],
+        }
     }
 }
 
@@ -85,7 +92,11 @@ impl InflationSpec {
         let h1 = if self.first_height > 0.0 {
             self.first_height
         } else if self.total_thickness > 0.0 {
-            if g > 1.0 + 1e-12 { self.total_thickness * (g - 1.0) / (g.powi(n as i32) - 1.0) } else { self.total_thickness / n as f64 }
+            if g > 1.0 + 1e-12 {
+                self.total_thickness * (g - 1.0) / (g.powi(n as i32) - 1.0)
+            } else {
+                self.total_thickness / n as f64
+            }
         } else {
             return Err("inflation needs a first-layer height or a total thickness".into());
         };
@@ -126,7 +137,15 @@ impl InflationReport {
     pub fn summary(&self) -> String {
         format!(
             "inflation: {} layer(s) on {} wall facet(s), first height {:.4e} m, growth {:.3}, thickness {:.4e}..{:.4e} m, {} node(s) limited by proximity, {} cell(s) added, min scaled Jacobian {:.3}",
-            self.layers, self.wall_facets, self.first_height * self.shrink, self.growth, self.min_thickness, self.total_thickness, self.n_limited, self.cells_added, self.min_scaled_jacobian
+            self.layers,
+            self.wall_facets,
+            self.first_height * self.shrink,
+            self.growth,
+            self.min_thickness,
+            self.total_thickness,
+            self.n_limited,
+            self.cells_added,
+            self.min_scaled_jacobian
         )
     }
 }
@@ -147,7 +166,15 @@ struct Wall {
 /// layers grow along `grow · normal`). `constraints` are the outward normals of other boundary
 /// facets at a node (the direction slides along them), `gap(node)` the free distance across the
 /// domain, `t_total` the full thickness of the layers.
-fn wall_data(facets: &[Vec<u32>], normals: &[V3], constraints: &HashMap<u32, Vec<V3>>, grow: f64, gap: &dyn Fn(u32) -> f64, t_total: f64, frac: f64) -> Wall {
+fn wall_data(
+    facets: &[Vec<u32>],
+    normals: &[V3],
+    constraints: &HashMap<u32, Vec<V3>>,
+    grow: f64,
+    gap: &dyn Fn(u32) -> f64,
+    t_total: f64,
+    frac: f64,
+) -> Wall {
     let mut at: HashMap<u32, Vec<V3>> = HashMap::new();
     for (f, n) in facets.iter().zip(normals) {
         for k in f {
@@ -388,7 +415,12 @@ fn tags_of(mesh: &Mesh) -> (bool, bool, bool) {
     (had_patch, cad_solid, cad_shell)
 }
 
-fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64) -> Result<(Mesh, InflationReport), Fail> {
+fn inflate_once(
+    mesh: &Mesh,
+    spec: &InflationSpec,
+    heights: &[f64],
+    shrink: f64,
+) -> Result<(Mesh, InflationReport), Fail> {
     let lin = mesh.shape;
     let dim = lin.dim();
     let kc = mesh.facet_corners();
@@ -462,13 +494,7 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
     let pos = push_interior(mesh, &disp, &held, 8);
     // nodes: level 0 = original wall nodes (original positions), levels 1..N appended
     let base = mesh.nodes.len() as u32;
-    let lvl = |n: u32, l: usize| -> u32 {
-        if l == 0 {
-            n
-        } else {
-            base + ((l - 1) * nw + wall.idx[&n]) as u32
-        }
-    };
+    let lvl = |n: u32, l: usize| -> u32 { if l == 0 { n } else { base + ((l - 1) * nw + wall.idx[&n]) as u32 } };
     let mut nodes = pos;
     for n in &wall.nodes {
         nodes[*n as usize] = mesh.nodes[*n as usize];
@@ -476,11 +502,16 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
     nodes.resize(mesh.nodes.len() + n_layers * nw, [0.0; 3]);
     for l in 1..=n_layers {
         for (i, n) in wall.nodes.iter().enumerate() {
-            nodes[(base as usize) + (l - 1) * nw + i] = add(mesh.nodes[*n as usize], scale(wall.dir[i], wall.scale[i] * cum[l]));
+            nodes[(base as usize) + (l - 1) * nw + i] =
+                add(mesh.nodes[*n as usize], scale(wall.dir[i], wall.scale[i] * cum[l]));
         }
     }
     // old elements: wall nodes replaced by the level-N copy
-    let mut elems: Vec<Vec<u32>> = mesh.elems.iter().map(|e| e.iter().map(|n| if wall.idx.contains_key(n) { lvl(*n, n_layers) } else { *n }).collect()).collect();
+    let mut elems: Vec<Vec<u32>> = mesh
+        .elems
+        .iter()
+        .map(|e| e.iter().map(|n| if wall.idx.contains_key(n) { lvl(*n, n_layers) } else { *n }).collect())
+        .collect();
     let n_old = elems.len();
     let mut region: Vec<u32> = if mesh.elem_region.len() == n_old { mesh.elem_region.clone() } else { vec![0; n_old] };
     // layer cells
@@ -507,8 +538,15 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
                     let mut order = [0usize, 1, 2];
                     order.sort_by_key(|k| f[*k]);
                     let (p, q, r) = (order[0], order[1], order[2]);
-                    for mut c in [vec![b[p], b[q], b[r], t[r]], vec![b[p], b[q], t[q], t[r]], vec![b[p], t[p], t[q], t[r]]] {
-                        let v = tet_volume(nodes[c[0] as usize], nodes[c[1] as usize], nodes[c[2] as usize], nodes[c[3] as usize]);
+                    for mut c in
+                        [vec![b[p], b[q], b[r], t[r]], vec![b[p], b[q], t[q], t[r]], vec![b[p], t[p], t[q], t[r]]]
+                    {
+                        let v = tet_volume(
+                            nodes[c[0] as usize],
+                            nodes[c[1] as usize],
+                            nodes[c[2] as usize],
+                            nodes[c[3] as usize],
+                        );
                         if v < 0.0 {
                             c.swap(1, 2);
                         }
@@ -534,7 +572,15 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
     }
     let cells_added = elems.len() - n_old;
     let (had_patch, cad_solid, cad_shell) = tags_of(mesh);
-    let mut out = Mesh { nodes, elems, shape: lin, elem_region: region, warnings: mesh.warnings.clone(), jagged: mesh.jagged, ..Default::default() };
+    let mut out = Mesh {
+        nodes,
+        elems,
+        shape: lin,
+        elem_region: region,
+        warnings: mesh.warnings.clone(),
+        jagged: mesh.jagged,
+        ..Default::default()
+    };
     out.finalize();
     // surface tags: found by node set, else inherited from the old non-wall facet sharing most columns
     if had_patch || cad_solid {
@@ -546,7 +592,10 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
         let mut old: HashMap<Vec<u32>, (u32, Option<CadFaceId>)> = HashMap::new();
         let mut by_node: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, f) in mesh.bfaces.iter().enumerate() {
-            let tag = (if had_patch { mesh.face_patch[i] } else { u32::MAX }, if cad_solid { mesh.cad_face[i] } else { None });
+            let tag = (
+                if had_patch { mesh.face_patch[i] } else { u32::MAX },
+                if cad_solid { mesh.cad_face[i] } else { None },
+            );
             old.insert(key_of(&f.nodes[..kc]), tag);
             if !is_wall[i] {
                 for n in &f.nodes[..kc] {
@@ -578,7 +627,10 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
                     }
                 }
                 if best.0 >= need {
-                    (if had_patch { mesh.face_patch[best.1] } else { u32::MAX }, if cad_solid { mesh.cad_face[best.1] } else { None })
+                    (
+                        if had_patch { mesh.face_patch[best.1] } else { u32::MAX },
+                        if cad_solid { mesh.cad_face[best.1] } else { None },
+                    )
                 } else {
                     (u32::MAX, None)
                 }
@@ -599,11 +651,18 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
         out.cad_face = c;
     }
     // validity
-    let Some((_, qs)) = quality::mesh_elem_qualities(&out) else { return Err((false, "inflation: no quality metrics for this element type".into())) };
+    let Some((_, qs)) = quality::mesh_elem_qualities(&out) else {
+        return Err((false, "inflation: no quality metrics for this element type".into()));
+    };
     let n_bad = qs.iter().filter(|q| q.scaled_jacobian <= 1e-9 || q.measure <= 0.0).count();
     let min_sj = qs.iter().map(|q| q.scaled_jacobian).fold(f64::INFINITY, f64::min);
     if n_bad > 0 {
-        return Err((true, format!("{n_bad} inverted or degenerate element(s) with {n_layers} layer(s) of total thickness {t_total:.3e} m")));
+        return Err((
+            true,
+            format!(
+                "{n_bad} inverted or degenerate element(s) with {n_layers} layer(s) of total thickness {t_total:.3e} m"
+            ),
+        ));
     }
     let thick: Vec<f64> = wall.scale.iter().map(|s| s * t_total).collect();
     let rep = InflationReport {
@@ -628,7 +687,9 @@ fn inflate_once(mesh: &Mesh, spec: &InflationSpec, heights: &[f64], shrink: f64)
 /// try, at most 10 tries) and a warning is appended to the mesh.
 pub fn inflate(mesh: &mut Mesh, spec: &InflationSpec) -> Result<InflationReport, String> {
     let heights = spec.layer_heights()?;
-    if mesh.shape != mesh.shape.linear() || !matches!(mesh.shape, ElemShape::Tri3 | ElemShape::Quad4 | ElemShape::Tet4 | ElemShape::Hex8) {
+    if mesh.shape != mesh.shape.linear()
+        || !matches!(mesh.shape, ElemShape::Tri3 | ElemShape::Quad4 | ElemShape::Tet4 | ElemShape::Hex8)
+    {
         return Err(format!("inflation needs linear Tri3, Quad4, Tet4 or Hex8 elements, not {:?}", mesh.shape));
     }
     if mesh.bfaces.is_empty() {
@@ -641,7 +702,10 @@ pub fn inflate(mesh: &mut Mesh, spec: &InflationSpec) -> Result<InflationReport,
             Ok((m, rep)) => {
                 *mesh = m;
                 if shrink < 1.0 {
-                    mesh.warnings.push(format!("inflation: layer heights reduced to {:.0} % to keep the elements next to the wall valid", shrink * 100.0));
+                    mesh.warnings.push(format!(
+                        "inflation: layer heights reduced to {:.0} % to keep the elements next to the wall valid",
+                        shrink * 100.0
+                    ));
                 }
                 if rep.n_limited > 0 {
                     mesh.warnings.push(format!("inflation: {} wall node(s) have thinner layers (proximity of opposite walls); thickness {:.3e}..{:.3e} m", rep.n_limited, rep.min_thickness, rep.total_thickness));
@@ -683,7 +747,12 @@ pub struct PrismLayers {
 /// surface. `grow_out`: along the normals (into the fluid outside a body); otherwise against them
 /// (into the material / domain inside the surface). Proximity to other parts of the surface limits
 /// the thickness as described in the module documentation.
-pub fn extrude_surface_prisms(pts: &[V3], tris: &[[u32; 3]], grow_out: bool, spec: &InflationSpec) -> Result<PrismLayers, String> {
+pub fn extrude_surface_prisms(
+    pts: &[V3],
+    tris: &[[u32; 3]],
+    grow_out: bool,
+    spec: &InflationSpec,
+) -> Result<PrismLayers, String> {
     let heights = spec.layer_heights()?;
     let nl = heights.len();
     let mut cum = vec![0.0; nl + 1];
@@ -691,18 +760,34 @@ pub fn extrude_surface_prisms(pts: &[V3], tris: &[[u32; 3]], grow_out: bool, spe
         cum[l + 1] = cum[l] + heights[l];
     }
     let t_total = cum[nl];
-    let normals: Vec<V3> = tris.iter().map(|t| unit(cross(sub(pts[t[1] as usize], pts[t[0] as usize]), sub(pts[t[2] as usize], pts[t[0] as usize])))).collect();
+    let normals: Vec<V3> = tris
+        .iter()
+        .map(|t| unit(cross(sub(pts[t[1] as usize], pts[t[0] as usize]), sub(pts[t[2] as usize], pts[t[0] as usize]))))
+        .collect();
     let grow = if grow_out { 1.0 } else { -1.0 };
     // gaps look against the normals of the boundary geometry: reverse them for outward growth
     let bg_normals: Vec<V3> = normals.iter().map(|n| scale(*n, -grow)).collect();
-    let bg = BoundaryGeom { pts: pts.to_vec(), facets: tris.iter().map(|t| t.to_vec()).collect(), normals: bg_normals, dim: 3, ref_n: [0.0, 0.0, 1.0] };
+    let bg = BoundaryGeom {
+        pts: pts.to_vec(),
+        facets: tris.iter().map(|t| t.to_vec()).collect(),
+        normals: bg_normals,
+        dim: 3,
+        ref_n: [0.0, 0.0, 1.0],
+    };
     let frac = spec.collision_fraction.clamp(0.05, 0.95);
     let gaps = bg.gaps(t_total / frac * 1.001);
     let facets: Vec<Vec<u32>> = tris.iter().map(|t| t.to_vec()).collect();
     let wall = wall_data(&facets, &normals, &HashMap::new(), grow, &|n| gaps[n as usize], t_total, frac);
     let nw = wall.nodes.len();
     let base = pts.len() as u32;
-    let mut out = PrismLayers { nodes: pts.to_vec(), heights: heights.clone(), n_limited: wall.n_limited, surf_nodes: wall.nodes.clone(), base, ..Default::default() };
+    let mut out = PrismLayers {
+        nodes: pts.to_vec(),
+        heights: heights.clone(),
+        n_limited: wall.n_limited,
+        surf_nodes: wall.nodes.clone(),
+        base,
+        ..Default::default()
+    };
     out.nodes.resize(pts.len() + nl * nw, [0.0; 3]);
     out.level_nodes = vec![wall.nodes.clone()];
     for l in 1..=nl {
@@ -722,7 +807,12 @@ pub fn extrude_surface_prisms(pts: &[V3], tris: &[[u32; 3]], grow_out: bool, spe
             let b = [lvl(t[0], l - 1), lvl(t[1], l - 1), lvl(t[2], l - 1)];
             let u = [lvl(t[0], l), lvl(t[1], l), lvl(t[2], l)];
             let pr = [b[0], b[1], b[2], u[0], u[1], u[2]];
-            let vol = tet_volume(out.nodes[pr[0] as usize], out.nodes[pr[1] as usize], out.nodes[pr[2] as usize], out.nodes[pr[3] as usize]);
+            let vol = tet_volume(
+                out.nodes[pr[0] as usize],
+                out.nodes[pr[1] as usize],
+                out.nodes[pr[2] as usize],
+                out.nodes[pr[3] as usize],
+            );
             // positive orientation: reverse the triangle order if the layer grows against the normals
             out.prisms.push(if vol >= 0.0 { pr } else { [pr[0], pr[2], pr[1], pr[3], pr[5], pr[4]] });
         }
@@ -763,7 +853,12 @@ impl PrismLayers {
             let a = |k: usize| pr[k];
             let b = |k: usize| pr[k + 3];
             for mut c in [vec![a(p), a(q), a(r), b(r)], vec![a(p), a(q), b(q), b(r)], vec![a(p), b(p), b(q), b(r)]] {
-                let v = tet_volume(self.nodes[c[0] as usize], self.nodes[c[1] as usize], self.nodes[c[2] as usize], self.nodes[c[3] as usize]);
+                let v = tet_volume(
+                    self.nodes[c[0] as usize],
+                    self.nodes[c[1] as usize],
+                    self.nodes[c[2] as usize],
+                    self.nodes[c[3] as usize],
+                );
                 if v < 0.0 {
                     c.swap(1, 2);
                 }

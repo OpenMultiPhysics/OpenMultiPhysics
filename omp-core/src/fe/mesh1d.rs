@@ -116,7 +116,10 @@ fn curve_at(s: &Shape, t: f64) -> Option<V3> {
         Shape::Helix { center, axis, radius, pitch, turns } => {
             let fr = geom::frame_z(*axis);
             let th = std::f64::consts::TAU * turns * t;
-            Some(add(*center, geom::mat_t_vec(fr, [radius * th.cos(), radius * th.sin(), pitch * th / std::f64::consts::TAU])))
+            Some(add(
+                *center,
+                geom::mat_t_vec(fr, [radius * th.cos(), radius * th.sin(), pitch * th / std::f64::consts::TAU]),
+            ))
         }
         _ => None,
     }
@@ -136,7 +139,8 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         let ts = spacing(len, p);
         // arcs and helices: nodes exactly on the curve
         let analytic = curve_at(&f.shape, 0.0).is_some();
-        let mut xs: Vec<V3> = if analytic { ts.iter().filter_map(|t| curve_at(&f.shape, *t)).collect() } else { sample(&pts, &ts) };
+        let mut xs: Vec<V3> =
+            if analytic { ts.iter().filter_map(|t| curve_at(&f.shape, *t)).collect() } else { sample(&pts, &ts) };
         // a straight polyline with sharp corners keeps its corner points; they are joints, which share their node
         // with the other curves that pass through them (as the end points of every curve do)
         let mut corners: Vec<usize> = vec![];
@@ -159,7 +163,11 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         let mut prev: Option<u32> = None;
         let last = xs.len() - 1;
         for (k, x) in xs.into_iter().enumerate() {
-            let shared = if k == 0 || k == last || corners.contains(&k) { nodes.iter().position(|q| dist(*q, x) <= tol) } else { None };
+            let shared = if k == 0 || k == last || corners.contains(&k) {
+                nodes.iter().position(|q| dist(*q, x) <= tol)
+            } else {
+                None
+            };
             let id = match shared {
                 Some(i) => i as u32,
                 None => {
@@ -168,10 +176,11 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
                 }
             };
             if let Some(a) = prev
-                && a != id {
-                    elems.push(vec![a, id]);
-                    on_curve.push(analytic.then(|| (fi, ts[k - 1], ts[k])));
-                }
+                && a != id
+            {
+                elems.push(vec![a, id]);
+                on_curve.push(analytic.then(|| (fi, ts[k - 1], ts[k])));
+            }
             prev = Some(id);
         }
     }

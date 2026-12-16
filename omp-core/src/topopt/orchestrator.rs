@@ -62,16 +62,12 @@ use crate::opt::copula::norm_inv_cdf;
 use crate::opt::gp::{GaussianProcess, MeanKind};
 use crate::opt::lbfgsb::{LbfgsbConfig, slsqp_penalty_split};
 use crate::opt::mc::quantile_sorted;
-use crate::opt::nsga2::{
-    Individual, Nsga2Solver, assign_crowding_distance, fast_nondominated_sort,
-};
+use crate::opt::nsga2::{Individual, Nsga2Solver, assign_crowding_distance, fast_nondominated_sort};
 use crate::opt::opt_par_install;
 use crate::opt::samplers::{DomainCodec, SobolSeq, maximin_lhs};
 use crate::opt::schema::{DesignVar, VarKind};
 use crate::opt::surrogate::{RbfKernel, RbfSurrogate};
-use crate::topopt::{
-    ConstraintMargin, EvalStageSpec, TopOptMode, TopOptPhysics, TopologySnapshot,
-};
+use crate::topopt::{ConstraintMargin, EvalStageSpec, TopOptMode, TopOptPhysics, TopologySnapshot};
 
 // =================================================================================================
 // Public Configuration & Result Types
@@ -178,11 +174,7 @@ impl TopOptCandidate {
     /// Returns the stage evaluation error message if any cascade stage returned `Err(...)`.
     pub fn stage_error(&self) -> Option<&str> {
         self.constraints.iter().find_map(|c| {
-            if c.name.starts_with("stage_") && c.name.ends_with("_eval_error") {
-                Some(c.unit.as_str())
-            } else {
-                None
-            }
+            if c.name.starts_with("stage_") && c.name.ends_with("_eval_error") { Some(c.unit.as_str()) } else { None }
         })
     }
 }
@@ -305,17 +297,14 @@ fn merge_stage_snapshot(mut base: TopologySnapshot, next: TopologySnapshot) -> T
         base.summary_metrics.insert(k, v);
     }
 
-    let next_has_grid =
-        next.grid_nx > 0 && next.grid_ny > 0 && next.primary_field.len() == next.grid_nx * next.grid_ny;
+    let next_has_grid = next.grid_nx > 0 && next.grid_ny > 0 && next.primary_field.len() == next.grid_nx * next.grid_ny;
     let same_grid = next_has_grid && base.grid_nx == next.grid_nx && base.grid_ny == next.grid_ny;
 
     if next_has_grid {
         if same_grid {
             // Preserve the previous stage's primary scalar field as an overlay so all physics
             // layers (e.g. rotor SDF, von Mises stress, |B|) remain selectable in the viewer.
-            if !base.primary_label.is_empty()
-                && base.primary_field.len() == base.grid_nx * base.grid_ny
-            {
+            if !base.primary_label.is_empty() && base.primary_field.len() == base.grid_nx * base.grid_ny {
                 let prev_label = base.primary_label.clone();
                 let prev_field = std::mem::take(&mut base.primary_field);
                 base.overlay_fields.entry(prev_label).or_insert(prev_field);
@@ -344,7 +333,6 @@ fn merge_stage_snapshot(mut base: TopologySnapshot, next: TopologySnapshot) -> T
 }
 
 /// Evaluates one candidate `u in [0, 1]^d` sequentially across the cost-ordered cascade stages.
-#[allow(clippy::too_many_arguments)]
 fn eval_cascade_one(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -387,12 +375,7 @@ fn eval_cascade_one(
         match physics.eval_stage(s_idx, &theta, need_grads, &mut state, cancel) {
             Ok(outcome) => {
                 if s_idx == 0 {
-                    rebuild_ok = outcome
-                        .metrics
-                        .get("exact_build")
-                        .copied()
-                        .unwrap_or(1.0)
-                        >= 0.5;
+                    rebuild_ok = outcome.metrics.get("exact_build").copied().unwrap_or(1.0) >= 0.5;
                 }
                 for (k, (obj_name, _, _)) in obj_specs.iter().enumerate() {
                     if let Some(&val) = outcome.objectives.get(obj_name)
@@ -443,17 +426,9 @@ fn eval_cascade_one(
             Err(err_msg) => {
                 stages_passed[s_idx] = false;
                 all_feasible = false;
-                let diag = if err_msg.trim().is_empty() {
-                    "unknown stage evaluation error".to_string()
-                } else {
-                    err_msg
-                };
-                let fail_c = ConstraintMargin::le(
-                    format!("stage_{s_idx}_eval_error"),
-                    1.0,
-                    0.0,
-                    diag,
-                );
+                let diag =
+                    if err_msg.trim().is_empty() { "unknown stage evaluation error".to_string() } else { err_msg };
+                let fail_c = ConstraintMargin::le(format!("stage_{s_idx}_eval_error"), 1.0, 0.0, diag);
                 max_viol = max_viol.max(1.0);
                 constraints.push(fail_c);
                 con_grads_phys.push(None);
@@ -549,11 +524,7 @@ impl StudyArchive {
 
     /// Commits a [`RawCascadeEval`] into the archive, assigning continuous violation-scaled
     /// surrogate-safe fallback values for any skipped later-stage objectives.
-    fn commit(
-        &mut self,
-        raw: RawCascadeEval,
-        on_progress: Option<&(dyn Fn(&TopOptCandidate) + Sync)>,
-    ) -> usize {
+    fn commit(&mut self, raw: RawCascadeEval, on_progress: Option<&(dyn Fn(&TopOptCandidate) + Sync)>) -> usize {
         let n_obj = self.n_obj();
         for s in 0..self.n_stages {
             if raw.stages_run.get(s).copied().unwrap_or(false) {
@@ -596,9 +567,7 @@ impl StudyArchive {
                 _ => {
                     objectives.push(f64::NAN);
                     let (worst_min, span) = if self.obs_max[k].is_finite() && self.obs_min[k].is_finite() {
-                        let sp = (self.obs_max[k] - self.obs_min[k])
-                            .max(self.obs_max[k].abs() * 0.1)
-                            .max(1.0);
+                        let sp = (self.obs_max[k] - self.obs_min[k]).max(self.obs_max[k].abs() * 0.1).max(1.0);
                         (self.obs_max[k], sp)
                     } else {
                         (10.0, 10.0)
@@ -649,12 +618,8 @@ impl StudyArchive {
 
     /// Computes indices of all feasible non-dominated candidates sorted by ascending `obj0_min`.
     fn pareto_indices(&self) -> Vec<usize> {
-        let feas_ids: Vec<usize> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.feasible.then_some(i))
-            .collect();
+        let feas_ids: Vec<usize> =
+            self.candidates.iter().enumerate().filter_map(|(i, c)| c.feasible.then_some(i)).collect();
         if feas_ids.is_empty() {
             return Vec::new();
         }
@@ -766,11 +731,7 @@ impl StudyArchive {
     /// Fits ARD Matérn-5/2 GPs to each objective (using genuinely evaluated samples when enough
     /// exist so penalty cliffs do not distort kernel lengthscales) and each observed constraint
     /// in parallel inside [`opt_par_install`].
-    fn fit_bo_gps(
-        &mut self,
-        d: usize,
-        seed: u64,
-    ) -> (Vec<GaussianProcess>, Vec<GaussianProcess>) {
+    fn fit_bo_gps(&mut self, d: usize, seed: u64) -> (Vec<GaussianProcess>, Vec<GaussianProcess>) {
         struct GpFitTask {
             is_obj: bool,
             obj_idx: usize,
@@ -809,11 +770,7 @@ impl StudyArchive {
                 }
             }
             if xs.len() >= 2 {
-                let mk = if xs.len() >= d + 4 {
-                    MeanKind::Universal
-                } else {
-                    MeanKind::Ordinary
-                };
+                let mk = if xs.len() >= d + 4 { MeanKind::Universal } else { MeanKind::Ordinary };
                 tasks.push(GpFitTask {
                     is_obj: true,
                     obj_idx: k,
@@ -840,11 +797,7 @@ impl StudyArchive {
                 }
             }
             if xs.len() >= 3 {
-                let mk = if xs.len() >= d + 4 {
-                    MeanKind::Universal
-                } else {
-                    MeanKind::Ordinary
-                };
+                let mk = if xs.len() >= d + 4 { MeanKind::Universal } else { MeanKind::Ordinary };
                 let warm = self.warm_con_thetas.get(&cname).cloned();
                 tasks.push(GpFitTask {
                     is_obj: false,
@@ -953,7 +906,6 @@ fn build_progress_candidate(id: usize, raw: &RawCascadeEval) -> TopOptCandidate 
 /// honoring `cancel` before starting each evaluation, tracking completion count via an
 /// [`AtomicUsize`], optionally streaming live `on_progress` updates, and collecting indexed
 /// results sorted by input index to preserve deterministic archive ordering.
-#[allow(clippy::too_many_arguments)]
 fn eval_batch_parallel_with_progress(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -1021,7 +973,6 @@ fn eval_batch_parallel_with_progress(
 }
 
 /// Evaluates a batch of unit-space points `u_batch` in parallel across the bounded optimizer pool.
-#[allow(clippy::too_many_arguments)]
 fn eval_batch_parallel(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -1063,7 +1014,6 @@ fn min_dist_to_set(u: &[f64], existing: &[Vec<f64>]) -> f64 {
 // =================================================================================================
 
 /// Runs Batch cEHVI / cEI Bayesian Optimization using `opt::gp` + `opt::bo`.
-#[allow(clippy::too_many_arguments)]
 fn run_cascade_bo_loop(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -1089,8 +1039,7 @@ fn run_cascade_bo_loop(
 
         let proposed: Vec<Vec<f64>> = if obj_gps.len() == n_obj && n_obj >= 1 {
             let pareto_ids = archive.pareto_indices();
-            let pareto_min: Vec<Vec<f64>> =
-                pareto_ids.iter().map(|&i| archive.obj_min_vec(i)).collect();
+            let pareto_min: Vec<Vec<f64>> = pareto_ids.iter().map(|&i| archive.obj_min_vec(i)).collect();
             let ref_pt = archive.compute_ref_pt(&pareto_ids);
             let f_best_feas = pareto_min.first().map(|v| v[0]);
 
@@ -1113,11 +1062,8 @@ fn run_cascade_bo_loop(
             // cEI / cEHVI ranking (log-space sum avoids underflow when P_feas or EHVI is tiny).
             if picks.len() < cur_batch {
                 let pool = sobol_fallback.draw(128);
-                let p2: Vec<(f64, f64)> = if n_obj == 2 {
-                    pareto_min.iter().map(|p| (p[0], p[1])).collect()
-                } else {
-                    Vec::new()
-                };
+                let p2: Vec<(f64, f64)> =
+                    if n_obj == 2 { pareto_min.iter().map(|p| (p[0], p[1])).collect() } else { Vec::new() };
                 let mut scored: Vec<(usize, f64)> = pool
                     .iter()
                     .enumerate()
@@ -1147,9 +1093,7 @@ fn run_cascade_bo_loop(
                         break;
                     }
                     let pt = &pool[idx];
-                    if min_dist_to_set(pt, &archive.unit_xs) > 1e-4
-                        && min_dist_to_set(pt, &picks) > 1e-4
-                    {
+                    if min_dist_to_set(pt, &archive.unit_xs) > 1e-4 && min_dist_to_set(pt, &picks) > 1e-4 {
                         picks.push(pt.clone());
                     }
                 }
@@ -1193,9 +1137,7 @@ fn run_cascade_bo_loop(
             for v in &mut u {
                 *v = v.clamp(0.0, 1.0);
             }
-            if min_dist_to_set(&u, &archive.unit_xs) < 1e-7
-                || min_dist_to_set(&u, &clean_batch) < 1e-7
-            {
+            if min_dist_to_set(&u, &archive.unit_xs) < 1e-7 || min_dist_to_set(&u, &clean_batch) < 1e-7 {
                 u = sobol_fallback.next_point();
             }
             clean_batch.push(u);
@@ -1236,7 +1178,6 @@ impl FastSurrogate {
 }
 
 /// Runs Surrogate-Assisted NSGA-II for high-dimensional (`d > 20`) or many-objective (`M > 2`) problems.
-#[allow(clippy::too_many_arguments)]
 fn run_surrogate_nsga2_loop(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -1280,17 +1221,10 @@ fn run_surrogate_nsga2_loop(
             }
             if xs.len() < 4 {
                 xs = archive.unit_xs.clone();
-                ys = (0..archive.len())
-                    .map(|i| archive.surrogate_obj_min[i][k])
-                    .collect();
+                ys = (0..archive.len()).map(|i| archive.surrogate_obj_min[i][k]).collect();
             }
             if xs.len() >= 3 {
-                surr_tasks.push(NsgaSurrTask {
-                    is_obj: true,
-                    xs,
-                    ys,
-                    seed: gen_seed.wrapping_add(k as u64),
-                });
+                surr_tasks.push(NsgaSurrTask { is_obj: true, xs, ys, seed: gen_seed.wrapping_add(k as u64) });
             }
         }
         for (ci, cname) in con_names.iter().enumerate() {
@@ -1305,12 +1239,7 @@ fn run_surrogate_nsga2_loop(
                 }
             }
             if xs.len() >= 4 {
-                surr_tasks.push(NsgaSurrTask {
-                    is_obj: false,
-                    xs,
-                    ys,
-                    seed: gen_seed.wrapping_add(500 + ci as u64),
-                });
+                surr_tasks.push(NsgaSurrTask { is_obj: false, xs, ys, seed: gen_seed.wrapping_add(500 + ci as u64) });
             }
         }
 
@@ -1319,12 +1248,10 @@ fn run_surrogate_nsga2_loop(
                 GaussianProcess::fit(&task.xs, &task.ys, MeanKind::Ordinary, 1, task.seed)
                     .map(FastSurrogate::Gp)
                     .or_else(|_| {
-                        RbfSurrogate::fit(&task.xs, &task.ys, RbfKernel::ThinPlateSpline)
-                            .map(FastSurrogate::Rbf)
+                        RbfSurrogate::fit(&task.xs, &task.ys, RbfKernel::ThinPlateSpline).map(FastSurrogate::Rbf)
                     })
             } else {
-                RbfSurrogate::fit(&task.xs, &task.ys, RbfKernel::ThinPlateSpline)
-                    .map(FastSurrogate::Rbf)
+                RbfSurrogate::fit(&task.xs, &task.ys, RbfKernel::ThinPlateSpline).map(FastSurrogate::Rbf)
             };
             (task.is_obj, fitted.ok())
         };
@@ -1375,9 +1302,7 @@ fn run_surrogate_nsga2_loop(
                         break;
                     }
                     let cand_x = &pop[idx].x;
-                    if min_dist_to_set(cand_x, &archive.unit_xs) > 1e-3
-                        && min_dist_to_set(cand_x, &picks) > 1e-3
-                    {
+                    if min_dist_to_set(cand_x, &archive.unit_xs) > 1e-3 && min_dist_to_set(cand_x, &picks) > 1e-3 {
                         picks.push(cand_x.clone());
                     }
                 }
@@ -1408,7 +1333,6 @@ fn run_surrogate_nsga2_loop(
 }
 
 /// Runs feasibility-cascaded active CMA-ES (`opt::cmaes::CmaEsState`).
-#[allow(clippy::too_many_arguments)]
 fn run_cascade_cmaes_loop(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -1421,9 +1345,7 @@ fn run_cascade_cmaes_loop(
     let d = codec.dim();
     let n_obj = archive.n_obj();
     let pareto = archive.pareto_indices();
-    let start_idx = archive
-        .best_feasible_index(&pareto)
-        .or_else(|| archive.least_violating_index());
+    let start_idx = archive.best_feasible_index(&pareto).or_else(|| archive.least_violating_index());
     let x0 = start_idx.map(|i| archive.unit_xs[i].as_slice());
     let pop_override = Some(cfg.batch_size.max(4));
     let mut cma = CmaEsState::new(d, x0, 0.25, pop_override, cfg.seed ^ 0xC4A3_5001);
@@ -1466,11 +1388,7 @@ fn run_cascade_cmaes_loop(
                 sum / n_obj as f64
             };
             f_vals.push(scalar_f);
-            let cv: Vec<f64> = archive.candidates[id]
-                .constraints
-                .iter()
-                .map(|c| c.violation)
-                .collect();
+            let cv: Vec<f64> = archive.candidates[id].constraints.iter().map(|c| c.violation).collect();
             con_vals.push(cv);
         }
         // Only tell CMA-ES when the full generation completed
@@ -1518,18 +1436,12 @@ struct PolishEval {
 /// cliff relative to the base point (e.g. Stage 0 failed on `x + eps * e_j` while `x` passed).
 #[inline]
 fn hit_gate_cliff(base: &PolishEval, pert: &PolishEval) -> bool {
-    (base.stage0_passed && !pert.stage0_passed)
-        || (base.all_objs_observed && !pert.all_objs_observed)
+    (base.stage0_passed && !pert.stage0_passed) || (base.all_objs_observed && !pert.all_objs_observed)
 }
 
 #[inline]
 fn nan_fg(d: usize, m_con: usize) -> (f64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
-    (
-        f64::NAN,
-        vec![f64::NAN; d],
-        vec![f64::NAN; m_con],
-        vec![vec![f64::NAN; d]; m_con],
-    )
+    (f64::NAN, vec![f64::NAN; d], vec![f64::NAN; m_con], vec![vec![f64::NAN; d]; m_con])
 }
 
 impl<'a> PolishContext<'a> {
@@ -1552,11 +1464,7 @@ impl<'a> PolishContext<'a> {
         self.con_names
             .iter()
             .map(|name| {
-                constraints
-                    .iter()
-                    .find(|c| &c.name == name)
-                    .map(|c| c.violation)
-                    .unwrap_or_else(|| max_viol.max(0.0))
+                constraints.iter().find(|c| &c.name == name).map(|c| c.violation).unwrap_or_else(|| max_viol.max(0.0))
             })
             .collect()
     }
@@ -1569,9 +1477,7 @@ impl<'a> PolishContext<'a> {
         let stage0_passed = raw.stages_passed.first().copied().unwrap_or(true);
         let all_objs_observed = raw.raw_objectives.iter().all(|o| o.is_some());
 
-        let exact_df = if need_grads
-            && (0..n_obj).all(|m| raw.obj_grads_phys[m].is_some())
-        {
+        let exact_df = if need_grads && (0..n_obj).all(|m| raw.obj_grads_phys[m].is_some()) {
             let mut g_u = vec![0.0f64; d];
             if n_obj == 1 {
                 let sign = if self.archive.obj_specs[0].1 { 1.0 } else { -1.0 };
@@ -1598,11 +1504,7 @@ impl<'a> PolishContext<'a> {
             let mut jac = Vec::with_capacity(self.con_names.len());
             let mut all_ok = true;
             for cname in &self.con_names {
-                if let Some((ci, _)) = raw
-                    .constraints
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| &c.name == cname)
+                if let Some((ci, _)) = raw.constraints.iter().enumerate().find(|(_, c)| &c.name == cname)
                     && let Some(ref gp) = raw.con_grads_phys[ci]
                 {
                     let gu: Vec<f64> = (0..d).map(|j| gp[j] * self.var_spans[j]).collect();
@@ -1623,14 +1525,7 @@ impl<'a> PolishContext<'a> {
         let f = self.scalarize_min(&self.archive.surrogate_obj_min[id]);
         let cand = &self.archive.candidates[id];
         let g = self.extract_con_vec(&cand.constraints, cand.max_violation);
-        PolishEval {
-            f,
-            g,
-            exact_df,
-            exact_dg,
-            stage0_passed,
-            all_objs_observed,
-        }
+        PolishEval { f, g, exact_df, exact_dg, stage0_passed, all_objs_observed }
     }
 
     /// Evaluates one point inside Tier-2 polish, committing it to the main archive.
@@ -1672,7 +1567,6 @@ impl<'a> PolishContext<'a> {
 }
 
 /// Runs Tier-2 local gradient/adjoint polish on the best feasible (or Pareto-knee) candidate.
-#[allow(clippy::too_many_arguments)]
 fn run_local_polish(
     physics: &dyn TopOptPhysics,
     stages: &[EvalStageSpec],
@@ -1687,10 +1581,7 @@ fn run_local_polish(
         return;
     }
     let pareto = archive.pareto_indices();
-    let Some(seed_idx) = archive
-        .best_feasible_index(&pareto)
-        .or_else(|| archive.least_violating_index())
-    else {
+    let Some(seed_idx) = archive.best_feasible_index(&pareto).or_else(|| archive.least_violating_index()) else {
         return;
     };
 
@@ -1705,9 +1596,7 @@ fn run_local_polish(
     for m in 0..n_obj {
         if archive.obs_min[m].is_finite() && archive.obs_max[m].is_finite() {
             obj_lo[m] = archive.obs_min[m];
-            obj_span[m] = (archive.obs_max[m] - archive.obs_min[m])
-                .max(archive.obs_max[m].abs() * 0.1)
-                .max(1e-6);
+            obj_span[m] = (archive.obs_max[m] - archive.obs_min[m]).max(archive.obs_max[m].abs() * 0.1).max(1e-6);
         }
     }
 
@@ -1730,13 +1619,7 @@ fn run_local_polish(
 
     let lo = vec![0.0; d];
     let hi = vec![1.0; d];
-    let inner_cfg = LbfgsbConfig {
-        max_iter: 12,
-        m: 6,
-        gtol: 1e-5,
-        ftol: 1e-7,
-        max_evals: cfg.polish_max_evals.max(2),
-    };
+    let inner_cfg = LbfgsbConfig { max_iter: 12, m: 6, gtol: 1e-5, ftol: 1e-7, max_evals: cfg.polish_max_evals.max(2) };
 
     let mut eval_f = |pt: &[f64]| -> (f64, Vec<f64>) {
         let mut c = ctx.borrow_mut();
@@ -1803,12 +1686,10 @@ fn run_local_polish(
                 return nan_fg(d, m_con);
             }
             for j in 0..d {
-                let p_ok = plus_slot[j].and_then(|(idx, step)| {
-                    (!hit_gate_cliff(&base, &evals[idx])).then_some((&evals[idx], step))
-                });
-                let m_ok = minus_slot[j].and_then(|(idx, step)| {
-                    (!hit_gate_cliff(&base, &evals[idx])).then_some((&evals[idx], step))
-                });
+                let p_ok = plus_slot[j]
+                    .and_then(|(idx, step)| (!hit_gate_cliff(&base, &evals[idx])).then_some((&evals[idx], step)));
+                let m_ok = minus_slot[j]
+                    .and_then(|(idx, step)| (!hit_gate_cliff(&base, &evals[idx])).then_some((&evals[idx], step)));
                 match (p_ok, m_ok) {
                     (Some((ep, sp)), Some((em, sm))) => {
                         let inv = 1.0 / (sp - sm);
@@ -1847,11 +1728,7 @@ fn run_local_polish(
             let mut slots: Vec<Option<(usize, f64)>> = vec![None; d];
             for j in 0..d {
                 let orig = pt[j];
-                let x_try = if orig + eps <= 1.0 {
-                    orig + eps
-                } else {
-                    (orig - eps).max(0.0)
-                };
+                let x_try = if orig + eps <= 1.0 { orig + eps } else { (orig - eps).max(0.0) };
                 let step = x_try - orig;
                 if step.abs() > 1e-12 {
                     let mut w = pt.to_vec();
@@ -1901,9 +1778,7 @@ fn run_local_polish(
                 }
             }
             if !opp_pts.is_empty() {
-                if c.budget.saturating_sub(c.evals_used) < opp_pts.len()
-                    || c.cancel.load(Ordering::Relaxed)
-                {
+                if c.budget.saturating_sub(c.evals_used) < opp_pts.len() || c.cancel.load(Ordering::Relaxed) {
                     return nan_fg(d, m_con);
                 }
                 let opp_evals = c.eval_batch(&opp_pts);
@@ -1923,11 +1798,8 @@ fn run_local_polish(
 
             // Stage-0 gate cliff recovery Pass 2: try a shrunken `0.25 * eps` step inside the
             // feasible region for any coordinate that still crossed a gate boundary on both sides.
-            let rem_coords: Vec<(usize, f64)> = cliff_coords
-                .iter()
-                .filter(|&&(j, _, _)| !resolved[j])
-                .map(|&(j, dir, _)| (j, dir))
-                .collect();
+            let rem_coords: Vec<(usize, f64)> =
+                cliff_coords.iter().filter(|&&(j, _, _)| !resolved[j]).map(|&(j, dir, _)| (j, dir)).collect();
             if !rem_coords.is_empty() {
                 let eps_small = 0.25 * eps;
                 let avail = c.budget.saturating_sub(c.evals_used);
@@ -1954,11 +1826,7 @@ fn run_local_polish(
                             small_pts.push(w);
                         }
                     } else {
-                        let (x_pick, s_pick) = if s_opp.abs() > 1e-12 {
-                            (x_opp, s_opp)
-                        } else {
-                            (x_same, s_same)
-                        };
+                        let (x_pick, s_pick) = if s_opp.abs() > 1e-12 { (x_opp, s_opp) } else { (x_same, s_same) };
                         if s_pick.abs() > 1e-12 {
                             let mut w = pt.to_vec();
                             w[j] = x_pick;
@@ -1968,9 +1836,7 @@ fn run_local_polish(
                     }
                 }
                 if !small_pts.is_empty() {
-                    if c.budget.saturating_sub(c.evals_used) < small_pts.len()
-                        || c.cancel.load(Ordering::Relaxed)
-                    {
+                    if c.budget.saturating_sub(c.evals_used) < small_pts.len() || c.cancel.load(Ordering::Relaxed) {
                         return nan_fg(d, m_con);
                     }
                     let small_evals = c.eval_batch(&small_pts);
@@ -2055,26 +1921,15 @@ fn run_tolerance_uq(
         u_samples.push(codec.encode(&phys));
     }
 
-    let raw_results = eval_batch_parallel(
-        physics,
-        stages,
-        obj_specs,
-        codec,
-        &u_samples,
-        cfg.enable_stage0_rejection,
-        false,
-        cancel,
-    );
+    let raw_results =
+        eval_batch_parallel(physics, stages, obj_specs, codec, &u_samples, cfg.enable_stage0_rejection, false, cancel);
 
     let n_done = raw_results.len().max(1);
     let n_feas = raw_results.iter().filter(|r| r.feasible).count();
     let n_obj_samples = raw_results
         .iter()
         .filter(|r| {
-            !r.raw_objectives.is_empty()
-                && r.raw_objectives
-                    .iter()
-                    .all(|o| matches!(o, Some(v) if v.is_finite()))
+            !r.raw_objectives.is_empty() && r.raw_objectives.iter().all(|o| matches!(o, Some(v) if v.is_finite()))
         })
         .count();
     let feasible_rate = n_feas as f64 / n_done as f64;
@@ -2093,11 +1948,8 @@ fn run_tolerance_uq(
     let mut obj_std = Vec::with_capacity(n_obj);
     let mut obj_p95 = Vec::with_capacity(n_obj);
     for m in 0..n_obj {
-        let mut vals: Vec<f64> = raw_results
-            .iter()
-            .filter_map(|r| r.raw_objectives[m])
-            .filter(|v| v.is_finite())
-            .collect();
+        let mut vals: Vec<f64> =
+            raw_results.iter().filter_map(|r| r.raw_objectives[m]).filter(|v| v.is_finite()).collect();
         obj_sample_counts.push(vals.len());
         if vals.is_empty() {
             obj_mean.push(f64::NAN);
@@ -2188,17 +2040,11 @@ pub fn run_topopt_study(
     }
     let obj_specs = physics.objective_specs();
     if obj_specs.is_empty() {
-        return Err(format!(
-            "TopOptPhysics '{}' defines zero objectives",
-            physics.name()
-        ));
+        return Err(format!("TopOptPhysics '{}' defines zero objectives", physics.name()));
     }
     let bounds = physics.var_bounds();
     if bounds.is_empty() {
-        return Err(format!(
-            "TopOptPhysics '{}' defines zero design variables",
-            physics.name()
-        ));
+        return Err(format!("TopOptPhysics '{}' defines zero design variables", physics.name()));
     }
 
     let d = bounds.len();
@@ -2208,11 +2054,7 @@ pub fn run_topopt_study(
         .iter()
         .map(|(name, lo, hi)| DesignVar {
             param: name.clone(),
-            kind: VarKind::Continuous {
-                lo: *lo,
-                hi: *hi,
-                log_scale: false,
-            },
+            kind: VarKind::Continuous { lo: *lo, hi: *hi, log_scale: false },
             unit: String::new(),
             initial: None,
         })
@@ -2227,10 +2069,7 @@ pub fn run_topopt_study(
         && !cancel.load(Ordering::Relaxed)
     {
         if base_theta.len() != d {
-            return Err(format!(
-                "baseline length {} != variable count {d}",
-                base_theta.len()
-            ));
+            return Err(format!("baseline length {} != variable count {d}", base_theta.len()));
         }
         let u_base = codec.encode(&base_theta);
         let raw = eval_cascade_one(
@@ -2281,9 +2120,7 @@ pub fn run_topopt_study(
     if cfg.enable_stage0_rejection && stages.len() >= 2 {
         let min_stage1 = 4usize.min(target_doe);
         let extra_cap = (target_doe + cfg.init_doe).min(cfg.max_evals);
-        while archive.stage_eval_counts[1] < min_stage1
-            && archive.len() < extra_cap
-            && !cancel.load(Ordering::Relaxed)
+        while archive.stage_eval_counts[1] < min_stage1 && archive.len() < extra_cap && !cancel.load(Ordering::Relaxed)
         {
             let cur = batch_size.min(extra_cap - archive.len());
             let batch = sobol.draw(cur);
@@ -2324,52 +2161,17 @@ pub fn run_topopt_study(
     if archive.len() < cfg.max_evals && !cancel.load(Ordering::Relaxed) {
         match effective_method {
             TopOptSearchMethod::CascadeBoEhvi => {
-                run_cascade_bo_loop(
-                    physics,
-                    &stages,
-                    &codec,
-                    cfg,
-                    &mut archive,
-                    &mut sobol,
-                    cancel,
-                    on_progress,
-                );
+                run_cascade_bo_loop(physics, &stages, &codec, cfg, &mut archive, &mut sobol, cancel, on_progress);
             }
             TopOptSearchMethod::SurrogateNsga2 => {
-                run_surrogate_nsga2_loop(
-                    physics,
-                    &stages,
-                    &codec,
-                    cfg,
-                    &mut archive,
-                    &mut sobol,
-                    cancel,
-                    on_progress,
-                );
+                run_surrogate_nsga2_loop(physics, &stages, &codec, cfg, &mut archive, &mut sobol, cancel, on_progress);
             }
             TopOptSearchMethod::CascadeCmaEs => {
-                run_cascade_cmaes_loop(
-                    physics,
-                    &stages,
-                    &codec,
-                    cfg,
-                    &mut archive,
-                    cancel,
-                    on_progress,
-                );
+                run_cascade_cmaes_loop(physics, &stages, &codec, cfg, &mut archive, cancel, on_progress);
             }
             TopOptSearchMethod::HybridBoThenAdjoint => {
                 if d <= 20 && n_obj <= 2 {
-                    run_cascade_bo_loop(
-                        physics,
-                        &stages,
-                        &codec,
-                        cfg,
-                        &mut archive,
-                        &mut sobol,
-                        cancel,
-                        on_progress,
-                    );
+                    run_cascade_bo_loop(physics, &stages, &codec, cfg, &mut archive, &mut sobol, cancel, on_progress);
                 } else {
                     run_surrogate_nsga2_loop(
                         physics,
@@ -2390,16 +2192,7 @@ pub fn run_topopt_study(
     // 4. Optional Tier-2 local adjoint / gradient polish
     let do_polish = cfg.polish_best || matches!(effective_method, TopOptSearchMethod::HybridBoThenAdjoint);
     if do_polish && cfg.polish_max_evals > 0 && !cancel.load(Ordering::Relaxed) {
-        run_local_polish(
-            physics,
-            &stages,
-            &codec,
-            &bounds,
-            cfg,
-            &mut archive,
-            cancel,
-            on_progress,
-        );
+        run_local_polish(physics, &stages, &codec, &bounds, cfg, &mut archive, cancel, on_progress);
     }
 
     // 5. Final Pareto frontier, winning design, and convergence history
@@ -2408,23 +2201,11 @@ pub fn run_topopt_study(
     let convergence_best_obj0 = archive.convergence_trace();
 
     // 6. Optional Tier-3 manufacturing tolerance UQ around winning design
-    let uq_report = if cfg.run_tolerance_uq && cfg.uq_samples > 0 && !cancel.load(Ordering::Relaxed)
-    {
-        best_feasible_index
-            .or_else(|| archive.least_violating_index())
-            .map(|win_idx| {
-                let win_theta = archive.candidates[win_idx].theta.clone();
-                run_tolerance_uq(
-                    physics,
-                    &stages,
-                    &obj_specs,
-                    &codec,
-                    &bounds,
-                    &win_theta,
-                    cfg,
-                    cancel,
-                )
-            })
+    let uq_report = if cfg.run_tolerance_uq && cfg.uq_samples > 0 && !cancel.load(Ordering::Relaxed) {
+        best_feasible_index.or_else(|| archive.least_violating_index()).map(|win_idx| {
+            let win_theta = archive.candidates[win_idx].theta.clone();
+            run_tolerance_uq(physics, &stages, &obj_specs, &codec, &bounds, &win_theta, cfg, cancel)
+        })
     } else {
         None
     };
@@ -2475,31 +2256,17 @@ mod tests {
 
         fn stages(&self) -> Vec<EvalStageSpec> {
             vec![
-                EvalStageSpec {
-                    name: "Stage 0 DFM Gate".to_string(),
-                    nominal_ms: 0.1,
-                    gate: true,
-                },
-                EvalStageSpec {
-                    name: "Stage 1 Physics".to_string(),
-                    nominal_ms: 5.0,
-                    gate: true,
-                },
+                EvalStageSpec { name: "Stage 0 DFM Gate".to_string(), nominal_ms: 0.1, gate: true },
+                EvalStageSpec { name: "Stage 1 Physics".to_string(), nominal_ms: 5.0, gate: true },
             ]
         }
 
         fn objective_specs(&self) -> Vec<(String, bool, String)> {
-            vec![
-                ("mass".to_string(), true, "kg".to_string()),
-                ("compliance".to_string(), true, "J".to_string()),
-            ]
+            vec![("mass".to_string(), true, "kg".to_string()), ("compliance".to_string(), true, "J".to_string())]
         }
 
         fn var_bounds(&self) -> Vec<(String, f64, f64)> {
-            vec![
-                ("x0".to_string(), 0.0, 2.0),
-                ("x1".to_string(), 0.0, 2.0),
-            ]
+            vec![("x0".to_string(), 0.0, 2.0), ("x1".to_string(), 0.0, 2.0)]
         }
 
         fn baseline(&self) -> Option<Vec<f64>> {
@@ -2525,11 +2292,7 @@ mod tests {
                         objective_grads.insert("mass".to_string(), vec![1.0, 1.0]);
                     }
                     let c0 = ConstraintMargin::ge("min_sum", x0 + x1, 1.35, "m");
-                    let cg0 = if need_grads {
-                        vec![Some(vec![-1.0, -1.0])]
-                    } else {
-                        Vec::new()
-                    };
+                    let cg0 = if need_grads { vec![Some(vec![-1.0, -1.0])] } else { Vec::new() };
                     let mut metrics = BTreeMap::new();
                     metrics.insert("exact_build".to_string(), 1.0);
                     Ok(StageOutcome {
@@ -2555,11 +2318,7 @@ mod tests {
                     }
                     let r2 = x0 * x0 + x1 * x1;
                     let c1 = ConstraintMargin::ge("min_radius_sq", r2, 1.20, "m^2");
-                    let cg1 = if need_grads {
-                        vec![Some(vec![-2.0 * x0, -2.0 * x1])]
-                    } else {
-                        Vec::new()
-                    };
+                    let cg1 = if need_grads { vec![Some(vec![-2.0 * x0, -2.0 * x1])] } else { Vec::new() };
                     Ok(StageOutcome {
                         objectives,
                         objective_grads,
@@ -2594,8 +2353,7 @@ mod tests {
             store_snapshots: false,
         };
         let cancel = AtomicBool::new(false);
-        let res = run_topopt_study(&prob, &cfg, &cancel, None)
-            .expect("cascade BO study should succeed");
+        let res = run_topopt_study(&prob, &cfg, &cancel, None).expect("cascade BO study should succeed");
 
         // 1. Stage 0 short-circuiting must skip Stage 1 for DFM-infeasible points
         assert!(
@@ -2608,11 +2366,7 @@ mod tests {
         // 2. Baseline recorded and Pareto frontier discovered beating baseline
         let base = res.baseline_candidate.as_ref().expect("baseline candidate expected");
         assert!(base.feasible);
-        assert!(
-            res.pareto_indices.len() >= 3,
-            "expected multi-point Pareto front, got {}",
-            res.pareto_indices.len()
-        );
+        assert!(res.pareto_indices.len() >= 3, "expected multi-point Pareto front, got {}", res.pareto_indices.len());
         let best_idx = res.best_feasible_index.expect("best feasible index expected");
         let best = &res.candidates[best_idx];
         assert!(best.feasible);
@@ -2620,11 +2374,7 @@ mod tests {
             let c = &res.candidates[idx];
             c.objectives[0] < base.objectives[0] && c.objectives[1] < base.objectives[1]
         });
-        assert!(
-            any_dominates_base,
-            "expected Pareto design strictly dominating baseline ({:?})",
-            base.objectives
-        );
+        assert!(any_dominates_base, "expected Pareto design strictly dominating baseline ({:?})", base.objectives);
 
         // 3. Monotonic non-increasing convergence history for minimizing obj0
         assert!(!res.convergence_best_obj0.is_empty());
@@ -2664,16 +2414,8 @@ mod tests {
 
         fn stages(&self) -> Vec<EvalStageSpec> {
             vec![
-                EvalStageSpec {
-                    name: "Stage 0 Gate".to_string(),
-                    nominal_ms: 0.1,
-                    gate: true,
-                },
-                EvalStageSpec {
-                    name: "Stage 1 Physics".to_string(),
-                    nominal_ms: 1.0,
-                    gate: true,
-                },
+                EvalStageSpec { name: "Stage 0 Gate".to_string(), nominal_ms: 0.1, gate: true },
+                EvalStageSpec { name: "Stage 1 Physics".to_string(), nominal_ms: 1.0, gate: true },
             ]
         }
 
@@ -2682,10 +2424,7 @@ mod tests {
         }
 
         fn var_bounds(&self) -> Vec<(String, f64, f64)> {
-            vec![
-                ("x0".to_string(), 0.0, 1.0),
-                ("x1".to_string(), 0.0, 1.0),
-            ]
+            vec![("x0".to_string(), 0.0, 1.0), ("x1".to_string(), 0.0, 1.0)]
         }
 
         fn baseline(&self) -> Option<Vec<f64>> {
@@ -2754,8 +2493,8 @@ mod tests {
             store_snapshots: false,
         };
         let cancel = AtomicBool::new(false);
-        let res = run_topopt_study(&prob, &cfg, &cancel, None)
-            .expect("FD polish near Stage-0 gate cliff should succeed");
+        let res =
+            run_topopt_study(&prob, &cfg, &cancel, None).expect("FD polish near Stage-0 gate cliff should succeed");
         let base = res.baseline_candidate.as_ref().expect("baseline expected");
         assert!(base.feasible);
         let best_idx = res.best_feasible_index.expect("feasible polished design expected");
@@ -2775,15 +2514,10 @@ mod tests {
 
         // Tight one-sided FD budget (`7 < 4*d`) exercises Pass-1 backward cliff recovery and
         // clean NaN abort on mid-polish budget cutoff without corrupting the L-BFGS-B step.
-        let tight_cfg = TopOptStudyConfig {
-            polish_max_evals: 7,
-            ..cfg
-        };
-        let tight_res = run_topopt_study(&prob, &tight_cfg, &cancel, None)
-            .expect("tight-budget FD polish should abort cleanly");
-        let tight_best_idx = tight_res
-            .best_feasible_index
-            .expect("feasible design expected under tight FD budget");
+        let tight_cfg = TopOptStudyConfig { polish_max_evals: 7, ..cfg };
+        let tight_res =
+            run_topopt_study(&prob, &tight_cfg, &cancel, None).expect("tight-budget FD polish should abort cleanly");
+        let tight_best_idx = tight_res.best_feasible_index.expect("feasible design expected under tight FD budget");
         let tight_best = &tight_res.candidates[tight_best_idx];
         assert!(
             tight_best.objectives[0] < base.objectives[0],

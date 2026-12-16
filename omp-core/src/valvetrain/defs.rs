@@ -2,7 +2,9 @@
 //! hydraulic lost-motion links, valves, springs and camless actuators.
 
 use super::cam::{Family, Lobe};
-use crate::library::{boolean, choice, func, int, interface, num, vec3, Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side};
+use crate::library::{
+    Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side, boolean, choice, func, int, interface, num, vec3,
+};
 use crate::model::FnSpec;
 use std::f64::consts::PI;
 
@@ -11,11 +13,20 @@ pub fn is_vt(kind: &str) -> bool {
     kind.starts_with("vt_")
 }
 
-pub const PROFILES: &[&str] = &["Polynomial 3-4-5", "Polynomial 4-5-6-7 (zero jerk)", "Polydyne (high speed)", "Cycloidal", "Harmonic", "Lift table / data file (spline)"];
+pub const PROFILES: &[&str] = &[
+    "Polynomial 3-4-5",
+    "Polynomial 4-5-6-7 (zero jerk)",
+    "Polydyne (high speed)",
+    "Cycloidal",
+    "Harmonic",
+    "Lift table / data file (spline)",
+];
 /// Generated lobe families.
-pub const GENERATED: &[&str] = &["Polynomial 3-4-5", "Polynomial 4-5-6-7 (zero jerk)", "Polydyne (high speed)", "Cycloidal", "Harmonic"];
+pub const GENERATED: &[&str] =
+    &["Polynomial 3-4-5", "Polynomial 4-5-6-7 (zero jerk)", "Polydyne (high speed)", "Cycloidal", "Harmonic"];
 pub const FACES: &[&str] = &["Flat tappet face", "Crowned (mushroom) tappet face", "Roller"];
-pub const SPRINGS: &[&str] = &["Linear coil spring", "Coil spring with coil bind", "Force over compression (table)", "Pneumatic (gas spring)"];
+pub const SPRINGS: &[&str] =
+    &["Linear coil spring", "Coil spring with coil bind", "Force over compression (table)", "Pneumatic (gas spring)"];
 pub const HYD_MODES: &[&str] = &["Solenoid window (lost motion)", "Closed (rigid oil column)"];
 pub const SPEED_DRIVES: &[&str] = &["Shaft interface (Chrono shaft)", "Speed function"];
 
@@ -25,26 +36,64 @@ fn vi(name: &str, side: Side) -> InterfaceDef {
 
 fn object(kind: &str) -> &'static str {
     match kind {
-        "vt_cam" => "Valvetrain engine: cam lobe (generated or tabulated lift) on a camshaft driven by a Chrono shaft or a speed function",
-        "vt_tappet" => "Valvetrain engine: lumped tappet / bucket / roller lifter with lash and optional hydraulic lash adjuster",
+        "vt_cam" => {
+            "Valvetrain engine: cam lobe (generated or tabulated lift) on a camshaft driven by a Chrono shaft or a speed function"
+        }
+        "vt_tappet" => {
+            "Valvetrain engine: lumped tappet / bucket / roller lifter with lash and optional hydraulic lash adjuster"
+        }
         "vt_pushrod" => "Valvetrain engine: pushrod (axial stiffness, mass, Euler buckling load)",
         "vt_rocker" => "Valvetrain engine: rocker arm / finger follower (ratio, inertia, stiffness, lash)",
         "vt_desmo" => "Valvetrain engine: desmodromic closing arm (positive closing contact, unilateral)",
-        "vt_hydraulic" => "Valvetrain engine: hydraulic lost-motion link (oil chamber with spill valve and refill check valve)",
-        "vt_valve" => "Valvetrain engine: poppet valve (mass, seat contact) with float, bounce and seating-velocity diagnostics",
+        "vt_hydraulic" => {
+            "Valvetrain engine: hydraulic lost-motion link (oil chamber with spill valve and refill check valve)"
+        }
+        "vt_valve" => {
+            "Valvetrain engine: poppet valve (mass, seat contact) with float, bounce and seating-velocity diagnostics"
+        }
         "vt_spring" => "Valvetrain engine: valve spring (linear, coil bind, tabulated or pneumatic)",
-        "vt_actuator" => "Valvetrain engine: camless electro-hydraulic valve actuator (supply and drain spool valves switched at crank angles)",
+        "vt_actuator" => {
+            "Valvetrain engine: camless electro-hydraulic valve actuator (supply and drain spool valves switched at crank angles)"
+        }
         _ => "Valvetrain engine",
     }
 }
 
-fn cv(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, interfaces: Vec<InterfaceDef>, params: Vec<ParamDef>) -> CompDef {
-    CompDef { kind, name, dim: Dim::D0, cat: Cat::Valvetrain, also: &[], icon, chrono: object(kind), description, interfaces, params }
+fn cv(
+    kind: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    description: &'static str,
+    interfaces: Vec<InterfaceDef>,
+    params: Vec<ParamDef>,
+) -> CompDef {
+    CompDef {
+        kind,
+        name,
+        dim: Dim::D0,
+        cat: Cat::Valvetrain,
+        also: &[],
+        icon,
+        chrono: object(kind),
+        description,
+        interfaces,
+        params,
+    }
 }
 
 /// Lift table of a harmonic lobe of 8 mm and 70° flanks, the default of the table profile.
 fn default_table() -> FnSpec {
-    let l = Lobe { family: Family::Harmonic, lift: 0.008, nose: PI, dur_open: 70f64.to_radians(), dur_close: 70f64.to_radians(), ramp_h: 0.0, ramp_dur: 0.0, nose_acc: 0.0, n: 1 };
+    let l = Lobe {
+        family: Family::Harmonic,
+        lift: 0.008,
+        nose: PI,
+        dur_open: 70f64.to_radians(),
+        dur_close: 70f64.to_radians(),
+        ramp_h: 0.0,
+        ramp_dur: 0.0,
+        nose_acc: 0.0,
+        n: 1,
+    };
     FnSpec::Table { pts: (0..72).map(|i| [i as f64 * 5.0, l.eval((i as f64 * 5.0).to_radians())[0] * 1e3]).collect() }
 }
 
@@ -75,6 +124,63 @@ fn link_params(k_default: f64, k_help: &'static str) -> Vec<ParamDef> {
         num("k_in", "Stiffness of the entering contact", "Stiffness", "N/mm", k_default).help(k_help),
         num("zeta", "Damping ratio of the entering contact", "Stiffness", "-", 0.1).help("Contact damping c = 2·ζ·sqrt(k·m) with the mass of this component: it dissipates the impact energy of the take-up of the lash and of the re-contact after float. ζ = 0.05…0.2 for steel contacts."),
     ]
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `vt_pushrod`.
+    pub struct VtPushrodParams {
+        mass: num("Mass", "Main", "g", 55.0)
+            .help("Mass of the rod including the cups (half moves with each end)."),
+        length: num("Length", "Main", "mm", 200.0)
+            .help("Overall length L [mm] of the pushrod between cup centers; governs axial stiffness E·A/L and Euler buckling load π²·E·I/(K·L)²."),
+        diameter: num("Outer diameter", "Main", "mm", 8.0)
+            .help("Outer diameter [mm] of the pushrod (tube or solid rod); sets cross-sectional area A and second moment of area I."),
+        wall: num("Wall thickness", "Main", "mm", 1.2)
+            .help("0 for a solid rod."),
+        e_mod: num("Young's modulus", "Main", "GPa", 210.0)
+            .help("210 steel, 70 aluminium, 115 titanium."),
+        k_end: num("End factor of the buckling length", "Main", "-", 1.0)
+            .help("Effective length factor K of the Euler load π²·E·I/(K·L)²: 1 for pinned ends (ball-and-cup)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `vt_spring`.
+    pub struct VtSpringParams {
+        spring_type("type"): choice("Type", "Spring", SPRINGS, SPRINGS[0])
+            .help("Spring force law: linear coil F = F₀ + k·x, coil spring with extra coil-bind stiffness above bind_at, piecewise-linear force table, or polytropic pneumatic gas spring."),
+        preload: num("Installed force (valve closed)", "Spring", "N", 200.0)
+            .when("type", &["Linear coil spring", "Coil spring with coil bind"])
+            .help("Force with the valve on its seat (installed height)."),
+        rate: num("Spring rate", "Spring", "N/mm", 30.0)
+            .when("type", &["Linear coil spring", "Coil spring with coil bind"])
+            .help("Linear coil spring stiffness k [N/mm] in F(x) = F₀ + k·x over valve lift x."),
+        bind_at: num("Compression to coil bind", "Spring", "mm", 11.5)
+            .when("type", &["Coil spring with coil bind"])
+            .help("Valve lift at which the coils touch: above it the spring gets the extra rate below."),
+        bind_rate: num("Extra rate after bind", "Spring", "N/mm", 600.0)
+            .when("type", &["Coil spring with coil bind"])
+            .help("Additional coil-bind stiffness [N/mm] added to the spring rate once compression exceeds Compression to coil bind."),
+        table: func("Force over compression", "Spring", "compression [mm]", "N", FnSpec::Table { pts: vec![[0.0, 200.0], [6.0, 380.0], [12.0, 560.0]] })
+            .when("type", &["Force over compression (table)"])
+            .help("Total force of the spring over the compression from the seat (the valve lift), piecewise linear (progressive and beehive springs)."),
+        area: num("Piston area", "Spring", "mm²", 200.0)
+            .when("type", &["Pneumatic (gas spring)"])
+            .help("Effective piston area A [mm²] of the pneumatic valve spring in F(x) = A·(p₀·(V₀/(V₀ − A·x))^γ − p_atm)."),
+        p0: num("Charge pressure (absolute)", "Spring", "bar", 10.0)
+            .when("type", &["Pneumatic (gas spring)"])
+            .help("Pressure at the seat: the installed force is A·(p₀ − p_atm)."),
+        v0: num("Charge volume", "Spring", "cm³", 15.0)
+            .when("type", &["Pneumatic (gas spring)"])
+            .help("Gas chamber volume V₀ [cm³] with the valve on its seat (x = 0); smaller V₀ increases spring progressivity."),
+        gamma: num("Polytropic exponent", "Spring", "-", 1.4)
+            .when("type", &["Pneumatic (gas spring)"])
+            .help("Polytropic gas exponent γ [-] in p(x) = p₀·(V₀/(V₀ − A·x))^γ (1.4 for adiabatic diatomic gas, 1.0 for isothermal)."),
+        damping: num("Friction damping", "Spring", "N·s/m", 25.0)
+            .help("Damping of the coils (coil clash, friction, internal damping): 10…60 N·s/m."),
+        mass: num("Mass of the spring", "Spring", "g", 36.0)
+            .help("One third of it moves with the valve as an added mass."),
+    }
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -131,14 +237,7 @@ pub fn defs() -> Vec<CompDef> {
             "║",
             "Pushrod of an overhead-valve train: an axial spring of the stiffness E·A/L (tube or solid rod, in series with the stiffness of the contacts around it) and the mass m, which is lumped half onto the component before and half onto the one after it. The channels give the compression of the rod and the load ratio to its Euler buckling load (pinned ends). Wire 'in' to the follower and 'out' to the rocker.",
             vec![vi("in", Side::Left), vi("out", Side::Right)],
-            vec![
-                num("mass", "Mass", "Main", "g", 55.0).help("Mass of the rod including the cups (half moves with each end)."),
-                num("length", "Length", "Main", "mm", 200.0).help("Overall length L [mm] of the pushrod between cup centers; governs axial stiffness E·A/L and Euler buckling load π²·E·I/(K·L)²."),
-                num("diameter", "Outer diameter", "Main", "mm", 8.0).help("Outer diameter [mm] of the pushrod (tube or solid rod); sets cross-sectional area A and second moment of area I."),
-                num("wall", "Wall thickness", "Main", "mm", 1.2).help("0 for a solid rod."),
-                num("e_mod", "Young's modulus", "Main", "GPa", 210.0).help("210 steel, 70 aluminium, 115 titanium."),
-                num("k_end", "End factor of the buckling length", "Main", "-", 1.0).help("Effective length factor K of the Euler load π²·E·I/(K·L)²: 1 for pinned ends (ball-and-cup)."),
-            ],
+            VtPushrodParams::param_defs(),
         ),
         cv(
             "vt_rocker",
@@ -234,20 +333,7 @@ pub fn defs() -> Vec<CompDef> {
             "≋",
             "Valve spring from the seat (ground) onto the valve: the force on the valve F(x) closes it. Linear coil spring F = F₀ + k·x with the installed force F₀, a coil bind (extra stiffness after the coils touch), a force table or a pneumatic gas spring F = A·(p₀·(V₀/(V₀ − A·x))^γ − p_atm) (very high speed engines). The damping is the friction damping of the coils. One third of the mass of the spring moves with the valve (the surge of the coils is not resolved). Several springs (dual or triple) wired to the same valve act in parallel. Wire 'valve' to the 'spring' interface of the valve.",
             vec![vi("valve", Side::Top)],
-            vec![
-                choice("type", "Type", "Spring", SPRINGS, SPRINGS[0]).help("Spring force law: linear coil F = F₀ + k·x, coil spring with extra coil-bind stiffness above bind_at, piecewise-linear force table, or polytropic pneumatic gas spring."),
-                num("preload", "Installed force (valve closed)", "Spring", "N", 200.0).when("type", &["Linear coil spring", "Coil spring with coil bind"]).help("Force with the valve on its seat (installed height)."),
-                num("rate", "Spring rate", "Spring", "N/mm", 30.0).when("type", &["Linear coil spring", "Coil spring with coil bind"]).help("Linear coil spring stiffness k [N/mm] in F(x) = F₀ + k·x over valve lift x."),
-                num("bind_at", "Compression to coil bind", "Spring", "mm", 11.5).when("type", &["Coil spring with coil bind"]).help("Valve lift at which the coils touch: above it the spring gets the extra rate below."),
-                num("bind_rate", "Extra rate after bind", "Spring", "N/mm", 600.0).when("type", &["Coil spring with coil bind"]).help("Additional coil-bind stiffness [N/mm] added to the spring rate once compression exceeds Compression to coil bind."),
-                func("table", "Force over compression", "Spring", "compression [mm]", "N", FnSpec::Table { pts: vec![[0.0, 200.0], [6.0, 380.0], [12.0, 560.0]] }).when("type", &["Force over compression (table)"]).help("Total force of the spring over the compression from the seat (the valve lift), piecewise linear (progressive and beehive springs)."),
-                num("area", "Piston area", "Spring", "mm²", 200.0).when("type", &["Pneumatic (gas spring)"]).help("Effective piston area A [mm²] of the pneumatic valve spring in F(x) = A·(p₀·(V₀/(V₀ − A·x))^γ − p_atm)."),
-                num("p0", "Charge pressure (absolute)", "Spring", "bar", 10.0).when("type", &["Pneumatic (gas spring)"]).help("Pressure at the seat: the installed force is A·(p₀ − p_atm)."),
-                num("v0", "Charge volume", "Spring", "cm³", 15.0).when("type", &["Pneumatic (gas spring)"]).help("Gas chamber volume V₀ [cm³] with the valve on its seat (x = 0); smaller V₀ increases spring progressivity."),
-                num("gamma", "Polytropic exponent", "Spring", "-", 1.4).when("type", &["Pneumatic (gas spring)"]).help("Polytropic gas exponent γ [-] in p(x) = p₀·(V₀/(V₀ − A·x))^γ (1.4 for adiabatic diatomic gas, 1.0 for isothermal)."),
-                num("damping", "Friction damping", "Spring", "N·s/m", 25.0).help("Damping of the coils (coil clash, friction, internal damping): 10…60 N·s/m."),
-                num("mass", "Mass of the spring", "Spring", "g", 36.0).help("One third of it moves with the valve as an added mass."),
-            ],
+            VtSpringParams::param_defs(),
         ),
         cv(
             "vt_actuator",
@@ -277,6 +363,16 @@ pub fn defs() -> Vec<CompDef> {
             ],
         ),
     ]
+}
+
+/// Per-attribute help overrides for the valvetrain domain (all help is inline on `ParamDef`).
+pub fn specific_help(_kind: &str, _key: &str) -> Option<&'static str> {
+    None
+}
+
+/// Usage notes of the valvetrain components for [`crate::domain_registry::DomainDescriptor`].
+pub fn channel_notes(kind: &str) -> Option<&'static str> {
+    if is_vt(kind) { Some(notes(kind)) } else { None }
 }
 
 /// Usage notes of the valvetrain components (component documentation).

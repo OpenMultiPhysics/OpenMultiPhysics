@@ -63,28 +63,70 @@ const TRI_DUNAVANT_7: [([f64; 3], f64); 7] = [
 
 // 12-point Gauss-Legendre nodes/weights on [-1, 1], mapped to theta in [0, pi/2].
 const GL12_X: [f64; 12] = [
-    -0.9815606342467192, -0.9041172563704749, -0.7699026741943047, -0.5873179542866175,
-    -0.3678314989981802, -0.1252334085114689, 0.1252334085114689, 0.3678314989981802,
-    0.5873179542866175, 0.7699026741943047, 0.9041172563704749, 0.9815606342467192,
+    -0.9815606342467192,
+    -0.9041172563704749,
+    -0.7699026741943047,
+    -0.5873179542866175,
+    -0.3678314989981802,
+    -0.1252334085114689,
+    0.1252334085114689,
+    0.3678314989981802,
+    0.5873179542866175,
+    0.7699026741943047,
+    0.9041172563704749,
+    0.9815606342467192,
 ];
 const GL12_W: [f64; 12] = [
-    0.04717533638651183, 0.10693932599531843, 0.16007832854334622, 0.20316742672306592,
-    0.2334925365383548, 0.24914704581340277, 0.24914704581340277, 0.2334925365383548,
-    0.20316742672306592, 0.16007832854334622, 0.10693932599531843, 0.04717533638651183,
+    0.04717533638651183,
+    0.10693932599531843,
+    0.16007832854334622,
+    0.20316742672306592,
+    0.2334925365383548,
+    0.24914704581340277,
+    0.24914704581340277,
+    0.2334925365383548,
+    0.20316742672306592,
+    0.16007832854334622,
+    0.10693932599531843,
+    0.04717533638651183,
 ];
 
 // 16-point Gauss-Laguerre nodes/weights (integral_0^inf exp(-u) f(u) du).
 const LAG16_U: [f64; 16] = [
-    0.08764941047892784, 0.46269632891508083, 1.1410577748312269, 2.1292836450983806,
-    3.4370866338932066, 5.078018614549768, 7.070338535048234, 9.438314336391939,
-    12.214223368866159, 15.441527368781617, 19.180156856753135, 23.515905693991908,
-    28.57872974288214, 34.583398702286626, 41.94045264768833, 51.70116033954332,
+    0.08764941047892784,
+    0.46269632891508083,
+    1.1410577748312269,
+    2.1292836450983806,
+    3.4370866338932066,
+    5.078018614549768,
+    7.070338535048234,
+    9.438314336391939,
+    12.214223368866159,
+    15.441527368781617,
+    19.180156856753135,
+    23.515905693991908,
+    28.57872974288214,
+    34.583398702286626,
+    41.94045264768833,
+    51.70116033954332,
 ];
 const LAG16_W: [f64; 16] = [
-    0.206151714957801, 0.3310578549508841, 0.2657957776442142, 0.13629693429637754,
-    0.04732892869412522, 0.011299900080339453, 0.0018490709435263116, 0.00020427191530827846,
-    1.48445868739813e-05, 6.828319330871199e-07, 1.8810248410796733e-08, 2.8623502429728816e-10,
-    2.127079033224103e-12, 6.297967002517867e-15, 5.0504737000355125e-18, 4.161462370372855e-22,
+    0.206151714957801,
+    0.3310578549508841,
+    0.2657957776442142,
+    0.13629693429637754,
+    0.04732892869412522,
+    0.011299900080339453,
+    0.0018490709435263116,
+    0.00020427191530827846,
+    1.48445868739813e-05,
+    6.828319330871199e-07,
+    1.8810248410796733e-08,
+    2.8623502429728816e-10,
+    2.127079033224103e-12,
+    6.297967002517867e-15,
+    5.0504737000355125e-18,
+    4.161462370372855e-22,
 ];
 
 /// A single triangular panel with outward unit normal into the fluid.
@@ -111,11 +153,7 @@ impl PanelTri {
         }
         let area = 0.5 * len;
         let normal = [cr[0] / len, cr[1] / len, cr[2] / len];
-        let center = [
-            (a[0] + b[0] + c[0]) / 3.0,
-            (a[1] + b[1] + c[1]) / 3.0,
-            (a[2] + b[2] + c[2]) / 3.0,
-        ];
+        let center = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
         Some(Self { a, b, c, center, normal, area })
     }
 
@@ -133,11 +171,7 @@ impl PanelTri {
 
     /// Ensure the normal matches an approximate outward hint direction (`dot(normal, hint) >= 0`).
     pub fn oriented_like(self, hint: [f64; 3]) -> Self {
-        if dot3(self.normal, hint) < 0.0 {
-            self.flipped()
-        } else {
-            self
-        }
+        if dot3(self.normal, hint) < 0.0 { self.flipped() } else { self }
     }
 }
 
@@ -168,13 +202,7 @@ impl WettedMesh {
     }
 
     /// Generate a vertical circular spar cylinder (`z in [-draft, 0]`) with flat bottom disk.
-    pub fn spar_cylinder(
-        radius: f64,
-        draft: f64,
-        n_theta: usize,
-        n_r_bot: usize,
-        n_z: usize,
-    ) -> Self {
+    pub fn spar_cylinder(radius: f64, draft: f64, n_theta: usize, n_r_bot: usize, n_z: usize) -> Self {
         let mut panels = Vec::new();
         append_vertical_cylinder(&mut panels, 0.0, 0.0, radius, -draft, 0.0, n_theta, n_z);
         append_horizontal_disk(&mut panels, 0.0, 0.0, radius, -draft, false, n_theta, n_r_bot);
@@ -241,13 +269,7 @@ impl WettedMesh {
         let panels = self
             .panels
             .iter()
-            .filter_map(|p| {
-                PanelTri::from_vertices(
-                    add3(p.a, offset),
-                    add3(p.b, offset),
-                    add3(p.c, offset),
-                )
-            })
+            .filter_map(|p| PanelTri::from_vertices(add3(p.a, offset), add3(p.b, offset), add3(p.c, offset)))
             .collect();
         Self { panels }
     }
@@ -259,17 +281,10 @@ impl WettedMesh {
         let xform = |v: [f64; 3]| -> [f64; 3] {
             let y = v[1] - pivot[1];
             let z = v[2] - pivot[2];
-            [
-                v[0],
-                pivot[1] + y * c - z * s,
-                pivot[2] + y * s + z * c + dz,
-            ]
+            [v[0], pivot[1] + y * c - z * s, pivot[2] + y * s + z * c + dz]
         };
-        let panels = self
-            .panels
-            .iter()
-            .filter_map(|p| PanelTri::from_vertices(xform(p.a), xform(p.b), xform(p.c)))
-            .collect();
+        let panels =
+            self.panels.iter().filter_map(|p| PanelTri::from_vertices(xform(p.a), xform(p.b), xform(p.c))).collect();
         Self { panels }
     }
 
@@ -321,12 +336,7 @@ pub struct HydrostaticsResult {
 }
 
 /// Compute exact Gauss-theorem hydrostatics on a wetted panel mesh (`z <= 0`).
-pub fn compute_hydrostatics(
-    wetted: &WettedMesh,
-    cog: [f64; 3],
-    rho: f64,
-    g: f64,
-) -> HydrostaticsResult {
+pub fn compute_hydrostatics(wetted: &WettedMesh, cog: [f64; 3], rho: f64, g: f64) -> HydrostaticsResult {
     let mut vol = 0.0;
     let mut mx = 0.0;
     let mut my = 0.0;
@@ -370,11 +380,7 @@ pub fn compute_hydrostatics(
     let zb = mz / vol_safe;
 
     let awp_pos = awp.max(0.0);
-    let (xf, yf) = if awp_pos > 1e-15 {
-        (ax / awp_pos, ay / awp_pos)
-    } else {
-        (0.0, 0.0)
-    };
+    let (xf, yf) = if awp_pos > 1e-15 { (ax / awp_pos, ay / awp_pos) } else { (0.0, 0.0) };
 
     // Centroidal waterplane second moments about center of flotation (x_f, y_f) for BM_T, BM_L
     let ixx_cf = (ixx_o - awp_pos * yf * yf).max(0.0);
@@ -471,7 +477,7 @@ pub fn righting_curve_gz(
                 (h.displaced_volume, h.center_of_buoyancy)
             };
             let mut lo = -2.0 * span; // deep submergence -> larger volume
-            let mut hi = 2.0 * span;  // raised high -> smaller volume
+            let mut hi = 2.0 * span; // raised high -> smaller volume
             for _ in 0..42 {
                 let mid = 0.5 * (lo + hi);
                 let (v_mid, _) = eval_at_dz(mid);
@@ -485,13 +491,7 @@ pub fn righting_curve_gz(
             let (v_eq, cob) = eval_at_dz(dz_eq);
             // Under right-handed roll +phi around +x, stable body shifts CoB toward -y (so -(y_B - y_G) > 0).
             let gz = -(cob[1] - cog[1]);
-            RightingArmPoint {
-                heel_deg: deg,
-                heave_sinkage_m: dz_eq,
-                cob_y_m: cob[1],
-                gz_m: gz,
-                volume_m3: v_eq,
-            }
+            RightingArmPoint { heel_deg: deg, heave_sinkage_m: dz_eq, cob_y_m: cob[1], gz_m: gz, volume_m3: v_eq }
         })
         .collect()
 }
@@ -650,11 +650,7 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
     for &omega in &cfg.omegas {
         let is_inf = !cfg.free_surface || !omega.is_finite() || omega >= 1e6;
         let is_zero = cfg.free_surface && omega.abs() <= 1e-9;
-        let nu = if cfg.free_surface && !is_inf && !is_zero {
-            omega * omega / cfg.g
-        } else {
-            0.0
-        };
+        let nu = if cfg.free_surface && !is_inf && !is_zero { omega * omega / cfg.g } else { 0.0 };
 
         // Incident wave potential and normal derivative at panel centers (`A = 1 m`)
         let mut phi0 = vec![Complex64::new(0.0, 0.0); n];
@@ -666,20 +662,14 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
                 let exp_term = (nu * p.center[2]).exp() * Complex64::from_polar(1.0, phase);
                 let val = amp_factor * exp_term;
                 phi0[j] = val;
-                let grad_dot_n = Complex64::new(
-                    nu * p.normal[2],
-                    -nu * (cos_b * p.normal[0] + sin_b * p.normal[1]),
-                );
+                let grad_dot_n = Complex64::new(nu * p.normal[2], -nu * (cos_b * p.normal[0] + sin_b * p.normal[1]));
                 dphi0_dn[j] = grad_dot_n * val;
             }
         }
 
         // Assemble complex S and D matrices
         let (s_mat, d_mat) = if !cfg.free_surface || is_zero {
-            (
-                assemble_real_to_complex(&row_blocks, |r| &r.s_plus),
-                assemble_real_to_complex(&row_blocks, |r| &r.d_plus),
-            )
+            (assemble_real_to_complex(&row_blocks, |r| &r.s_plus), assemble_real_to_complex(&row_blocks, |r| &r.d_plus))
         } else if is_inf {
             (
                 assemble_real_to_complex(&row_blocks, |r| &r.s_minus),
@@ -788,7 +778,10 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
             let mut p_abs = 0.0;
             for j in 0..6 {
                 for k in 0..6 {
-                    p_abs += 0.5 * omega * omega * (rao[j].conj() * Complex64::new(cfg.external_damping_6x6[j][k], 0.0) * rao[k]).re;
+                    p_abs += 0.5
+                        * omega
+                        * omega
+                        * (rao[j].conj() * Complex64::new(cfg.external_damping_6x6[j][k], 0.0) * rao[k]).re;
                 }
             }
             let iw = Complex64::new(0.0, omega);
@@ -1070,19 +1063,12 @@ struct RowRankine {
     d_minus: Vec<f64>,
 }
 
-fn assemble_real_to_complex(
-    rows: &[RowRankine],
-    pick: fn(&RowRankine) -> &[f64],
-) -> Mat<Complex64> {
+fn assemble_real_to_complex(rows: &[RowRankine], pick: fn(&RowRankine) -> &[f64]) -> Mat<Complex64> {
     let n = rows.len();
     Mat::from_fn(n, n, |i, j| Complex64::new(pick(&rows[i])[j], 0.0))
 }
 
-fn assemble_wave_matrices(
-    mesh: &WettedMesh,
-    rows: &[RowRankine],
-    nu: f64,
-) -> (Mat<Complex64>, Mat<Complex64>) {
+fn assemble_wave_matrices(mesh: &WettedMesh, rows: &[RowRankine], nu: f64) -> (Mat<Complex64>, Mat<Complex64>) {
     let n = mesh.panels.len();
     let wave_rows: Vec<(Vec<Complex64>, Vec<Complex64>)> = (0..n)
         .into_par_iter()
@@ -1160,12 +1146,7 @@ fn tri_rankine_exact(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], n: [f64
 /// Deep-water free-surface wave Green function `G_wave(x, xi; nu)` (`4*pi` normalization,
 /// `e^{+i*omega*t}` outgoing wave convention) and its normal derivative wrt source `xi`,
 /// `nabla_xi G_wave . n_xi`.
-fn g_wave_and_grad_n(
-    x: [f64; 3],
-    xi: [f64; 3],
-    n_xi: [f64; 3],
-    nu: f64,
-) -> (Complex64, Complex64) {
+fn g_wave_and_grad_n(x: [f64; 3], xi: [f64; 3], n_xi: [f64; 3], nu: f64) -> (Complex64, Complex64) {
     let dx = x[0] - xi[0];
     let dy = x[1] - xi[1];
     let z_sum = x[2] + xi[2]; // <= 0
@@ -1256,14 +1237,8 @@ fn kochin_mean_drift(
             let dphase_dth = nu * (-rx * st + ry * ct);
             let de_dth = Complex64::new(0.0, dphase_dth) * e;
 
-            let factor_n = Complex64::new(
-                nu * p.normal[2],
-                nu * (ct * p.normal[0] + st * p.normal[1]),
-            );
-            let dfactor_dth = Complex64::new(
-                0.0,
-                nu * (-st * p.normal[0] + ct * p.normal[1]),
-            );
+            let factor_n = Complex64::new(nu * p.normal[2], nu * (ct * p.normal[0] + st * p.normal[1]));
+            let dfactor_dth = Complex64::new(0.0, nu * (-st * p.normal[0] + ct * p.normal[1]));
             let de_dn = factor_n * e;
             let d2e_dndth = dfactor_dth * e + factor_n * de_dth;
 
@@ -1291,29 +1266,16 @@ fn kochin_mean_drift(
     let cg = omega / (2.0 * nu);
     let abs_momentum = if cg > 0.0 { p_abs / cg } else { 0.0 };
     let pre = rho * nu * nu / (8.0 * PI);
-    [
-        pre * fx_int + abs_momentum * cos_b,
-        pre * fy_int + abs_momentum * sin_b,
-        (rho * nu / (8.0 * PI)) * mz_int,
-    ]
+    [pre * fx_int + abs_momentum * cos_b, pre * fy_int + abs_momentum * sin_b, (rho * nu / (8.0 * PI)) * mz_int]
 }
 
 // ================================================================================================
 // Mesh Primitives & Exact Plane Clipping
 // ================================================================================================
 
-fn sphere_patch(
-    r: f64,
-    z_center: f64,
-    theta_start: f64,
-    theta_end: f64,
-    n_lat: usize,
-    n_lon: usize,
-) -> WettedMesh {
+fn sphere_patch(r: f64, z_center: f64, theta_start: f64, theta_end: f64, n_lat: usize, n_lon: usize) -> WettedMesh {
     let mut panels = Vec::new();
-    let pt = |t: f64, p: f64| -> [f64; 3] {
-        [r * t.sin() * p.cos(), r * t.sin() * p.sin(), z_center + r * t.cos()]
-    };
+    let pt = |t: f64, p: f64| -> [f64; 3] { [r * t.sin() * p.cos(), r * t.sin() * p.sin(), z_center + r * t.cos()] };
     for i in 0..n_lat {
         let t0 = theta_start + (theta_end - theta_start) * (i as f64) / (n_lat as f64);
         let t1 = theta_start + (theta_end - theta_start) * ((i + 1) as f64) / (n_lat as f64);
@@ -1429,11 +1391,7 @@ fn clip_tri_z_le_zero(p: PanelTri, out: &mut Vec<PanelTri>) {
         if in_cur != in_nxt {
             let denom = nxt[2] - cur[2];
             let t = if denom.abs() > 1e-18 { -cur[2] / denom } else { 0.5 }.clamp(0.0, 1.0);
-            clipped.push([
-                cur[0] + t * (nxt[0] - cur[0]),
-                cur[1] + t * (nxt[1] - cur[1]),
-                0.0,
-            ]);
+            clipped.push([cur[0] + t * (nxt[0] - cur[0]), cur[1] + t * (nxt[1] - cur[1]), 0.0]);
         }
     }
     if clipped.len() >= 3 {
@@ -1462,11 +1420,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -1477,11 +1431,7 @@ fn norm3(a: [f64; 3]) -> f64 {
 #[inline]
 fn perp_to_axis(v: [f64; 3], axis_unit: [f64; 3]) -> [f64; 3] {
     let para = dot3(v, axis_unit);
-    [
-        v[0] - para * axis_unit[0],
-        v[1] - para * axis_unit[1],
-        v[2] - para * axis_unit[2],
-    ]
+    [v[0] - para * axis_unit[0], v[1] - para * axis_unit[1], v[2] - para * axis_unit[2]]
 }
 
 #[cfg(test)]
@@ -1493,12 +1443,7 @@ mod tests {
         let r = 5.0;
         let rho = 1025.0;
         let mesh = WettedMesh::full_sphere(r, 10, 20);
-        let cfg = BemConfig {
-            rho,
-            free_surface: false,
-            omegas: vec![1.0],
-            ..Default::default()
-        };
+        let cfg = BemConfig { rho, free_surface: false, omegas: vec![1.0], ..Default::default() };
         let res = solve_bem(&mesh, &cfg);
         let exact = (2.0 / 3.0) * PI * rho * r.powi(3);
         let rel = (res.points[0].added_mass[2][2] - exact).abs() / exact;
@@ -1521,13 +1466,8 @@ mod tests {
 
         // Haskind damping consistency and Hulme high/low limits
         let w_mid = (1.0 * g / r).sqrt();
-        let cfg = BemConfig {
-            rho,
-            g,
-            free_surface: true,
-            omegas: vec![0.0, w_mid, f64::INFINITY],
-            ..Default::default()
-        };
+        let cfg =
+            BemConfig { rho, g, free_surface: true, omegas: vec![0.0, w_mid, f64::INFINITY], ..Default::default() };
         let res = solve_bem(&hemi, &cfg);
         let disp = rho * v_exact;
         // Floating hemisphere: A33(0) ~ 0.830951 * rho * V_hemi, A33(inf) = 0.5 * rho * V_hemi

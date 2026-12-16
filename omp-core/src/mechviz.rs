@@ -111,9 +111,21 @@ fn role_of(kind: &str) -> &'static str {
         "rsda" | "torsion_spring" => "rspring",
         "gear" | "gearbox" | "planetary" | "gear_3d" | "pulley" | "screw" | "rack_pinion" | "elastic_gear" => "gear",
         "clutch" | "brake" | "freewheel" | "torque_converter" => "clutch",
-        "motor_speed" | "motor_angle" | "torque_source" | "applied_torque" | "engine" | "motor_rot" | "motor_lin" | "motor_driveline" | "motor_driveline_lin" | "lin_actuator" | "hydraulic_actuator" | "prescribed_motion" => "source",
+        "motor_speed"
+        | "motor_angle"
+        | "torque_source"
+        | "applied_torque"
+        | "engine"
+        | "motor_rot"
+        | "motor_lin"
+        | "motor_driveline"
+        | "motor_driveline_lin"
+        | "lin_actuator"
+        | "hydraulic_actuator"
+        | "prescribed_motion" => "source",
         "force" | "pressure" => "load",
-        "revolute" | "spherical" | "prismatic" | "cylindrical" | "universal" | "fixed_joint" | "planar" | "rev_sph" | "rev_trans" | "oldham" | "rev_prismatic" => "joint",
+        "revolute" | "spherical" | "prismatic" | "cylindrical" | "universal" | "fixed_joint" | "planar" | "rev_sph"
+        | "rev_trans" | "oldham" | "rev_prismatic" => "joint",
         "vt_cam" => "vt_cam",
         "vt_valve" => "vt_valve",
         "vt_spring" => "vt_spring",
@@ -127,11 +139,18 @@ use crate::circuit::viz::route;
 
 /// Whether the component is part of the mechanical schematic.
 fn is_mech(c: &crate::model::Component) -> bool {
-    if super::circuit::is_circuit(&c.kind) || c.kind.starts_with("gas_") || c.kind.starts_with("th_") || c.kind.starts_with("chem_") {
+    if super::circuit::is_circuit(&c.kind)
+        || c.kind.starts_with("gas_")
+        || c.kind.starts_with("th_")
+        || c.kind.starts_with("chem_")
+    {
         return false;
     }
     match library::def(&c.kind) {
-        Some(d) => d.cat != Cat::Electric && d.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Valvetrain)),
+        Some(d) => {
+            d.cat != Cat::Electric
+                && d.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Valvetrain))
+        }
         None => false,
     }
 }
@@ -177,14 +196,40 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         lo[1] = lo[1].min(c.pos[1] - 0.5 * size[1]);
         hi[0] = hi[0].max(c.pos[0] + 0.5 * size[0]);
         hi[1] = hi[1].max(c.pos[1] + 0.5 * size[1]);
-        let ch: Vec<(String, usize)> = res.channels.iter().enumerate().filter(|(_, m)| m.comp == c.name).map(|(i, m)| (m.name.clone(), i)).collect();
+        let ch: Vec<(String, usize)> = res
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.comp == c.name)
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect();
         let p = crate::assemble::P { comp: c, project, case: res.case };
         let mut par = vec![];
-        for k in ["k", "c", "inertia", "ratio", "tmax", "ra", "rb", "t0", "epicyclic", "internal", "teeth_a", "teeth_b", "teeth_in", "teeth_out", "teeth_sun", "teeth_ring", "rate", "damping"] {
+        for k in [
+            "k",
+            "c",
+            "inertia",
+            "ratio",
+            "tmax",
+            "ra",
+            "rb",
+            "t0",
+            "epicyclic",
+            "internal",
+            "teeth_a",
+            "teeth_b",
+            "teeth_in",
+            "teeth_out",
+            "teeth_sun",
+            "teeth_ring",
+            "rate",
+            "damping",
+        ] {
             if let Ok(v) = p.num(k)
-                && library::def(&c.kind).is_some_and(|d| d.param(k).is_some()) {
-                    par.push((k.to_string(), v));
-                }
+                && library::def(&c.kind).is_some_and(|d| d.param(k).is_some())
+            {
+                par.push((k.to_string(), v));
+            }
         }
         meta.push(CompMeta {
             dir: unit3(p.vec3("dir").unwrap_or([0.0, 0.0, 1.0])),
@@ -197,7 +242,16 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
             shaft_wired: false,
         });
         index.insert(c.id, ci);
-        layout.comps.push(MechGeo { name: c.name.clone(), kind: c.kind.clone(), role: role_of(&c.kind).into(), pos: c.pos, size, pins, ch, par });
+        layout.comps.push(MechGeo {
+            name: c.name.clone(),
+            kind: c.kind.clone(),
+            role: role_of(&c.kind).into(),
+            pos: c.pos,
+            size,
+            pins,
+            ch,
+            par,
+        });
     }
     if layout.comps.is_empty() {
         return None;
@@ -206,7 +260,10 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     for (ci, con) in project.connections.iter().enumerate() {
         let ka = (con.a.comp, con.a.interface.clone());
         let kb = (con.b.comp, con.b.interface.clone());
-        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb)) else { continue };
+        let (Some(&(ca, ia, pa, da)), Some(&(cb, ib, pb, db))) = (interface_geo.get(&ka), interface_geo.get(&kb))
+        else {
+            continue;
+        };
         let pts = if (con.auto_sides || con.ends.is_some())
             && let Some((mp, _, _)) = map_paths.get(ci).and_then(|o| o.as_ref())
             && mp.len() >= 2
@@ -288,7 +345,8 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
 
     let nt = res.time.len();
     let ch = |c: &MechGeo, name: &str| c.ch.iter().find(|x| x.0 == name).map(|x| x.1);
-    let val = |ci: Option<usize>, k: usize| ci.and_then(|i| res.data.get(i)).and_then(|d| d.get(k)).copied().unwrap_or(0.0);
+    let val =
+        |ci: Option<usize>, k: usize| ci.and_then(|i| res.data.get(i)).and_then(|d| d.get(k)).copied().unwrap_or(0.0);
     let par = |c: &MechGeo, n: &str| c.par.iter().find(|x| x.0 == n).map(|x| x.1).unwrap_or(0.0);
     let bodies: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "body").collect();
     let grounds: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "ground").collect();
@@ -345,7 +403,8 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     };
     let comp_pos = |ci: usize, k: usize| -> Option<[f64; 3]> {
         let g = &layout.comps[ci];
-        ch(g, "position x").map(|_| [val(ch(g, "position x"), k), val(ch(g, "position y"), k), val(ch(g, "position z"), k)])
+        ch(g, "position x")
+            .map(|_| [val(ch(g, "position x"), k), val(ch(g, "position y"), k), val(ch(g, "position z"), k)])
     };
     let comp_quat = |ci: usize, k: usize| -> Option<[f64; 4]> {
         let g = &layout.comps[ci];
@@ -380,7 +439,8 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                         e_el += val(ch(c, "elastic energy"), k);
                         p_dis += par(c, "c") * val(ch(c, "twist rate"), k).powi(2);
                     } else {
-                        let (t, w, a) = (val(ch(c, "torque"), k), val(ch(c, "angular rate"), k), val(ch(c, "angle"), k));
+                        let (t, w, a) =
+                            (val(ch(c, "torque"), k), val(ch(c, "angular rate"), k), val(ch(c, "angle"), k));
                         p_abs[i] = -t * w;
                         e_el += 0.5 * par(c, "k") * a * a;
                         p_dis += par(c, "c") * w * w;
@@ -398,16 +458,36 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                         "motor_driveline_lin" => val(ch(c, "force"), k) * val(ch(c, "speed"), k),
                         "applied_torque" => val(ch(c, "applied torque"), k) * val(ch(c, "shaft speed"), k),
                         "prescribed_motion" => {
-                            let f = [val(ch(c, "reaction Fx"), k), val(ch(c, "reaction Fy"), k), val(ch(c, "reaction Fz"), k)];
-                            let t = [val(ch(c, "reaction Tx"), k), val(ch(c, "reaction Ty"), k), val(ch(c, "reaction Tz"), k)];
-                            let v = [val(ch(c, "imposed velocity x"), k), val(ch(c, "imposed velocity y"), k), val(ch(c, "imposed velocity z"), k)];
+                            let f = [
+                                val(ch(c, "reaction Fx"), k),
+                                val(ch(c, "reaction Fy"), k),
+                                val(ch(c, "reaction Fz"), k),
+                            ];
+                            let t = [
+                                val(ch(c, "reaction Tx"), k),
+                                val(ch(c, "reaction Ty"), k),
+                                val(ch(c, "reaction Tz"), k),
+                            ];
+                            let v = [
+                                val(ch(c, "imposed velocity x"), k),
+                                val(ch(c, "imposed velocity y"), k),
+                                val(ch(c, "imposed velocity z"), k),
+                            ];
                             let w = val(ch(c, "imposed angular velocity"), k);
                             // GetReaction2 is on ground; force/torque on body is -reaction
                             -(dot3(f, v) + dot3(t, meta[i].axis) * w)
                         }
                         "lin_actuator" => {
-                            let f = [val(ch(c, "reaction Fx"), k), val(ch(c, "reaction Fy"), k), val(ch(c, "reaction Fz"), k)];
-                            let t = [val(ch(c, "reaction Tx"), k), val(ch(c, "reaction Ty"), k), val(ch(c, "reaction Tz"), k)];
+                            let f = [
+                                val(ch(c, "reaction Fx"), k),
+                                val(ch(c, "reaction Fy"), k),
+                                val(ch(c, "reaction Fz"), k),
+                            ];
+                            let t = [
+                                val(ch(c, "reaction Tx"), k),
+                                val(ch(c, "reaction Ty"), k),
+                                val(ch(c, "reaction Tz"), k),
+                            ];
                             let va = peer_of(i, "A").map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
                             let vb = peer_of(i, "B").map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
                             let wa = peer_of(i, "A").map(|(pi, _)| comp_omega(pi, k)).unwrap_or([0.0; 3]);
@@ -485,8 +565,14 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                             }
                         }
                         "pressure" => {
-                            let f = [val(ch(c, "resultant force x"), k), val(ch(c, "resultant force y"), k), val(ch(c, "resultant force z"), k)];
-                            let v = peer_of(i, "surface").map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
+                            let f = [
+                                val(ch(c, "resultant force x"), k),
+                                val(ch(c, "resultant force y"), k),
+                                val(ch(c, "resultant force z"), k),
+                            ];
+                            let v = peer_of(i, "surface")
+                                .map(|(pi, iface)| comp_vel(pi, &iface, k, dt))
+                                .unwrap_or([0.0; 3]);
                             dot3(f, v)
                         }
                         _ => 0.0,
@@ -571,7 +657,9 @@ pub mod teeth {
         }
         match (za, zb) {
             (0, 0) => Ok(None),
-            (0, _) | (_, 0) => Err("give the number of teeth of both gears (or leave both at 0 to use the radii / ratio)".into()),
+            (0, _) | (_, 0) => {
+                Err("give the number of teeth of both gears (or leave both at 0 to use the radii / ratio)".into())
+            }
             (a, b) => Ok(Some((a as f64, b as f64))),
         }
     }
@@ -610,7 +698,8 @@ pub mod teeth {
             return [za as u32, zb as u32];
         }
         let small = ra.abs().min(rb.abs()).max(1e-12);
-        let z = |r: f64| ((DRAW_DEFAULT as f64) * r.abs() / small).round().clamp(DRAW_MIN as f64, DRAW_MAX as f64) as u32;
+        let z =
+            |r: f64| ((DRAW_DEFAULT as f64) * r.abs() / small).round().clamp(DRAW_MIN as f64, DRAW_MAX as f64) as u32;
         [z(ra), z(rb)]
     }
 }
@@ -790,7 +879,10 @@ pub mod glyph {
     fn wire_box(c: [f64; 3], f: &Frame, h: [f64; 3], tone: Tone, out: &mut Vec<Poly>) {
         let p = |a: f64, b: f64, d: f64| add(c, add(add(mul(f.0, a * h[0]), mul(f.1, b * h[1])), mul(f.2, d * h[2])));
         for d in [-1.0, 1.0] {
-            out.push(Poly { pts: vec![p(-1.0, -1.0, d), p(1.0, -1.0, d), p(1.0, 1.0, d), p(-1.0, 1.0, d), p(-1.0, -1.0, d)], tone });
+            out.push(Poly {
+                pts: vec![p(-1.0, -1.0, d), p(1.0, -1.0, d), p(1.0, 1.0, d), p(-1.0, 1.0, d), p(-1.0, -1.0, d)],
+                tone,
+            });
         }
         for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             out.push(Poly { pts: vec![p(a, b, -1.0), p(a, b, 1.0)], tone });
@@ -809,7 +901,6 @@ pub mod glyph {
     }
 
     /// Radial spokes of a rotor / pulley, the first at angle `phase`.
-    #[allow(clippy::too_many_arguments)]
     fn spokes(c: [f64; 3], f: &Frame, r: f64, phase: f64, z: f64, n: usize, tone: Tone, out: &mut Vec<Poly>) {
         for k in 0..n {
             let a = phase + TAU * k as f64 / n as f64;
@@ -831,13 +922,22 @@ pub mod glyph {
             GlyphKind::Revolute => {
                 let c = b.pos;
                 wire_cyl(c, &f, s, -0.3 * s, 0.3 * s, Tone::Housing, &mut out);
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -1.6 * s), at(c, &f, 0.0, 0.0, 1.6 * s)], tone: Tone::Pin });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, -1.6 * s), at(c, &f, 0.0, 0.0, 1.6 * s)],
+                    tone: Tone::Pin,
+                });
                 // marker of the moving body: radial tick on the front face
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, 0.3 * s), at(c, &f, 1.15 * s, rel, 0.3 * s)], tone: Tone::Moving });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, 0.3 * s), at(c, &f, 1.15 * s, rel, 0.3 * s)],
+                    tone: Tone::Moving,
+                });
             }
             GlyphKind::Cylindrical => {
                 let ext = (2.0 * s).max(slide.abs() + s);
-                out.push(Poly { pts: vec![at(b.pos, &f, 0.0, 0.0, -ext), at(b.pos, &f, 0.0, 0.0, ext)], tone: Tone::Pin });
+                out.push(Poly {
+                    pts: vec![at(b.pos, &f, 0.0, 0.0, -ext), at(b.pos, &f, 0.0, 0.0, ext)],
+                    tone: Tone::Pin,
+                });
                 let c = add(b.pos, mul(f.2, slide));
                 wire_cyl(c, &f, 0.8 * s, -0.4 * s, 0.4 * s, Tone::Housing, &mut out);
                 out.push(Poly { pts: vec![c, at(c, &f, 1.1 * s, rel, 0.4 * s)], tone: Tone::Moving });
@@ -864,12 +964,18 @@ pub mod glyph {
                 out.push(Poly { pts: arc(c, &f, 0.9 * s, 0.0, TAU, 0.0, 24), tone: Tone::Housing });
                 let ff = (f.1, f.2, f.0);
                 out.push(Poly { pts: arc(c, &ff, 0.9 * s, 0.0, TAU, 0.0, 24), tone: Tone::Housing });
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -1.5 * s), at(c, &f, 0.0, 0.0, 1.5 * s)], tone: Tone::Pin });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, -1.5 * s), at(c, &f, 0.0, 0.0, 1.5 * s)],
+                    tone: Tone::Pin,
+                });
             }
             GlyphKind::Fixed => {
                 let c = b.pos;
                 wire_box(c, &f, [0.5 * s, 0.5 * s, 0.5 * s], Tone::Housing, &mut out);
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.9 * s), at(c, &f, 0.0, 0.0, 0.9 * s)], tone: Tone::Pin });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, -0.9 * s), at(c, &f, 0.0, 0.0, 0.9 * s)],
+                    tone: Tone::Pin,
+                });
             }
             GlyphKind::MotorRot => {
                 let c = b.pos;
@@ -879,14 +985,20 @@ pub mod glyph {
                 out.push(Poly { pts: vec![cr, at(cr, &f, 0.0, 0.0, 0.9 * s)], tone: Tone::Pin });
                 out.push(Poly { pts: arc(cr, &f, 0.65 * s, 0.0, TAU, 0.0, 20), tone: Tone::Moving });
                 spokes(cr, &f, 0.65 * s, rel, 0.0, 3, Tone::Moving, &mut out);
-                out.push(Poly { pts: vec![at(cr, &f, 0.65 * s, rel, 0.0), at(cr, &f, s, rel, 0.0)], tone: Tone::Moving });
+                out.push(Poly {
+                    pts: vec![at(cr, &f, 0.65 * s, rel, 0.0), at(cr, &f, s, rel, 0.0)],
+                    tone: Tone::Moving,
+                });
             }
             GlyphKind::MotorLin => {
                 let c = b.pos;
                 wire_cyl(c, &f, 0.7 * s, -1.4 * s, 0.4 * s, Tone::Housing, &mut out);
                 // rod and piston follow the slider; the rod starts inside the housing
                 let tip = add(b.pos, mul(f.2, slide));
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.4 * s), add(tip, mul(f.2, 0.4 * s))], tone: Tone::Moving });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, -0.4 * s), add(tip, mul(f.2, 0.4 * s))],
+                    tone: Tone::Moving,
+                });
                 wire_box(tip, &f, [0.5 * s, 0.5 * s, 0.15 * s], Tone::Moving, &mut out);
             }
             GlyphKind::Rsda => {
@@ -899,16 +1011,28 @@ pub mod glyph {
                 }
                 for k in 0..4 {
                     let a0 = b.phase + k as f64 * PI * 0.5;
-                    out.push(Poly { pts: vec![at(c, &f, s, a0, -0.25 * s), at(c, &f, s, a0, 0.25 * s)], tone: Tone::Housing });
+                    out.push(Poly {
+                        pts: vec![at(c, &f, s, a0, -0.25 * s), at(c, &f, s, a0, 0.25 * s)],
+                        tone: Tone::Housing,
+                    });
                 }
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -0.6 * s), at(c, &f, 0.0, 0.0, 0.6 * s)], tone: Tone::Pin });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, -0.6 * s), at(c, &f, 0.0, 0.0, 0.6 * s)],
+                    tone: Tone::Pin,
+                });
                 out.push(Poly { pts: spiral(c, &f, r_out, r_in, b.phase, rel), tone: Tone::Moving });
                 // hub and its radial marker (turn with the moving body)
                 let a_in = b.phase + SPIRAL_TURNS * TAU + rel;
                 out.push(Poly { pts: arc(c, &f, r_in, 0.0, TAU, 0.0, 16), tone: Tone::Moving });
-                out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, 0.0), at(c, &f, 1.15 * s, a_in, 0.0)], tone: Tone::Moving });
+                out.push(Poly {
+                    pts: vec![at(c, &f, 0.0, 0.0, 0.0), at(c, &f, 1.15 * s, a_in, 0.0)],
+                    tone: Tone::Moving,
+                });
                 // tab of the outer end on the drum
-                out.push(Poly { pts: vec![at(c, &f, r_out, b.phase, 0.0), at(c, &f, s, b.phase, 0.0)], tone: Tone::Housing });
+                out.push(Poly {
+                    pts: vec![at(c, &f, r_out, b.phase, 0.0), at(c, &f, s, b.phase, 0.0)],
+                    tone: Tone::Housing,
+                });
             }
             GlyphKind::Bushing => {
                 let c = b.pos;
@@ -920,7 +1044,10 @@ pub mod glyph {
                 for k in 0..12 {
                     let ang = TAU * k as f64 / 12.0;
                     for z in [-0.8 * h_o, 0.0, 0.8 * h_o] {
-                        out.push(Poly { pts: vec![at(c, &f, r_o, ang, z), at(ci, &f, r_i, ang + rel, z)], tone: Tone::Tick });
+                        out.push(Poly {
+                            pts: vec![at(c, &f, r_o, ang, z), at(ci, &f, r_i, ang + rel, z)],
+                            tone: Tone::Tick,
+                        });
                     }
                 }
             }
@@ -931,22 +1058,33 @@ pub mod glyph {
                 // threaded rod fixed to the guide side: the thread is a helix of the (drawn) pitch
                 let turns = if g.pitch > 1e-12 { (2.0 * ext / g.pitch).clamp(4.0, 16.0) } else { 8.0 };
                 let n = (turns * 10.0).round() as usize;
-                let thread: Vec<[f64; 3]> = (0..=n).map(|i| {
-                    let t = i as f64 / n as f64;
-                    at(c, &f, r_rod, TAU * turns * t + b.phase, -ext + 2.0 * ext * t)
-                }).collect();
+                let thread: Vec<[f64; 3]> = (0..=n)
+                    .map(|i| {
+                        let t = i as f64 / n as f64;
+                        at(c, &f, r_rod, TAU * turns * t + b.phase, -ext + 2.0 * ext * t)
+                    })
+                    .collect();
                 out.push(Poly { pts: thread, tone: Tone::Housing });
                 out.push(Poly { pts: vec![at(c, &f, 0.0, 0.0, -ext), at(c, &f, 0.0, 0.0, ext)], tone: Tone::Pin });
                 // hexagonal nut on the moving body: it advances along the rod and turns with the relative rotation
                 let cn = add(c, mul(f.2, slide));
                 for z in [-0.25 * s, 0.25 * s] {
-                    out.push(Poly { pts: (0..=6).map(|i| at(cn, &f, 0.9 * s, rel + TAU * i as f64 / 6.0, z)).collect(), tone: Tone::Moving });
+                    out.push(Poly {
+                        pts: (0..=6).map(|i| at(cn, &f, 0.9 * s, rel + TAU * i as f64 / 6.0, z)).collect(),
+                        tone: Tone::Moving,
+                    });
                 }
                 for i in 0..6 {
                     let ang = rel + TAU * i as f64 / 6.0;
-                    out.push(Poly { pts: vec![at(cn, &f, 0.9 * s, ang, -0.25 * s), at(cn, &f, 0.9 * s, ang, 0.25 * s)], tone: Tone::Moving });
+                    out.push(Poly {
+                        pts: vec![at(cn, &f, 0.9 * s, ang, -0.25 * s), at(cn, &f, 0.9 * s, ang, 0.25 * s)],
+                        tone: Tone::Moving,
+                    });
                 }
-                out.push(Poly { pts: vec![at(cn, &f, 0.0, 0.0, 0.25 * s), at(cn, &f, 1.2 * s, rel, 0.25 * s)], tone: Tone::Moving });
+                out.push(Poly {
+                    pts: vec![at(cn, &f, 0.0, 0.0, 0.25 * s), at(cn, &f, 1.2 * s, rel, 0.25 * s)],
+                    tone: Tone::Moving,
+                });
             }
             GlyphKind::Gear | GlyphKind::Pulley => {}
         }
@@ -1051,8 +1189,14 @@ pub mod glyph {
         }
         spokes(a.pos, &f, ra * 0.9, a.phase, hw, 3, Tone::Moving, &mut out);
         spokes(b.pos, &f, rb * 0.9, b.phase, hw, 3, Tone::Moving, &mut out);
-        out.push(Poly { pts: vec![at(a.pos, &f, 0.0, 0.0, -1.4 * hw), at(a.pos, &f, 0.0, 0.0, 1.4 * hw)], tone: Tone::Pin });
-        out.push(Poly { pts: vec![at(b.pos, &f, 0.0, 0.0, -1.4 * hw), at(b.pos, &f, 0.0, 0.0, 1.4 * hw)], tone: Tone::Pin });
+        out.push(Poly {
+            pts: vec![at(a.pos, &f, 0.0, 0.0, -1.4 * hw), at(a.pos, &f, 0.0, 0.0, 1.4 * hw)],
+            tone: Tone::Pin,
+        });
+        out.push(Poly {
+            pts: vec![at(b.pos, &f, 0.0, 0.0, -1.4 * hw), at(b.pos, &f, 0.0, 0.0, 1.4 * hw)],
+            tone: Tone::Pin,
+        });
         out
     }
 
@@ -1089,7 +1233,10 @@ pub mod glyph {
         for (s, ri) in [(a, r[0]), (b, r[1])] {
             out.push(Poly { pts: arc(s.pos, &f, ri, 0.0, TAU, 0.0, 32), tone: Tone::Housing });
             spokes(s.pos, &f, ri, s.phase, 0.0, 4, Tone::Moving, &mut out);
-            out.push(Poly { pts: vec![at(s.pos, &f, 0.0, 0.0, -1.4 * hw), at(s.pos, &f, 0.0, 0.0, 1.4 * hw)], tone: Tone::Pin });
+            out.push(Poly {
+                pts: vec![at(s.pos, &f, 0.0, 0.0, -1.4 * hw), at(s.pos, &f, 0.0, 0.0, 1.4 * hw)],
+                tone: Tone::Pin,
+            });
         }
         let (pts, len) = belt_path([a.pos, b.pos], &f, r);
         let total = len.last().copied().unwrap_or(0.0);
@@ -1107,7 +1254,10 @@ pub mod glyph {
                 let p = add(pts[i - 1], mul(sub(pts[i], pts[i - 1]), t));
                 let tang = unit(sub(pts[i], pts[i - 1]));
                 let nrm = cross(f.2, tang);
-                out.push(Poly { pts: vec![add(p, mul(nrm, -0.25 * size)), add(p, mul(nrm, 0.25 * size))], tone: Tone::Tick });
+                out.push(Poly {
+                    pts: vec![add(p, mul(nrm, -0.25 * size)), add(p, mul(nrm, 0.25 * size))],
+                    tone: Tone::Tick,
+                });
             }
         }
         out

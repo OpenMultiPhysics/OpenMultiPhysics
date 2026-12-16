@@ -17,11 +17,13 @@
 //!    - Generates parameterized boards (microstrip coupons, buck stages, mixed-signal blocks)
 //!      labelled with L0/L1 physics KPIs for surrogate training without proprietary boards.
 
-use super::board::{BBox2, BoardModel, Footprint, LayerKind, Net, NetClass, Pad, PadShape, Point2, Stackup, StackupLayer, Track, Via, ViaKind, Zone};
+use super::board::{
+    BBox2, BoardModel, Footprint, LayerKind, Net, NetClass, Pad, PadShape, Point2, Stackup, StackupLayer, Track, Via,
+    ViaKind, Zone,
+};
 use super::intent::{BoardType, DesignIntent};
 use super::l0::{
-    diff_microstrip_kirschning_jansen, evaluate_l0, microstrip_hammerstad_jansen,
-    rectangular_loop_inductance_nh,
+    diff_microstrip_kirschning_jansen, evaluate_l0, microstrip_hammerstad_jansen, rectangular_loop_inductance_nh,
 };
 use super::si_pi::{PdnAcProblem, PdnDecap, solve_pdn_ac_with_adjoint};
 use rand::{Rng, SeedableRng};
@@ -48,14 +50,70 @@ pub struct GenericMlccPart {
 /// Open generic MLCC catalog (0402 / 0603 / 0805 standard decade values).
 pub fn generic_mlcc_catalog() -> Vec<GenericMlccPart> {
     vec![
-        GenericMlccPart { label: "10nF_0402".into(), package: "0402".into(), c_f: 10e-9, esr_ohm: 0.045, esl_h: 0.45e-9, unit_cost: 0.01 },
-        GenericMlccPart { label: "47nF_0402".into(), package: "0402".into(), c_f: 47e-9, esr_ohm: 0.030, esl_h: 0.48e-9, unit_cost: 0.012 },
-        GenericMlccPart { label: "100nF_0402".into(), package: "0402".into(), c_f: 100e-9, esr_ohm: 0.022, esl_h: 0.50e-9, unit_cost: 0.015 },
-        GenericMlccPart { label: "470nF_0402".into(), package: "0402".into(), c_f: 470e-9, esr_ohm: 0.015, esl_h: 0.55e-9, unit_cost: 0.025 },
-        GenericMlccPart { label: "1uF_0603".into(), package: "0603".into(), c_f: 1.0e-6, esr_ohm: 0.012, esl_h: 0.70e-9, unit_cost: 0.03 },
-        GenericMlccPart { label: "4.7uF_0603".into(), package: "0603".into(), c_f: 4.7e-6, esr_ohm: 0.009, esl_h: 0.80e-9, unit_cost: 0.05 },
-        GenericMlccPart { label: "10uF_0805".into(), package: "0805".into(), c_f: 10.0e-6, esr_ohm: 0.007, esl_h: 0.95e-9, unit_cost: 0.08 },
-        GenericMlccPart { label: "22uF_0805".into(), package: "0805".into(), c_f: 22.0e-6, esr_ohm: 0.006, esl_h: 1.10e-9, unit_cost: 0.12 },
+        GenericMlccPart {
+            label: "10nF_0402".into(),
+            package: "0402".into(),
+            c_f: 10e-9,
+            esr_ohm: 0.045,
+            esl_h: 0.45e-9,
+            unit_cost: 0.01,
+        },
+        GenericMlccPart {
+            label: "47nF_0402".into(),
+            package: "0402".into(),
+            c_f: 47e-9,
+            esr_ohm: 0.030,
+            esl_h: 0.48e-9,
+            unit_cost: 0.012,
+        },
+        GenericMlccPart {
+            label: "100nF_0402".into(),
+            package: "0402".into(),
+            c_f: 100e-9,
+            esr_ohm: 0.022,
+            esl_h: 0.50e-9,
+            unit_cost: 0.015,
+        },
+        GenericMlccPart {
+            label: "470nF_0402".into(),
+            package: "0402".into(),
+            c_f: 470e-9,
+            esr_ohm: 0.015,
+            esl_h: 0.55e-9,
+            unit_cost: 0.025,
+        },
+        GenericMlccPart {
+            label: "1uF_0603".into(),
+            package: "0603".into(),
+            c_f: 1.0e-6,
+            esr_ohm: 0.012,
+            esl_h: 0.70e-9,
+            unit_cost: 0.03,
+        },
+        GenericMlccPart {
+            label: "4.7uF_0603".into(),
+            package: "0603".into(),
+            c_f: 4.7e-6,
+            esr_ohm: 0.009,
+            esl_h: 0.80e-9,
+            unit_cost: 0.05,
+        },
+        GenericMlccPart {
+            label: "10uF_0805".into(),
+            package: "0805".into(),
+            c_f: 10.0e-6,
+            esr_ohm: 0.007,
+            esl_h: 0.95e-9,
+            unit_cost: 0.08,
+        },
+        GenericMlccPart {
+            label: "22uF_0805".into(),
+            package: "0805".into(),
+            c_f: 22.0e-6,
+            esr_ohm: 0.006,
+            esl_h: 1.10e-9,
+            unit_cost: 0.12,
+        },
     ]
 }
 
@@ -155,11 +213,7 @@ pub fn optimize_decaps(
         if cur_sweep.meets_target || t0.elapsed().as_secs_f64() > wall_budget_s.max(0.5) {
             break;
         }
-        if let Some(peak_pt) = cur_sweep
-            .points
-            .iter()
-            .max_by(|a, b| a.z_mag_ohm.total_cmp(&b.z_mag_ohm))
-        {
+        if let Some(peak_pt) = cur_sweep.points.iter().max_by(|a, b| a.z_mag_ohm.total_cmp(&b.z_mag_ohm)) {
             let mut best_site = 0usize;
             let mut best_score = f64::INFINITY;
             for i in 0..k {
@@ -192,21 +246,13 @@ pub fn optimize_decaps(
         }
     }
 
-    let total_part_count: usize = discrete_prob
-        .decaps
-        .iter()
-        .map(|d| d.count.round() as usize)
-        .sum();
+    let total_part_count: usize = discrete_prob.decaps.iter().map(|d| d.count.round() as usize).sum();
     let total_cost: f64 = discrete_prob
         .decaps
         .iter()
         .zip(&labels)
         .map(|(d, lbl)| {
-            let uc = catalog
-                .iter()
-                .find(|p| &p.label == lbl)
-                .map(|p| p.unit_cost)
-                .unwrap_or(0.02);
+            let uc = catalog.iter().find(|p| &p.label == lbl).map(|p| p.unit_cost).unwrap_or(0.02);
             uc * d.count.round()
         })
         .sum();
@@ -271,7 +317,8 @@ pub fn trace_fab_yield_mc(spec: &TraceFabSpec, n_samples: usize, seed: u64) -> T
     let n = n_samples.clamp(50, 50_000);
     let eval_z = |w: f64, g: Option<f64>, h: f64, t: f64, er: f64| -> f64 {
         if let Some(gap) = g {
-            diff_microstrip_kirschning_jansen(w.max(0.03), gap.max(0.03), h.max(0.02), t.max(0.005), er.max(1.5), 1.0e9).z_diff_ohm
+            diff_microstrip_kirschning_jansen(w.max(0.03), gap.max(0.03), h.max(0.02), t.max(0.005), er.max(1.5), 1.0e9)
+                .z_diff_ohm
         } else {
             microstrip_hammerstad_jansen(w.max(0.03), h.max(0.02), t.max(0.005), er.max(1.5), 1.0e9).z0_ohm
         }
@@ -360,11 +407,8 @@ pub struct PlacementOptResult {
 
 /// Scores a board placement on `(ΔT_max, hot_loop_L, analog_digital_coupling, HPWL, pin_escape)`.
 pub fn score_board_placement(board: &BoardModel) -> PlacementCandidate {
-    let positions_mm: Vec<(String, Point2)> = board
-        .footprints
-        .iter()
-        .map(|fp| (fp.refdes.clone(), fp.pos_mm))
-        .collect();
+    let positions_mm: Vec<(String, Point2)> =
+        board.footprints.iter().map(|fp| (fp.refdes.clone(), fp.pos_mm)).collect();
 
     // 1. Thermal crowding estimate: self-heating + pairwise exponential thermal coupling on FR-4.
     let mut dt_max = 0.0_f64;
@@ -381,11 +425,7 @@ pub fn score_board_placement(board: &BoardModel) -> PlacementCandidate {
     }
 
     // 2. Switching hot-loop inductance (VRM/buck to nearest decap).
-    let plane_h = board
-        .stackup
-        .adjacent_reference_plane("F.Cu")
-        .map(|(_, h, _, _)| h)
-        .unwrap_or(0.2);
+    let plane_h = board.stackup.adjacent_reference_plane("F.Cu").map(|(_, h, _, _)| h).unwrap_or(0.2);
     let mut hot_loop_nh = 5.0;
     if let Some(vrm) = board.footprints.iter().find(|f| {
         let u = f.value.to_ascii_uppercase();
@@ -415,11 +455,7 @@ pub fn score_board_placement(board: &BoardModel) -> PlacementCandidate {
             }
         }
     }
-    let analog_digital_coupling = if min_ad_mm.is_finite() {
-        10.0 / min_ad_mm
-    } else {
-        0.1
-    };
+    let analog_digital_coupling = if min_ad_mm.is_finite() { 10.0 / min_ad_mm } else { 0.1 };
 
     // 4. Half-perimeter wirelength (HPWL) over all non-ground nets spanning >= 2 footprints.
     let mut hpwl_mm = 0.0_f64;
@@ -505,18 +541,13 @@ pub fn optimize_key_part_placement(
 
     let mut pareto_front = Vec::new();
     for (i, ci) in all.iter().enumerate() {
-        let is_dominated = all
-            .iter()
-            .enumerate()
-            .any(|(j, cj)| i != j && dominates(cj, ci));
+        let is_dominated = all.iter().enumerate().any(|(j, cj)| i != j && dominates(cj, ci));
         if !is_dominated {
             pareto_front.push(ci.clone());
         }
     }
     pareto_front.sort_by(|a, b| a.delta_t_max_k.total_cmp(&b.delta_t_max_k));
-    let stage_gate_met = pareto_front
-        .iter()
-        .any(|c| c.pin_escape_crossings == 0 && c.hot_loop_nh <= 15.0);
+    let stage_gate_met = pareto_front.iter().any(|c| c.pin_escape_crossings == 0 && c.hot_loop_nh <= 15.0);
 
     PlacementOptResult {
         stage: LayoutStage::KeyPartPlacement,
@@ -589,30 +620,132 @@ pub fn generate_synthetic_dataset(n_boards: usize, seed: u64) -> Vec<SyntheticBo
             outline_mm: vec![[0.0, 0.0], [80.0, 0.0], [80.0, 60.0], [0.0, 60.0]],
             cutouts: vec![],
             nets: vec![
-                Net { id: 1, name: "GND".into(), class: "Power".into(), is_power: false, is_ground: true, is_analog: false, is_high_speed: false, diff_pair_partner: None },
-                Net { id: 2, name: "SIG_P".into(), class: "Diff".into(), is_power: false, is_ground: false, is_analog: false, is_high_speed: true, diff_pair_partner: Some("SIG_N".into()) },
-                Net { id: 3, name: "SIG_N".into(), class: "Diff".into(), is_power: false, is_ground: false, is_analog: false, is_high_speed: true, diff_pair_partner: Some("SIG_P".into()) },
-                Net { id: 4, name: "CLK".into(), class: "HS".into(), is_power: false, is_ground: false, is_analog: false, is_high_speed: true, diff_pair_partner: None },
+                Net {
+                    id: 1,
+                    name: "GND".into(),
+                    class: "Power".into(),
+                    is_power: false,
+                    is_ground: true,
+                    is_analog: false,
+                    is_high_speed: false,
+                    diff_pair_partner: None,
+                },
+                Net {
+                    id: 2,
+                    name: "SIG_P".into(),
+                    class: "Diff".into(),
+                    is_power: false,
+                    is_ground: false,
+                    is_analog: false,
+                    is_high_speed: true,
+                    diff_pair_partner: Some("SIG_N".into()),
+                },
+                Net {
+                    id: 3,
+                    name: "SIG_N".into(),
+                    class: "Diff".into(),
+                    is_power: false,
+                    is_ground: false,
+                    is_analog: false,
+                    is_high_speed: true,
+                    diff_pair_partner: Some("SIG_P".into()),
+                },
+                Net {
+                    id: 4,
+                    name: "CLK".into(),
+                    class: "HS".into(),
+                    is_power: false,
+                    is_ground: false,
+                    is_analog: false,
+                    is_high_speed: true,
+                    diff_pair_partner: None,
+                },
             ],
-            net_classes: vec![
-                NetClass { name: "Diff".into(), trace_width_mm: w, clearance_mm: g, via_dia_mm: 0.5, via_drill_mm: 0.25, diff_pair_width_mm: Some(w), diff_pair_gap_mm: Some(g), nets: vec!["SIG_P".into(), "SIG_N".into()] },
-            ],
+            net_classes: vec![NetClass {
+                name: "Diff".into(),
+                trace_width_mm: w,
+                clearance_mm: g,
+                via_dia_mm: 0.5,
+                via_drill_mm: 0.25,
+                diff_pair_width_mm: Some(w),
+                diff_pair_gap_mm: Some(g),
+                nets: vec!["SIG_P".into(), "SIG_N".into()],
+            }],
             footprints: vec![
-                Footprint { refdes: "U1".into(), value: "BUCK_VRM".into(), package: "QFN".into(), pos_mm: [15.0, 30.0], rot_deg: 0.0, layer: "F.Cu".into(), size_mm: [6.0, 6.0], power_w: 1.5, pads: vec![Pad { number: "1".into(), pos_mm: [15.0, 30.0], size_mm: [1.0, 1.0], shape: PadShape::Rect, drill_mm: 0.0, layers: vec!["F.Cu".into()], net: "GND".into() }] },
-                Footprint { refdes: "C1".into(), value: "100nF".into(), package: "0402".into(), pos_mm: [20.0 + rng.random::<f64>() * 10.0, 30.0], rot_deg: 0.0, layer: "F.Cu".into(), size_mm: [1.0, 0.5], power_w: 0.0, pads: vec![] },
+                Footprint {
+                    refdes: "U1".into(),
+                    value: "BUCK_VRM".into(),
+                    package: "QFN".into(),
+                    pos_mm: [15.0, 30.0],
+                    rot_deg: 0.0,
+                    layer: "F.Cu".into(),
+                    size_mm: [6.0, 6.0],
+                    power_w: 1.5,
+                    pads: vec![Pad {
+                        number: "1".into(),
+                        pos_mm: [15.0, 30.0],
+                        size_mm: [1.0, 1.0],
+                        shape: PadShape::Rect,
+                        drill_mm: 0.0,
+                        layers: vec!["F.Cu".into()],
+                        net: "GND".into(),
+                    }],
+                },
+                Footprint {
+                    refdes: "C1".into(),
+                    value: "100nF".into(),
+                    package: "0402".into(),
+                    pos_mm: [20.0 + rng.random::<f64>() * 10.0, 30.0],
+                    rot_deg: 0.0,
+                    layer: "F.Cu".into(),
+                    size_mm: [1.0, 0.5],
+                    power_w: 0.0,
+                    pads: vec![],
+                },
             ],
             tracks: vec![
-                Track { start_mm: [20.0, 20.0], end_mm: [60.0, 20.0], width_mm: w, layer: "F.Cu".into(), net: "SIG_P".into() },
-                Track { start_mm: [20.0, 20.0 + w + g], end_mm: [60.0, 20.0 + w + g], width_mm: w, layer: "F.Cu".into(), net: "SIG_N".into() },
-                Track { start_mm: [20.0, 20.0 + 2.0 * (w + g) + g], end_mm: [60.0, 20.0 + 2.0 * (w + g) + g], width_mm: w, layer: "F.Cu".into(), net: "CLK".into() },
+                Track {
+                    start_mm: [20.0, 20.0],
+                    end_mm: [60.0, 20.0],
+                    width_mm: w,
+                    layer: "F.Cu".into(),
+                    net: "SIG_P".into(),
+                },
+                Track {
+                    start_mm: [20.0, 20.0 + w + g],
+                    end_mm: [60.0, 20.0 + w + g],
+                    width_mm: w,
+                    layer: "F.Cu".into(),
+                    net: "SIG_N".into(),
+                },
+                Track {
+                    start_mm: [20.0, 20.0 + 2.0 * (w + g) + g],
+                    end_mm: [60.0, 20.0 + 2.0 * (w + g) + g],
+                    width_mm: w,
+                    layer: "F.Cu".into(),
+                    net: "CLK".into(),
+                },
             ],
             arcs: vec![],
-            vias: vec![
-                Via { pos_mm: [20.0, 30.0], size_mm: 0.6, drill_mm: 0.3, plating_mm: 0.025, antipad_mm: 1.0, start_layer: "F.Cu".into(), end_layer: "B.Cu".into(), kind: ViaKind::Through, net: "GND".into() },
-            ],
-            zones: vec![
-                Zone { name: "GND_In1".into(), net: "GND".into(), layer: "In1.Cu".into(), outline_mm: vec![[1.0, 1.0], [79.0, 1.0], [79.0, 59.0], [1.0, 59.0]], filled_polygons_mm: vec![vec![[1.0, 1.0], [79.0, 1.0], [79.0, 59.0], [1.0, 59.0]]], cutouts_mm: vec![] },
-            ],
+            vias: vec![Via {
+                pos_mm: [20.0, 30.0],
+                size_mm: 0.6,
+                drill_mm: 0.3,
+                plating_mm: 0.025,
+                antipad_mm: 1.0,
+                start_layer: "F.Cu".into(),
+                end_layer: "B.Cu".into(),
+                kind: ViaKind::Through,
+                net: "GND".into(),
+            }],
+            zones: vec![Zone {
+                name: "GND_In1".into(),
+                net: "GND".into(),
+                layer: "In1.Cu".into(),
+                outline_mm: vec![[1.0, 1.0], [79.0, 1.0], [79.0, 59.0], [1.0, 59.0]],
+                filled_polygons_mm: vec![vec![[1.0, 1.0], [79.0, 1.0], [79.0, 59.0], [1.0, 59.0]]],
+                cutouts_mm: vec![],
+            }],
         };
         let intent = DesignIntent::from_board_defaults(&board, BoardType::HighSpeedDigital);
         let l0 = evaluate_l0(&board, &intent, None);

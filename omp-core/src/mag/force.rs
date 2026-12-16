@@ -3,11 +3,9 @@
 //!
 //! All quantities are in SI units: energy [J], force [N], torque [N·m], inductance [H].
 
-use super::axi::{AxiModel, AxiSolution};
-use super::fem2d::{
-    Fem2dModel, Fem2dSolution, edge1d_quad5, eval_tri_gp, tri3_quad, tri6_quad,
-};
 use super::NU0;
+use super::axi::{AxiModel, AxiSolution};
+use super::fem2d::{Fem2dModel, Fem2dSolution, edge1d_quad5, eval_tri_gp, tri3_quad, tri6_quad};
 use crate::fe::{ElemShape, Mesh};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -22,11 +20,7 @@ pub struct EmLoad {
 }
 
 /// Evaluates stored energy $W$ and co-energy $W'$ [J] integrated only over elements in `regions`.
-pub fn energy_in_regions_2d(
-    model: &Fem2dModel,
-    sol: &Fem2dSolution,
-    regions: &[u32],
-) -> Result<(f64, f64), String> {
+pub fn energy_in_regions_2d(model: &Fem2dModel, sol: &Fem2dSolution, regions: &[u32]) -> Result<(f64, f64), String> {
     let reg_set: HashSet<u32> = regions.iter().copied().collect();
     let q3 = tri3_quad();
     let q7 = tri6_quad();
@@ -122,10 +116,7 @@ pub fn mst_circle_2d(
     if hits == 0 {
         return Err("MST circular contour lies entirely outside the 2D mesh".into());
     }
-    Ok(EmLoad {
-        force: [fx, fy, 0.0],
-        torque: [0.0, 0.0, tz],
-    })
+    Ok(EmLoad { force: [fx, fy, 0.0], torque: [0.0, 0.0, tz] })
 }
 
 /// Evaluates Maxwell Stress Tensor (MST) force & torque along an arbitrary 2D polyline contour
@@ -183,10 +174,7 @@ pub fn mst_polyline_2d(
             }
         }
     }
-    Ok(EmLoad {
-        force: [fx, fy, 0.0],
-        torque: [0.0, 0.0, tz],
-    })
+    Ok(EmLoad { force: [fx, fy, 0.0], torque: [0.0, 0.0, tz] })
 }
 
 /// Evaluates axisymmetric Maxwell Stress Tensor axial force $F_z$ [N] along a meridional contour
@@ -240,10 +228,7 @@ pub fn mst_polyline_axi(
             }
         }
     }
-    Ok(EmLoad {
-        force: [0.0, 0.0, fz],
-        torque: [0.0, 0.0, 0.0],
-    })
+    Ok(EmLoad { force: [0.0, 0.0, fz], torque: [0.0, 0.0, 0.0] })
 }
 
 /// Evaluates Arkkio's annular air-gap torque formula:
@@ -369,10 +354,7 @@ pub fn virtual_work_2d(
             if body_nodes.contains(&na) {
                 vx_x[a] = 1.0;
                 vy_y[a] = 1.0;
-                v_rot[a] = [
-                    -(model.nodes[na][1] - center[1]),
-                    model.nodes[na][0] - center[0],
-                ];
+                v_rot[a] = [-(model.nodes[na][1] - center[1]), model.nodes[na][0] - center[0]];
             }
         }
 
@@ -389,10 +371,7 @@ pub fn virtual_work_2d(
             let (nu, w_d) = if let Some(np) = prop.mat.nu_pm() {
                 (np, 0.5 * np * b2)
             } else {
-                (
-                    prop.mat.bh.eval_nu_dnu(b2).0,
-                    prop.mat.bh.energy_density(b2.sqrt()),
-                )
+                (prop.mat.bh.eval_nu_dnu(b2).0, prop.mat.bh.energy_density(b2.sqrt()))
             };
 
             // Fx: v = (s_x, 0) => grad_v = [[ds_x/dx, ds_x/dy], [0, 0]], div_v = ds_x/dx
@@ -419,18 +398,11 @@ pub fn virtual_work_2d(
         }
     }
 
-    Ok(EmLoad {
-        force: [fx, fy, 0.0],
-        torque: [0.0, 0.0, tz],
-    })
+    Ok(EmLoad { force: [fx, fy, 0.0], torque: [0.0, 0.0, tz] })
 }
 
 /// Coulomb–Eggs virtual-work axial force $F_z$ [N] on `body_regions` in a 2D axisymmetric model.
-pub fn virtual_work_axi_fz(
-    model: &AxiModel,
-    sol: &AxiSolution,
-    body_regions: &[u32],
-) -> Result<f64, String> {
+pub fn virtual_work_axi_fz(model: &AxiModel, sol: &AxiSolution, body_regions: &[u32]) -> Result<f64, String> {
     let reg_set: HashSet<u32> = body_regions.iter().copied().collect();
     let mut body_nodes = HashSet::new();
     for (ei, elem) in model.elems.iter().enumerate() {
@@ -459,10 +431,7 @@ pub fn virtual_work_axi_fz(
     for &ei in &layer {
         let elem = &model.elems[ei];
         let coords: Vec<[f64; 2]> = elem.iter().map(|&k| model.nodes[k]).collect();
-        let vz_flag: Vec<f64> = elem
-            .iter()
-            .map(|n| if body_nodes.contains(n) { 1.0 } else { 0.0 })
-            .collect();
+        let vz_flag: Vec<f64> = elem.iter().map(|n| if body_nodes.contains(n) { 1.0 } else { 0.0 }).collect();
         // Look up material from region
         let rid = model.mesh.elem_region_of(ei);
         let prop = model.regions.get(&rid);
@@ -485,10 +454,7 @@ pub fn virtual_work_axi_fz(
                 if let Some(np) = p.mat.nu_pm() {
                     (np, 0.5 * np * b2)
                 } else {
-                    (
-                        p.mat.bh.eval_nu_dnu(b2).0,
-                        p.mat.bh.energy_density(b2.sqrt()),
-                    )
+                    (p.mat.bh.eval_nu_dnu(b2).0, p.mat.bh.energy_density(b2.sqrt()))
                 }
             } else {
                 (NU0, 0.5 * NU0 * b2)
@@ -506,11 +472,7 @@ pub fn virtual_work_axi_fz(
 ///   conducting/winding elements;
 /// * Nodal Maxwell virtual-work surface forces on boundary nodes of `body_regions` (sums exactly
 ///   to `virtual_work_2d`).
-pub fn nodal_forces_2d(
-    model: &Fem2dModel,
-    sol: &Fem2dSolution,
-    body_regions: &[u32],
-) -> Result<Vec<[f64; 3]>, String> {
+pub fn nodal_forces_2d(model: &Fem2dModel, sol: &Fem2dSolution, body_regions: &[u32]) -> Result<Vec<[f64; 3]>, String> {
     let mut fnodes = vec![[0.0; 3]; model.nodes.len()];
     let q3 = tri3_quad();
     let q7 = tri6_quad();
@@ -568,10 +530,7 @@ pub fn nodal_forces_2d(
             let (nu, w_d) = if let Some(np) = prop.mat.nu_pm() {
                 (np, 0.5 * np * b2)
             } else {
-                (
-                    prop.mat.bh.eval_nu_dnu(b2).0,
-                    prop.mat.bh.energy_density(b2.sqrt()),
-                )
+                (prop.mat.bh.eval_nu_dnu(b2).0, prop.mat.bh.energy_density(b2.sqrt()))
             };
             for (a, &na) in elem.iter().enumerate() {
                 if !body_nodes.contains(&na) {
@@ -589,11 +548,7 @@ pub fn nodal_forces_2d(
 }
 
 /// Extracts nodal electromagnetic forces `[Fr, 0, Fz]` [N] on every mesh node in an axisymmetric model.
-pub fn nodal_forces_axi(
-    model: &AxiModel,
-    sol: &AxiSolution,
-    body_regions: &[u32],
-) -> Result<Vec<[f64; 3]>, String> {
+pub fn nodal_forces_axi(model: &AxiModel, sol: &AxiSolution, body_regions: &[u32]) -> Result<Vec<[f64; 3]>, String> {
     let mut fnodes = vec![[0.0; 3]; model.nodes.len()];
     let q3 = tri3_quad();
     let q7 = tri6_quad();
@@ -658,10 +613,7 @@ pub fn nodal_forces_axi(
                 if let Some(np) = p.mat.nu_pm() {
                     (np, 0.5 * np * b2)
                 } else {
-                    (
-                        p.mat.bh.eval_nu_dnu(b2).0,
-                        p.mat.bh.energy_density(b2.sqrt()),
-                    )
+                    (p.mat.bh.eval_nu_dnu(b2).0, p.mat.bh.energy_density(b2.sqrt()))
                 }
             } else {
                 (NU0, 0.5 * NU0 * b2)
@@ -673,10 +625,8 @@ pub fn nodal_forces_axi(
                 }
                 let dnr = dn[a][0];
                 let dnz = dn[a][1];
-                fnodes[na][0] += wt
-                    * ((nu / (rq * rq)) * gr * (dnr * gr + dnz * gz)
-                        + (nu * b2 - w_d) * (nv[a] / rq)
-                        - w_d * dnr);
+                fnodes[na][0] +=
+                    wt * ((nu / (rq * rq)) * gr * (dnr * gr + dnz * gz) + (nu * b2 - w_d) * (nv[a] / rq) - w_d * dnr);
                 fnodes[na][2] += wt * ((nu / (rq * rq)) * gz * (dnr * gr + dnz * gz) - w_d * dnz);
             }
         }
@@ -708,11 +658,8 @@ pub fn nodal_forces_3d(
     let add3 = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
     let scale3 = |a: [f64; 3], s: f64| [a[0] * s, a[1] * s, a[2] * s];
     let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross3 = |a: [f64; 3], b: [f64; 3]| [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ];
+    let cross3 =
+        |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     let mst_traction = |b: [f64; 3], n_area: [f64; 3]| -> [f64; 3] {
         let bn = dot3(b, n_area);
         let b2 = dot3(b, b);
@@ -781,11 +728,7 @@ pub fn nodal_forces_3d(
     // 2. Volumetric Lorentz J x B inside body elements
     if let Some(je) = elem_je {
         for (ei, e) in mesh.elems.iter().enumerate() {
-            if !body_set.contains(&mesh.elem_region_of(ei))
-                || ei >= je.len()
-                || ei >= elem_b.len()
-                || e.len() < 4
-            {
+            if !body_set.contains(&mesh.elem_region_of(ei)) || ei >= je.len() || ei >= elem_b.len() || e.len() < 4 {
                 continue;
             }
             let p0 = mesh.nodes[e[0] as usize];

@@ -115,12 +115,7 @@ pub struct RootsLobeGeometry {
 
 impl Default for RootsLobeGeometry {
     fn default() -> Self {
-        Self {
-            displacement_volume_m3: 1.5e-4,
-            num_lobes: 3,
-            leakage_area_m2: 4.5e-6,
-            leakage_cd: 0.62,
-        }
+        Self { displacement_volume_m3: 1.5e-4, num_lobes: 3, leakage_area_m2: 4.5e-6, leakage_cd: 0.62 }
     }
 }
 
@@ -206,9 +201,7 @@ fn saint_venant_mdot(p_up: f64, t_up: f64, p_dn: f64, cd_area: f64, r_gas: f64, 
     let psi = if pr <= crit {
         gamma.sqrt() * (2.0 / (gamma + 1.0)).powf((gamma + 1.0) / (2.0 * (gamma - 1.0)))
     } else {
-        (2.0 * gamma / (gamma - 1.0) * (pr.powf(2.0 / gamma) - pr.powf((gamma + 1.0) / gamma)))
-            .max(0.0)
-            .sqrt()
+        (2.0 * gamma / (gamma - 1.0) * (pr.powf(2.0 / gamma) - pr.powf((gamma + 1.0) / gamma))).max(0.0).sqrt()
     };
     cd_area * p_up / (r_gas * t_up).max(1.0).sqrt() * psi
 }
@@ -238,10 +231,8 @@ pub fn simulate_pd_compressor_cycle(
             let mut pressure_pa = Vec::with_capacity(ns + 1);
             let mut temperature_k = Vec::with_capacity(ns + 1);
 
-            let t_dis_isen = cfg.t_suction_k
-                * (cfg.p_discharge_pa / cfg.p_suction_pa)
-                    .max(1.0)
-                    .powf((cfg.gamma - 1.0) / cfg.gamma);
+            let t_dis_isen =
+                cfg.t_suction_k * (cfg.p_discharge_pa / cfg.p_suction_pa).max(1.0).powf((cfg.gamma - 1.0) / cfg.gamma);
             let v_p = roots.displacement_volume_m3;
             for i in 0..=ns {
                 let th = 2.0 * PI * i as f64 / ns as f64;
@@ -253,9 +244,8 @@ pub fn simulate_pd_compressor_cycle(
                 temperature_k.push(cfg.t_suction_k + (t_dis_isen - cfg.t_suction_k) * frac);
             }
 
-            let m_dot_ideal = (cfg.p_suction_pa / (cfg.r_gas * cfg.t_suction_k))
-                * roots.displacement_volume_m3
-                * (cfg.rpm / 60.0);
+            let m_dot_ideal =
+                (cfg.p_suction_pa / (cfg.r_gas * cfg.t_suction_k)) * roots.displacement_volume_m3 * (cfg.rpm / 60.0);
             let m_leak = saint_venant_mdot(
                 cfg.p_discharge_pa,
                 t_dis_isen,
@@ -265,9 +255,12 @@ pub fn simulate_pd_compressor_cycle(
                 cfg.gamma,
             );
             let m_dot_actual = (m_dot_ideal - m_leak).max(0.0);
-            let indicated_work_j_per_rev = roots.displacement_volume_m3 * (cfg.p_discharge_pa - cfg.p_suction_pa).max(0.0);
+            let indicated_work_j_per_rev =
+                roots.displacement_volume_m3 * (cfg.p_discharge_pa - cfg.p_suction_pa).max(0.0);
             let indicated_power_w = indicated_work_j_per_rev * (cfg.rpm / 60.0);
-            let w_dot_isen = m_dot_actual * cp * cfg.t_suction_k
+            let w_dot_isen = m_dot_actual
+                * cp
+                * cfg.t_suction_k
                 * ((cfg.p_discharge_pa / cfg.p_suction_pa).max(1.0).powf((cfg.gamma - 1.0) / cfg.gamma) - 1.0);
 
             Ok(PdCompressorCycleResult {
@@ -297,10 +290,8 @@ pub fn simulate_pd_compressor_cycle(
             let mut m = cfg.p_suction_pa * scroll.suction_volume_m3 / (cfg.r_gas * cfg.t_suction_k);
             let m_trapped_initial = m;
             let mut temp = cfg.t_suction_k;
-            let t_dis_est = cfg.t_suction_k
-                * (cfg.p_discharge_pa / cfg.p_suction_pa)
-                    .max(1.0)
-                    .powf((cfg.gamma - 1.0) / cfg.gamma);
+            let t_dis_est =
+                cfg.t_suction_k * (cfg.p_discharge_pa / cfg.p_suction_pa).max(1.0).powf((cfg.gamma - 1.0) / cfg.gamma);
 
             let mut crank_angle_rad = Vec::with_capacity(ns + 1);
             let mut volume_m3 = Vec::with_capacity(ns + 1);
@@ -318,14 +309,7 @@ pub fn simulate_pd_compressor_cycle(
                 let md_leak_out = saint_venant_mdot(p, t_k, cfg.p_suction_pa, cd_a_leak, cfg.r_gas, cfg.gamma);
                 // Mild radial/flank leakage in from discharge chamber (approx P_dis or 0.5*cd_a_leak).
                 let md_leak_in = if th < scroll.compression_angle_rad {
-                    saint_venant_mdot(
-                        cfg.p_discharge_pa,
-                        t_dis_est,
-                        p,
-                        0.45 * cd_a_leak,
-                        cfg.r_gas,
-                        cfg.gamma,
-                    )
+                    saint_venant_mdot(cfg.p_discharge_pa, t_dis_est, p, 0.45 * cd_a_leak, cfg.r_gas, cfg.gamma)
                 } else {
                     0.0
                 };
@@ -335,23 +319,10 @@ pub fn simulate_pd_compressor_cycle(
                     let s = ((th - scroll.compression_angle_rad) / (0.15 * PI)).min(1.0);
                     let a_eff = scroll.discharge_port_area_m2 * s;
                     if p >= cfg.p_discharge_pa {
-                        (
-                            0.0,
-                            saint_venant_mdot(p, t_k, cfg.p_discharge_pa, a_eff, cfg.r_gas, cfg.gamma),
-                        )
+                        (0.0, saint_venant_mdot(p, t_k, cfg.p_discharge_pa, a_eff, cfg.r_gas, cfg.gamma))
                     } else {
                         // Backflow at under-compression if discharge plenum > pocket pressure when port opens
-                        (
-                            saint_venant_mdot(
-                                cfg.p_discharge_pa,
-                                t_dis_est,
-                                p,
-                                a_eff,
-                                cfg.r_gas,
-                                cfg.gamma,
-                            ),
-                            0.0,
-                        )
+                        (saint_venant_mdot(cfg.p_discharge_pa, t_dis_est, p, a_eff, cfg.r_gas, cfg.gamma), 0.0)
                     }
                 } else {
                     (0.0, 0.0)
@@ -361,18 +332,12 @@ pub fn simulate_pd_compressor_cycle(
                 // First law open system: m * cv * dT/dt = md_in * (h_in - u) - md_out * R * T - P * dV/dt
                 let u = cv * t_k;
                 let h_leak_in = cp * t_dis_est;
-                let e_dot = md_leak_in * (h_leak_in - u)
-                    + md_port_in * (h_leak_in - u)
+                let e_dot = md_leak_in * (h_leak_in - u) + md_port_in * (h_leak_in - u)
                     - (md_leak_out + md_port_out) * (cp * t_k - u)
                     - p * (dv_dth * omega);
                 let dt_dt = e_dot / (mass.max(1e-12) * cv);
 
-                (
-                    dm_dt / omega,
-                    dt_dt / omega,
-                    (md_port_out - md_port_in) / omega,
-                    md_leak_out / omega,
-                )
+                (dm_dt / omega, dt_dt / omega, (md_port_out - md_port_in) / omega, md_leak_out / omega)
             };
 
             for step in 0..=ns {
@@ -386,8 +351,10 @@ pub fn simulate_pd_compressor_cycle(
 
                 if step < ns {
                     let (km1, kt1, kd1, kl1) = rhs(th, m, temp);
-                    let (km2, kt2, kd2, kl2) = rhs(th + 0.5 * dtheta, m + 0.5 * dtheta * km1, temp + 0.5 * dtheta * kt1);
-                    let (km3, kt3, kd3, kl3) = rhs(th + 0.5 * dtheta, m + 0.5 * dtheta * km2, temp + 0.5 * dtheta * kt2);
+                    let (km2, kt2, kd2, kl2) =
+                        rhs(th + 0.5 * dtheta, m + 0.5 * dtheta * km1, temp + 0.5 * dtheta * kt1);
+                    let (km3, kt3, kd3, kl3) =
+                        rhs(th + 0.5 * dtheta, m + 0.5 * dtheta * km2, temp + 0.5 * dtheta * kt2);
                     let (km4, kt4, kd4, kl4) = rhs(th + dtheta, m + dtheta * km3, temp + dtheta * kt3);
 
                     m = (m + dtheta * (km1 + 2.0 * km2 + 2.0 * km3 + km4) / 6.0).max(1e-12);
@@ -417,10 +384,7 @@ pub fn simulate_pd_compressor_cycle(
             let w_dot_isen = mass_flow_kg_s
                 * cp
                 * cfg.t_suction_k
-                * ((cfg.p_discharge_pa / cfg.p_suction_pa)
-                    .max(1.0)
-                    .powf((cfg.gamma - 1.0) / cfg.gamma)
-                    - 1.0);
+                * ((cfg.p_discharge_pa / cfg.p_suction_pa).max(1.0).powf((cfg.gamma - 1.0) / cfg.gamma) - 1.0);
             let t_dis_final = *temperature_k.last().unwrap_or(&cfg.t_suction_k);
 
             Ok(PdCompressorCycleResult {

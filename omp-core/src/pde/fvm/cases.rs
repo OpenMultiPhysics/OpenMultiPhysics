@@ -4,7 +4,7 @@
 //! Patch names: `inlet`, `outlet`, `wall`, `lid` (moving wall of the cavity), `floor` (wall downstream
 //! of a backward-facing step), `symmetry`. Periodic channels have no inlet / outlet patch.
 
-use super::mesh::{graded, graded_two_sided, growth_for_first_cell, structured_2d, Mesh, V3};
+use super::mesh::{Mesh, V3, graded, graded_two_sided, growth_for_first_cell, structured_2d};
 
 /// Ghia, Ghia & Shin 1982, J. Comput. Phys. 48:387–411, Table I: u/U along the vertical centreline
 /// x = 0.5 of the lid-driven cavity at Re = 100 (y, u).
@@ -87,8 +87,17 @@ pub fn cf_white(re_x: f64) -> f64 {
 /// slip plane (`symmetry`) on y = 0 upstream of the plate (inlet at x = −`l_up`) and on the top boundary
 /// y = `h`, `inlet` and `outlet`. `y1`: height of the first cell on the plate [m]; cells cluster at the
 /// leading edge (`dx_le`: first streamwise cell [m]).
-#[allow(clippy::too_many_arguments)]
-pub fn flat_plate(l_up: f64, l: f64, h: f64, nx_up: usize, nx: usize, ny: usize, y1: f64, dx_le: f64, depth: f64) -> Result<Mesh, String> {
+pub fn flat_plate(
+    l_up: f64,
+    l: f64,
+    h: f64,
+    nx_up: usize,
+    nx: usize,
+    ny: usize,
+    y1: f64,
+    dx_le: f64,
+    depth: f64,
+) -> Result<Mesh, String> {
     if l_up <= 0.0 || l <= 0.0 || h <= 0.0 || y1 <= 0.0 || dx_le <= 0.0 {
         return Err("flat plate: lengths and first cell sizes must be positive".into());
     }
@@ -133,7 +142,9 @@ pub enum Profile {
     /// u = 6 U s/w (1 − s/w): mean U
     Parabolic,
     /// u = U min(d/δ, 1)^(1/7), d the distance to the nearer end
-    PowerLaw { delta: f64 },
+    PowerLaw {
+        delta: f64,
+    },
 }
 
 impl Profile {
@@ -162,12 +173,25 @@ fn concat(a: &[f64], b: &[f64]) -> Vec<f64> {
 /// Straight channel [0, l] × [0, h]: `inlet` at x = 0, `outlet` at x = l (or a periodic pair),
 /// `wall` at y = h and at y = 0 (`symmetry` at y = 0 for a half channel). `ratio`: centre / wall
 /// cell size across the channel.
-pub fn channel(l: f64, h: f64, nx: usize, ny: usize, ratio: f64, periodic: bool, half: bool, depth: f64) -> Result<Mesh, String> {
+pub fn channel(
+    l: f64,
+    h: f64,
+    nx: usize,
+    ny: usize,
+    ratio: f64,
+    periodic: bool,
+    half: bool,
+    depth: f64,
+) -> Result<Mesh, String> {
     if l <= 0.0 || h <= 0.0 {
         return Err("channel length and height must be positive".into());
     }
     let xs = graded(nx.max(if periodic { 2 } else { 1 }), l, 1.0);
-    let ys = if half { graded(ny.max(1), h, 1.0 / ratio.max(1e-6)) } else { graded_two_sided(ny.max(2), h, ratio.max(1e-6)) };
+    let ys = if half {
+        graded(ny.max(1), h, 1.0 / ratio.max(1e-6))
+    } else {
+        graded_two_sided(ny.max(2), h, ratio.max(1e-6))
+    };
     let e = 1e-9 * l.max(h);
     let cl = move |c: V3, _n: V3| -> String {
         if c[0] < e {
@@ -180,7 +204,8 @@ pub fn channel(l: f64, h: f64, nx: usize, ny: usize, ratio: f64, periodic: bool,
             "wall".into()
         }
     };
-    let per: Vec<(String, String, V3)> = if periodic { vec![("periodic_in".into(), "periodic_out".into(), [l, 0.0, 0.0])] } else { Vec::new() };
+    let per: Vec<(String, String, V3)> =
+        if periodic { vec![("periodic_in".into(), "periodic_out".into(), [l, 0.0, 0.0])] } else { Vec::new() };
     structured_2d(&xs, &ys, depth, &|_, _| true).build(&cl, &per)
 }
 
@@ -189,7 +214,8 @@ pub fn cavity(l: f64, h: f64, nx: usize, ny: usize, ratio: f64, depth: f64) -> R
     let xs = graded_two_sided(nx.max(2), l, ratio.max(1e-6));
     let ys = graded_two_sided(ny.max(2), h, ratio.max(1e-6));
     let e = 1e-9 * l.max(h);
-    structured_2d(&xs, &ys, depth, &|_, _| true).build(&move |c: V3, _n: V3| if c[1] > h - e { "lid".into() } else { "wall".into() }, &[])
+    structured_2d(&xs, &ys, depth, &|_, _| true)
+        .build(&move |c: V3, _n: V3| if c[1] > h - e { "lid".into() } else { "wall".into() }, &[])
 }
 
 /// Backward-facing step: step of height `hs` at x = 0 on the bottom wall, channel height `ht`
@@ -206,7 +232,8 @@ pub fn backward_step(hs: f64, ht: f64, l_up: f64, l_down: f64, n_step: usize, de
     let xd = graded(sc(110.0, (l_down / (30.0 * hs)).sqrt()), l_down, 25.0);
     let xs = concat(&xu, &xd);
     let y1 = graded_two_sided(sc(30.0, 1.0), hs, 6.0);
-    let y2: Vec<f64> = graded_two_sided(sc(70.0, ((ht - hs) / (8.0 * hs)).sqrt()), ht - hs, 12.0).iter().map(|y| y + hs).collect();
+    let y2: Vec<f64> =
+        graded_two_sided(sc(70.0, ((ht - hs) / (8.0 * hs)).sqrt()), ht - hs, 12.0).iter().map(|y| y + hs).collect();
     let ys = concat(&y1, &y2);
     let ix0 = xu.len() - 1;
     let jy0 = y1.len() - 1;

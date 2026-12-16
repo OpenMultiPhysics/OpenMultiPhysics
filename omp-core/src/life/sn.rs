@@ -139,11 +139,7 @@ impl SnCurve {
             }
             MeanStress::Walker(g) => {
                 let smax = sa + sm;
-                if smax <= 0.0 {
-                    0.0
-                } else {
-                    smax.powf(1.0 - g) * sa.powf(g)
-                }
+                if smax <= 0.0 { 0.0 } else { smax.powf(1.0 - g) * sa.powf(g) }
             }
         };
         corr / self.k_marin
@@ -179,11 +175,7 @@ impl SnCurve {
     /// Damage `count / N` of one counted cycle.
     pub fn damage_of(&self, c: &Cycle) -> f64 {
         let n = self.life(c.amplitude(), c.mean);
-        if n.is_infinite() {
-            0.0
-        } else {
-            c.count / n
-        }
+        if n.is_infinite() { 0.0 } else { c.count / n }
     }
 
     /// Palmgren-Miner damage sum of counted cycles.
@@ -213,7 +205,12 @@ impl SnCurve {
         let (su, note) = match (su_tab, sy) {
             (Some(su), _) => (su, format!("{}: S_u = {:.0} MPa from the alloy table", m.id, su / 1e6)),
             (None, Some(sy)) => (sy / 0.7, format!("{}: S_u estimated as S_y / 0.7 = {:.0} MPa", m.id, sy / 0.7 / 1e6)),
-            (None, None) => return Err(format!("material '{}' has neither a yield stress nor a tabulated ultimate strength", m.id)),
+            (None, None) => {
+                return Err(format!(
+                    "material '{}' has neither a yield stress nor a tabulated ultimate strength",
+                    m.id
+                ));
+            }
         };
         let su_mpa = su / 1e6;
         let f = (0.9 - (su_mpa - 483.0).max(0.0) * 0.00014).max(0.77);
@@ -277,7 +274,8 @@ pub fn marin_load(kind: &str) -> f64 {
 pub fn marin_reliability(pct: f64) -> f64 {
     let p = (1.0 - pct / 100.0).clamp(1e-9, 0.5);
     let t = (-2.0 * p.ln()).sqrt();
-    let z = t - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t);
+    let z = t
+        - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t);
     1.0 - 0.08 * z
 }
 
@@ -358,11 +356,8 @@ impl StrainLife {
             return 0.0;
         }
         let eps_el = s / self.e_mod;
-        let eps_pl = if self.k_prime > 0.0 && self.n_prime > 0.0 {
-            (s / self.k_prime).powf(1.0 / self.n_prime)
-        } else {
-            0.0
-        };
+        let eps_pl =
+            if self.k_prime > 0.0 && self.n_prime > 0.0 { (s / self.k_prime).powf(1.0 / self.n_prime) } else { 0.0 };
         eps_el + eps_pl
     }
 

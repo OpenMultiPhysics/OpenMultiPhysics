@@ -30,11 +30,7 @@ pub fn theodorsen_c(k: f64) -> Complex64 {
     }
     let (h0, h1) = hankel2_01(Complex64::new(k, 0.0));
     let denom = h1 + Complex64::new(0.0, 1.0) * h0;
-    if denom.norm() < 1e-30 {
-        Complex64::new(1.0, 0.0)
-    } else {
-        h1 / denom
-    }
+    if denom.norm() < 1e-30 { Complex64::new(1.0, 0.0) } else { h1 / denom }
 }
 
 /// 2-DOF typical-section aeroelastic parameters (plunge `h` downward positive, pitch `alpha` nose-up positive).
@@ -157,13 +153,9 @@ fn theodorsen_aero_matrix(k: f64, a: f64) -> [[Complex64; 2]; 2] {
     let inv_k2 = inv_k * inv_k;
 
     let a11 = Complex64::new(1.0, 0.0) - 2.0 * i * inv_k * c;
-    let a12 = Complex64::new(-a, 0.0)
-        - i * inv_k
-        - 2.0 * i * inv_k * (0.5 - a) * c
-        - 2.0 * inv_k2 * c;
+    let a12 = Complex64::new(-a, 0.0) - i * inv_k - 2.0 * i * inv_k * (0.5 - a) * c - 2.0 * inv_k2 * c;
     let a21 = Complex64::new(-a, 0.0) + 2.0 * i * inv_k * (0.5 + a) * c;
-    let a22 = Complex64::new(0.125 + a * a, 0.0)
-        - i * inv_k * (0.5 - a)
+    let a22 = Complex64::new(0.125 + a * a, 0.0) - i * inv_k * (0.5 - a)
         + 2.0 * inv_k2 * (0.5 + a) * c
         + 2.0 * i * inv_k * (0.5 + a) * (0.5 - a) * c;
     [[a11, a12], [a21, a22]]
@@ -221,11 +213,7 @@ pub fn solve_flutter_vg(params: &TypicalSectionParams, k_values: &[f64]) -> Resu
         let vec_for = |lam: Complex64| -> [Complex64; 2] {
             let v1 = [b12, lam - b11];
             let v2 = [lam - b22, b21];
-            let v = if v1[0].norm_sqr() + v1[1].norm_sqr() >= v2[0].norm_sqr() + v2[1].norm_sqr() {
-                v1
-            } else {
-                v2
-            };
+            let v = if v1[0].norm_sqr() + v1[1].norm_sqr() >= v2[0].norm_sqr() + v2[1].norm_sqr() { v1 } else { v2 };
             let n = (v[0].norm_sqr() + v[1].norm_sqr()).sqrt().max(1e-30);
             [v[0] / n, v[1] / n]
         };
@@ -237,18 +225,10 @@ pub fn solve_flutter_vg(params: &TypicalSectionParams, k_values: &[f64]) -> Resu
                 + (vb[0].conj() * pv2[0] + vb[1].conj() * pv2[1]).norm();
             let score_swap = (vb[0].conj() * pv1[0] + vb[1].conj() * pv1[1]).norm()
                 + (va[0].conj() * pv2[0] + va[1].conj() * pv2[1]).norm();
-            if score_same >= score_swap {
-                ((lam_a, va), (lam_b, vb))
-            } else {
-                ((lam_b, vb), (lam_a, va))
-            }
+            if score_same >= score_swap { ((lam_a, va), (lam_b, vb)) } else { ((lam_b, vb), (lam_a, va)) }
         } else {
             // Order initially by lower frequency (larger Re(lambda)) -> mode 1
-            if lam_a.re >= lam_b.re {
-                ((lam_a, va), (lam_b, vb))
-            } else {
-                ((lam_b, vb), (lam_a, va))
-            }
+            if lam_a.re >= lam_b.re { ((lam_a, va), (lam_b, vb)) } else { ((lam_b, vb), (lam_a, va)) }
         };
         prev_vecs = Some((v1, v2));
 
@@ -259,12 +239,7 @@ pub fn solve_flutter_vg(params: &TypicalSectionParams, k_values: &[f64]) -> Resu
             let omega = params.omega_alpha_rad_s / lam.re.sqrt();
             let g = lam.im / lam.re;
             let u = omega * params.semi_chord_b_m / k;
-            Some(FlutterBranchPoint {
-                airspeed_m_s: u,
-                reduced_freq_k: k,
-                frequency_rad_s: omega,
-                damping_g: g,
-            })
+            Some(FlutterBranchPoint { airspeed_m_s: u, reduced_freq_k: k, frequency_rad_s: omega, damping_g: g })
         };
 
         if let Some(p1) = to_pt(l1) {
@@ -279,8 +254,7 @@ pub fn solve_flutter_vg(params: &TypicalSectionParams, k_values: &[f64]) -> Resu
     mode_1.sort_by(|a, b| a.airspeed_m_s.partial_cmp(&b.airspeed_m_s).unwrap());
     mode_2.sort_by(|a, b| a.airspeed_m_s.partial_cmp(&b.airspeed_m_s).unwrap());
 
-    let (flutter_speed_m_s, flutter_frequency_rad_s, flutter_reduced_freq) =
-        find_earliest_crossing(&mode_1, &mode_2);
+    let (flutter_speed_m_s, flutter_frequency_rad_s, flutter_reduced_freq) = find_earliest_crossing(&mode_1, &mode_2);
 
     Ok(FlutterResult {
         flutter_speed_m_s,
@@ -292,10 +266,7 @@ pub fn solve_flutter_vg(params: &TypicalSectionParams, k_values: &[f64]) -> Resu
 }
 
 /// Solves 2-DOF Hassig p-k aeroelastic equations over a sweep of airspeeds `airspeeds_m_s`.
-pub fn solve_flutter_pk(
-    params: &TypicalSectionParams,
-    airspeeds_m_s: &[f64],
-) -> Result<FlutterResult, String> {
+pub fn solve_flutter_pk(params: &TypicalSectionParams, airspeeds_m_s: &[f64]) -> Result<FlutterResult, String> {
     if airspeeds_m_s.is_empty() {
         return Err("airspeeds_m_s must not be empty".into());
     }
@@ -310,14 +281,8 @@ pub fn solve_flutter_pk(
     let wa2 = params.omega_alpha_rad_s.powi(2);
 
     let m_nc = apparent_mass_matrix(params.elastic_axis_a);
-    let m_eff = [
-        [mu + m_nc[0][0], mu * x_a + m_nc[0][1]],
-        [mu * x_a + m_nc[1][0], mu * r2 + m_nc[1][1]],
-    ];
-    let ds = [
-        mu * params.g_h * params.omega_h_rad_s,
-        mu * r2 * params.g_alpha * params.omega_alpha_rad_s,
-    ];
+    let m_eff = [[mu + m_nc[0][0], mu * x_a + m_nc[0][1]], [mu * x_a + m_nc[1][0], mu * r2 + m_nc[1][1]]];
+    let ds = [mu * params.g_h * params.omega_h_rad_s, mu * r2 * params.g_alpha * params.omega_alpha_rad_s];
 
     let mut mode_1 = Vec::new();
     let mut mode_2 = Vec::new();
@@ -355,14 +320,8 @@ pub fn solve_flutter_pk(
                     [-ku_b * aero[1][0].im, ds[1] - ku_b * aero[1][1].im],
                 ];
                 let k_eff = [
-                    [
-                        mu * wh2 - k2u2_b2 * (aero[0][0].re - m_nc[0][0]),
-                        -k2u2_b2 * (aero[0][1].re - m_nc[0][1]),
-                    ],
-                    [
-                        -k2u2_b2 * (aero[1][0].re - m_nc[1][0]),
-                        mu * r2 * wa2 - k2u2_b2 * (aero[1][1].re - m_nc[1][1]),
-                    ],
+                    [mu * wh2 - k2u2_b2 * (aero[0][0].re - m_nc[0][0]), -k2u2_b2 * (aero[0][1].re - m_nc[0][1])],
+                    [-k2u2_b2 * (aero[1][0].re - m_nc[1][0]), mu * r2 * wa2 - k2u2_b2 * (aero[1][1].re - m_nc[1][1])],
                 ];
 
                 let roots = solve_2dof_quadratic_roots(m_eff, d_eff, k_eff);
@@ -406,8 +365,7 @@ pub fn solve_flutter_pk(
         }
     }
 
-    let (flutter_speed_m_s, flutter_frequency_rad_s, flutter_reduced_freq) =
-        find_earliest_crossing(&mode_1, &mode_2);
+    let (flutter_speed_m_s, flutter_frequency_rad_s, flutter_reduced_freq) = find_earliest_crossing(&mode_1, &mode_2);
 
     Ok(FlutterResult {
         flutter_speed_m_s,
@@ -442,17 +400,9 @@ fn find_earliest_crossing(
     match (scan(mode_1), scan(mode_2)) {
         (Some(a), Some(b)) => {
             let pick = if a.airspeed_m_s <= b.airspeed_m_s { a } else { b };
-            (
-                Some(pick.airspeed_m_s),
-                Some(pick.frequency_rad_s),
-                Some(pick.reduced_freq_k),
-            )
+            (Some(pick.airspeed_m_s), Some(pick.frequency_rad_s), Some(pick.reduced_freq_k))
         }
-        (Some(a), None) | (None, Some(a)) => (
-            Some(a.airspeed_m_s),
-            Some(a.frequency_rad_s),
-            Some(a.reduced_freq_k),
-        ),
+        (Some(a), None) | (None, Some(a)) => (Some(a.airspeed_m_s), Some(a.frequency_rad_s), Some(a.reduced_freq_k)),
         (None, None) => (None, None, None),
     }
 }
@@ -472,13 +422,7 @@ fn solve_2dof_quadratic_roots(m: [[f64; 2]; 2], d: [[f64; 2]; 2], k: [[f64; 2]; 
     };
     let diag = mul_quad([m[0][0], d[0][0], k[0][0]], [m[1][1], d[1][1], k[1][1]]);
     let off = mul_quad([m[0][1], d[0][1], k[0][1]], [m[1][0], d[1][0], k[1][0]]);
-    let c = [
-        diag[0] - off[0],
-        diag[1] - off[1],
-        diag[2] - off[2],
-        diag[3] - off[3],
-        diag[4] - off[4],
-    ];
+    let c = [diag[0] - off[0], diag[1] - off[1], diag[2] - off[2], diag[3] - off[3], diag[4] - off[4]];
     let c4 = c[0].max(1e-30);
     let a = [c[1] / c4, c[2] / c4, c[3] / c4, c[4] / c4];
 

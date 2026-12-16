@@ -154,14 +154,7 @@ pub struct JcState1d {
 
 impl JcState1d {
     pub fn new(t_init_k: f64) -> Self {
-        Self {
-            strain_total: 0.0,
-            strain_plastic: 0.0,
-            stress_pa: 0.0,
-            temp_k: t_init_k,
-            damage: 0.0,
-            fractured: false,
-        }
+        Self { strain_total: 0.0, strain_plastic: 0.0, stress_pa: 0.0, temp_k: t_init_k, damage: 0.0, fractured: false }
     }
 }
 
@@ -178,24 +171,12 @@ pub struct JcState3d {
 
 impl JcState3d {
     pub fn new(t_init_k: f64) -> Self {
-        Self {
-            stress_pa: [0.0; 6],
-            eq_plastic_strain: 0.0,
-            temp_k: t_init_k,
-            damage: 0.0,
-            fractured: false,
-        }
+        Self { stress_pa: [0.0; 6], eq_plastic_strain: 0.0, temp_k: t_init_k, damage: 0.0, fractured: false }
     }
 }
 
 /// Exact implicit radial-return update for 1D uniaxial Johnson-Cook with adiabatic heating.
-pub fn step_jc_uniaxial(
-    mat: &JohnsonCookParams,
-    state: &mut JcState1d,
-    d_eps_total: f64,
-    dt_s: f64,
-    adiabatic: bool,
-) {
+pub fn step_jc_uniaxial(mat: &JohnsonCookParams, state: &mut JcState1d, d_eps_total: f64, dt_s: f64, adiabatic: bool) {
     state.strain_total += d_eps_total;
     if state.fractured {
         state.stress_pa = 0.0;
@@ -214,11 +195,7 @@ pub fn step_jc_uniaxial(
         return;
     }
 
-    let inv_rho_cp = if adiabatic {
-        mat.beta_tq / (mat.rho_kg_m3 * mat.cp_j_kg_k)
-    } else {
-        0.0
-    };
+    let inv_rho_cp = if adiabatic { mat.beta_tq / (mat.rho_kg_m3 * mat.cp_j_kg_k) } else { 0.0 };
     let d_eps_max = (abs_trial / mat.e_pa).max(1e-15);
 
     // Consistency residual g(d_p) = (abs_trial - E * d_p) - sigma_JC(ep_n + d_p, d_p/dt, T_n + dT)
@@ -266,13 +243,7 @@ pub fn step_jc_uniaxial(
 /// 3D J2 radial return mapping with Johnson-Cook strain-rate & adiabatic thermal softening.
 ///
 /// `d_eps_voigt = [dexx, deyy, dezz, dgxy, dgyz, dgxz]` (engineering shear components).
-pub fn step_jc_3d(
-    mat: &JohnsonCookParams,
-    state: &mut JcState3d,
-    d_eps_voigt: [f64; 6],
-    dt_s: f64,
-    adiabatic: bool,
-) {
+pub fn step_jc_3d(mat: &JohnsonCookParams, state: &mut JcState3d, d_eps_voigt: [f64; 6], dt_s: f64, adiabatic: bool) {
     if state.fractured {
         state.stress_pa = [0.0; 6];
         return;
@@ -292,14 +263,7 @@ pub fn step_jc_3d(
         state.stress_pa[5] + g * d_eps_voigt[5],
     ];
     let p_tr = (sig_tr[0] + sig_tr[1] + sig_tr[2]) / 3.0;
-    let s_tr = [
-        sig_tr[0] - p_tr,
-        sig_tr[1] - p_tr,
-        sig_tr[2] - p_tr,
-        sig_tr[3],
-        sig_tr[4],
-        sig_tr[5],
-    ];
+    let s_tr = [sig_tr[0] - p_tr, sig_tr[1] - p_tr, sig_tr[2] - p_tr, sig_tr[3], sig_tr[4], sig_tr[5]];
     let s_norm_sq = s_tr[0] * s_tr[0]
         + s_tr[1] * s_tr[1]
         + s_tr[2] * s_tr[2]
@@ -312,11 +276,7 @@ pub fn step_jc_3d(
         return;
     }
 
-    let inv_rho_cp = if adiabatic {
-        mat.beta_tq / (mat.rho_kg_m3 * mat.cp_j_kg_k)
-    } else {
-        0.0
-    };
+    let inv_rho_cp = if adiabatic { mat.beta_tq / (mat.rho_kg_m3 * mat.cp_j_kg_k) } else { 0.0 };
     let d_p_max = seq_tr / (3.0 * g);
 
     let eval_g = |d_p: f64| -> (f64, f64, f64) {

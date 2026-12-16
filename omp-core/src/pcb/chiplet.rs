@@ -117,11 +117,7 @@ pub fn compute_multilayer_warpage(
 
     let l_d = diag_mm.max(1e-3) * 1e-3;
     let warpage_m = 0.125 * kappa * l_d * l_d;
-    let radius = if kappa.abs() > 1e-12 {
-        1.0 / kappa.abs()
-    } else {
-        f64::INFINITY
-    };
+    let radius = if kappa.abs() > 1e-12 { 1.0 / kappa.abs() } else { f64::INFINITY };
 
     Ok(WarpageResult {
         curvature_1_per_m: kappa,
@@ -234,11 +230,9 @@ pub fn homogenize_tsv_interposer(spec: &TsvArraySpec) -> OrthotropicEffective {
     // Effective transverse conductivity of coated cylinder `(Cu + SiO2)` using Hasselman–Johnson
     // coated-cylinder formula, then Maxwell–Garnett in silicon matrix.
     let gamma = (r_cu / r_ox.max(1e-6)).powi(2);
-    let k_inc = spec.k_ox
-        * ((spec.k_cu + spec.k_ox) + gamma * (spec.k_cu - spec.k_ox))
+    let k_inc = spec.k_ox * ((spec.k_cu + spec.k_ox) + gamma * (spec.k_cu - spec.k_ox))
         / ((spec.k_cu + spec.k_ox) - gamma * (spec.k_cu - spec.k_ox)).max(1e-9);
-    let k_xy = spec.k_si
-        * ((k_inc + spec.k_si) + f_tot * (k_inc - spec.k_si))
+    let k_xy = spec.k_si * ((k_inc + spec.k_si) + f_tot * (k_inc - spec.k_si))
         / ((k_inc + spec.k_si) - f_tot * (k_inc - spec.k_si)).max(1e-9);
 
     // Through-plane axial modulus (Voigt parallel rule) & Halpin–Tsai transverse modulus (`ξ = 2`).
@@ -276,15 +270,12 @@ pub fn homogenize_microbump_layer(
 ) -> OrthotropicEffective {
     let f = (PI * (0.5 * bump_dia_um).powi(2) / pitch_um.max(1.0).powi(2)).clamp(0.01, 0.75);
     let k_z = f * k_solder + (1.0 - f) * k_underfill;
-    let k_xy = k_underfill
-        * ((k_solder + k_underfill) + f * (k_solder - k_underfill))
+    let k_xy = k_underfill * ((k_solder + k_underfill) + f * (k_solder - k_underfill))
         / ((k_solder + k_underfill) - f * (k_solder - k_underfill)).max(1e-9);
     let e_z = f * e_solder_gpa + (1.0 - f) * e_underfill_gpa;
-    let eta = (e_solder_gpa / e_underfill_gpa.max(0.1) - 1.0)
-        / (e_solder_gpa / e_underfill_gpa.max(0.1) + 2.0);
+    let eta = (e_solder_gpa / e_underfill_gpa.max(0.1) - 1.0) / (e_solder_gpa / e_underfill_gpa.max(0.1) + 2.0);
     let e_xy = e_underfill_gpa * (1.0 + 2.0 * eta * f) / (1.0 - eta * f).max(0.1);
-    let cte_z = (f * e_solder_gpa * cte_solder_ppm + (1.0 - f) * e_underfill_gpa * cte_underfill_ppm)
-        / e_z.max(1e-9);
+    let cte_z = (f * e_solder_gpa * cte_solder_ppm + (1.0 - f) * e_underfill_gpa * cte_underfill_ppm) / e_z.max(1e-9);
     let cte_xy = f * cte_solder_ppm + (1.0 - f) * cte_underfill_ppm;
     OrthotropicEffective {
         metal_fraction: f,
@@ -439,7 +430,6 @@ pub struct SolderFatigueSummary {
 
 /// Evaluates solder / micro-bump fatigue life via [`crate::life::thermal`] and
 /// [`crate::life::spectral`].
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_solder_fatigue(
     dt_use_k: f64,
     tmax_use_c: f64,
@@ -452,26 +442,11 @@ pub fn evaluate_solder_fatigue(
     rms_disp_mm: f64,
     mission_vib_s: f64,
 ) -> SolderFatigueSummary {
-    let sref = SolderRef {
-        n_ref: 3000.0,
-        dt_ref: 165.0,
-        f_ref: 24.0,
-        tmax_ref: 398.15,
-    };
+    let sref = SolderRef { n_ref: 3000.0, dt_ref: 165.0, f_ref: 24.0, tmax_ref: 398.15 };
     let n_cm = coffin_manson(sref.n_ref, sref.dt_ref, dt_use_k.max(1.0), 2.0);
-    let n_sac = sref.cycles(
-        &NorrisLandzberg::SAC,
-        dt_use_k.max(1.0),
-        cycles_per_day.max(0.1),
-        tmax_use_c + 273.15,
-    );
-    let z_allow_m = steinberg_z_allow(
-        board_edge_mm * 1e-3,
-        pkg_c_factor.max(0.5),
-        board_thick_mm * 1e-3,
-        1.0,
-        pkg_len_mm * 1e-3,
-    );
+    let n_sac = sref.cycles(&NorrisLandzberg::SAC, dt_use_k.max(1.0), cycles_per_day.max(0.1), tmax_use_c + 273.15);
+    let z_allow_m =
+        steinberg_z_allow(board_edge_mm * 1e-3, pkg_c_factor.max(0.5), board_thick_mm * 1e-3, 1.0, pkg_len_mm * 1e-3);
     let st = Steinberg { z_allow: z_allow_m, n_ref: 2.0e7, b: 6.4 };
     let dmg = st.damage(fn_hz.max(1.0), (rms_disp_mm * 1e-3).max(1e-9), mission_vib_s.max(0.0));
 
@@ -532,7 +507,9 @@ pub fn emi_ott_paul_estimate(
         e_dm_dbuv_m: to_dbuv(e_dm_v_m),
         e_cm_dbuv_m: to_dbuv(e_cm_v_m),
         e_total_dbuv_m: to_dbuv(e_tot_v_m),
-        disclaimer: "Relative layout screening metric (Ott/Paul closed-form); not a regulatory EMC compliance prediction.".into(),
+        disclaimer:
+            "Relative layout screening metric (Ott/Paul closed-form); not a regulatory EMC compliance prediction."
+                .into(),
     }
 }
 

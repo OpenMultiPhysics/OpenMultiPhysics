@@ -30,7 +30,8 @@ pub fn exe_dir() -> Option<PathBuf> {
 pub fn roots() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(dir) = exe_dir() {
-        let bundle_parent = if dir.ends_with("Contents/MacOS") { dir.ancestors().nth(3).map(|p| p.to_path_buf()) } else { None };
+        let bundle_parent =
+            if dir.ends_with("Contents/MacOS") { dir.ancestors().nth(3).map(|p| p.to_path_buf()) } else { None };
         v.push(dir);
         v.extend(bundle_parent);
     }
@@ -55,8 +56,8 @@ pub fn preload() {
 
 #[cfg(windows)]
 mod windows {
-    use super::{roots, LIB_SUBDIRS};
-    use std::ffi::{c_void, OsStr, OsString};
+    use super::{LIB_SUBDIRS, roots};
+    use std::ffi::{OsStr, OsString, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
@@ -87,7 +88,8 @@ mod windows {
         let Some(lib) = roots().into_iter().map(|r| r.join("lib")).find(|l| l.is_dir()) else { return Vec::new() };
         let mut dirs: Vec<PathBuf> = LIB_SUBDIRS.iter().map(|s| lib.join(s)).filter(|d| d.is_dir()).collect();
         if let Ok(rd) = std::fs::read_dir(&lib) {
-            let mut extra: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !dirs.contains(p)).collect();
+            let mut extra: Vec<PathBuf> =
+                rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !dirs.contains(p)).collect();
             extra.sort();
             dirs.extend(extra);
         }
@@ -148,7 +150,11 @@ pub fn config_dir() -> PathBuf {
     } else if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(&home).join("OpenMultiPhysics")
     } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config")).join("openmultiphysics")
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join(".config"))
+            .join("openmultiphysics")
     }
 }
 

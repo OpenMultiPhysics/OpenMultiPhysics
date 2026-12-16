@@ -41,13 +41,24 @@ fn attr_str(a: &std::collections::BTreeMap<String, AttrValue>, keys: &[&str]) ->
 }
 
 /// Numeric content of a dataset as `f64` (any supported numeric type).
-fn dataset_f64(rd: &Hdf5Reader, path: &str) -> Result<(Vec<u64>, Vec<f64>, std::collections::BTreeMap<String, AttrValue>), String> {
+fn dataset_f64(
+    rd: &Hdf5Reader,
+    path: &str,
+) -> Result<(Vec<u64>, Vec<f64>, std::collections::BTreeMap<String, AttrValue>), String> {
     let (dt, dims, raw, attrs) = rd.read_dataset_raw(path)?;
     let vals: Vec<f64> = match dt {
-        DType::F64 => raw.chunks_exact(8).map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect(),
+        DType::F64 => {
+            raw.chunks_exact(8).map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect()
+        }
         DType::F32 => raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
-        DType::I64 => raw.chunks_exact(8).map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64).collect(),
-        DType::U64 => raw.chunks_exact(8).map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64).collect(),
+        DType::I64 => raw
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64)
+            .collect(),
+        DType::U64 => raw
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64)
+            .collect(),
         DType::I32 => raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
         DType::U32 => raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
         DType::U8 => raw.iter().map(|&b| b as f64).collect(),
@@ -61,7 +72,10 @@ fn walk(rd: &Hdf5Reader, path: &str, depth: usize, file: &mut DaqFile) {
         return;
     }
     let Ok(children) = rd.list_group(path) else { return };
-    let mut group = DaqGroup { name: if path == "/" { "/".to_string() } else { path.trim_start_matches('/').to_string() }, ..Default::default() };
+    let mut group = DaqGroup {
+        name: if path == "/" { "/".to_string() } else { path.trim_start_matches('/').to_string() },
+        ..Default::default()
+    };
     if let Ok(a) = rd.read_attrs(path) {
         for (k, v) in &a {
             match v {
@@ -90,7 +104,8 @@ fn walk(rd: &Hdf5Reader, path: &str, depth: usize, file: &mut DaqFile) {
         match dataset_f64(rd, &cp) {
             Ok((dims, vals, attrs)) => {
                 if dims.len() > 1 && dims.iter().filter(|&&d| d > 1).count() > 1 {
-                    file.warnings.push(format!("dataset '{cp}' has rank {}; only 1-D datasets are channels", dims.len()));
+                    file.warnings
+                        .push(format!("dataset '{cp}' has rank {}; only 1-D datasets are channels", dims.len()));
                     continue;
                 }
                 loaded.push((child, vals, attrs));
@@ -98,12 +113,18 @@ fn walk(rd: &Hdf5Reader, path: &str, depth: usize, file: &mut DaqFile) {
             Err(e) => file.warnings.push(format!("dataset '{cp}' skipped: {e}")),
         }
     }
-    let time_vals: Option<Vec<f64>> = loaded.iter().find(|(n, _, _)| matches!(n.to_lowercase().as_str(), "time" | "t" | "time_s")).map(|(_, v, _)| v.clone());
+    let time_vals: Option<Vec<f64>> = loaded
+        .iter()
+        .find(|(n, _, _)| matches!(n.to_lowercase().as_str(), "time" | "t" | "time_s"))
+        .map(|(_, v, _)| v.clone());
     for (name, vals, attrs) in &loaded {
         let unit = attr_str(attrs, &["unit", "units", "unit_string"]).unwrap_or_default();
         let mut ch = DaqChannel::new(name.clone(), unit, vals.clone());
-        let dt = attr_f64(attrs, &["dt", "wf_increment", "sample_interval"]).or_else(|| attr_f64(&parent_attrs, &["dt", "wf_increment", "sample_interval"]));
-        let t0 = attr_f64(attrs, &["t0", "wf_start_offset", "start_time"]).or_else(|| attr_f64(&parent_attrs, &["t0", "wf_start_offset", "start_time"])).unwrap_or(0.0);
+        let dt = attr_f64(attrs, &["dt", "wf_increment", "sample_interval"])
+            .or_else(|| attr_f64(&parent_attrs, &["dt", "wf_increment", "sample_interval"]));
+        let t0 = attr_f64(attrs, &["t0", "wf_start_offset", "start_time"])
+            .or_else(|| attr_f64(&parent_attrs, &["t0", "wf_start_offset", "start_time"]))
+            .unwrap_or(0.0);
         let is_time = matches!(name.to_lowercase().as_str(), "time" | "t" | "time_s");
         if let Some(dt) = dt.filter(|d| *d > 0.0) {
             ch.t0 = t0;

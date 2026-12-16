@@ -184,7 +184,11 @@ impl Frame {
 pub enum Message {
     Frame(Frame),
     /// values addressed by channel name (JSON only)
-    Named { kind: Kind, t: f64, values: Vec<(String, f64)> },
+    Named {
+        kind: Kind,
+        t: f64,
+        values: Vec<(String, f64)>,
+    },
     Command(Command),
     /// channel lists announced by a peer; ignored by the runner
     Hello(Hello),
@@ -218,7 +222,8 @@ impl ChannelInfo {
     }
 
     fn from_json(v: &Value) -> Result<ChannelInfo, StreamError> {
-        let name = v.get("name").and_then(Value::as_str).ok_or_else(|| StreamError::Codec("channel without a name".into()))?;
+        let name =
+            v.get("name").and_then(Value::as_str).ok_or_else(|| StreamError::Codec("channel without a name".into()))?;
         Ok(ChannelInfo {
             name: name.to_string(),
             unit: v.get("unit").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -331,8 +336,10 @@ pub fn decode_binary(b: &[u8]) -> Result<Frame, StreamError> {
     if b.len() != expected {
         return err(format!("binary frame of {} bytes, the header announces {expected}", b.len()));
     }
-    let idx = indexed.then(|| b[HEADER_LEN..HEADER_LEN + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
-    let values = b[HEADER_LEN + idx_bytes..].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let idx = indexed
+        .then(|| b[HEADER_LEN..HEADER_LEN + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
+    let values =
+        b[HEADER_LEN + idx_bytes..].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
     Ok(Frame { kind, seq, t, idx, values })
 }
 
@@ -374,13 +381,16 @@ fn json_number(v: &Value) -> Result<f64, StreamError> {
 /// Decodes a JSON message.
 pub fn decode_json(s: &str) -> Result<Message, StreamError> {
     let v: Value = serde_json::from_str(s).map_err(|e| StreamError::Codec(format!("invalid JSON: {e}")))?;
-    let ty = v.get("type").and_then(Value::as_str).ok_or_else(|| StreamError::Codec("message without a \"type\"".into()))?;
+    let ty =
+        v.get("type").and_then(Value::as_str).ok_or_else(|| StreamError::Codec("message without a \"type\"".into()))?;
     if ty == "hello" {
         return Hello::from_value(&v).map(Message::Hello);
     }
     if ty == "ctl" {
         let name = v.get("cmd").and_then(Value::as_str).unwrap_or("");
-        return Command::from_name(name).map(Message::Command).ok_or_else(|| StreamError::Codec(format!("unknown command '{name}'")));
+        return Command::from_name(name)
+            .map(Message::Command)
+            .ok_or_else(|| StreamError::Codec(format!("unknown command '{name}'")));
     }
     let kind = Kind::from_tag(ty).ok_or_else(|| StreamError::Codec(format!("unknown message type '{ty}'")))?;
     let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -393,7 +403,11 @@ pub fn decode_json(s: &str) -> Result<Message, StreamError> {
                 Some(Value::Array(ix)) => {
                     let ix = ix
                         .iter()
-                        .map(|x| x.as_u64().and_then(|i| u16::try_from(i).ok()).ok_or_else(|| StreamError::Codec(format!("bad channel index {x}"))))
+                        .map(|x| {
+                            x.as_u64()
+                                .and_then(|i| u16::try_from(i).ok())
+                                .ok_or_else(|| StreamError::Codec(format!("bad channel index {x}")))
+                        })
                         .collect::<Result<Vec<u16>, _>>()?;
                     if ix.len() != values.len() {
                         return err(format!("{} indices for {} values", ix.len(), values.len()));
@@ -405,7 +419,8 @@ pub fn decode_json(s: &str) -> Result<Message, StreamError> {
             Ok(Message::Frame(Frame { kind, seq, t, idx, values }))
         }
         Some(Value::Object(m)) => {
-            let values = m.iter().map(|(k, x)| json_number(x).map(|x| (k.clone(), x))).collect::<Result<Vec<_>, _>>()?;
+            let values =
+                m.iter().map(|(k, x)| json_number(x).map(|x| (k.clone(), x))).collect::<Result<Vec<_>, _>>()?;
             Ok(Message::Named { kind, t, values })
         }
         _ => err("message without \"v\" (array or object of name: value)"),
@@ -415,7 +430,9 @@ pub fn decode_json(s: &str) -> Result<Message, StreamError> {
 fn frame_message(f: Frame) -> Result<Message, StreamError> {
     if f.kind == Kind::Ctl {
         let c = f.values.first().copied().unwrap_or(f64::NAN);
-        return Command::from_code(c).map(Message::Command).ok_or_else(|| StreamError::Codec(format!("unknown command code {c}")));
+        return Command::from_code(c)
+            .map(Message::Command)
+            .ok_or_else(|| StreamError::Codec(format!("unknown command code {c}")));
     }
     Ok(Message::Frame(f))
 }
@@ -426,7 +443,9 @@ pub fn decode_any(payload: &[u8]) -> Result<Message, StreamError> {
         return frame_message(decode_binary(payload)?);
     }
     match payload.iter().find(|b| !b.is_ascii_whitespace()) {
-        Some(b'{') => decode_json(std::str::from_utf8(payload).map_err(|e| StreamError::Codec(format!("JSON is not UTF-8: {e}")))?),
+        Some(b'{') => decode_json(
+            std::str::from_utf8(payload).map_err(|e| StreamError::Codec(format!("JSON is not UTF-8: {e}")))?,
+        ),
         _ => err("unrecognized payload (neither a binary frame nor JSON)"),
     }
 }
@@ -439,7 +458,9 @@ pub fn decode_for_topic(topic: &str, payload: &[u8]) -> Result<Message, StreamEr
             "u" => Kind::Input,
             "meas" => Kind::Meas,
             "r" => Kind::MeasVar,
-            other => return err(format!("a CDR payload on topic '{topic}' ('{other}') has no known kind (u, meas, r)")),
+            other => {
+                return err(format!("a CDR payload on topic '{topic}' ('{other}') has no known kind (u, meas, r)"));
+            }
         };
         return Ok(Message::Frame(Frame::dense(kind, 0, 0.0, decode_cdr_float64_multiarray(payload)?)));
     }
@@ -474,8 +495,11 @@ pub fn decode_cdr_float64_multiarray(b: &[u8]) -> Result<Vec<f64>, StreamError> 
         return err("Float64MultiArray with layout dimensions is not supported (use an empty layout)");
     }
     let n = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
-    if b.len() != 20 + 8 * n {
-        return err(format!("CDR array of {} bytes, the header announces {}", b.len(), 20 + 8 * n));
+    let Some(expected) = n.checked_mul(8).and_then(|v| v.checked_add(20)) else {
+        return err(format!("CDR array length overflows usize ({n} elements)"));
+    };
+    if b.len() != expected {
+        return err(format!("CDR array of {} bytes, the header announces {}", b.len(), expected));
     }
     Ok(b[20..].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
 }

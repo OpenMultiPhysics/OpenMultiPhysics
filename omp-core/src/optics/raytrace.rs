@@ -29,20 +29,9 @@ pub enum OpticalMaterial {
     /// CVD Zinc Selenide ZnSe for LWIR (Tatian 1984 / open IR fit, `dn/dT = 6.1e-5 K^-1`).
     ZnSe,
     /// Custom 3-term Sellmeier medium with linear `dn/dT` and CTE.
-    CustomSellmeier {
-        b: [f64; 3],
-        c_um2: [f64; 3],
-        dn_dt: f64,
-        cte: f64,
-        t_ref_k: f64,
-    },
+    CustomSellmeier { b: [f64; 3], c_um2: [f64; 3], dn_dt: f64, cte: f64, t_ref_k: f64 },
     /// Constant-index medium at `t_ref_k` with linear `dn/dT`.
-    Constant {
-        n_ref: f64,
-        dn_dt: f64,
-        cte: f64,
-        t_ref_k: f64,
-    },
+    Constant { n_ref: f64, dn_dt: f64, cte: f64, t_ref_k: f64 },
 }
 
 impl OpticalMaterial {
@@ -62,8 +51,7 @@ impl OpticalMaterial {
     /// Reference temperature (K).
     pub fn t_ref_k(&self) -> f64 {
         match self {
-            OpticalMaterial::CustomSellmeier { t_ref_k, .. }
-            | OpticalMaterial::Constant { t_ref_k, .. } => *t_ref_k,
+            OpticalMaterial::CustomSellmeier { t_ref_k, .. } | OpticalMaterial::Constant { t_ref_k, .. } => *t_ref_k,
             _ => 293.15,
         }
     }
@@ -77,8 +65,7 @@ impl OpticalMaterial {
             OpticalMaterial::FusedSilica => 1.0e-5,
             OpticalMaterial::CaF2 => -1.06e-5,
             OpticalMaterial::ZnSe => 6.1e-5,
-            OpticalMaterial::CustomSellmeier { dn_dt, .. }
-            | OpticalMaterial::Constant { dn_dt, .. } => *dn_dt,
+            OpticalMaterial::CustomSellmeier { dn_dt, .. } | OpticalMaterial::Constant { dn_dt, .. } => *dn_dt,
         }
     }
 
@@ -96,22 +83,16 @@ impl OpticalMaterial {
         let n0 = match self {
             OpticalMaterial::Vacuum => 1.0,
             OpticalMaterial::Air => 1.000277,
-            OpticalMaterial::Bk7 => sellmeier(
-                [1.03961212, 0.231792344, 1.01046945],
-                [0.00600069867, 0.0200179144, 103.560653],
-            ),
-            OpticalMaterial::FusedSilica => sellmeier(
-                [0.6961663, 0.4079426, 0.8974794],
-                [0.00467914826, 0.0135120631, 97.9340025],
-            ),
-            OpticalMaterial::CaF2 => sellmeier(
-                [0.5675888, 0.4710914, 3.8484723],
-                [0.00252643, 0.01007833, 1200.5560],
-            ),
-            OpticalMaterial::ZnSe => sellmeier(
-                [4.45813734, 0.467216334, 2.89566290],
-                [0.0403288818, 0.141913066, 2219.99499],
-            ),
+            OpticalMaterial::Bk7 => {
+                sellmeier([1.03961212, 0.231792344, 1.01046945], [0.00600069867, 0.0200179144, 103.560653])
+            }
+            OpticalMaterial::FusedSilica => {
+                sellmeier([0.6961663, 0.4079426, 0.8974794], [0.00467914826, 0.0135120631, 97.9340025])
+            }
+            OpticalMaterial::CaF2 => sellmeier([0.5675888, 0.4710914, 3.8484723], [0.00252643, 0.01007833, 1200.5560]),
+            OpticalMaterial::ZnSe => {
+                sellmeier([4.45813734, 0.467216334, 2.89566290], [0.0403288818, 0.141913066, 2219.99499])
+            }
             OpticalMaterial::CustomSellmeier { b, c_um2, .. } => sellmeier(*b, *c_um2),
             OpticalMaterial::Constant { n_ref, .. } => *n_ref,
         };
@@ -132,30 +113,14 @@ pub struct FeSagGrid {
 
 impl FeSagGrid {
     /// Creates a new FE sag grid covering `[-half_width_x, half_width_x] x [-half_width_y, half_width_y]`.
-    pub fn new(
-        nx: usize,
-        ny: usize,
-        half_width_x: f64,
-        half_width_y: f64,
-        dz: Vec<f64>,
-    ) -> Result<Self, String> {
+    pub fn new(nx: usize, ny: usize, half_width_x: f64, half_width_y: f64, dz: Vec<f64>) -> Result<Self, String> {
         if nx < 2 || ny < 2 {
             return Err("FeSagGrid requires nx >= 2 and ny >= 2".into());
         }
         if dz.len() != nx * ny {
-            return Err(format!(
-                "FeSagGrid dz len {} does not match nx*ny={}",
-                dz.len(),
-                nx * ny
-            ));
+            return Err(format!("FeSagGrid dz len {} does not match nx*ny={}", dz.len(), nx * ny));
         }
-        Ok(Self {
-            nx,
-            ny,
-            half_width_x,
-            half_width_y,
-            dz,
-        })
+        Ok(Self { nx, ny, half_width_x, half_width_y, dz })
     }
 
     /// Evaluates `(dz, d(dz)/dx, d(dz)/dy)` using bilinear interpolation.
@@ -172,10 +137,7 @@ impl FeSagGrid {
         let f10 = self.dz[j * self.nx + i + 1];
         let f01 = self.dz[(j + 1) * self.nx + i];
         let f11 = self.dz[(j + 1) * self.nx + i + 1];
-        let val = (1.0 - tx) * (1.0 - ty) * f00
-            + tx * (1.0 - ty) * f10
-            + (1.0 - tx) * ty * f01
-            + tx * ty * f11;
+        let val = (1.0 - tx) * (1.0 - ty) * f00 + tx * (1.0 - ty) * f10 + (1.0 - tx) * ty * f01 + tx * ty * f11;
         let dfdx = ((1.0 - ty) * (f10 - f00) + ty * (f11 - f01)) / dx;
         let dfdy = ((1.0 - tx) * (f01 - f00) + tx * (f11 - f10)) / dy;
         (val, dfdx, dfdy)
@@ -212,13 +174,7 @@ impl SurfaceShape {
         if !radius_m.is_finite() || radius_m == 0.0 {
             Self::Plane
         } else {
-            Self::ConicAsphere {
-                curvature: 1.0 / radius_m,
-                conic: 0.0,
-                a4: 0.0,
-                a6: 0.0,
-                a8: 0.0,
-            }
+            Self::ConicAsphere { curvature: 1.0 / radius_m, conic: 0.0, a4: 0.0, a6: 0.0, a8: 0.0 }
         }
     }
 
@@ -235,25 +191,14 @@ impl SurfaceShape {
     pub fn scaled_by(&self, scale: f64) -> Self {
         match self {
             SurfaceShape::Plane => SurfaceShape::Plane,
-            SurfaceShape::ConicAsphere {
-                curvature,
-                conic,
-                a4,
-                a6,
-                a8,
-            } => SurfaceShape::ConicAsphere {
+            SurfaceShape::ConicAsphere { curvature, conic, a4, a6, a8 } => SurfaceShape::ConicAsphere {
                 curvature: *curvature / scale,
                 conic: *conic,
                 a4: *a4 / scale.powi(3),
                 a6: *a6 / scale.powi(5),
                 a8: *a8 / scale.powi(7),
             },
-            SurfaceShape::Deformed {
-                base,
-                tilt_x_rad,
-                tilt_y_rad,
-                fe_sag,
-            } => SurfaceShape::Deformed {
+            SurfaceShape::Deformed { base, tilt_x_rad, tilt_y_rad, fe_sag } => SurfaceShape::Deformed {
                 base: Box::new(base.scaled_by(scale)),
                 tilt_x_rad: *tilt_x_rad,
                 tilt_y_rad: *tilt_y_rad,
@@ -266,13 +211,7 @@ impl SurfaceShape {
     pub fn sag_and_grad(&self, x: f64, y: f64) -> Option<(f64, f64, f64)> {
         match self {
             SurfaceShape::Plane => Some((0.0, 0.0, 0.0)),
-            SurfaceShape::ConicAsphere {
-                curvature: c,
-                conic: k,
-                a4,
-                a6,
-                a8,
-            } => {
+            SurfaceShape::ConicAsphere { curvature: c, conic: k, a4, a6, a8 } => {
                 let r2 = x * x + y * y;
                 let disc = 1.0 - (1.0 + *k) * c * c * r2;
                 if disc <= 1e-14 {
@@ -285,12 +224,7 @@ impl SurfaceShape {
                 let dz_dr2 = 0.5 * c / s + r2 * (2.0 * *a4 + r2 * (3.0 * *a6 + 4.0 * *a8 * r2));
                 Some((z, 2.0 * x * dz_dr2, 2.0 * y * dz_dr2))
             }
-            SurfaceShape::Deformed {
-                base,
-                tilt_x_rad,
-                tilt_y_rad,
-                fe_sag,
-            } => {
+            SurfaceShape::Deformed { base, tilt_x_rad, tilt_y_rad, fe_sag } => {
                 let (zb, gx, gy) = base.sag_and_grad(x, y)?;
                 let mut z = zb + tilt_x_rad * y - tilt_y_rad * x;
                 let mut dgx = gx - tilt_y_rad;
@@ -398,12 +332,7 @@ pub struct Ray {
 impl Ray {
     pub fn new(pos: [f64; 3], dir: [f64; 3]) -> Self {
         let dir = normalize3(dir);
-        Self {
-            pos,
-            dir,
-            opl: 0.0,
-            valid: true,
-        }
+        Self { pos, dir, opl: 0.0, valid: true }
     }
 }
 
@@ -460,10 +389,7 @@ pub struct OpticalSystem {
 
 impl OpticalSystem {
     pub fn new(initial_material: OpticalMaterial, surfaces: Vec<OpticalSurface>) -> Self {
-        Self {
-            initial_material,
-            surfaces,
-        }
+        Self { initial_material, surfaces }
     }
 
     /// Returns thermally displaced & expanded copy of the system for uniform structural/optical
@@ -502,10 +428,7 @@ impl OpticalSystem {
                 out
             })
             .collect();
-        Self {
-            initial_material: self.initial_material.clone(),
-            surfaces,
-        }
+        Self { initial_material: self.initial_material.clone(), surfaces }
     }
 
     /// Computes exact paraxial `2x2` ABCD matrix, effective focal length `EFL`, and
@@ -614,11 +537,7 @@ impl OpticalSystem {
             }
         }
 
-        RayTraceRecord {
-            final_ray: ray,
-            hits,
-            image_index: n_cur,
-        }
+        RayTraceRecord { final_ray: ray, hits, image_index: n_cur }
     }
 
     /// Traces a square-sampled circular pupil grid (normalized radius `px^2 + py^2 <= 1`)
@@ -657,9 +576,7 @@ impl OpticalSystem {
         let dir0 = normalize3([
             field_angle_rad[0].sin(),
             field_angle_rad[1].sin(),
-            (1.0 - field_angle_rad[0].sin().powi(2) - field_angle_rad[1].sin().powi(2))
-                .max(1e-12)
-                .sqrt(),
+            (1.0 - field_angle_rad[0].sin().powi(2) - field_angle_rad[1].sin().powi(2)).max(1e-12).sqrt(),
         ]);
 
         let launch_ray = |px: f64, py: f64| -> Ray {
@@ -667,11 +584,7 @@ impl OpticalSystem {
             let x_stop = px * stop_radius;
             let y_stop = py * stop_radius;
             let t_to_stop = (z_stop - z_launch) / dir0[2];
-            let p_start = [
-                x_stop - t_to_stop * dir0[0],
-                y_stop - t_to_stop * dir0[1],
-                z_launch,
-            ];
+            let p_start = [x_stop - t_to_stop * dir0[0], y_stop - t_to_stop * dir0[1], z_launch];
             // Offset OPL to common wavefront plane passing through (0, 0, z_launch) normal to dir0.
             let n0 = self.initial_material.refractive_index(wavelength_m, temp_k);
             let mut r = Ray::new(p_start, dir0);
@@ -717,11 +630,7 @@ impl OpticalSystem {
                 let q = rec.final_ray.pos;
                 let d = rec.final_ray.dir;
                 // Intersect backward ray q - s*d with sphere |q - s*d - chief_hit|^2 = r_ref^2.
-                let dq = [
-                    q[0] - chief_hit[0],
-                    q[1] - chief_hit[1],
-                    q[2] - chief_hit[2],
-                ];
+                let dq = [q[0] - chief_hit[0], q[1] - chief_hit[1], q[2] - chief_hit[2]];
                 // |dq - s d|^2 = r_ref^2  =>  s^2 - 2*(dq.d)*s + (|dq|^2 - r_ref^2) = 0
                 let b_half = dot3(dq, d);
                 let c_term = dot3(dq, dq) - r_ref * r_ref;
@@ -732,32 +641,18 @@ impl OpticalSystem {
                 let p_sphere_1 = [q[0] - s1 * d[0], q[1] - s1 * d[1], q[2] - s1 * d[2]];
                 let p_sphere_2 = [q[0] - s2 * d[0], q[1] - s2 * d[1], q[2] - s2 * d[2]];
                 let align_1 = dot3(
-                    [
-                        p_sphere_1[0] - chief_hit[0],
-                        p_sphere_1[1] - chief_hit[1],
-                        p_sphere_1[2] - chief_hit[2],
-                    ],
+                    [p_sphere_1[0] - chief_hit[0], p_sphere_1[1] - chief_hit[1], p_sphere_1[2] - chief_hit[2]],
                     chief_exit_dir,
                 );
                 let align_2 = dot3(
-                    [
-                        p_sphere_2[0] - chief_hit[0],
-                        p_sphere_2[1] - chief_hit[1],
-                        p_sphere_2[2] - chief_hit[2],
-                    ],
+                    [p_sphere_2[0] - chief_hit[0], p_sphere_2[1] - chief_hit[1], p_sphere_2[2] - chief_hit[2]],
                     chief_exit_dir,
                 );
                 // Exit sphere lies upstream of image plane (alignment with chief_exit_dir is negative).
                 let s = if align_1 < align_2 { s1 } else { s2 };
                 let opl_at_sphere = rec.final_ray.opl - rec.image_index * s;
                 let opd_m = opl_at_sphere - opl_chief_sphere;
-                raw_samples.push(PupilSample {
-                    px,
-                    py,
-                    image_hit: q,
-                    opd_m,
-                    opd_waves: opd_m / wavelength_m,
-                });
+                raw_samples.push(PupilSample { px, py, image_hit: q, opd_m, opd_waves: opd_m / wavelength_m });
             }
         }
 
@@ -768,28 +663,15 @@ impl OpticalSystem {
         let m = raw_samples.len() as f64;
         let cx = raw_samples.iter().map(|s| s.image_hit[0]).sum::<f64>() / m;
         let cy = raw_samples.iter().map(|s| s.image_hit[1]).sum::<f64>() / m;
-        let rms_spot_radius_m = (raw_samples
-            .iter()
-            .map(|s| (s.image_hit[0] - cx).powi(2) + (s.image_hit[1] - cy).powi(2))
-            .sum::<f64>()
-            / m)
-            .sqrt();
+        let rms_spot_radius_m =
+            (raw_samples.iter().map(|s| (s.image_hit[0] - cx).powi(2) + (s.image_hit[1] - cy).powi(2)).sum::<f64>()
+                / m)
+                .sqrt();
 
         let mean_opd_m = raw_samples.iter().map(|s| s.opd_m).sum::<f64>() / m;
-        let rms_wfe_m = (raw_samples
-            .iter()
-            .map(|s| (s.opd_m - mean_opd_m).powi(2))
-            .sum::<f64>()
-            / m)
-            .sqrt();
-        let min_w = raw_samples
-            .iter()
-            .map(|s| s.opd_waves)
-            .fold(f64::INFINITY, f64::min);
-        let max_w = raw_samples
-            .iter()
-            .map(|s| s.opd_waves)
-            .fold(f64::NEG_INFINITY, f64::max);
+        let rms_wfe_m = (raw_samples.iter().map(|s| (s.opd_m - mean_opd_m).powi(2)).sum::<f64>() / m).sqrt();
+        let min_w = raw_samples.iter().map(|s| s.opd_waves).fold(f64::INFINITY, f64::min);
+        let max_w = raw_samples.iter().map(|s| s.opd_waves).fold(f64::NEG_INFINITY, f64::max);
 
         let paraxial_efl_m = self.paraxial_efl_bfl(wavelength_m, temp_k).map(|(e, _)| e);
         let f_number = paraxial_efl_m.map(|e| (e / (2.0 * stop_radius)).abs());
@@ -818,11 +700,7 @@ fn intersect_surface(ray: &Ray, s: &OpticalSurface) -> Option<(f64, [f64; 3], [f
         if t < 0.0 {
             return None;
         }
-        let hit = [
-            ray.pos[0] + t * ray.dir[0],
-            ray.pos[1] + t * ray.dir[1],
-            ray.pos[2] + t * ray.dir[2],
-        ];
+        let hit = [ray.pos[0] + t * ray.dir[0], ray.pos[1] + t * ray.dir[1], ray.pos[2] + t * ray.dir[2]];
         return Some((t, hit, [0.0, 0.0, 1.0]));
     }
 
@@ -835,11 +713,7 @@ fn intersect_surface(ray: &Ray, s: &OpticalSurface) -> Option<(f64, [f64; 3], [f
         let f = z - s.z_vertex - zsag;
         if f.abs() < 1e-13 {
             let n = normalize3([-gx, -gy, 1.0]);
-            return if t > -1e-12 {
-                Some((t.max(0.0), [x, y, z], n))
-            } else {
-                None
-            };
+            return if t > -1e-12 { Some((t.max(0.0), [x, y, z], n)) } else { None };
         }
         let df = ray.dir[2] - gx * ray.dir[0] - gy * ray.dir[1];
         if df.abs() < 1e-14 {
@@ -873,22 +747,10 @@ fn normalize3(a: [f64; 3]) -> [f64; 3] {
 
 /// Computes thin-lens paraxial focal length `1 / f = (n - 1) * (1 / R1 - 1 / R2)`.
 pub fn thin_lens_focal_length(n: f64, r1: f64, r2: f64) -> f64 {
-    let c1 = if r1.is_finite() && r1 != 0.0 {
-        1.0 / r1
-    } else {
-        0.0
-    };
-    let c2 = if r2.is_finite() && r2 != 0.0 {
-        1.0 / r2
-    } else {
-        0.0
-    };
+    let c1 = if r1.is_finite() && r1 != 0.0 { 1.0 / r1 } else { 0.0 };
+    let c2 = if r2.is_finite() && r2 != 0.0 { 1.0 / r2 } else { 0.0 };
     let power = (n - 1.0) * (c1 - c2);
-    if power.abs() < 1e-18 {
-        f64::INFINITY
-    } else {
-        1.0 / power
-    }
+    if power.abs() < 1e-18 { f64::INFINITY } else { 1.0 / power }
 }
 
 /// Computes `2 * PI` helper export.

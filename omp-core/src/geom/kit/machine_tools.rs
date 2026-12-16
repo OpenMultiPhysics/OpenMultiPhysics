@@ -4,15 +4,13 @@
 //! - `fibre_laser_shuttle`: enclosed fiber laser cutter with dual shuttle pallet (5 joints, PLC-ready).
 
 use super::{
-    GAP, add_joint, box_mass, cyl_mass, expose_param, ibeam_mass, lin_motor,
-    make_beveled_housing_part, make_ibeam_part, make_metadata, make_port, make_signal,
-    make_spindle_nose_part, make_stepped_column_part, make_stepped_drum_part,
-    make_torch_nozzle_part, make_tslot_table_part, param_range, place_part, resolve_preset_param,
-    rot_motor,
+    GAP, add_joint, box_mass, cyl_mass, expose_param, ibeam_mass, lin_motor, make_beveled_housing_part,
+    make_ibeam_part, make_metadata, make_port, make_signal, make_spindle_nose_part, make_stepped_column_part,
+    make_stepped_drum_part, make_torch_nozzle_part, make_tslot_table_part, param_range, place_part,
+    resolve_preset_param, rot_motor,
 };
 use omp_cad::{
-    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind,
-    SimReadyMetadata, SizePreset,
+    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind, SimReadyMetadata, SizePreset,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -20,10 +18,7 @@ use std::f64::consts::PI;
 /// Build a parametric 3-axis Vertical Machining Center (`cnc_vmc_3axis`) with 8 kinematic joints
 /// (X table, Y saddle, Z spindle head, rotating spindle nose, ATC carousel, bi-parting doors,
 /// articulated operator pendant) and a full IEC 61131-3 PLC I/O profile.
-pub fn build_cnc_vmc_3axis(
-    preset: SizePreset,
-    overrides: &BTreeMap<String, f64>,
-) -> (AssemblyAsset, SimReadyMetadata) {
+pub fn build_cnc_vmc_3axis(preset: SizePreset, overrides: &BTreeMap<String, f64>) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
         param_range(
             "x_travel",
@@ -66,15 +61,7 @@ pub fn build_cnc_vmc_3axis(
     let x_travel = resolve_preset_param(&ranges, "x_travel", preset, 0.55, 0.80, 1.25, overrides);
     let y_travel = resolve_preset_param(&ranges, "y_travel", preset, 0.40, 0.50, 0.70, overrides);
     let z_travel = resolve_preset_param(&ranges, "z_travel", preset, 0.42, 0.55, 0.72, overrides);
-    let max_rpm = resolve_preset_param(
-        &ranges,
-        "spindle_max_rpm",
-        preset,
-        15000.0,
-        12000.0,
-        10000.0,
-        overrides,
-    );
+    let max_rpm = resolve_preset_param(&ranges, "spindle_max_rpm", preset, 15000.0, 12000.0, 10000.0, overrides);
 
     let mut asm = AssemblyAsset::new("cnc_vmc_3axis");
 
@@ -112,14 +99,7 @@ pub fn build_cnc_vmc_3axis(
     // 2. Vertical cast-iron column at rear of base.
     let y_col = 0.5 * base_d - 0.5 * col_d;
     let z_col = base_h + GAP + 0.5 * col_h;
-    let col_part = make_stepped_column_part(
-        "vmc_column",
-        "Vertical Column",
-        "cast_iron",
-        col_w,
-        col_d,
-        col_h,
-    );
+    let col_part = make_stepped_column_part("vmc_column", "Vertical Column", "cast_iron", col_w, col_d, col_h);
     place_part(
         &mut asm,
         "column",
@@ -150,15 +130,7 @@ pub fn build_cnc_vmc_3axis(
     // 4. X-axis T-slot worktable atop Y-saddle.
     let z_tab = base_h + GAP + sad_h + GAP + 0.5 * tab_h;
     let z_tab_top = z_tab + 0.5 * tab_h;
-    let tab_part = make_tslot_table_part(
-        "vmc_table",
-        "X-Axis T-Slot Worktable",
-        "steel_s355",
-        tab_w,
-        tab_d,
-        tab_h,
-        4,
-    );
+    let tab_part = make_tslot_table_part("vmc_table", "X-Axis T-Slot Worktable", "steel_s355", tab_w, tab_d, tab_h, 4);
     place_part(
         &mut asm,
         "table_x",
@@ -438,14 +410,7 @@ pub fn build_cnc_vmc_3axis(
         + 0.94 * box_mass(pend_w, pend_d, pend_h, "electronics_bay");
 
     let ports = vec![
-        make_port(
-            "base_mount",
-            PortKind::BaseMount,
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0],
-            [1.0, 0.0, 0.0],
-            None,
-        ),
+        make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
         make_port(
             "workpiece_origin",
             PortKind::WorkpieceOrigin,
@@ -497,20 +462,146 @@ pub fn build_cnc_vmc_3axis(
              signal cycle complete and unlock doors at zero spindle speed."
         ),
         signals: vec![
-            make_signal("VMC_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Safety E-stop loop healthy (1=OK)", "base", "estop_ok"),
-            make_signal("VMC_DOOR_CLOSED", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Bi-parting guard doors closed interlock", "j_door_left", "closed"),
-            make_signal("VMC_CYCLE_START", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Start machining cycle", "controller", "cycle_start"),
-            make_signal("VMC_CYCLE_DONE", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Machining cycle complete status", "controller", "cycle_done"),
-            make_signal("VMC_X_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "X-axis worktable position setpoint", "j_x_table", "pos_cmd"),
-            make_signal("VMC_Y_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Y-axis saddle position setpoint", "j_y_saddle", "pos_cmd"),
-            make_signal("VMC_Z_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Z-axis spindle head position setpoint", "j_z_head", "pos_cmd"),
-            make_signal("VMC_X_POS_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "X-axis linear encoder feedback", "j_x_table", "pos"),
-            make_signal("VMC_Y_POS_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Y-axis linear encoder feedback", "j_y_saddle", "pos"),
-            make_signal("VMC_Z_POS_M", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Z-axis linear encoder feedback", "j_z_head", "pos"),
-            make_signal("VMC_SPINDLE_RPM_CMD", PlcIoDir::Ao, PlcIoType::Real, "rpm", 0.0, "Spindle speed command", "j_spindle", "omega_cmd"),
-            make_signal("VMC_SPINDLE_RPM_FB", PlcIoDir::Ai, PlcIoType::Real, "rpm", 0.0, "Spindle tachometer feedback", "j_spindle", "omega"),
-            make_signal("VMC_ATC_POCKET", PlcIoDir::Ao, PlcIoType::Int, "", 1.0, "Target ATC tool carousel pocket index", "j_atc_carousel", "pocket_cmd"),
-            make_signal("VMC_COOLANT_ON", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Flood coolant pump contactor", "coolant_in", "pump_en"),
+            make_signal(
+                "VMC_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Safety E-stop loop healthy (1=OK)",
+                "base",
+                "estop_ok",
+            ),
+            make_signal(
+                "VMC_DOOR_CLOSED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Bi-parting guard doors closed interlock",
+                "j_door_left",
+                "closed",
+            ),
+            make_signal(
+                "VMC_CYCLE_START",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Start machining cycle",
+                "controller",
+                "cycle_start",
+            ),
+            make_signal(
+                "VMC_CYCLE_DONE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Machining cycle complete status",
+                "controller",
+                "cycle_done",
+            ),
+            make_signal(
+                "VMC_X_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "X-axis worktable position setpoint",
+                "j_x_table",
+                "pos_cmd",
+            ),
+            make_signal(
+                "VMC_Y_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Y-axis saddle position setpoint",
+                "j_y_saddle",
+                "pos_cmd",
+            ),
+            make_signal(
+                "VMC_Z_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Z-axis spindle head position setpoint",
+                "j_z_head",
+                "pos_cmd",
+            ),
+            make_signal(
+                "VMC_X_POS_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "X-axis linear encoder feedback",
+                "j_x_table",
+                "pos",
+            ),
+            make_signal(
+                "VMC_Y_POS_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Y-axis linear encoder feedback",
+                "j_y_saddle",
+                "pos",
+            ),
+            make_signal(
+                "VMC_Z_POS_M",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Z-axis linear encoder feedback",
+                "j_z_head",
+                "pos",
+            ),
+            make_signal(
+                "VMC_SPINDLE_RPM_CMD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rpm",
+                0.0,
+                "Spindle speed command",
+                "j_spindle",
+                "omega_cmd",
+            ),
+            make_signal(
+                "VMC_SPINDLE_RPM_FB",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "rpm",
+                0.0,
+                "Spindle tachometer feedback",
+                "j_spindle",
+                "omega",
+            ),
+            make_signal(
+                "VMC_ATC_POCKET",
+                PlcIoDir::Ao,
+                PlcIoType::Int,
+                "",
+                1.0,
+                "Target ATC tool carousel pocket index",
+                "j_atc_carousel",
+                "pocket_cmd",
+            ),
+            make_signal(
+                "VMC_COOLANT_ON",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Flood coolant pump contactor",
+                "coolant_in",
+                "pump_en",
+            ),
         ],
     };
 
@@ -563,15 +654,7 @@ pub fn build_cnc_slant_bed_lathe(
         ),
     ];
 
-    let turn_len = resolve_preset_param(
-        &ranges,
-        "max_turning_length",
-        preset,
-        0.45,
-        0.65,
-        1.05,
-        overrides,
-    );
+    let turn_len = resolve_preset_param(&ranges, "max_turning_length", preset, 0.45, 0.65, 1.05, overrides);
     let chuck_d = resolve_preset_param(&ranges, "chuck_diameter", preset, 0.20, 0.25, 0.32, overrides);
     let x_stroke = resolve_preset_param(&ranges, "x_stroke", preset, 0.18, 0.24, 0.32, overrides);
 
@@ -605,62 +688,21 @@ pub fn build_cnc_slant_bed_lathe(
 
     // 1. Cast-iron slant bed base sitting at z = 0..bed_h.
     let bed_part = make_beveled_housing_part("lathe_bed", "Slant-Bed Base", "cast_iron", bed_l, bed_d, bed_h, 0.045);
-    place_part(
-        &mut asm,
-        "bed",
-        "Slant Bed",
-        bed_part,
-        [0.0, 0.0, 0.5 * bed_h],
-        [0.0; 3],
-        true,
-        PhysicsRole::RigidBody,
-    );
-    expose_param(
-        &mut asm,
-        "max_turning_length",
-        "lathe_bed",
-        "sx",
-        turn_len,
-        "m",
-        0.35,
-        1.40,
-    );
+    place_part(&mut asm, "bed", "Slant Bed", bed_part, [0.0, 0.0, 0.5 * bed_h], [0.0; 3], true, PhysicsRole::RigidBody);
+    expose_param(&mut asm, "max_turning_length", "lathe_bed", "sx", turn_len, "m", 0.35, 1.40);
 
     // 2. Left headstock casting.
     let x_hs = -0.5 * bed_l + 0.5 * hs_w + 0.04;
     let z_hs = bed_h + GAP + 0.5 * hs_h;
     let z_spindle = z_hs + 0.04;
-    let hs_part = make_beveled_housing_part(
-        "lathe_headstock",
-        "Spindle Headstock",
-        "cast_iron",
-        hs_w,
-        hs_d,
-        hs_h,
-        0.032,
-    );
-    place_part(
-        &mut asm,
-        "headstock",
-        "Headstock",
-        hs_part,
-        [x_hs, 0.06, z_hs],
-        [0.0; 3],
-        true,
-        PhysicsRole::RigidBody,
-    );
+    let hs_part =
+        make_beveled_housing_part("lathe_headstock", "Spindle Headstock", "cast_iron", hs_w, hs_d, hs_h, 0.032);
+    place_part(&mut asm, "headstock", "Headstock", hs_part, [x_hs, 0.06, z_hs], [0.0; 3], true, PhysicsRole::RigidBody);
 
     // 3. Rotating 3-jaw chuck on +X face of headstock.
     let x_chuck = x_hs + 0.5 * hs_w + GAP + 0.5 * chuck_w;
-    let chuck_part = make_stepped_drum_part(
-        "lathe_chuck",
-        "3-Jaw Power Chuck",
-        "steel_s355",
-        [1.0, 0.0, 0.0],
-        chuck_r,
-        chuck_w,
-        22,
-    );
+    let chuck_part =
+        make_stepped_drum_part("lathe_chuck", "3-Jaw Power Chuck", "steel_s355", [1.0, 0.0, 0.0], chuck_r, chuck_w, 22);
     place_part(
         &mut asm,
         "chuck",
@@ -676,15 +718,8 @@ pub fn build_cnc_slant_bed_lathe(
     let x_car = x_chuck + 0.5 * chuck_w + 0.30 * turn_len + 0.5 * car_w;
     let y_car = 0.22;
     let z_car = bed_h + GAP + 0.5 * car_h;
-    let car_part = make_beveled_housing_part(
-        "lathe_z_carriage",
-        "Z-Axis Carriage",
-        "cast_iron",
-        car_w,
-        car_d,
-        car_h,
-        0.016,
-    );
+    let car_part =
+        make_beveled_housing_part("lathe_z_carriage", "Z-Axis Carriage", "cast_iron", car_w, car_d, car_h, 0.016);
     place_part(
         &mut asm,
         "z_carriage",
@@ -698,15 +733,8 @@ pub fn build_cnc_slant_bed_lathe(
 
     // 5. Cross-slide X-axis carriage.
     let z_xs = z_car + 0.5 * car_h + GAP + 0.5 * xs_h;
-    let xs_part = make_beveled_housing_part(
-        "lathe_x_slide",
-        "X-Axis Cross Slide",
-        "steel_s355",
-        xs_w,
-        xs_d,
-        xs_h,
-        0.014,
-    );
+    let xs_part =
+        make_beveled_housing_part("lathe_x_slide", "X-Axis Cross Slide", "steel_s355", xs_w, xs_d, xs_h, 0.014);
     place_part(
         &mut asm,
         "x_cross_slide",
@@ -743,14 +771,7 @@ pub fn build_cnc_slant_bed_lathe(
     // 7. Tailstock on right end of bed (clear of carriage).
     let x_ts = (0.5 * bed_l - 0.5 * ts_w - 0.04).max(x_car + 0.5 * car_w + 0.5 * ts_w + 0.08);
     let z_ts = bed_h + GAP + 0.5 * ts_h;
-    let ts_part = make_stepped_column_part(
-        "lathe_tailstock",
-        "Tailstock Assembly",
-        "cast_iron",
-        ts_w,
-        ts_d,
-        ts_h,
-    );
+    let ts_part = make_stepped_column_part("lathe_tailstock", "Tailstock Assembly", "cast_iron", ts_w, ts_d, ts_h);
     place_part(
         &mut asm,
         "tailstock",
@@ -878,14 +899,7 @@ pub fn build_cnc_slant_bed_lathe(
         + box_mass(door_w, door_t, door_h, "polycarbonate");
 
     let ports = vec![
-        make_port(
-            "base_mount",
-            PortKind::BaseMount,
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0],
-            [1.0, 0.0, 0.0],
-            None,
-        ),
+        make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
         make_port(
             "workpiece_origin",
             PortKind::WorkpieceOrigin,
@@ -919,16 +933,106 @@ pub fn build_cnc_slant_bed_lathe(
             index turret station -> spin up main chuck -> interpolate X/Z turning passes -> retract and stop."
             .into(),
         signals: vec![
-            make_signal("LATHE_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "E-stop circuit healthy", "bed", "estop_ok"),
-            make_signal("LATHE_DOOR_CLOSED", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Sliding chip guard closed", "j_door", "closed"),
-            make_signal("LATHE_CHUCK_CLAMP", PlcIoDir::Do, PlcIoType::Bool, "", 1.0, "Hydraulic chuck clamp command", "chuck", "clamp_cmd"),
-            make_signal("LATHE_CHUCK_CLAMPED", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Chuck jaw pressure switch", "chuck", "clamped"),
-            make_signal("LATHE_SPINDLE_RPM_CMD", PlcIoDir::Ao, PlcIoType::Real, "rpm", 0.0, "Spindle speed setpoint", "j_spindle_chuck", "omega_cmd"),
-            make_signal("LATHE_SPINDLE_RPM_FB", PlcIoDir::Ai, PlcIoType::Real, "rpm", 0.0, "Spindle speed feedback", "j_spindle_chuck", "omega"),
-            make_signal("LATHE_TURRET_STN", PlcIoDir::Ao, PlcIoType::Int, "", 1.0, "Tool turret station command (1-12)", "j_tool_turret", "station_cmd"),
-            make_signal("LATHE_Z_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Longitudinal Z carriage target", "j_z_carriage", "pos_cmd"),
-            make_signal("LATHE_X_CMD_M", PlcIoDir::Ao, PlcIoType::Real, "m", 0.0, "Cross-slide X target", "j_x_cross_slide", "pos_cmd"),
-            make_signal("LATHE_TAILSTOCK_EXT", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Tailstock quill advance", "j_tailstock", "extend_cmd"),
+            make_signal(
+                "LATHE_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "E-stop circuit healthy",
+                "bed",
+                "estop_ok",
+            ),
+            make_signal(
+                "LATHE_DOOR_CLOSED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Sliding chip guard closed",
+                "j_door",
+                "closed",
+            ),
+            make_signal(
+                "LATHE_CHUCK_CLAMP",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Hydraulic chuck clamp command",
+                "chuck",
+                "clamp_cmd",
+            ),
+            make_signal(
+                "LATHE_CHUCK_CLAMPED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Chuck jaw pressure switch",
+                "chuck",
+                "clamped",
+            ),
+            make_signal(
+                "LATHE_SPINDLE_RPM_CMD",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "rpm",
+                0.0,
+                "Spindle speed setpoint",
+                "j_spindle_chuck",
+                "omega_cmd",
+            ),
+            make_signal(
+                "LATHE_SPINDLE_RPM_FB",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "rpm",
+                0.0,
+                "Spindle speed feedback",
+                "j_spindle_chuck",
+                "omega",
+            ),
+            make_signal(
+                "LATHE_TURRET_STN",
+                PlcIoDir::Ao,
+                PlcIoType::Int,
+                "",
+                1.0,
+                "Tool turret station command (1-12)",
+                "j_tool_turret",
+                "station_cmd",
+            ),
+            make_signal(
+                "LATHE_Z_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Longitudinal Z carriage target",
+                "j_z_carriage",
+                "pos_cmd",
+            ),
+            make_signal(
+                "LATHE_X_CMD_M",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "m",
+                0.0,
+                "Cross-slide X target",
+                "j_x_cross_slide",
+                "pos_cmd",
+            ),
+            make_signal(
+                "LATHE_TAILSTOCK_EXT",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Tailstock quill advance",
+                "j_tailstock",
+                "extend_cmd",
+            ),
         ],
     };
 
@@ -1080,15 +1184,8 @@ pub fn build_fibre_laser_shuttle(
     let z_pal = base_h + GAP + 0.5 * pal_h;
     let x_pal_a = x_enc;
     let x_pal_b = 0.5 * base_l - 0.5 * pal_l - 0.08;
-    let pal_part = make_tslot_table_part(
-        "laser_pallet",
-        "Slatted Shuttle Pallet",
-        "steel_s355",
-        pal_l,
-        pal_w,
-        pal_h,
-        5,
-    );
+    let pal_part =
+        make_tslot_table_part("laser_pallet", "Slatted Shuttle Pallet", "steel_s355", pal_l, pal_w, pal_h, 5);
     place_part(
         &mut asm,
         "shuttle_pallet_a",
@@ -1115,15 +1212,8 @@ pub fn build_fibre_laser_shuttle(
     let beam_y = base_w - 2.0 * wall_t - 0.06;
     let beam_z = 0.22;
     let z_beam = base_h + 0.85 + 0.5 * beam_z;
-    let beam_part = make_ibeam_part(
-        "laser_gantry",
-        "Aluminum X-Gantry Bridge",
-        "al_6061_t6",
-        'y',
-        beam_x,
-        beam_y,
-        beam_z,
-    );
+    let beam_part =
+        make_ibeam_part("laser_gantry", "Aluminum X-Gantry Bridge", "al_6061_t6", 'y', beam_x, beam_y, beam_z);
     place_part(
         &mut asm,
         "gantry_bridge",
@@ -1254,8 +1344,7 @@ pub fn build_fibre_laser_shuttle(
         "kit:laser_shuttle_b",
     );
 
-    let head_vol = (PI * head_h / 3.0)
-        * (head_r_bot * head_r_bot + head_r_bot * head_r_top + head_r_top * head_r_top);
+    let head_vol = (PI * head_h / 3.0) * (head_r_bot * head_r_bot + head_r_bot * head_r_top + head_r_top * head_r_top);
     let target_mass_kg = 0.94 * box_mass(base_l, base_w, base_h, "sheet_metal_enclosure")
         + 2.0 * box_mass(enc_l, wall_t, enc_h, "polycarbonate")
         + 0.96 * box_mass(enc_l, base_w, roof_t, "sheet_metal_guard")
@@ -1265,14 +1354,7 @@ pub fn build_fibre_laser_shuttle(
         + head_vol * omp_cad::material_density_kg_m3(Some("cu_c11000"));
 
     let ports = vec![
-        make_port(
-            "base_mount",
-            PortKind::BaseMount,
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0],
-            [1.0, 0.0, 0.0],
-            None,
-        ),
+        make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
         make_port(
             "workpiece_origin",
             PortKind::WorkpieceOrigin,
@@ -1308,14 +1390,86 @@ pub fn build_fibre_laser_shuttle(
              disable emission -> swap dual shuttle pallets."
         ),
         signals: vec![
-            make_signal("LSR_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Safety E-stop loop OK", "base", "estop_ok"),
-            make_signal("LSR_ENCLOSURE_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Class-1 laser enclosure interlock closed", "enclosure_front", "interlock"),
-            make_signal("LSR_EMISSION_EN", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Laser emission enable", "laser_head", "emission_en"),
-            make_signal("LSR_POWER_PCT", PlcIoDir::Ao, PlcIoType::Real, "%", 0.0, "Optical power command (0-100%)", "laser_head", "power_pct"),
-            make_signal("LSR_ASSIST_GAS_ON", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Assist gas solenoid valve (N2/O2)", "laser_head", "gas_valve"),
-            make_signal("LSR_FUME_RUN", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Fume extractor blower command", "exhaust_port", "fan_run"),
-            make_signal("LSR_SHUTTLE_SWAP", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Swap shuttle pallets A/B", "j_pallet_a", "swap_cmd"),
-            make_signal("LSR_SHUTTLE_DONE", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Shuttle pallet locked in position", "j_pallet_a", "in_pos"),
+            make_signal(
+                "LSR_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Safety E-stop loop OK",
+                "base",
+                "estop_ok",
+            ),
+            make_signal(
+                "LSR_ENCLOSURE_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Class-1 laser enclosure interlock closed",
+                "enclosure_front",
+                "interlock",
+            ),
+            make_signal(
+                "LSR_EMISSION_EN",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Laser emission enable",
+                "laser_head",
+                "emission_en",
+            ),
+            make_signal(
+                "LSR_POWER_PCT",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "%",
+                0.0,
+                "Optical power command (0-100%)",
+                "laser_head",
+                "power_pct",
+            ),
+            make_signal(
+                "LSR_ASSIST_GAS_ON",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Assist gas solenoid valve (N2/O2)",
+                "laser_head",
+                "gas_valve",
+            ),
+            make_signal(
+                "LSR_FUME_RUN",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Fume extractor blower command",
+                "exhaust_port",
+                "fan_run",
+            ),
+            make_signal(
+                "LSR_SHUTTLE_SWAP",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Swap shuttle pallets A/B",
+                "j_pallet_a",
+                "swap_cmd",
+            ),
+            make_signal(
+                "LSR_SHUTTLE_DONE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Shuttle pallet locked in position",
+                "j_pallet_a",
+                "in_pos",
+            ),
         ],
     };
 

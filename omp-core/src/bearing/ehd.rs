@@ -60,7 +60,8 @@ mod tests {
     /// Ry = 82.6 mm), E' = 228.6 GPa, η0 = 0.04 Pa s, α = 2e-8 1/Pa, u = 10 m/s, w = 1000 N.
     #[test]
     fn hamrock_dowson_point_contact() {
-        let (eta0, alpha, u, rx, ry, w, ep) = (0.04f64, 2e-8f64, 10.0f64, 5.11e-3f64, 82.6e-3f64, 1000.0f64, 228.6e9f64);
+        let (eta0, alpha, u, rx, ry, w, ep) =
+            (0.04f64, 2e-8f64, 10.0f64, 5.11e-3f64, 82.6e-3f64, 1000.0f64, 228.6e9f64);
         let f = point_contact(eta0, alpha, u, rx, ry, w, ep);
         let k = 1.0339 * (ry / rx).powf(0.636);
         let (uu, g, ww) = (eta0 * u / (ep * rx), alpha * ep, w / (ep * rx * rx));

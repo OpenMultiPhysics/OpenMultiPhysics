@@ -23,7 +23,7 @@
 //! * Time: SSP-RK2 (Shu & Osher 1988) with Δt = CFL · min 2V / Σ_f (|u·A_f| + c|A_f|); a step that gives a
 //!   negative density or internal energy is repeated at first order in four sub-steps.
 
-use super::grid::{lsq_apply, Bc, Grid, V3, BND, IDX, NBR};
+use super::grid::{BND, Bc, Grid, IDX, NBR, V3, lsq_apply};
 use super::grid::{add, cross, dot, norm, scale, sub};
 use crate::gas::thermo::{Mech, Mix, RU};
 use rayon::prelude::*;
@@ -78,7 +78,13 @@ impl Prec {
         }
         if p.old_face || p.old_limiter {
             static OLD: std::sync::Once = std::sync::Once::new();
-            OLD.call_once(|| eprintln!("nozzle_fv: OMP_NOZZLE_OLD: face rule {}, limiter threshold {}", if p.old_face { "old" } else { "new" }, if p.old_limiter { "old" } else { "new" }));
+            OLD.call_once(|| {
+                eprintln!(
+                    "nozzle_fv: OMP_NOZZLE_OLD: face rule {}, limiter threshold {}",
+                    if p.old_face { "old" } else { "new" },
+                    if p.old_limiter { "old" } else { "new" }
+                )
+            });
         }
         if p.work || p.fixed {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -86,7 +92,10 @@ impl Prec {
                 if p.fixed {
                     eprintln!("nozzle_fv: OMP_NOZZLE_PREC=fixed: scaled-integer conserved state (i64 cell amounts)")
                 } else {
-                    eprintln!("nozzle_fv: OMP_NOZZLE_PREC emulation on (work f32, state {})", if p.state { "f32" } else { "f64" })
+                    eprintln!(
+                        "nozzle_fv: OMP_NOZZLE_PREC emulation on (work f32, state {})",
+                        if p.state { "f32" } else { "f64" }
+                    )
                 }
             });
         }
@@ -95,18 +104,14 @@ impl Prec {
     /// Newton tolerance of the temperature recovery: 1e-9 relative is below the f32 resolution.
     #[inline]
     fn t_tol(self) -> f64 {
-        if self.work {
-            1e-5
-        } else {
-            1e-9
-        }
+        if self.work { 1e-5 } else { 1e-9 }
     }
 }
 
 /// The constants and thresholds of the scheme, for the development dump of a run (`dump.rs`): another
 /// implementation of the solver reproduces it from these values and the formulas named here.
 pub fn scheme_constants() -> serde_json::Value {
-    use serde_json::{json, Map, Value};
+    use serde_json::{Map, Value, json};
     let mut m = Map::new();
     let mut put = |k: &str, v: Value| {
         m.insert(k.into(), v);
@@ -130,7 +135,10 @@ pub fn scheme_constants() -> serde_json::Value {
             "lsq": "grad = lsq_inv * sum_o (x_o - x_c)/|x_o - x_c|^2 (q_o - q_c) over the interior neighbours",
         }),
     );
-    put("shock_sensor", json!("max over interior neighbours |p_o - p_c| / min(p_o, p_c) > SHOCK_JUMP: HLLE on all faces of the cell"));
+    put(
+        "shock_sensor",
+        json!("max over interior neighbours |p_o - p_c| / min(p_o, p_c) > SHOCK_JUMP: HLLE on all faces of the cell"),
+    );
     put(
         "face_state",
         json!({
@@ -163,11 +171,7 @@ pub fn scheme_constants() -> serde_json::Value {
 /// x rounded to f32 when `on` (else unchanged).
 #[inline(always)]
 fn q32(on: bool, x: f64) -> f64 {
-    if on {
-        x as f32 as f64
-    } else {
-        x
-    }
+    if on { x as f32 as f64 } else { x }
 }
 
 #[inline(always)]
@@ -222,11 +226,7 @@ struct Fixed {
 #[inline]
 fn fix_round(x: f64) -> Option<i64> {
     let r = x.round();
-    if r.abs() < 4.611_686_018_427_388e18 {
-        Some(r as i64)
-    } else {
-        None
-    }
+    if r.abs() < 4.611_686_018_427_388e18 { Some(r as i64) } else { None }
 }
 
 impl Fixed {
@@ -281,7 +281,15 @@ impl Fixed {
     /// again; the species keep the cell's integer mass exactly when only the composition changed (the
     /// remainder goes to the largest species). Returns the change of the (mass, energy) amounts, or None on
     /// overflow.
-    fn pull(sc: &[f64], ns: usize, vol: f64, u: &[f64], before: &[f64], m: &mut [i64], keep_mass: bool) -> Option<(i128, i128)> {
+    fn pull(
+        sc: &[f64],
+        ns: usize,
+        vol: f64,
+        u: &[f64],
+        before: &[f64],
+        m: &mut [i64],
+        keep_mass: bool,
+    ) -> Option<(i128, i128)> {
         let nv = m.len();
         let m_old: i128 = m[..ns].iter().map(|x| *x as i128).sum();
         let e_old = m[nv - 1];
@@ -409,7 +417,14 @@ impl FastThermo {
     }
 
     fn empty() -> FastThermo {
-        FastThermo { n_int: 0, ns: 0, breaks: [f64::INFINITY; 8], inv_w: Vec::new(), is_nasa7: false, coef7: Vec::new() }
+        FastThermo {
+            n_int: 0,
+            ns: 0,
+            breaks: [f64::INFINITY; 8],
+            inv_w: Vec::new(),
+            is_nasa7: false,
+            coef7: Vec::new(),
+        }
     }
 
     /// `(R, T, e(T), gamma(T))` at `(y, rho, p)`, algebraically identical to `Mech::rp_state`.
@@ -575,7 +590,6 @@ impl TwoStream {
 /// (`ns` species, 3 momentum, energy), with optional single-pass double-flux frozen-EOS energy fluxes
 /// for the owner (`df_o`) and/or neighbour (`df_n`) reusing the exact same wave speeds `(S_L, S_R, S_*)`.
 /// Returns `(e_flux_owner, e_flux_neighbour)` and stores `e_flux_owner` in `out[ns + 3]`.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn riemann_ex(
     l: &St,
@@ -1165,7 +1179,13 @@ struct GradScratch {
 
 impl GradScratch {
     fn new(nq: usize) -> GradScratch {
-        GradScratch { bx: vec![0.0; nq], by: vec![0.0; nq], bz: vec![0.0; nq], qmin: vec![0.0; nq], qmax: vec![0.0; nq] }
+        GradScratch {
+            bx: vec![0.0; nq],
+            by: vec![0.0; nq],
+            bz: vec![0.0; nq],
+            qmin: vec![0.0; nq],
+            qmax: vec![0.0; nq],
+        }
     }
 }
 
@@ -1441,7 +1461,6 @@ impl Solver {
 
     /// Frozen 1-stream (`one_stream = true`, `nv = 5`, `nq = 5`) or 2-stream (`nv = 6`, `nq = 6`)
     /// mixture-fraction solver transporting `(ρ)` or `(ρZ, ρ(1 - Z))` for `Y(Z) = Z Y_A + (1 - Z) Y_B`.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_two_stream(
         g: Grid,
         mech: Arc<Mech>,
@@ -1470,7 +1489,8 @@ impl Solver {
         };
         let mix_a = mech.mix(y_a);
         let mix_b = if one_stream { mix_a } else { mech.mix(y_b) };
-        let eps_full: Vec<f64> = (0..mech.n()).map(|k| (mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / mech.species[k].w).collect();
+        let eps_full: Vec<f64> =
+            (0..mech.n()).map(|k| (mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / mech.species[k].w).collect();
         let eps_a: f64 = y_a.iter().zip(&eps_full).map(|(a, b)| a * b).sum();
         let eps_b: f64 = if one_stream { eps_a } else { y_b.iter().zip(&eps_full).map(|(a, b)| a * b).sum() };
         let eps = if one_stream { vec![eps_a] } else { vec![eps_a, eps_b] };
@@ -1565,7 +1585,9 @@ impl Solver {
         let nb = self.g.b_own.len();
         let mix_a = self.mech.mix(y_a);
         let mix_b = self.mech.mix(y_b);
-        let eps_full: Vec<f64> = (0..self.mech.n()).map(|k| (self.mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / self.mech.species[k].w).collect();
+        let eps_full: Vec<f64> = (0..self.mech.n())
+            .map(|k| (self.mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / self.mech.species[k].w)
+            .collect();
         let eps_a: f64 = y_a.iter().zip(&eps_full).map(|(a, b)| a * b).sum();
         let eps_b: f64 = y_b.iter().zip(&eps_full).map(|(a, b)| a * b).sum();
         let (ne_elem, full_elem) = build_elem_table(&self.mech);
@@ -1627,7 +1649,8 @@ impl Solver {
         let nq = 5 + ny_rec;
         let (ne_elem, elem_flat) = build_elem_table(&new_mech);
         let thermo = FastThermo::from_mech(&new_mech);
-        let eps = (0..ns).map(|k| (new_mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / new_mech.species[k].w).collect();
+        let eps =
+            (0..ns).map(|k| (new_mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / new_mech.species[k].w).collect();
         let mut new_u = vec![0.0; nc * nv];
         for c in 0..nc {
             let ou = &old_u[c * old_nv..(c + 1) * old_nv];
@@ -1689,7 +1712,8 @@ impl Solver {
         let nq = 5 + ny_rec;
         let (ne_elem, elem_flat) = build_elem_table(&new_mech);
         let thermo = FastThermo::from_mech(&new_mech);
-        let eps = (0..ns).map(|k| (new_mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / new_mech.species[k].w).collect();
+        let eps =
+            (0..ns).map(|k| (new_mech.species[k].h_rt(T_EPS) - 1.0) * RU * T_EPS / new_mech.species[k].w).collect();
         let mut new_u = vec![0.0; nc * nv];
         for c in 0..nc {
             let ou = &old_u[c * old_nv..(c + 1) * old_nv];
@@ -2051,7 +2075,6 @@ impl Solver {
     /// Computes least-squares gradients, Venkatakrishnan limiters and the shock sensor for one cell
     /// using the static LSQ neighbour table precomputed in `Grid::new`.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn gradients_cell(
         g: &Grid,
         pq: &[f64],
@@ -2096,7 +2119,11 @@ impl Solver {
         let GradScratch { bx, by, bz, qmin, qmax } = sc;
         let m = &g.lsq[c];
         // Venkatakrishnan's threshold (K h / L)³, capped at ε'², times the square of the cell's own scale.
-        let eps_f = if old_lim { (K_VENKAT * g.h[c] / l_ref).powi(3) } else { (K_VENKAT * g.h[c] / l_ref).powi(3).min(LIM_CAP * LIM_CAP) };
+        let eps_f = if old_lim {
+            (K_VENKAT * g.h[c] / l_ref).powi(3)
+        } else {
+            (K_VENKAT * g.h[c] / l_ref).powi(3).min(LIM_CAP * LIM_CAP)
+        };
         let cc = cs_arr[c];
         bx.fill(0.0);
         by.fill(0.0);
@@ -2200,7 +2227,8 @@ impl Solver {
         if nc < PAR_THRESH {
             let mut sc = GradScratch::new(nq);
             for c in 0..nc {
-                let yb: &mut [f64] = if ny_rec > 0 { &mut self.ybound[c * 2 * ny_rec..(c + 1) * 2 * ny_rec] } else { &mut [] };
+                let yb: &mut [f64] =
+                    if ny_rec > 0 { &mut self.ybound[c * 2 * ny_rec..(c + 1) * 2 * ny_rec] } else { &mut [] };
                 Self::gradients_cell(
                     g,
                     pq,
@@ -2234,8 +2262,14 @@ impl Solver {
                     let gr = std::slice::from_raw_parts_mut(grad_p.ptr().add(c * nq), nq);
                     let ph = std::slice::from_raw_parts_mut(phi_p.ptr().add(c * nq), nq);
                     let sh = &mut *sh_p.ptr().add(c);
-                    let yb = if ny_rec > 0 { std::slice::from_raw_parts_mut(yb_p.ptr().add(c * 2 * ny_rec), 2 * ny_rec) } else { &mut [] };
-                    Self::gradients_cell(g, pq, cs_arr, nq, ny_rec, first, l_ref, old_lim, &s_old, qw, sc, c, gr, ph, sh, yb);
+                    let yb = if ny_rec > 0 {
+                        std::slice::from_raw_parts_mut(yb_p.ptr().add(c * 2 * ny_rec), 2 * ny_rec)
+                    } else {
+                        &mut []
+                    };
+                    Self::gradients_cell(
+                        g, pq, cs_arr, nq, ny_rec, first, l_ref, old_lim, &s_old, qw, sc, c, gr, ph, sh, yb,
+                    );
                 }
             },
         );
@@ -2260,7 +2294,8 @@ impl Solver {
             let mut sc = GradScratch::new(nq);
             for &cu in cells {
                 let c = cu as usize;
-                let yb: &mut [f64] = if ny_rec > 0 { &mut self.ybound[c * 2 * ny_rec..(c + 1) * 2 * ny_rec] } else { &mut [] };
+                let yb: &mut [f64] =
+                    if ny_rec > 0 { &mut self.ybound[c * 2 * ny_rec..(c + 1) * 2 * ny_rec] } else { &mut [] };
                 Self::gradients_cell(
                     g,
                     pq,
@@ -2295,8 +2330,14 @@ impl Solver {
                     let gr = std::slice::from_raw_parts_mut(grad_p.ptr().add(c * nq), nq);
                     let ph = std::slice::from_raw_parts_mut(phi_p.ptr().add(c * nq), nq);
                     let sh = &mut *sh_p.ptr().add(c);
-                    let yb = if ny_rec > 0 { std::slice::from_raw_parts_mut(yb_p.ptr().add(c * 2 * ny_rec), 2 * ny_rec) } else { &mut [] };
-                    Self::gradients_cell(g, pq, cs_arr, nq, ny_rec, first, l_ref, old_lim, &s_old, qw, sc, c, gr, ph, sh, yb);
+                    let yb = if ny_rec > 0 {
+                        std::slice::from_raw_parts_mut(yb_p.ptr().add(c * 2 * ny_rec), 2 * ny_rec)
+                    } else {
+                        &mut []
+                    };
+                    Self::gradients_cell(
+                        g, pq, cs_arr, nq, ny_rec, first, l_ref, old_lim, &s_old, qw, sc, c, gr, ph, sh, yb,
+                    );
                 }
             },
         );
@@ -2355,7 +2396,8 @@ impl Solver {
         } else {
             y.copy_from_slice(yc);
         }
-        let same = if self.prec.old_face { y.iter().zip(yc).all(|(a, b)| (a - b).abs() < 1e-3) } else { y[..] == yc[..] };
+        let same =
+            if self.prec.old_face { y.iter().zip(yc).all(|(a, b)| (a - b).abs() < 1e-3) } else { y[..] == yc[..] };
         let (e, gam) = if same {
             let mix = &self.mix[c];
             let t = p / (rho * mix.r);
@@ -2421,8 +2463,10 @@ impl Solver {
         let r = self.face_state_d(n, g.f_dn[f], yr);
         let hlle = self.first_order || self.shock[o] || self.shock[n];
         let (df_o, df_n) = if self.in_step && self.any_df && (self.df[o] || self.df[n]) {
-            let dfo = if self.df[o] { Some((self.frozen_e_val(&l, yl, o), self.frozen_e_val(&r, yr, o))) } else { None };
-            let dfn = if self.df[n] { Some((self.frozen_e_val(&l, yl, n), self.frozen_e_val(&r, yr, n))) } else { None };
+            let dfo =
+                if self.df[o] { Some((self.frozen_e_val(&l, yl, o), self.frozen_e_val(&r, yr, o))) } else { None };
+            let dfn =
+                if self.df[n] { Some((self.frozen_e_val(&l, yl, n), self.frozen_e_val(&r, yr, n))) } else { None };
             (dfo, dfn)
         } else {
             (None, None)
@@ -2437,7 +2481,6 @@ impl Solver {
 
     /// Evaluates one boundary face flux `f` into `out` (`nv` values).
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn flux_boundary_one(
         &self,
         f: usize,
@@ -3018,7 +3061,14 @@ impl Solver {
         with_pool(pool.as_ref(), || self.step_inner_ex(dt, inflow, amb, acc, false))
     }
 
-    fn step_inner_ex(&mut self, dt: f64, inflow: &Inflow, amb: &Ambient, acc: &mut Acc, pre_frozen: bool) -> Result<(), String> {
+    fn step_inner_ex(
+        &mut self,
+        dt: f64,
+        inflow: &Inflow,
+        amb: &Ambient,
+        acc: &mut Acc,
+        pre_frozen: bool,
+    ) -> Result<(), String> {
         self.acc_save.assign_from(acc);
         self.t_save.clone_from(&self.t);
         if self.rk2(dt, inflow, amb, acc, pre_frozen) {
@@ -3043,7 +3093,12 @@ impl Solver {
                 if self.fix.as_ref().is_some_and(|f| f.overflow) {
                     return Err("fixed-point state: a cell amount or face increment left the integer range (OMP_NOZZLE_PREC=fixed)".into());
                 }
-                let c = (0..self.g.nc).find(|c| !(self.u[c * self.nv..c * self.nv + self.ns].iter().sum::<f64>() > 0.0) || self.u[c * self.nv..(c + 1) * self.nv].iter().any(|v| !v.is_finite())).unwrap_or(0);
+                let c = (0..self.g.nc)
+                    .find(|c| {
+                        !(self.u[c * self.nv..c * self.nv + self.ns].iter().sum::<f64>() > 0.0)
+                            || self.u[c * self.nv..(c + 1) * self.nv].iter().any(|v| !v.is_finite())
+                    })
+                    .unwrap_or(0);
                 let x = self.g.cen[c];
                 let u = &self.u[c * self.nv..(c + 1) * self.nv];
                 let r: f64 = u[..self.ns].iter().sum();
@@ -3055,7 +3110,13 @@ impl Solver {
                         nbs += &format!(" [{:?}]", self.g.b_kind[i]);
                     } else {
                         let o = if e & NBR != 0 { self.g.f_own[i] } else { self.g.f_nb[i] } as usize;
-                        nbs += &format!(" [ρ {:.3e} p {:.3e} T {:.0} |u| {:.0}]", self.rho[o], self.p[o], self.t[o], norm(self.vel[o]));
+                        nbs += &format!(
+                            " [ρ {:.3e} p {:.3e} T {:.0} |u| {:.0}]",
+                            self.rho[o],
+                            self.p[o],
+                            self.t[o],
+                            norm(self.vel[o])
+                        );
                     }
                 }
                 return Err(format!(
@@ -3088,7 +3149,13 @@ impl Solver {
         if !(dt_min > 0.0) || !dt_min.is_finite() {
             return (0, dt_rem.min(dt_min));
         }
-        if !self.lts.enabled || self.prec.fixed || self.first_order || l_cap == 0 || self.lts.cooldown > 0 || dt_rem < 2.0 * dt_min {
+        if !self.lts.enabled
+            || self.prec.fixed
+            || self.first_order
+            || l_cap == 0
+            || self.lts.cooldown > 0
+            || dt_rem < 2.0 * dt_min
+        {
             return (0, dt_min.min(dt_rem));
         }
         let max_l = l_cap.min(LTS_MAX_LEVEL).min((dt_rem / dt_min).log2().floor().max(0.0) as usize);
@@ -3428,10 +3495,10 @@ impl Solver {
                 do_cell(&mut r, &mut yc, cu as usize);
             }
         } else {
-            cells.par_iter().with_min_len(MIN_LEN).for_each_init(
-                || (vec![0.0; nv], vec![0.0; ns]),
-                |(r, yc), &cu| do_cell(r, yc, cu as usize),
-            );
+            cells
+                .par_iter()
+                .with_min_len(MIN_LEN)
+                .for_each_init(|| (vec![0.0; nv], vec![0.0; ns]), |(r, yc), &cu| do_cell(r, yc, cu as usize));
         }
         self.floored += floored.into_inner();
         self.capped += capped.into_inner();
@@ -3441,7 +3508,6 @@ impl Solver {
     /// Coarse-level (`l >= 1`) conservative update using `m_st1`, Stage-2 coarse faces, and exact flux register `f_reg`.
     /// `phase`: `0` = midpoint halo (`0.5*h_l*m1 + f_reg`), `1` = Stage-1 predictor (`h_l*m1 + f_reg`),
     /// `2` = final Heun conservative update (`0.5*h_l*(m1 + m2) + f_reg`).
-    #[allow(clippy::too_many_arguments)]
     fn update_coarse_cells(
         &mut self,
         cells: &[u32],
@@ -3480,7 +3546,8 @@ impl Solver {
             prec: self.prec,
         };
         let (g, ff, fb) = (&self.g, &self.ff, &self.fb);
-        let (u0_all, m1_all, freg_all, cell_lvl) = (&self.lts.u0_lvl, &self.lts.m_st1, &self.lts.f_reg, &self.lts.cell_lvl);
+        let (u0_all, m1_all, freg_all, cell_lvl) =
+            (&self.lts.u0_lvl, &self.lts.m_st1, &self.lts.f_reg, &self.lts.cell_lvl);
         let (qw, qs) = (self.prec.work, self.prec.state);
         let has_mix = self.two_stream.is_none();
         let u_p = SyncMutPtr(self.u.as_mut_ptr());
@@ -3576,10 +3643,10 @@ impl Solver {
                 do_cell(&mut m2, &mut yc, cu as usize);
             }
         } else {
-            cells.par_iter().with_min_len(MIN_LEN).for_each_init(
-                || (vec![0.0; nv], vec![0.0; ns]),
-                |(m2, yc), &cu| do_cell(m2, yc, cu as usize),
-            );
+            cells
+                .par_iter()
+                .with_min_len(MIN_LEN)
+                .for_each_init(|| (vec![0.0; nv], vec![0.0; ns]), |(m2, yc), &cu| do_cell(m2, yc, cu as usize));
         }
         self.floored += floored.into_inner();
         self.capped += capped.into_inner();
@@ -3587,7 +3654,6 @@ impl Solver {
     }
 
     /// Recursive conservative multi-rate SSP-RK2 step on all cells with `level <= l` over `h_l = 2^l * h_0`.
-    #[allow(clippy::too_many_arguments)]
     fn step_level(
         &mut self,
         l: usize,
@@ -3604,7 +3670,6 @@ impl Solver {
         ok
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_level_with(
         &mut self,
         l: usize,
@@ -3713,11 +3778,7 @@ impl Solver {
         } else {
             self.any_df = false;
         }
-        let (l_eff, h_0) = if any_df {
-            (0, self.dt_cfl().min(dt_rem))
-        } else {
-            self.build_lts_plan(dt_rem, l_cap)
-        };
+        let (l_eff, h_0) = if any_df { (0, self.dt_cfl().min(dt_rem)) } else { self.build_lts_plan(dt_rem, l_cap) };
         if !(h_0 > 0.0) {
             return Err("zero time step".into());
         }
@@ -3766,7 +3827,13 @@ impl Solver {
         let (ns, nv) = (self.ns, self.nv);
         let m: i128 = (0..self.g.nc).map(|c| f.m[c * nv..c * nv + ns].iter().map(|x| *x as i128).sum::<i128>()).sum();
         let e: i128 = (0..self.g.nc).map(|c| f.m[c * nv + ns + 3] as i128).sum();
-        Some((m - f.m_start - f.bnd_m - f.mod_m, e - f.e_start - f.bnd_e - f.mod_e, f.s[0], f.s[ns + 3], f.mod_e as f64 * f.s[ns + 3]))
+        Some((
+            m - f.m_start - f.bnd_m - f.mod_m,
+            e - f.e_start - f.bnd_e - f.mod_e,
+            f.s[0],
+            f.s[ns + 3],
+            f.mod_e as f64 * f.s[ns + 3],
+        ))
     }
 
     /// Brings the integer amounts in line with `u` after a change outside the flux update (no-op unless fixed).
@@ -3776,21 +3843,20 @@ impl Solver {
         let sc = f.s.clone();
         let vol = &self.g.vol;
         let u = &self.u;
-        let r = f
-            .m
-            .par_chunks_mut(nv)
-            .enumerate()
-            .with_min_len(MIN_LEN)
-            .map_init(
-                || vec![0.0; nv],
-                |before, (c, m)| {
-                    for k in 0..nv {
-                        before[k] = m[k] as f64 * sc[k] / vol[c];
-                    }
-                    Fixed::pull(&sc, ns, vol[c], &u[c * nv..(c + 1) * nv], before, m, true)
-                },
-            )
-            .try_reduce(|| (0i128, 0i128), |a, b| Some((a.0 + b.0, a.1 + b.1)));
+        let r =
+            f.m.par_chunks_mut(nv)
+                .enumerate()
+                .with_min_len(MIN_LEN)
+                .map_init(
+                    || vec![0.0; nv],
+                    |before, (c, m)| {
+                        for k in 0..nv {
+                            before[k] = m[k] as f64 * sc[k] / vol[c];
+                        }
+                        Fixed::pull(&sc, ns, vol[c], &u[c * nv..(c + 1) * nv], before, m, true)
+                    },
+                )
+                .try_reduce(|| (0i128, 0i128), |a, b| Some((a.0 + b.0, a.1 + b.1)));
         match r {
             Some((dm, de)) => {
                 f.mod_m += dm;
@@ -3946,77 +4012,76 @@ impl Solver {
         let has_mix = self.two_stream.is_none();
         let mx_p = SyncMutPtr(self.mix.as_mut_ptr());
         let (sc, fi, bi, m0) = (&f.s, &f.fi, &f.bi, &f.m0);
-        let (de, dm_mod, de_mod, over) = f
-            .m
-            .par_chunks_mut(nv)
-            .zip(self.u.par_chunks_mut(nv))
-            .zip(self.rho.par_iter_mut())
-            .zip(self.vel.par_iter_mut())
-            .zip(self.p.par_iter_mut())
-            .zip(self.t.par_iter_mut())
-            .zip(self.c.par_iter_mut())
-            .zip(self.y.par_chunks_mut(ns))
-            .zip(self.pq.par_chunks_mut(nq))
-            .zip(self.dtc.par_iter_mut())
-            .enumerate()
-            .with_min_len(MIN_LEN)
-            .map_init(
-                || vec![0.0; nv],
-                |before, (ci, (((((((((m, u), rho), vel), p), t), c), y), pq), dtc))| -> (f64, i128, i128, bool) {
-                    // M = M⁰ + the integer increments of the cell's faces (outward flux leaves the owner)
-                    m.copy_from_slice(&m0[ci * nv..(ci + 1) * nv]);
-                    for &e in &g.cf[g.cf_ptr[ci] as usize..g.cf_ptr[ci + 1] as usize] {
-                        let i = (e & IDX) as usize;
-                        if e & BND != 0 {
-                            for v in 0..nv {
-                                m[v] = m[v].wrapping_sub(bi[i * nv + v]);
-                            }
-                        } else {
-                            let x = &fi[i * (nv + 1)..(i + 1) * (nv + 1)];
-                            if e & NBR != 0 {
-                                for v in 0..nv - 1 {
-                                    m[v] = m[v].wrapping_add(x[v]);
-                                }
-                                m[nv - 1] = m[nv - 1].wrapping_add(x[nv]);
-                            } else {
+        let (de, dm_mod, de_mod, over) =
+            f.m.par_chunks_mut(nv)
+                .zip(self.u.par_chunks_mut(nv))
+                .zip(self.rho.par_iter_mut())
+                .zip(self.vel.par_iter_mut())
+                .zip(self.p.par_iter_mut())
+                .zip(self.t.par_iter_mut())
+                .zip(self.c.par_iter_mut())
+                .zip(self.y.par_chunks_mut(ns))
+                .zip(self.pq.par_chunks_mut(nq))
+                .zip(self.dtc.par_iter_mut())
+                .enumerate()
+                .with_min_len(MIN_LEN)
+                .map_init(
+                    || vec![0.0; nv],
+                    |before, (ci, (((((((((m, u), rho), vel), p), t), c), y), pq), dtc))| -> (f64, i128, i128, bool) {
+                        // M = M⁰ + the integer increments of the cell's faces (outward flux leaves the owner)
+                        m.copy_from_slice(&m0[ci * nv..(ci + 1) * nv]);
+                        for &e in &g.cf[g.cf_ptr[ci] as usize..g.cf_ptr[ci + 1] as usize] {
+                            let i = (e & IDX) as usize;
+                            if e & BND != 0 {
                                 for v in 0..nv {
-                                    m[v] = m[v].wrapping_sub(x[v]);
+                                    m[v] = m[v].wrapping_sub(bi[i * nv + v]);
+                                }
+                            } else {
+                                let x = &fi[i * (nv + 1)..(i + 1) * (nv + 1)];
+                                if e & NBR != 0 {
+                                    for v in 0..nv - 1 {
+                                        m[v] = m[v].wrapping_add(x[v]);
+                                    }
+                                    m[nv - 1] = m[nv - 1].wrapping_add(x[nv]);
+                                } else {
+                                    for v in 0..nv {
+                                        m[v] = m[v].wrapping_sub(x[v]);
+                                    }
                                 }
                             }
                         }
-                    }
-                    if m.iter().any(|x| x.unsigned_abs() > 1u64 << 62) {
-                        return (0.0, 0, 0, true);
-                    }
-                    let vol = g.vol[ci];
-                    for k in 0..nv {
-                        u[k] = m[k] as f64 * sc[k] / vol;
-                    }
-                    before.copy_from_slice(u);
-                    // SAFETY: `ci` ranges over unique indices `0..nc`.
-                    let mx = if has_mix { Some(unsafe { &mut *mx_p.ptr().add(ci) }) } else { None };
-                    let mut w = CellRef { u, rho, vel, p, t, c, y, mx, pq, dtc };
-                    if !ctx.cell(ci, &mut w, stage2) {
-                        return (0.0, 0, 0, false);
-                    }
-                    let mut d = 0.0;
-                    if stage2 && any_df && df[ci] {
-                        let e_int = if let Some(ts) = ctx.two_stream {
-                            ts.e(if ts.one_stream { 1.0 } else { w.y[0] }, *w.t)
-                        } else {
-                            w.mx.as_deref().expect("df mix").e(*w.t)
-                        };
-                        let e_new = *w.rho * (e_int + 0.5 * dot(*w.vel, *w.vel));
-                        d = (e_new - w.u[ns + 3]) * vol;
-                        w.u[ns + 3] = e_new;
-                    }
-                    match Fixed::pull(sc, ns, vol, w.u, before, m, true) {
-                        Some((dm, de)) => (d, dm, de, false),
-                        None => (0.0, 0, 0, true),
-                    }
-                },
-            )
-            .reduce(|| (0.0, 0i128, 0i128, false), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 || b.3));
+                        if m.iter().any(|x| x.unsigned_abs() > 1u64 << 62) {
+                            return (0.0, 0, 0, true);
+                        }
+                        let vol = g.vol[ci];
+                        for k in 0..nv {
+                            u[k] = m[k] as f64 * sc[k] / vol;
+                        }
+                        before.copy_from_slice(u);
+                        // SAFETY: `ci` ranges over unique indices `0..nc`.
+                        let mx = if has_mix { Some(unsafe { &mut *mx_p.ptr().add(ci) }) } else { None };
+                        let mut w = CellRef { u, rho, vel, p, t, c, y, mx, pq, dtc };
+                        if !ctx.cell(ci, &mut w, stage2) {
+                            return (0.0, 0, 0, false);
+                        }
+                        let mut d = 0.0;
+                        if stage2 && any_df && df[ci] {
+                            let e_int = if let Some(ts) = ctx.two_stream {
+                                ts.e(if ts.one_stream { 1.0 } else { w.y[0] }, *w.t)
+                            } else {
+                                w.mx.as_deref().expect("df mix").e(*w.t)
+                            };
+                            let e_new = *w.rho * (e_int + 0.5 * dot(*w.vel, *w.vel));
+                            d = (e_new - w.u[ns + 3]) * vol;
+                            w.u[ns + 3] = e_new;
+                        }
+                        match Fixed::pull(sc, ns, vol, w.u, before, m, true) {
+                            Some((dm, de)) => (d, dm, de, false),
+                            None => (0.0, 0, 0, true),
+                        }
+                    },
+                )
+                .reduce(|| (0.0, 0i128, 0i128, false), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 || b.3));
         f.mod_m += dm_mod;
         f.mod_e += de_mod;
         if over {
@@ -4032,7 +4097,8 @@ impl Solver {
     pub fn mass(&self) -> f64 {
         if let Some(f) = &self.fix {
             let (ns, nv) = (self.ns, self.nv);
-            let m: i128 = (0..self.g.nc).map(|c| f.m[c * nv..c * nv + ns].iter().map(|x| *x as i128).sum::<i128>()).sum();
+            let m: i128 =
+                (0..self.g.nc).map(|c| f.m[c * nv..c * nv + ns].iter().map(|x| *x as i128).sum::<i128>()).sum();
             return m as f64 * f.s[0];
         }
         if self.prec.work {
@@ -4104,7 +4170,15 @@ mod tests {
             let t0 = mix.t_from_h(mix.h(300.0) + 0.5 * u0 * u0, 300.0);
             let pt = p0 * ((mix.s0(t0) - mix.s0(300.0)) / mix.r).exp();
             let inflow = Inflow::new(&mech, pt, t0, &y_n2);
-            let amb = Ambient { p: p0, t: 300.0, y: y_n2.clone(), asym: 0.0, dir: [0.0, 1.0, 0.0], push: true, vel: [0.0; 3] };
+            let amb = Ambient {
+                p: p0,
+                t: 300.0,
+                y: y_n2.clone(),
+                asym: 0.0,
+                dir: [0.0, 1.0, 0.0],
+                push: true,
+                vel: [0.0; 3],
+            };
             let mut acc = Acc::default();
             let mut t = 0.0;
             while t < 1e-3 {
@@ -4142,8 +4216,20 @@ mod tests {
         let y_h2o = mech.y_of_x("H2O:1").unwrap();
         let y_n2 = mech.y_of_x("N2:1").unwrap();
         let check_pair = |y_a: &[f64], y_b: &[f64], first_ord: bool, tol: f64| {
-            let mut s_full = Solver::new(Grid::new(&wall, 60, 3, 8, true, None), mech.clone(), p0, 300.0, y_b, 0.4, 0.05);
-            let mut s_two = Solver::new_two_stream(Grid::new(&wall, 60, 3, 8, true, None), mech.clone(), y_a, y_b, false, p0, 300.0, 0.0, 0.4, 0.05);
+            let mut s_full =
+                Solver::new(Grid::new(&wall, 60, 3, 8, true, None), mech.clone(), p0, 300.0, y_b, 0.4, 0.05);
+            let mut s_two = Solver::new_two_stream(
+                Grid::new(&wall, 60, 3, 8, true, None),
+                mech.clone(),
+                y_a,
+                y_b,
+                false,
+                p0,
+                300.0,
+                0.0,
+                0.4,
+                0.05,
+            );
             s_full.first_order = first_ord;
             s_two.first_order = first_ord;
             for c in 0..s_full.g.nc {
@@ -4162,9 +4248,26 @@ mod tests {
             let t0 = mix_a.t_from_h(mix_a.h(2000.0) + 0.5 * u0 * u0, 2000.0);
             let pt = p0 * ((mix_a.s0(t0) - mix_a.s0(2000.0)) / mix_a.r).exp();
             let inf_full = Inflow::new(&mech, pt, t0, y_a);
-            let inf_two = Inflow { p0: pt, t0, y: vec![1.0, 0.0], mix: mix_a, h0: mix_a.h(t0), rho0: pt / (mix_a.r * t0) };
-            let amb_full = Ambient { p: p0, t: 300.0, y: y_b.to_vec(), asym: 0.0, dir: [0.0, 1.0, 0.0], push: true, vel: [0.0; 3] };
-            let amb_two = Ambient { p: p0, t: 300.0, y: vec![0.0, 1.0], asym: 0.0, dir: [0.0, 1.0, 0.0], push: true, vel: [0.0; 3] };
+            let inf_two =
+                Inflow { p0: pt, t0, y: vec![1.0, 0.0], mix: mix_a, h0: mix_a.h(t0), rho0: pt / (mix_a.r * t0) };
+            let amb_full = Ambient {
+                p: p0,
+                t: 300.0,
+                y: y_b.to_vec(),
+                asym: 0.0,
+                dir: [0.0, 1.0, 0.0],
+                push: true,
+                vel: [0.0; 3],
+            };
+            let amb_two = Ambient {
+                p: p0,
+                t: 300.0,
+                y: vec![0.0, 1.0],
+                asym: 0.0,
+                dir: [0.0, 1.0, 0.0],
+                push: true,
+                vel: [0.0; 3],
+            };
             let (mut acc_f, mut acc_t) = (Acc::default(), Acc::default());
             for _ in 0..40 {
                 let dt = s_full.dt_cfl().min(s_two.dt_cfl());
@@ -4202,7 +4305,8 @@ mod tests {
         s.lts.enabled = true;
         let mix = mech.mix(&y_n2);
         let inflow = Inflow { p0: 5e5, t0: 600.0, y: vec![1.0], mix, h0: mix.h(600.0), rho0: 5e5 / (mix.r * 600.0) };
-        let amb = Ambient { p: 1e5, t: 300.0, y: vec![1.0], asym: 0.0, dir: [0.0, 1.0, 0.0], push: true, vel: [0.0; 3] };
+        let amb =
+            Ambient { p: 1e5, t: 300.0, y: vec![1.0], asym: 0.0, dir: [0.0, 1.0, 0.0], push: true, vel: [0.0; 3] };
         let m0 = s.mass();
         let mut acc = Acc::default();
         let mut t = 0.0;

@@ -293,11 +293,9 @@ impl DesignIntent {
                 "crosstalk_budget".into(),
                 "pdn_target_impedance".into(),
             ],
-            BoardType::General => vec![
-                "stackup_reference_planes".into(),
-                "trace_ampacity_dt".into(),
-                "pdn_ir_drop".into(),
-            ],
+            BoardType::General => {
+                vec!["stackup_reference_planes".into(), "trace_ampacity_dt".into(), "pdn_ir_drop".into()]
+            }
         };
         Self {
             board_type,
@@ -395,7 +393,10 @@ impl DesignIntent {
         }
         for nc in &self.net_classes {
             if !nc.provenance.confirmed {
-                out.push(format!("Unconfirmed net-class intent '{}' (source: {})", nc.class_name, nc.provenance.source));
+                out.push(format!(
+                    "Unconfirmed net-class intent '{}' (source: {})",
+                    nc.class_name, nc.provenance.source
+                ));
             }
         }
         for rail in &self.rails {

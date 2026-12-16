@@ -45,23 +45,11 @@ pub struct LpbfMaterial {
 
 impl LpbfMaterial {
     pub fn ti6al4v() -> Self {
-        Self {
-            name: "Ti-6Al-4V".into(),
-            young_pa: 114.0e9,
-            poisson: 0.34,
-            yield_pa: 950.0e6,
-            alpha_cte: 9.0e-6,
-        }
+        Self { name: "Ti-6Al-4V".into(), young_pa: 114.0e9, poisson: 0.34, yield_pa: 950.0e6, alpha_cte: 9.0e-6 }
     }
 
     pub fn inconel_718() -> Self {
-        Self {
-            name: "Inconel 718".into(),
-            young_pa: 200.0e9,
-            poisson: 0.29,
-            yield_pa: 1030.0e6,
-            alpha_cte: 13.0e-6,
-        }
+        Self { name: "Inconel 718".into(), young_pa: 200.0e9, poisson: 0.29, yield_pa: 1030.0e6, alpha_cte: 13.0e-6 }
     }
 
     pub fn stainless_316l() -> Self {
@@ -75,13 +63,7 @@ impl LpbfMaterial {
     }
 
     pub fn alsi10mg() -> Self {
-        Self {
-            name: "AlSi10Mg".into(),
-            young_pa: 70.0e9,
-            poisson: 0.33,
-            yield_pa: 240.0e6,
-            alpha_cte: 21.0e-6,
-        }
+        Self { name: "AlSi10Mg".into(), young_pa: 70.0e9, poisson: 0.33, yield_pa: 240.0e6, alpha_cte: 21.0e-6 }
     }
 }
 
@@ -121,11 +103,7 @@ impl RecoaterClearanceReport {
             }
         }
         let min_clearance_m = layer_thickness_m - max_up;
-        let interference_ratio = if layer_thickness_m > 0.0 {
-            max_up / layer_thickness_m
-        } else {
-            0.0
-        };
+        let interference_ratio = if layer_thickness_m > 0.0 { max_up / layer_thickness_m } else { 0.0 };
         Self {
             layer_thickness_m,
             max_upward_protrusion_m: max_up,
@@ -462,21 +440,9 @@ impl Lpbf2dSolver {
             von_mises_elem.push(vm);
         }
 
-        let max_displacement_m = u_released
-            .chunks_exact(2)
-            .map(|u| u[0].hypot(u[1]))
-            .fold(0.0_f64, f64::max);
+        let max_displacement_m = u_released.chunks_exact(2).map(|u| u[0].hypot(u[1])).fold(0.0_f64, f64::max);
 
-        Ok((
-            Lpbf2dResult {
-                u_build,
-                u_released,
-                stress_elem,
-                von_mises_elem,
-                max_displacement_m,
-            },
-            layer_max_upward,
-        ))
+        Ok((Lpbf2dResult { u_build, u_released, stress_elem, von_mises_elem, max_displacement_m }, layer_max_upward))
     }
 
     /// Iterative geometric pre-distortion compensation: $\mathbf{x}_{\text{comp}} = \mathbf{x}_{\text{nom}} - \alpha \mathbf{u}_{\text{distort}}$.
@@ -591,12 +557,7 @@ const HEX8_CORNERS: [[f64; 3]; 8] = [
     [-1.0, 1.0, 1.0],
 ];
 
-fn hex8_shape_grad(
-    coords: &[[f64; 3]; 8],
-    xi: f64,
-    eta: f64,
-    zeta: f64,
-) -> Option<([[f64; 3]; 8], f64)> {
+fn hex8_shape_grad(coords: &[[f64; 3]; 8], xi: f64, eta: f64, zeta: f64) -> Option<([[f64; 3]; 8], f64)> {
     let mut dn_nat = [[0.0; 3]; 8];
     for a in 0..8 {
         let (sx, sy, sz) = (HEX8_CORNERS[a][0], HEX8_CORNERS[a][1], HEX8_CORNERS[a][2]);
@@ -694,12 +655,7 @@ fn hex8_ke_fe(coords: &[[f64; 3]; 8], c6: &C6, eps: InherentStrain) -> ([f64; 24
 }
 
 impl Lpbf3dSolver {
-    pub fn new(
-        mesh: Lpbf3dMesh,
-        mat: LpbfMaterial,
-        elem_layer: Vec<usize>,
-        elem_strain: Vec<InherentStrain>,
-    ) -> Self {
+    pub fn new(mesh: Lpbf3dMesh, mat: LpbfMaterial, elem_layer: Vec<usize>, elem_strain: Vec<InherentStrain>) -> Self {
         let ne = mesh.elems.len();
         let ndof = 3 * mesh.nodes.len();
         Self {
@@ -928,15 +884,7 @@ impl Lpbf3dSolver {
             .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
             .fold(0.0_f64, f64::max);
 
-        Ok((
-            Lpbf3dResult {
-                u_build,
-                u_released,
-                von_mises_elem,
-                max_displacement_m,
-            },
-            layer_max_upward,
-        ))
+        Ok((Lpbf3dResult { u_build, u_released, von_mises_elem, max_displacement_m }, layer_max_upward))
     }
 
     /// Iterative 3D pre-distortion compensation: $\mathbf{x}_{\text{comp}} = \mathbf{x}_{\text{nom}} - \alpha (\mathbf{x}_{\text{comp}} + \mathbf{u} - \mathbf{x}_{\text{nom}})$.

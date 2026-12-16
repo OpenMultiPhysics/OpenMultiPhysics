@@ -103,14 +103,29 @@ pub fn apply_ext(mut m: Mesh, ext: &MeshExt, h_default: f64) -> Result<Mesh, Str
             if let Some(bg) = sizing::BoundaryGeom::from_mesh(&m) {
                 let field = sizing::build_size_field(&bg, sz, h_default);
                 if field.n_sources() > 0 {
-                    let st = amr::refine_to_size(&mut m, &|x| field.eval(x), LONGEST_EDGE_RATIO, sz.max_passes.max(1) as usize, None)?;
+                    let st = amr::refine_to_size(
+                        &mut m,
+                        &|x| field.eval(x),
+                        LONGEST_EDGE_RATIO,
+                        sz.max_passes.max(1) as usize,
+                        None,
+                    )?;
                     if st.passes > 0 {
-                        m.warnings.push(format!("sizing: refined {} -> {} elements in {} pass(es) ({} source(s))", st.n_before, st.n_after, st.passes, field.n_sources()));
+                        m.warnings.push(format!(
+                            "sizing: refined {} -> {} elements in {} pass(es) ({} source(s))",
+                            st.n_before,
+                            st.n_after,
+                            st.passes,
+                            field.n_sources()
+                        ));
                     }
                 }
             }
         } else {
-            m.warnings.push(format!("sizing: refinement by bisection needs triangles or tetrahedra, not {:?}; skipped", m.shape));
+            m.warnings.push(format!(
+                "sizing: refinement by bisection needs triangles or tetrahedra, not {:?}; skipped",
+                m.shape
+            ));
         }
     }
     if let Some(inf) = &ext.inflation {
@@ -123,13 +138,20 @@ pub fn apply_ext(mut m: Mesh, ext: &MeshExt, h_default: f64) -> Result<Mesh, Str
     }
     for p in &ext.periodic {
         match periodic::match_periodic(&m, p) {
-            Ok(pairs) => m.warnings.push(format!("periodic '{}': {} node pair(s), {} facet pair(s) matched (max error {:.2e} m)", p.name, pairs.nodes.len(), pairs.facets.len(), pairs.max_error)),
+            Ok(pairs) => m.warnings.push(format!(
+                "periodic '{}': {} node pair(s), {} facet pair(s) matched (max error {:.2e} m)",
+                p.name,
+                pairs.nodes.len(),
+                pairs.facets.len(),
+                pairs.max_error
+            )),
             Err(e) => m.warnings.push(format!("periodic '{}': {e}", p.name)),
         }
     }
     let rep = quality::mesh_report(&m);
     if rep.n_inverted > 0 {
-        m.warnings.push(format!("quality: {} inverted or degenerate element(s) after the mesh options", rep.n_inverted));
+        m.warnings
+            .push(format!("quality: {} inverted or degenerate element(s) after the mesh options", rep.n_inverted));
     }
     Ok(m)
 }

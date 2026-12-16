@@ -66,11 +66,7 @@ fn saturating_table(j1: f64, a1: f64, q: f64, j2: f64, a2: f64) -> Vec<[f64; 2]>
 impl BhCurve {
     /// Linear isotropic curve $B = \mu_0 \mu_r H$.
     pub fn linear(mu_r: f64) -> Self {
-        let mr = if mu_r.is_finite() && mu_r > 0.0 {
-            mu_r.max(1e-12)
-        } else {
-            1.0
-        };
+        let mr = if mu_r.is_finite() && mu_r > 0.0 { mu_r.max(1e-12) } else { 1.0 };
         let mu = MU0 * mr;
         Self {
             linear_mu: Some(mu),
@@ -104,10 +100,7 @@ impl BhCurve {
         if pts[0][0] > 0.0 {
             pts.insert(0, [0.0, 0.0]);
         } else if pts[0][1].abs() > 1e-12 {
-            return Err(format!(
-                "B-H curve must pass through (0, 0), got B(0) = {} T",
-                pts[0][1]
-            ));
+            return Err(format!("B-H curve must pass through (0, 0), got B(0) = {} T", pts[0][1]));
         } else {
             pts[0] = [0.0, 0.0];
         }
@@ -173,15 +166,7 @@ impl BhCurve {
             co_prefix[k + 1] = co_prefix[k] + seg;
         }
 
-        Ok(Self {
-            linear_mu: None,
-            h,
-            b,
-            m,
-            mu_init,
-            k3,
-            co_prefix,
-        })
+        Ok(Self { linear_mu: None, h, b, m, mu_init, k3, co_prefix })
     }
 
     /// Built-in material B-H curve presets.
@@ -215,12 +200,16 @@ impl BhCurve {
             "air" | "vacuum" | "copper" | "aluminum" | "aluminium" => return Some(Self::linear(1.0)),
             // Non-oriented silicon electrical steel (29-gauge, M19-class). Class-typical analytic
             // curve (see `saturating_table`), not a reproduction of a producer's table.
-            "non-oriented electrical steel (m19-class)" | "silicon steel m19" | "m19" | "silicon steel" | "non-oriented electrical steel" => {
-                saturating_table(1.40, 180.0, 3.2, 0.70, 5000.0)
-            }
+            "non-oriented electrical steel (m19-class)"
+            | "silicon steel m19"
+            | "m19"
+            | "silicon steel"
+            | "non-oriented electrical steel" => saturating_table(1.40, 180.0, 3.2, 0.70, 5000.0),
             // Non-oriented electrical steel, 0.35 mm (M270-35A-class, IEC 60404-8-4 grade class).
             // Class-typical analytic curve, slightly lower permeability than the M19 class.
-            "non-oriented electrical steel (0.35 mm)" | "m270-35a" | "m270" => saturating_table(1.40, 165.0, 3.2, 0.66, 5000.0),
+            "non-oriented electrical steel (0.35 mm)" | "m270-35a" | "m270" => {
+                saturating_table(1.40, 165.0, 3.2, 0.66, 5000.0)
+            }
             // MnZn power ferrite at 25 degC: initial relative permeability mu_r = J1/(a1 mu0) = 2200 (the
             // `ferrite_n87` material preset, whose id is kept for saved models, and the circuit-level curve use the same value), B_sat ~ 0.5 T.
             // Class-typical analytic curve, not a producer's table.
@@ -522,14 +511,9 @@ impl PmSpec {
     pub fn try_preset(name: &str) -> Option<Self> {
         let key = name.trim().to_ascii_lowercase();
         match key.as_str() {
-            "n42 ndfeb" | "n42" | "ndfeb" => Some(Self {
-                br0: 1.28,
-                mu_rec: 1.05,
-                hcj0: 9.5e5,
-                alpha_br: -0.0012,
-                alpha_hcj: -0.0055,
-                t_ref: 25.0,
-            }),
+            "n42 ndfeb" | "n42" | "ndfeb" => {
+                Some(Self { br0: 1.28, mu_rec: 1.05, hcj0: 9.5e5, alpha_br: -0.0012, alpha_hcj: -0.0055, t_ref: 25.0 })
+            }
             "smco" | "sm2co17" | "samarium cobalt" => Some(Self {
                 br0: 1.08,
                 mu_rec: 1.05,
@@ -538,22 +522,12 @@ impl PmSpec {
                 alpha_hcj: -0.0020,
                 t_ref: 25.0,
             }),
-            "ferrite y30" | "y30" | "hard ferrite" | "ceramic" => Some(Self {
-                br0: 0.39,
-                mu_rec: 1.10,
-                hcj0: 2.40e5,
-                alpha_br: -0.0020,
-                alpha_hcj: 0.0030,
-                t_ref: 25.0,
-            }),
-            "alnico 5" | "alnico" => Some(Self {
-                br0: 1.25,
-                mu_rec: 2.50,
-                hcj0: 5.10e4,
-                alpha_br: -0.0002,
-                alpha_hcj: 0.0001,
-                t_ref: 25.0,
-            }),
+            "ferrite y30" | "y30" | "hard ferrite" | "ceramic" => {
+                Some(Self { br0: 0.39, mu_rec: 1.10, hcj0: 2.40e5, alpha_br: -0.0020, alpha_hcj: 0.0030, t_ref: 25.0 })
+            }
+            "alnico 5" | "alnico" => {
+                Some(Self { br0: 1.25, mu_rec: 2.50, hcj0: 5.10e4, alpha_br: -0.0002, alpha_hcj: 0.0001, t_ref: 25.0 })
+            }
             _ => None,
         }
     }
@@ -676,7 +650,11 @@ impl MagMaterial {
         match key.as_str() {
             "copper" | "cu" => Self::copper(),
             "aluminum" | "aluminium" | "al" => Self::aluminum(),
-            "non-oriented electrical steel (m19-class)" | "silicon steel m19" | "m19" | "silicon steel" | "non-oriented electrical steel" => Self {
+            "non-oriented electrical steel (m19-class)"
+            | "silicon steel m19"
+            | "m19"
+            | "silicon steel"
+            | "non-oriented electrical steel" => Self {
                 name: "Non-oriented electrical steel (M19-class)".into(),
                 bh: BhCurve::preset("Non-oriented electrical steel (M19-class)"),
                 sigma: 2.13e6,

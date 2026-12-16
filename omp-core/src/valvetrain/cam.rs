@@ -95,7 +95,8 @@ fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
 fn polydyne_coeffs(kn: f64) -> (f64, [f64; 3]) {
     let c2 = -0.5 * kn;
     let ex = [4.0, 6.0, 8.0];
-    let a = [[1.0, 1.0, 1.0], [ex[0], ex[1], ex[2]], [ex[0] * (ex[0] - 1.0), ex[1] * (ex[1] - 1.0), ex[2] * (ex[2] - 1.0)]];
+    let a =
+        [[1.0, 1.0, 1.0], [ex[0], ex[1], ex[2]], [ex[0] * (ex[0] - 1.0), ex[1] * (ex[1] - 1.0), ex[2] * (ex[2] - 1.0)]];
     let b = [-(1.0 + c2), -2.0 * c2, -2.0 * c2];
     (c2, solve3(a, b))
 }
@@ -114,7 +115,12 @@ fn family(fam: Family, x: f64, kn: f64) -> [f64; 4] {
         }
         Family::Poly345 => {
             let (x2, x3, x4, x5) = (x * x, x * x * x, x.powi(4), x.powi(5));
-            [1.0 - 10.0 * x3 + 15.0 * x4 - 6.0 * x5, -30.0 * x2 + 60.0 * x3 - 30.0 * x4, -60.0 * x + 180.0 * x2 - 120.0 * x3, -60.0 + 360.0 * x - 360.0 * x2]
+            [
+                1.0 - 10.0 * x3 + 15.0 * x4 - 6.0 * x5,
+                -30.0 * x2 + 60.0 * x3 - 30.0 * x4,
+                -60.0 * x + 180.0 * x2 - 120.0 * x3,
+                -60.0 + 360.0 * x - 360.0 * x2,
+            ]
         }
         Family::Poly4567 => {
             let (x2, x3, x4, x5, x6, x7) = (x * x, x.powi(3), x.powi(4), x.powi(5), x.powi(6), x.powi(7));
@@ -324,7 +330,12 @@ fn herm(f: f64, d: f64, y0: f64, m0: f64, y1: f64, m1: f64) -> f64 {
 impl Profile {
     fn from_fn(f: &dyn Fn(f64) -> [f64; 4]) -> Profile {
         let d = 2.0 * PI / N_GRID as f64;
-        let (mut h, mut v, mut a, mut j) = (Vec::with_capacity(N_GRID), Vec::with_capacity(N_GRID), Vec::with_capacity(N_GRID), Vec::with_capacity(N_GRID));
+        let (mut h, mut v, mut a, mut j) = (
+            Vec::with_capacity(N_GRID),
+            Vec::with_capacity(N_GRID),
+            Vec::with_capacity(N_GRID),
+            Vec::with_capacity(N_GRID),
+        );
         for i in 0..N_GRID {
             let o = f(i as f64 * d);
             h.push(o[0]);
@@ -344,7 +355,9 @@ impl Profile {
     pub fn from_table(f: &FnSpec, smooth_deg: f64) -> Result<Profile, String> {
         let per = 2.0 * PI;
         let mut pts: Vec<[f64; 2]> = match f {
-            FnSpec::Table { pts } | FnSpec::File { pts, .. } => pts.iter().map(|p| [p[0].rem_euclid(360.0).to_radians(), p[1]]).collect(),
+            FnSpec::Table { pts } | FnSpec::File { pts, .. } => {
+                pts.iter().map(|p| [p[0].rem_euclid(360.0).to_radians(), p[1]]).collect()
+            }
             other => (0..720).map(|i| [(i as f64 * 0.5).to_radians(), other.eval(i as f64 * 0.5)]).collect(),
         };
         pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
@@ -417,7 +430,16 @@ impl Profile {
     }
 
     pub fn stats(&self) -> Stats {
-        let mut s = Stats { h_max: f64::NEG_INFINITY, h_min: f64::INFINITY, v_max: 0.0, a_max: f64::NEG_INFINITY, a_min: f64::INFINITY, j_max: 0.0, phi_h_max: 0.0, phi_a_min: 0.0 };
+        let mut s = Stats {
+            h_max: f64::NEG_INFINITY,
+            h_min: f64::INFINITY,
+            v_max: 0.0,
+            a_max: f64::NEG_INFINITY,
+            a_min: f64::INFINITY,
+            j_max: 0.0,
+            phi_h_max: 0.0,
+            phi_a_min: 0.0,
+        };
         for i in 0..self.h.len() {
             if self.h[i] > s.h_max {
                 s.h_max = self.h[i];
@@ -487,7 +509,15 @@ impl Profile {
     /// Contact geometry for the follower type on the base circle radius `r_b`.
     pub fn geometry(&self, r_b: f64, fol: &Follower) -> Geometry {
         let n = self.h.len();
-        let mut g = Geometry { rho_eff: Vec::with_capacity(n), min_rho: f64::INFINITY, phi_min_rho: 0.0, undercut: false, max_pressure_deg: 0.0, max_offset: 0.0, r_face: 0.0 };
+        let mut g = Geometry {
+            rho_eff: Vec::with_capacity(n),
+            min_rho: f64::INFINITY,
+            phi_min_rho: 0.0,
+            undercut: false,
+            max_pressure_deg: 0.0,
+            max_offset: 0.0,
+            r_face: 0.0,
+        };
         for i in 0..n {
             let (h, v, a) = (self.h[i], self.v[i], self.a[i]);
             let (rho_cam, rho_eff) = match fol {
@@ -542,7 +572,17 @@ mod tests {
     use super::*;
 
     fn lobe(family: Family) -> Lobe {
-        Lobe { family, lift: 0.008, nose: PI, dur_open: 1.0, dur_close: 1.0, ramp_h: 0.0002, ramp_dur: 0.2, nose_acc: 4.0, n: 1 }
+        Lobe {
+            family,
+            lift: 0.008,
+            nose: PI,
+            dur_open: 1.0,
+            dur_close: 1.0,
+            ramp_h: 0.0002,
+            ramp_dur: 0.2,
+            nose_acc: 4.0,
+            n: 1,
+        }
     }
 
     #[test]

@@ -90,7 +90,13 @@ impl PointContact {
         let (rx, ry) = if ry >= rx { (rx, ry) } else { (ry, rx) };
         let ar = ry / rx;
         let q = PI / 2.0 - 1.0;
-        PointContact { kappa: ar.powf(2.0 / PI), ell_e: 1.0 + q / ar, ell_f: PI / 2.0 + q * ar.ln(), r: 1.0 / (1.0 / rx + 1.0 / ry), e_eff }
+        PointContact {
+            kappa: ar.powf(2.0 / PI),
+            ell_e: 1.0 + q / ar,
+            ell_f: PI / 2.0 + q * ar.ln(),
+            r: 1.0 / (1.0 / rx + 1.0 / ry),
+            e_eff,
+        }
     }
 
     /// Stiffness K of $W = K\delta^{3/2}$ [N/m^1.5].
@@ -186,8 +192,17 @@ pub struct RollingBearing {
 impl RollingBearing {
     /// Ball bearing with the contact stiffness from Hertz theory. `clearance_d` is the diametral
     /// clearance P_d.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ball(z: usize, d: f64, dm: f64, alpha0: f64, clearance_d: f64, fi: f64, fo: f64, e_eff: f64, two_sided: bool) -> RollingBearing {
+    pub fn ball(
+        z: usize,
+        d: f64,
+        dm: f64,
+        alpha0: f64,
+        clearance_d: f64,
+        fi: f64,
+        fo: f64,
+        e_eff: f64,
+        two_sided: bool,
+    ) -> RollingBearing {
         let mut b = RollingBearing {
             element: Element::Ball,
             z,
@@ -385,9 +400,17 @@ impl RollingBearing {
         let fscale = load.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-9);
         // start from the load direction, scaled with a quarter of the elements carrying it
         let kz = 0.25 * self.z as f64 * self.k;
-        let guess = |f: f64, extra: f64| -> f64 { if f == 0.0 { 0.0 } else { f.signum() * ((f.abs() / kz).powf(1.0 / n) + extra) } };
+        let guess = |f: f64, extra: f64| -> f64 {
+            if f == 0.0 { 0.0 } else { f.signum() * ((f.abs() / kz).powf(1.0 / n) + extra) }
+        };
         let sa = self.alpha0.sin().abs().max(0.2);
-        let mut u = [guess(load[0], self.clearance), guess(load[1], self.clearance), guess(load[2] / sa, 0.0), guess(load[3] / ri, 0.0), guess(load[4] / ri, 0.0)];
+        let mut u = [
+            guess(load[0], self.clearance),
+            guess(load[1], self.clearance),
+            guess(load[2] / sa, 0.0),
+            guess(load[3] / ri, 0.0),
+            guess(load[4] / ri, 0.0),
+        ];
         let mut r = resid(&u);
         let norm = |r: &[f64; 5]| -> f64 { r.iter().map(|v| v * v).sum::<f64>().sqrt() };
         let mut lambda = 1e-3;
@@ -448,17 +471,15 @@ impl RollingBearing {
     }
 
     fn state5(s: &RelState) -> ([f64; 5], [f64; 5]) {
-        (
-            [s.pos[0], s.pos[1], s.pos[2], s.rot[0], s.rot[1]],
-            [s.vel[0], s.vel[1], s.vel[2], s.angvel[0], s.angvel[1]],
-        )
+        ([s.pos[0], s.pos[1], s.pos[2], s.rot[0], s.rot[1]], [s.vel[0], s.vel[1], s.vel[2], s.angvel[0], s.angvel[1]])
     }
 }
 
 /// Dense 5 × 5 solve with partial pivoting.
 fn solve5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
     for col in 0..5 {
-        let piv = (col..5).max_by(|&i, &j| a[i][col].abs().partial_cmp(&a[j][col].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
+        let piv = (col..5)
+            .max_by(|&i, &j| a[i][col].abs().partial_cmp(&a[j][col].abs()).unwrap_or(std::cmp::Ordering::Equal))?;
         if a[piv][col].abs() < 1e-300 || !a[piv][col].is_finite() {
             return None;
         }
@@ -614,7 +635,8 @@ mod tests {
         let q = b.solve(&[fr, 0.0, 0.0, 0.0, 0.0], 0.0).unwrap();
         let (els, w) = b.loads(&q, &[0.0; 5], 0.0);
         let qmax = els.iter().map(|e| e.q).fold(0.0f64, f64::max);
-        let sum: f64 = (0..12).map(|j| (2.0 * PI * j as f64 / 12.0).cos()).filter(|c| *c > 1e-12).map(|c| c.powf(2.5)).sum();
+        let sum: f64 =
+            (0..12).map(|j| (2.0 * PI * j as f64 / 12.0).cos()).filter(|c| *c > 1e-12).map(|c| c.powf(2.5)).sum();
         assert!((qmax / (fr / sum) - 1.0).abs() < 1e-4, "Qmax {qmax} vs {}", fr / sum);
         assert!((w[0] + fr).abs() < 1e-6 * fr && w[1].abs() < 1e-6 * fr);
         let jr = sjovall_jr(0.5, 1.5);
@@ -642,7 +664,17 @@ mod tests {
     fn angular_contact_axial_load_matches_jones() {
         // pure axial load: every ball carries Q = Fa / (Z sin α), with the operating angle from the
         // groove-centre geometry: A = sqrt((A0 sin α0 + z)² + (A0 cos α0)²), δ = A - A0, Q = K δ^1.5
-        let mut b = RollingBearing::ball(12, 0.0127, 0.065, 25f64.to_radians(), 0.0, 0.52, 0.53, e_eff(2.08e11, 0.3, 2.08e11, 0.3), false);
+        let mut b = RollingBearing::ball(
+            12,
+            0.0127,
+            0.065,
+            25f64.to_radians(),
+            0.0,
+            0.52,
+            0.53,
+            e_eff(2.08e11, 0.3, 2.08e11, 0.3),
+            false,
+        );
         b.k = b.ball_stiffness();
         let fa = 3000.0f64;
         let q = b.solve(&[0.0, 0.0, fa, 0.0, 0.0], 0.0).unwrap();
@@ -679,7 +711,12 @@ mod tests {
         let kmax = (0..5).map(|i| k[i][i].abs()).fold(0.0f64, f64::max);
         for i in 0..5 {
             for j in 0..5 {
-                assert!((k[i][j] - k[j][i]).abs() < 1e-4 * kmax, "K[{i}][{j}] = {} vs K[{j}][{i}] = {}", k[i][j], k[j][i]);
+                assert!(
+                    (k[i][j] - k[j][i]).abs() < 1e-4 * kmax,
+                    "K[{i}][{j}] = {} vs K[{j}][{i}] = {}",
+                    k[i][j],
+                    k[j][i]
+                );
             }
             assert!(k[i][i] > 0.0, "K[{i}][{i}] = {}", k[i][i]);
         }
@@ -700,7 +737,17 @@ mod tests {
         let expect2 = b.wrench5(&[2e-5, 0.0, 0.0, 0.0, 0.0], (2.0 * PI - 3.0) * 0.5 * (1.0 - b.gamma()));
         assert!((b.wrench(&s2)[0] - expect2[0]).abs() < 1e-9 * expect2[0].abs());
         // a preloaded bearing resists a tilt with a restoring moment
-        let b2 = RollingBearing::ball(12, 0.0127, 0.065, 25f64.to_radians(), 0.0, 0.52, 0.53, e_eff(2.08e11, 0.3, 2.08e11, 0.3), false);
+        let b2 = RollingBearing::ball(
+            12,
+            0.0127,
+            0.065,
+            25f64.to_radians(),
+            0.0,
+            0.52,
+            0.53,
+            e_eff(2.08e11, 0.3, 2.08e11, 0.3),
+            false,
+        );
         let w = b2.wrench5(&[0.0, 0.0, 2e-5, 1e-4, 0.0], 0.0);
         assert!(w[3] < 0.0, "Mx = {}", w[3]);
         let mut d = vec![0.0f64; CHANNELS.len()];

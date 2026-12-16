@@ -12,22 +12,14 @@
 //! exposes a representative device's `heat` interface on its `heat` port so pure electrical runs
 //! remain completely decoupled while electro-thermal runs can bind the port cleanly.
 
-use crate::library::Side;
+use crate::comp_def::Side;
 use crate::model::{Component, Connection, InterfaceRef, Project, Value};
 use crate::subassembly::{SubDef, SubParam, SubPort, SubTarget};
 use std::collections::BTreeMap;
 
 /// Ordered list of built-in CMOS standard-cell subassembly names.
-pub const STDCELL_NAMES: &[&str] = &[
-    "cmos_inv",
-    "cmos_nand2",
-    "cmos_nor2",
-    "cmos_tg",
-    "cmos_sram6t",
-    "cmos_dff",
-    "cmos_ha",
-    "cmos_fa",
-];
+pub const STDCELL_NAMES: &[&str] =
+    &["cmos_inv", "cmos_nand2", "cmos_nor2", "cmos_tg", "cmos_sram6t", "cmos_dff", "cmos_ha", "cmos_fa"];
 
 /// Returns a self-contained built-in CMOS standard-cell [`SubDef`] for `name`, or `None` if unknown.
 pub fn builtin_stdcell(name: &str) -> Option<SubDef> {
@@ -141,22 +133,11 @@ fn con(ca: u32, ia: &str, cb: u32, ib: &str) -> Connection {
 }
 
 fn port(name: &str, comp: u32, interface: &str, side: Side) -> SubPort {
-    SubPort {
-        name: name.to_string(),
-        comp,
-        interface: interface.to_string(),
-        side: Some(side),
-    }
+    SubPort { name: name.to_string(), comp, interface: interface.to_string(), side: Some(side) }
 }
 
 fn param(name: &str, label: &str, help: &str, default: Value, targets: Vec<SubTarget>) -> SubParam {
-    SubParam {
-        name: name.to_string(),
-        label: label.to_string(),
-        help: help.to_string(),
-        default,
-        targets,
-    }
+    SubParam { name: name.to_string(), label: label.to_string(), help: help.to_string(), default, targets }
 }
 
 fn targets(ids: &[u32], key: &str) -> Vec<SubTarget> {
@@ -168,29 +149,80 @@ fn mos_params(nmos_ids: &[u32], pmos_ids: &[u32]) -> Vec<SubParam> {
     all.extend_from_slice(nmos_ids);
     all.extend_from_slice(pmos_ids);
     vec![
-        param("wn", "NMOS width W_n", "Channel width of NMOS transistors [m].", Value::Num(1e-6), targets(nmos_ids, "w")),
-        param("wp", "PMOS width W_p", "Channel width of PMOS transistors [m].", Value::Num(2e-6), targets(pmos_ids, "w")),
-        param("l", "Channel length L", "Gate length of NMOS and PMOS transistors [m].", Value::Num(180e-9), targets(&all, "l")),
-        param("vth_n", "NMOS threshold V_th,n", "Zero-bias NMOS threshold voltage [V].", Value::Num(0.45), targets(nmos_ids, "vth0")),
-        param("vth_p", "PMOS threshold V_th,p", "Zero-bias PMOS threshold voltage [V].", Value::Num(-0.45), targets(pmos_ids, "vth0")),
+        param(
+            "wn",
+            "NMOS width W_n",
+            "Channel width of NMOS transistors [m].",
+            Value::Num(1e-6),
+            targets(nmos_ids, "w"),
+        ),
+        param(
+            "wp",
+            "PMOS width W_p",
+            "Channel width of PMOS transistors [m].",
+            Value::Num(2e-6),
+            targets(pmos_ids, "w"),
+        ),
+        param(
+            "l",
+            "Channel length L",
+            "Gate length of NMOS and PMOS transistors [m].",
+            Value::Num(180e-9),
+            targets(&all, "l"),
+        ),
+        param(
+            "vth_n",
+            "NMOS threshold V_th,n",
+            "Zero-bias NMOS threshold voltage [V].",
+            Value::Num(0.45),
+            targets(nmos_ids, "vth0"),
+        ),
+        param(
+            "vth_p",
+            "PMOS threshold V_th,p",
+            "Zero-bias PMOS threshold voltage [V].",
+            Value::Num(-0.45),
+            targets(pmos_ids, "vth0"),
+        ),
     ]
 }
 
 fn gate_params(gate_ids: &[u32]) -> Vec<SubParam> {
     vec![
-        param("tp_lh", "Low-to-high propagation delay t_pLH", "Rising output propagation delay [s].", Value::Num(100e-12), targets(gate_ids, "tp_lh")),
-        param("tp_hl", "High-to-low propagation delay t_pHL", "Falling output propagation delay [s].", Value::Num(100e-12), targets(gate_ids, "tp_hl")),
-        param("rout_p", "Pull-up output resistance R_out,p", "PMOS driver on-resistance [Ω].", Value::Num(100.0), targets(gate_ids, "rout_p")),
-        param("rout_n", "Pull-down output resistance R_out,n", "NMOS driver on-resistance [Ω].", Value::Num(100.0), targets(gate_ids, "rout_n")),
+        param(
+            "tp_lh",
+            "Low-to-high propagation delay t_pLH",
+            "Rising output propagation delay [s].",
+            Value::Num(100e-12),
+            targets(gate_ids, "tp_lh"),
+        ),
+        param(
+            "tp_hl",
+            "High-to-low propagation delay t_pHL",
+            "Falling output propagation delay [s].",
+            Value::Num(100e-12),
+            targets(gate_ids, "tp_hl"),
+        ),
+        param(
+            "rout_p",
+            "Pull-up output resistance R_out,p",
+            "PMOS driver on-resistance [Ω].",
+            Value::Num(100.0),
+            targets(gate_ids, "rout_p"),
+        ),
+        param(
+            "rout_n",
+            "Pull-down output resistance R_out,n",
+            "NMOS driver on-resistance [Ω].",
+            Value::Num(100.0),
+            targets(gate_ids, "rout_n"),
+        ),
     ]
 }
 
 fn cmos_inv() -> SubDef {
     // 1: MP (PMOS), 2: MN (NMOS)
-    let components = vec![
-        pmos(1, "MP", [200.0, 120.0]),
-        nmos(2, "MN", [200.0, 240.0]),
-    ];
+    let components = vec![pmos(1, "MP", [200.0, 120.0]), nmos(2, "MN", [200.0, 240.0])];
     let connections = vec![
         con(1, "g", 2, "g"), // in
         con(1, "d", 2, "d"), // out
@@ -316,10 +348,7 @@ fn cmos_nor2() -> SubDef {
 
 fn cmos_tg() -> SubDef {
     // 1: MP (active-low gate en_n), 2: MN (active-high gate en)
-    let components = vec![
-        pmos(1, "MP", [200.0, 120.0]),
-        nmos(2, "MN", [200.0, 240.0]),
-    ];
+    let components = vec![pmos(1, "MP", [200.0, 120.0]), nmos(2, "MN", [200.0, 240.0])];
     let connections = vec![
         con(1, "s", 2, "s"), // in
         con(1, "d", 2, "d"), // out
@@ -393,7 +422,8 @@ fn cmos_sram6t() -> SubDef {
     ];
     SubDef {
         name: "cmos_sram6t".into(),
-        description: "6-transistor CMOS SRAM bitcell (cross-coupled inverter pair and dual NMOS access transistors).".into(),
+        description: "6-transistor CMOS SRAM bitcell (cross-coupled inverter pair and dual NMOS access transistors)."
+            .into(),
         components,
         connections,
         notes: Vec::new(),
@@ -432,14 +462,39 @@ fn cmos_dff() -> SubDef {
         port("heat", 1, "heat", Side::Bottom),
     ];
     let params = vec![
-        param("tp_cq", "Clock-to-Q delay t_pCQ", "Clock edge to output propagation delay [s].", Value::Num(150e-12), targets(&[1], "tp_cq")),
-        param("t_setup", "Setup time t_setup", "Minimum data-before-clock setup window [s].", Value::Num(50e-12), targets(&[1], "t_setup")),
-        param("t_hold", "Hold time t_hold", "Minimum data-after-clock hold window [s].", Value::Num(30e-12), targets(&[1], "t_hold")),
-        param("rout", "Output resistance R_out", "Driver output resistance [Ω].", Value::Num(100.0), targets(&[1], "rout")),
+        param(
+            "tp_cq",
+            "Clock-to-Q delay t_pCQ",
+            "Clock edge to output propagation delay [s].",
+            Value::Num(150e-12),
+            targets(&[1], "tp_cq"),
+        ),
+        param(
+            "t_setup",
+            "Setup time t_setup",
+            "Minimum data-before-clock setup window [s].",
+            Value::Num(50e-12),
+            targets(&[1], "t_setup"),
+        ),
+        param(
+            "t_hold",
+            "Hold time t_hold",
+            "Minimum data-after-clock hold window [s].",
+            Value::Num(30e-12),
+            targets(&[1], "t_hold"),
+        ),
+        param(
+            "rout",
+            "Output resistance R_out",
+            "Driver output resistance [Ω].",
+            Value::Num(100.0),
+            targets(&[1], "rout"),
+        ),
     ];
     SubDef {
         name: "cmos_dff".into(),
-        description: "Positive-edge-triggered CMOS D flip-flop with complementary outputs and setup/hold monitor.".into(),
+        description: "Positive-edge-triggered CMOS D flip-flop with complementary outputs and setup/hold monitor."
+            .into(),
         components,
         connections: Vec::new(),
         notes: Vec::new(),
@@ -453,16 +508,8 @@ fn cmos_dff() -> SubDef {
 
 fn cmos_ha() -> SubDef {
     // 1: XOR1 (sum = a ^ b), 2: AND1 (cout = a & b)
-    let components = vec![
-        gate(1, "XOR1", "XOR", [200.0, 120.0]),
-        gate(2, "AND1", "AND", [200.0, 240.0]),
-    ];
-    let connections = vec![
-        con(1, "a", 2, "a"),
-        con(1, "b", 2, "b"),
-        con(1, "vdd", 2, "vdd"),
-        con(1, "vss", 2, "vss"),
-    ];
+    let components = vec![gate(1, "XOR1", "XOR", [200.0, 120.0]), gate(2, "AND1", "AND", [200.0, 240.0])];
+    let connections = vec![con(1, "a", 2, "a"), con(1, "b", 2, "b"), con(1, "vdd", 2, "vdd"), con(1, "vss", 2, "vss")];
     let ports = vec![
         port("a", 1, "a", Side::Left),
         port("b", 1, "b", Side::Left),

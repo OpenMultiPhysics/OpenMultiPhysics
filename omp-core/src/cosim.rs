@@ -19,16 +19,26 @@
 //! thermal networks via state clone, and multi-rate accumulators), falling back cleanly to full re-assembly when an
 //! unsupported domain is present, contacts are active at reset time, or model parameters were mutated.
 
-use crate::assemble::{self, Built, EvalCache, MultiRateState, Probe};
+use crate::assemble::{self, Built, MultiRateState};
+use crate::cfd::link::CfdRt;
 use crate::circuit::devices::SwitchKind;
 use crate::circuit::engine::{self as eng, Circuit, Kind};
 use crate::circuit::link::{
-    InterfaceHistory, MotorLink, Runtime as CircuitRt, mech_of, push_electrodes, set_temps,
-    static_self_heat, sync_machine, temps_of,
+    InterfaceHistory, MotorLink, Runtime as CircuitRt, mech_of, push_electrodes, set_temps, static_self_heat,
+    sync_machine, temps_of,
 };
 use crate::circuit::piezo;
+use crate::control::CtlRt;
+use crate::domain_runtime::{DEFAULT_COSIM_SCHEDULE, DomainId};
+use crate::gas::link::GasRt;
+use crate::hyd::link::HydRt;
+use crate::mag::link::MagRuntime;
 use crate::model::{Project, StudyKind, Value};
+use crate::mpm::link::MpmRt;
 use crate::realtime::{ControlTarget, LiveControl};
+use crate::refrig::link::RefRt;
+use crate::sph::link::SphRt;
+use crate::thermal_net::Runtime as ThermalRt;
 
 /// Diagnostics summarizing which parallel Wave A / Wave B overlaps executed in the co-simulation stepper.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,9 +57,8 @@ pub struct WaveStats {
 /// Per-instance multi-rate accumulator table for `MpmRt` keyed by a weak reference to `mpm.buf`,
 /// avoiding edits to `MultiRateState` / `MpmRt` while preventing memory leaks and pointer-reuse ABA.
 fn mpm_mr_table() -> &'static std::sync::Mutex<Vec<(std::sync::Weak<std::sync::Mutex<Vec<f64>>>, f64)>> {
-    static TBL: std::sync::OnceLock<
-        std::sync::Mutex<Vec<(std::sync::Weak<std::sync::Mutex<Vec<f64>>>, f64)>>,
-    > = std::sync::OnceLock::new();
+    static TBL: std::sync::OnceLock<std::sync::Mutex<Vec<(std::sync::Weak<std::sync::Mutex<Vec<f64>>>, f64)>>> =
+        std::sync::OnceLock::new();
     TBL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
@@ -113,12 +122,7 @@ pub enum MultiRateSchedule {
     ///   `dt_sub = dt / n`, `is_coarse = false`.
     /// * Superstepping (`phys_dt > dt`) when due: `n = 1`, `t_start = t0 + dt - dt_acc`, `dt_sub = dt_acc`,
     ///   `is_coarse = true`.
-    Run {
-        t_start: f64,
-        dt_sub: f64,
-        n: usize,
-        is_coarse: bool,
-    },
+    Run { t_start: f64, dt_sub: f64, n: usize, is_coarse: bool },
 }
 
 impl MultiRateSchedule {
@@ -150,33 +154,18 @@ impl MultiRateSchedule {
     pub fn plan(t0: f64, dt: f64, phys_dt: f64, acc: &mut f64) -> Self {
         if Self::is_substep(dt, phys_dt) {
             let n = Self::sub_count(dt, phys_dt);
-            Self::Run {
-                t_start: t0,
-                dt_sub: dt / n as f64,
-                n,
-                is_coarse: false,
-            }
+            Self::Run { t_start: t0, dt_sub: dt / n as f64, n, is_coarse: false }
         } else if Self::is_superstep(dt, phys_dt) {
             *acc += dt;
             if *acc >= phys_dt - 1e-12 {
                 let dt_d = *acc;
                 *acc = 0.0;
-                Self::Run {
-                    t_start: t0 + dt - dt_d,
-                    dt_sub: dt_d,
-                    n: 1,
-                    is_coarse: true,
-                }
+                Self::Run { t_start: t0 + dt - dt_d, dt_sub: dt_d, n: 1, is_coarse: true }
             } else {
                 Self::Skip
             }
         } else {
-            Self::Run {
-                t_start: t0,
-                dt_sub: dt,
-                n: 1,
-                is_coarse: false,
-            }
+            Self::Run { t_start: t0, dt_sub: dt, n: 1, is_coarse: false }
         }
     }
 
@@ -185,34 +174,19 @@ impl MultiRateSchedule {
     pub fn plan_start_immediate(t0: f64, dt: f64, phys_dt: f64, acc: &mut f64, started: &mut bool) -> Self {
         if Self::is_substep(dt, phys_dt) {
             let n = Self::sub_count(dt, phys_dt);
-            Self::Run {
-                t_start: t0,
-                dt_sub: dt / n as f64,
-                n,
-                is_coarse: false,
-            }
+            Self::Run { t_start: t0, dt_sub: dt / n as f64, n, is_coarse: false }
         } else if Self::is_superstep(dt, phys_dt) {
             *acc += dt;
             if !*started || *acc >= phys_dt - 1e-12 {
                 let dt_d = *acc;
                 *started = true;
                 *acc = 0.0;
-                Self::Run {
-                    t_start: t0 + dt - dt_d,
-                    dt_sub: dt_d,
-                    n: 1,
-                    is_coarse: true,
-                }
+                Self::Run { t_start: t0 + dt - dt_d, dt_sub: dt_d, n: 1, is_coarse: true }
             } else {
                 Self::Skip
             }
         } else {
-            Self::Run {
-                t_start: t0,
-                dt_sub: dt,
-                n: 1,
-                is_coarse: false,
-            }
+            Self::Run { t_start: t0, dt_sub: dt, n: 1, is_coarse: false }
         }
     }
 
@@ -240,18 +214,10 @@ impl MultiRateSchedule {
 
     /// Runs `f(k, n, t_sub, dt_sub, is_coarse)` for every scheduled step (0 invocations on `Skip`).
     /// Returns `Ok(true)` if at least one step ran, `Ok(false)` on `Skip`.
-    pub fn for_each<E>(
-        &self,
-        mut f: impl FnMut(usize, usize, f64, f64, bool) -> Result<(), E>,
-    ) -> Result<bool, E> {
+    pub fn for_each<E>(&self, mut f: impl FnMut(usize, usize, f64, f64, bool) -> Result<(), E>) -> Result<bool, E> {
         match *self {
             Self::Skip => Ok(false),
-            Self::Run {
-                t_start,
-                dt_sub,
-                n,
-                is_coarse,
-            } => {
+            Self::Run { t_start, dt_sub, n, is_coarse } => {
                 for k in 0..n {
                     f(k, n, t_start + k as f64 * dt_sub, dt_sub, is_coarse)?;
                 }
@@ -336,36 +302,6 @@ fn unique(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Borrowed views of pure-Rust domain output buffers for zero-clone selected channel sampling.
-struct DomainOuts<'a> {
-    circuit: &'a [f64],
-    thermal: &'a [f64],
-    gas: &'a [f64],
-    cfd: &'a [f64],
-    sph: &'a [f64],
-    refrig: &'a [f64],
-    hyd: &'a [f64],
-    mag: &'a [f64],
-}
-
-fn eval_probe_direct(sim: &mut crate::chrono::Sim, cache: &mut EvalCache<'_>, dom: &DomainOuts<'_>, p: &Probe) -> f64 {
-    match p {
-        Probe::Circuit(i) => dom.circuit.get(*i).copied().unwrap_or(0.0),
-        Probe::Thermal(i) => dom.thermal.get(*i).copied().unwrap_or(0.0),
-        Probe::Gas(i) => dom.gas.get(*i).copied().unwrap_or(0.0),
-        Probe::Cfd(i) => dom.cfd.get(*i).copied().unwrap_or(0.0),
-        Probe::Sph(i) => dom.sph.get(*i).copied().unwrap_or(0.0),
-        Probe::Refrig(i) => dom.refrig.get(*i).copied().unwrap_or(0.0),
-        Probe::Hyd(i) => dom.hyd.get(*i).copied().unwrap_or(0.0),
-        Probe::Mag(i) => dom.mag.get(*i).copied().unwrap_or(0.0),
-        Probe::Scaled(q, k) => k * eval_probe_direct(sim, cache, dom, q),
-        Probe::Sum(v) => v.iter().map(|q| eval_probe_direct(sim, cache, dom, q)).sum(),
-        Probe::Norm(v) => v.iter().map(|q| eval_probe_direct(sim, cache, dom, q).powi(2)).sum::<f64>().sqrt(),
-        Probe::Prod(a, b) => eval_probe_direct(sim, cache, dom, a) * eval_probe_direct(sim, cache, dom, b),
-        other => assemble::eval_probe(sim, cache, other),
-    }
-}
-
 /// The project as a run sees it: subassemblies flattened for `case`, dropdown case parameters resolved.
 fn resolved_project(project: &Project, case: usize) -> Result<Project, String> {
     let flat = match crate::subassembly::flatten_for_run_case(project, case) {
@@ -390,7 +326,10 @@ impl CoSim {
     pub fn open_with_threads(project: &Project, case: usize, threads: Option<usize>) -> Result<CoSim, String> {
         let mut proj = resolved_project(&project.rooted(), case)?;
         if proj.study.kind != StudyKind::Transient {
-            return Err(format!("stepped simulation needs a Transient study (the study is '{}')", proj.study.kind.name()));
+            return Err(format!(
+                "stepped simulation needs a Transient study (the study is '{}')",
+                proj.study.kind.name()
+            ));
         }
         if let Some(t) = threads {
             let cap = t.max(1);
@@ -403,7 +342,15 @@ impl CoSim {
         let inputs: Vec<CoSimInput> = controls
             .iter()
             .zip(in_names)
-            .map(|(c, name)| CoSimInput { name, comp: c.comp_name.clone(), label: c.label.clone(), unit: c.unit.clone(), min: c.min, max: c.max, initial: c.initial })
+            .map(|(c, name)| CoSimInput {
+                name,
+                comp: c.comp_name.clone(),
+                label: c.label.clone(),
+                unit: c.unit.clone(),
+                min: c.min,
+                max: c.max,
+                initial: c.initial,
+            })
             .collect();
         let targets: Vec<(ControlTarget, bool)> = controls.iter().map(|c| (c.target.clone(), c.is_position)).collect();
         let out_names = unique(b.channels.iter().map(|c| format!("{} | {}", c.comp, c.name)).collect());
@@ -440,7 +387,7 @@ impl CoSim {
             return Err(format!("the model is not valid:\n  - {}", errors.join("\n  - ")));
         }
         let mut b = assemble::assemble_interactive(proj, case)?;
-        if let Some(s) = b.sensors.as_mut() {
+        if let Some(s) = b.sensors_mut() {
             // Keep only the latest raw camera frame / LiDAR scan per sensor so long RL rollouts do not grow RAM unboundedly.
             s.set_latest_only(true);
         }
@@ -592,11 +539,17 @@ impl CoSim {
     }
     pub fn input_index(&self, name: &str) -> Option<usize> {
         let t = name.trim();
-        self.inputs.iter().position(|i| i.name == t).or_else(|| self.inputs.iter().position(|i| i.name.eq_ignore_ascii_case(t)))
+        self.inputs
+            .iter()
+            .position(|i| i.name == t)
+            .or_else(|| self.inputs.iter().position(|i| i.name.eq_ignore_ascii_case(t)))
     }
     pub fn output_index(&self, name: &str) -> Option<usize> {
         let t = name.trim();
-        self.outputs.iter().position(|o| o.name == t).or_else(|| self.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(t)))
+        self.outputs
+            .iter()
+            .position(|o| o.name == t)
+            .or_else(|| self.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(t)))
     }
 
     /// Sets input `i`; the value is held until it is set again. Values are clamped to the range of the control. An input
@@ -696,7 +649,11 @@ impl CoSim {
     /// domain output vectors or evaluating unselected channels.
     pub fn sample_selected_into(&mut self, out_indices: &[usize], dst: &mut [f64]) -> Result<(), String> {
         if dst.len() != out_indices.len() {
-            return Err(format!("output buffer length {} does not match {} requested channel(s)", dst.len(), out_indices.len()));
+            return Err(format!(
+                "output buffer length {} does not match {} requested channel(s)",
+                dst.len(),
+                out_indices.len()
+            ));
         }
         let n_ch = self.b.channels.len();
         for &k in out_indices {
@@ -706,23 +663,13 @@ impl CoSim {
         }
         self.b.flush_deferred_outputs();
         {
-            let Built { sim, channels, circuit, thermal, gas, cfd, sph, refrig, hyd, mag, .. } = &mut self.b;
-            let dom = DomainOuts {
-                circuit: circuit.as_ref().map_or(&[], |c| c.circuit.out.as_slice()),
-                thermal: thermal.as_ref().map_or(&[], |t| t.out.as_slice()),
-                gas: gas.as_ref().map_or(&[], |g| g.net.out.as_slice()),
-                cfd: cfd.as_ref().map_or(&[], |c| c.out.as_slice()),
-                sph: sph.as_ref().map_or(&[], |s| s.out.as_slice()),
-                refrig: refrig.as_ref().map_or(&[], |r| r.out.as_slice()),
-                hyd: hyd.as_ref().map_or(&[], |h| h.out.as_slice()),
-                mag: mag.as_ref().map_or(&[], |m| m.out.as_slice()),
-            };
-            let mut cache = EvalCache::default();
+            let Built { sim, channels, domains, .. } = &mut self.b;
+            let mut cache = domains.eval_cache(Default::default());
             for (slot, &k) in dst.iter_mut().zip(out_indices.iter()) {
-                *slot = eval_probe_direct(sim, &mut cache, &dom, &channels[k].probe);
+                *slot = assemble::eval_probe(sim, &mut cache, &channels[k].probe);
             }
         }
-        if let Some(c) = self.b.circuit.as_mut() {
+        if let Some(c) = self.b.circuit_mut() {
             c.circuit.reset_holds();
         }
         Ok(())
@@ -738,14 +685,14 @@ impl CoSim {
     /// Raw-capturing perception sensors (`sens_camera` / `sens_lidar` with `store_raw = true`),
     /// returned as `(component_name, kind)` pairs in model order.
     pub fn sensor_names(&self) -> Vec<(String, String)> {
-        let Some(rt) = self.b.sensors.as_ref() else {
+        let Some(rt) = self.b.sensors() else {
             return Vec::new();
         };
         rt.raw_captures().iter().map(|r| (r.comp.clone(), r.kind.clone())).collect()
     }
 
     fn find_raw_capture(&self, comp: &str) -> Option<&crate::sensors::SensorRawCapture> {
-        let rt = self.b.sensors.as_ref()?;
+        let rt = self.b.sensors()?;
         let t = comp.trim();
         rt.raw_captures()
             .iter()
@@ -926,7 +873,6 @@ fn thermostat_ops_total(circuit: &Circuit) -> u64 {
 /// Scatter phase for the electrical circuit after `rt.circuit.advance(dt)` succeeds: emits solenoid
 /// range warnings, advances piezo hysteresis, pushes electrode voltages and motor shaft torques to
 /// Chrono, records Sadjina power-bond snapshots, and updates thermostat event counters.
-#[allow(clippy::too_many_arguments)]
 fn finish_circuit_scatter(
     sim: &mut crate::chrono::Sim,
     log: &mut Vec<String>,
@@ -1015,19 +961,14 @@ impl Built {
     /// Flushes any deferred per-step output channel formatting (`circuit`, `thermal`) before
     /// sampling [`Built::channels`].
     pub fn flush_deferred_outputs(&mut self) {
-        if let Some(rt) = self.circuit.as_mut() {
-            rt.flush_outputs();
-        }
-        if let Some(th) = self.thermal.as_mut() {
-            th.flush_outputs();
-        }
+        self.domains.flush_all_outputs();
     }
 
     /// True when any active subsystem samples result channel buffers (`circuit.out`, `thermal.out`)
     /// during stepping rather than only at output frames.
     #[inline]
     fn has_step_probe_readers(&self) -> bool {
-        self.control.is_some()
+        self.domains.has_step_probe_readers()
     }
 
     /// Sets a real-time-only iteration cap for iterative Chrono VI solvers (BB, APGD, PSOR, ADMM).
@@ -1045,25 +986,20 @@ impl Built {
     /// in-place reset snapshot if eligible.
     pub fn apply_rt_fast_profile(&mut self) {
         if self.substeps.is_default() {
-            let has_mech = !self.sim.is_pure_clock() && !self.sim.is_inert() && self.hydro.is_none();
-            let has_cfd = self.cfd.is_some();
-            let has_thermal = self.thermal.is_some();
-            let has_gas = self.gas.is_some() || self.valvetrain.is_some();
-            let has_circuit = self.circuit.is_some();
-            let dt = if self.study_dt > 0.0 && self.study_dt.is_finite() {
-                self.study_dt
-            } else {
-                self.mr.last_dt
-            };
-            self.substeps = crate::model::PhysicsSteps::rt_fast_profile(
-                dt,
-                has_mech,
-                has_cfd,
-                has_thermal,
-                has_gas,
-                has_circuit,
-            )
-            .with_rt_particle_cadences(dt, self.sph.is_some(), self.mpm.is_some(), has_gas || has_circuit);
+            let has_mech = !self.sim.is_pure_clock() && !self.sim.is_inert() && !self.domains.has_sim_step_owner();
+            let has_cfd = self.domains.has(DomainId::Cfd);
+            let has_thermal = self.domains.has(DomainId::Thermal);
+            let has_gas = self.domains.has(DomainId::Gas) || self.domains.has(DomainId::Valvetrain);
+            let has_circuit = self.domains.has(DomainId::Circuit);
+            let dt = if self.study_dt > 0.0 && self.study_dt.is_finite() { self.study_dt } else { self.mr.last_dt };
+            self.substeps =
+                crate::model::PhysicsSteps::rt_fast_profile(dt, has_mech, has_cfd, has_thermal, has_gas, has_circuit)
+                    .with_rt_particle_cadences(
+                        dt,
+                        self.domains.has(DomainId::Sph),
+                        self.domains.has(DomainId::Mpm),
+                        has_gas || has_circuit,
+                    );
             self.mr.mech_acc = 0.0;
             self.mr.cfd_acc = 0.0;
             self.mr.thermal_acc = 0.0;
@@ -1074,17 +1010,17 @@ impl Built {
             self.mr.control_acc = 0.0;
             self.mr.mech_dt_cur = 0.0;
             self.mr.thermal_dt_cur = 0.0;
-            if let Some(sph) = self.sph.as_mut() {
+            if let Some(sph) = self.sph_mut() {
                 sph.mr_acc = 0.0;
             }
-            if let Some(mpm) = self.mpm.as_ref() {
+            if let Some(mpm) = self.mpm() {
                 mpm_mr_reset(mpm);
             }
             if has_mech {
                 self.sim.set_auto_jacobian(true);
             }
         }
-        if let Some(cfd) = self.cfd.as_mut() {
+        if let Some(cfd) = self.cfd_mut() {
             cfd.set_rt_fast_mode(true);
         }
         if !self.initial_checkpoint_attempted && self.sim.time() == 0.0 && self.mr.mech_steps_taken == 0 {
@@ -1102,21 +1038,7 @@ impl Built {
     /// Returns `true` when every active domain on `self` can be restored cleanly in-place without
     /// full re-assembly.
     pub(crate) fn domains_support_in_place_reset(&self) -> bool {
-        self.circuit.is_none()
-            && self.thermal.as_ref().is_none_or(|t| t.surfs.is_empty() && t.pumps.is_empty())
-            && self.control.as_ref().is_none_or(|c| c.can_reset_in_place())
-            && self.gas.is_none()
-            && self.cfd.is_none()
-            && self.sph.is_none()
-            && self.refrig.is_none()
-            && self.hyd.is_none()
-            && self.rom.is_none()
-            && self.mag.is_none()
-            && self.hydro.is_none()
-            && self.sensors.as_ref().is_none_or(|s| s.can_reset_in_place())
-            && self.mpm.is_none()
-            && self.vbd.is_none()
-            && self.valvetrain.is_none()
+        self.domains.all_support_in_place_reset()
             && self.vehicle_viz.is_empty()
             && self.clouds.is_empty()
             && self.terrains.is_empty()
@@ -1136,7 +1058,7 @@ impl Built {
             return false;
         }
         self.initial_state = Some(crate::assemble::BuiltInitialState {
-            thermal: self.thermal.clone(),
+            domain_states: self.domains.capture_reset_states(),
             mr: self.mr.clone(),
         });
         true
@@ -1168,23 +1090,10 @@ impl Built {
         }
         self.sim.set_gravity(self.initial_gravity);
         if let Some(snap) = &self.initial_state {
-            self.thermal = snap.thermal.clone();
+            let _ = self.domains.restore_reset_states(&snap.domain_states, &mut self.sim);
             self.mr = snap.mr.clone();
         }
-        if let Some(s) = self.sensors.as_mut() {
-            s.reset_state();
-        }
-        if let Some(td) = self.tendon.as_mut() {
-            td.reset_state();
-            let _ = td.pre_step(&mut self.sim, 0.0);
-        }
-        if let Some(he) = self.hydroelastic.as_mut() {
-            he.reset_state();
-            let _ = he.pre_step(&mut self.sim, 0.0);
-        }
-        if let Some(c) = self.control.as_mut() {
-            c.reset_state();
-        }
+        let _ = self.domains.reset_in_place_ordered(DEFAULT_COSIM_SCHEDULE.reset_in_place_order, &mut self.sim);
         let _ = crate::control::sample(self, 0.0);
         self.flush_deferred_outputs();
         self.log.clear();
@@ -1204,43 +1113,29 @@ impl Built {
         if let Some(indices) = selected
             && indices.is_empty()
         {
-            if let Some(c) = self.circuit.as_mut() {
+            if let Some(c) = self.circuit_mut() {
                 c.circuit.reset_holds();
             }
             return vec![0.0; n_ch];
         }
-        let (circ_ips, circ_rej, circ_unconv) = if let Some(c) = self.circuit.as_ref() {
+        let (circ_ips, circ_rej, circ_unconv) = if let Some(c) = self.domains.get_typed::<CircuitRt>() {
             let st = c.circuit.stats;
             let d_steps = st.steps.saturating_sub(self.mr.circ_prev_steps);
             let d_iters = st.iterations.saturating_sub(self.mr.circ_prev_iters);
             self.mr.circ_prev_steps = st.steps;
             self.mr.circ_prev_iters = st.iterations;
-            let ips = if d_steps > 0 {
-                d_iters as f64 / d_steps as f64
-            } else {
-                0.0
-            };
+            let ips = if d_steps > 0 { d_iters as f64 / d_steps as f64 } else { 0.0 };
             (ips, st.rejected as f64, st.unconverged as f64)
         } else {
             (0.0, 0.0, 0.0)
         };
-        let (cfd_ulat, cfd_iters, cfd_res) = self
-            .cfd
-            .as_ref()
-            .map_or_else(|| cfd_conv_override.unwrap_or((0.0, 0.0, 0.0)), |c| c.convergence_stats());
+        let (cfd_ulat, cfd_iters, cfd_res) =
+            self.cfd().map_or_else(|| cfd_conv_override.unwrap_or((0.0, 0.0, 0.0)), |c| c.convergence_stats());
         let conv = assemble::SolverConvSnap {
             newton_terminated: self.sim.newton_terminated() as f64,
-            step_size: if self.mr.mech_dt_cur > 0.0 {
-                self.mr.mech_dt_cur
-            } else {
-                self.mr.last_dt
-            },
+            step_size: if self.mr.mech_dt_cur > 0.0 { self.mr.mech_dt_cur } else { self.mr.last_dt },
             power_bond_eps: self.mr.power_bond_last_eps,
-            thermal_step_size: if self.mr.thermal_dt_cur > 0.0 {
-                self.mr.thermal_dt_cur
-            } else {
-                self.mr.last_dt
-            },
+            thermal_step_size: if self.mr.thermal_dt_cur > 0.0 { self.mr.thermal_dt_cur } else { self.mr.last_dt },
             circuit_iters_per_step: circ_ips,
             circuit_rejected_steps: circ_rej,
             circuit_unconverged_steps: circ_unconv,
@@ -1249,24 +1144,10 @@ impl Built {
             cfd_coupling_residual: cfd_res,
         };
         let sample = {
-            let Built { sim, channels, circuit, thermal, gas, cfd, sph, refrig, hyd, mag, .. } = self;
-            let mut cache = EvalCache {
-                circuit: circuit.as_ref().map_or(&[], |c| c.circuit.out.as_slice()),
-                thermal: thermal.as_ref().map_or(&[], |t| t.out.as_slice()),
-                gas: gas.as_ref().map_or(&[], |g| g.net.out.as_slice()),
-                cfd: cfd.as_ref().map_or(cfd_override, |c| c.out.as_slice()),
-                sph: sph.as_ref().map_or(sph_override, |s| s.out.as_slice()),
-                refrig: refrig.as_ref().map_or(&[], |r| r.out.as_slice()),
-                hyd: hyd.as_ref().map_or(&[], |h| h.out.as_slice()),
-                mag: mag.as_ref().map_or(&[], |m| m.out.as_slice()),
-                conv,
-                ..EvalCache::default()
-            };
+            let Built { sim, channels, domains, .. } = self;
+            let mut cache = domains.eval_cache_with_overrides(conv, cfd_override, sph_override);
             match selected {
-                None => channels
-                    .iter()
-                    .map(|ch| assemble::eval_probe(sim, &mut cache, &ch.probe))
-                    .collect(),
+                None => channels.iter().map(|ch| assemble::eval_probe(sim, &mut cache, &ch.probe)).collect(),
                 Some(indices) => {
                     let mut out = vec![0.0; channels.len()];
                     for &idx in indices {
@@ -1278,7 +1159,7 @@ impl Built {
                 }
             }
         };
-        if let Some(c) = self.circuit.as_mut() {
+        if let Some(c) = self.circuit_mut() {
             c.circuit.reset_holds();
         }
         sample
@@ -1289,8 +1170,8 @@ impl Built {
     #[inline]
     fn mech_superstep_active(&self, dt: f64) -> bool {
         !self.sim.is_pure_clock()
-            && self.hydro.is_none()
-            && self.circuit.as_ref().is_none_or(|c| c.links.is_empty())
+            && !self.domains.has_sim_step_owner()
+            && self.circuit().is_none_or(|c| c.links.is_empty())
             && MultiRateSchedule::is_superstep(dt, self.substeps.mech_dt)
     }
 
@@ -1300,11 +1181,7 @@ impl Built {
     fn poll_live_input_activity(&mut self, t_now: f64) -> bool {
         let mut active_now = false;
         if !self.live_controls.is_empty() {
-            let n_fn = self
-                .live_controls
-                .iter()
-                .filter(|c| matches!(c.target, ControlTarget::ChronoFn(_)))
-                .count();
+            let n_fn = self.live_controls.iter().filter(|c| matches!(c.target, ControlTarget::ChronoFn(_))).count();
             let had_prev = self.mr.live_fn_last.len() == n_fn;
             if !had_prev {
                 self.mr.live_fn_last.resize(n_fn, 0.0);
@@ -1316,11 +1193,8 @@ impl Built {
                     let v = self.sim.function_eval(fid, t_now);
                     let prev = self.mr.live_fn_last[fn_idx];
                     let changed = !had_prev || (v - prev).abs() > 1e-12;
-                    let non_zero_load = if is_pos {
-                        self.sim.function_der(fid, t_now).abs() > 1e-9
-                    } else {
-                        v.abs() > 1e-9
-                    };
+                    let non_zero_load =
+                        if is_pos { self.sim.function_der(fid, t_now).abs() > 1e-9 } else { v.abs() > 1e-9 };
                     if changed || non_zero_load {
                         active_now = true;
                     }
@@ -1358,13 +1232,13 @@ impl Built {
     /// True if any active physics domain requires a strictly constant macro time step
     /// (hydraulic Method-of-Characteristics wave pipes or Chrono::FSI-TDPF wave hydrodynamics).
     pub fn has_fixed_grid_domain(&self) -> bool {
-        self.hyd.as_ref().is_some_and(|h| !h.net.moc.is_empty()) || self.hydro.is_some()
+        self.domains.has_fixed_grid()
     }
 
     /// Signed temperature margin `T - T_thresh` [K] closest to zero across all `el_thermostat`
     /// elements in the circuit (switches when the margin crosses 0).
     pub fn thermostat_guard_margin(&self) -> Option<f64> {
-        let rt = self.circuit.as_ref()?;
+        let rt = self.circuit()?;
         let mut best: Option<f64> = None;
         for e in &rt.circuit.elems {
             if let Kind::R { heat: Some(h), .. } = &e.kind
@@ -1397,7 +1271,7 @@ impl Built {
     /// Linear secant time-to-crossing estimate [s] for any `el_thermostat` temperature approaching
     /// its active threshold `T_hi` or `T_lo`.
     pub fn thermostat_time_estimate(&self) -> Option<f64> {
-        let rt = self.circuit.as_ref()?;
+        let rt = self.circuit()?;
         let (g0, g1) = (rt.prev_thermostat_margin?, rt.last_thermostat_margin?);
         if rt.last_thermostat_dt <= 1e-15 {
             return None;
@@ -1411,10 +1285,49 @@ impl Built {
         }
     }
 
+    /// Completes a pipelined async CFD step against the current thermal network and bumps counters.
+    fn finish_async_cfd(&mut self, t_cfd1: f64, dt_cfd: f64) -> Result<(), String> {
+        if let Some(mut cfd) = self.domains.take_typed::<CfdRt>() {
+            let r = cfd.finish_async_step_with_thermal(
+                &mut self.sim,
+                self.domains.get_mut_typed::<ThermalRt>(),
+                t_cfd1,
+                dt_cfd,
+            );
+            self.domains.put_typed(cfd);
+            r?;
+        }
+        self.mr.async_cfd_steps += 1;
+        Ok(())
+    }
+
+    /// Synchronizes post-thermal temperatures into magnetics and refreshes circuit thermostat/output state.
+    fn post_thermal_sync(&mut self, eff_need_outputs: bool, step_event: &mut bool) {
+        if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
+            if let Some(th) = self.domains.get_typed::<ThermalRt>() {
+                mag.pull_temp_from_thermal(th);
+            }
+            self.domains.put_typed(mag);
+        }
+        if let Some(rt) = self.domains.get_mut_typed::<CircuitRt>() {
+            let ops_now = thermostat_ops_total(&rt.circuit);
+            if ops_now > rt.last_thermostat_ops {
+                self.mr.events_localized += ops_now - rt.last_thermostat_ops;
+                rt.last_thermostat_ops = ops_now;
+                *step_event = true;
+            }
+            if eff_need_outputs {
+                rt.circuit.collect();
+            } else {
+                rt.circuit.mark_outputs_dirty();
+            }
+        }
+    }
+
     /// Arms a one-step ZOH order-drop on all interface extrapolators after a discrete event
     /// or energy-residual excursion.
     fn arm_zoh_order_drop(&mut self) {
-        if let Some(rt) = self.circuit.as_mut() {
+        if let Some(rt) = self.circuit_mut() {
             for h in &mut rt.motor_omega_hist {
                 h.mark_event();
             }
@@ -1434,7 +1347,6 @@ impl Built {
     /// Sequential execution of the Wave-A pre-Chrono domains still resident on `self`
     /// (`circuit` if not overlapped or deferred to RT Jacobi Wave B, `mag`, `gas` if not overlapped,
     /// non-strong `cfd`, `sph` if not overlapped, `mpm`, `refrig`, `hyd`).
-    #[allow(clippy::too_many_arguments)]
     fn step_wave_a_remaining(
         &mut self,
         t0: f64,
@@ -1450,16 +1362,14 @@ impl Built {
         step_event: &mut bool,
         async_cfd_pending: &mut Option<(f64, f64)>,
     ) -> Result<(), String> {
-        if !skip_circuit
-            && let Some(mut rt) = self.circuit.take()
-        {
-            let t0_c = rt.circuit.t;
-            if let Some(mag) = self.mag.as_mut() {
-                mag.prepare_circuit_ports(t0_c, dt, &mut rt.circuit, &mut self.sim)?;
-            }
-            let (w_bar, w_start) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
-            let r = rt.step_ex(dt, need_outputs);
-            if r.is_ok() {
+        if !skip_circuit && let Some(mut rt) = self.domains.take_typed::<CircuitRt>() {
+            let r = (|| -> Result<(), String> {
+                let t0_c = rt.circuit.t;
+                if let Some(mag) = self.domains.get_mut_typed::<MagRuntime>() {
+                    mag.prepare_circuit_ports(t0_c, dt, &mut rt.circuit, &mut self.sim)?;
+                }
+                let (w_bar, w_start) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
+                rt.step_ex(dt, need_outputs)?;
                 finish_circuit_scatter(
                     &mut self.sim,
                     &mut self.log,
@@ -1472,31 +1382,32 @@ impl Built {
                     motor_bonds,
                     step_event,
                 );
-            }
-            self.circuit = Some(rt);
+                Ok(())
+            })();
+            self.domains.put_typed(rt);
             r?;
         }
-        if let Some(mut mag) = self.mag.take() {
+        if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
             let sched = MultiRateSchedule::plan(t0, dt, self.substeps.mag_dt, &mut self.mr.mag_acc);
             let r = match sched {
                 MultiRateSchedule::Skip => Ok(()),
-                MultiRateSchedule::Run {
-                    t_start,
-                    dt_sub,
-                    n,
-                    is_coarse,
-                } => {
+                MultiRateSchedule::Run { t_start, dt_sub, n, is_coarse } => {
                     let mut res = Ok(());
                     for k in 0..n {
                         let t_sub = t_start + k as f64 * dt_sub;
-                        res = mag.step_transient(t_sub, dt_sub, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
+                        res = mag.step_transient(
+                            t_sub,
+                            dt_sub,
+                            &mut self.sim,
+                            self.domains.get_typed::<CircuitRt>().map(|r| &r.circuit),
+                        );
                         if res.is_err() {
                             break;
                         }
                         mag.commit_step(dt_sub);
                     }
                     if res.is_ok()
-                        && let Some(th) = self.thermal.as_mut()
+                        && let Some(th) = self.domains.get_mut_typed::<ThermalRt>()
                     {
                         let dt_heat = if is_coarse { dt_sub } else { dt };
                         mag.push_heat_to_thermal(th, dt_heat);
@@ -1504,7 +1415,7 @@ impl Built {
                     res
                 }
             };
-            self.mag = Some(mag);
+            self.domains.put_typed(mag);
             r?;
         }
         gas_sched.for_each(|_, _, _, dt_sub, _| self.gas_step(dt_sub))?;
@@ -1513,7 +1424,7 @@ impl Built {
         // Weakly coupled GPU LBM with added-mass ratio < 0.8 can overlap asynchronously with CPU Chrono substeps.
         if !strong {
             let try_async = self.substeps.use_async_cfd()
-                && self.cfd.as_ref().is_some_and(|c| c.can_pipeline_async() && c.max_added_mass_ratio() < 0.8);
+                && self.cfd().is_some_and(|c| c.can_pipeline_async() && c.max_added_mass_ratio() < 0.8);
             match MultiRateSchedule::plan_start_immediate(
                 t0,
                 dt,
@@ -1522,7 +1433,7 @@ impl Built {
                 &mut self.mr.cfd_started,
             ) {
                 MultiRateSchedule::Skip => {
-                    if let Some(cfd) = self.cfd.as_mut() {
+                    if let Some(cfd) = self.domains.get_mut_typed::<CfdRt>() {
                         let mech_dt = self.substeps.mech_dt;
                         let dt_drag = if MultiRateSchedule::is_substep(dt, mech_dt) {
                             dt / MultiRateSchedule::sub_count(dt, mech_dt) as f64
@@ -1532,16 +1443,16 @@ impl Built {
                         cfd.refresh_cloud_drag(&mut self.sim, dt_drag);
                     }
                 }
-                MultiRateSchedule::Run {
-                    t_start,
-                    dt_sub,
-                    n: 1,
-                    ..
-                } => {
-                    let started = if try_async
-                        && let Some(cfd) = self.cfd.as_mut()
-                    {
-                        cfd.begin_async_step_with_thermal(&mut self.sim, self.thermal.as_ref(), t_start, dt_sub)?
+                MultiRateSchedule::Run { t_start, dt_sub, n: 1, .. } => {
+                    let started = if try_async && let Some(mut cfd) = self.domains.take_typed::<CfdRt>() {
+                        let r = cfd.begin_async_step_with_thermal(
+                            &mut self.sim,
+                            self.domains.get_typed::<ThermalRt>(),
+                            t_start,
+                            dt_sub,
+                        );
+                        self.domains.put_typed(cfd);
+                        r?
                     } else {
                         false
                     };
@@ -1551,12 +1462,7 @@ impl Built {
                         self.cfd_step(t_start, dt_sub)?;
                     }
                 }
-                MultiRateSchedule::Run {
-                    t_start,
-                    dt_sub,
-                    n,
-                    ..
-                } => {
+                MultiRateSchedule::Run { t_start, dt_sub, n, .. } => {
                     for k in 0..n {
                         self.cfd_step(t_start + k as f64 * dt_sub, dt_sub)?;
                     }
@@ -1564,8 +1470,9 @@ impl Built {
             }
         }
         sph_sched.for_each(|_, _, t_sub, dt_sub, _| self.sph_step(t_sub, dt_sub))?;
-        if let Some(mpm) = self.mpm.as_ref() {
-            let mpm_sched = mpm_mr_plan(mpm, t0, dt, self.substeps.mpm_dt);
+        if let Some(mpm_sched) =
+            self.domains.get_typed::<MpmRt>().map(|mpm| mpm_mr_plan(mpm, t0, dt, self.substeps.mpm_dt))
+        {
             mpm_sched.for_each(|_, _, _, dt_sub, _| self.mpm_step(dt_sub))?;
         }
 
@@ -1577,7 +1484,7 @@ impl Built {
 
         let hyd_dt = self.substeps.hyd_dt;
         let hyd_override = self.has_fixed_grid_domain()
-            && self.hyd.is_some()
+            && self.domains.has(DomainId::Hyd)
             && hyd_dt > 0.0
             && (MultiRateSchedule::is_substep(dt, hyd_dt) || MultiRateSchedule::is_superstep(dt, hyd_dt));
         if hyd_override && !self.log.iter().any(|s| s.contains("hydraulic multi-rate step overridden")) {
@@ -1609,11 +1516,7 @@ impl Built {
         F: FnMut(&mut Self, f64),
     {
         let t0 = self.sim.time() + self.mr.mech_acc;
-        if self.interactive
-            && !self.initial_checkpoint_attempted
-            && t0 == 0.0
-            && self.mr.mech_steps_taken == 0
-        {
+        if self.interactive && !self.initial_checkpoint_attempted && t0 == 0.0 && self.mr.mech_steps_taken == 0 {
             self.capture_initial_state();
         }
         let eff_need_outputs = need_outputs || self.has_step_probe_readers();
@@ -1627,12 +1530,12 @@ impl Built {
             &mut self.mr.control_acc,
             &mut self.mr.control_started,
         );
-        if run_control && self.control.is_some() {
+        if run_control && self.domains.has(DomainId::Control) {
             self.flush_deferred_outputs();
-            if let Some(mut ctl) = self.control.take() {
+            if let Some(mut ctl) = self.domains.take_typed::<CtlRt>() {
                 let r = ctl.step(self, t0);
                 let fired = ctl.take_fired_transitions();
-                self.control = Some(ctl);
+                self.domains.put_typed(ctl);
                 if fired > 0 {
                     self.mr.events_localized += fired;
                     step_event = true;
@@ -1649,7 +1552,8 @@ impl Built {
         let thermal_dt = self.substeps.thermal_dt;
         let thermal_coarse = MultiRateSchedule::is_superstep(dt, thermal_dt);
         let thermal_sub = MultiRateSchedule::is_substep(dt, thermal_dt);
-        let thermal_will_run = self.thermal.is_some() && MultiRateSchedule::will_run(dt, thermal_dt, self.mr.thermal_acc);
+        let thermal_will_run =
+            self.domains.has(DomainId::Thermal) && MultiRateSchedule::will_run(dt, thermal_dt, self.mr.thermal_acc);
 
         let strong = self.cfd_strong();
         let mut async_cfd_pending: Option<(f64, f64)> = None;
@@ -1665,18 +1569,18 @@ impl Built {
         // wave pool under `thread_budget()`, and scattered deterministically after join.
         // -----------------------------------------------------------------------------------------
         let budget = crate::run::thread_budget();
-        let has_circuit = self.circuit.is_some();
-        let has_mag = self.mag.is_some();
-        let has_gas = self.gas.is_some() || self.valvetrain.is_some();
-        let has_cfd_a = !strong && self.cfd.is_some();
-        let has_sph = self.sph.is_some();
-        let has_mpm = self.mpm.is_some();
-        let has_refrig = self.refrig.is_some();
-        let has_hyd = self.hyd.is_some();
-        let hyd_uses_circuit = self.hyd.as_ref().is_some_and(|h| h.has_circuit_coupling());
+        let has_circuit = self.domains.has(DomainId::Circuit);
+        let has_mag = self.domains.has(DomainId::Mag);
+        let has_gas = self.domains.has(DomainId::Gas) || self.domains.has(DomainId::Valvetrain);
+        let has_cfd_a = !strong && self.domains.has(DomainId::Cfd);
+        let has_sph = self.domains.has(DomainId::Sph);
+        let has_mpm = self.domains.has(DomainId::Mpm);
+        let has_refrig = self.domains.has(DomainId::Refrig);
+        let has_hyd = self.domains.has(DomainId::Hyd);
+        let hyd_uses_circuit = self.hyd().is_some_and(|h| h.has_circuit_coupling());
 
-        let mech_will_run = !self.mech_superstep_active(dt)
-            || MultiRateSchedule::will_run(dt, self.substeps.mech_dt, self.mr.mech_acc);
+        let mech_will_run =
+            !self.mech_superstep_active(dt) || MultiRateSchedule::will_run(dt, self.substeps.mech_dt, self.mr.mech_acc);
         let (dt_tol_cfg, _v_imp_cfg, tol_e) = self.substeps.accuracy_tols();
 
         // Strictly RT-gated Jacobi staggered `Circuit || Chrono` in Wave B:
@@ -1708,7 +1612,7 @@ impl Built {
         } else {
             MultiRateSchedule::Skip
         };
-        let sph_sched = if let Some(sph_rt) = self.sph.as_mut() {
+        let sph_sched = if let Some(sph_rt) = self.domains.get_mut_typed::<SphRt>() {
             MultiRateSchedule::plan(t0, dt, self.substeps.sph_dt, &mut sph_rt.mr_acc)
         } else {
             MultiRateSchedule::Skip
@@ -1724,11 +1628,12 @@ impl Built {
         };
 
         let gas_can_extract = gas_single_dt.is_some()
-            && self.valvetrain.is_none()
-            && self.thermal.is_none()
-            && self.gas.as_ref().is_some_and(|g| {
-                g.fv.is_empty() && g.nozzles.is_empty() && (!has_hyd || !g.net.has_hyd_coupling())
-            });
+            && !self.domains.has(DomainId::Valvetrain)
+            && !self.domains.has(DomainId::Thermal)
+            && !self.cfd().is_some_and(|c| c.has_gas_inlets())
+            && self
+                .gas()
+                .is_some_and(|g| g.fv.is_empty() && g.nozzles.is_empty() && (!has_hyd || !g.net.has_hyd_coupling()));
         let circ_wave_a = has_circuit && !can_jacobi_circuit;
         let circ_can_extract = circ_wave_a && !has_mag && !hyd_uses_circuit;
         let sph_can_extract = sph_single.is_some();
@@ -1764,18 +1669,14 @@ impl Built {
                 overlap_circuit = true;
             }
         }
-        let wave_a_pool = if overlap_sph || overlap_gas || overlap_circuit {
-            wave_rayon_pool(budget)
-        } else {
-            None
-        };
+        let wave_a_pool = if overlap_sph || overlap_gas || overlap_circuit { wave_rayon_pool(budget) } else { None };
 
-        let mut circ_taken: Option<CircuitRt> = None;
+        let mut circ_taken: Option<Box<CircuitRt>> = None;
         let mut circ_w_bar: Vec<f64> = Vec::new();
         let mut circ_w_start: Vec<f64> = Vec::new();
         if wave_a_pool.is_some()
             && overlap_circuit
-            && let Some(mut rt) = self.circuit.take()
+            && let Some(mut rt) = self.domains.take_typed::<CircuitRt>()
         {
             let (wb, ws) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
             circ_w_bar = wb;
@@ -1783,28 +1684,28 @@ impl Built {
             circ_taken = Some(rt);
         }
 
-        let mut gas_taken: Option<crate::gas::link::GasRt> = None;
+        let mut gas_taken: Option<Box<GasRt>> = None;
         let mut gas_dt_taken: f64 = dt;
         if wave_a_pool.is_some()
             && overlap_gas
             && let Some(dt_g) = gas_single_dt
-            && let Some(mut g) = self.gas.take()
+            && let Some(mut g) = self.domains.take_typed::<GasRt>()
         {
             g.net.gather_sim_kinematics(&mut self.sim);
             gas_dt_taken = dt_g;
             gas_taken = Some(g);
         }
 
-        let mut sph_taken: Option<crate::sph::link::SphRt> = None;
+        let mut sph_taken: Option<Box<SphRt>> = None;
         let mut sph_field = false;
         let mut sph_t_taken = t0;
         let mut sph_dt_taken = dt;
         if wave_a_pool.is_some()
             && overlap_sph
             && let Some((t_s, dt_s)) = sph_single
-            && let Some(mut sph_rt) = self.sph.take()
+            && let Some(mut sph_rt) = self.domains.take_typed::<SphRt>()
         {
-            sph_field = sph_rt.prepare_step(&mut self.sim, self.thermal.as_ref(), t_s, dt_s);
+            sph_field = sph_rt.prepare_step(&mut self.sim, self.domains.get_typed::<ThermalRt>(), t_s, dt_s);
             sph_t_taken = t_s;
             sph_dt_taken = dt_s;
             sph_taken = Some(sph_rt);
@@ -1829,11 +1730,9 @@ impl Built {
 
             // Partition thread budget cleanly across active multi-threaded Wave-A domains (SPH, Gas, Mag)
             // while reserving 1 thread for each single-threaded peer so cores are never oversubscribed.
-            let n_fixed_1t = (circ_taken.is_some() as usize)
-                + ((has_main_rem && !has_mag) as usize);
-            let n_mt = (sph_taken.is_some() as usize)
-                + (gas_taken.is_some() as usize)
-                + ((has_main_rem && has_mag) as usize);
+            let n_fixed_1t = (circ_taken.is_some() as usize) + ((has_main_rem && !has_mag) as usize);
+            let n_mt =
+                (sph_taken.is_some() as usize) + (gas_taken.is_some() as usize) + ((has_main_rem && has_mag) as usize);
             let pool_for_mt = budget.saturating_sub(n_fixed_1t).max(1);
             let per_mt = if n_mt > 0 { (pool_for_mt / n_mt).max(1) } else { 1 };
             let sph_budget = if sph_taken.is_some() { per_mt } else { 1 };
@@ -1960,19 +1859,25 @@ impl Built {
                     &mut step_event,
                 );
             }
-            self.circuit = Some(circ_rt);
+            self.domains.put_typed(circ_rt);
         }
         if let Some(gas_rt) = gas_taken {
             if circ_res.is_ok() && gas_res.is_ok() {
                 gas_rt.net.scatter_sim_loads(&mut self.sim, gas_dt_taken);
             }
-            self.gas = Some(gas_rt);
+            self.domains.put_typed(gas_rt);
         }
         if let Some(mut sph_rt) = sph_taken {
             if circ_res.is_ok() && gas_res.is_ok() && main_res.is_ok() && sph_panic.is_none() {
-                sph_rt.finish_step(&mut self.sim, self.thermal.as_mut(), sph_t_taken, sph_dt_taken, sph_field);
+                sph_rt.finish_step(
+                    &mut self.sim,
+                    self.domains.get_mut_typed::<ThermalRt>(),
+                    sph_t_taken,
+                    sph_dt_taken,
+                    sph_field,
+                );
             }
-            self.sph = Some(sph_rt);
+            self.domains.put_typed(sph_rt);
         }
         circ_res?;
         gas_res?;
@@ -1981,27 +1886,34 @@ impl Built {
             return Err(e);
         }
 
-        if let Some(rom) = self.rom.as_mut() {
-            rom.before(&mut self.sim, self.thermal.as_mut(), dt)?;
-        }
+        self.domains.rom_before(&mut self.sim, dt)?;
         let mut thermal_dt_run: Option<f64> = None;
-        if self.thermal.is_some() {
+        if self.domains.has(DomainId::Thermal) {
             if thermal_coarse {
-                if let MultiRateSchedule::Run {
-                    t_start,
-                    dt_sub: dt_th,
-                    ..
-                } = MultiRateSchedule::plan(t0, dt, thermal_dt, &mut self.mr.thermal_acc)
+                if let MultiRateSchedule::Run { t_start, dt_sub: dt_th, .. } =
+                    MultiRateSchedule::plan(t0, dt, thermal_dt, &mut self.mr.thermal_acc)
                 {
                     thermal_dt_run = Some(dt_th);
-                    if let Some(th) = self.thermal.as_mut() {
-                        th.prepare_wave_b(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t_start, dt_th);
+                    if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
+                        th.prepare_wave_b(
+                            &mut self.sim,
+                            self.domains.get_mut_typed::<CircuitRt>().map(|r| &mut r.circuit),
+                            t_start,
+                            dt_th,
+                        );
+                        self.domains.put_typed(th);
                     }
                 }
             } else {
                 thermal_dt_run = Some(dt);
-                if let Some(th) = self.thermal.as_mut() {
-                    th.prepare_wave_b(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
+                if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
+                    th.prepare_wave_b(
+                        &mut self.sim,
+                        self.domains.get_mut_typed::<CircuitRt>().map(|r| &mut r.circuit),
+                        t0,
+                        dt,
+                    );
+                    self.domains.put_typed(th);
                 }
             }
         }
@@ -2023,18 +1935,14 @@ impl Built {
             && !self.sim.is_pure_clock()
             && mech_will_run
             && budget >= 2
-            && self.thermal.as_ref().is_some_and(|th| {
+            && self.thermal().is_some_and(|th| {
                 !th.pure
                     && (th.surfs.is_empty()
                         || (self.substeps.rt_jacobi_circuit && self.mr.power_bond_last_eps <= tol_e))
             });
         let run_wb_circuit = can_jacobi_circuit;
         let run_wb_thermal = thermal_wave_b_eligible && (!run_wb_circuit || budget >= 3);
-        let wave_b_pool = if run_wb_circuit || run_wb_thermal {
-            wave_rayon_pool(budget)
-        } else {
-            None
-        };
+        let wave_b_pool = if run_wb_circuit || run_wb_thermal { wave_rayon_pool(budget) } else { None };
 
         let mut thermal_done_in_wave_b = false;
 
@@ -2046,25 +1954,23 @@ impl Built {
                 }
             }
 
-            let mut wb_circ_taken: Option<CircuitRt> = None;
+            let mut wb_circ_taken: Option<Box<CircuitRt>> = None;
             let mut wb_circ_w_bar: Vec<f64> = Vec::new();
             let mut wb_circ_w_start: Vec<f64> = Vec::new();
-            if run_wb_circuit
-                && let Some(mut rt) = self.circuit.take()
-            {
+            if run_wb_circuit && let Some(mut rt) = self.domains.take_typed::<CircuitRt>() {
                 let (wb, ws) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
                 wb_circ_w_bar = wb;
                 wb_circ_w_start = ws;
                 wb_circ_taken = Some(rt);
             }
 
-            let mut wb_th_taken: Option<crate::thermal_net::Runtime> = None;
+            let mut wb_th_taken: Option<Box<ThermalRt>> = None;
             let mut wb_dt_th = 0.0;
             let use_adapt_th = self.substeps.use_adaptive_thermal();
             let mut wb_h_cur_init = self.mr.thermal_dt_cur;
             if run_wb_thermal
                 && let Some(dt_th) = thermal_dt_run
-                && let Some(th) = self.thermal.take()
+                && let Some(th) = self.domains.take_typed::<ThermalRt>()
             {
                 wb_dt_th = dt_th;
                 if use_adapt_th && wb_h_cur_init <= 0.0 && thermal_dt > 0.0 && thermal_dt < dt_th {
@@ -2074,12 +1980,7 @@ impl Built {
             }
 
             let mut wb_circ_res: Result<(), String> = Ok(());
-            let mut wb_th_out = WaveBThermalOut::Ok {
-                steps: 0,
-                min_h: 0.0,
-                max_h: 0.0,
-                h_cur: wb_h_cur_init,
-            };
+            let mut wb_th_out = WaveBThermalOut::Ok { steps: 0, min_h: 0.0, max_h: 0.0, h_cur: wb_h_cur_init };
 
             let wb_circ_ref = wb_circ_taken.as_mut();
             let wb_circ_res_slot = &mut wb_circ_res;
@@ -2099,47 +2000,40 @@ impl Built {
                 }
                 if let Some(th_ref) = wb_th_ref {
                     s.spawn(move |_| {
-                        *wb_th_out_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> WaveBThermalOut {
-                            if use_adapt_th {
-                                let mut h_cur = wb_h_cur_init;
-                                match th_ref.solve_isolated(
-                                    t0 + dt,
-                                    wb_dt_th,
-                                    Some((dt_tol_cfg, &mut h_cur)),
-                                    eff_need_outputs,
-                                ) {
-                                    Ok((steps, min_h, max_h)) => WaveBThermalOut::Ok { steps, min_h, max_h, h_cur },
-                                    Err(e) => WaveBThermalOut::Err(e),
-                                }
-                            } else if thermal_sub {
-                                let n = MultiRateSchedule::sub_count(dt, thermal_dt);
-                                let dt_sub = wb_dt_th / n as f64;
-                                for k in 0..n {
-                                    let t_sub = t0 + (k + 1) as f64 * dt_sub;
-                                    let need_out = eff_need_outputs && k + 1 == n;
-                                    if let Err(e) = th_ref.solve_isolated(t_sub, dt_sub, None, need_out) {
-                                        return WaveBThermalOut::Err(e);
+                        *wb_th_out_slot =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> WaveBThermalOut {
+                                if use_adapt_th {
+                                    let mut h_cur = wb_h_cur_init;
+                                    match th_ref.solve_isolated(
+                                        t0 + dt,
+                                        wb_dt_th,
+                                        Some((dt_tol_cfg, &mut h_cur)),
+                                        eff_need_outputs,
+                                    ) {
+                                        Ok((steps, min_h, max_h)) => WaveBThermalOut::Ok { steps, min_h, max_h, h_cur },
+                                        Err(e) => WaveBThermalOut::Err(e),
+                                    }
+                                } else if thermal_sub {
+                                    let n = MultiRateSchedule::sub_count(dt, thermal_dt);
+                                    let dt_sub = wb_dt_th / n as f64;
+                                    for k in 0..n {
+                                        let t_sub = t0 + (k + 1) as f64 * dt_sub;
+                                        let need_out = eff_need_outputs && k + 1 == n;
+                                        if let Err(e) = th_ref.solve_isolated(t_sub, dt_sub, None, need_out) {
+                                            return WaveBThermalOut::Err(e);
+                                        }
+                                    }
+                                    WaveBThermalOut::Ok { steps: n as u64, min_h: dt_sub, max_h: dt_sub, h_cur: dt_sub }
+                                } else {
+                                    match th_ref.solve_isolated(t0 + dt, wb_dt_th, None, eff_need_outputs) {
+                                        Ok((steps, min_h, max_h)) => {
+                                            WaveBThermalOut::Ok { steps, min_h, max_h, h_cur: wb_dt_th }
+                                        }
+                                        Err(e) => WaveBThermalOut::Err(e),
                                     }
                                 }
-                                WaveBThermalOut::Ok {
-                                    steps: n as u64,
-                                    min_h: dt_sub,
-                                    max_h: dt_sub,
-                                    h_cur: dt_sub,
-                                }
-                            } else {
-                                match th_ref.solve_isolated(t0 + dt, wb_dt_th, None, eff_need_outputs) {
-                                    Ok((steps, min_h, max_h)) => WaveBThermalOut::Ok {
-                                        steps,
-                                        min_h,
-                                        max_h,
-                                        h_cur: wb_dt_th,
-                                    },
-                                    Err(e) => WaveBThermalOut::Err(e),
-                                }
-                            }
-                        }))
-                        .unwrap_or_else(|_| WaveBThermalOut::Err("thermal Wave B thread panicked".into()));
+                            }))
+                            .unwrap_or_else(|_| WaveBThermalOut::Err("thermal Wave B thread panicked".into()));
                     });
                 }
                 self.chrono_step_with(dt, on_substep)
@@ -2161,56 +2055,36 @@ impl Built {
                         &mut step_event,
                     );
                 }
-                self.circuit = Some(circ_rt);
+                self.domains.put_typed(circ_rt);
             }
             if let Some(th) = wb_th_taken {
-                self.thermal = Some(th);
+                self.domains.put_typed(th);
             }
             chrono_res?;
             wb_circ_res?;
             if let Some((t_cfd1, dt_cfd)) = async_cfd_pending {
-                if let Some(cfd) = self.cfd.as_mut() {
-                    cfd.finish_async_step_with_thermal(&mut self.sim, self.thermal.as_mut(), t_cfd1, dt_cfd)?;
-                }
-                self.mr.async_cfd_steps += 1;
+                self.finish_async_cfd(t_cfd1, dt_cfd)?;
             }
             if run_wb_thermal {
                 match wb_th_out {
                     WaveBThermalOut::Ok { steps, min_h, max_h, h_cur } => {
-                        if let Some(th) = self.thermal.as_mut() {
+                        if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
                             th.scatter_wave_b(
                                 &mut self.sim,
-                                self.circuit.as_mut().map(|r| &mut r.circuit),
+                                self.domains.get_mut_typed::<CircuitRt>().map(|r| &mut r.circuit),
                                 wb_dt_th,
                                 eff_need_outputs,
                             );
+                            self.domains.put_typed(th);
                         }
                         self.mr.thermal_steps_taken += steps;
                         self.mr.thermal_dt_cur = h_cur;
                         if min_h > 0.0 {
-                            self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 {
-                                min_h
-                            } else {
-                                self.mr.thermal_dt_min.min(min_h)
-                            };
+                            self.mr.thermal_dt_min =
+                                if self.mr.thermal_dt_min <= 0.0 { min_h } else { self.mr.thermal_dt_min.min(min_h) };
                         }
                         self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(max_h);
-                        if let (Some(th), Some(mag)) = (self.thermal.as_ref(), self.mag.as_mut()) {
-                            mag.pull_temp_from_thermal(th);
-                        }
-                        if let Some(rt) = self.circuit.as_mut() {
-                            let ops_now = thermostat_ops_total(&rt.circuit);
-                            if ops_now > rt.last_thermostat_ops {
-                                self.mr.events_localized += ops_now - rt.last_thermostat_ops;
-                                rt.last_thermostat_ops = ops_now;
-                                step_event = true;
-                            }
-                            if eff_need_outputs {
-                                rt.circuit.collect();
-                            } else {
-                                rt.circuit.mark_outputs_dirty();
-                            }
-                        }
+                        self.post_thermal_sync(eff_need_outputs, &mut step_event);
                         thermal_done_in_wave_b = true;
                     }
                     WaveBThermalOut::Err(e) => return Err(e),
@@ -2223,129 +2097,109 @@ impl Built {
                 self.chrono_step_with(dt, on_substep)?;
             }
             if let Some((t_cfd1, dt_cfd)) = async_cfd_pending {
-                if let Some(cfd) = self.cfd.as_mut() {
-                    cfd.finish_async_step_with_thermal(&mut self.sim, self.thermal.as_mut(), t_cfd1, dt_cfd)?;
-                }
-                self.mr.async_cfd_steps += 1;
+                self.finish_async_cfd(t_cfd1, dt_cfd)?;
             }
         }
 
         if !thermal_done_in_wave_b
             && let Some(dt_th) = thermal_dt_run
-            && let Some(th) = self.thermal.as_mut()
+            && let Some(mut th) = self.domains.take_typed::<ThermalRt>()
         {
-            if self.substeps.use_adaptive_thermal() {
-                if self.mr.thermal_dt_cur <= 0.0 && thermal_dt > 0.0 && thermal_dt < dt_th {
-                    self.mr.thermal_dt_cur = thermal_dt;
-                }
-                let (n_sub, min_h, max_h) = th.after_adaptive_ex(
-                    &mut self.sim,
-                    self.circuit.as_mut().map(|r| &mut r.circuit),
-                    t0 + dt,
-                    dt_th,
-                    dt_tol_cfg,
-                    &mut self.mr.thermal_dt_cur,
-                    eff_need_outputs,
-                )?;
-                self.mr.thermal_steps_taken += n_sub;
-                if min_h > 0.0 {
-                    self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 {
-                        min_h
-                    } else {
-                        self.mr.thermal_dt_min.min(min_h)
-                    };
-                }
-                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(max_h);
-            } else if thermal_sub {
-                let n = MultiRateSchedule::sub_count(dt, thermal_dt);
-                let dt_sub = dt_th / n as f64;
-                for k in 0..n {
-                    let t_sub = t0 + (k + 1) as f64 * dt_sub;
-                    let need_out = eff_need_outputs && k + 1 == n;
-                    th.after_ex(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t_sub, dt_sub, need_out)?;
-                }
-                self.mr.thermal_steps_taken += n as u64;
-                self.mr.thermal_dt_cur = dt_sub;
-                self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 {
-                    dt_sub
+            let th_res = (|| -> Result<(), String> {
+                if self.substeps.use_adaptive_thermal() {
+                    if self.mr.thermal_dt_cur <= 0.0 && thermal_dt > 0.0 && thermal_dt < dt_th {
+                        self.mr.thermal_dt_cur = thermal_dt;
+                    }
+                    let (n_sub, min_h, max_h) = th.after_adaptive_ex(
+                        &mut self.sim,
+                        self.domains.get_mut_typed::<CircuitRt>().map(|r| &mut r.circuit),
+                        t0 + dt,
+                        dt_th,
+                        dt_tol_cfg,
+                        &mut self.mr.thermal_dt_cur,
+                        eff_need_outputs,
+                    )?;
+                    self.mr.thermal_steps_taken += n_sub;
+                    if min_h > 0.0 {
+                        self.mr.thermal_dt_min =
+                            if self.mr.thermal_dt_min <= 0.0 { min_h } else { self.mr.thermal_dt_min.min(min_h) };
+                    }
+                    self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(max_h);
+                } else if thermal_sub {
+                    let n = MultiRateSchedule::sub_count(dt, thermal_dt);
+                    let dt_sub = dt_th / n as f64;
+                    for k in 0..n {
+                        let t_sub = t0 + (k + 1) as f64 * dt_sub;
+                        let need_out = eff_need_outputs && k + 1 == n;
+                        th.after_ex(
+                            &mut self.sim,
+                            self.domains.get_mut_typed::<CircuitRt>().map(|r| &mut r.circuit),
+                            t_sub,
+                            dt_sub,
+                            need_out,
+                        )?;
+                    }
+                    self.mr.thermal_steps_taken += n as u64;
+                    self.mr.thermal_dt_cur = dt_sub;
+                    self.mr.thermal_dt_min =
+                        if self.mr.thermal_dt_min <= 0.0 { dt_sub } else { self.mr.thermal_dt_min.min(dt_sub) };
+                    self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_sub);
                 } else {
-                    self.mr.thermal_dt_min.min(dt_sub)
-                };
-                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_sub);
-            } else {
-                th.after_ex(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt_th, eff_need_outputs)?;
-                self.mr.thermal_steps_taken += 1;
-                self.mr.thermal_dt_cur = dt_th;
-                self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 {
-                    dt_th
-                } else {
-                    self.mr.thermal_dt_min.min(dt_th)
-                };
-                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_th);
-            }
-            if let Some(mag) = self.mag.as_mut() {
-                mag.pull_temp_from_thermal(th);
-            }
+                    th.after_ex(
+                        &mut self.sim,
+                        self.domains.get_mut_typed::<CircuitRt>().map(|r| &mut r.circuit),
+                        t0 + dt,
+                        dt_th,
+                        eff_need_outputs,
+                    )?;
+                    self.mr.thermal_steps_taken += 1;
+                    self.mr.thermal_dt_cur = dt_th;
+                    self.mr.thermal_dt_min =
+                        if self.mr.thermal_dt_min <= 0.0 { dt_th } else { self.mr.thermal_dt_min.min(dt_th) };
+                    self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_th);
+                }
+                Ok(())
+            })();
+            self.domains.put_typed(th);
+            th_res?;
             // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
             // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
-            if let Some(rt) = self.circuit.as_mut() {
-                let ops_now = thermostat_ops_total(&rt.circuit);
-                if ops_now > rt.last_thermostat_ops {
-                    self.mr.events_localized += ops_now - rt.last_thermostat_ops;
-                    rt.last_thermostat_ops = ops_now;
-                    step_event = true;
-                }
-                if eff_need_outputs {
-                    rt.circuit.collect();
-                } else {
-                    rt.circuit.mark_outputs_dirty();
-                }
-            }
+            self.post_thermal_sync(eff_need_outputs, &mut step_event);
         }
 
         // Track el_thermostat temperature margin T - T_hi / T - T_lo when adaptive thermal or AutoAdaptive is active.
         if (self.substeps.use_adaptive_thermal() || self.substeps.mode == crate::model::SteppingMode::AutoAdaptive)
-            && self.circuit.is_some()
+            && self.domains.has(DomainId::Circuit)
         {
             let margin_now = self.thermostat_guard_margin();
-            if let Some(rt) = self.circuit.as_mut() {
+            if let Some(rt) = self.circuit_mut() {
                 rt.prev_thermostat_margin = rt.last_thermostat_margin;
                 rt.last_thermostat_margin = margin_now;
                 rt.last_thermostat_dt = dt;
             }
         }
-        if let Some(rom) = self.rom.as_mut() {
-            rom.after(&mut self.sim, self.thermal.as_ref(), dt)?;
-        }
+        self.domains.rom_after(&mut self.sim, dt)?;
         // Sadjina (2017) power-bond energy residual monitor across CFD, thermal, and motor ports.
         if track_power_bond {
             let mut de_bond = 0.0_f64;
             let mut e_transfer = 0.0_f64;
-            if let Some(cfd) = self.cfd.as_ref() {
-                let (es_c, de_c) = cfd.power_bond_work(dt);
-                if de_c.is_finite() && es_c.is_finite() {
-                    de_bond += de_c.abs();
-                    e_transfer += es_c.abs();
+            for &dom_id in DEFAULT_COSIM_SCHEDULE.power_bond_order {
+                if dom_id == DomainId::Circuit {
+                    for (l, w0, wb, t_avg) in std::mem::take(&mut motor_bonds) {
+                        let w1 = self.link_state(&l)[1];
+                        let w_mid = 0.5 * (w0 + w1);
+                        de_bond += (t_avg * (w_mid - wb) * dt).abs();
+                        e_transfer += (t_avg * w_mid * dt).abs();
+                    }
+                } else if let Some((de_d, es_d)) = self.domains.get(dom_id).and_then(|d| d.power_bond_terms(dt))
+                    && de_d.is_finite()
+                    && es_d.is_finite()
+                {
+                    de_bond += de_d.abs();
+                    e_transfer += es_d.abs();
                 }
             }
-            if let Some(th) = self.thermal.as_ref() {
-                let (de_t, es_t) = th.coupling_power_bond();
-                if de_t.is_finite() && es_t.is_finite() {
-                    de_bond += de_t.abs();
-                    e_transfer += es_t.abs();
-                }
-            }
-            for (l, w0, wb, t_avg) in motor_bonds {
-                let w1 = self.link_state(&l)[1];
-                let w_mid = 0.5 * (w0 + w1);
-                de_bond += (t_avg * (w_mid - wb) * dt).abs();
-                e_transfer += (t_avg * w_mid * dt).abs();
-            }
-            let eps_e = if de_bond > 1e-12 || e_transfer > 1e-12 {
-                de_bond / e_transfer.max(1e-6)
-            } else {
-                0.0
-            };
+            let eps_e = if de_bond > 1e-12 || e_transfer > 1e-12 { de_bond / e_transfer.max(1e-6) } else { 0.0 };
             if eps_e.is_finite() {
                 self.mr.power_bond_last_eps = eps_e;
                 self.mr.power_bond_max_eps = self.mr.power_bond_max_eps.max(eps_e);
@@ -2431,45 +2285,31 @@ impl Built {
         };
 
         // Fixed-cadence path: bit-identical for SteppingMode::Fixed and mandatory for TDPF hydrodynamics.
-        if !self.substeps.use_adaptive_mech() || self.hydro.is_some() {
+        let has_step_owner = self.domains.has_sim_step_owner();
+        if !self.substeps.use_adaptive_mech() || has_step_owner {
             let mut mech_dt = self.substeps.mech_dt;
             // When explicitly-coupled tendons / mimic joints / hydroelastic contacts require a
             // smaller stability step (e.g. low inertia or high stiffness) and TDPF does not lock
             // the step size, substep automatically up to 64 substeps per macro step.
-            if self.hydro.is_none() {
-                let mut explicit_dt = self.tendon.as_ref().and_then(|td| td.max_stable_dt());
-                if let Some(he_dt) = self.hydroelastic.as_ref().and_then(|he| he.max_stable_dt()) {
-                    explicit_dt = Some(explicit_dt.map_or(he_dt, |d| d.min(he_dt)));
-                }
-                if let Some(ex_dt) = explicit_dt {
-                    let ex_dt_capped = ex_dt.max(dt / 64.0);
-                    mech_dt = if mech_dt > 0.0 { mech_dt.min(ex_dt_capped) } else { ex_dt_capped };
-                }
+            if !has_step_owner
+                && let Some(ex_dt) = self.domains.min_stable_mech_dt(DEFAULT_COSIM_SCHEDULE.chrono_substep_pre_order)
+            {
+                let ex_dt_capped = ex_dt.max(dt / 64.0);
+                mech_dt = if mech_dt > 0.0 { mech_dt.min(ex_dt_capped) } else { ex_dt_capped };
             }
             // Step VBD once per macro step (VBD runs its own internal substeps and holds its
             // reaction wrenches on Chrono bodies via ChFunctionConst across mechanics substeps).
-            if let Some(vb) = self.vbd.as_mut() {
-                vb.pre_step(&mut self.sim, dt)?;
-            }
+            self.domains.run_mech_macro_pre(DEFAULT_COSIM_SCHEDULE.chrono_macro_pre_order, &mut self.sim, dt)?;
             if MultiRateSchedule::is_substep(dt, mech_dt) {
                 let n = MultiRateSchedule::sub_count(dt, mech_dt);
                 let dt_sub = dt / n as f64;
                 for k in 0..n {
-                    if k > 0
-                        && let Some(cfd) = self.cfd.as_mut()
-                    {
-                        cfd.refresh_cloud_drag(&mut self.sim, dt_sub);
-                    }
-                    if let Some(td) = self.tendon.as_mut() {
-                        td.pre_step(&mut self.sim, dt_sub)?;
-                    }
-                    if let Some(he) = self.hydroelastic.as_mut() {
-                        he.pre_step(&mut self.sim, dt_sub)?;
-                    }
-                    match self.hydro.as_mut() {
-                        Some(h) => h.step(&mut self.sim, dt_sub)?,
-                        None => self.sim.step(dt_sub)?,
-                    }
+                    self.domains.run_mech_substep_and_step(
+                        DEFAULT_COSIM_SCHEDULE.chrono_substep_pre_order,
+                        &mut self.sim,
+                        k,
+                        dt_sub,
+                    )?;
                     self.mr.mech_steps_taken += 1;
                     self.mr.mech_dt_min = self.mr.mech_dt_min.min(dt_sub);
                     self.mr.mech_dt_max = self.mr.mech_dt_max.max(dt_sub);
@@ -2479,32 +2319,17 @@ impl Built {
                     }
                 }
             } else {
-                if let Some(td) = self.tendon.as_mut() {
-                    td.pre_step(&mut self.sim, dt)?;
-                }
-                if let Some(he) = self.hydroelastic.as_mut() {
-                    he.pre_step(&mut self.sim, dt)?;
-                }
-                match self.hydro.as_mut() {
-                    Some(h) => h.step(&mut self.sim, dt)?,
-                    None => self.sim.step(dt)?,
-                }
+                self.domains.run_mech_substep_and_step(
+                    DEFAULT_COSIM_SCHEDULE.chrono_substep_pre_order,
+                    &mut self.sim,
+                    0,
+                    dt,
+                )?;
                 self.mr.mech_steps_taken += 1;
                 self.mr.mech_dt_min = self.mr.mech_dt_min.min(dt);
                 self.mr.mech_dt_max = self.mr.mech_dt_max.max(dt);
             }
-            if let Some(s) = self.sensors.as_mut() {
-                s.update(&mut self.sim)?;
-            }
-            if let Some(td) = self.tendon.as_mut() {
-                td.post_step(&mut self.sim)?;
-            }
-            if let Some(he) = self.hydroelastic.as_mut() {
-                he.post_step(&mut self.sim)?;
-            }
-            if let Some(vb) = self.vbd.as_mut() {
-                vb.post_step(&mut self.sim)?;
-            }
+            self.domains.run_mech_macro_post(DEFAULT_COSIM_SCHEDULE.chrono_macro_post_order, &mut self.sim)?;
             return Ok(());
         }
 
@@ -2512,13 +2337,7 @@ impl Built {
         if !(dt > 0.0 && dt.is_finite()) {
             return Ok(());
         }
-        let mut dt_coarse = dt;
-        if let Some(td_dt) = self.tendon.as_ref().and_then(|td| td.max_stable_dt()) {
-            dt_coarse = dt_coarse.min(td_dt.max(dt / 64.0));
-        }
-        if let Some(he_dt) = self.hydroelastic.as_ref().and_then(|he| he.max_stable_dt()) {
-            dt_coarse = dt_coarse.min(he_dt.max(dt / 64.0));
-        }
+        let dt_coarse = self.domains.clamp_adaptive_mech_dt(DEFAULT_COSIM_SCHEDULE.chrono_substep_pre_order, dt, dt);
         let dt_floor = 5e-4_f64.min(dt_coarse);
         let dt_fine = if self.substeps.mech_dt > 0.0 {
             self.substeps.mech_dt.clamp(1e-12_f64.min(dt_coarse), dt_coarse)
@@ -2538,26 +2357,17 @@ impl Built {
 
         let can_hib = self.sim.can_hibernate_mech();
         let live_input_active = if can_hib
-            && (!self.live_controls.is_empty()
-                || !self.live_vehicles.is_empty()
-                || self.mr.live_input_dirty_steps > 0)
+            && (!self.live_controls.is_empty() || !self.live_vehicles.is_empty() || self.mr.live_input_dirty_steps > 0)
         {
             let t_now = self.sim.time();
             self.poll_live_input_activity(t_now)
         } else {
             false
         };
-        let has_active_external_load = self.cfd.is_some()
-            || self.mpm.is_some()
-            || self.tendon.is_some()
-            || self.hydroelastic.is_some()
-            || self.vbd.is_some()
-            || live_input_active;
+        let has_active_external_load = self.domains.has_external_mech_load() || live_input_active;
 
         // Step VBD once per macro step before adaptive mechanics substepping.
-        if let Some(vb) = self.vbd.as_mut() {
-            vb.pre_step(&mut self.sim, dt)?;
-        }
+        self.domains.run_mech_macro_pre(DEFAULT_COSIM_SCHEDULE.chrono_macro_pre_order, &mut self.sim, dt)?;
 
         let mut dt_rem = dt;
         let mut sub_iter: usize = 0;
@@ -2618,18 +2428,12 @@ impl Built {
                 h = dt_rem;
             }
 
-            if sub_iter > 1
-                && let Some(cfd) = self.cfd.as_mut()
-            {
-                cfd.refresh_cloud_drag(&mut self.sim, h);
-            }
-
-            if let Some(td) = self.tendon.as_mut() {
-                td.pre_step(&mut self.sim, h)?;
-            }
-            if let Some(he) = self.hydroelastic.as_mut() {
-                he.pre_step(&mut self.sim, h)?;
-            }
+            self.domains.run_mech_substep_pre(
+                DEFAULT_COSIM_SCHEDULE.chrono_substep_pre_order,
+                &mut self.sim,
+                sub_iter - 1,
+                h,
+            )?;
             let term_before = self.sim.newton_terminated();
             self.sim.step(h)?;
             let term_after = self.sim.newton_terminated();
@@ -2654,18 +2458,7 @@ impl Built {
             }
         }
 
-        if let Some(s) = self.sensors.as_mut() {
-            s.update(&mut self.sim)?;
-        }
-        if let Some(td) = self.tendon.as_mut() {
-            td.post_step(&mut self.sim)?;
-        }
-        if let Some(he) = self.hydroelastic.as_mut() {
-            he.post_step(&mut self.sim)?;
-        }
-        if let Some(vb) = self.vbd.as_mut() {
-            vb.post_step(&mut self.sim)?;
-        }
+        self.domains.run_mech_macro_post(DEFAULT_COSIM_SCHEDULE.chrono_macro_post_order, &mut self.sim)?;
         Ok(())
     }
 
@@ -2673,29 +2466,25 @@ impl Built {
     /// heat of the operating point → steady temperatures → temperature-dependent resistances → operating point),
     /// then the static equilibrium of the Chrono system.
     pub fn do_static(&mut self, nonlinear: bool) -> Result<(), String> {
-        if let Some(rom) = self.rom.as_mut() {
-            rom.prepare_static(&mut self.sim, self.thermal.as_mut())?;
-        }
+        self.domains.rom_prepare_static(&mut self.sim)?;
         self.static_fields()?;
-        if let Some(rom) = self.rom.as_mut() {
-            rom.finish_static(&mut self.sim, self.thermal.as_ref());
-        }
-        if let Some(rt) = self.circuit.as_ref() {
+        self.domains.rom_finish_static(&mut self.sim);
+        if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
             push_electrodes(&mut self.sim, rt);
         }
-        if let Some(mut mag) = self.mag.take() {
-            let r = if let Some(rt) = self.circuit.as_ref() {
+        if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
+            let r = if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
                 mag.solve_static_with_circuit(&rt.circuit, &mut self.sim)
             } else {
                 mag.solve_static_with_sim(0.0, &mut self.sim)
             };
-            self.mag = Some(mag);
+            self.domains.put_typed(mag);
             r?;
         }
-        if self.circuit.as_ref().is_some_and(|rt| rt.pure) {
+        if self.circuit().is_some_and(|rt| rt.pure) {
             return Ok(());
         }
-        if let Some(rt) = self.circuit.as_ref() {
+        if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
             for l in &rt.links {
                 let te = match &rt.circuit.elems[l.elem].kind {
                     Kind::Dcm(m) => m.k * m.i,
@@ -2707,10 +2496,10 @@ impl Built {
                 self.sim.shaft_torque_set(l.item, te);
             }
         }
-        if self.thermal.as_ref().is_some_and(|t| t.pure)
-            || self.refrig.as_ref().is_some_and(|r| r.pure)
-            || self.hyd.as_ref().is_some_and(|h| h.pure)
-            || self.mag.as_ref().is_some_and(|m| m.pure)
+        if self.thermal().is_some_and(|t| t.pure)
+            || self.refrig().is_some_and(|r| r.pure)
+            || self.hyd().is_some_and(|h| h.pure)
+            || self.mag().is_some_and(|m| m.pure)
         {
             return Ok(());
         }
@@ -2734,7 +2523,7 @@ impl Built {
         const MAX_IT: usize = 100;
         const TOL_T: f64 = 1e-6;
         const TOL_V: f64 = 1e-8;
-        if let Some(rt) = self.circuit.as_mut() {
+        if let Some(rt) = self.circuit_mut() {
             // static equilibrium: the coupled rotors stand still (no back-EMF), the DC torque acts on the shafts
             for l in &rt.links {
                 if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
@@ -2745,10 +2534,10 @@ impl Built {
             }
         }
         crate::control::sample(self, 0.0)?;
-        let coupled = self.circuit.as_ref().is_some_and(|rt| {
-            self.thermal.is_some()
-                || self.refrig.is_some()
-                || self.hyd.is_some()
+        let coupled = self.circuit().is_some_and(|rt| {
+            self.domains.has(DomainId::Thermal)
+                || self.domains.has(DomainId::Refrig)
+                || self.domains.has(DomainId::Hyd)
                 || rt.circuit.elems.iter().any(|e| {
                     eng::heat_of(&e.kind).is_some()
                         || matches!(
@@ -2757,19 +2546,23 @@ impl Built {
                         )
                 })
         });
-        if self.circuit.is_none() || !coupled {
-            if let Some(rt) = self.circuit.as_mut() {
+        if !self.domains.has(DomainId::Circuit) || !coupled {
+            if let Some(rt) = self.circuit_mut() {
                 rt.circuit.dc_op()?;
             }
             // the liquid lines iterate with the thermal network themselves (hydraulics, then wall temperatures)
             let mut thermal_done = false;
-            if let Some(h) = self.hyd.as_mut() {
-                h.steady(&mut self.sim, self.thermal.as_mut())?;
+            if let Some(mut h) = self.domains.take_typed::<HydRt>() {
+                let r = h.steady(&mut self.sim, self.domains.get_mut_typed::<ThermalRt>());
+                self.domains.put_typed(h);
+                r?;
                 thermal_done = true;
             }
-            if let Some(r) = self.refrig.as_mut() {
-                r.steady(&mut self.sim, self.thermal.as_mut())?;
-            } else if let (false, Some(th)) = (thermal_done, self.thermal.as_mut()) {
+            if let Some(mut r) = self.domains.take_typed::<RefRt>() {
+                let res = r.steady(&mut self.sim, self.domains.get_mut_typed::<ThermalRt>());
+                self.domains.put_typed(r);
+                res?;
+            } else if let (false, Some(th)) = (thermal_done, self.thermal_mut()) {
                 th.steady()?;
             }
             return Ok(());
@@ -2784,89 +2577,87 @@ impl Built {
         let mut guard = crate::thermal_net::HystGuard::default();
         let mut was_held = false;
         let mut live_before: Vec<(usize, bool)> = vec![];
-        if let Some(rt) = self.circuit.as_mut() {
+        let Some(mut rt) = self.domains.take_typed::<CircuitRt>() else { return Ok(()) };
+        let loop_res = (|| -> Result<(), String> {
             for (i, e) in rt.circuit.elems.iter_mut().enumerate() {
                 if let Some(y) = eng::heat_mut(&mut e.kind).and_then(|h| h.hyst.as_mut()) {
                     live_before.push((i, y.live));
                     y.live = true;
                 }
             }
-        }
-        for _ in 0..MAX_IT {
-            let Some(rt) = self.circuit.as_mut() else { break };
-            let before: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
-            rt.circuit.dc_op()?;
-            let dv = if x_prev.len() == rt.circuit.x.len() {
-                let scale = 1.0 + rt.circuit.x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-                rt.circuit
-                    .x
-                    .iter()
-                    .zip(&x_prev)
-                    .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()))
-                    / scale
-            } else {
-                f64::INFINITY
-            };
-            x_prev = rt.circuit.x.clone();
-            static_self_heat(&mut rt.circuit);
-            if let Some(th) = self.thermal.as_mut() {
-                // heat of the operating point into the network, steady temperatures back into the elements; with
-                // refrigerant loops the loops are solved with the network in between
-                th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
-                if let Some(r) = self.refrig.as_mut() {
-                    r.steady(&mut self.sim, Some(&mut *th))?;
-                    th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+            for _ in 0..MAX_IT {
+                let before: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
+                rt.circuit.dc_op()?;
+                let dv = if x_prev.len() == rt.circuit.x.len() {
+                    let scale = 1.0 + rt.circuit.x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                    rt.circuit.x.iter().zip(&x_prev).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale
+                } else {
+                    f64::INFINITY
+                };
+                x_prev = rt.circuit.x.clone();
+                static_self_heat(&mut rt.circuit);
+                if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
+                    // heat of the operating point into the network, steady temperatures back into the elements; with
+                    // refrigerant loops the loops are solved with the network in between
+                    let tr = (|| -> Result<(), String> {
+                        th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+                        if let Some(r) = self.domains.get_mut_typed::<RefRt>() {
+                            r.steady(&mut self.sim, Some(&mut *th))?;
+                            th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+                        }
+                        if let Some(h) = self.domains.get_mut_typed::<HydRt>() {
+                            h.steady(&mut self.sim, Some(&mut *th))?;
+                            th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
+                        }
+                        Ok(())
+                    })();
+                    self.domains.put_typed(th);
+                    tr?;
+                } else if let Some(r) = self.domains.get_mut_typed::<RefRt>() {
+                    r.steady(&mut self.sim, None)?;
+                } else if let Some(h) = self.domains.get_mut_typed::<HydRt>() {
+                    h.steady(&mut self.sim, None)?;
                 }
-                if let Some(h) = self.hyd.as_mut() {
-                    h.steady(&mut self.sim, Some(&mut *th))?;
-                    th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
-                }
-            } else if let Some(r) = self.refrig.as_mut() {
-                r.steady(&mut self.sim, None)?;
-            } else if let Some(h) = self.hyd.as_mut() {
-                h.steady(&mut self.sim, None)?;
-            }
-            // steady junction temperatures for switches wired to a thermal network (r_jc > 0):
-            // t_case was just updated by steady_coupled, now update tj = t_case + p_cond * r_jc
-            // and refresh temperature-dependent device parameters before convergence check / next dc_op
-            let t_amb = rt.circuit.opts.t_amb;
-            for e in rt.circuit.elems.iter_mut() {
-                if let Kind::Sw(s) = &mut e.kind
-                    && s.ext_case
-                {
-                    s.update_static_tj(t_amb);
-                }
-            }
-            // change of the temperatures and under-relaxed update
-            let mut d_t = 0.0f64;
-            let after: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
-            for (e, (b, a)) in rt.circuit.elems.iter_mut().zip(before.iter().zip(&after)) {
-                if let (Some(b), Some(a)) = (b, a) {
-                    d_t = d_t.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
-                    if relax < 1.0 {
-                        set_temps(&mut e.kind, [b[0] + relax * (a[0] - b[0]), b[1] + relax * (a[1] - b[1])]);
+                // steady junction temperatures for switches wired to a thermal network (r_jc > 0):
+                // t_case was just updated by steady_coupled, now update tj = t_case + p_cond * r_jc
+                // and refresh temperature-dependent device parameters before convergence check / next dc_op
+                let t_amb = rt.circuit.opts.t_amb;
+                for e in rt.circuit.elems.iter_mut() {
+                    if let Kind::Sw(s) = &mut e.kind
+                        && s.ext_case
+                    {
+                        s.update_static_tj(t_amb);
                     }
                 }
+                // change of the temperatures and under-relaxed update
+                let mut d_t = 0.0f64;
+                let after: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
+                for (e, (b, a)) in rt.circuit.elems.iter_mut().zip(before.iter().zip(&after)) {
+                    if let (Some(b), Some(a)) = (b, a) {
+                        d_t = d_t.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
+                        if relax < 1.0 {
+                            set_temps(&mut e.kind, [b[0] + relax * (a[0] - b[0]), b[1] + relax * (a[1] - b[1])]);
+                        }
+                    }
+                }
+                worst = d_t;
+                // `observe` stays true once the contacts are held: only the iteration that froze them is skipped (its
+                // change included a switching), convergence is judged on the following ones
+                let held = guard.observe(&mut rt.circuit);
+                if held && !was_held {
+                    was_held = true;
+                    last_dt = f64::INFINITY;
+                    continue;
+                }
+                if d_t < TOL_T && dv < TOL_V {
+                    converged = true;
+                    break;
+                }
+                if d_t > last_dt {
+                    relax = (0.5 * relax).max(0.05);
+                }
+                last_dt = d_t;
             }
-            worst = d_t;
-            // `observe` stays true once the contacts are held: only the iteration that froze them is skipped (its
-            // change included a switching), convergence is judged on the following ones
-            let held = guard.observe(&mut rt.circuit);
-            if held && !was_held {
-                was_held = true;
-                last_dt = f64::INFINITY;
-                continue;
-            }
-            if d_t < TOL_T && dv < TOL_V {
-                converged = true;
-                break;
-            }
-            if d_t > last_dt {
-                relax = (0.5 * relax).max(0.05);
-            }
-            last_dt = d_t;
-        }
-        if let Some(rt) = self.circuit.as_mut() {
             if let Some(m) = guard.finish(&mut rt.circuit) {
                 self.log.push(m);
             }
@@ -2894,7 +2685,10 @@ impl Built {
             }
             // refresh output channels from the converged static state (temperatures, resistances, powers)
             rt.circuit.collect();
-        }
+            Ok(())
+        })();
+        self.domains.put_typed(rt);
+        loop_res?;
         if !converged {
             self.log.push(format!(
                 "static electro-thermal iteration: no convergence in {MAX_IT} iterations (last temperature change {worst:.3e} K, relaxation {relax:.2}): a thermal runaway (the heat grows faster with the temperature than the cooling) has no steady state; the operating point shown is the last iterate"
@@ -2915,12 +2709,7 @@ mod tests {
         let s_sub = MultiRateSchedule::plan(1.0, 0.01, 0.003, &mut acc);
         assert_eq!(acc, 0.0);
         match s_sub {
-            MultiRateSchedule::Run {
-                t_start,
-                dt_sub,
-                n,
-                is_coarse,
-            } => {
+            MultiRateSchedule::Run { t_start, dt_sub, n, is_coarse } => {
                 assert_eq!(n, 4);
                 assert!(!is_coarse);
                 assert!((t_start - 1.0).abs() < 1e-15);
@@ -2952,12 +2741,7 @@ mod tests {
         let s_sup = MultiRateSchedule::plan(0.02, 0.01, 0.03, &mut acc);
         assert_eq!(acc, 0.0, "accumulator must flush to 0 after firing");
         match s_sup {
-            MultiRateSchedule::Run {
-                t_start,
-                dt_sub,
-                n,
-                is_coarse,
-            } => {
+            MultiRateSchedule::Run { t_start, dt_sub, n, is_coarse } => {
                 assert_eq!(n, 1);
                 assert!(is_coarse);
                 assert!((t_start - 0.0).abs() < 1e-12);
@@ -2969,15 +2753,7 @@ mod tests {
         // 3. Equal rate (phys_dt == 0 or phys_dt == dt): single step, accumulator untouched.
         let mut acc = 0.0;
         let s_eq = MultiRateSchedule::plan(0.5, 0.01, 0.01, &mut acc);
-        assert_eq!(
-            s_eq,
-            MultiRateSchedule::Run {
-                t_start: 0.5,
-                dt_sub: 0.01,
-                n: 1,
-                is_coarse: false,
-            }
-        );
+        assert_eq!(s_eq, MultiRateSchedule::Run { t_start: 0.5, dt_sub: 0.01, n: 1, is_coarse: false });
         let s_zero = MultiRateSchedule::plan(0.5, 0.01, 0.0, &mut acc);
         assert_eq!(s_zero, s_eq);
     }
@@ -2990,15 +2766,7 @@ mod tests {
         let s0 = MultiRateSchedule::plan_start_immediate(0.0, 0.01, 0.03, &mut acc, &mut started);
         assert!(started);
         assert_eq!(acc, 0.0);
-        assert_eq!(
-            s0,
-            MultiRateSchedule::Run {
-                t_start: 0.0,
-                dt_sub: 0.01,
-                n: 1,
-                is_coarse: true,
-            }
-        );
+        assert_eq!(s0, MultiRateSchedule::Run { t_start: 0.0, dt_sub: 0.01, n: 1, is_coarse: true });
         assert_eq!(
             MultiRateSchedule::plan_start_immediate(0.01, 0.01, 0.03, &mut acc, &mut started),
             MultiRateSchedule::Skip
@@ -3010,12 +2778,7 @@ mod tests {
         let s3 = MultiRateSchedule::plan_start_immediate(0.03, 0.01, 0.03, &mut acc, &mut started);
         assert_eq!(acc, 0.0);
         match s3 {
-            MultiRateSchedule::Run {
-                t_start,
-                dt_sub,
-                n,
-                is_coarse,
-            } => {
+            MultiRateSchedule::Run { t_start, dt_sub, n, is_coarse } => {
                 assert_eq!(n, 1);
                 assert!(is_coarse);
                 assert!((t_start - 0.01).abs() < 1e-12);

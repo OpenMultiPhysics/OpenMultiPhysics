@@ -28,8 +28,8 @@
 //!   blended by 1 − f_s, so the RANS k decays in the LES region. LES subgrid models WALE (Nicoud &
 //!   Ducros 1999, Flow Turb. Combust. 62:183, C_w = 0.325) or Smagorinsky (1963, C_s = 0.1).
 
-use super::linalg::{residual_parts, LduMatrix, LinearSolver};
-use super::mesh::{dot, norm, scale, sub, Mesh, V3};
+use super::linalg::{LduMatrix, LinearSolver, residual_parts};
+use super::mesh::{Mesh, V3, dot, norm, scale, sub};
 use super::ops::{self, Bc, Transport};
 use super::solver::{Aux, Ddt, Fields, Levels, Settings, Turbulence, WallTreatment};
 use super::sst;
@@ -70,7 +70,6 @@ impl Default for GekoCoeffs {
     }
 }
 
-
 /// Laminar–turbulent transition model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition {
@@ -109,7 +108,14 @@ pub struct TurbOptions {
 
 impl Default for TurbOptions {
     fn default() -> Self {
-        TurbOptions { geko: GekoCoeffs::default(), transition: Transition::None, hybrid: Hybrid::Rans, sgs: Sgs::Wale, c_wale: 0.325, c_smag: 0.1 }
+        TurbOptions {
+            geko: GekoCoeffs::default(),
+            transition: Transition::None,
+            hybrid: Hybrid::Rans,
+            sgs: Sgs::Wale,
+            c_wale: 0.325,
+            c_smag: 0.1,
+        }
     }
 }
 
@@ -188,7 +194,6 @@ pub struct GekoCell {
 }
 
 /// GEKO functions of one cell: `kdw` = ∇k·∇ω, `s` and `om` the strain-rate and vorticity magnitudes.
-#[allow(clippy::too_many_arguments)]
 pub fn geko_cell(c: &GekoCoeffs, k: f64, w: f64, y: f64, nu: f64, s: f64, om: f64, kdw: f64) -> GekoCell {
     use geko::*;
     let k = k.max(0.0);
@@ -214,7 +219,16 @@ pub fn geko_cell(c: &GekoCoeffs, k: f64, w: f64, y: f64, nu: f64, s: f64, om: f6
     // Near-wall cross-diffusion weighting: 1 where CD > 0 (outer free-stream independence),
     // C_NW − (C_c1 + C_c2 C_NW) f_D where CD ≤ 0 (inner layer).
     let f_nw = if cd > 0.0 { 1.0 } else { c.c_nw - (C_C1 + C_C2 * c.c_nw) * f_d };
-    GekoCell { nut: k / w.max(s / C_REALIZE), inv_sig_k: 1.0 / sig_k, inv_sig_w: 1.0 / sig_w, c_w1, beta: C_W2 * f_mix, f_nw, cd, f_blend }
+    GekoCell {
+        nut: k / w.max(s / C_REALIZE),
+        inv_sig_k: 1.0 / sig_k,
+        inv_sig_w: 1.0 / sig_w,
+        c_w1,
+        beta: C_W2 * f_mix,
+        f_nw,
+        cd,
+        f_blend,
+    }
 }
 
 /// ω destruction coefficient of GEKO at the wall (F_blend = 1, f_D = 1): C_ω2 (1 + ψ).
@@ -353,7 +367,15 @@ pub fn geko_curvature_factor(c_curv: f64, w_turb: f64, g: &[[f64; 3]; 3], ds_dt:
 /// Explicit divergence ∇·τ^NL of the QCR2000 nonlinear Reynolds stress added to the momentum RHS `b`
 /// when GEKO `C_CORNER > 0`. Internal faces interpolate cell-centered τ^NL conservatively; wall and
 /// symmetry faces retain only the face-normal traction so wall-function shear and symmetry remain exact.
-pub(super) fn geko_qcr_momentum(mesh: &Mesh, f: &Fields, aux: &Aux, sym_face: &[bool], gu: &[Vec<V3>; 3], c_corner: f64, b: &mut [Vec<f64>]) {
+pub(super) fn geko_qcr_momentum(
+    mesh: &Mesh,
+    f: &Fields,
+    aux: &Aux,
+    sym_face: &[bool],
+    gu: &[Vec<V3>; 3],
+    c_corner: f64,
+    b: &mut [Vec<f64>],
+) {
     if c_corner <= 0.0 {
         return;
     }
@@ -395,7 +417,15 @@ pub(super) fn geko_qcr_momentum(mesh: &Mesh, f: &Fields, aux: &Aux, sym_face: &[
 }
 
 /// Computes the per-cell Smirnov & Menter (2009) curvature production multiplier for GEKO.
-fn geko_curvature_field(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, gu: &[Vec<V3>; 3], ddt: Option<&Ddt>, c_curv: f64) -> Vec<f64> {
+fn geko_curvature_field(
+    mesh: &Mesh,
+    set: &Settings,
+    f: &Fields,
+    aux: &Aux,
+    gu: &[Vec<V3>; 3],
+    ddt: Option<&Ddt>,
+    c_curv: f64,
+) -> Vec<f64> {
     let nc = mesh.n_cells();
     if c_curv <= 0.0 {
         return vec![1.0; nc];
@@ -474,7 +504,11 @@ pub mod gamma {
 /// Pressure-gradient function F_PG(λ_θL) of the onset correlation.
 pub fn gamma_fpg(lam: f64) -> f64 {
     use gamma::*;
-    let f = if lam >= 0.0 { (1.0 + C_PG1 * lam).min(C_PG1_LIM) } else { (1.0 + C_PG2 * lam + C_PG3 * (lam + 0.0681).min(0.0)).min(C_PG2_LIM) };
+    let f = if lam >= 0.0 {
+        (1.0 + C_PG1 * lam).min(C_PG1_LIM)
+    } else {
+        (1.0 + C_PG2 * lam + C_PG3 * (lam + 0.0681).min(0.0)).min(C_PG2_LIM)
+    };
     f.max(0.0)
 }
 
@@ -573,7 +607,11 @@ pub fn cell_deltas(mesh: &Mesh) -> (Vec<f64>, Vec<f64>) {
             }
         }
         dmax[c] = (0..mesh.dim).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
-        dvol[c] = if mesh.dim == 2 { (mesh.cell_volume[c] / mesh.depth.max(1e-300)).sqrt() } else { mesh.cell_volume[c].cbrt() };
+        dvol[c] = if mesh.dim == 2 {
+            (mesh.cell_volume[c] / mesh.depth.max(1e-300)).sqrt()
+        } else {
+            mesh.cell_volume[c].cbrt()
+        };
     }
     (dmax, dvol)
 }
@@ -618,8 +656,20 @@ const RSM_INNER: RsmCoeffs = RsmCoeffs {
     c5: 0.5 * (-14.0 * RSM_C2_LRR + 20.0) / 11.0,
     d: 0.75 * RSM_CMU,
 };
-const RSM_OUTER: RsmCoeffs =
-    RsmCoeffs { alpha_w: 0.44, beta_w: 0.0828, sigma_w: 0.856, sigma_d: 1.712, c1: 1.7, c1s: 0.9, c2: 1.05, c3: 0.8, c3s: 0.65, c4: 0.625, c5: 0.2, d: 0.22 };
+const RSM_OUTER: RsmCoeffs = RsmCoeffs {
+    alpha_w: 0.44,
+    beta_w: 0.0828,
+    sigma_w: 0.856,
+    sigma_d: 1.712,
+    c1: 1.7,
+    c1s: 0.9,
+    c2: 1.05,
+    c3: 0.8,
+    c3s: 0.65,
+    c4: 0.625,
+    c5: 0.2,
+    d: 0.22,
+};
 
 /// Coefficients blended with F1 (1: LRR / Wilcox near walls, 0: SSG / ε-based).
 pub fn rsm_coeffs(f1: f64) -> RsmCoeffs {
@@ -651,7 +701,10 @@ pub fn rsm_f1(k: f64, w: f64, y: f64, nu: f64, kdw: f64) -> f64 {
     let w = w.max(1e-300);
     let y2 = (y * y).max(1e-300);
     let cd = (RSM_OUTER.sigma_d * kdw.max(0.0) / w).max(1e-20);
-    let z = (k.sqrt() / (RSM_CMU * w * y)).max(500.0 * nu / (w * y2)).min(4.0 * RSM_OUTER.sigma_w * k / (cd * y2)).min(10.0);
+    let z = (k.sqrt() / (RSM_CMU * w * y))
+        .max(500.0 * nu / (w * y2))
+        .min(4.0 * RSM_OUTER.sigma_w * k / (cd * y2))
+        .min(10.0);
     z.powi(4).tanh()
 }
 
@@ -707,7 +760,11 @@ pub fn rsm_sources(r: &[f64; 6], g: &[[f64; 3]; 3], k: f64, eps: f64, c: &RsmCoe
             a_w += a[i][m] * wij[j][m] + a[j][m] * wij[i][m];
         }
         let s_star = sij[i][j] - skk / 3.0 * d;
-        out_pi[n] = -(c.c1 * eps + 0.5 * c.c1s * pkk) * a[i][j] + c.c2 * eps * (aik_akj - aa / 3.0 * d) + (c.c3 - c.c3s * saa) * k * s_star + c.c4 * k * (a_s - 2.0 / 3.0 * as_ * d) + c.c5 * k * a_w;
+        out_pi[n] = -(c.c1 * eps + 0.5 * c.c1s * pkk) * a[i][j]
+            + c.c2 * eps * (aik_akj - aa / 3.0 * d)
+            + (c.c3 - c.c3s * saa) * k * s_star
+            + c.c4 * k * (a_s - 2.0 / 3.0 * as_ * d)
+            + c.c5 * k * a_w;
         out_p[n] = p[i][j];
     }
     (out_p, out_pi)
@@ -850,7 +907,6 @@ fn wall_cells_into(
 
 /// Assembles and solves one scalar transport equation with cell sources: implicit sink `sp` [1/s],
 /// explicit source `su` [unit/s]; returns the normalised initial residual.
-#[allow(clippy::too_many_arguments)]
 fn solve_scalar(
     mesh: &Mesh,
     set: &Settings,
@@ -880,7 +936,13 @@ fn solve_scalar(
         b[0].fill(0.0);
     }
     {
-        let t = Transport { flux: Some(phi_flux), gamma: Some(gam), scheme: set.turb_scheme, bounded: steady, nonorth: true };
+        let t = Transport {
+            flux: Some(phi_flux),
+            gamma: Some(gam),
+            scheme: set.turb_scheme,
+            bounded: steady,
+            nonorth: true,
+        };
         ops::assemble_transport(mesh, &t, &[&*field], &[&g], &[bc], a, b);
         if let Some((d, o1, o2)) = old {
             let cur: Vec<f64>;
@@ -948,7 +1010,6 @@ type OldLevels<'a> = Option<(&'a Ddt<'a>, Option<&'a [f64]>, Option<&'a [f64]>)>
 
 /// Solves the k-ω equations of SST or GEKO with the optional γ transition equation and DDES-shielded blending.
 /// Returns the initial residuals (k, ω).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn solve_two_eq(
     mesh: &Mesh,
     set: &Settings,
@@ -1035,7 +1096,15 @@ pub(super) fn solve_two_eq(
         ts.g[i] = ts.nut_r[i] * ts.s2[i];
     }
     let beta_w_geko = geko_beta_wall(&gc);
-    wall_cells_into(mesh, set, f, aux, &|_| if is_geko { beta_w_geko } else { sst::BETA1 }, &mut ts.w_fix, &mut ts.g_fix);
+    wall_cells_into(
+        mesh,
+        set,
+        f,
+        aux,
+        &|_| if is_geko { beta_w_geko } else { sst::BETA1 },
+        &mut ts.w_fix,
+        &mut ts.g_fix,
+    );
     for c in 0..nc {
         if let Some((keep, glog)) = ts.g_fix[c] {
             ts.g[c] = keep * ts.g[c] + glog;
@@ -1093,7 +1162,9 @@ pub(super) fn solve_two_eq(
             ts.sig[i] = sst::blend(ts.f1[i], sst::ALPHA_W1, sst::ALPHA_W2);
             let gam_w = sst::blend(ts.f1[i], sst::GAMMA1, sst::GAMMA2);
             let beta = sst::blend(ts.f1[i], sst::BETA1, sst::BETA2);
-            let gbynu = ts.s2[i].min((sst::C1 / sst::A1) * sst::BETA_STAR * w * (sst::A1 * w).max(sst::B1 * ts.f2[i] * ts.s2[i].sqrt()));
+            let gbynu = ts.s2[i].min(
+                (sst::C1 / sst::A1) * sst::BETA_STAR * w * (sst::A1 * w).max(sst::B1 * ts.f2[i] * ts.s2[i].sqrt()),
+            );
             ts.su[i] = gam_w * gbynu;
             ts.sp[i] = beta * w;
             let cdt = (1.0 - ts.f1[i]) * ts.cd_sst[i];
@@ -1106,7 +1177,21 @@ pub(super) fn solve_two_eq(
     }
     face_diffusivity(mesh, nu, &ts.nut_r, &ts.sig, gam);
     let old = old_of(ddt, nc, Pick::Omega);
-    let res_w = solve_scalar(mesh, set, &f.phi, gam, &mut f.omega, &aux.wbc, old, &ts.sp, &ts.su, Some(ts.w_fix.as_slice()), solver, a_s, b_s);
+    let res_w = solve_scalar(
+        mesh,
+        set,
+        &f.phi,
+        gam,
+        &mut f.omega,
+        &aux.wbc,
+        old,
+        &ts.sp,
+        &ts.su,
+        Some(ts.w_fix.as_slice()),
+        solver,
+        a_s,
+        b_s,
+    );
     for v in f.omega.iter_mut() {
         if !(v.is_finite()) || *v < 1e-10 {
             *v = 1e-10;
@@ -1129,7 +1214,14 @@ pub(super) fn solve_two_eq(
             dk *= gm.max(0.1);
             let s = ts.s2[i].sqrt();
             let c = gamma_cell(f.k[i], f.omega[i], aux.y[i], nu, s, 0.0);
-            extra = 5.0 * gamma::C_K * (gm - 0.2).max(0.0) * (1.0 - gm) * c.f_on_lim * (3.0 * gamma::C_SEP * nu - ts.nut_r[i]).max(0.0) * s * ts.o2[i].sqrt();
+            extra = 5.0
+                * gamma::C_K
+                * (gm - 0.2).max(0.0)
+                * (1.0 - gm)
+                * c.f_on_lim
+                * (3.0 * gamma::C_SEP * nu - ts.nut_r[i]).max(0.0)
+                * s
+                * ts.o2[i].sqrt();
         }
         ts.su[i] = pk + extra;
         ts.sp[i] = dk;
@@ -1213,7 +1305,6 @@ fn wall_log_gradient(mesh: &Mesh, set: &Settings, f: &Fields, aux: &Aux, c: usiz
 /// Solves ω and the Reynolds stresses (six components in 3D, xx, yy, zz, xy in 2D), then sets
 /// k = R_ii/2 and the stabilising eddy viscosity ν_t = k/ω. Returns the initial residuals
 /// (largest stress component, ω).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn solve_rsm(
     mesh: &Mesh,
     set: &Settings,
@@ -1271,7 +1362,21 @@ pub(super) fn solve_rsm(
     }
     face_diffusivity(mesh, nu, &f.nut, &ts.sig, gam);
     let old = old_of(ddt, nc, Pick::Omega);
-    let res_w = solve_scalar(mesh, set, &f.phi, gam, &mut f.omega, &aux.wbc, old, &ts.sp, &ts.su, Some(ts.w_fix.as_slice()), solver, a_s, b_s);
+    let res_w = solve_scalar(
+        mesh,
+        set,
+        &f.phi,
+        gam,
+        &mut f.omega,
+        &aux.wbc,
+        old,
+        &ts.sp,
+        &ts.su,
+        Some(ts.w_fix.as_slice()),
+        solver,
+        a_s,
+        b_s,
+    );
     for v in f.omega.iter_mut() {
         if !(v.is_finite()) || *v < 1e-10 {
             *v = 1e-10;
@@ -1308,7 +1413,8 @@ pub(super) fn solve_rsm(
             ts.sp[i] = imp;
         }
         let old = old_of(ddt, nc, Pick::R(n));
-        let rr = solve_scalar(mesh, set, &f.phi, gam, &mut f.r[n], &aux.rbc[n], old, &ts.sp, &ts.su, None, solver, a_s, b_s);
+        let rr =
+            solve_scalar(mesh, set, &f.phi, gam, &mut f.r[n], &aux.rbc[n], old, &ts.sp, &ts.su, None, solver, a_s, b_s);
         if rr.is_finite() {
             res_r = res_r.max(rr);
         } else {
@@ -1342,7 +1448,14 @@ pub(super) fn solve_rsm(
 /// stabilising ν_t terms cancel exactly at convergence (deferred correction). Wall faces keep the
 /// wall-function shear stress and take the wall-normal component of R·S; at symmetry faces only the
 /// normal component of R·S is kept.
-pub(super) fn rsm_momentum(mesh: &Mesh, f: &Fields, aux: &Aux, sym_face: &[bool], gu: &[Vec<V3>; 3], b: &mut [Vec<f64>]) {
+pub(super) fn rsm_momentum(
+    mesh: &Mesh,
+    f: &Fields,
+    aux: &Aux,
+    sym_face: &[bool],
+    gu: &[Vec<V3>; 3],
+    b: &mut [Vec<f64>],
+) {
     let ni = mesh.n_internal;
     let dim = mesh.dim;
     for fi in 0..mesh.n_faces() {

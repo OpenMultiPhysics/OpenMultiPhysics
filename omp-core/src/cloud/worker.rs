@@ -75,7 +75,9 @@ impl Worker {
         match (req.method.as_str(), seg.get(1).copied(), seg.get(2).copied(), seg.get(3).copied()) {
             ("GET", Some("health"), None, _) => self.health(),
             ("PUT", Some("models"), Some(sha), None) => self.put_model(sha, req),
-            ("HEAD", Some("models"), Some(sha), None) => Response::empty(if self.models.contains(sha) { 200 } else { 404 }),
+            ("HEAD", Some("models"), Some(sha), None) => {
+                Response::empty(if self.models.contains(sha) { 200 } else { 404 })
+            }
             ("POST", Some("jobs"), None, _) => self.submit(req),
             ("GET", Some("jobs"), None, _) => {
                 let (running, queued) = self.queue.counts();
@@ -141,7 +143,10 @@ impl Worker {
         let spec = if let Some(ov) = jr.overrides.clone() {
             let base = jr.base_case.unwrap_or(0);
             if base >= ncases {
-                return Response::error("bad_request", &format!("base_case {base} out of range (the model has {ncases} cases)"));
+                return Response::error(
+                    "bad_request",
+                    &format!("base_case {base} out of range (the model has {ncases} cases)"),
+                );
             }
             // evaluations of a pool share the machine: give each its share of the cores
             if self.cfg.jobs > 1 && project.study.threads == 0 {
@@ -155,7 +160,10 @@ impl Worker {
             let mut spec = ExecSpec::active(&project);
             if let Some(c) = &jr.cases {
                 if let Some(bad) = c.iter().find(|i| **i >= ncases) {
-                    return Response::error("bad_request", &format!("case {bad} out of range (the model has {ncases} cases)"));
+                    return Response::error(
+                        "bad_request",
+                        &format!("case {bad} out of range (the model has {ncases} cases)"),
+                    );
                 }
                 spec.cases = c.clone();
             }
@@ -228,7 +236,8 @@ pub fn result_json(job: &job::Job) -> Json {
 /// The model with `results` as `.ompr` bytes (HDF5 container).
 pub fn ompr_bytes(project: &crate::model::Project, results: &[crate::run::CaseResult]) -> Result<Vec<u8>, String> {
     let tmp = std::env::temp_dir().join(format!("omp-cloud-result-{}-{}.ompr", std::process::id(), job::nanos()));
-    let r = crate::run::save_file_full(&tmp, project, Some(results), None, None).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+    let r = crate::run::save_file_full(&tmp, project, Some(results), None, None)
+        .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
     let _ = std::fs::remove_file(&tmp);
     r
 }
@@ -248,8 +257,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "--bind" => cfg.bind = val("--bind")?,
                 "--token" => cfg.token = Some(val("--token")?).filter(|s| !s.is_empty()),
                 "--jobs" => cfg.jobs = val("--jobs")?.parse().map_err(|_| "--jobs needs a number".to_string())?,
-                "--max-queue" => cfg.max_queue = val("--max-queue")?.parse().map_err(|_| "--max-queue needs a number".to_string())?,
-                "--max-body-mb" => cfg.max_body_mb = val("--max-body-mb")?.parse().map_err(|_| "--max-body-mb needs a number".to_string())?,
+                "--max-queue" => {
+                    cfg.max_queue = val("--max-queue")?.parse().map_err(|_| "--max-queue needs a number".to_string())?
+                }
+                "--max-body-mb" => {
+                    cfg.max_body_mb =
+                        val("--max-body-mb")?.parse().map_err(|_| "--max-body-mb needs a number".to_string())?
+                }
                 "--max-job-secs" | "--job-timeout" => {
                     let s: f64 = val(a)?.parse().map_err(|_| format!("{a} needs a number"))?;
                     if !s.is_finite() || s < 0.0 {
@@ -272,7 +286,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     }
     let worker = Worker::new(cfg.clone());
-    let server = match Server::bind(ServerOptions { bind: cfg.bind.clone(), max_body: cfg.max_body_mb << 20, ..Default::default() }) {
+    let server = match Server::bind(ServerOptions {
+        bind: cfg.bind.clone(),
+        max_body: cfg.max_body_mb << 20,
+        ..Default::default()
+    }) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("omp-worker: cannot listen on {}: {e}", cfg.bind);
@@ -280,7 +298,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let addr = server.local_addr().map(|a| a.to_string()).unwrap_or(cfg.bind.clone());
-    eprintln!("omp-worker {}: listening on http://{addr} ({} job(s) at a time, token {})", crate::VERSION, cfg.jobs, if cfg.token.is_some() { "required" } else { "off" });
+    eprintln!(
+        "omp-worker {}: listening on http://{addr} ({} job(s) at a time, token {})",
+        crate::VERSION,
+        cfg.jobs,
+        if cfg.token.is_some() { "required" } else { "off" }
+    );
     let w = worker.clone();
     server.serve(Arc::new(move |r: &Request| w.handle(r)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
     0

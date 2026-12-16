@@ -23,8 +23,8 @@
 //! subsystems is stable (Willems 1972; Brogliato et al. 2007, *Dissipative Systems Analysis and
 //! Control*, ch. 2). Operator inference does not preserve passivity by construction: check it.
 
-use super::linalg::{eig_nonsym, roundoff_ridge, solve_complex, sym_eig, tikhonov_lstsq, DMat, Lu, C64};
-use super::opinf::{opinf_fit, OpInfOptions, OutputMap, ReducedSystem, TimeMode, Trajectory};
+use super::linalg::{C64, DMat, Lu, eig_nonsym, roundoff_ridge, solve_complex, sym_eig, tikhonov_lstsq};
+use super::opinf::{OpInfOptions, OutputMap, ReducedSystem, TimeMode, Trajectory, opinf_fit};
 use super::pod::{Pod, PodOptions};
 
 /// Full-order data of one trajectory: states, their time derivatives (optional), interface inputs
@@ -62,7 +62,13 @@ impl Default for InterfaceRomOptions {
     fn default() -> Self {
         InterfaceRomOptions {
             pod: PodOptions::default(),
-            opinf: OpInfOptions { mode: TimeMode::Continuous { max_step: 0.0 }, constant: true, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 },
+            opinf: OpInfOptions {
+                mode: TimeMode::Continuous { max_step: 0.0 },
+                constant: true,
+                quadratic: false,
+                reg_linear: 0.0,
+                reg_quadratic: 0.0,
+            },
             reg_output: 0.0,
             input_names: vec![],
             input_units: vec![],
@@ -100,8 +106,14 @@ pub fn fit_interface_rom(data: &[InterfaceData], opts: &InterfaceRomOptions) -> 
     }
     for (k, d) in data.iter().enumerate() {
         let n = d.states.len();
-        if d.times.len() != n || d.inputs.len() != n || d.outputs.len() != n || d.derivs.as_ref().is_some_and(|v| v.len() != n) {
-            return Err(format!("interface ROM: trajectory {k} has {n} states but times, inputs, outputs or derivatives of another length"));
+        if d.times.len() != n
+            || d.inputs.len() != n
+            || d.outputs.len() != n
+            || d.derivs.as_ref().is_some_and(|v| v.len() != n)
+        {
+            return Err(format!(
+                "interface ROM: trajectory {k} has {n} states but times, inputs, outputs or derivatives of another length"
+            ));
         }
     }
     let pod = Pod::fit(&snaps, &opts.pod)?;
@@ -143,16 +155,16 @@ pub fn fit_interface_rom(data: &[InterfaceData], opts: &InterfaceRomOptions) -> 
     }
     let dm = DMat::from_rows(&rows_d)?;
     let ym = DMat::from_rows(&rows_y)?;
-    let reg = if opts.reg_output > 0.0 {
-        vec![opts.reg_output; q]
-    } else {
-        roundoff_ridge(&dm)
-    };
+    let reg = if opts.reg_output > 0.0 { vec![opts.reg_output; q] } else { roundoff_ridge(&dm) };
     let o = tikhonov_lstsq(&dm, &ym, &reg)?; // q × p
     let offset: Vec<f64> = (0..p).map(|i| o.at(0, i)).collect();
     let c = DMat::from_fn(p, r, |i, j| o.at(1 + j, i));
     let dd = DMat::from_fn(p, m, |i, j| o.at(1 + r + j, i));
-    let names = if opts.output_names.len() == p { opts.output_names.clone() } else { (0..p).map(|k| format!("y{}", k + 1)).collect() };
+    let names = if opts.output_names.len() == p {
+        opts.output_names.clone()
+    } else {
+        (0..p).map(|k| format!("y{}", k + 1)).collect()
+    };
     let units = if opts.output_units.len() == p { opts.output_units.clone() } else { vec![String::new(); p] };
     sys.outputs = OutputMap { names, units, offset, c, d: dd };
     if opts.input_names.len() == m {
@@ -266,7 +278,8 @@ pub fn step_jac(sys: &ReducedSystem, x: &[f64], u: &[f64], sc: StepScheme) -> Re
                 for _ in 0..max_it {
                     let f = sys.rhs(&y, u);
                     let res: Vec<f64> = (0..r).map(|i| y[i] - xk[i] - h * f[i]).collect();
-                    let lu = Lu::new(&i_minus_hj(&state_jacobian(sys, &y), h)).map_err(|e| format!("backward-Euler step of the ROM: {e}"))?;
+                    let lu = Lu::new(&i_minus_hj(&state_jacobian(sys, &y), h))
+                        .map_err(|e| format!("backward-Euler step of the ROM: {e}"))?;
                     let d = lu.solve(&res);
                     let mut nd = 0.0_f64;
                     let mut ny = 0.0_f64;
@@ -287,7 +300,8 @@ pub fn step_jac(sys: &ReducedSystem, x: &[f64], u: &[f64], sc: StepScheme) -> Re
                     return Err("backward-Euler step of the quadratic ROM: Newton did not converge (reduce the step or 'Largest internal step')".into());
                 }
                 // sensitivities at the end point: M = (I − h J(y))⁻¹
-                let lu = Lu::new(&i_minus_hj(&state_jacobian(sys, &y), h)).map_err(|e| format!("backward-Euler step of the ROM: {e}"))?;
+                let lu = Lu::new(&i_minus_hj(&state_jacobian(sys, &y), h))
+                    .map_err(|e| format!("backward-Euler step of the ROM: {e}"))?;
                 phi = lu_solve_mat(&lu, &phi);
                 gam = lu_solve_mat(&lu, &gam.add(&sys.b.scale(h)));
                 xk = y;
@@ -352,9 +366,13 @@ pub fn steady_affine(sys: &ReducedSystem) -> Result<(Vec<f64>, DMat), String> {
     let r = sys.r;
     let (mat, sign) = match sys.mode {
         TimeMode::Continuous { .. } => (sys.a.clone(), -1.0),
-        TimeMode::Discrete { .. } => (DMat::from_fn(r, r, |i, j| (if i == j { 1.0 } else { 0.0 }) - sys.a.at(i, j)), 1.0),
+        TimeMode::Discrete { .. } => {
+            (DMat::from_fn(r, r, |i, j| (if i == j { 1.0 } else { 0.0 }) - sys.a.at(i, j)), 1.0)
+        }
     };
-    let lu = Lu::new(&mat).map_err(|_| "the ROM has no unique steady state (its operator A is singular: a pure integrator)".to_string())?;
+    let lu = Lu::new(&mat).map_err(|_| {
+        "the ROM has no unique steady state (its operator A is singular: a pure integrator)".to_string()
+    })?;
     let xc: Vec<f64> = lu.solve(&sys.c).into_iter().map(|v| sign * v).collect();
     let xu = lu_solve_mat(&lu, &sys.b).scale(sign);
     Ok((xc, xu))
@@ -390,9 +408,14 @@ impl Passivity {
 
     /// One-line summary.
     pub fn summary(&self) -> String {
-        let mut s = format!("step map: spectral radius {:.6}, min eig (G+Gᴴ)/2 on the unit circle {:.4e}", self.step_radius, self.min_step);
+        let mut s = format!(
+            "step map: spectral radius {:.6}, min eig (G+Gᴴ)/2 on the unit circle {:.4e}",
+            self.step_radius, self.min_step
+        );
         if let (Some(e), Some(c)) = (self.max_real_eig, self.min_continuous) {
-            s.push_str(&format!("; continuous: max Re λ(A) {e:.4e} 1/s, min eig (G+Gᴴ)/2 on the imaginary axis {c:.4e}"));
+            s.push_str(&format!(
+                "; continuous: max Re λ(A) {e:.4e} 1/s, min eig (G+Gᴴ)/2 on the imaginary axis {c:.4e}"
+            ));
         }
         s.push_str(&format!(" (scale {:.4e})", self.scale));
         s
@@ -417,7 +440,13 @@ fn herm_min_eig(g: &[Vec<C64>]) -> Result<f64, String> {
 }
 
 /// `sign · (C (M)⁻¹ R + D)` restricted to the first `k` outputs, with complex `M` (r × r) and `R` (r × k).
-fn freq_gain(sys: &ReducedSystem, mmat: &[Vec<C64>], rhs: &[Vec<C64>], k: usize, sign: f64) -> Result<Vec<Vec<C64>>, String> {
+fn freq_gain(
+    sys: &ReducedSystem,
+    mmat: &[Vec<C64>],
+    rhs: &[Vec<C64>],
+    k: usize,
+    sign: f64,
+) -> Result<Vec<Vec<C64>>, String> {
     let r = sys.r;
     let mut g = vec![vec![C64::new(0.0, 0.0); k]; k];
     for j in 0..k {
@@ -446,7 +475,10 @@ pub fn passivity(sys: &ReducedSystem, x: &[f64], u: &[f64], sc: StepScheme, sign
     let r = sys.r;
     let k = sys.m;
     if sys.outputs.c.rows < k || sys.outputs.c.cols != r {
-        return Err(format!("the ROM has {} outputs for {k} inputs: the first {k} outputs must be the interface flows", sys.outputs.c.rows));
+        return Err(format!(
+            "the ROM has {} outputs for {k} inputs: the first {k} outputs must be the interface flows",
+            sys.outputs.c.rows
+        ));
     }
     let mut out = Passivity::default();
     let mut scale = 0.0_f64;
@@ -462,7 +494,14 @@ pub fn passivity(sys: &ReducedSystem, x: &[f64], u: &[f64], sc: StepScheme, sign
         let (lam, _) = eig_nonsym(&a)?;
         out.max_real_eig = Some(lam.iter().map(|l| l.re).fold(f64::NEG_INFINITY, f64::max));
         let mags: Vec<f64> = lam.iter().map(|l| l.norm()).filter(|v| *v > 0.0).collect();
-        let (lo, hi) = if mags.is_empty() { (1e-3, 1e3) } else { (mags.iter().cloned().fold(f64::INFINITY, f64::min) / 100.0, mags.iter().cloned().fold(0.0, f64::max) * 100.0) };
+        let (lo, hi) = if mags.is_empty() {
+            (1e-3, 1e3)
+        } else {
+            (
+                mags.iter().cloned().fold(f64::INFINITY, f64::min) / 100.0,
+                mags.iter().cloned().fold(0.0, f64::max) * 100.0,
+            )
+        };
         let mut ws = vec![0.0];
         for i in 0..160 {
             ws.push(lo * (hi / lo).powf(i as f64 / 159.0));
@@ -470,7 +509,8 @@ pub fn passivity(sys: &ReducedSystem, x: &[f64], u: &[f64], sc: StepScheme, sign
         let bcols: Vec<Vec<C64>> = (0..r).map(|i| (0..k).map(|j| C64::new(sys.b.at(i, j), 0.0)).collect()).collect();
         let mut min_c = f64::INFINITY;
         for w in ws {
-            let mm: Vec<Vec<C64>> = (0..r).map(|i| (0..r).map(|j| C64::new(-a.at(i, j), if i == j { w } else { 0.0 })).collect()).collect();
+            let mm: Vec<Vec<C64>> =
+                (0..r).map(|i| (0..r).map(|j| C64::new(-a.at(i, j), if i == j { w } else { 0.0 })).collect()).collect();
             let Ok(g) = freq_gain(sys, &mm, &bcols, k, sign) else { continue };
             track(&g);
             min_c = min_c.min(herm_min_eig(&g)?);
@@ -484,7 +524,11 @@ pub fn passivity(sys: &ReducedSystem, x: &[f64], u: &[f64], sc: StepScheme, sign
     for i in 0..=160 {
         let th = std::f64::consts::PI * i as f64 / 160.0;
         let z = C64::from_polar(1.0, th);
-        let mm: Vec<Vec<C64>> = (0..r).map(|a| (0..r).map(|b| (if a == b { z } else { C64::new(0.0, 0.0) }) - C64::new(sj.phi.at(a, b), 0.0)).collect()).collect();
+        let mm: Vec<Vec<C64>> = (0..r)
+            .map(|a| {
+                (0..r).map(|b| (if a == b { z } else { C64::new(0.0, 0.0) }) - C64::new(sj.phi.at(a, b), 0.0)).collect()
+            })
+            .collect();
         let rhs: Vec<Vec<C64>> = (0..r).map(|a| (0..k).map(|j| z * sj.gamma.at(a, j)).collect()).collect();
         let Ok(g) = freq_gain(sys, &mm, &rhs, k, sign) else { continue };
         track(&g);

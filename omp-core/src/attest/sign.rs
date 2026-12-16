@@ -22,7 +22,12 @@ pub struct KeyFile {
 pub fn generate_key(label: &str) -> KeyFile {
     let seed: [u8; 32] = rand::random();
     let sk = SigningKey::from_bytes(&seed);
-    KeyFile { algorithm: "ed25519".into(), secret: hex(&seed), public: hex(sk.verifying_key().as_bytes()), label: label.into() }
+    KeyFile {
+        algorithm: "ed25519".into(),
+        secret: hex(&seed),
+        public: hex(sk.verifying_key().as_bytes()),
+        label: label.into(),
+    }
 }
 
 fn signing_key(k: &KeyFile) -> Result<SigningKey, String> {

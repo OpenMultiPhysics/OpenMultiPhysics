@@ -263,7 +263,8 @@ fn graded(first: f64, len: f64, n: usize) -> Vec<f64> {
     if first * n as f64 >= len {
         return (0..=n).map(|k| len * k as f64 / n as f64).collect();
     }
-    let sum = |q: f64| if (q - 1.0).abs() < 1e-12 { first * n as f64 } else { first * (q.powi(n as i32) - 1.0) / (q - 1.0) };
+    let sum =
+        |q: f64| if (q - 1.0).abs() < 1e-12 { first * n as f64 } else { first * (q.powi(n as i32) - 1.0) / (q - 1.0) };
     let (mut lo, mut hi) = (1.0, 2.0);
     while sum(hi) < len {
         hi *= 2.0;
@@ -341,7 +342,8 @@ impl Grid {
                 nth[c.min(nr_tot - 1)]
             }
         };
-        let theta = |c: usize, m: f64| -> f64 { if wedge { (m - 0.5) * dtheta } else { 2.0 * PI * m / nvert(c) as f64 } };
+        let theta =
+            |c: usize, m: f64| -> f64 { if wedge { (m - 0.5) * dtheta } else { 2.0 * PI * m / nvert(c) as f64 } };
         let rad = |i: usize, c: usize| -> f64 {
             let f = if wedge || c == 0 { 1.0 } else { circ_scale(nvert(c)) };
             eta[c] * rw[i] * f
@@ -508,7 +510,12 @@ impl Grid {
                     for s in 0..q {
                         let (ma, mb) = if wedge { (0.0, 1.0) } else { ((k * q + s) as f64, (k * q + s + 1) as f64) };
                         let (ta, tb) = (theta(j + 1, ma), theta(j + 1, mb));
-                        let pts = vec![vert(i, j + 1, ta), vert(i + 1, j + 1, ta), vert(i + 1, j + 1, tb), vert(i, j + 1, tb)];
+                        let pts = vec![
+                            vert(i, j + 1, ta),
+                            vert(i + 1, j + 1, ta),
+                            vert(i + 1, j + 1, tb),
+                            vert(i, j + 1, tb),
+                        ];
                         let tm = 0.5 * (ta + tb);
                         let pl = poly(pts).orient([0.0, tm.cos(), tm.sin()]);
                         if j + 1 == nr {
@@ -620,11 +627,7 @@ impl Grid {
             let inv = if wedge {
                 // in-plane gradient (x, y); no variation across the wedge
                 let det = m[0] * m[3] - m[1] * m[1];
-                if det.abs() < 1e-30 {
-                    [0.0; 6]
-                } else {
-                    [m[3] / det, -m[1] / det, 0.0, m[0] / det, 0.0, 0.0]
-                }
+                if det.abs() < 1e-30 { [0.0; 6] } else { [m[3] / det, -m[1] / det, 0.0, m[0] / det, 0.0, 0.0] }
             } else {
                 inv_sym3(m)
             };
@@ -699,5 +702,9 @@ fn inv_sym3(m: [f64; 6]) -> [f64; 6] {
 /// Gradient from the least-squares inverse `m` and the right-hand side b = Σ w d Δφ.
 #[inline]
 pub fn lsq_apply(m: &[f64; 6], b: V3) -> V3 {
-    [m[0] * b[0] + m[1] * b[1] + m[2] * b[2], m[1] * b[0] + m[3] * b[1] + m[4] * b[2], m[2] * b[0] + m[4] * b[1] + m[5] * b[2]]
+    [
+        m[0] * b[0] + m[1] * b[1] + m[2] * b[2],
+        m[1] * b[0] + m[3] * b[1] + m[4] * b[2],
+        m[2] * b[0] + m[4] * b[1] + m[5] * b[2],
+    ]
 }

@@ -107,7 +107,10 @@ pub fn residual(terms: &[Residual], tau: f64, delta: f64) -> Derivs {
                     let q1 = dm2.powf(0.5 / be - 1.0);
                     let dd_d = dm * (ca * theta * 2.0 / be * q1 + 2.0 * cb * ai * dm2.powf(ai - 1.0));
                     let dd_dd = dd_d / dm
-                        + dm2 * (4.0 * cb * ai * (ai - 1.0) * dm2.powf(ai - 2.0) + 2.0 * ca * ca / (be * be) * q1 * q1 + ca * theta * 4.0 / be * (0.5 / be - 1.0) * dm2.powf(0.5 / be - 2.0));
+                        + dm2
+                            * (4.0 * cb * ai * (ai - 1.0) * dm2.powf(ai - 2.0)
+                                + 2.0 * ca * ca / (be * be) * q1 * q1
+                                + ca * theta * 4.0 / be * (0.5 / be - 1.0) * dm2.powf(0.5 / be - 2.0));
                     // derivatives of Δ^b
                     let db = big_delta.powf(bi);
                     let db1 = big_delta.powf(bi - 1.0);
@@ -182,8 +185,11 @@ pub fn ideal(terms: &[Ideal], tau: f64, delta: f64) -> Derivs {
                         r.t += ci / tc * (tau0 / tau).ln();
                         r.tt -= ci / (tau * tc);
                     } else {
-                        r.a += -ci * tc.powf(*ti) * tau.powf(-ti) / (ti * (ti + 1.0)) - ci * t0.powf(ti + 1.0) * tau / (tc * (ti + 1.0)) + ci * t0.powf(*ti) / ti;
-                        r.t += ci * tc.powf(*ti) * tau.powf(-ti - 1.0) / (ti + 1.0) - ci * tc.powf(*ti) / (tau0.powf(ti + 1.0) * (ti + 1.0));
+                        r.a += -ci * tc.powf(*ti) * tau.powf(-ti) / (ti * (ti + 1.0))
+                            - ci * t0.powf(ti + 1.0) * tau / (tc * (ti + 1.0))
+                            + ci * t0.powf(*ti) / ti;
+                        r.t += ci * tc.powf(*ti) * tau.powf(-ti - 1.0) / (ti + 1.0)
+                            - ci * tc.powf(*ti) / (tau0.powf(ti + 1.0) * (ti + 1.0));
                         r.tt -= ci * (tc / tau).powf(*ti) / (tau * tau);
                     }
                 }

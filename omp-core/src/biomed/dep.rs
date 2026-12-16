@@ -61,8 +61,7 @@ impl DepParticle {
     #[inline]
     pub fn radius_m(&self) -> f64 {
         match *self {
-            DepParticle::Homogeneous { radius_m, .. }
-            | DepParticle::SingleShell { radius_m, .. } => radius_m.max(1e-9),
+            DepParticle::Homogeneous { radius_m, .. } | DepParticle::SingleShell { radius_m, .. } => radius_m.max(1e-9),
         }
     }
 
@@ -70,8 +69,9 @@ impl DepParticle {
     #[inline]
     pub fn density_kg_m3(&self) -> f64 {
         match *self {
-            DepParticle::Homogeneous { density_kg_m3, .. }
-            | DepParticle::SingleShell { density_kg_m3, .. } => density_kg_m3.max(1.0),
+            DepParticle::Homogeneous { density_kg_m3, .. } | DepParticle::SingleShell { density_kg_m3, .. } => {
+                density_kg_m3.max(1.0)
+            }
         }
     }
 }
@@ -86,9 +86,7 @@ pub fn clausius_mossotti(particle: &DepParticle, medium: &DepMedium, freq_hz: f6
     let omega = 2.0 * PI * freq_hz.max(1e-6);
     let eps_m = complex_perm(medium.rel_perm, medium.sigma_s_m, omega);
     let eps_eff = match *particle {
-        DepParticle::Homogeneous { rel_perm, sigma_s_m, .. } => {
-            complex_perm(rel_perm, sigma_s_m, omega)
-        }
+        DepParticle::Homogeneous { rel_perm, sigma_s_m, .. } => complex_perm(rel_perm, sigma_s_m, omega),
         DepParticle::SingleShell {
             radius_m,
             membrane_thickness_m,
@@ -111,12 +109,7 @@ pub fn clausius_mossotti(particle: &DepParticle, medium: &DepMedium, freq_hz: f6
 }
 
 /// Finds all crossover frequencies $f_c$ [Hz] inside `[f_min_hz, f_max_hz]` where $\text{Re}[f_{\text{CM}}(2\pi f)] = 0$.
-pub fn crossover_frequencies_hz(
-    particle: &DepParticle,
-    medium: &DepMedium,
-    f_min_hz: f64,
-    f_max_hz: f64,
-) -> Vec<f64> {
+pub fn crossover_frequencies_hz(particle: &DepParticle, medium: &DepMedium, f_min_hz: f64, f_max_hz: f64) -> Vec<f64> {
     let f0 = f_min_hz.max(1.0);
     let f1 = f_max_hz.max(f0 * 1.1);
     let n_scan = 400;
@@ -152,20 +145,11 @@ pub fn crossover_frequencies_hz(
 
 /// Time-averaged dielectrophoretic force $\mathbf{F}_{\text{DEP}} = 2\pi r^3 \varepsilon_m \text{Re}[f_{\text{CM}}(\omega)] \nabla |\mathbf{E}_{\text{rms}}|^2$ [N].
 #[inline]
-pub fn dep_force(
-    particle: &DepParticle,
-    medium: &DepMedium,
-    freq_hz: f64,
-    grad_e_rms_sq: [f64; 3],
-) -> [f64; 3] {
+pub fn dep_force(particle: &DepParticle, medium: &DepMedium, freq_hz: f64, grad_e_rms_sq: [f64; 3]) -> [f64; 3] {
     let r = particle.radius_m();
     let re_cm = clausius_mossotti(particle, medium, freq_hz).re;
     let factor = 2.0 * PI * r * r * r * medium.rel_perm * EPS0 * re_cm;
-    [
-        factor * grad_e_rms_sq[0],
-        factor * grad_e_rms_sq[1],
-        factor * grad_e_rms_sq[2],
-    ]
+    [factor * grad_e_rms_sq[0], factor * grad_e_rms_sq[1], factor * grad_e_rms_sq[2]]
 }
 
 /// Single state sample of a microfluidic particle trajectory.
@@ -178,7 +162,6 @@ pub struct DepTrajectoryPoint {
 
 /// Simulates 3D microfluidic particle trajectory under Stokes drag, buoyancy/gravity, and DEP force
 /// with user-supplied fluid velocity field `flow_field(pos)` [m/s] and field gradient `grad_e2(pos)` [V²/m³].
-#[allow(clippy::too_many_arguments)]
 pub fn simulate_dep_trajectory<Ff, Fg>(
     particle: &DepParticle,
     medium: &DepMedium,
@@ -219,11 +202,8 @@ where
     let z_full = dt / tau_p;
     let exp_full = (-z_full).exp();
     // phi_1(-z) = (1 - exp(-z)) / z computed stably for all z in (0, inf)
-    let phi1_full = if z_full < 1e-6 {
-        1.0 - 0.5 * z_full + z_full * z_full / 6.0
-    } else {
-        -(-z_full).exp_m1() / z_full
-    };
+    let phi1_full =
+        if z_full < 1e-6 { 1.0 - 0.5 * z_full + z_full * z_full / 6.0 } else { -(-z_full).exp_m1() / z_full };
     let one_m_exp_half = -(-z_half).exp_m1();
     let one_m_exp_full = -(-z_full).exp_m1();
 
@@ -254,9 +234,7 @@ where
         let vt1 = v_target(pos_next);
         let mut vel_next = [0.0; 3];
         for a in 0..3 {
-            vel_next[a] = vel[a] * exp_full
-                + vt0[a] * one_m_exp_full
-                + (vt1[a] - vt0[a]) * (1.0 - phi1_full);
+            vel_next[a] = vel[a] * exp_full + vt0[a] * one_m_exp_full + (vt1[a] - vt0[a]) * (1.0 - phi1_full);
         }
         pos = pos_next;
         vel = vel_next;

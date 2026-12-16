@@ -25,9 +25,7 @@
 use crate::fe::{ElemShape, Mesh};
 use crate::mag::MU0;
 use crate::mag::fem3d_scalar::{mst_traction, tet4_grad_vol};
-use crate::mag::gauge::{
-    EdgeMesh, SpanningTreeGauge, TET_EDGES, build_spanning_tree, build_spanning_tree_av,
-};
+use crate::mag::gauge::{EdgeMesh, SpanningTreeGauge, TET_EDGES, build_spanning_tree, build_spanning_tree_av};
 use crate::mag::materials::MagMaterial;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
@@ -59,11 +57,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -74,11 +68,7 @@ fn norm3(a: [f64; 3]) -> f64 {
 #[inline]
 fn unit_or_zero3(a: [f64; 3]) -> [f64; 3] {
     let n = norm3(a);
-    if n > 1e-30 {
-        scale3(a, 1.0 / n)
-    } else {
-        [0.0; 3]
-    }
+    if n > 1e-30 { scale3(a, 1.0 / n) } else { [0.0; 3] }
 }
 
 /// 4-point symmetric Hammer/Keast quadrature on a tetrahedron for distributed $\mathbf{J}_s(\mathbf{x})$.
@@ -118,11 +108,7 @@ pub struct EdgeRegionSpec {
 
 impl Default for EdgeRegionSpec {
     fn default() -> Self {
-        Self {
-            material_idx: 0,
-            temp_c: 25.0,
-            pm_dir: [0.0, 0.0, 1.0],
-        }
+        Self { material_idx: 0, temp_c: 25.0, pm_dir: [0.0, 0.0, 1.0] }
     }
 }
 
@@ -199,10 +185,7 @@ fn build_elem_caches(
     pm_dir_fn: Option<&dyn Fn(u32, [f64; 3]) -> [f64; 3]>,
 ) -> Result<Vec<EdgeElemCache>, String> {
     if mesh.shape != ElemShape::Tet4 {
-        return Err(format!(
-            "fem3d_edge requires a Tet4 mesh, got {:?}",
-            mesh.shape
-        ));
+        return Err(format!("fem3d_edge requires a Tet4 mesh, got {:?}", mesh.shape));
     }
     if mesh.elems.is_empty() {
         return Err("empty mesh passed to fem3d_edge".into());
@@ -221,11 +204,7 @@ fn build_elem_caches(
         let centroid = scale3(add3(add3(xe[0], xe[1]), add3(xe[2], xe[3])), 0.25);
 
         let reg = mesh.elem_region_of(ei);
-        let spec = regions
-            .get(reg as usize)
-            .or_else(|| regions.first())
-            .copied()
-            .unwrap_or_default();
+        let spec = regions.get(reg as usize).or_else(|| regions.first()).copied().unwrap_or_default();
         if spec.material_idx >= materials.len() {
             return Err(format!(
                 "region {reg} references material index {} out of {}",
@@ -238,11 +217,7 @@ fn build_elem_caches(
         let nu_rec = mat.bh.eval_nu_dnu(0.0).0;
         let br_vec = if let Some(pm) = &mat.pm {
             let br_mag = pm.br(spec.temp_c);
-            let dir = if let Some(f) = pm_dir_fn {
-                f(reg, centroid)
-            } else {
-                spec.pm_dir
-            };
+            let dir = if let Some(f) = pm_dir_fn { f(reg, centroid) } else { spec.pm_dir };
             scale3(unit_or_zero3(dir), br_mag)
         } else {
             [0.0; 3]
@@ -354,11 +329,7 @@ fn eval_mat_nu(mat: &MagMaterial, b2: f64) -> (f64, f64, f64) {
 }
 
 /// Outward area vector and edge RHS contribution for Neumann face `(elem, face)` with field `h_ext`.
-fn neumann_face_geom(
-    mesh: &Mesh,
-    ec: &EdgeElemCache,
-    face_idx: u8,
-) -> Result<([f64; 3], f64, [f64; 4]), String> {
+fn neumann_face_geom(mesh: &Mesh, ec: &EdgeElemCache, face_idx: u8) -> Result<([f64; 3], f64, [f64; 4]), String> {
     let faces = ElemShape::Tet4.faces();
     let fi = face_idx as usize;
     if fi >= faces.len() {
@@ -575,10 +546,8 @@ fn solve_real_spd_or_lu_cached(
         return Ok(out);
     }
     if cache.sym_lu.is_none() {
-        cache.sym_lu = Some(
-            SymbolicLu::try_new(mat.symbolic())
-                .map_err(|e| format!("edge symbolic LU failed: {e:?}"))?,
-        );
+        cache.sym_lu =
+            Some(SymbolicLu::try_new(mat.symbolic()).map_err(|e| format!("edge symbolic LU failed: {e:?}"))?);
     }
     let lu = Lu::try_new_with_symbolic(cache.sym_lu.as_ref().unwrap().clone(), mat.as_ref())
         .map_err(|e| format!("edge LU failed: {e:?}"))?;
@@ -673,11 +642,7 @@ fn assemble_static_edge_rhs(
     let mut f_j = vec![0.0; n_edges];
     if let Some(js_slice) = elem_js {
         if js_slice.len() != caches.len() {
-            return Err(format!(
-                "elem_js length {} does not match element count {}",
-                js_slice.len(),
-                caches.len()
-            ));
+            return Err(format!("elem_js length {} does not match element count {}", js_slice.len(), caches.len()));
         }
         for (ei, ec) in caches.iter().enumerate() {
             let js = js_slice[ei];
@@ -685,8 +650,7 @@ fn assemble_static_edge_rhs(
                 continue;
             }
             for (m, &[ia, ib]) in TET_EDGES.iter().enumerate() {
-                f_j[ec.edges[m]] +=
-                    ec.signs[m] * (ec.vol / 4.0) * dot3(js, sub3(ec.grad[ib], ec.grad[ia]));
+                f_j[ec.edges[m]] += ec.signs[m] * (ec.vol / 4.0) * dot3(js, sub3(ec.grad[ib], ec.grad[ia]));
             }
         }
     } else if let Some(jf) = js_fn {
@@ -703,10 +667,7 @@ fn assemble_static_edge_rhs(
                 }
                 let dv = w * ec.vol;
                 for (m, &[ia, ib]) in TET_EDGES.iter().enumerate() {
-                    let wm = scale3(
-                        sub3(scale3(ec.grad[ib], lam[ia]), scale3(ec.grad[ia], lam[ib])),
-                        ec.signs[m],
-                    );
+                    let wm = scale3(sub3(scale3(ec.grad[ib], lam[ia]), scale3(ec.grad[ia], lam[ib])), ec.signs[m]);
                     f_j[ec.edges[m]] += dv * dot3(js, wm);
                 }
             }
@@ -724,13 +685,7 @@ fn assemble_static_edge_rhs(
         let area = norm3(n_area);
         let h_x_n = cross3(nf.h_ext, n_unit);
         for (m, &[ia, ib]) in TET_EDGES.iter().enumerate() {
-            let wm = scale3(
-                sub3(
-                    scale3(ec.grad[ib], lam_c[ia]),
-                    scale3(ec.grad[ia], lam_c[ib]),
-                ),
-                ec.signs[m],
-            );
+            let wm = scale3(sub3(scale3(ec.grad[ib], lam_c[ia]), scale3(ec.grad[ia], lam_c[ib])), ec.signs[m]);
             f_neu[ec.edges[m]] += area * dot3(h_x_n, wm);
         }
     }
@@ -786,20 +741,10 @@ pub fn solve_edge_static(
     let n_edges = edge_mesh.n_edges();
     let eps_reg = match cfg.gauge {
         EdgeGauge::TreeCotree => 0.0,
-        EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => {
-            eps_rel.max(0.0)
-        }
+        EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
     };
-    let (free_map, mut a_edge, n_free, _tree) =
-        edge_free_map_static(edge_mesh, cfg.gauge, cfg.dirichlet_a)?;
-    let (f_j, f_neu) = assemble_static_edge_rhs(
-        mesh,
-        &caches,
-        n_edges,
-        cfg.elem_js,
-        cfg.js_fn,
-        cfg.neumann_h,
-    )?;
+    let (free_map, mut a_edge, n_free, _tree) = edge_free_map_static(edge_mesh, cfg.gauge, cfg.dirichlet_a)?;
+    let (f_j, f_neu) = assemble_static_edge_rhs(mesh, &caches, n_edges, cfg.elem_js, cfg.js_fn, cfg.neumann_h)?;
 
     let nu0 = 1.0 / MU0;
     let assemble = |a_cur: &[f64], with_tangent: bool| -> (Vec<f64>, f64, Vec<Triplet<usize, usize, f64>>) {
@@ -817,11 +762,7 @@ pub fn solve_edge_static(
             let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
 
             let mut re = [0.0; 6];
-            let reg_coef = if eps_reg > 0.0 {
-                eps_reg * nu0 / (ec.h_e * ec.h_e)
-            } else {
-                0.0
-            };
+            let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
             let mut reg_quad = 0.0;
             for m in 0..6 {
                 let mut reg_m = 0.0;
@@ -838,27 +779,11 @@ pub fn solve_edge_static(
             let mut ke = [0.0; 36];
             if with_tangent {
                 let dh_db = nu + 2.0 * b2 * dnu;
-                let dnu_eff = if dh_db < 0.05 * nu0 {
-                    (0.05 * nu0 - nu) / (2.0 * b2.max(1e-30))
-                } else {
-                    dnu
-                };
+                let dnu_eff = if dh_db < 0.05 * nu0 { (0.05 * nu0 - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
                 let d_nu = [
-                    [
-                        nu + 2.0 * dnu_eff * b[0] * b[0],
-                        2.0 * dnu_eff * b[0] * b[1],
-                        2.0 * dnu_eff * b[0] * b[2],
-                    ],
-                    [
-                        2.0 * dnu_eff * b[1] * b[0],
-                        nu + 2.0 * dnu_eff * b[1] * b[1],
-                        2.0 * dnu_eff * b[1] * b[2],
-                    ],
-                    [
-                        2.0 * dnu_eff * b[2] * b[0],
-                        2.0 * dnu_eff * b[2] * b[1],
-                        nu + 2.0 * dnu_eff * b[2] * b[2],
-                    ],
+                    [nu + 2.0 * dnu_eff * b[0] * b[0], 2.0 * dnu_eff * b[0] * b[1], 2.0 * dnu_eff * b[0] * b[2]],
+                    [2.0 * dnu_eff * b[1] * b[0], nu + 2.0 * dnu_eff * b[1] * b[1], 2.0 * dnu_eff * b[1] * b[2]],
+                    [2.0 * dnu_eff * b[2] * b[0], 2.0 * dnu_eff * b[2] * b[1], nu + 2.0 * dnu_eff * b[2] * b[2]],
                 ];
                 for m in 0..6 {
                     let cm = ec.curls[m];
@@ -892,11 +817,7 @@ pub fn solve_edge_static(
                 obj -= f_tot * a_cur[ei];
             }
         }
-        let mut trips = if with_tangent {
-            Vec::with_capacity(n_elems * 36)
-        } else {
-            Vec::new()
-        };
+        let mut trips = if with_tangent { Vec::with_capacity(n_elems * 36) } else { Vec::new() };
         for (ei, (re, ke, obj_e)) in outs.iter().enumerate() {
             obj += *obj_e;
             let ec = &caches[ei];
@@ -940,13 +861,18 @@ pub fn solve_edge_static(
             let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
             // Newton target for the residual of the step, the CG tolerance is a tenth of it
             let res_target = cfg.rel_tol * r0_norm + cfg.abs_tol;
-            let ams = if use_ams { Some(ams_solve(mesh, edge_mesh, &free_map, n_free, &trips, &neg_r, res_target)) } else { None };
+            let ams = if use_ams {
+                Some(ams_solve(mesh, edge_mesh, &free_map, n_free, &trips, &neg_r, res_target))
+            } else {
+                None
+            };
             let da_free = match ams {
                 Some(Ok(x)) => x,
                 Some(Err(e)) => {
                     // keep the direct solver for the remaining Newton steps
                     use_ams = false;
-                    linear_note = Some(format!("CG + AMS failed ({e}); the edge system is solved by the direct solver instead"));
+                    linear_note =
+                        Some(format!("CG + AMS failed ({e}); the edge system is solved by the direct solver instead"));
                     solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sparse_cache)?
                 }
                 None => solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sparse_cache)?,
@@ -976,9 +902,7 @@ pub fn solve_edge_static(
                     }
                     let (r_t, obj_t, _) = assemble(&a_next, false);
                     let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    if obj_t <= obj0 + 1e-4 * alpha * slope
-                        || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm)
-                    {
+                    if obj_t <= obj0 + 1e-4 * alpha * slope || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm) {
                         break;
                     }
                     alpha *= 0.5;
@@ -1027,11 +951,7 @@ pub fn solve_edge_static(
         let b2 = dot3(b, b);
         let (nu, _, w_bh) = eval_mat_nu(mat, b2);
         let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
-        let w_e = if mat.pm.is_some() {
-            mat.bh.energy_density(norm3(sub3(b, ec.br_vec)))
-        } else {
-            w_bh
-        };
+        let w_e = if mat.pm.is_some() { mat.bh.energy_density(norm3(sub3(b, ec.br_vec))) } else { w_bh };
         let co_e = mat.bh.coenergy_density(norm3(h)) + dot3(ec.br_vec, h);
         energy += ec.vol * w_e;
         coenergy += ec.vol * co_e;
@@ -1060,20 +980,12 @@ pub fn solve_edge_static(
 /// a unit element current density field `unit_js` [A/m² per A], allowing both transient RHS
 /// scaling ($\mathbf{f}_J = \sum_k I_k \mathbf{f}_k$) and flux linkage evaluation
 /// ($\Psi_k = \mathbf{f}_k \cdot \mathbf{a}$) in O(n_edges) without rebuilding element caches.
-pub fn edge_unit_load_vector(
-    mesh: &Mesh,
-    edge_mesh: &EdgeMesh,
-    unit_js: &[[f64; 3]],
-) -> Result<Vec<f64>, String> {
+pub fn edge_unit_load_vector(mesh: &Mesh, edge_mesh: &EdgeMesh, unit_js: &[[f64; 3]]) -> Result<Vec<f64>, String> {
     if mesh.shape != ElemShape::Tet4 {
         return Err(format!("edge_unit_load_vector requires a Tet4 mesh, got {:?}", mesh.shape));
     }
     if unit_js.len() != mesh.elems.len() {
-        return Err(format!(
-            "unit_js length {} does not match element count {}",
-            unit_js.len(),
-            mesh.elems.len()
-        ));
+        return Err(format!("unit_js length {} does not match element count {}", unit_js.len(), mesh.elems.len()));
     }
     let mut f_j = vec![0.0; edge_mesh.n_edges()];
     for (ei, &js) in unit_js.iter().enumerate() {
@@ -1150,8 +1062,19 @@ fn ams_solve_with_init(
     };
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
     let atol = (0.1 * res_target).max(8.0 * f64::EPSILON * rhs_norm);
-    let opts = crate::pde::krylov::SolverOptions { rtol: 0.0, atol, max_iter: 1000, history: false, ..Default::default() };
-    match crate::pde::ams::solve_edge_system_cg(&rows, &vertex_free, &mesh.nodes, 3, &t, rhs, &mut x, &opts, &Default::default()) {
+    let opts =
+        crate::pde::krylov::SolverOptions { rtol: 0.0, atol, max_iter: 1000, history: false, ..Default::default() };
+    match crate::pde::ams::solve_edge_system_cg(
+        &rows,
+        &vertex_free,
+        &mesh.nodes,
+        3,
+        &t,
+        rhs,
+        &mut x,
+        &opts,
+        &Default::default(),
+    ) {
         Ok(_) => Ok(x),
         Err(e) => {
             // CG leaves its best iterate in `x`: accept it when its true residual already meets the Newton target
@@ -1350,12 +1273,7 @@ pub fn solve_edge_harmonic_cached(
     let n_elems = caches.len();
 
     let (_is_cond_node, is_v_fixed_cond, v_fixed_val, v_free_map, n_v_free) =
-        prepare_conductor_voltage_map(
-            n_nodes,
-            &caches,
-            cfg.dirichlet_v,
-            cfg.ground_unpinned_conductors,
-        )?;
+        prepare_conductor_voltage_map(n_nodes, &caches, cfg.dirichlet_v, cfg.ground_unpinned_conductors)?;
 
     let mut is_dir_a = vec![false; n_edges];
     let mut a_dir = vec![Complex64::new(0.0, 0.0); n_edges];
@@ -1369,9 +1287,7 @@ pub fn solve_edge_harmonic_cached(
 
     let eps_reg = match cfg.gauge {
         EdgeGauge::TreeCotree => 0.0,
-        EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => {
-            eps_rel.max(0.0)
-        }
+        EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
     };
     let (a_free_map, n_a_free) = match cfg.gauge {
         EdgeGauge::TreeCotree | EdgeGauge::TreeCotreePlusReg { .. } => {
@@ -1431,13 +1347,7 @@ pub fn solve_edge_harmonic_cached(
             nf.h_ext[0] * n_unit[1] - nf.h_ext[1] * n_unit[0],
         ];
         for (m, &[ia, ib]) in TET_EDGES.iter().enumerate() {
-            let wm = scale3(
-                sub3(
-                    scale3(ec.grad[ib], lam_c[ia]),
-                    scale3(ec.grad[ia], lam_c[ib]),
-                ),
-                ec.signs[m],
-            );
+            let wm = scale3(sub3(scale3(ec.grad[ib], lam_c[ia]), scale3(ec.grad[ia], lam_c[ib])), ec.signs[m]);
             let dot_val = hxn[0] * wm[0] + hxn[1] * wm[1] + hxn[2] * wm[2];
             f_edge[ec.edges[m]] += dot_val * area;
         }
@@ -1459,11 +1369,7 @@ pub fn solve_edge_harmonic_cached(
     for ec in &caches {
         let mat = &materials[ec.mat_idx];
         let (nu_lin, _, _) = eval_mat_nu(mat, 0.0);
-        let reg_coef = if eps_reg > 0.0 {
-            eps_reg * nu0 / (ec.h_e * ec.h_e)
-        } else {
-            0.0
-        };
+        let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
         let sig = ec.sigma;
         for m in 0..6 {
             let em = ec.edges[m];
@@ -1526,21 +1432,15 @@ pub fn solve_edge_harmonic_cached(
         let mut reused = false;
         if harmonic_cache.n == n_tot
             && let Some(csc) = harmonic_cache.csc.as_mut()
-            && scatter_faer_triplets(
-                csc,
-                zero,
-                &harmonic_cache.slot_map,
-                &harmonic_cache.slot_coords,
-                &trips,
-            )
+            && scatter_faer_triplets(csc, zero, &harmonic_cache.slot_map, &harmonic_cache.slot_coords, &trips)
         {
             reused = true;
         }
         if !reused {
             let mat_sp = SparseColMat::<usize, Complex64>::try_new_from_triplets(n_tot, n_tot, &trips)
                 .map_err(|e| format!("harmonic sparse assembly failed: {e:?}"))?;
-            let sym = SymbolicLu::try_new(mat_sp.symbolic())
-                .map_err(|e| format!("harmonic symbolic LU failed: {e:?}"))?;
+            let sym =
+                SymbolicLu::try_new(mat_sp.symbolic()).map_err(|e| format!("harmonic symbolic LU failed: {e:?}"))?;
             let (slot_map, slot_coords) = build_triplet_slot_map(&mat_sp, &trips);
             harmonic_cache.n = n_tot;
             harmonic_cache.csc = Some(mat_sp);
@@ -1550,8 +1450,7 @@ pub fn solve_edge_harmonic_cached(
         }
         let mat_sp = harmonic_cache.csc.as_ref().unwrap();
         let sym = harmonic_cache.sym_lu.as_ref().unwrap().clone();
-        let lu = Lu::try_new_with_symbolic(sym, mat_sp.as_ref())
-            .map_err(|e| format!("harmonic LU failed: {e:?}"))?;
+        let lu = Lu::try_new_with_symbolic(sym, mat_sp.as_ref()).map_err(|e| format!("harmonic LU failed: {e:?}"))?;
         lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut rhs, n_tot, 1));
         for (ei, fm) in a_free_map.iter().enumerate() {
             if let Some(da) = *fm {
@@ -1770,13 +1669,7 @@ impl EdgeTransientSolver {
     }
 
     pub fn from_initial(time: f64, a_init: Vec<f64>, v_init: Vec<f64>) -> Self {
-        Self {
-            time,
-            a_prev: a_init,
-            v_prev: v_init,
-            sparse_cache: EdgeRealSparseCache::default(),
-            prepared: None,
-        }
+        Self { time, a_prev: a_init, v_prev: v_init, sparse_cache: EdgeRealSparseCache::default(), prepared: None }
     }
 
     /// Invalidates cached element operators, spanning-tree gauge, and sparse factorizations.
@@ -1843,10 +1736,7 @@ impl EdgeTransientSolver {
         let n_nodes = mesh.nodes.len();
         let n_edges = edge_mesh.n_edges();
         if cfg.pm_dir_fn.is_none()
-            && self
-                .prepared
-                .as_ref()
-                .is_some_and(|p| p.key == key && p.n_nodes == n_nodes && p.n_edges == n_edges)
+            && self.prepared.as_ref().is_some_and(|p| p.key == key && p.n_nodes == n_nodes && p.n_edges == n_edges)
         {
             return Ok(());
         }
@@ -2025,9 +1915,7 @@ impl EdgeTransientSolver {
         let nu0 = 1.0 / MU0;
         let eps_reg = match cfg.gauge {
             EdgeGauge::TreeCotree => 0.0,
-            EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => {
-                eps_rel.max(0.0)
-            }
+            EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
         };
 
         // Current Dirichlet values (read fresh every step so time-varying BCs are exact).
@@ -2065,10 +1953,7 @@ impl EdgeTransientSolver {
 
         let (f_j_owned, f_neu) = if let Some(pf) = cfg.precomputed_f_j {
             if pf.len() != n_edges {
-                return Err(format!(
-                    "precomputed_f_j length {} does not match n_edges {n_edges}",
-                    pf.len()
-                ));
+                return Err(format!("precomputed_f_j length {} does not match n_edges {n_edges}", pf.len()));
             }
             let (_, fn_v) = if cfg.neumann_h.is_empty() {
                 (Vec::new(), Vec::new())
@@ -2077,21 +1962,12 @@ impl EdgeTransientSolver {
             };
             (None, fn_v)
         } else {
-            let (fj, fn_v) = assemble_static_edge_rhs(
-                mesh,
-                caches,
-                n_edges,
-                cfg.elem_js,
-                cfg.js_fn,
-                cfg.neumann_h,
-            )?;
+            let (fj, fn_v) = assemble_static_edge_rhs(mesh, caches, n_edges, cfg.elem_js, cfg.js_fn, cfg.neumann_h)?;
             (Some(fj), fn_v)
         };
         let f_j: &[f64] = cfg.precomputed_f_j.unwrap_or_else(|| f_j_owned.as_deref().unwrap());
 
-        let use_ams_lin = n_v_free == 0
-            && matches!(cfg.gauge, EdgeGauge::Regularized { .. })
-            && cfg.ams_cg;
+        let use_ams_lin = n_v_free == 0 && matches!(cfg.gauge, EdgeGauge::Regularized { .. }) && cfg.ams_cg;
         let use_ams_nl = n_v_free == 0
             && matches!(cfg.gauge, EdgeGauge::Regularized { .. })
             && (cfg.ams_cg || n_a_free > TRANSIENT_AMS_MIN_DOFS);
@@ -2146,18 +2022,13 @@ impl EdgeTransientSolver {
             if any_nonzero_dir_a {
                 for &ei in &prep.dir_edge_elems {
                     let ec = &caches[ei];
-                    let ad: [f64; 6] = std::array::from_fn(|m| {
-                        if prep.is_dir_a[ec.edges[m]] { a_cur[ec.edges[m]] } else { 0.0 }
-                    });
+                    let ad: [f64; 6] =
+                        std::array::from_fn(|m| if prep.is_dir_a[ec.edges[m]] { a_cur[ec.edges[m]] } else { 0.0 });
                     if ad.iter().all(|&v| v == 0.0) {
                         continue;
                     }
                     let nu = prep.elem_nu_lin[ei];
-                    let reg_coef = if eps_reg > 0.0 {
-                        eps_reg * nu0 / (ec.h_e * ec.h_e)
-                    } else {
-                        0.0
-                    };
+                    let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
                     let mut b_dir = [0.0; 3];
                     for m in 0..6 {
                         b_dir = add3(b_dir, scale3(ec.curls[m], ad[m]));
@@ -2195,9 +2066,12 @@ impl EdgeTransientSolver {
             if any_nonzero_dir_v {
                 for &ei in &prep.dir_v_elems {
                     let ec = &caches[ei];
-                    let vd: [f64; 4] = std::array::from_fn(|k| {
-                        if prep.is_v_fixed_cond[ec.nodes[k]] { vt_cur[ec.nodes[k]] } else { 0.0 }
-                    });
+                    let vd: [f64; 4] =
+                        std::array::from_fn(
+                            |k| {
+                                if prep.is_v_fixed_cond[ec.nodes[k]] { vt_cur[ec.nodes[k]] } else { 0.0 }
+                            },
+                        );
                     if vd.iter().all(|&v| v == 0.0) {
                         continue;
                     }
@@ -2223,20 +2097,14 @@ impl EdgeTransientSolver {
                 }
             }
 
-            let sol = if let Some(sol) =
-                sparse_cache.solve_cached_numeric_only(n_tot, lin_dt_key, &rhs)
-            {
+            let sol = if let Some(sol) = sparse_cache.solve_cached_numeric_only(n_tot, lin_dt_key, &rhs) {
                 sol
             } else {
                 let mut trips = Vec::with_capacity(n_elems * 80);
                 for (ei, ec) in caches.iter().enumerate() {
                     let nu = prep.elem_nu_lin[ei];
                     let sig = ec.sigma;
-                    let reg_coef = if eps_reg > 0.0 {
-                        eps_reg * nu0 / (ec.h_e * ec.h_e)
-                    } else {
-                        0.0
-                    };
+                    let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
                     let m_coef = reg_coef + sig * inv_dt;
                     for m in 0..6 {
                         let Some(am) = prep.a_free_map[ec.edges[m]] else {
@@ -2245,8 +2113,7 @@ impl EdgeTransientSolver {
                         let cm = ec.curls[m];
                         for n in 0..6 {
                             if let Some(an) = prep.a_free_map[ec.edges[n]] {
-                                let kaa = ec.vol * nu * dot3(cm, ec.curls[n])
-                                    + m_coef * ec.mass[m][n];
+                                let kaa = ec.vol * nu * dot3(cm, ec.curls[n]) + m_coef * ec.mass[m][n];
                                 trips.push(Triplet::new(am, an, kaa));
                             }
                         }
@@ -2267,11 +2134,7 @@ impl EdgeTransientSolver {
                             if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
                                 for l in 0..4 {
                                     if let Some(vl) = prep.v_free_map[ec.nodes[l]] {
-                                        trips.push(Triplet::new(
-                                            n_a_free + vk,
-                                            n_a_free + vl,
-                                            coef * ec.k_vv[k][l],
-                                        ));
+                                        trips.push(Triplet::new(n_a_free + vk, n_a_free + vl, coef * ec.k_vv[k][l]));
                                     }
                                 }
                             }
@@ -2292,157 +2155,147 @@ impl EdgeTransientSolver {
             }
             iters_done = 1;
         } else if n_tot > 0 {
-            let assemble = |a_c: &[f64], vt_c: &[f64], with_tangent: bool| -> (Vec<f64>, f64, Vec<Triplet<usize, usize, f64>>) {
-                let mut r = vec![0.0; n_tot];
-                let mut obj = 0.0;
-                for ei in 0..n_edges {
-                    if let Some(da) = prep.a_free_map[ei] {
-                        let f = f_j[ei] + if f_neu.is_empty() { 0.0 } else { f_neu[ei] };
-                        r[da] -= f;
-                        obj -= f * a_c[ei];
+            let assemble =
+                |a_c: &[f64], vt_c: &[f64], with_tangent: bool| -> (Vec<f64>, f64, Vec<Triplet<usize, usize, f64>>) {
+                    let mut r = vec![0.0; n_tot];
+                    let mut obj = 0.0;
+                    for ei in 0..n_edges {
+                        if let Some(da) = prep.a_free_map[ei] {
+                            let f = f_j[ei] + if f_neu.is_empty() { 0.0 } else { f_neu[ei] };
+                            r[da] -= f;
+                            obj -= f * a_c[ei];
+                        }
                     }
-                }
-                let mut trips = if with_tangent {
-                    Vec::with_capacity(n_elems * 80)
-                } else {
-                    Vec::new()
-                };
+                    let mut trips = if with_tangent { Vec::with_capacity(n_elems * 80) } else { Vec::new() };
 
-                for ec in caches {
-                    let mat = &materials[ec.mat_idx];
-                    let sig = ec.sigma;
-                    let ae: [f64; 6] = std::array::from_fn(|m| a_c[ec.edges[m]]);
-                    let da: [f64; 6] = std::array::from_fn(|m| a_c[ec.edges[m]] - a_prev[ec.edges[m]]);
-                    let vte: [f64; 4] = std::array::from_fn(|k| vt_c[ec.nodes[k]]);
+                    for ec in caches {
+                        let mat = &materials[ec.mat_idx];
+                        let sig = ec.sigma;
+                        let ae: [f64; 6] = std::array::from_fn(|m| a_c[ec.edges[m]]);
+                        let da: [f64; 6] = std::array::from_fn(|m| a_c[ec.edges[m]] - a_prev[ec.edges[m]]);
+                        let vte: [f64; 4] = std::array::from_fn(|k| vt_c[ec.nodes[k]]);
 
-                    let mut b = [0.0; 3];
-                    for m in 0..6 {
-                        b = add3(b, scale3(ec.curls[m], ae[m]));
-                    }
-                    let b2 = dot3(b, b);
-                    let (nu, dnu, w_bh) = eval_mat_nu(mat, b2);
-                    let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
-                    let reg_coef = if eps_reg > 0.0 {
-                        eps_reg * nu0 / (ec.h_e * ec.h_e)
-                    } else {
-                        0.0
-                    };
+                        let mut b = [0.0; 3];
+                        for m in 0..6 {
+                            b = add3(b, scale3(ec.curls[m], ae[m]));
+                        }
+                        let b2 = dot3(b, b);
+                        let (nu, dnu, w_bh) = eval_mat_nu(mat, b2);
+                        let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
+                        let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
 
-                    obj += ec.vol * (w_bh - ec.nu_rec * dot3(ec.br_vec, b));
+                        obj += ec.vol * (w_bh - ec.nu_rec * dot3(ec.br_vec, b));
 
-                    let mut diss = 0.0;
-                    for m in 0..6 {
-                        let mut r_m = ec.vol * dot3(h, ec.curls[m]);
-                        if reg_coef > 0.0 {
-                            for n in 0..6 {
-                                let val = reg_coef * ec.mass[m][n] * ae[n];
-                                r_m += val;
-                                obj += 0.5 * ae[m] * val;
+                        let mut diss = 0.0;
+                        for m in 0..6 {
+                            let mut r_m = ec.vol * dot3(h, ec.curls[m]);
+                            if reg_coef > 0.0 {
+                                for n in 0..6 {
+                                    let val = reg_coef * ec.mass[m][n] * ae[n];
+                                    r_m += val;
+                                    obj += 0.5 * ae[m] * val;
+                                }
+                            }
+                            if sig > 0.0 {
+                                for n in 0..6 {
+                                    let term = sig * inv_dt * ec.mass[m][n] * da[n];
+                                    r_m += term;
+                                    diss += da[m] * ec.mass[m][n] * da[n];
+                                }
+                                for k in 0..4 {
+                                    let term = sig * inv_dt * ec.c_av[m][k] * vte[k];
+                                    r_m += term;
+                                    diss += 2.0 * da[m] * ec.c_av[m][k] * vte[k];
+                                }
+                            }
+                            if let Some(am) = prep.a_free_map[ec.edges[m]] {
+                                r[am] += r_m;
                             }
                         }
                         if sig > 0.0 {
-                            for n in 0..6 {
-                                let term = sig * inv_dt * ec.mass[m][n] * da[n];
-                                r_m += term;
-                                diss += da[m] * ec.mass[m][n] * da[n];
-                            }
                             for k in 0..4 {
-                                let term = sig * inv_dt * ec.c_av[m][k] * vte[k];
-                                r_m += term;
-                                diss += 2.0 * da[m] * ec.c_av[m][k] * vte[k];
+                                let mut r_k = 0.0;
+                                for m in 0..6 {
+                                    r_k += sig * inv_dt * ec.c_av[m][k] * da[m];
+                                }
+                                for l in 0..4 {
+                                    r_k += sig * inv_dt * ec.k_vv[k][l] * vte[l];
+                                    diss += vte[k] * ec.k_vv[k][l] * vte[l];
+                                }
+                                if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                    r[n_a_free + vk] += r_k;
+                                }
                             }
+                            obj += 0.5 * sig * inv_dt * diss;
                         }
-                        if let Some(am) = prep.a_free_map[ec.edges[m]] {
-                            r[am] += r_m;
-                        }
-                    }
-                    if sig > 0.0 {
-                        for k in 0..4 {
-                            let mut r_k = 0.0;
-                            for m in 0..6 {
-                                r_k += sig * inv_dt * ec.c_av[m][k] * da[m];
-                            }
-                            for l in 0..4 {
-                                r_k += sig * inv_dt * ec.k_vv[k][l] * vte[l];
-                                diss += vte[k] * ec.k_vv[k][l] * vte[l];
-                            }
-                            if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
-                                r[n_a_free + vk] += r_k;
-                            }
-                        }
-                        obj += 0.5 * sig * inv_dt * diss;
-                    }
 
-                    if with_tangent {
-                        let dh_db = nu + 2.0 * b2 * dnu;
-                        let dnu_eff = if dh_db < 0.05 * nu0 {
-                            (0.05 * nu0 - nu) / (2.0 * b2.max(1e-30))
-                        } else {
-                            dnu
-                        };
-                        let d_nu = [
-                            [
-                                nu + 2.0 * dnu_eff * b[0] * b[0],
-                                2.0 * dnu_eff * b[0] * b[1],
-                                2.0 * dnu_eff * b[0] * b[2],
-                            ],
-                            [
-                                2.0 * dnu_eff * b[1] * b[0],
-                                nu + 2.0 * dnu_eff * b[1] * b[1],
-                                2.0 * dnu_eff * b[1] * b[2],
-                            ],
-                            [
-                                2.0 * dnu_eff * b[2] * b[0],
-                                2.0 * dnu_eff * b[2] * b[1],
-                                nu + 2.0 * dnu_eff * b[2] * b[2],
-                            ],
-                        ];
-                        for m in 0..6 {
-                            let Some(am) = prep.a_free_map[ec.edges[m]] else {
-                                continue;
-                            };
-                            let cm = ec.curls[m];
-                            let dcm = [
-                                d_nu[0][0] * cm[0] + d_nu[0][1] * cm[1] + d_nu[0][2] * cm[2],
-                                d_nu[1][0] * cm[0] + d_nu[1][1] * cm[1] + d_nu[1][2] * cm[2],
-                                d_nu[2][0] * cm[0] + d_nu[2][1] * cm[1] + d_nu[2][2] * cm[2],
+                        if with_tangent {
+                            let dh_db = nu + 2.0 * b2 * dnu;
+                            let dnu_eff =
+                                if dh_db < 0.05 * nu0 { (0.05 * nu0 - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
+                            let d_nu = [
+                                [
+                                    nu + 2.0 * dnu_eff * b[0] * b[0],
+                                    2.0 * dnu_eff * b[0] * b[1],
+                                    2.0 * dnu_eff * b[0] * b[2],
+                                ],
+                                [
+                                    2.0 * dnu_eff * b[1] * b[0],
+                                    nu + 2.0 * dnu_eff * b[1] * b[1],
+                                    2.0 * dnu_eff * b[1] * b[2],
+                                ],
+                                [
+                                    2.0 * dnu_eff * b[2] * b[0],
+                                    2.0 * dnu_eff * b[2] * b[1],
+                                    nu + 2.0 * dnu_eff * b[2] * b[2],
+                                ],
                             ];
-                            for n in 0..6 {
-                                if let Some(an) = prep.a_free_map[ec.edges[n]] {
-                                    let kaa = ec.vol * dot3(dcm, ec.curls[n])
-                                        + (reg_coef + sig * inv_dt) * ec.mass[m][n];
-                                    trips.push(Triplet::new(am, an, kaa));
+                            for m in 0..6 {
+                                let Some(am) = prep.a_free_map[ec.edges[m]] else {
+                                    continue;
+                                };
+                                let cm = ec.curls[m];
+                                let dcm = [
+                                    d_nu[0][0] * cm[0] + d_nu[0][1] * cm[1] + d_nu[0][2] * cm[2],
+                                    d_nu[1][0] * cm[0] + d_nu[1][1] * cm[1] + d_nu[1][2] * cm[2],
+                                    d_nu[2][0] * cm[0] + d_nu[2][1] * cm[1] + d_nu[2][2] * cm[2],
+                                ];
+                                for n in 0..6 {
+                                    if let Some(an) = prep.a_free_map[ec.edges[n]] {
+                                        let kaa =
+                                            ec.vol * dot3(dcm, ec.curls[n]) + (reg_coef + sig * inv_dt) * ec.mass[m][n];
+                                        trips.push(Triplet::new(am, an, kaa));
+                                    }
+                                }
+                                if sig > 0.0 {
+                                    for k in 0..4 {
+                                        if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                            let cav = sig * inv_dt * ec.c_av[m][k];
+                                            trips.push(Triplet::new(am, n_a_free + vk, cav));
+                                            trips.push(Triplet::new(n_a_free + vk, am, cav));
+                                        }
+                                    }
                                 }
                             }
                             if sig > 0.0 {
                                 for k in 0..4 {
                                     if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
-                                        let cav = sig * inv_dt * ec.c_av[m][k];
-                                        trips.push(Triplet::new(am, n_a_free + vk, cav));
-                                        trips.push(Triplet::new(n_a_free + vk, am, cav));
-                                    }
-                                }
-                            }
-                        }
-                        if sig > 0.0 {
-                            for k in 0..4 {
-                                if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
-                                    for l in 0..4 {
-                                        if let Some(vl) = prep.v_free_map[ec.nodes[l]] {
-                                            trips.push(Triplet::new(
-                                                n_a_free + vk,
-                                                n_a_free + vl,
-                                                sig * inv_dt * ec.k_vv[k][l],
-                                            ));
+                                        for l in 0..4 {
+                                            if let Some(vl) = prep.v_free_map[ec.nodes[l]] {
+                                                trips.push(Triplet::new(
+                                                    n_a_free + vk,
+                                                    n_a_free + vl,
+                                                    sig * inv_dt * ec.k_vv[k][l],
+                                                ));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                (r, obj, trips)
-            };
+                    (r, obj, trips)
+                };
 
             let mut r0_norm = 0.0;
             for it in 0..cfg.max_newton_iters.max(1) {
@@ -2507,9 +2360,7 @@ impl EdgeTransientSolver {
                         }
                         let (r_t, obj_t, _) = assemble(&a_next, &vt_next, false);
                         let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
-                        if obj_t <= obj0 + 1e-4 * alpha * slope
-                            || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm)
-                        {
+                        if obj_t <= obj0 + 1e-4 * alpha * slope || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm) {
                             break;
                         }
                         alpha *= 0.5;
@@ -2526,9 +2377,8 @@ impl EdgeTransientSolver {
                 vt_cur = vt_next;
                 iters_done = it + 1;
 
-                let state_norm = (a_cur.iter().map(|v| v * v).sum::<f64>()
-                    + vt_cur.iter().map(|v| v * v).sum::<f64>())
-                .sqrt();
+                let state_norm =
+                    (a_cur.iter().map(|v| v * v).sum::<f64>() + vt_cur.iter().map(|v| v * v).sum::<f64>()).sqrt();
                 if dnorm2.sqrt() <= cfg.rel_tol * (state_norm + 1e-15) {
                     break;
                 }
@@ -2558,11 +2408,7 @@ impl EdgeTransientSolver {
             let b2 = dot3(b, b);
             let (nu, _, w_bh) = eval_mat_nu(mat, b2);
             let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
-            let w_e = if mat.pm.is_some() {
-                mat.bh.energy_density(norm3(sub3(b, ec.br_vec)))
-            } else {
-                w_bh
-            };
+            let w_e = if mat.pm.is_some() { mat.bh.energy_density(norm3(sub3(b, ec.br_vec))) } else { w_bh };
             energy += ec.vol * w_e;
             max_b = max_b.max(norm3(b));
 
@@ -2645,15 +2491,7 @@ pub fn recover_node_b_tet4(mesh: &Mesh, elem_b: &[[f64; 3]]) -> Vec<[f64; 3]> {
             vol_sum[ni] += w;
         }
     }
-    (0..n_nodes)
-        .map(|i| {
-            if vol_sum[i] > 0.0 {
-                scale3(acc[i], 1.0 / vol_sum[i])
-            } else {
-                [0.0; 3]
-            }
-        })
-        .collect()
+    (0..n_nodes).map(|i| if vol_sum[i] > 0.0 { scale3(acc[i], 1.0 / vol_sum[i]) } else { [0.0; 3] }).collect()
 }
 
 /// Volumetric Lorentz force $\int \mathbf{J}\times\mathbf{B}\,d\Omega$ [N] and torque
@@ -2669,11 +2507,7 @@ pub fn lorentz_force_and_torque(
     let mut f_tot = [0.0; 3];
     let mut t_tot = [0.0; 3];
     for (ei, e) in mesh.elems.iter().enumerate() {
-        if !target.contains(&mesh.elem_region_of(ei))
-            || ei >= elem_j.len()
-            || ei >= elem_b.len()
-            || e.len() < 4
-        {
+        if !target.contains(&mesh.elem_region_of(ei)) || ei >= elem_j.len() || ei >= elem_b.len() || e.len() < 4 {
             continue;
         }
         let xe: [[f64; 3]; 4] = std::array::from_fn(|k| mesh.nodes[e[k] as usize]);

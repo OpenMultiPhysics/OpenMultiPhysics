@@ -45,12 +45,31 @@ pub struct Mech {
 
 impl Mech {
     pub fn new(j: f64, b: f64, load: FnSpec, load_quad: f64, omega0: f64, theta0: f64) -> Mech {
-        Mech { j: j.max(1e-12), b, load, load_quad, omega: omega0, theta: theta0, alpha: 0.0, ext: false, ext_w0: 0.0, ext_acc: 0.0, ext_t0: 0.0, t_int: 0.0, te: 0.0, k_s: 0.0 }
+        Mech {
+            j: j.max(1e-12),
+            b,
+            load,
+            load_quad,
+            omega: omega0,
+            theta: theta0,
+            alpha: 0.0,
+            ext: false,
+            ext_w0: 0.0,
+            ext_acc: 0.0,
+            ext_t0: 0.0,
+            t_int: 0.0,
+            te: 0.0,
+            k_s: 0.0,
+        }
     }
 
     /// Speed assumed over the step from `t` to `t + h` (mid-step prediction).
     pub fn predict(&self, t: f64, h: f64) -> f64 {
-        if self.ext { self.ext_w0 + self.ext_acc * (t + 0.5 * h - self.ext_t0) } else { self.omega + 0.5 * h * self.alpha }
+        if self.ext {
+            self.ext_w0 + self.ext_acc * (t + 0.5 * h - self.ext_t0)
+        } else {
+            self.omega + 0.5 * h * self.alpha
+        }
     }
 
     /// Advances the rotor over the step ending at `t1` with the electromagnetic torque (mean over the step).
@@ -62,7 +81,8 @@ impl Mech {
             let tl = self.load.eval(t1) + self.load_quad * w0 * w0.abs();
             // spring with the trapezoidal position θ1 = θ0 + h·(ω0 + ω1)/2 (unconditionally stable)
             let ks = self.k_s;
-            self.omega = (self.j * w0 + h * (te_mean - tl - ks * (self.theta + 0.5 * h * w0))) / (self.j + h * self.b + 0.5 * ks * h * h);
+            self.omega = (self.j * w0 + h * (te_mean - tl - ks * (self.theta + 0.5 * h * w0)))
+                / (self.j + h * self.b + 0.5 * ks * h * h);
         }
         self.alpha = (self.omega - w0) / h;
         self.theta = theta_end.unwrap_or(self.theta + 0.5 * h * (w0 + self.omega));
@@ -223,7 +243,10 @@ impl Pmsm {
         let a = Mat { n: 2, a: vec![cf.a0 - m[0][0], -m[0][1], -m[1][0], cf.a0 - m[1][1]] };
         let s = a.inverse().unwrap_or_else(|| Mat::identity(2));
         // derivative at the start of the step (terminal voltage of the last solution)
-        let f0 = [m[0][0] * self.psi[0] + m[0][1] * self.psi[1] + self.vdq[0] + c[0], m[1][0] * self.psi[0] + m[1][1] * self.psi[1] + self.vdq[1] + c[1]];
+        let f0 = [
+            m[0][0] * self.psi[0] + m[0][1] * self.psi[1] + self.vdq[0] + c[0],
+            m[1][0] * self.psi[0] + m[1][1] * self.psi[1] + self.vdq[1] + c[1],
+        ];
         let rhs = [
             -cf.a1 * self.psi[0] - cf.a2 * self.psi_m[0] - cf.b1 * f0[0] + c[0],
             -cf.a1 * self.psi[1] - cf.a2 * self.psi_m[1] - cf.b1 * f0[1] + c[1],
@@ -335,7 +358,34 @@ pub struct Im {
 
 impl Im {
     pub fn new(nodes: [usize; 3], pp: f64, rs: f64, rr: f64, lsgm: f64, lm: f64, mech: Mech) -> Im {
-        Im { nodes, pp, rs, rr, rs0: rs, rr0: rr, heat: None, lsgm, lm, mech, x: [0.0; 4], x_m: [0.0; 4], vab: [0.0; 2], y: [[0.0; 2]; 2], ieq: [0.0; 2], x1_0: [0.0; 4], s_h2: Mat::zeros(4), iab: [0.0; 2], iabc: [0.0; 3], vabc: [0.0; 3], te: 0.0, p_el: 0.0, p_cu: 0.0, th_e: 0.0, e_el: 0.0, p_el_prev: 0.0 }
+        Im {
+            nodes,
+            pp,
+            rs,
+            rr,
+            rs0: rs,
+            rr0: rr,
+            heat: None,
+            lsgm,
+            lm,
+            mech,
+            x: [0.0; 4],
+            x_m: [0.0; 4],
+            vab: [0.0; 2],
+            y: [[0.0; 2]; 2],
+            ieq: [0.0; 2],
+            x1_0: [0.0; 4],
+            s_h2: Mat::zeros(4),
+            iab: [0.0; 2],
+            iabc: [0.0; 3],
+            vabc: [0.0; 3],
+            te: 0.0,
+            p_el: 0.0,
+            p_cu: 0.0,
+            th_e: 0.0,
+            e_el: 0.0,
+            p_el_prev: 0.0,
+        }
     }
 
     fn current(&self, x: [f64; 4]) -> [f64; 2] {
@@ -460,7 +510,28 @@ pub struct Dcm {
 
 impl Dcm {
     pub fn new(p: usize, n: usize, ra: f64, la: f64, k: f64, mech: Mech) -> Dcm {
-        Dcm { p, n, ra, ra0: ra, heat: None, la, k, mech, i: 0.0, i_m: 0.0, vl: 0.0, te: 0.0, v: 0.0, p_el: 0.0, p_cu: 0.0, e_el: 0.0, p_el_prev: 0.0, linear: false, bl_fn: None, sd: 0.0 }
+        Dcm {
+            p,
+            n,
+            ra,
+            ra0: ra,
+            heat: None,
+            la,
+            k,
+            mech,
+            i: 0.0,
+            i_m: 0.0,
+            vl: 0.0,
+            te: 0.0,
+            v: 0.0,
+            p_el: 0.0,
+            p_cu: 0.0,
+            e_el: 0.0,
+            p_el_prev: 0.0,
+            linear: false,
+            bl_fn: None,
+            sd: 0.0,
+        }
     }
 
     /// Re-synchronizes the rotor (or the coil) with the shaft state (see [`Mech::sync`]); the force factor Bl(x) of a

@@ -174,11 +174,7 @@ pub fn evaluate_bioreactor_steady(spec: &BioreactorSpec) -> BioreactorHydroMetri
     let eta_min = if eps_max > 1e-18 { (nu.powi(3) / eps_max).powf(0.25) } else { f64::INFINITY };
     let tau_max = mu * (eps_max / nu).sqrt();
 
-    let theta_95 = if n_rps > 1e-9 {
-        (5.20 / (n_rps * np.cbrt())) * (t_d / d_i).powi(2)
-    } else {
-        f64::INFINITY
-    };
+    let theta_95 = if n_rps > 1e-9 { (5.20 / (n_rps * np.cbrt())) * (t_d / d_i).powi(2) } else { f64::INFINITY };
 
     let u_s = spec.gas_flow_m3_s.max(0.0) / area;
     let k_l_a = if u_s > 0.0 && pv > 0.0 {

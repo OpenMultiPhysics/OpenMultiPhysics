@@ -84,7 +84,8 @@ pub trait BodyLaw: Send {
 }
 
 /// Callback signature of `omp_bodybody_law_add`.
-pub type LawFn = unsafe extern "C" fn(ctx: *mut c_void, mode: c_int, input: *const f64, out: *mut f64, nout: c_int) -> c_int;
+pub type LawFn =
+    unsafe extern "C" fn(ctx: *mut c_void, mode: c_int, input: *const f64, out: *mut f64, nout: c_int) -> c_int;
 /// Destructor of the callback context (called by the bridge when the load is destroyed).
 pub type FreeFn = unsafe extern "C" fn(ctx: *mut c_void);
 
@@ -111,6 +112,7 @@ pub fn into_handle(law: Box<dyn BodyLaw>) -> Handle {
 /// `ctx` must come from [`into_handle`] and not have been freed.
 pub unsafe fn call(ctx: *mut c_void, mode: i32, s: &RelState, out: &mut [f64]) -> i32 {
     let input = s.to_array();
+    // SAFETY: Caller guarantees `ctx` is a live `into_handle` pointer; `input` and `out` are valid slices.
     unsafe { law_call(ctx, mode as c_int, input.as_ptr(), out.as_mut_ptr(), out.len() as c_int) }
 }
 
@@ -231,7 +233,10 @@ mod tests {
         for a in [-7.0f64, -3.2, -std::f64::consts::PI, 0.0, 3.0, std::f64::consts::PI, 9.5] {
             let w = wrap_pi(a);
             assert!(w > -std::f64::consts::PI - 1e-15 && w <= std::f64::consts::PI + 1e-15, "{a} -> {w}");
-            assert!(((a - w) / (2.0 * std::f64::consts::PI)).fract().abs() < 1e-12 || ((a - w) / (2.0 * std::f64::consts::PI)).fract().abs() > 1.0 - 1e-12);
+            assert!(
+                ((a - w) / (2.0 * std::f64::consts::PI)).fract().abs() < 1e-12
+                    || ((a - w) / (2.0 * std::f64::consts::PI)).fract().abs() > 1.0 - 1e-12
+            );
         }
     }
 }

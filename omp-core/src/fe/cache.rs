@@ -27,13 +27,7 @@ pub struct KeyedOnce<V> {
 
 impl<V: Clone> KeyedOnce<V> {
     pub fn new(cap: usize) -> Self {
-        KeyedOnce {
-            map: Mutex::new(CacheInner {
-                entries: HashMap::new(),
-                tick: 0,
-            }),
-            cap,
-        }
+        KeyedOnce { map: Mutex::new(CacheInner { entries: HashMap::new(), tick: 0 }), cap }
     }
 
     fn slot(&self, key: &str) -> Slot<V> {
@@ -49,11 +43,7 @@ impl<V: Clone> KeyedOnce<V> {
             // threads that already hold a `Slot<V>` keep their `Arc` alive.
             let target_keep = self.cap / 2;
             let to_remove = inner.entries.len().saturating_sub(target_keep).max(1);
-            let mut by_age: Vec<(u64, String)> = inner
-                .entries
-                .iter()
-                .map(|(k, (_, t))| (*t, k.clone()))
-                .collect();
+            let mut by_age: Vec<(u64, String)> = inner.entries.iter().map(|(k, (_, t))| (*t, k.clone())).collect();
             by_age.sort_unstable_by_key(|(t, _)| *t);
             for (_, k) in by_age.into_iter().take(to_remove) {
                 inner.entries.remove(&k);
@@ -154,7 +144,10 @@ mod tests {
                         started.fetch_add(1, Ordering::SeqCst);
                         let t0 = std::time::Instant::now();
                         while started.load(Ordering::SeqCst) < 2 {
-                            assert!(t0.elapsed() < Duration::from_secs(10), "the other key's computation never started: the cache serialises keys");
+                            assert!(
+                                t0.elapsed() < Duration::from_secs(10),
+                                "the other key's computation never started: the cache serialises keys"
+                            );
                             std::thread::yield_now();
                         }
                         v

@@ -21,5 +21,5 @@ pub mod journal;
 pub mod law;
 pub mod rolling;
 
-pub use comp::{KINDS, defs, is_bearing, law_from_params, validate};
+pub use comp::{KINDS, channel_notes, defs, is_bearing, law_from_params, specific_help, validate};
 pub use law::{BodyLaw, RelState};

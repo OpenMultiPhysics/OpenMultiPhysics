@@ -2,13 +2,13 @@
 
 # Magnetics, Liquid-Metal MHD, STOP Optics & RF Waveguides
 
-OpenMultiPhysics includes pure-Rust solvers for 0D/2D/3D low-frequency magnetics (`omp/src/mag/`), liquid-metal MHD blanket ducts and general-purpose academic point kinetics (`omp/src/mhd/`), Structural-Thermal-Optical Performance / STOP analysis (`omp/src/optics/`), and 2D frequency-domain RF waveguides and wave inverse design (`omp/src/pde/rf.rs`, `omp/src/pde/rf_topopt_comps.rs`, `omp/src/topopt/`).
+OpenMultiPhysics includes pure-Rust solvers for 0D/2D/3D low-frequency magnetics (`omp-core/src/mag/`), liquid-metal MHD blanket ducts and general-purpose academic point kinetics (`omp-core/src/mhd/`), Structural-Thermal-Optical Performance / STOP analysis (`omp-core/src/optics/`), and 2D frequency-domain RF waveguides and wave inverse design (`omp-core/src/pde/rf.rs`, `omp-core/src/pde/rf_topopt_comps.rs`, `omp-core/src/topopt/`).
 
 ---
 
 ## Magnetics (`mag_*`)
 
-Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FEA)*, pure-Rust numerical core in `omp/src/mag/`) model 0D reluctance networks and 2D planar, 2D axisymmetric, and 3D magnetic finite-element domains using `faer` 0.24 sparse direct solvers and `num-complex` phasors, coupled implicitly or explicitly to electrical circuits (`el_*`), thermal networks (`th_*`), control blocks (`ctl_pid`), and Project Chrono mechanics.
+Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FEA)*, pure-Rust numerical core in `omp-core/src/mag/`) model 0D reluctance networks and 2D planar, 2D axisymmetric, and 3D magnetic finite-element domains using `faer` 0.24 sparse direct solvers and `num-complex` phasors, coupled implicitly or explicitly to electrical circuits (`el_*`), thermal networks (`th_*`), control blocks (`ctl_pid`), and Project Chrono mechanics.
 
 * **Materials & core losses** (`materials.rs`, `loss.rs`):
   * *Nonlinear $B(H)$ curves*: odd cubic regularization near $B = 0$ joined to Fritsch–Carlson $C^1$ monotone piecewise cubic Hermite interpolation (PCHIP) with an asymptotic $\mu_0$ slope above $H_{\max}$, guaranteeing a strictly symmetric positive-definite differential reluctivity tensor $\nu\,\mathbf{I} + 2\nu'\,\mathbf{B}\mathbf{B}^T$. Built-in presets are generic class-level analytic Fröhlich–Kennelly-type fits (values from open sources, cited in the code): *Silicon steel M19* (non-oriented electrical steel, M19-class), *M270-35A* (0.35 mm class), *Ferrite N87* (MnZn power ferrite), *1018 Steel*, *Permendur 49* (Fe-49Co-2V), *Cast iron*, or a `Custom` $B(H)$ table.
@@ -44,9 +44,9 @@ Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FE
 
 ---
 
-## Liquid-metal MHD & academic point kinetics (`omp/src/mhd/`)
+## Liquid-metal MHD & academic point kinetics (`omp-core/src/mhd/`)
 
-`omp/src/mhd/` provides two standalone study components (`mhd_blanket_duct` and `th_point_kinetics`; each runs on its own without wiring to other families) grounded in open textbook and peer-reviewed literature:
+`omp-core/src/mhd/` provides two standalone study components (`mhd_blanket_duct` and `th_point_kinetics`; each runs on its own without wiring to other families) grounded in open textbook and peer-reviewed literature:
 
 | Kind | Physics Core | Key Parameters (defaults) | Primary Outputs |
 |---|---|---|---|
@@ -76,9 +76,9 @@ Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FE
 
 ---
 
-## Structural-Thermal-Optical Performance — STOP (`omp/src/optics/`)
+## Structural-Thermal-Optical Performance — STOP (`omp-core/src/optics/`)
 
-`omp/src/optics/` couples Chrono thermo-elastic finite-element deformations and temperature fields to sequential 3D geometric ray-tracing, Zernike wavefront decomposition, Fourier-optics PSF / MTF evaluation, and focus athermalization:
+`omp-core/src/optics/` couples Chrono thermo-elastic finite-element deformations and temperature fields to sequential 3D geometric ray-tracing, Zernike wavefront decomposition, Fourier-optics PSF / MTF evaluation, and focus athermalization:
 
 * **Sequential 3D ray-tracing (`raytrace.rs`)**: traces rays (`Ray`, `OpticalSystem`, `PupilTraceResult`) through spherical, conic/aspheric, and FE-deformed (`FeSagGrid`) surfaces (`SurfaceShape`, `SurfaceInteraction`). Built-in dispersion and thermo-optic media (`OpticalMaterial`) evaluate 3-term Sellmeier dispersion $n(\lambda, T)$ plus linear $dn/dT$ and CTE: `Vacuum`, `Air`, `Bk7`, `FusedSilica` (Malitson 1965), `CaF2` (Malitson 1963), `ZnSe` (Tatian 1984), `CustomSellmeier`, and `Constant` (Ghosh 1998; Born & Wolf 1999).
 * **Thermo-elastic FE bridge (`fe_bridge.rs`)**: `evaluate_stop_from_fe_result` / `extract_surface_sag_grid_from_fe` projects deformed 3D `fe_solid` surface nodes onto regular `FeSagGrid` sag maps (default `65 × 65`) via global 2D Thin-Plate Spline (TPS) interpolation augmented with a quadratic polynomial basis $[1, u, v, u^2, uv, v^2]$ (Duchon 1977; Bookstein 1989), automatically switching to local weighted quadratic MLS above `1500` surface nodes. Supports explicit or auto-detected `FeSurfaceFrame`, configurable `StopFeOptions` (field angle, wavelength, reference temperature, pupil grid `31 × 31`, optional active image-plane refocusing, and piston/tilt removal).
@@ -95,7 +95,7 @@ Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FE
 
 ## RF waveguides & wave inverse design (`rf_waveguide_2d`, `topopt_wave`)
 
-Two 2D frequency-domain wave study components (`omp/src/pde/rf.rs`, `omp/src/pde/rf_topopt_comps.rs`, `omp/src/topopt/eval_wave.rs`, `omp/src/topopt/comps.rs`) handle high-frequency electromagnetics and wave-based topology optimization. `rf_waveguide_2d` runs either standalone or wired via `domain` [Magnetic] to `topopt_wave`; `topopt_wave` follows the model-map workflow (not standalone — wire the waveguide or acoustic domain and its excitations first, then wire `topopt_wave` to the domain):
+Two 2D frequency-domain wave study components (`omp-core/src/pde/rf.rs`, `omp-core/src/pde/rf_topopt_comps.rs`, `omp-core/src/topopt/eval_wave.rs`, `omp-core/src/topopt/comps/`) handle high-frequency electromagnetics and wave-based topology optimization. `rf_waveguide_2d` runs either standalone or wired via `domain` [Magnetic] to `topopt_wave`; `topopt_wave` follows the model-map workflow (not standalone — wire the waveguide or acoustic domain and its excitations first, then wire `topopt_wave` to the domain):
 
 | Kind | Model-map wiring | Physics Core | Key Parameters (defaults) | Primary Outputs |
 |---|---|---|---|---|

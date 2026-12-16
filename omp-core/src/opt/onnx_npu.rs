@@ -174,8 +174,7 @@ struct OrtApiBase {
 type OrtGetApiBaseFn = unsafe extern "system" fn() -> *const OrtApiBase;
 type AppendCoremlLegacyFn =
     unsafe extern "system" fn(options: *mut OrtSessionOptions, coreml_flags: u32) -> *mut OrtStatus;
-type AppendDmlLegacyFn =
-    unsafe extern "system" fn(options: *mut OrtSessionOptions, device_id: c_int) -> *mut OrtStatus;
+type AppendDmlLegacyFn = unsafe extern "system" fn(options: *mut OrtSessionOptions, device_id: c_int) -> *mut OrtStatus;
 
 type FnGetErrorMessage = unsafe extern "system" fn(*const OrtStatus) -> *const c_char;
 type FnCreateEnv = unsafe extern "system" fn(c_int, *const c_char, *mut *mut OrtEnv) -> *mut OrtStatus;
@@ -196,10 +195,8 @@ type FnRun = unsafe extern "system" fn(
     usize,
     *mut *mut OrtValue,
 ) -> *mut OrtStatus;
-type FnCreateSessionOptions =
-    unsafe extern "system" fn(*mut *mut OrtSessionOptions) -> *mut OrtStatus;
-type FnSetGraphOptLevel =
-    unsafe extern "system" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus;
+type FnCreateSessionOptions = unsafe extern "system" fn(*mut *mut OrtSessionOptions) -> *mut OrtStatus;
+type FnSetGraphOptLevel = unsafe extern "system" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus;
 type FnSetNumThreads = unsafe extern "system" fn(*mut OrtSessionOptions, c_int) -> *mut OrtStatus;
 type FnCreateTensorWithData = unsafe extern "system" fn(
     *const OrtMemoryInfo,
@@ -210,14 +207,12 @@ type FnCreateTensorWithData = unsafe extern "system" fn(
     c_int,
     *mut *mut OrtValue,
 ) -> *mut OrtStatus;
-type FnGetTensorMutableData =
-    unsafe extern "system" fn(*mut OrtValue, *mut *mut c_void) -> *mut OrtStatus;
+type FnGetTensorMutableData = unsafe extern "system" fn(*mut OrtValue, *mut *mut c_void) -> *mut OrtStatus;
 type FnGetTensorShapeElemCount =
     unsafe extern "system" fn(*const OrtTensorTypeAndShapeInfo, *mut usize) -> *mut OrtStatus;
 type FnGetTensorTypeAndShape =
     unsafe extern "system" fn(*const OrtValue, *mut *mut OrtTensorTypeAndShapeInfo) -> *mut OrtStatus;
-type FnCreateCpuMemoryInfo =
-    unsafe extern "system" fn(c_int, c_int, *mut *mut OrtMemoryInfo) -> *mut OrtStatus;
+type FnCreateCpuMemoryInfo = unsafe extern "system" fn(c_int, c_int, *mut *mut OrtMemoryInfo) -> *mut OrtStatus;
 type FnReleaseEnv = unsafe extern "system" fn(*mut OrtEnv);
 type FnReleaseStatus = unsafe extern "system" fn(*mut OrtStatus);
 type FnReleaseMemoryInfo = unsafe extern "system" fn(*mut OrtMemoryInfo);
@@ -225,10 +220,8 @@ type FnReleaseSession = unsafe extern "system" fn(*mut OrtSession);
 type FnReleaseValue = unsafe extern "system" fn(*mut OrtValue);
 type FnReleaseTensorTypeInfo = unsafe extern "system" fn(*mut OrtTensorTypeAndShapeInfo);
 type FnReleaseSessionOptions = unsafe extern "system" fn(*mut OrtSessionOptions);
-type FnGetAvailableProviders =
-    unsafe extern "system" fn(*mut *mut *mut c_char, *mut c_int) -> *mut OrtStatus;
-type FnReleaseAvailableProviders =
-    unsafe extern "system" fn(*mut *mut c_char, c_int) -> *mut OrtStatus;
+type FnGetAvailableProviders = unsafe extern "system" fn(*mut *mut *mut c_char, *mut c_int) -> *mut OrtStatus;
+type FnReleaseAvailableProviders = unsafe extern "system" fn(*mut *mut c_char, c_int) -> *mut OrtStatus;
 type FnAppendExecutionProvider = unsafe extern "system" fn(
     *mut OrtSessionOptions,
     *const c_char,
@@ -473,10 +466,7 @@ impl Drop for OrtSessionHandle {
 impl OrtSessionHandle {
     fn run_f32(&self, input_f32: &[f32], batch_size: usize, dim: usize) -> Result<Vec<f64>, String> {
         let api = &self.runtime.api;
-        let sess_guard = self
-            .state
-            .lock()
-            .map_err(|_| "ONNX Runtime session lock poisoned".to_string())?;
+        let sess_guard = self.state.lock().map_err(|_| "ONNX Runtime session lock poisoned".to_string())?;
         let session = sess_guard.session;
         let mem_info = sess_guard.mem_info;
         if session.is_null() || mem_info.is_null() {
@@ -543,17 +533,12 @@ impl OrtSessionHandle {
             )?;
         }
         if elem_count != batch_size {
-            return Err(format!(
-                "ONNX Runtime output element count mismatch: expected {batch_size}, got {elem_count}"
-            ));
+            return Err(format!("ONNX Runtime output element count mismatch: expected {batch_size}, got {elem_count}"));
         }
 
         let mut data_ptr: *mut c_void = ptr::null_mut();
         unsafe {
-            api.check_status(
-                (api.get_tensor_mutable_data)(out_val.ptr, &mut data_ptr),
-                "GetTensorMutableData",
-            )?;
+            api.check_status((api.get_tensor_mutable_data)(out_val.ptr, &mut data_ptr), "GetTensorMutableData")?;
         }
         if data_ptr.is_null() {
             return Err("ONNX Runtime output tensor data pointer is null".to_string());
@@ -583,10 +568,7 @@ impl OrtSessionHandle {
         out: &mut Vec<f64>,
     ) -> Result<(), String> {
         let api = &self.runtime.api;
-        let mut sess_guard = self
-            .state
-            .lock()
-            .map_err(|_| "ONNX Runtime session lock poisoned".to_string())?;
+        let mut sess_guard = self.state.lock().map_err(|_| "ONNX Runtime session lock poisoned".to_string())?;
         let state = &mut *sess_guard;
         if state.session.is_null() || state.mem_info.is_null() {
             return Err("ONNX Runtime session handle is null".to_string());
@@ -672,22 +654,17 @@ impl OrtSessionHandle {
 
         let mut data_ptr: *mut c_void = ptr::null_mut();
         unsafe {
-            api.check_status(
-                (api.get_tensor_mutable_data)(out_val.ptr, &mut data_ptr),
-                "GetTensorMutableData",
-            )?;
+            api.check_status((api.get_tensor_mutable_data)(out_val.ptr, &mut data_ptr), "GetTensorMutableData")?;
         }
         if data_ptr.is_null() {
             return Err("ONNX Runtime output tensor data pointer is null".to_string());
         }
         out.clear();
         if output_is_f64 {
-            let out_slice =
-                unsafe { std::slice::from_raw_parts(data_ptr as *const f64, elem_count) };
+            let out_slice = unsafe { std::slice::from_raw_parts(data_ptr as *const f64, elem_count) };
             out.extend_from_slice(out_slice);
         } else {
-            let out_slice =
-                unsafe { std::slice::from_raw_parts(data_ptr as *const f32, elem_count) };
+            let out_slice = unsafe { std::slice::from_raw_parts(data_ptr as *const f32, elem_count) };
             out.extend(out_slice.iter().map(|&v| v as f64));
         }
         Ok(())
@@ -790,8 +767,8 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
         return Ok(Arc::clone(rt));
     }
 
-    let lib = unsafe { libloading::Library::new(path) }
-        .map_err(|e| format!("failed to load '{}': {e}", path.display()))?;
+    let lib =
+        unsafe { libloading::Library::new(path) }.map_err(|e| format!("failed to load '{}': {e}", path.display()))?;
 
     let get_api_base: OrtGetApiBaseFn = unsafe {
         *lib.get::<OrtGetApiBaseFn>(b"OrtGetApiBase\0")
@@ -805,11 +782,7 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
 
     let version_str = unsafe {
         let vp = ((*base_ptr).get_version_string)();
-        if vp.is_null() {
-            "unknown".to_string()
-        } else {
-            CStr::from_ptr(vp).to_string_lossy().into_owned()
-        }
+        if vp.is_null() { "unknown".to_string() } else { CStr::from_ptr(vp).to_string_lossy().into_owned() }
     };
 
     let mut chosen_api: Option<(u32, *const *const c_void)> = None;
@@ -821,10 +794,7 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
         }
     }
     let (api_version, raw_api_ptr) = chosen_api.ok_or_else(|| {
-        format!(
-            "ONNX Runtime '{}' (version {version_str}) does not support ORT API v14..v17",
-            path.display()
-        )
+        format!("ONNX Runtime '{}' (version {version_str}) does not support ORT API v14..v17", path.display())
     })?;
 
     let api = unsafe { OrtApiTable::from_raw(raw_api_ptr)? };
@@ -832,10 +802,7 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
     let mut env_ptr: *mut OrtEnv = ptr::null_mut();
     let log_id = CString::new("openmultiphysics").unwrap();
     unsafe {
-        api.check_status(
-            (api.create_env)(ORT_LOGGING_LEVEL_ERROR, log_id.as_ptr(), &mut env_ptr),
-            "CreateEnv",
-        )?;
+        api.check_status((api.create_env)(ORT_LOGGING_LEVEL_ERROR, log_id.as_ptr(), &mut env_ptr), "CreateEnv")?;
     }
     if env_ptr.is_null() {
         return Err("CreateEnv succeeded but returned null OrtEnv".to_string());
@@ -864,15 +831,10 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
     }
 
     let append_coreml_legacy = unsafe {
-        lib.get::<AppendCoremlLegacyFn>(b"OrtSessionOptionsAppendExecutionProvider_CoreML\0")
-            .ok()
-            .map(|s| *s)
+        lib.get::<AppendCoremlLegacyFn>(b"OrtSessionOptionsAppendExecutionProvider_CoreML\0").ok().map(|s| *s)
     };
-    let append_dml_legacy = unsafe {
-        lib.get::<AppendDmlLegacyFn>(b"OrtSessionOptionsAppendExecutionProvider_DML\0")
-            .ok()
-            .map(|s| *s)
-    };
+    let append_dml_legacy =
+        unsafe { lib.get::<AppendDmlLegacyFn>(b"OrtSessionOptionsAppendExecutionProvider_DML\0").ok().map(|s| *s) };
 
     let has_coreml = providers.iter().any(|p| p == "CoreMLExecutionProvider");
     let has_openvino = providers.iter().any(|p| p == "OpenVINOExecutionProvider");
@@ -896,14 +858,7 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
         error: None,
     };
 
-    let rt = Arc::new(OrtRuntime {
-        api,
-        env: env_ptr,
-        info,
-        append_coreml_legacy,
-        append_dml_legacy,
-        _lib: lib,
-    });
+    let rt = Arc::new(OrtRuntime { api, env: env_ptr, info, append_coreml_legacy, append_dml_legacy, _lib: lib });
 
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, Arc::clone(&rt));
@@ -913,16 +868,14 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
 
 fn load_ort_runtime_explicit(explicit: Option<&Path>) -> Result<Arc<OrtRuntime>, NpuRuntimeInfo> {
     if let Some(p) = explicit {
-        return load_runtime_from_path(p)
-            .map_err(|e| NpuRuntimeInfo::unavailable(e, Some(p.display().to_string())));
+        return load_runtime_from_path(p).map_err(|e| NpuRuntimeInfo::unavailable(e, Some(p.display().to_string())));
     }
 
     if let Some(env_val) = std::env::var_os("OMP_ONNXRUNTIME_LIB")
         && !env_val.is_empty()
     {
         let p = PathBuf::from(env_val);
-        return load_runtime_from_path(&p)
-            .map_err(|e| NpuRuntimeInfo::unavailable(e, Some(p.display().to_string())));
+        return load_runtime_from_path(&p).map_err(|e| NpuRuntimeInfo::unavailable(e, Some(p.display().to_string())));
     }
 
     let mut last_err = "no ONNX Runtime shared library found in standard search paths".to_string();
@@ -1022,13 +975,7 @@ fn encode_attr_int(name: &str, value: i64) -> Vec<u8> {
 }
 
 /// Encodes `NodeProto` (`input = 1`, `output = 2`, `name = 3`, `op_type = 4`, `attribute = 5`).
-fn encode_node(
-    op_type: &str,
-    name: &str,
-    inputs: &[&str],
-    outputs: &[&str],
-    attrs: &[Vec<u8>],
-) -> Vec<u8> {
+fn encode_node(op_type: &str, name: &str, inputs: &[&str], outputs: &[&str], attrs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     for &inp in inputs {
         write_string_field(&mut out, 1, inp);
@@ -1096,9 +1043,7 @@ pub fn encode_mlp_pinn_onnx(pinn: &MlpPinn) -> Vec<u8> {
 
     // Input normalization constants
     let x_scale: Vec<f32> = (0..dim).map(|j| (2.0 / pinn.x_span[j]) as f32).collect();
-    let x_bias: Vec<f32> = (0..dim)
-        .map(|j| (-1.0 - 2.0 * pinn.x_lo[j] / pinn.x_span[j]) as f32)
-        .collect();
+    let x_bias: Vec<f32> = (0..dim).map(|j| (-1.0 - 2.0 * pinn.x_lo[j] / pinn.x_span[j]) as f32).collect();
     initializers.push(encode_tensor_f32("x_scale", &[dim as i64], &x_scale));
     initializers.push(encode_tensor_f32("x_bias", &[dim as i64], &x_bias));
 
@@ -1117,23 +1062,13 @@ pub fn encode_mlp_pinn_onnx(pinn: &MlpPinn) -> Vec<u8> {
         let (w_f32, b_f32): (Vec<f32>, Vec<f32>) = if is_last {
             (
                 w_slice.iter().map(|&v| (v * pinn.y_std) as f32).collect(),
-                b_slice
-                    .iter()
-                    .map(|&v| (v * pinn.y_std + pinn.y_mean) as f32)
-                    .collect(),
+                b_slice.iter().map(|&v| (v * pinn.y_std + pinn.y_mean) as f32).collect(),
             )
         } else {
-            (
-                w_slice.iter().map(|&v| v as f32).collect(),
-                b_slice.iter().map(|&v| v as f32).collect(),
-            )
+            (w_slice.iter().map(|&v| v as f32).collect(), b_slice.iter().map(|&v| v as f32).collect())
         };
 
-        initializers.push(encode_tensor_f32(
-            &w_name,
-            &[fout as i64, fin as i64],
-            &w_f32,
-        ));
+        initializers.push(encode_tensor_f32(&w_name, &[fout as i64, fin as i64], &w_f32));
         initializers.push(encode_tensor_f32(&b_name, &[fout as i64], &b_f32));
 
         if is_last {
@@ -1164,20 +1099,8 @@ pub fn encode_mlp_pinn_onnx(pinn: &MlpPinn) -> Vec<u8> {
                     let sig_tensor = format!("sig{l}");
                     let sig_node = format!("sigmoid_{l}");
                     let mul_node = format!("silu_{l}");
-                    nodes.push(encode_node(
-                        "Sigmoid",
-                        &sig_node,
-                        &[&z_name],
-                        &[&sig_tensor],
-                        &[],
-                    ));
-                    nodes.push(encode_node(
-                        "Mul",
-                        &mul_node,
-                        &[&z_name, &sig_tensor],
-                        &[&h_name],
-                        &[],
-                    ));
+                    nodes.push(encode_node("Sigmoid", &sig_node, &[&z_name], &[&sig_tensor], &[]));
+                    nodes.push(encode_node("Mul", &mul_node, &[&z_name, &sig_tensor], &[&h_name], &[]));
                 }
             }
             prev_tensor = h_name;
@@ -1274,9 +1197,7 @@ impl RustBatchPinn {
     fn eval_chunk(&self, chunk: &[Vec<f64>]) -> Vec<f64> {
         let n = chunk.len();
         let d = self.dim;
-        let mut cur = Mat::<f64>::from_fn(n, d, |i, j| {
-            2.0 * ((chunk[i][j] - self.x_lo[j]) / self.x_span[j]) - 1.0
-        });
+        let mut cur = Mat::<f64>::from_fn(n, d, |i, j| 2.0 * ((chunk[i][j] - self.x_lo[j]) / self.x_span[j]) - 1.0);
         let n_layers = self.layers.len();
         for (l, layer) in self.layers.iter().enumerate() {
             let mut z = &cur * &layer.w_t;
@@ -1307,11 +1228,7 @@ impl RustBatchPinn {
         }
         const CHUNK: usize = 256;
         if xs.len() >= CHUNK * 2 {
-            crate::opt::opt_par_install(|| {
-                xs.par_chunks(CHUNK)
-                    .flat_map_iter(|chunk| self.eval_chunk(chunk))
-                    .collect()
-            })
+            crate::opt::opt_par_install(|| xs.par_chunks(CHUNK).flat_map_iter(|chunk| self.eval_chunk(chunk)).collect())
         } else {
             self.eval_chunk(xs)
         }
@@ -1325,13 +1242,7 @@ pub(crate) fn rust_predict_batch(pinn: &MlpPinn, xs: &[Vec<f64>]) -> Vec<f64> {
         return Vec::new();
     }
     for x in xs {
-        assert_eq!(
-            x.len(),
-            pinn.dim,
-            "MlpPinn input dimension mismatch: expected {}, got {}",
-            pinn.dim,
-            x.len()
-        );
+        assert_eq!(x.len(), pinn.dim, "MlpPinn input dimension mismatch: expected {}, got {}", pinn.dim, x.len());
     }
     RustBatchPinn::from_pinn(pinn).predict_batch(xs)
 }
@@ -1368,16 +1279,10 @@ fn append_provider_kv(
     kvs: &[(&str, &str)],
 ) -> Result<(), String> {
     let c_name = CString::new(name).map_err(|e| e.to_string())?;
-    let c_keys: Vec<CString> = kvs
-        .iter()
-        .map(|(k, _)| CString::new(*k))
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    let c_vals: Vec<CString> = kvs
-        .iter()
-        .map(|(_, v)| CString::new(*v))
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
+    let c_keys: Vec<CString> =
+        kvs.iter().map(|(k, _)| CString::new(*k)).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    let c_vals: Vec<CString> =
+        kvs.iter().map(|(_, v)| CString::new(*v)).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let key_ptrs: Vec<*const c_char> = c_keys.iter().map(|s| s.as_ptr()).collect();
     let val_ptrs: Vec<*const c_char> = c_vals.iter().map(|s| s.as_ptr()).collect();
     let k_ptr = if key_ptrs.is_empty() { ptr::null() } else { key_ptrs.as_ptr() };
@@ -1408,18 +1313,13 @@ fn try_create_ort_session_named(
     let api = &rt.api;
     let mut opts_ptr: *mut OrtSessionOptions = ptr::null_mut();
     unsafe {
-        api.check_status(
-            (api.create_session_options)(&mut opts_ptr),
-            "CreateSessionOptions",
-        )?;
+        api.check_status((api.create_session_options)(&mut opts_ptr), "CreateSessionOptions")?;
     }
     let opts = OrtSessionOptionsGuard { api, ptr: opts_ptr };
 
     unsafe {
-        let _ = api.check_status(
-            (api.set_graph_opt_level)(opts.ptr, ORT_ENABLE_ALL),
-            "SetSessionGraphOptimizationLevel",
-        );
+        let _ =
+            api.check_status((api.set_graph_opt_level)(opts.ptr, ORT_ENABLE_ALL), "SetSessionGraphOptimizationLevel");
         let _ = api.check_status((api.set_intra_op_threads)(opts.ptr, 1), "SetIntraOpNumThreads");
         let _ = api.check_status((api.set_inter_op_threads)(opts.ptr, 1), "SetInterOpNumThreads");
     }
@@ -1437,10 +1337,7 @@ fn try_create_ort_session_named(
             if res.is_err() {
                 if let Some(legacy) = rt.append_coreml_legacy {
                     unsafe {
-                        api.check_status(
-                            legacy(opts.ptr, 0),
-                            "OrtSessionOptionsAppendExecutionProvider_CoreML",
-                        )?;
+                        api.check_status(legacy(opts.ptr, 0), "OrtSessionOptionsAppendExecutionProvider_CoreML")?;
                     }
                 } else {
                     res?;
@@ -1464,10 +1361,7 @@ fn try_create_ort_session_named(
             if res.is_err() {
                 if let Some(legacy) = rt.append_dml_legacy {
                     unsafe {
-                        api.check_status(
-                            legacy(opts.ptr, 0),
-                            "OrtSessionOptionsAppendExecutionProvider_DML",
-                        )?;
+                        api.check_status(legacy(opts.ptr, 0), "OrtSessionOptionsAppendExecutionProvider_DML")?;
                     }
                 } else {
                     res?;
@@ -1487,11 +1381,7 @@ fn try_create_ort_session_named(
     let mut mem_info_ptr: *mut OrtMemoryInfo = ptr::null_mut();
     unsafe {
         api.check_status(
-            (api.create_cpu_memory_info)(
-                ORT_ARENA_ALLOCATOR,
-                ORT_MEM_TYPE_DEFAULT,
-                &mut mem_info_ptr,
-            ),
+            (api.create_cpu_memory_info)(ORT_ARENA_ALLOCATOR, ORT_MEM_TYPE_DEFAULT, &mut mem_info_ptr),
             "CreateCpuMemoryInfo",
         )?;
     }
@@ -1518,12 +1408,7 @@ fn try_create_ort_session_named(
 
     Ok(OrtSessionHandle {
         runtime: Arc::clone(rt),
-        state: Mutex::new(OrtSessionState {
-            session: sess_ptr,
-            mem_info,
-            buf_f32: Vec::new(),
-            buf_f64: Vec::new(),
-        }),
+        state: Mutex::new(OrtSessionState { session: sess_ptr, mem_info, buf_f32: Vec::new(), buf_f64: Vec::new() }),
         provider: candidate.provider_name().to_string(),
         input_name: c_in,
         output_name: c_out,
@@ -1859,14 +1744,10 @@ fn parse_onnx_io_meta(model_bytes: &[u8]) -> Result<OnnxIoMeta, String> {
         .ok_or_else(|| "ONNX graph has no output tensor".to_string())?;
 
     let check_dtype = |label: &str, et: i64| -> Result<(), String> {
-        if et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as i64
-            || et == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64
-        {
+        if et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as i64 || et == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64 {
             Ok(())
         } else {
-            Err(format!(
-                "ONNX {label} tensor element type {et} is not supported (expected FLOAT=1 or DOUBLE=11)"
-            ))
+            Err(format!("ONNX {label} tensor element type {et} is not supported (expected FLOAT=1 or DOUBLE=11)"))
         }
     };
     check_dtype("input", input.elem_type)?;
@@ -1909,9 +1790,7 @@ fn resolve_input_shape(dims: &[Option<i64>], n_in: usize) -> Result<Vec<i64>, St
         if let Some(expected) = dims[0]
             && expected as usize != n_in
         {
-            return Err(format!(
-                "ONNX input length mismatch: model expects {expected}, got {n_in}"
-            ));
+            return Err(format!("ONNX input length mismatch: model expects {expected}, got {n_in}"));
         }
         return Ok(vec![n_in as i64]);
     }
@@ -1923,9 +1802,7 @@ fn resolve_input_shape(dims: &[Option<i64>], n_in: usize) -> Result<Vec<i64>, St
             .try_fold(1usize, |acc, &d| acc.checked_mul(d.max(1) as usize))
             .ok_or_else(|| "ONNX input shape overflow".to_string())?;
         if prefix_prod == 0 || !n_in.is_multiple_of(prefix_prod) {
-            return Err(format!(
-                "ONNX input length {n_in} is not divisible by leading shape product {prefix_prod}"
-            ));
+            return Err(format!("ONNX input length {n_in} is not divisible by leading shape product {prefix_prod}"));
         }
         shape[dims.len() - 1] = (n_in / prefix_prod) as i64;
     }
@@ -2114,9 +1991,7 @@ impl RustMlpModel {
                 WeightMatrix::Flat(vals) => {
                     let out_dim = layer.bias.len();
                     if out_dim == 0 {
-                        return Err(format!(
-                            "JSON MLP layer {idx} with flat weights must specify non-empty bias"
-                        ));
+                        return Err(format!("JSON MLP layer {idx} with flat weights must specify non-empty bias"));
                     }
                     if vals.is_empty() || !vals.len().is_multiple_of(out_dim) {
                         return Err(format!(
@@ -2140,13 +2015,7 @@ impl RustMlpModel {
                 ));
             }
             expected_in = Some(out_dim);
-            layers.push(RustMlpLayer {
-                in_dim,
-                out_dim,
-                weights,
-                bias,
-                activation: layer.activation,
-            });
+            layers.push(RustMlpLayer { in_dim, out_dim, weights, bias, activation: layer.activation });
         }
 
         let in_dim = layers[0].in_dim;
@@ -2200,11 +2069,7 @@ impl RustMlpModel {
         out: &mut Vec<f64>,
     ) -> Result<(), String> {
         if inputs.len() != self.in_dim {
-            return Err(format!(
-                "MLP policy input length mismatch: expected {}, got {}",
-                self.in_dim,
-                inputs.len()
-            ));
+            return Err(format!("MLP policy input length mismatch: expected {}, got {}", self.in_dim, inputs.len()));
         }
         if !inputs.iter().all(|v| v.is_finite()) {
             return Err("MLP policy received non-finite input".to_string());
@@ -2289,11 +2154,7 @@ pub fn encode_json_mlp_onnx(spec: &JsonMlpSpec) -> Result<Vec<u8>, String> {
         let b_name = format!("b{l}");
         let w_f32: Vec<f32> = layer.weights.iter().map(|&v| v as f32).collect();
         let b_f32: Vec<f32> = layer.bias.iter().map(|&v| v as f32).collect();
-        initializers.push(encode_tensor_f32(
-            &w_name,
-            &[layer.out_dim as i64, layer.in_dim as i64],
-            &w_f32,
-        ));
+        initializers.push(encode_tensor_f32(&w_name, &[layer.out_dim as i64, layer.in_dim as i64], &w_f32));
         initializers.push(encode_tensor_f32(&b_name, &[layer.out_dim as i64], &b_f32));
 
         let is_final_tensor = l + 1 == n_layers && !has_post;
@@ -2310,11 +2171,7 @@ pub fn encode_json_mlp_onnx(spec: &JsonMlpSpec) -> Result<Vec<u8>, String> {
             std::slice::from_ref(&trans_b),
         ));
 
-        let h_name = if is_final_tensor {
-            "action".to_string()
-        } else {
-            format!("h{l}")
-        };
+        let h_name = if is_final_tensor { "action".to_string() } else { format!("h{l}") };
         match layer.activation {
             PolicyActivation::Linear => {
                 prev = z_name;
@@ -2328,31 +2185,13 @@ pub fn encode_json_mlp_onnx(spec: &JsonMlpSpec) -> Result<Vec<u8>, String> {
                 prev = h_name;
             }
             PolicyActivation::Sigmoid => {
-                nodes.push(encode_node(
-                    "Sigmoid",
-                    &format!("sigmoid_{l}"),
-                    &[&z_name],
-                    &[&h_name],
-                    &[],
-                ));
+                nodes.push(encode_node("Sigmoid", &format!("sigmoid_{l}"), &[&z_name], &[&h_name], &[]));
                 prev = h_name;
             }
             PolicyActivation::Silu => {
                 let sig = format!("sig{l}");
-                nodes.push(encode_node(
-                    "Sigmoid",
-                    &format!("sigmoid_{l}"),
-                    &[&z_name],
-                    &[&sig],
-                    &[],
-                ));
-                nodes.push(encode_node(
-                    "Mul",
-                    &format!("silu_{l}"),
-                    &[&z_name, &sig],
-                    &[&h_name],
-                    &[],
-                ));
+                nodes.push(encode_node("Sigmoid", &format!("sigmoid_{l}"), &[&z_name], &[&sig], &[]));
+                nodes.push(encode_node("Mul", &format!("silu_{l}"), &[&z_name, &sig], &[&h_name], &[]));
                 prev = h_name;
             }
             PolicyActivation::Elu => {
@@ -2386,16 +2225,8 @@ pub fn encode_json_mlp_onnx(spec: &JsonMlpSpec) -> Result<Vec<u8>, String> {
     for init in &initializers {
         write_bytes_field(&mut graph, 5, init);
     }
-    write_bytes_field(
-        &mut graph,
-        11,
-        &encode_value_info_2d_f32("obs", "batch", model.in_dim as i64),
-    );
-    write_bytes_field(
-        &mut graph,
-        12,
-        &encode_value_info_2d_f32("action", "batch", model.out_dim as i64),
-    );
+    write_bytes_field(&mut graph, 11, &encode_value_info_2d_f32("obs", "batch", model.in_dim as i64));
+    write_bytes_field(&mut graph, 12, &encode_value_info_2d_f32("action", "batch", model.out_dim as i64));
 
     let mut opset = Vec::with_capacity(8);
     write_string_field(&mut opset, 1, "");
@@ -2475,12 +2306,8 @@ impl OnnxModelSession {
     /// Loads a model from `path` using the requested [`InferenceBackend`] for `.onnx` files
     /// (`.json` files always execute on the pure-Rust f64 MLP engine).
     pub fn load_file_with_backend(path: &Path, backend: InferenceBackend) -> Result<Self, String> {
-        let raw = std::fs::read(path)
-            .map_err(|e| format!("failed to read model file '{}': {e}", path.display()))?;
-        let is_json_ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let raw = std::fs::read(path).map_err(|e| format!("failed to read model file '{}': {e}", path.display()))?;
+        let is_json_ext = path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"));
         let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
         if is_json_ext || first_non_ws == Some(b'{') {
             let text = std::str::from_utf8(&raw)
@@ -2517,21 +2344,13 @@ impl OnnxModelSession {
 
         let mut last_err = "no ONNX Runtime execution provider succeeded".to_string();
         for cand in candidates {
-            match try_create_ort_session_named(
-                &rt,
-                model_bytes,
-                cand,
-                &meta.input.name,
-                &meta.output.name,
-            ) {
+            match try_create_ort_session_named(&rt, model_bytes, cand, &meta.input.name, &meta.output.name) {
                 Ok(handle) => {
                     let in_dim = static_feature_dim(&meta.input.dims);
                     let out_dim = static_feature_dim(&meta.output.dims);
                     let fixed_shape = in_dim.and_then(|d| resolve_input_shape(&meta.input.dims, d).ok());
-                    let input_is_f64 =
-                        meta.input.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
-                    let output_is_f64 =
-                        meta.output.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
+                    let input_is_f64 = meta.input.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
+                    let output_is_f64 = meta.output.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as i64;
                     return Ok(Self {
                         backend: SessionBackend::Ort(Arc::new(OrtPolicySession {
                             handle,
@@ -2553,8 +2372,8 @@ impl OnnxModelSession {
 
     /// Parses and validates a pure-Rust JSON MLP weights string (`{"layers": [...]}`).
     pub fn load_json_str(json: &str) -> Result<Self, String> {
-        let spec: JsonMlpSpec = serde_json::from_str(json.trim())
-            .map_err(|e| format!("invalid JSON MLP weights: {e}"))?;
+        let spec: JsonMlpSpec =
+            serde_json::from_str(json.trim()).map_err(|e| format!("invalid JSON MLP weights: {e}"))?;
         Self::from_json_spec(&spec)
     }
 
@@ -2563,10 +2382,7 @@ impl OnnxModelSession {
         let model = RustMlpModel::from_spec(spec)?;
         Ok(Self {
             backend: SessionBackend::RustMlp(Arc::new(model)),
-            scratch: MlpScratch {
-                cur: Vec::with_capacity(64),
-                next: Vec::with_capacity(64),
-            },
+            scratch: MlpScratch { cur: Vec::with_capacity(64), next: Vec::with_capacity(64) },
         })
     }
 
@@ -2584,22 +2400,10 @@ impl OnnxModelSession {
                 if let (Some(expected), Some(shape)) = (sess.in_dim, sess.fixed_shape.as_ref())
                     && inputs.len() == expected
                 {
-                    sess.handle.run_vector_into(
-                        inputs,
-                        shape,
-                        sess.input_is_f64,
-                        sess.output_is_f64,
-                        out,
-                    )?;
+                    sess.handle.run_vector_into(inputs, shape, sess.input_is_f64, sess.output_is_f64, out)?;
                 } else {
                     let shape = resolve_input_shape(&sess.meta.input.dims, inputs.len())?;
-                    sess.handle.run_vector_into(
-                        inputs,
-                        &shape,
-                        sess.input_is_f64,
-                        sess.output_is_f64,
-                        out,
-                    )?;
+                    sess.handle.run_vector_into(inputs, &shape, sess.input_is_f64, sess.output_is_f64, out)?;
                 }
                 if !out.iter().all(|v| v.is_finite()) {
                     return Err("ONNX policy produced non-finite output".to_string());
@@ -2694,9 +2498,9 @@ mod tests {
                                             for (df, dv) in parse_fields(dm).unwrap() {
                                                 match (df, dv) {
                                                     (1, WireVal::Varint(n)) => dims.push(Ok(n as i64)),
-                                                    (2, WireVal::Bytes(p)) => dims.push(Err(
-                                                        std::str::from_utf8(p).unwrap().to_string(),
-                                                    )),
+                                                    (2, WireVal::Bytes(p)) => {
+                                                        dims.push(Err(std::str::from_utf8(p).unwrap().to_string()))
+                                                    }
                                                     _ => {}
                                                 }
                                             }
@@ -2742,10 +2546,7 @@ mod tests {
                 vec![-1.0 + 3.0 * t, 0.5 + 2.0 * (t * 2.3).sin(), 4.0 * t * t]
             })
             .collect();
-        let ys: Vec<f64> = xs
-            .iter()
-            .map(|x| 1.5 * x[0] - 0.7 * x[1] * x[1] + 0.3 * x[2] + 2.0)
-            .collect();
+        let ys: Vec<f64> = xs.iter().map(|x| 1.5 * x[0] - 0.7 * x[1] * x[1] + 0.3 * x[2] + 2.0).collect();
         let cfg = PinnConfig {
             hidden: vec![8, 6],
             activation,
@@ -2761,16 +2562,8 @@ mod tests {
     #[test]
     fn onnx_protobuf_wire_format_tanh_and_silu() {
         for (act, expected_ops) in [
-            (
-                Activation::Tanh,
-                vec!["Mul", "Add", "Gemm", "Tanh", "Gemm", "Tanh", "Gemm"],
-            ),
-            (
-                Activation::Silu,
-                vec![
-                    "Mul", "Add", "Gemm", "Sigmoid", "Mul", "Gemm", "Sigmoid", "Mul", "Gemm",
-                ],
-            ),
+            (Activation::Tanh, vec!["Mul", "Add", "Gemm", "Tanh", "Gemm", "Tanh", "Gemm"]),
+            (Activation::Silu, vec!["Mul", "Add", "Gemm", "Sigmoid", "Mul", "Gemm", "Sigmoid", "Mul", "Gemm"]),
         ] {
             let pinn = fit_tiny_pinn(act);
             let bytes = pinn.to_onnx_bytes();
@@ -2888,10 +2681,7 @@ mod tests {
             let batch_f64 = pinn.predict_batch(&test_xs);
             assert_eq!(batch_f64.len(), scalar.len());
             for (a, b) in batch_f64.iter().zip(scalar.iter()) {
-                assert!(
-                    (a - b).abs() < 1e-12,
-                    "MlpPinn::predict_batch mismatch ({act:?}): {a} vs {b}"
-                );
+                assert!((a - b).abs() < 1e-12, "MlpPinn::predict_batch mismatch ({act:?}): {a} vs {b}");
             }
 
             // Explicit RustCpu backend matches to machine precision.
@@ -3017,8 +2807,7 @@ mod tests {
         // If ONNX Runtime is present on host, verify exact parity within f32 tolerance.
         if probe_npu_runtime().available {
             let mut ort_sess =
-                OnnxModelSession::load_onnx_bytes(&onnx_bytes, InferenceBackend::OnnxCpu)
-                    .expect("load ONNX bytes");
+                OnnxModelSession::load_onnx_bytes(&onnx_bytes, InferenceBackend::OnnxCpu).expect("load ONNX bytes");
             assert!(ort_sess.is_ort());
             let y_ort = ort_sess.eval(&x).expect("eval ONNX bytes");
             assert_eq!(y_ort.len(), 2);

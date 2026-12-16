@@ -405,9 +405,7 @@ pub fn default_presets_path() -> Option<PathBuf> {
             return Some(PathBuf::from(p));
         }
     }
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok())?;
+    let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok())?;
     if home.trim().is_empty() {
         return None;
     }
@@ -424,21 +422,17 @@ pub fn load_presets_from(path: &Path) -> Result<LifePresetLibrary, String> {
 pub fn save_presets_to(path: &Path, lib: &LifePresetLibrary) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
         }
     }
-    let text = serde_json::to_string_pretty(lib)
-        .map_err(|e| format!("failed serializing life presets: {e}"))?;
+    let text = serde_json::to_string_pretty(lib).map_err(|e| format!("failed serializing life presets: {e}"))?;
     std::fs::write(path, text).map_err(|e| format!("failed writing {}: {e}", path.display()))
 }
 
 /// Load the user's persistent preset library from [`default_presets_path`] (returns an empty library
 /// if the file does not exist yet or cannot be read).
 pub fn load_user_presets() -> LifePresetLibrary {
-    default_presets_path()
-        .and_then(|p| load_presets_from(&p).ok())
-        .unwrap_or_default()
+    default_presets_path().and_then(|p| load_presets_from(&p).ok()).unwrap_or_default()
 }
 
 /// Insert or replace `entry` in the persistent user preset library and save it to disk.

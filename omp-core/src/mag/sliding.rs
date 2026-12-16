@@ -9,8 +9,8 @@
 //! and force waveforms $T(\theta), F(x)$ are completely free of remeshing sawtooth noise.
 
 use super::fem2d::{
-    Fem2dHarmonicSolution, Fem2dModel, Fem2dSolution, HarmonicExcitation, TransientExcitation,
-    edge1d_quad5, mix_u64, shape_edge2, shape_edge3,
+    Fem2dHarmonicSolution, Fem2dModel, Fem2dSolution, HarmonicExcitation, TransientExcitation, edge1d_quad5, mix_u64,
+    shape_edge2, shape_edge3,
 };
 use super::linalg::{SparseComplexCache, SparseRealCache};
 use crate::circuit::engine::Coef;
@@ -28,20 +28,10 @@ use std::f64::consts::PI;
 pub enum SlidingGeometry {
     /// Circular air-gap band of radius `radius` [m] centered at `center` [m].
     /// `period_rad` is $2\pi$ for a full 360° model, or $2\pi / N_{\text{sym}}$ for a sector model.
-    Circular {
-        center: [f64; 2],
-        radius: f64,
-        period_rad: f64,
-        anti_periodic: bool,
-    },
+    Circular { center: [f64; 2], radius: f64, period_rad: f64, anti_periodic: bool },
     /// Linear sliding interface through `origin` along unit `tangent` direction.
     /// Optional `period_len` enables periodic wrapping across sector ends.
-    Linear {
-        origin: [f64; 2],
-        tangent: [f64; 2],
-        period_len: Option<f64>,
-        anti_periodic: bool,
-    },
+    Linear { origin: [f64; 2], tangent: [f64; 2], period_len: Option<f64>, anti_periodic: bool },
 }
 
 /// Interface edge lists `[n0, n1, mid_or_u32max]` on both sides of the air gap.
@@ -119,9 +109,7 @@ impl SlidingGeometry {
 
     fn param_of(&self, pt: [f64; 2]) -> f64 {
         match *self {
-            SlidingGeometry::Circular {
-                center, period_rad, ..
-            } => {
+            SlidingGeometry::Circular { center, period_rad, .. } => {
                 let mut th = (pt[1] - center[1]).atan2(pt[0] - center[0]);
                 if th < 0.0 {
                     th += 2.0 * PI;
@@ -131,9 +119,7 @@ impl SlidingGeometry {
                 }
                 th
             }
-            SlidingGeometry::Linear {
-                origin, tangent, ..
-            } => {
+            SlidingGeometry::Linear { origin, tangent, .. } => {
                 let l = tangent[0].hypot(tangent[1]).max(1e-12);
                 ((pt[0] - origin[0]) * tangent[0] + (pt[1] - origin[1]) * tangent[1]) / l
             }
@@ -168,41 +154,18 @@ fn build_param_segs(
             }
             if s1 < s0 {
                 // Reverse orientation so s0 < s1
-                let rev_nodes = if is_q {
-                    vec![idx[1], idx[0], idx[2]]
-                } else {
-                    vec![idx[1], idx[0]]
-                };
+                let rev_nodes = if is_q { vec![idx[1], idx[0], idx[2]] } else { vec![idx[1], idx[0]] };
                 std::mem::swap(&mut s0, &mut s1);
-                segs.push(ParamSeg {
-                    s0,
-                    s1,
-                    nodes: rev_nodes,
-                    is_tri6: is_q,
-                });
+                segs.push(ParamSeg { s0, s1, nodes: rev_nodes, is_tri6: is_q });
                 continue;
             }
         } else if s1 < s0 {
-            let rev_nodes = if is_q {
-                vec![idx[1], idx[0], idx[2]]
-            } else {
-                vec![idx[1], idx[0]]
-            };
+            let rev_nodes = if is_q { vec![idx[1], idx[0], idx[2]] } else { vec![idx[1], idx[0]] };
             std::mem::swap(&mut s0, &mut s1);
-            segs.push(ParamSeg {
-                s0,
-                s1,
-                nodes: rev_nodes,
-                is_tri6: is_q,
-            });
+            segs.push(ParamSeg { s0, s1, nodes: rev_nodes, is_tri6: is_q });
             continue;
         }
-        segs.push(ParamSeg {
-            s0,
-            s1,
-            nodes: idx,
-            is_tri6: is_q,
-        });
+        segs.push(ParamSeg { s0, s1, nodes: idx, is_tri6: is_q });
     }
     segs
 }
@@ -217,18 +180,8 @@ pub fn assemble_mortar(
     interface: &SlidingInterface,
     shift: f64,
 ) -> Result<MortarCoupling, String> {
-    let segs1 = build_param_segs(
-        &interface.geom,
-        &stator.nodes,
-        &interface.stator_edges,
-        stator.is_tri6,
-    );
-    let segs2 = build_param_segs(
-        &interface.geom,
-        &rotor.nodes,
-        &interface.rotor_edges,
-        rotor.is_tri6,
-    );
+    let segs1 = build_param_segs(&interface.geom, &stator.nodes, &interface.stator_edges, stator.is_tri6);
+    let segs2 = build_param_segs(&interface.geom, &rotor.nodes, &interface.rotor_edges, rotor.is_tri6);
     assemble_mortar_segs(stator, rotor, interface, &segs1, &segs2, shift)
 }
 
@@ -279,11 +232,7 @@ fn assemble_mortar_segs(
                     let lo = (a - shift_k).max(0.0);
                     let hi = (b - shift_k).min(p);
                     if hi > lo + 1e-14 * p {
-                        let sgn = if anti && (k.rem_euclid(2) == 1) {
-                            -1.0
-                        } else {
-                            1.0
-                        };
+                        let sgn = if anti && (k.rem_euclid(2) == 1) { -1.0 } else { 1.0 };
                         out.push((lo, hi, a - shift_k, b - shift_k, sgn));
                     }
                 }
@@ -409,13 +358,7 @@ fn assemble_mortar_segs(
         }
     }
 
-    Ok(MortarCoupling {
-        m_trips,
-        d_trips,
-        rhs_c,
-        inactive_rows,
-        n_mult,
-    })
+    Ok(MortarCoupling { m_trips, d_trips, rhs_c, inactive_rows, n_mult })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -650,8 +593,9 @@ fn build_subdomain_plan(
     let ni = i_dofs.len();
 
     let (csc_ii_template, sym_llt) = if ni > 0 {
-        let mut ii_trips: Vec<Triplet<usize, usize, f64>> =
-            Vec::with_capacity(ni + m.elems.len() * 9 + m.robin_trips.len() + if include_mass { m.mass_trips.len() } else { 0 });
+        let mut ii_trips: Vec<Triplet<usize, usize, f64>> = Vec::with_capacity(
+            ni + m.elems.len() * 9 + m.robin_trips.len() + if include_mass { m.mass_trips.len() } else { 0 },
+        );
         for i in 0..ni {
             ii_trips.push(Triplet::new(i, i, 0.0));
         }
@@ -712,10 +656,7 @@ fn build_subdomain_plan(
             let sa = m.dof_map.sgn[elem[a]];
             for b in 0..nloc {
                 if let (Some(da), Some(db)) = (da_opt, m.dof_map.dof[elem[b]]) {
-                    elem_slots.push(ElemSlotOp {
-                        target: resolve(da, db),
-                        sgn: sa * m.dof_map.sgn[elem[b]],
-                    });
+                    elem_slots.push(ElemSlotOp { target: resolve(da, db), sgn: sa * m.dof_map.sgn[elem[b]] });
                 } else {
                     elem_slots.push(ElemSlotOp { target: SlotTarget::Ignore, sgn: 0.0 });
                 }
@@ -723,17 +664,10 @@ fn build_subdomain_plan(
         }
     }
 
-    let robin_slots = m
-        .robin_trips
-        .iter()
-        .map(|&(r, c, v)| ConstSlotOp { target: resolve(r, c), val: v })
-        .collect();
+    let robin_slots = m.robin_trips.iter().map(|&(r, c, v)| ConstSlotOp { target: resolve(r, c), val: v }).collect();
 
     let mass_slots = if include_mass {
-        m.mass_trips
-            .iter()
-            .map(|&(r, c, v)| ConstSlotOp { target: resolve(r, c), val: v })
-            .collect()
+        m.mass_trips.iter().map(|&(r, c, v)| ConstSlotOp { target: resolve(r, c), val: v }).collect()
     } else {
         Vec::new()
     };
@@ -767,11 +701,7 @@ fn subdomain_cache_key(
 ) -> u64 {
     let mut h = mix_u64(ep, is_transient as u64);
     h = mix_u64(h, n_v as u64);
-    let a0_eff = if is_transient && (!m.mass_trips.is_empty() || n_v > 0) {
-        a0.to_bits()
-    } else {
-        0
-    };
+    let a0_eff = if is_transient && (!m.mass_trips.is_empty() || n_v > 0) { a0.to_bits() } else { 0 };
     h = mix_u64(h, a0_eff);
     let mut reg_mix = 0u64;
     for (&rid, rp) in &m.regions {
@@ -791,7 +721,6 @@ fn subdomain_cache_key(
     h
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_subdomain_real(
     m: &Fem2dModel,
     slot: &mut SubdomainSchurSlot,
@@ -939,25 +868,11 @@ fn assemble_subdomain_real(
             }
         }
         for op in &plan.robin_slots {
-            stamp_op(
-                op.target,
-                op.val,
-                ii_vals,
-                &mut ws.a_ib,
-                &mut ws.a_bi_nz,
-                &mut ws.a_bb,
-            );
+            stamp_op(op.target, op.val, ii_vals, &mut ws.a_ib, &mut ws.a_bi_nz, &mut ws.a_bb);
         }
         if let Some((cf, _, _, _)) = transient {
             for op in &plan.mass_slots {
-                stamp_op(
-                    op.target,
-                    cf.a0 * op.val,
-                    ii_vals,
-                    &mut ws.a_ib,
-                    &mut ws.a_bi_nz,
-                    &mut ws.a_bb,
-                );
+                stamp_op(op.target, cf.a0 * op.val, ii_vals, &mut ws.a_ib, &mut ws.a_bi_nz, &mut ws.a_bb);
             }
         }
     }
@@ -985,10 +900,7 @@ fn assemble_subdomain_real(
                 continue;
             }
             let cw = &m.compiled_windings[wk];
-            let exc = exc_list
-                .get(wk)
-                .copied()
-                .unwrap_or(TransientExcitation::Current(0.0));
+            let exc = exc_list.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
             let b_col = v_local_pos[wk];
             let cur = match exc {
                 TransientExcitation::Current(iv) => iv,
@@ -1017,8 +929,7 @@ fn assemble_subdomain_real(
             if let TransientExcitation::Voltage(vt) = exc {
                 let bc = b_col.unwrap();
                 let r_t = w.resistance_at_temp();
-                let h_i =
-                    cf.a1 * m.i_prev[wk] + cf.a2 * m.i_prev2[wk] + cf.b1 * m.di_dt_prev[wk];
+                let h_i = cf.a1 * m.i_prev[wk] + cf.a2 * m.i_prev2[wk] + cf.b1 * m.di_dt_prev[wk];
                 let mut dpsi_dt = 0.0;
                 for arm in &cw.arms {
                     for d in 0..nf {
@@ -1047,11 +958,7 @@ fn assemble_subdomain_real(
     Ok(())
 }
 
-fn factor_subdomain_schur(
-    slot: &mut SubdomainSchurSlot,
-    key: u64,
-    nb: usize,
-) -> Result<(), String> {
+fn factor_subdomain_schur(slot: &mut SubdomainSchurSlot, key: u64, nb: usize) -> Result<(), String> {
     let plan = &mut slot.plan;
     let ws = &slot.ws;
     let ni = plan.ni;
@@ -1076,8 +983,7 @@ fn factor_subdomain_schur(
     } else {
         if plan.sym_lu.is_none() {
             plan.sym_lu = Some(
-                SymbolicLu::try_new(ws.csc_ii.symbolic())
-                    .map_err(|e| format!("interior symbolic LU failed: {e:?}"))?,
+                SymbolicLu::try_new(ws.csc_ii.symbolic()).map_err(|e| format!("interior symbolic LU failed: {e:?}"))?,
             );
         }
         let lu = Lu::try_new_with_symbolic(plan.sym_lu.as_ref().unwrap().clone(), ws.csc_ii.as_ref())
@@ -1092,15 +998,7 @@ fn factor_subdomain_schur(
             k_gamma[(b, c)] -= v * w_ib[(i, c)];
         }
     }
-    slot.factors = Some(SubdomainSchurFactors {
-        key,
-        ni,
-        nb,
-        factor,
-        w_ib,
-        a_bi_nz: ws.a_bi_nz.clone(),
-        k_gamma,
-    });
+    slot.factors = Some(SubdomainSchurFactors { key, ni, nb, factor, w_ib, a_bi_nz: ws.a_bi_nz.clone(), k_gamma });
     Ok(())
 }
 
@@ -1252,12 +1150,8 @@ impl SlidingModel2D {
             &self.interface.stator_edges,
             self.stator.is_tri6,
         );
-        self.cached_segs2 = build_param_segs(
-            &self.interface.geom,
-            &self.rotor.nodes,
-            &self.interface.rotor_edges,
-            self.rotor.is_tri6,
-        );
+        self.cached_segs2 =
+            build_param_segs(&self.interface.geom, &self.rotor.nodes, &self.interface.rotor_edges, self.rotor.is_tri6);
 
         let mut segs1_sorted = self.cached_segs1.clone();
         segs1_sorted.sort_by(|a, b| a.s0.total_cmp(&b.s0));
@@ -1311,34 +1205,18 @@ impl SlidingModel2D {
     }
 
     fn assemble_mortar_prepared(&self, shift: f64) -> Result<MortarCoupling, String> {
-        assemble_mortar_segs(
-            &self.stator,
-            &self.rotor,
-            &self.interface,
-            &self.cached_segs1,
-            &self.cached_segs2,
-            shift,
-        )
+        assemble_mortar_segs(&self.stator, &self.rotor, &self.interface, &self.cached_segs1, &self.cached_segs2, shift)
     }
 
     /// Builds a union-sparsity gap pattern (`half_win = ng` on periodic air gaps up to 1024 nodes)
     /// so rotating-band fallback solves scatter into a permanent `SymbolicLu` without rebuilds.
-    fn gap_band_pattern(
-        &self,
-        mortar: &MortarCoupling,
-        nf1: usize,
-        nf2: usize,
-    ) -> Vec<(usize, usize)> {
+    fn gap_band_pattern(&self, mortar: &MortarCoupling, nf1: usize, nf2: usize) -> Vec<(usize, usize)> {
         let ng = self.gap_stator_dofs.len();
         let base_m = nf1 + nf2;
         if ng == 0 {
             return (0..mortar.n_mult).map(|r| (base_m + r, base_m + r)).collect();
         }
-        let half_win = if self.interface.geom.period().is_some() && ng <= 1024 {
-            ng / 2
-        } else {
-            32usize.min(ng / 2)
-        };
+        let half_win = if self.interface.geom.period().is_some() && ng <= 1024 { ng / 2 } else { 32usize.min(ng / 2) };
         let span = (2 * half_win + 1).min(ng);
         let mut out = Vec::with_capacity(mortar.n_mult * span * 2 + mortar.n_mult);
         for r in 0..mortar.n_mult {
@@ -1371,22 +1249,13 @@ impl SlidingModel2D {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_real_schur_newton(
         &mut self,
         mortar: &MortarCoupling,
         x: &mut [f64],
         static_f1: Option<&[f64]>,
         static_f2: Option<&[f64]>,
-        transient: Option<(
-            Coef,
-            &[TransientExcitation],
-            &[TransientExcitation],
-            &[f64],
-            &[f64],
-            &[f64],
-            &[f64],
-        )>,
+        transient: Option<(Coef, &[TransientExcitation], &[TransientExcitation], &[f64], &[f64], &[f64], &[f64])>,
         v_idx1: &[Option<usize>],
         n_v1: usize,
         v_idx2: &[Option<usize>],
@@ -1408,12 +1277,7 @@ impl SlidingModel2D {
         let ep1 = self.stator.epoch;
         let ep2 = self.rotor.epoch;
 
-        if self
-            .schur
-            .real_stator
-            .as_ref()
-            .is_none_or(|s| s.plan.ep != ep1 || s.plan.include_mass != include_mass1)
-        {
+        if self.schur.real_stator.as_ref().is_none_or(|s| s.plan.ep != ep1 || s.plan.include_mass != include_mass1) {
             let plan = build_subdomain_plan(&self.stator, ep1, &self.gap_stator_dofs, include_mass1)?;
             let ni = plan.ni;
             let ws = SubdomainWorkspace {
@@ -1427,12 +1291,7 @@ impl SlidingModel2D {
             };
             self.schur.real_stator = Some(SubdomainSchurSlot { plan, ws, factors: None });
         }
-        if self
-            .schur
-            .real_rotor
-            .as_ref()
-            .is_none_or(|s| s.plan.ep != ep2 || s.plan.include_mass != include_mass2)
-        {
+        if self.schur.real_rotor.as_ref().is_none_or(|s| s.plan.ep != ep2 || s.plan.include_mass != include_mass2) {
             let plan = build_subdomain_plan(&self.rotor, ep2, &self.gap_rotor_dofs, include_mass2)?;
             let ni = plan.ni;
             let ws = SubdomainWorkspace {
@@ -1474,12 +1333,8 @@ impl SlidingModel2D {
                          need_t1: bool,
                          need_t2: bool|
          -> Result<(f64, Vec<f64>), String> {
-            assemble_subdomain_real(
-                stator, slot1, x_vec, 0, v_idx1, n_v1, static_f1, tr1, need_t1,
-            )?;
-            assemble_subdomain_real(
-                rotor, slot2, x_vec, nf1, v_idx2, n_v2, static_f2, tr2, need_t2,
-            )?;
+            assemble_subdomain_real(stator, slot1, x_vec, 0, v_idx1, n_v1, static_f1, tr1, need_t1)?;
+            assemble_subdomain_real(rotor, slot2, x_vec, nf1, v_idx2, n_v2, static_f2, tr2, need_t2)?;
             let mut r_lam: Vec<f64> = mortar.rhs_c.iter().map(|&v| -v).collect();
             for &(row, col, v) in &mortar.m_trips {
                 if !inactive_mask[row] {
@@ -1506,77 +1361,69 @@ impl SlidingModel2D {
 
         let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
         let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
-        let solve_schur_dx = |slot1: &SubdomainSchurSlot,
-                              slot2: &SubdomainSchurSlot,
-                              r_lam: &[f64],
-                              step_s_lu: &mut Option<(
-                                  faer::linalg::solvers::PartialPivLu<f64>,
-                                  f64,
-                                  f64,
-                                  Vec<bool>,
-                              )>|
-         -> Vec<f64> {
-            let f1 = slot1.factors.as_ref().unwrap();
-            let f2 = slot2.factors.as_ref().unwrap();
-            let (y1, rg1) = f1.condense_rhs(&slot1.ws.r_i, &slot1.ws.r_b);
-            let (y2, rg2) = f2.condense_rhs(&slot2.ws.r_i, &slot2.ws.r_b);
-            if step_s_lu.is_none() {
-                let eq = EquilInterfaceSystem::build(f1, f2, mortar, gap_s_pos, gap_r_pos);
-                let lu = eq.s_mat.partial_piv_lu();
-                *step_s_lu = Some((lu, eq.s_m, eq.k_scale, eq.inactive_mask));
-            }
-            let (s_lu, s_m, k_scale, inact) = step_s_lu.as_ref().unwrap();
-            let nb1 = f1.nb;
-            let nb2 = f2.nb;
-            let n_if = nb1 + nb2 + nm;
-            let rhs_if = Mat::<f64>::from_fn(n_if, 1, |row, _| {
-                if row < nb1 {
-                    -rg1[row]
-                } else if row < nb1 + nb2 {
-                    -rg2[row - nb1]
-                } else {
-                    let mr = row - nb1 - nb2;
-                    if inact[mr] {
-                        -(*k_scale / *s_m) * r_lam[mr]
-                    } else {
-                        -(*s_m) * r_lam[mr]
-                    }
+        let solve_schur_dx =
+            |slot1: &SubdomainSchurSlot,
+             slot2: &SubdomainSchurSlot,
+             r_lam: &[f64],
+             step_s_lu: &mut Option<(faer::linalg::solvers::PartialPivLu<f64>, f64, f64, Vec<bool>)>|
+             -> Vec<f64> {
+                let f1 = slot1.factors.as_ref().unwrap();
+                let f2 = slot2.factors.as_ref().unwrap();
+                let (y1, rg1) = f1.condense_rhs(&slot1.ws.r_i, &slot1.ws.r_b);
+                let (y2, rg2) = f2.condense_rhs(&slot2.ws.r_i, &slot2.ws.r_b);
+                if step_s_lu.is_none() {
+                    let eq = EquilInterfaceSystem::build(f1, f2, mortar, gap_s_pos, gap_r_pos);
+                    let lu = eq.s_mat.partial_piv_lu();
+                    *step_s_lu = Some((lu, eq.s_m, eq.k_scale, eq.inactive_mask));
                 }
-            });
-            let sol = Solve::solve(s_lu, &rhs_if);
-            let du1_b: Vec<f64> = (0..nb1).map(|i| sol[(i, 0)]).collect();
-            let du2_b: Vec<f64> = (0..nb2).map(|i| sol[(nb1 + i, 0)]).collect();
-            let du1_i = f1.recover_interior(&y1, &du1_b);
-            let du2_i = f2.recover_interior(&y2, &du2_b);
+                let (s_lu, s_m, k_scale, inact) = step_s_lu.as_ref().unwrap();
+                let nb1 = f1.nb;
+                let nb2 = f2.nb;
+                let n_if = nb1 + nb2 + nm;
+                let rhs_if = Mat::<f64>::from_fn(n_if, 1, |row, _| {
+                    if row < nb1 {
+                        -rg1[row]
+                    } else if row < nb1 + nb2 {
+                        -rg2[row - nb1]
+                    } else {
+                        let mr = row - nb1 - nb2;
+                        if inact[mr] { -(*k_scale / *s_m) * r_lam[mr] } else { -(*s_m) * r_lam[mr] }
+                    }
+                });
+                let sol = Solve::solve(s_lu, &rhs_if);
+                let du1_b: Vec<f64> = (0..nb1).map(|i| sol[(i, 0)]).collect();
+                let du2_b: Vec<f64> = (0..nb2).map(|i| sol[(nb1 + i, 0)]).collect();
+                let du1_i = f1.recover_interior(&y1, &du1_b);
+                let du2_i = f2.recover_interior(&y2, &du2_b);
 
-            let mut dx = vec![0.0; n_tot];
-            for (idx, &d) in slot1.plan.i_dofs.iter().enumerate() {
-                dx[d] = du1_i[idx];
-            }
-            for (b, &d) in slot1.plan.gap_dofs.iter().enumerate() {
-                dx[d] = du1_b[b];
-            }
-            let mut vc = 0usize;
-            for vg in v_idx1.iter().flatten() {
-                dx[*vg] = du1_b[ngs1 + vc];
-                vc += 1;
-            }
-            for (idx, &d) in slot2.plan.i_dofs.iter().enumerate() {
-                dx[nf1 + d] = du2_i[idx];
-            }
-            for (b, &d) in slot2.plan.gap_dofs.iter().enumerate() {
-                dx[nf1 + d] = du2_b[b];
-            }
-            let mut vc2 = 0usize;
-            for vg in v_idx2.iter().flatten() {
-                dx[*vg] = du2_b[ngs2 + vc2];
-                vc2 += 1;
-            }
-            for r in 0..nm {
-                dx[nf1 + nf2 + r] = *s_m * sol[(nb1 + nb2 + r, 0)];
-            }
-            dx
-        };
+                let mut dx = vec![0.0; n_tot];
+                for (idx, &d) in slot1.plan.i_dofs.iter().enumerate() {
+                    dx[d] = du1_i[idx];
+                }
+                for (b, &d) in slot1.plan.gap_dofs.iter().enumerate() {
+                    dx[d] = du1_b[b];
+                }
+                let mut vc = 0usize;
+                for vg in v_idx1.iter().flatten() {
+                    dx[*vg] = du1_b[ngs1 + vc];
+                    vc += 1;
+                }
+                for (idx, &d) in slot2.plan.i_dofs.iter().enumerate() {
+                    dx[nf1 + d] = du2_i[idx];
+                }
+                for (b, &d) in slot2.plan.gap_dofs.iter().enumerate() {
+                    dx[nf1 + d] = du2_b[b];
+                }
+                let mut vc2 = 0usize;
+                for vg in v_idx2.iter().flatten() {
+                    dx[*vg] = du2_b[ngs2 + vc2];
+                    vc2 += 1;
+                }
+                for r in 0..nm {
+                    dx[nf1 + nf2 + r] = *s_m * sol[(nb1 + nb2 + r, 0)];
+                }
+                dx
+            };
 
         let mut step_s_lu = None;
         let mut cur_r2 = 0.0f64;
@@ -1748,17 +1595,7 @@ impl SlidingModel2D {
         let n_if = self.gap_stator_dofs.len() + self.gap_rotor_dofs.len() + nm;
         let both_linear = self.stator.is_linear() && self.rotor.is_linear();
         let iters = if (both_linear && n_if <= 600) || n_if <= 160 {
-            self.run_real_schur_newton(
-                &mortar,
-                &mut x,
-                Some(&f1),
-                Some(&f2),
-                None,
-                &[],
-                0,
-                &[],
-                0,
-            )?
+            self.run_real_schur_newton(&mortar, &mut x, Some(&f1), Some(&f2), None, &[], 0, &[], 0)?
         } else {
             let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
             let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
@@ -1791,20 +1628,10 @@ impl SlidingModel2D {
                         && self.cache_real.has_numeric(n_tot, ep, chord_key);
                     if can_chord {
                         let neg_res: Vec<f64> = res_cur.iter().map(|&v| -v).collect();
-                        if let Some(dx) = self
-                            .cache_real
-                            .solve_cached_numeric_only(n_tot, ep, chord_key, &neg_res)
-                        {
+                        if let Some(dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, chord_key, &neg_res) {
                             let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
-                            let (r_try, _) = self.eval_static_sys(
-                                &x_try,
-                                &mortar,
-                                &inactive_set,
-                                &f1,
-                                &f2,
-                                n_tot,
-                                false,
-                            )?;
+                            let (r_try, _) =
+                                self.eval_static_sys(&x_try, &mortar, &inactive_set, &f1, &f2, n_tot, false)?;
                             let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                             if r2_try <= 0.5 * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                                 let step_n = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
@@ -1816,8 +1643,7 @@ impl SlidingModel2D {
                                 let r_try_norm = r2_try.sqrt();
                                 if r_try_norm <= rel_tol * scale_ref
                                     || r_try_norm <= abs_tol
-                                    || (step_n
-                                        <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
+                                    || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
                                         && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
                                 {
                                     break;
@@ -1829,8 +1655,7 @@ impl SlidingModel2D {
                     }
                 }
 
-                let (res, trips) =
-                    self.eval_static_sys(&x, &mortar, &inactive_set, &f1, &f2, n_tot, true)?;
+                let (res, trips) = self.eval_static_sys(&x, &mortar, &inactive_set, &f1, &f2, n_tot, true)?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
                 if it == 0 {
@@ -1840,22 +1665,15 @@ impl SlidingModel2D {
                     break;
                 }
                 let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = self.cache_real.solve_and_cache_with_pattern(
-                    n_tot,
-                    ep,
-                    &trips,
-                    &extra_pat,
-                    &neg_res,
-                    false,
-                    chord_key,
-                )?;
+                let dx = self
+                    .cache_real
+                    .solve_and_cache_with_pattern(n_tot, ep, &trips, &extra_pat, &neg_res, false, chord_key)?;
                 let mut alpha = 1.0;
                 let mut accepted = false;
                 let mut accepted_r = None;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
-                    let (r_try, _) =
-                        self.eval_static_sys(&x_try, &mortar, &inactive_set, &f1, &f2, n_tot, false)?;
+                    let (r_try, _) = self.eval_static_sys(&x_try, &mortar, &inactive_set, &f1, &f2, n_tot, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                     if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                         x = x_try;
@@ -1926,13 +1744,7 @@ impl SlidingModel2D {
             iters,
         )?;
 
-        Ok(SlidingSolution {
-            stator: s_sol,
-            rotor: r_sol,
-            multipliers: lam,
-            shift,
-            newton_iters: iters,
-        })
+        Ok(SlidingSolution { stator: s_sol, rotor: r_sol, multipliers: lam, shift, newton_iters: iters })
     }
 
     pub fn commit_step(&mut self, cf: Coef) {
@@ -2065,10 +1877,7 @@ impl SlidingModel2D {
                         && self.cache_real.has_numeric(n_tot, ep, chord_key);
                     if can_chord {
                         let neg_res: Vec<f64> = res_cur.iter().map(|&v| -v).collect();
-                        if let Some(dx) = self
-                            .cache_real
-                            .solve_cached_numeric_only(n_tot, ep, chord_key, &neg_res)
-                        {
+                        if let Some(dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, chord_key, &neg_res) {
                             let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
                             let (r_try, _) = self.eval_transient_sys(
                                 &x_try,
@@ -2097,8 +1906,7 @@ impl SlidingModel2D {
                                 let r_try_norm = r2_try.sqrt();
                                 if r_try_norm <= rel_tol * scale_ref
                                     || r_try_norm <= abs_tol
-                                    || (step_n
-                                        <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
+                                    || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
                                         && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
                                 {
                                     break;
@@ -2135,15 +1943,9 @@ impl SlidingModel2D {
                     break;
                 }
                 let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = self.cache_real.solve_and_cache_with_pattern(
-                    n_tot,
-                    ep,
-                    &trips,
-                    &extra_pat,
-                    &neg_res,
-                    false,
-                    chord_key,
-                )?;
+                let dx = self
+                    .cache_real
+                    .solve_and_cache_with_pattern(n_tot, ep, &trips, &extra_pat, &neg_res, false, chord_key)?;
                 let mut alpha = 1.0;
                 let mut accepted = false;
                 let mut accepted_r = None;
@@ -2210,10 +2012,7 @@ impl SlidingModel2D {
             let mut wc = vec![0.0; m.windings.len()];
             let mut wv = vec![0.0; m.windings.len()];
             for (wk, w) in m.windings.iter().enumerate() {
-                let exc = exc_list
-                    .get(wk)
-                    .copied()
-                    .unwrap_or(TransientExcitation::Current(0.0));
+                let exc = exc_list.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
                 let cur = match exc {
                     TransientExcitation::Current(iv) => iv,
                     TransientExcitation::Voltage(_) => x[v_idx[wk].unwrap()],
@@ -2225,18 +2024,14 @@ impl SlidingModel2D {
                 let mut dpsi_dt = 0.0;
                 for arm in &m.compiled_windings[wk].arms {
                     for i in 0..m.nodes.len() {
-                        let da = cf.a0 * a_full[i]
-                            + cf.a1 * m.a_prev[i]
-                            + cf.a2 * m.a_prev2[i]
-                            + cf.b1 * m.da_dt_prev[i];
+                        let da =
+                            cf.a0 * a_full[i] + cf.a1 * m.a_prev[i] + cf.a2 * m.a_prev2[i] + cf.b1 * m.da_dt_prev[i];
                         dpsi_dt += m.depth * arm.vec_full[i] * da;
                     }
                 }
                 wv[wk] = match exc {
                     TransientExcitation::Voltage(v) => v,
-                    TransientExcitation::Current(_) => {
-                        r_t * cur + w.l_end * (cf.a0 * cur + h_i) + dpsi_dt
-                    }
+                    TransientExcitation::Current(_) => r_t * cur + w.l_end * (cf.a0 * cur + h_i) + dpsi_dt,
                 };
             }
             (wc, wv)
@@ -2247,16 +2042,9 @@ impl SlidingModel2D {
         let s_sol = self.stator.postprocess(&a1_full, &wc1, &wv1, Some(cf), iters)?;
         let r_sol = self.rotor.postprocess(&a2_full, &wc2, &wv2, Some(cf), iters)?;
 
-        Ok(SlidingSolution {
-            stator: s_sol,
-            rotor: r_sol,
-            multipliers: lam,
-            shift,
-            newton_iters: iters,
-        })
+        Ok(SlidingSolution { stator: s_sol, rotor: r_sol, multipliers: lam, shift, newton_iters: iters })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_static_sys(
         &self,
         xc: &[f64],
@@ -2288,9 +2076,8 @@ impl SlidingModel2D {
         }
 
         let mut trips = if with_tangent {
-            let mut t = Vec::with_capacity(
-                t1.len() + t2.len() + 2 * (mortar.m_trips.len() + mortar.d_trips.len()) + 16,
-            );
+            let mut t =
+                Vec::with_capacity(t1.len() + t2.len() + 2 * (mortar.m_trips.len() + mortar.d_trips.len()) + 16);
             t.extend(t1);
             for (r, c, v) in t2 {
                 t.push((nf1 + r, nf1 + c, v));
@@ -2330,7 +2117,6 @@ impl SlidingModel2D {
         Ok((res, trips))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_transient_sys(
         &self,
         xc: &[f64],
@@ -2442,10 +2228,7 @@ impl SlidingModel2D {
                     continue;
                 }
                 let cw = &m.compiled_windings[wk];
-                let exc = exc_list
-                    .get(wk)
-                    .copied()
-                    .unwrap_or(TransientExcitation::Current(0.0));
+                let exc = exc_list.get(wk).copied().unwrap_or(TransientExcitation::Current(0.0));
                 let cur = match exc {
                     TransientExcitation::Current(iv) => iv,
                     TransientExcitation::Voltage(_) => xc[v_idx[wk].unwrap()],
@@ -2463,8 +2246,7 @@ impl SlidingModel2D {
                 if let TransientExcitation::Voltage(vt) = exc {
                     let vi = v_idx[wk].unwrap();
                     let r_t = w.resistance_at_temp();
-                    let h_i =
-                        cf.a1 * m.i_prev[wk] + cf.a2 * m.i_prev2[wk] + cf.b1 * m.di_dt_prev[wk];
+                    let h_i = cf.a1 * m.i_prev[wk] + cf.a2 * m.i_prev2[wk] + cf.b1 * m.di_dt_prev[wk];
                     let mut dpsi_dt = 0.0;
                     for arm in &cw.arms {
                         for d in 0..a_f.len() {
@@ -2502,24 +2284,25 @@ impl SlidingModel2D {
         let nf2 = self.rotor.dof_map.n_free;
         let nm = mortar.n_mult;
 
-        let count_extra = |m: &Fem2dModel, exc_list: &[HarmonicExcitation], base: usize| -> (usize, Vec<Option<usize>>, usize) {
-            let ns: usize = m
-                .windings
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.solid)
-                .map(|(k, _)| m.compiled_windings[k].arms.len())
-                .sum();
-            let mut v_idx = vec![None; m.windings.len()];
-            let mut nv = 0usize;
-            for (wk, _) in m.windings.iter().enumerate() {
-                if matches!(exc_list.get(wk), Some(HarmonicExcitation::Voltage(_))) {
-                    v_idx[wk] = Some(base + ns + nv);
-                    nv += 1;
+        let count_extra =
+            |m: &Fem2dModel, exc_list: &[HarmonicExcitation], base: usize| -> (usize, Vec<Option<usize>>, usize) {
+                let ns: usize = m
+                    .windings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.solid)
+                    .map(|(k, _)| m.compiled_windings[k].arms.len())
+                    .sum();
+                let mut v_idx = vec![None; m.windings.len()];
+                let mut nv = 0usize;
+                for (wk, _) in m.windings.iter().enumerate() {
+                    if matches!(exc_list.get(wk), Some(HarmonicExcitation::Voltage(_))) {
+                        v_idx[wk] = Some(base + ns + nv);
+                        nv += 1;
+                    }
                 }
-            }
-            (ns, v_idx, nv)
-        };
+                (ns, v_idx, nv)
+            };
 
         let s1_off = nf1 + nf2 + nm;
         let (ns1, v_idx1, nv1) = count_extra(&self.stator, stator_exc, s1_off);
@@ -2562,10 +2345,7 @@ impl SlidingModel2D {
             let mut s_cur = 0usize;
             for (wk, w) in m.windings.iter().enumerate() {
                 let cw = &m.compiled_windings[wk];
-                let exc = exc_list
-                    .get(wk)
-                    .copied()
-                    .unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+                let exc = exc_list.get(wk).copied().unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
                 if !w.solid {
                     for arm in &cw.arms {
                         match exc {
@@ -2581,11 +2361,7 @@ impl SlidingModel2D {
                                 for d in 0..nf {
                                     if arm.vec_free[d] != 0.0 {
                                         trips.push((d, vi, C64::new(-arm.vec_free[d], 0.0)));
-                                        trips.push((
-                                            vi,
-                                            d,
-                                            C64::new(0.0, omega * m.depth * arm.vec_free[d]),
-                                        ));
+                                        trips.push((vi, d, C64::new(0.0, omega * m.depth * arm.vec_free[d])));
                                     }
                                 }
                             }
@@ -2749,11 +2525,7 @@ impl SlidingModel2D {
 
                 #[inline]
                 fn harm_pos(dof_to_pos: &[(bool, usize)], nf: usize, ngs: usize, idx: usize) -> (bool, usize) {
-                    if idx < nf {
-                        dof_to_pos[idx]
-                    } else {
-                        (true, ngs + (idx - nf))
-                    }
+                    if idx < nf { dof_to_pos[idx] } else { (true, ngs + (idx - nf)) }
                 }
 
                 let mut r_i = vec![C64::new(0.0, 0.0); ni];
@@ -2786,14 +2558,13 @@ impl SlidingModel2D {
                     }
 
                     let dtp = &slot.dof_to_pos;
-                    let mut stamp_c = |r: usize, c: usize, val: C64| {
-                        match (harm_pos(dtp, nf, ngs, r), harm_pos(dtp, nf, ngs, c)) {
+                    let mut stamp_c =
+                        |r: usize, c: usize, val: C64| match (harm_pos(dtp, nf, ngs, r), harm_pos(dtp, nf, ngs, c)) {
                             ((false, _), (false, _)) => {}
                             ((false, ri), (true, cb)) => a_ib[(ri, cb)] += val,
                             ((true, rb), (false, ci)) => a_bi_nz.push((rb, ci, val)),
                             ((true, rb), (true, cb)) => a_bb[(rb, cb)] += val,
-                        }
-                    };
+                        };
 
                     for &(r, c, v) in k_trips {
                         let (ba, _) = harm_pos(dtp, nf, ngs, r);
@@ -2814,11 +2585,8 @@ impl SlidingModel2D {
                     }
 
                     if ni > 0 {
-                        let lu = Lu::try_new_with_symbolic(
-                            slot.sym_lu.as_ref().unwrap().clone(),
-                            slot.csc_ii.as_ref(),
-                        )
-                        .map_err(|e| format!("complex interior LU failed: {e:?}"))?;
+                        let lu = Lu::try_new_with_symbolic(slot.sym_lu.as_ref().unwrap().clone(), slot.csc_ii.as_ref())
+                            .map_err(|e| format!("complex interior LU failed: {e:?}"))?;
                         let w_ib = Solve::solve(&lu, &a_ib);
                         let mut k_gamma = a_bb;
                         for c in 0..nb {
@@ -2949,11 +2717,7 @@ impl SlidingModel2D {
                     rg2[row - nb1]
                 } else {
                     let mr = row - off_m;
-                    if inactive_mask[mr] {
-                        C64::new(0.0, 0.0)
-                    } else {
-                        C64::new(s_m * mortar.rhs_c[mr], 0.0)
-                    }
+                    if inactive_mask[mr] { C64::new(0.0, 0.0) } else { C64::new(s_m * mortar.rhs_c[mr], 0.0) }
                 }
             });
             let s_lu = s_mat.partial_piv_lu();
@@ -3091,10 +2855,7 @@ impl SlidingModel2D {
             let mut s_cur = 0usize;
             for (wk, w) in m.windings.iter().enumerate() {
                 let cw = &m.compiled_windings[wk];
-                let exc = exc_list
-                    .get(wk)
-                    .copied()
-                    .unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+                let exc = exc_list.get(wk).copied().unwrap_or(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
                 let cur = match exc {
                     HarmonicExcitation::Current(i_ac) => i_ac,
                     HarmonicExcitation::Voltage(_) => sol[v_idx[wk].unwrap()],
@@ -3124,9 +2885,7 @@ impl SlidingModel2D {
                     let r_end = w.resistance_at_temp();
                     let v = match exc {
                         HarmonicExcitation::Voltage(va) => va,
-                        HarmonicExcitation::Current(_) => {
-                            cur * C64::new(r_end, omega * w.l_end) + sum_psi * m.depth
-                        }
+                        HarmonicExcitation::Current(_) => cur * C64::new(r_end, omega * w.l_end) + sum_psi * m.depth,
                     };
                     wv.push(v);
                 }
@@ -3137,19 +2896,10 @@ impl SlidingModel2D {
         let (sp1, wc1, wv1) = extract_harm(&self.stator, stator_exc, &a1, s1_off, ns1, &v_idx1);
         let (sp2, wc2, wv2) = extract_harm(&self.rotor, rotor_exc, &a2, s2_off, ns2, &v_idx2);
 
-        let s_sol = self
-            .stator
-            .postprocess_harmonic(omega, a1, wc1, wv1, &sp1, Some(&nu1))?;
-        let r_sol = self
-            .rotor
-            .postprocess_harmonic(omega, a2, wc2, wv2, &sp2, Some(&nu2))?;
+        let s_sol = self.stator.postprocess_harmonic(omega, a1, wc1, wv1, &sp1, Some(&nu1))?;
+        let r_sol = self.rotor.postprocess_harmonic(omega, a2, wc2, wv2, &sp2, Some(&nu2))?;
 
-        Ok(SlidingHarmonicSolution {
-            stator: s_sol,
-            rotor: r_sol,
-            multipliers: lam,
-            shift,
-        })
+        Ok(SlidingHarmonicSolution { stator: s_sol, rotor: r_sol, multipliers: lam, shift })
     }
 
     /// Solves a time-harmonic sweep across `(omegas[k], shifts[k], stator_excs[k], rotor_excs[k])`,
@@ -3180,31 +2930,25 @@ impl SlidingModel2D {
         let n_workers = budget.min(n);
         let chunk = n.div_ceil(n_workers);
         let base_model = &*self;
-        let per_chunk: Vec<Result<Vec<(usize, SlidingHarmonicSolution)>, String>> =
-            crate::run::run_with_budget(|| {
-                (0..n_workers)
-                    .into_par_iter()
-                    .map(|w| {
-                        let start = w * chunk;
-                        let end = ((w + 1) * chunk).min(n);
-                        if start >= end {
-                            return Ok(Vec::new());
-                        }
-                        let mut local = base_model.clone();
-                        let mut res = Vec::with_capacity(end - start);
-                        for k in start..end {
-                            let sol = local.solve_harmonic(
-                                omegas[k],
-                                shifts[k],
-                                &stator_excs[k],
-                                &rotor_excs[k],
-                            )?;
-                            res.push((k, sol));
-                        }
-                        Ok(res)
-                    })
-                    .collect()
-            });
+        let per_chunk: Vec<Result<Vec<(usize, SlidingHarmonicSolution)>, String>> = crate::run::run_with_budget(|| {
+            (0..n_workers)
+                .into_par_iter()
+                .map(|w| {
+                    let start = w * chunk;
+                    let end = ((w + 1) * chunk).min(n);
+                    if start >= end {
+                        return Ok(Vec::new());
+                    }
+                    let mut local = base_model.clone();
+                    let mut res = Vec::with_capacity(end - start);
+                    for k in start..end {
+                        let sol = local.solve_harmonic(omegas[k], shifts[k], &stator_excs[k], &rotor_excs[k])?;
+                        res.push((k, sol));
+                    }
+                    Ok(res)
+                })
+                .collect()
+        });
         let mut ordered: Vec<Option<SlidingHarmonicSolution>> = vec![None; n];
         for chunk_res in per_chunk {
             for (k, sol) in chunk_res? {
@@ -3244,11 +2988,7 @@ pub struct MultiSlidingModel2D {
 }
 
 impl MultiSlidingModel2D {
-    pub fn new(
-        stator: Fem2dModel,
-        movers: Vec<Fem2dModel>,
-        interfaces: Vec<SlidingInterface>,
-    ) -> Self {
+    pub fn new(stator: Fem2dModel, movers: Vec<Fem2dModel>, interfaces: Vec<SlidingInterface>) -> Self {
         Self {
             stator,
             movers,
@@ -3276,22 +3016,14 @@ impl MultiSlidingModel2D {
                 &iface.stator_edges,
                 self.stator.is_tri6,
             ));
-            self.cached_mover_segs.push(build_param_segs(
-                &iface.geom,
-                &m.nodes,
-                &iface.rotor_edges,
-                m.is_tri6,
-            ));
+            self.cached_mover_segs.push(build_param_segs(&iface.geom, &m.nodes, &iface.rotor_edges, m.is_tri6));
         }
         self.prepared = true;
         Ok(())
     }
 
     fn ensure_prepared(&mut self) -> Result<(), String> {
-        if !self.prepared
-            || !self.stator.prepared
-            || self.movers.iter().any(|m| !m.prepared)
-        {
+        if !self.prepared || !self.stator.prepared || self.movers.iter().any(|m| !m.prepared) {
             self.prepare()?;
         }
         Ok(())
@@ -3374,10 +3106,8 @@ impl MultiSlidingModel2D {
                 Self::static_rhs(m, mc)
             })
             .collect();
-        let inactive_sets: Vec<HashSet<usize>> = mortars
-            .iter()
-            .map(|mc| mc.inactive_rows.iter().copied().collect())
-            .collect();
+        let inactive_sets: Vec<HashSet<usize>> =
+            mortars.iter().map(|mc| mc.inactive_rows.iter().copied().collect()).collect();
 
         let mut x = vec![0.0; n_tot];
         for i in 0..self.stator.nodes.len() {
@@ -3532,21 +3262,10 @@ impl MultiSlidingModel2D {
                 m.i_prev[wk] = cur;
                 m.i_prev2[wk] = cur;
             }
-            m_sols.push(m.postprocess(
-                &ak_full,
-                &m.i_curr.clone(),
-                &vec![0.0; m.windings.len()],
-                None,
-                iters,
-            )?);
+            m_sols.push(m.postprocess(&ak_full, &m.i_curr.clone(), &vec![0.0; m.windings.len()], None, iters)?);
         }
 
-        Ok(MultiSlidingSolution {
-            stator: s_sol,
-            movers: m_sols,
-            shifts: shifts.to_vec(),
-            newton_iters: iters,
-        })
+        Ok(MultiSlidingSolution { stator: s_sol, movers: m_sols, shifts: shifts.to_vec(), newton_iters: iters })
     }
 
     /// Evaluates one coupled transient MQS step across all sliding bands at `shifts[k]`.
@@ -3608,10 +3327,8 @@ impl MultiSlidingModel2D {
         };
         let (h_s, mh_s) = build_hist(&self.stator);
         let h_m: Vec<(Vec<f64>, Vec<f64>)> = self.movers.iter().map(build_hist).collect();
-        let inactive_sets: Vec<HashSet<usize>> = mortars
-            .iter()
-            .map(|mc| mc.inactive_rows.iter().copied().collect())
-            .collect();
+        let inactive_sets: Vec<HashSet<usize>> =
+            mortars.iter().map(|mc| mc.inactive_rows.iter().copied().collect()).collect();
 
         let mut x = vec![0.0; n_tot];
         for i in 0..self.stator.nodes.len() {
@@ -3734,7 +3451,18 @@ impl MultiSlidingModel2D {
                         }
                     }
                     let excs = mover_excs.get(k).map(Vec::as_slice).unwrap_or(&[]);
-                    stamp_windings(m, excs, &v_idx_m[k], ak_f, &h_m[k].0, off_m[k], xc, with_tangent, &mut res, &mut trips);
+                    stamp_windings(
+                        m,
+                        excs,
+                        &v_idx_m[k],
+                        ak_f,
+                        &h_m[k].0,
+                        off_m[k],
+                        xc,
+                        with_tangent,
+                        &mut res,
+                        &mut trips,
+                    );
 
                     let mc = &mortars[k];
                     let inact = &inactive_sets[k];
@@ -3831,12 +3559,16 @@ impl MultiSlidingModel2D {
                     TransientExcitation::Current(iv) => {
                         w_cur[wk] = iv;
                         let r_t = w.resistance_at_temp();
-                        let di_dt = cf.a0 * iv + cf.a1 * m.i_prev[wk] + cf.a2 * m.i_prev2[wk] + cf.b1 * m.di_dt_prev[wk];
+                        let di_dt =
+                            cf.a0 * iv + cf.a1 * m.i_prev[wk] + cf.a2 * m.i_prev2[wk] + cf.b1 * m.di_dt_prev[wk];
                         let mut dpsi_dt = 0.0;
                         for arm in &m.compiled_windings[wk].arms {
                             for (i, &c) in arm.vec_full.iter().enumerate() {
                                 if c != 0.0 {
-                                    let da = cf.a0 * a_full[i] + cf.a1 * m.a_prev[i] + cf.a2 * m.a_prev2[i] + cf.b1 * m.da_dt_prev[i];
+                                    let da = cf.a0 * a_full[i]
+                                        + cf.a1 * m.a_prev[i]
+                                        + cf.a2 * m.a_prev2[i]
+                                        + cf.b1 * m.da_dt_prev[i];
                                     dpsi_dt += m.depth * c * da;
                                 }
                             }
@@ -3861,23 +3593,17 @@ impl MultiSlidingModel2D {
             m_sols.push(finish_sub(m, &x[off_m[k]..off_m[k] + nfk], excs, &v_idx_m[k])?);
         }
 
-        Ok(MultiSlidingSolution {
-            stator: s_sol,
-            movers: m_sols,
-            shifts: shifts.to_vec(),
-            newton_iters: iters,
-        })
+        Ok(MultiSlidingSolution { stator: s_sol, movers: m_sols, shifts: shifts.to_vec(), newton_iters: iters })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::fem2d::{Bc2D, RegionProp2D, Winding2D};
     use super::super::materials::MagMaterial;
+    use super::*;
     use crate::fe::{ElemShape, Mesh};
 
-    #[allow(clippy::type_complexity)]
     fn build_annular_domain(
         r_in: f64,
         r_out: f64,
@@ -3910,21 +3636,12 @@ mod tests {
                 }
             }
         }
-        let inner_edges: Vec<[u32; 3]> = (0..nt)
-            .map(|it| [it as u32, ((it + 1) % nt) as u32, u32::MAX])
-            .collect();
-        let outer_edges: Vec<[u32; 3]> = (0..nt)
-            .map(|it| [((nr * nt) + it) as u32, ((nr * nt) + (it + 1) % nt) as u32, u32::MAX])
-            .collect();
+        let inner_edges: Vec<[u32; 3]> = (0..nt).map(|it| [it as u32, ((it + 1) % nt) as u32, u32::MAX]).collect();
+        let outer_edges: Vec<[u32; 3]> =
+            (0..nt).map(|it| [((nr * nt) + it) as u32, ((nr * nt) + (it + 1) % nt) as u32, u32::MAX]).collect();
         let inner_nodes: Vec<u32> = (0..nt).map(|it| it as u32).collect();
         let outer_nodes: Vec<u32> = (0..nt).map(|it| (nr * nt + it) as u32).collect();
-        let mesh = Mesh {
-            nodes,
-            elems,
-            shape: ElemShape::Tri3,
-            elem_region,
-            ..Default::default()
-        };
+        let mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region, ..Default::default() };
         (mesh, inner_edges, outer_edges, inner_nodes, outer_nodes)
     }
 
@@ -3955,24 +3672,10 @@ mod tests {
         stator.set_region(1, RegionProp2D::default());
         stator.set_region(
             2,
-            RegionProp2D {
-                mat: MagMaterial::preset("M19"),
-                sigma_override: Some(0.0),
-                ..Default::default()
-            },
+            RegionProp2D { mat: MagMaterial::preset("M19"), sigma_override: Some(0.0), ..Default::default() },
         );
-        stator.set_region(
-            3,
-            RegionProp2D {
-                mat: MagMaterial::air(),
-                sigma_override: Some(0.0),
-                ..Default::default()
-            },
-        );
-        stator.add_bc(Bc2D::Dirichlet {
-            nodes: s_out_nodes.clone(),
-            values: vec![0.0; s_out_nodes.len()],
-        });
+        stator.set_region(3, RegionProp2D { mat: MagMaterial::air(), sigma_override: Some(0.0), ..Default::default() });
+        stator.add_bc(Bc2D::Dirichlet { nodes: s_out_nodes.clone(), values: vec![0.0; s_out_nodes.len()] });
         stator.add_winding(Winding2D {
             name: "CoilA".into(),
             arms: vec![(3, 1.0)],
@@ -3986,11 +3689,7 @@ mod tests {
         rotor.set_region(10, RegionProp2D::default());
         rotor.set_region(
             11,
-            RegionProp2D {
-                mat: MagMaterial::preset("M19"),
-                sigma_override: Some(sigma_rotor),
-                ..Default::default()
-            },
+            RegionProp2D { mat: MagMaterial::preset("M19"), sigma_override: Some(sigma_rotor), ..Default::default() },
         );
         if pm_rotor {
             let mut dirs = Vec::with_capacity(rotor.elems.len());
@@ -4007,11 +3706,7 @@ mod tests {
             }
             rotor.set_region(
                 12,
-                RegionProp2D {
-                    mat: MagMaterial::preset("N42"),
-                    sigma_override: Some(0.0),
-                    ..Default::default()
-                },
+                RegionProp2D { mat: MagMaterial::preset("N42"), sigma_override: Some(0.0), ..Default::default() },
             );
             rotor.set_elem_pm_dirs(dirs).unwrap();
         }
@@ -4064,9 +3759,7 @@ mod tests {
             .eval_static_sys(&vec![0.0; x.len()], &mortar, &inactive, &f1, &vec![0.0; nf2], x.len(), false)
             .unwrap();
         let r0_norm: f64 = r0_mono.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
-        let (r_mono, _) = model
-            .eval_static_sys(&x, &mortar, &inactive, &f1, &vec![0.0; nf2], x.len(), false)
-            .unwrap();
+        let (r_mono, _) = model.eval_static_sys(&x, &mortar, &inactive, &f1, &vec![0.0; nf2], x.len(), false).unwrap();
         let r_norm: f64 = r_mono.iter().map(|v| v * v).sum::<f64>().sqrt();
         assert!(
             r_norm <= 1e-10 * r0_norm,
@@ -4108,29 +3801,15 @@ mod tests {
         let s_excs = vec![vec![HarmonicExcitation::Voltage(C64::new(15.0, 0.0))]; 3];
         let r_excs = vec![Vec::new(); 3];
 
-        let sweep = model
-            .solve_harmonic_sweep(&omegas, &shifts, &s_excs, &r_excs)
-            .unwrap();
+        let sweep = model.solve_harmonic_sweep(&omegas, &shifts, &s_excs, &r_excs).unwrap();
         assert_eq!(model.epoch, ep_before, "solve_harmonic must not bump epoch");
 
         for k in 0..omegas.len() {
-            let single = model
-                .solve_harmonic(omegas[k], shifts[k], &s_excs[k], &r_excs[k])
-                .unwrap();
-            let err_s: f64 = sweep[k]
-                .stator
-                .az
-                .iter()
-                .zip(&single.stator.az)
-                .map(|(a, b)| (*a - *b).norm())
-                .fold(0.0, f64::max);
-            let err_r: f64 = sweep[k]
-                .rotor
-                .az
-                .iter()
-                .zip(&single.rotor.az)
-                .map(|(a, b)| (*a - *b).norm())
-                .fold(0.0, f64::max);
+            let single = model.solve_harmonic(omegas[k], shifts[k], &s_excs[k], &r_excs[k]).unwrap();
+            let err_s: f64 =
+                sweep[k].stator.az.iter().zip(&single.stator.az).map(|(a, b)| (*a - *b).norm()).fold(0.0, f64::max);
+            let err_r: f64 =
+                sweep[k].rotor.az.iter().zip(&single.rotor.az).map(|(a, b)| (*a - *b).norm()).fold(0.0, f64::max);
             assert!(err_s < 1e-12 && err_r < 1e-12, "harmonic sweep diff {err_s}/{err_r}");
         }
         assert_eq!(model.epoch, ep_before);

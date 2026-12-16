@@ -2,11 +2,11 @@
 
 [OpenMultiPhysics](../../../README.md) · [Engine & Modeling Reference](../../README.md) · [Bibliography](../../../BIBLIOGRAPHY.md)
 
-Components of kind `chem_*` (library folder *Chemistry (Cantera)*, physics filter *Chemistry*, `omp/src/chem/`) provide stand-alone thermochemistry, transport, flame, ignition, and reactor studies built on Cantera (`scripts/build_cantera.sh`). Each component carries its own mixture (YAML mechanism: `gri30.yaml`, `h2o2.yaml`, `air.yaml`, `nDodecane_Reitz.yaml`, or custom YAML file; fuel–air at an equivalence ratio $\phi$, air, complete-combustion products, or explicit mole/mass fractions; temperature $T_0$ and pressure $p_0$) and runs on its own: a model composed solely of `chem_*` components needs no Chrono system and ignores the Run Setup study type.
+Components of kind `chem_*` (library folder *Chemistry (Cantera)*, physics filter *Chemistry*, `omp-core/src/chem/`) provide stand-alone thermochemistry, transport, flame, ignition, and reactor studies built on Cantera (`scripts/build_cantera.sh`). Each component carries its own mixture (YAML mechanism: `gri30.yaml`, `h2o2.yaml`, `air.yaml`, `nDodecane_Reitz.yaml`, or custom YAML file; fuel–air at an equivalence ratio $\phi$, air, complete-combustion products, or explicit mole/mass fractions; temperature $T_0$ and pressure $p_0$) and runs on its own: a model composed solely of `chem_*` components needs no Chrono system and ignores the Run Setup study type.
 
 Only *Reactor Time History* (`chem_reactor`) represents a physical volume and provides a `heat` interface to the lumped thermal network; all other `chem_*` components are parameter sweeps and property calculators with no interfaces. Parameter sweeps populate the **Curves** results tab (grouped per quantity, optional log axes, overlaid cases, CSV export, MCP summaries); reactors populate time-history plots and the **Chemistry** tab. Without a Cantera-enabled build, only complete-combustion equilibrium and frozen mixture properties (using built-in NASA-7 thermodynamics) are available.
 
-> **Electrochemistry, batteries, fuel cells, aftertreatment & DAC:** For P2D/SPMe Li-ion cells (`echem_p2d_cell`), PEMFC/SOFC/PEMWE stacks (`echem_fuel_cell`), DOC/SCR/DPF exhaust aftertreatment (`echem_catalyst_brick`), and Direct Air Capture packed beds (`echem_dac_sorbent`) in `omp/src/electrochem/`, see [`../circuit/README_electrical.md`](../circuit/README_electrical.md).
+> **Electrochemistry, batteries, fuel cells, aftertreatment & DAC:** For P2D/SPMe Li-ion cells (`echem_p2d_cell`), PEMFC/SOFC/PEMWE stacks (`echem_fuel_cell`), DOC/SCR/DPF exhaust aftertreatment (`echem_catalyst_brick`), and Direct Air Capture packed beds (`echem_dac_sorbent`) in `omp-core/src/electrochem/`, see [`../circuit/README_electrical.md`](../circuit/README_electrical.md).
 
 ---
 
@@ -37,13 +37,13 @@ Closed reactors (`Constant volume` and `Constant pressure`) support wall heat ex
 * **Rates of progress (`compute_rop = true`):** Evaluates forward, reverse, and net reaction rates of progress (Cantera `omp_ct_rop`) at peak heat release (closed/shock-tube reactors) or steady state (PSR) and ranks the top controlling elementary reactions.
 * **Kinetic sensitivity (`compute_sensitivity = true`):** Computes normalized CVODES first-order sensitivities $S_i = (1/y)(\partial y / \partial \ln A_i)$ for temperature and an optional target species (`sens_species`, e.g., `OH`, `H2O`, `CH4`) at ignition or end time (available on closed and shock-tube reactors).
 * **Reaction-path diagrams (Pathways sub-tab):** Built from Cantera's `ReactionPathDiagram` per element (`C`, `H`, `O`, `N`, …) at ignition, peak heat release, and end of run (`PathGraph`: net atomic flux in $\text{kmol atoms}/(\text{m}^3\cdot\text{s})$ between species). Edge width and color encode flux, node size encodes throughput, node color encodes mole fraction, and the flux threshold is adjustable interactively. The Chemistry *Histories* tab also displays mass fractions (`Y <species>`) alongside mole fractions (`X <species>`) for gas-network reactors (`gas_volume`, `gas_cylinder` with kinetics).
-* **Programmatic study runners (`omp/src/chem/study.rs`):** Expose direct Rust APIs for steady PSR networks (`run_psr_network_study`), single PSR (`run_psr_study`), burner-stabilized flames (`run_burner_flame_study`), counterflow diffusion flames (`run_counterflow_study`), shock tubes (`run_shock_tube_study`), ROP (`run_rop_study`), and CVODES sensitivities (`run_sensitivity_study`).
+* **Programmatic study runners (`omp-core/src/chem/study.rs`):** Expose direct Rust APIs for steady PSR networks (`run_psr_network_study`), single PSR (`run_psr_study`), burner-stabilized flames (`run_burner_flame_study`), counterflow diffusion flames (`run_counterflow_study`), shock tubes (`run_shock_tube_study`), ROP (`run_rop_study`), and CVODES sensitivities (`run_sensitivity_study`).
 
 ---
 
-## 3. Two-zone cryogenic propellant tank module (`omp/src/chem/cryo_tank.rs`)
+## 3. Two-zone cryogenic propellant tank module (`omp-core/src/chem/cryo_tank.rs`)
 
-`omp/src/chem/cryo_tank.rs` provides a pure-Rust two-zone stratified cryogenic tank thermodynamics, boil-off, self-pressurization, and lateral-slosh library for four built-in cryogens (`CryogenKind`: `Lh2` at NBP 20.28 K, `Lox` at 90.19 K, `Ln2` at 77.36 K, `Lch4` at 111.67 K; properties from open NBS/NIST reference data, McCarty, Hord & Roder 1981).
+`omp-core/src/chem/cryo_tank.rs` provides a pure-Rust two-zone stratified cryogenic tank thermodynamics, boil-off, self-pressurization, and lateral-slosh library for four built-in cryogens (`CryogenKind`: `Lh2` at NBP 20.28 K, `Lox` at 90.19 K, `Ln2` at 77.36 K, `Lch4` at 111.67 K; properties from open NBS/NIST reference data, McCarty, Hord & Roder 1981).
 
 * **Thermodynamics & boil-off:** Stratified liquid and ullage-vapor energy/mass balances with wall heat ingress, boil-off venting, and self-pressurization (Van Dresar, Hasan & Lin 1992, NASA TM-105411).
 * **Lateral slosh:** Abramson (1966, NASA SP-106) equivalent mechanical pendulum/spring-mass slosh parameters for cylindrical and spherical tanks.

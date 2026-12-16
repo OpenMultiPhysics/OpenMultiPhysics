@@ -23,7 +23,10 @@ const PI: f64 = std::f64::consts::PI;
 
 /// Unit families. The first entry of each is the reference unit.
 pub const FAMILIES: &[(&str, &[Unit])] = &[
-    ("length", &[u("m", 1.0), u("mm", 1e-3), u("cm", 1e-2), u("km", 1e3), u("µm", 1e-6), u("in", 0.0254), u("ft", 0.3048)]),
+    (
+        "length",
+        &[u("m", 1.0), u("mm", 1e-3), u("cm", 1e-2), u("km", 1e3), u("µm", 1e-6), u("in", 0.0254), u("ft", 0.3048)],
+    ),
     ("area", &[u("m²", 1.0), u("mm²", 1e-6), u("cm²", 1e-4), u("in²", 6.4516e-4)]),
     ("volume", &[u("m³", 1.0), u("L", 1e-3), u("cm³", 1e-6), u("mm³", 1e-9), u("in³", 1.6387064e-5)]),
     ("mass", &[u("kg", 1.0), u("g", 1e-3), u("t", 1e3), u("lb", 0.45359237)]),
@@ -36,10 +39,29 @@ pub const FAMILIES: &[(&str, &[Unit])] = &[
     ("acceleration", &[u("m/s²", 1.0), u("mm/s²", 1e-3), u("g", 9.80665)]),
     ("force", &[u("N", 1.0), u("kN", 1e3), u("mN", 1e-3), u("MN", 1e6), u("lbf", 4.4482216152605)]),
     ("torque", &[u("N·m", 1.0), u("kN·m", 1e3), u("N·mm", 1e-3), u("lbf·ft", 1.3558179483314)]),
-    ("pressure", &[u("Pa", 1.0), u("kPa", 1e3), u("MPa", 1e6), u("GPa", 1e9), u("bar", 1e5), u("mbar", 100.0), u("psi", 6894.757293168), u("atm", 101325.0)]),
+    (
+        "pressure",
+        &[
+            u("Pa", 1.0),
+            u("kPa", 1e3),
+            u("MPa", 1e6),
+            u("GPa", 1e9),
+            u("bar", 1e5),
+            u("mbar", 100.0),
+            u("psi", 6894.757293168),
+            u("atm", 101325.0),
+        ],
+    ),
     ("energy", &[u("J", 1.0), u("mJ", 1e-3), u("kJ", 1e3), u("MJ", 1e6), u("Wh", 3600.0), u("kWh", 3.6e6)]),
     ("power", &[u("W", 1.0), u("mW", 1e-3), u("kW", 1e3), u("MW", 1e6), u("hp", 745.69987158227)]),
-    ("temperature", &[u("K", 1.0), Unit { name: "°C", factor: 1.0, offset: 273.15 }, Unit { name: "°F", factor: 5.0 / 9.0, offset: 273.15 - 32.0 * 5.0 / 9.0 }]),
+    (
+        "temperature",
+        &[
+            u("K", 1.0),
+            Unit { name: "°C", factor: 1.0, offset: 273.15 },
+            Unit { name: "°F", factor: 5.0 / 9.0, offset: 273.15 - 32.0 * 5.0 / 9.0 },
+        ],
+    ),
     ("voltage", &[u("V", 1.0), u("mV", 1e-3), u("µV", 1e-6), u("kV", 1e3)]),
     ("current", &[u("A", 1.0), u("mA", 1e-3), u("µA", 1e-6), u("kA", 1e3)]),
     ("resistance", &[u("Ω", 1.0), u("mΩ", 1e-3), u("kΩ", 1e3), u("MΩ", 1e6)]),
@@ -94,7 +116,9 @@ pub fn find(name: &str) -> Option<(&'static str, &'static [Unit], Unit)> {
 /// known family (dimensionless, compound or unusual units).
 pub fn alternatives(unit: &str) -> Vec<&'static str> {
     match find(unit) {
-        Some((_, us, own)) => std::iter::once(own.name).chain(us.iter().map(|x| x.name).filter(|n| *n != own.name)).collect(),
+        Some((_, us, own)) => {
+            std::iter::once(own.name).chain(us.iter().map(|x| x.name).filter(|n| *n != own.name)).collect()
+        }
         None => vec![],
     }
 }
@@ -291,7 +315,20 @@ const ATOMS: &[Atom] = &[
     ("degF", TEMP, 5.0 / 9.0, 273.15 - 32.0 * 5.0 / 9.0, false),
 ];
 
-const PREFIXES: &[(&str, f64)] = &[("G", 1e9), ("M", 1e6), ("k", 1e3), ("c", 1e-2), ("m", 1e-3), ("µ", 1e-6), ("μ", 1e-6), ("u", 1e-6), ("n", 1e-9), ("p", 1e-12), ("T", 1e12), ("f", 1e-15)];
+const PREFIXES: &[(&str, f64)] = &[
+    ("G", 1e9),
+    ("M", 1e6),
+    ("k", 1e3),
+    ("c", 1e-2),
+    ("m", 1e-3),
+    ("µ", 1e-6),
+    ("μ", 1e-6),
+    ("u", 1e-6),
+    ("n", 1e-9),
+    ("p", 1e-12),
+    ("T", 1e12),
+    ("f", 1e-15),
+];
 
 fn atom(name: &str) -> Option<(Dim, f64, f64)> {
     if let Some(a) = ATOMS.iter().find(|a| a.0 == name) {
@@ -300,9 +337,10 @@ fn atom(name: &str) -> Option<(Dim, f64, f64)> {
     // "kg" is the kilo of the gram; prefix + unit symbol for the others
     for (p, f) in PREFIXES {
         if let Some(rest) = name.strip_prefix(p)
-            && let Some(a) = ATOMS.iter().find(|a| a.0 == rest && a.4) {
-                return Some((a.1, a.2 * f, 0.0));
-            }
+            && let Some(a) = ATOMS.iter().find(|a| a.0 == rest && a.4)
+        {
+            return Some((a.1, a.2 * f, 0.0));
+        }
     }
     None
 }
@@ -393,7 +431,11 @@ impl UnitParser<'_> {
             if st == self.i {
                 return Err("missing exponent after '^' in unit".into());
             }
-            let n: i32 = self.c[st..self.i].iter().collect::<String>().parse().map_err(|_| "bad exponent in unit".to_string())?;
+            let n: i32 = self.c[st..self.i]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .map_err(|_| "bad exponent in unit".to_string())?;
             e = if neg { -n } else { n };
         } else if self.i < self.c.len() && SUPERSCRIPTS.contains(self.c[self.i]) {
             let mut neg = false;

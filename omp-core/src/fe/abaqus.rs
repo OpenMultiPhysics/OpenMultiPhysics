@@ -11,9 +11,9 @@
 //! Element types as in `fe::io` (C3D4, C3D10, C3D8, C3D20, S4, S8, S3, STRI6, B31, T3D2, B32, T3D3
 //! and their reduced / hybrid variants); the Abaqus node order equals Chrono's.
 
+use super::ElemShape;
 use super::deck::{Constraint, DeckModel, NodalLoad, PartMaterial, build_mesh};
 use super::geom::V3;
-use super::ElemShape;
 use std::collections::{BTreeMap, HashMap};
 
 /// Isotropic elastic material.
@@ -145,10 +145,15 @@ pub fn parse(text: &str) -> Result<InpDeck, String> {
                         d.warnings.push(format!("element type '{t}' is not supported"));
                     }
                 }
-                "MATERIAL" => d.materials.push(Material { name: up(params.get("NAME").map(|s| s.as_str()).unwrap_or("")), ..Default::default() }),
+                "MATERIAL" => d.materials.push(Material {
+                    name: up(params.get("NAME").map(|s| s.as_str()).unwrap_or("")),
+                    ..Default::default()
+                }),
                 "INCLUDE" | "PART" | "INSTANCE" | "ASSEMBLY" => {
                     if !skipped.contains(&kw) {
-                        d.warnings.push(format!("*{kw} is not supported: give a flat input file (no parts, instances or include files)"));
+                        d.warnings.push(format!(
+                            "*{kw} is not supported: give a flat input file (no parts, instances or include files)"
+                        ));
                         skipped.push(kw.clone());
                     }
                 }
@@ -177,8 +182,11 @@ pub fn parse(text: &str) -> Result<InpDeck, String> {
         let f: Vec<&str> = l.split(',').map(|s| s.trim()).collect();
         match kw.as_str() {
             "NODE" => {
-                if let (Some(id), Some(x)) = (f.first().and_then(|s| s.parse::<i64>().ok()), f.get(1).and_then(|s| num(s))) {
-                    let p = [x, f.get(2).and_then(|s| num(s)).unwrap_or(0.0), f.get(3).and_then(|s| num(s)).unwrap_or(0.0)];
+                if let (Some(id), Some(x)) =
+                    (f.first().and_then(|s| s.parse::<i64>().ok()), f.get(1).and_then(|s| num(s)))
+                {
+                    let p =
+                        [x, f.get(2).and_then(|s| num(s)).unwrap_or(0.0), f.get(3).and_then(|s| num(s)).unwrap_or(0.0)];
                     d.nodes.insert(id, p);
                     if let Some(set) = params.get("NSET") {
                         d.nsets.entry(up(set)).or_default().push(id);
@@ -264,7 +272,9 @@ pub fn parse(text: &str) -> Result<InpDeck, String> {
                     "ENCASTRE" => (1, 6, 0.0),
                     "PINNED" => (1, 3, 0.0),
                     "XSYMM" | "YSYMM" | "ZSYMM" | "XASYMM" | "YASYMM" | "ZASYMM" => {
-                        d.warnings.push(format!("*BOUNDARY {target}, {second}: symmetry shorthand read as the translation of its axis only"));
+                        d.warnings.push(format!(
+                            "*BOUNDARY {target}, {second}: symmetry shorthand read as the translation of its axis only"
+                        ));
                         let k = match up(second).chars().next() {
                             Some('Y') => 2,
                             Some('Z') => 3,
@@ -281,7 +291,9 @@ pub fn parse(text: &str) -> Result<InpDeck, String> {
                 d.boundaries.push(Boundary { target, first, last, value });
             }
             "CLOAD" => {
-                if let (Some(t), Some(dof), Some(v)) = (f.first(), f.get(1).and_then(|s| s.parse::<u32>().ok()), f.get(2).and_then(|s| num(s))) {
+                if let (Some(t), Some(dof), Some(v)) =
+                    (f.first(), f.get(1).and_then(|s| s.parse::<u32>().ok()), f.get(2).and_then(|s| num(s)))
+                {
                     d.cloads.push(CLoad { target: up(t), dof, value: v });
                 }
             }
@@ -302,9 +314,18 @@ impl InpDeck {
 
     /// Material and section of the element `label`.
     pub fn material_of(&self, label: i64) -> Option<PartMaterial> {
-        let sec = self.sections.iter().find(|s| self.elsets.get(&s.elset).map(|v| v.contains(&label)).unwrap_or(false))?;
+        let sec =
+            self.sections.iter().find(|s| self.elsets.get(&s.elset).map(|v| v.contains(&label)).unwrap_or(false))?;
         let m = self.materials.iter().find(|m| m.name == sec.material)?;
-        Some(PartMaterial { name: m.name.clone(), e: m.e, nu: m.nu, rho: m.rho, alpha: m.alpha, thickness: sec.thickness, area: sec.area })
+        Some(PartMaterial {
+            name: m.name.clone(),
+            e: m.e,
+            nu: m.nu,
+            rho: m.rho,
+            alpha: m.alpha,
+            thickness: sec.thickness,
+            area: sec.area,
+        })
     }
 
     /// The input file as a part: mesh, material of the first element, boundary sets and loads.

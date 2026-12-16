@@ -59,7 +59,14 @@ pub struct CureSample {
 /// Integrates α(t) with classical RK4 over `n_steps` steps for a prescribed temperature history
 /// `temp(t)` (K), or, with `adiabatic = Some(H_r / c_p)` (K), for the adiabatic exotherm starting
 /// at temp(0). Returns the samples at every step.
-pub fn integrate(ks: &KamalSourour, temp: &dyn Fn(f64) -> f64, alpha0: f64, t_end: f64, n_steps: usize, adiabatic: Option<f64>) -> Vec<CureSample> {
+pub fn integrate(
+    ks: &KamalSourour,
+    temp: &dyn Fn(f64) -> f64,
+    alpha0: f64,
+    t_end: f64,
+    n_steps: usize,
+    adiabatic: Option<f64>,
+) -> Vec<CureSample> {
     let n = n_steps.max(1);
     let h = t_end / n as f64;
     let mut a = alpha0;

@@ -75,51 +75,18 @@ pub enum TermKind {
 #[derive(Clone, Debug)]
 pub enum AcElem {
     /// Duct between nodes a and b: piecewise-uniform segments in order from a to b: (area m^2, length m).
-    Duct {
-        comp: String,
-        a: usize,
-        b: usize,
-        segs: Vec<(f64, f64)>,
-        m: Medium,
-        losses: bool,
-    },
+    Duct { comp: String, a: usize, b: usize, segs: Vec<(f64, f64)>, m: Medium, losses: bool },
     /// Lumped compliance (0D volume, plenum, cylinder, resonator cavity) at a node: Y = jwV/(rho c^2).
-    Volume {
-        comp: String,
-        node: usize,
-        v: f64,
-        m: Medium,
-    },
+    Volume { comp: String, node: usize, v: f64, m: Medium },
     /// Lumped inertance + resistance (orifice, valve, short neck) between node a and node b
     /// (b = None: to p = 0): Z = r + jw rho l_eff / area.
-    Neck {
-        comp: String,
-        a: usize,
-        b: Option<usize>,
-        area: f64,
-        l_eff: f64,
-        r: f64,
-        m: Medium,
-    },
+    Neck { comp: String, a: usize, b: Option<usize>, area: f64, l_eff: f64, r: f64, m: Medium },
     /// Termination of an open end at node: radiation / anechoic impedance to p = 0;
     /// `area` = area of the duct it terminates.
-    Term {
-        comp: String,
-        node: usize,
-        kind: TermKind,
-        area: f64,
-        m: Medium,
-    },
+    Term { comp: String, node: usize, kind: TermKind, area: f64, m: Medium },
     /// Volume-velocity source q [m^3/s amplitude] into node; anechoic = internal impedance
     /// rho c / area in parallel (plane-wave source, TL rig), else ideal.
-    Source {
-        comp: String,
-        node: usize,
-        q: f64,
-        area: f64,
-        m: Medium,
-        anechoic: bool,
-    },
+    Source { comp: String, node: usize, q: f64, area: f64, m: Medium, anechoic: bool },
 }
 
 /// Far-field microphone: sound radiated by the open end `term` (index into `AcNet::elems`, must be
@@ -183,23 +150,14 @@ pub(crate) fn term_admittance(kind: &TermKind, area: f64, m: &Medium, w: f64) ->
         TermKind::PressureRelease => C::new(1.0e9 * area / (m.rho * m.c), 0.0),
         TermKind::Closed => ZERO,
         TermKind::Anechoic => C::new(1.0 / z0, 0.0),
-        TermKind::Unflanged => {
-            inv_floor(z0 * C::new(0.25 * ka * ka, 0.6133 * ka))
-        }
-        TermKind::Flanged => {
-            inv_floor(z0 * C::new(0.5 * ka * ka, 0.8216 * ka))
-        }
+        TermKind::Unflanged => inv_floor(z0 * C::new(0.25 * ka * ka, 0.6133 * ka)),
+        TermKind::Flanged => inv_floor(z0 * C::new(0.5 * ka * ka, 0.8216 * ka)),
         TermKind::Impedance(z) => inv_floor(*z),
     }
 }
 
 fn mat_mul(a: [C; 4], b: [C; 4]) -> [C; 4] {
-    [
-        a[0] * b[0] + a[1] * b[2],
-        a[0] * b[1] + a[1] * b[3],
-        a[2] * b[0] + a[3] * b[2],
-        a[2] * b[1] + a[3] * b[3],
-    ]
+    [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3]]
 }
 
 /// Total plane-wave transfer matrix `[A, B, C, D]` of a duct, `[p; Q]_a = T [p; Q]_b`.
@@ -209,9 +167,7 @@ pub(crate) fn duct_abcd(segs: &[(f64, f64)], m: &Medium, losses: bool, w: f64) -
         let l = len.max(L_MIN);
         let k = if losses {
             let r = (area / std::f64::consts::PI).sqrt();
-            let alpha = (1.0 / (r * m.c))
-                * (m.nu * w / 2.0).sqrt()
-                * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
+            let alpha = (1.0 / (r * m.c)) * (m.nu * w / 2.0).sqrt() * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
             // Kirchhoff viscothermal boundary layer (e^{jωt}, wave e^{−jkx}): k = ω/c + α(1 − j), the attenuation α
             // and the same dispersion (phase speed below c) of the Zwikker–Kosten wide-tube limit
             C::new(w / m.c + alpha, -alpha)
@@ -297,27 +253,15 @@ fn check_medium(comp: &str, m: &Medium) -> Result<(), String> {
         && m.nu.is_finite()
         && m.gamma.is_finite()
         && m.pr.is_finite();
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{comp}: invalid medium properties"))
-    }
+    if ok { Ok(()) } else { Err(format!("{comp}: invalid medium properties")) }
 }
 
 fn check_area(comp: &str, area: f64) -> Result<(), String> {
-    if area > 0.0 && area.is_finite() {
-        Ok(())
-    } else {
-        Err(format!("{comp}: area must be positive and finite"))
-    }
+    if area > 0.0 && area.is_finite() { Ok(()) } else { Err(format!("{comp}: area must be positive and finite")) }
 }
 
 fn check_node(comp: &str, node: usize, n: usize) -> Result<(), String> {
-    if node < n {
-        Ok(())
-    } else {
-        Err(format!("{comp}: node {node} out of range (n_nodes = {n})"))
-    }
+    if node < n { Ok(()) } else { Err(format!("{comp}: node {node} out of range (n_nodes = {n})")) }
 }
 
 fn validate(net: &AcNet) -> Result<(), String> {
@@ -387,10 +331,7 @@ fn validate(net: &AcNet) -> Result<(), String> {
 
 /// Index of the single anechoic source, if the net is a TL rig.
 pub(crate) fn tl_source(net: &AcNet) -> Option<usize> {
-    let has_anechoic_term = net
-        .elems
-        .iter()
-        .any(|e| matches!(e, AcElem::Term { kind: TermKind::Anechoic, .. }));
+    let has_anechoic_term = net.elems.iter().any(|e| matches!(e, AcElem::Term { kind: TermKind::Anechoic, .. }));
     if !has_anechoic_term {
         return None;
     }
@@ -516,10 +457,7 @@ pub fn solve_freq_adjoint(
     }
     let (y, rhs) = assemble_freq(net, w);
     let lu = crate::circuit::linalg::ComplexLu::factor(n, &y).map_err(|_| {
-        format!(
-            "singular acoustic admittance matrix at f = {:.6} Hz",
-            w / (2.0 * std::f64::consts::PI)
-        )
+        format!("singular acoustic admittance matrix at f = {:.6} Hz", w / (2.0 * std::f64::consts::PI))
     })?;
     let p = lu.solve(&rhs);
     let lam = lu.solve_transpose(dj_dp);
@@ -545,9 +483,7 @@ pub fn solve_freq_adjoint(
                     let l_eff = len.max(L_MIN);
                     let k = if *losses {
                         let r = (area / std::f64::consts::PI).sqrt();
-                        let alpha = (1.0 / (r * m.c))
-                            * (m.nu * w / 2.0).sqrt()
-                            * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
+                        let alpha = (1.0 / (r * m.c)) * (m.nu * w / 2.0).sqrt() * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
                         C::new(w / m.c + alpha, -alpha)
                     } else {
                         C::new(w / m.c, 0.0)
@@ -582,18 +518,13 @@ pub fn solve_freq_adjoint(
                     let d_aa = (dt[3] * bb - dd * dt[1]) * inv_bb2;
                     let d_ab = dt[1] * inv_bb2;
                     let d_bb = (dt[0] * bb - aa * dt[1]) * inv_bb2;
-                    let acc = -(lam[*a] * (d_aa * p[*a] + d_ab * p[*b])
-                        + lam[*b] * (d_ab * p[*a] + d_bb * p[*b]));
+                    let acc = -(lam[*a] * (d_aa * p[*a] + d_ab * p[*b]) + lam[*b] * (d_ab * p[*a] + d_bb * p[*b]));
                     2.0 * acc.re
                 };
                 for (s, sd) in seg_data.iter().enumerate() {
                     let g_len = if sd.len > L_MIN {
-                        let dts_len = [
-                            -sd.k * sd.sn,
-                            J * sd.zc * sd.k * sd.cs,
-                            J * sd.k * sd.cs / sd.zc,
-                            -sd.k * sd.sn,
-                        ];
+                        let dts_len =
+                            [-sd.k * sd.sn, J * sd.zc * sd.k * sd.cs, J * sd.k * sd.cs / sd.zc, -sd.k * sd.sn];
                         duct_grad(mat_mul(mat_mul(pref[s], dts_len), suff[s]))
                     } else {
                         0.0
@@ -602,9 +533,7 @@ pub fn solve_freq_adjoint(
 
                     let dk_da = if *losses {
                         let r = (sd.area / std::f64::consts::PI).sqrt();
-                        let alpha = (1.0 / (r * m.c))
-                            * (m.nu * w / 2.0).sqrt()
-                            * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
+                        let alpha = (1.0 / (r * m.c)) * (m.nu * w / 2.0).sqrt() * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
                         C::new(-alpha / (2.0 * sd.area), alpha / (2.0 * sd.area))
                     } else {
                         ZERO
@@ -639,15 +568,11 @@ pub fn solve_freq_adjoint(
                     let base = dlam * dp * yn * yn;
                     grads.neck_r.push((idx, 2.0 * base.re));
                     grads.neck_l.push((idx, 2.0 * (base * J * (w * m.rho / area)).re));
-                    grads
-                        .neck_area
-                        .push((idx, 2.0 * (base * (-J * (w * m.rho * l_eff / (area * area)))).re));
+                    grads.neck_area.push((idx, 2.0 * (base * (-J * (w * m.rho * l_eff / (area * area)))).re));
                 }
             }
             AcElem::Source { node, .. } => {
-                grads
-                    .source_q
-                    .push((idx, Complex64::new(2.0 * lam[*node].re, -2.0 * lam[*node].im)));
+                grads.source_q.push((idx, Complex64::new(2.0 * lam[*node].re, -2.0 * lam[*node].im)));
             }
             AcElem::Term { .. } => {}
         }
@@ -707,8 +632,7 @@ pub(crate) fn outputs(net: &AcNet, p: &[C], w: f64, tl_src: Option<usize>) -> Ve
                         let w_inc = q * q * m.rho * m.c / (8.0 * area);
                         let mut w_tr = 0.0;
                         for t in &net.elems {
-                            if let AcElem::Term { node, kind: TermKind::Anechoic, area, m, .. } = t
-                            {
+                            if let AcElem::Term { node, kind: TermKind::Anechoic, area, m, .. } = t {
                                 w_tr += p[*node].norm_sqr() * area / (2.0 * m.rho * m.c);
                             }
                         }
@@ -748,9 +672,7 @@ pub fn solve(net: &AcNet, freqs: &[f64]) -> Result<Vec<Spec>, String> {
         if fi == 0 {
             specs = entries
                 .iter()
-                .map(|(c, n, u, _)| {
-                    (c.clone(), n.to_string(), u.to_string(), Vec::with_capacity(freqs.len()))
-                })
+                .map(|(c, n, u, _)| (c.clone(), n.to_string(), u.to_string(), Vec::with_capacity(freqs.len())))
                 .collect();
         }
         for (spec, entry) in specs.iter_mut().zip(entries.iter()) {
@@ -769,11 +691,7 @@ mod tests {
     }
 
     fn get<'a>(specs: &'a [Spec], comp: &str, ch: &str) -> &'a Vec<f64> {
-        &specs
-            .iter()
-            .find(|s| s.0 == comp && s.1 == ch)
-            .unwrap_or_else(|| panic!("missing {comp}/{ch}"))
-            .3
+        &specs.iter().find(|s| s.0 == comp && s.1 == ch).unwrap_or_else(|| panic!("missing {comp}/{ch}")).3
     }
 
     fn src(node: usize, area: f64, anechoic: bool) -> AcElem {
@@ -793,11 +711,7 @@ mod tests {
         let a = 1.0e-3;
         let net = AcNet {
             n_nodes: 2,
-            elems: vec![
-                src(0, a, true),
-                duct(0, 1, vec![(a, 0.7)], false, "pipe"),
-                term(1, a, TermKind::Anechoic),
-            ],
+            elems: vec![src(0, a, true), duct(0, 1, vec![(a, 0.7)], false, "pipe"), term(1, a, TermKind::Anechoic)],
             mics: vec![],
         };
         let f: Vec<f64> = (1..40).map(|i| 25.0 * i as f64).collect();
@@ -840,20 +754,13 @@ mod tests {
         let l = 1.0;
         let net = AcNet {
             n_nodes: 2,
-            elems: vec![
-                src(0, a, false),
-                duct(0, 1, vec![(a, l)], true, "tube"),
-                term(1, a, TermKind::Closed),
-            ],
+            elems: vec![src(0, a, false), duct(0, 1, vec![(a, l)], true, "tube"), term(1, a, TermKind::Closed)],
             mics: vec![],
         };
         let f: Vec<f64> = (40..800).map(|i| 0.5 * i as f64).collect();
         let s = solve(&net, &f).unwrap();
         let p = get(&s, "tube", "pressure b amplitude");
-        let (imax, _) = p
-            .iter()
-            .enumerate()
-            .fold((0, 0.0), |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc });
+        let (imax, _) = p.iter().enumerate().fold((0, 0.0), |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc });
         let f0 = 343.0 / (2.0 * l);
         assert!((f[imax] - f0).abs() < 3.0, "peak at {} Hz, expected {f0}", f[imax]);
     }
@@ -869,15 +776,7 @@ mod tests {
                 duct(0, 1, vec![(a, 0.2)], false, "up"),
                 duct(1, 2, vec![(a, 0.2)], false, "down"),
                 term(2, a, TermKind::Anechoic),
-                AcElem::Neck {
-                    comp: "neck".into(),
-                    a: 1,
-                    b: Some(3),
-                    area: sn,
-                    l_eff,
-                    r: 0.0,
-                    m: air(),
-                },
+                AcElem::Neck { comp: "neck".into(), a: 1, b: Some(3), area: sn, l_eff, r: 0.0, m: air() },
                 AcElem::Volume { comp: "cavity".into(), node: 3, v, m: air() },
             ],
             mics: vec![],
@@ -885,10 +784,7 @@ mod tests {
         let f: Vec<f64> = (40..800).map(|i| 0.5 * i as f64).collect();
         let s = solve(&net, &f).unwrap();
         let tl = get(&s, "src", "transmission loss");
-        let (imax, _) = tl
-            .iter()
-            .enumerate()
-            .fold((0, f64::MIN), |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc });
+        let (imax, _) = tl.iter().enumerate().fold((0, f64::MIN), |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc });
         let f0 = 343.0 / (2.0 * std::f64::consts::PI) * (sn / (v * l_eff)).sqrt();
         assert!((f[imax] - f0).abs() < 3.0, "peak at {} Hz, expected {f0}", f[imax]);
     }

@@ -34,6 +34,7 @@ pub mod model;
 pub mod morph;
 pub mod multiphase;
 pub mod ops;
+pub mod params;
 pub mod radiation_do;
 pub mod shape_adjoint;
 pub mod solver;
@@ -43,5 +44,8 @@ pub mod twofluid_model;
 pub mod wall_boiling;
 
 pub use mesh::{Mesh, MeshBuilder, V3};
-pub use solver::{Algorithm, FlowSolver, HeatSource, Init, PatchBc, Radiation, Residuals, Settings, Thermal, Turbulence, WallTreatment};
+pub use solver::{
+    Algorithm, FlowSolver, HeatSource, Init, PatchBc, Radiation, Residuals, Settings, Thermal, Turbulence,
+    WallTreatment,
+};
 pub use turb::{GekoCoeffs, Hybrid, Sgs, Transition, TurbOptions};

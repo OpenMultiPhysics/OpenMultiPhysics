@@ -32,20 +32,20 @@ pub mod pod;
 pub mod rt_compile;
 pub mod snapshots;
 
+pub use couple::{channel_notes, defs, specific_help, validate};
 pub use dmd::{Dmd, DmdOptions};
-pub use interface::{fit_interface_rom, passivity, InterfaceData, InterfaceRomOptions, Passivity};
-pub use field_rom::{parse_kind, FieldRom, FieldRomFile, FieldRomOptions};
-pub use opinf::{opinf_fit, opinf_from_snapshots, OpInfOptions, OutputMap, ReducedSystem, TimeMode, Trajectory};
+pub use field_rom::{FieldRom, FieldRomFile, FieldRomOptions, parse_kind};
+pub use interface::{InterfaceData, InterfaceRomOptions, Passivity, fit_interface_rom, passivity};
+pub use opinf::{OpInfOptions, OutputMap, ReducedSystem, TimeMode, Trajectory, opinf_fit, opinf_from_snapshots};
 pub use pod::{Pod, PodOptions};
 pub use rt_compile::{
-    bake_cfd_aero_surrogate, bake_motor_machine_lut, bake_passive_thermal_rom,
+    AeroForceSurrogate, AeroSample, AeroSurrogateBundle, BakedThermalRom, DomainValidation, MvemCalibrationPoint,
+    MvemEngineModel, MvemGeometry, MvemState, MvemStepResult, RtCompileCandidate, RtCompileConfig, RtCompiledModel,
+    ThermalNetworkData, ThermalPort, bake_cfd_aero_surrogate, bake_motor_machine_lut, bake_passive_thermal_rom,
     bake_passive_thermal_rom_for_solid, compile_for_realtime, enforce_spd_thermal_passivity,
-    inspect_rt_compile_candidates, AeroForceSurrogate, AeroSample, AeroSurrogateBundle,
-    BakedThermalRom, DomainValidation, MvemCalibrationPoint, MvemEngineModel, MvemGeometry,
-    MvemState, MvemStepResult, RtCompileCandidate, RtCompileConfig, RtCompiledModel,
-    ThermalNetworkData, ThermalPort,
+    inspect_rt_compile_candidates,
 };
-pub use snapshots::{collect, CollectOptions, FieldLocation, FieldMesh, FieldMeta, FieldSource, SnapshotSet};
+pub use snapshots::{CollectOptions, FieldLocation, FieldMesh, FieldMeta, FieldSource, SnapshotSet, collect};
 
 /// Trains a field ROM on scalar or vector outputs `outputs[j]` at parameters `inputs[j]` (e.g. the
 /// assistant's `train_rom` tool): the outputs are one "field" of named values.
@@ -63,7 +63,13 @@ pub fn train_vector_rom(
     if let Some((j, o)) = outputs.iter().enumerate().find(|(_, o)| o.len() != output_names.len()) {
         return Err(format!("sample {j} has {} outputs, expected {}", o.len(), output_names.len()));
     }
-    let meta = FieldMeta { name: "outputs".into(), unit: String::new(), location: FieldLocation::Values, mesh: None, labels: output_names };
+    let meta = FieldMeta {
+        name: "outputs".into(),
+        unit: String::new(),
+        location: FieldLocation::Values,
+        mesh: None,
+        labels: output_names,
+    };
     let b = if bounds.is_empty() { None } else { Some(bounds) };
     FieldRom::train(inputs, outputs, param_names, b, meta, &opts)
 }

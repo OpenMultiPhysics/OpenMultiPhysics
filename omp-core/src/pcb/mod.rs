@@ -149,12 +149,7 @@ pub fn evaluate_pcb(
     let mut validity_warnings = Vec::new();
 
     let bhash = board.board_hash();
-    let filter_key = format!(
-        "{}:{}:{}",
-        bhash,
-        opts.nets.join(","),
-        opts.rails.join(",")
-    );
+    let filter_key = format!("{}:{}:{}", bhash, opts.nets.join(","), opts.rails.join(","));
 
     // L0 evaluation (cached by board + filter hash).
     let l0 = if let Some(cached) = cache.l0_by_hash.get(&filter_key) {
@@ -163,11 +158,7 @@ pub fn evaluate_pcb(
     } else {
         misses += 1;
         let st = Instant::now();
-        let nf = if opts.nets.is_empty() {
-            None
-        } else {
-            Some(opts.nets.as_slice())
-        };
+        let nf = if opts.nets.is_empty() { None } else { Some(opts.nets.as_slice()) };
         let r = evaluate_l0(board, intent, nf);
         solver_ms += st.elapsed().as_secs_f64() * 1e3;
         cache.l0_by_hash.insert(filter_key.clone(), r.clone());
@@ -247,9 +238,7 @@ pub fn evaluate_pcb(
             misses += 1;
             let st = Instant::now();
             let ac_prob = build_board_pdn_ac_problem(board, intent);
-            let freqs: Vec<f64> = (0..25)
-                .map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0))
-                .collect();
+            let freqs: Vec<f64> = (0..25).map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0)).collect();
             let res = solve_pdn_ac_with_adjoint(&ac_prob, &freqs)?;
             solver_ms += st.elapsed().as_secs_f64() * 1e3;
             cache.pdn_ac_by_hash.insert(ac_key, res.clone());
@@ -329,17 +318,8 @@ fn representative_microstrip(board: &BoardModel) -> (f64, f64, f64, f64, f64) {
         .or_else(|| board.tracks.first())
         .map(|t| t.width_mm)
         .unwrap_or(0.25);
-    let (_, h, er, td) = board
-        .stackup
-        .adjacent_reference_plane("F.Cu")
-        .unwrap_or(("In1.Cu".into(), 0.20, 4.2, 0.018));
-    let t_cu = board
-        .stackup
-        .layers
-        .iter()
-        .find(|l| l.name == "F.Cu")
-        .map(|l| l.thickness_mm)
-        .unwrap_or(0.035);
+    let (_, h, er, td) = board.stackup.adjacent_reference_plane("F.Cu").unwrap_or(("In1.Cu".into(), 0.20, 4.2, 0.018));
+    let t_cu = board.stackup.layers.iter().find(|l| l.name == "F.Cu").map(|l| l.thickness_mm).unwrap_or(0.035);
     (w, h, t_cu, er, td)
 }
 
@@ -356,12 +336,8 @@ fn build_board_pdn_dc_problem(board: &BoardModel, intent: &DesignIntent) -> PdnD
         })
         .map(|f| f.pos_mm)
         .unwrap_or([bb.min[0] + 0.15 * bb.width(), bb.center()[1]]);
-    let load_pos = board
-        .footprints
-        .iter()
-        .max_by(|a, b| a.power_w.total_cmp(&b.power_w))
-        .map(|f| f.pos_mm)
-        .unwrap_or(bb.center());
+    let load_pos =
+        board.footprints.iter().max_by(|a, b| a.power_w.total_cmp(&b.power_w)).map(|f| f.pos_mm).unwrap_or(bb.center());
     let plane_t = board
         .stackup
         .layers
@@ -369,21 +345,13 @@ fn build_board_pdn_dc_problem(board: &BoardModel, intent: &DesignIntent) -> PdnD
         .find(|l| l.kind == board::LayerKind::Plane)
         .map(|l| l.thickness_mm)
         .unwrap_or(0.035);
-    let cutouts = board
-        .cutouts
-        .iter()
-        .map(|c| c.polygon_mm.clone())
-        .collect();
+    let cutouts = board.cutouts.iter().map(|c| c.polygon_mm.clone()).collect();
 
     PdnDcProblem {
         bbox_mm: bb,
         nx: 15,
         ny: 13,
-        layers: vec![PdnPlaneLayer {
-            name: "PWR_Plane".into(),
-            thickness_mm: plane_t,
-            cutouts_mm: cutouts,
-        }],
+        layers: vec![PdnPlaneLayer { name: "PWR_Plane".into(), thickness_mm: plane_t, cutouts_mm: cutouts }],
         vrms: vec![PdnVrmSource {
             name: "VRM".into(),
             layer_idx: 0,
@@ -408,15 +376,9 @@ fn build_board_pdn_dc_problem(board: &BoardModel, intent: &DesignIntent) -> PdnD
 
 fn build_board_pdn_ac_problem(board: &BoardModel, intent: &DesignIntent) -> PdnAcProblem {
     let bb = board.bbox_mm();
-    let (_, h_mm, er, td) = board
-        .stackup
-        .adjacent_reference_plane("F.Cu")
-        .unwrap_or(("In1.Cu".into(), 0.20, 4.2, 0.02));
-    let z_target = intent
-        .rails
-        .first()
-        .map(|r| r.effective_z_target_ohm())
-        .unwrap_or(0.1);
+    let (_, h_mm, er, td) =
+        board.stackup.adjacent_reference_plane("F.Cu").unwrap_or(("In1.Cu".into(), 0.20, 4.2, 0.02));
+    let z_target = intent.rails.first().map(|r| r.effective_z_target_ohm()).unwrap_or(0.1);
     let vrm_pos = [bb.min[0] + 0.15 * bb.width(), bb.center()[1]];
     let load_pos = bb.center();
 

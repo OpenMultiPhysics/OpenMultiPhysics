@@ -93,13 +93,7 @@ pub struct OscTarget {
 
 impl Default for OscTarget {
     fn default() -> Self {
-        OscTarget {
-            pos_d: [0.0; 3],
-            rot_d: I3,
-            twist_d: [0.0; 6],
-            accel_d: [0.0; 6],
-            force_d: [0.0; 3],
-        }
+        OscTarget { pos_d: [0.0; 3], rot_d: I3, twist_d: [0.0; 6], accel_d: [0.0; 6], force_d: [0.0; 3] }
     }
 }
 
@@ -127,7 +121,6 @@ pub struct OscOutput {
 }
 
 /// Internal stack-allocated core of [`compute_osc_torque`] writing efforts into `out_tau`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_osc_torque_into(
     chain: &SerialChain,
     q: &[f64],
@@ -175,24 +168,14 @@ pub(crate) fn compute_osc_torque_into(
     }
 
     let pos_err = sub3(target.pos_d, fk.tcp_pos);
-    let rot_err = if cfg.use_orientation {
-        so3_log(mat3_mul(target.rot_d, mat3_t(fk.tcp_rot)))
-    } else {
-        [0.0; 3]
-    };
+    let rot_err = if cfg.use_orientation { so3_log(mat3_mul(target.rot_d, mat3_t(fk.tcp_rot))) } else { [0.0; 3] };
 
-    let s_sel = [
-        cfg.selection[0].clamp(0.0, 1.0),
-        cfg.selection[1].clamp(0.0, 1.0),
-        cfg.selection[2].clamp(0.0, 1.0),
-    ];
+    let s_sel = [cfg.selection[0].clamp(0.0, 1.0), cfg.selection[1].clamp(0.0, 1.0), cfg.selection[2].clamp(0.0, 1.0)];
     let s_bar = [1.0 - s_sel[0], 1.0 - s_sel[1], 1.0 - s_sel[2]];
 
     let mut a_cmd = [0.0; 6];
     for i in 0..3 {
-        let a_i = target.accel_d[i]
-            + cfg.kp_pos[i] * pos_err[i]
-            + cfg.kd_pos[i] * (target.twist_d[i] - twist_now[i]);
+        let a_i = target.accel_d[i] + cfg.kp_pos[i] * pos_err[i] + cfg.kd_pos[i] * (target.twist_d[i] - twist_now[i]);
         a_cmd[i] = s_sel[i] * a_i;
     }
     if cfg.use_orientation {
@@ -265,8 +248,7 @@ pub(crate) fn compute_osc_torque_into(
     let sigma = if cfg.measured_is_reaction { -1.0 } else { 1.0 };
     let mut f_force = [0.0; 3];
     for i in 0..3 {
-        let f_law = sigma
-            * (target.force_d[i] + cfg.kp_force[i] * force_err[i] + cfg.ki_force[i] * int_f[i])
+        let f_law = sigma * (target.force_d[i] + cfg.kp_force[i] * force_err[i] + cfg.ki_force[i] * int_f[i])
             - cfg.kd_vel_force[i] * twist_now[i];
         f_force[i] = s_bar[i] * f_law;
     }
@@ -281,10 +263,7 @@ pub(crate) fn compute_osc_torque_into(
     let has_posture = cfg.posture_kp.abs() > 0.0 || cfg.posture_kd.abs() > 0.0;
     let lam_j_minv_tau0 = if has_posture {
         for i in 0..n {
-            let qr = q_nom
-                .and_then(|v| v.get(i).copied())
-                .or_else(|| chain.q_nom.get(i).copied())
-                .unwrap_or(0.0);
+            let qr = q_nom.and_then(|v| v.get(i).copied()).or_else(|| chain.q_nom.get(i).copied()).unwrap_or(0.0);
             let qr = if qr.is_finite() { qr } else { 0.0 };
             tau_0[i] = cfg.posture_kp * (qr - q[i]) - cfg.posture_kd * qd[i];
         }
@@ -321,7 +300,6 @@ pub(crate) fn compute_osc_torque_into(
 }
 
 /// Computes Khatib (1987) operational-space hybrid force/motion joint torques for `chain`.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_osc_torque(
     chain: &SerialChain,
     q: &[f64],
@@ -334,17 +312,9 @@ pub fn compute_osc_torque(
     dt: f64,
 ) -> Result<OscOutput, String> {
     let mut tau = vec![0.0; chain.n_dof()];
-    let (pos_err, rot_err, force_err, f_motion, f_force) = compute_osc_torque_into(
-        chain, q, qd, target, force_meas, q_nom, cfg, state, dt, &mut tau,
-    )?;
-    Ok(OscOutput {
-        tau,
-        pos_err,
-        rot_err,
-        force_err,
-        f_motion,
-        f_force,
-    })
+    let (pos_err, rot_err, force_err, f_motion, f_force) =
+        compute_osc_torque_into(chain, q, qd, target, force_meas, q_nom, cfg, state, dt, &mut tau)?;
+    Ok(OscOutput { tau, pos_err, rot_err, force_err, f_motion, f_force })
 }
 
 #[cfg(test)]
@@ -390,7 +360,9 @@ mod tests {
         cfg_eq.posture_kp = 0.0;
         cfg_eq.posture_kd = 0.0;
         let target_eq = OscTarget { pos_d: fk.tcp_pos, ..target.clone() };
-        let out_eq = compute_osc_torque(&chain, &q, &[0.0; 7], &target_eq, [0.0, 0.0, 25.0], None, &cfg_eq, None, 0.001).unwrap();
+        let out_eq =
+            compute_osc_torque(&chain, &q, &[0.0; 7], &target_eq, [0.0, 0.0, 25.0], None, &cfg_eq, None, 0.001)
+                .unwrap();
         let mut f_ext = vec![[0.0; 6]; 7];
         f_ext[6] = SerialChain::wrench_at_world_point(fk.tcp_pos, [0.0, 0.0, 25.0], [0.0; 3]);
         let qdd_eq = chain.aba_with_ext(&q, &[0.0; 7], &out_eq.tau, &f_ext).unwrap();
@@ -409,7 +381,9 @@ mod tests {
         // Set twist_d = twist_now so expected xdd = [kp_pos * pos_err_x, kp_pos * pos_err_y, 0]
         let mut target_dyn = target;
         target_dyn.twist_d = [twist_now[0], twist_now[1], twist_now[2], 0.0, 0.0, 0.0];
-        let out_dyn = compute_osc_torque(&chain, &q, &qd, &target_dyn, [0.0, 0.0, 25.0], Some(&[0.0; 7]), &cfg, None, 0.001).unwrap();
+        let out_dyn =
+            compute_osc_torque(&chain, &q, &qd, &target_dyn, [0.0, 0.0, 25.0], Some(&[0.0; 7]), &cfg, None, 0.001)
+                .unwrap();
         let qdd_dyn = chain.aba_with_ext(&q, &qd, &out_dyn.tau, &f_ext).unwrap();
         let mut xdd = [0.0; 3];
         for r in 0..3 {

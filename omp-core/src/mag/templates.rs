@@ -23,9 +23,7 @@
 use super::MU0;
 use super::link::MagInlineRegion;
 use crate::fe::{BoolOp, Feature, Shape};
-use crate::studies::effmap::{
-    DriveLimits, EffMap, EffMapSettings, MotorDrive, PmsmSpec, compute_map,
-};
+use crate::studies::effmap::{DriveLimits, EffMap, EffMapSettings, MotorDrive, PmsmSpec, compute_map};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -250,13 +248,7 @@ impl IpmVTemplate {
 
     /// Converts the template into a [`PmsmSpec`] for [`crate::studies::effmap`] MTPA/FW/MTPV studies.
     pub fn to_pmsm_spec(&self) -> PmsmSpec {
-        let mut s = PmsmSpec::linear(
-            self.pole_pairs as f64,
-            self.rs_ohm,
-            self.ld_h,
-            self.lq_h,
-            self.psif_wb,
-        );
+        let mut s = PmsmSpec::linear(self.pole_pairs as f64, self.rs_ohm, self.ld_h, self.lq_h, self.psif_wb);
         s.k_hyst = self.k_hyst;
         s.k_eddy = self.k_eddy;
         s
@@ -462,11 +454,7 @@ impl EesmTemplate {
                 let cy = r_mid * th.sin() + side * tang * th.cos();
                 let f = Feature {
                     op: BoolOp::Union,
-                    shape: Shape::Rect {
-                        center: [cx, cy],
-                        size: [coil_h, coil_w],
-                        angle: th.to_degrees(),
-                    },
+                    shape: Shape::Rect { center: [cx, cy], size: [coil_h, coil_w], angle: th.to_degrees() },
                 };
                 let is_go = (pole % 2 == 0) == (side > 0.0);
                 if is_go {
@@ -481,11 +469,7 @@ impl EesmTemplate {
             if nb > 0 && self.damper_bar_radius_m > 0.0 {
                 let r_bar = r_ro - 2.2 * self.damper_bar_radius_m;
                 for j in 0..nb {
-                    let frac = if nb == 1 {
-                        0.0
-                    } else {
-                        -1.0 + 2.0 * j as f64 / (nb - 1) as f64
-                    };
+                    let frac = if nb == 1 { 0.0 } else { -1.0 + 2.0 * j as f64 / (nb - 1) as f64 };
                     let a = th + frac * 0.24 * pole_pitch;
                     damper_feats.push(Feature {
                         op: BoolOp::Union,
@@ -513,13 +497,7 @@ impl EesmTemplate {
 
     /// Converts the EESM at field current `i_field_a` into a [`PmsmSpec`].
     pub fn to_pmsm_spec(&self, i_field_a: f64) -> PmsmSpec {
-        let mut s = PmsmSpec::linear(
-            self.pole_pairs as f64,
-            self.rs_ohm,
-            self.ld_h,
-            self.lq_h,
-            self.mf_h * i_field_a,
-        );
+        let mut s = PmsmSpec::linear(self.pole_pairs as f64, self.rs_ohm, self.ld_h, self.lq_h, self.mf_h * i_field_a);
         s.k_hyst = self.k_hyst;
         s.k_eddy = self.k_eddy;
         s
@@ -658,12 +636,7 @@ pub fn ornl_2010_prius_ipm() -> (IpmVTemplate, DriveLimits) {
         k_hyst: 16.0,
         k_eddy: 0.065,
     };
-    let limits = DriveLimits {
-        vdc: 650.0,
-        k_u: 0.95,
-        svpwm: true,
-        i_max: 210.0,
-    };
+    let limits = DriveLimits { vdc: 650.0, k_u: 0.95, svpwm: true, i_max: 210.0 };
     (tmpl, limits)
 }
 

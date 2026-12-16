@@ -1,15 +1,13 @@
 //! `solid_drape`: kinematic (fishnet) draping of a woven ply over a hemisphere or a half cylinder, the
 //! fibre angles and shear per surface element, and the draped laminate ABD matrices.
 
-use super::{Checks, FieldMesh, Out, count, map_temp, nf, pos};
-use crate::assemble::P;
+use super::params::{DRAPE_CYL, SolidDrapeParams};
+use super::{Checks, FieldMesh, Out, check_pos, clamp_count, map_temp, nf};
 use crate::comp::{AbdMatrix, LaminateLayup, PlyLayer, PlyMaterial, compute_abd};
-use crate::library::{Cat, CompDef, Dim, ParamDef, boolean, choice, int, num, text};
-use crate::pde::solid::drape::{DrapeOptions, TriSurface, draped_abd, drape, map_to_elements, sphere_fishnet_shear};
+use crate::comp_def::{Cat, CompDef, Dim};
+use crate::params::P;
+use crate::pde::solid::drape::{DrapeOptions, TriSurface, drape, draped_abd, map_to_elements, sphere_fishnet_shear};
 use std::f64::consts::PI;
-
-const SURFACES: &[&str] = &["Hemisphere", "Half cylinder"];
-const CYL: &[&str] = &["Half cylinder"];
 
 pub(super) const NOTES: &str = "Kinematic draping of a woven fabric (pin-jointed net of inextensible warp and weft yarns, cell length d) \
 over a surface: from a seed point, the warp and weft generators are laid along geodesic-like paths and every further node is placed at \
@@ -25,26 +23,6 @@ ABD matrix follows from classical lamination theory (the composite module). The 
 (≈ 30–50° for most fabrics), shown here as larger shear.";
 
 pub(super) fn def() -> CompDef {
-    let (g_s, g_net, g_lam) = ("Surface", "Fabric net", "Laminate");
-    let params: Vec<ParamDef> = vec![
-        choice("surface", "Surface", g_s, SURFACES, "Hemisphere"),
-        num("radius", "Radius R", g_s, "m", 0.1),
-        num("length", "Cylinder length L", g_s, "m", 0.3).when("surface", CYL),
-        int("n_lat", "Surface resolution", g_s, 60).help("Triangles along the meridian (hemisphere) or around the half circumference (cylinder)."),
-        num("cell", "Yarn cell length d", g_net, "m", 0.00625),
-        num("warp_angle", "Warp direction at the seed (from x)", g_net, "deg", 0.0),
-        int("max_cells", "Maximum cells from the seed", g_net, 30),
-        text("angles", "Ply angles from the warp (deg)", g_lam, "0, 90, 90, 0").help("Comma-separated, bottom to top."),
-        num("t_ply", "Ply thickness", g_lam, "m", 0.25e-3),
-        num("e1", "Ply E1", g_lam, "Pa", 147.0e9),
-        num("e2", "Ply E2", g_lam, "Pa", 10.3e9),
-        num("g12", "Ply G12", g_lam, "Pa", 7.0e9),
-        num("nu12", "Ply ν12", g_lam, "-", 0.27),
-        num("alpha1", "Ply longitudinal CTE α_1", g_lam, "1/K", -0.9e-6),
-        num("alpha2", "Ply transverse CTE α_2", g_lam, "1/K", 27.0e-6),
-        num("t_ref", "Reference temperature T_ref", g_lam, "K", 293.15),
-        boolean("thickness_corr", "Thicken sheared plies (1/cos γ)", g_lam, true),
-    ];
     CompDef {
         kind: super::DRAPE,
         name: "Fabric draping (fishnet) and draped laminate",
@@ -57,7 +35,7 @@ pub(super) fn def() -> CompDef {
                       surface element, ply thickness change, and the ABD matrix of the draped layup per element. Checked against the \
                       Chebyshev-net solution on the sphere and zero shear on the developable cylinder. Wire 'part' to the mold/laminate FE part and 'thermal' to thermal BCs on the model map (also runs standalone).",
         interfaces: super::part_interfaces(),
-        params,
+        params: SolidDrapeParams::param_defs(),
     }
 }
 
@@ -101,7 +79,8 @@ fn clt_thermal(abd: &AbdMatrix, alpha1: f64, alpha2: f64, dt: f64) -> ([f64; 3],
         for ply in &abd.plies {
             let rad = ply.angle_deg.to_radians();
             let (c, s) = (rad.cos(), rad.sin());
-            let a_xy = [c * c * alpha1 + s * s * alpha2, s * s * alpha1 + c * c * alpha2, 2.0 * c * s * (alpha1 - alpha2)];
+            let a_xy =
+                [c * c * alpha1 + s * s * alpha2, s * s * alpha1 + c * c * alpha2, 2.0 * c * s * (alpha1 - alpha2)];
             let dz = ply.z_top - ply.z_bot;
             let dz2 = 0.5 * (ply.z_top * ply.z_top - ply.z_bot * ply.z_bot);
             for i in 0..3 {
@@ -122,18 +101,28 @@ fn clt_thermal(abd: &AbdMatrix, alpha1: f64, alpha2: f64, dt: f64) -> ([f64; 3],
 }
 
 pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(), String> {
-    let r = pos(p, "radius")?;
-    let n_lat = count(p, "n_lat", 4, 400)?;
-    let cyl = p.choice("surface") == CYL[0];
+    let dp = SolidDrapeParams::try_read(p)?;
+    let name = &p.comp.name;
+    let r = check_pos(name, "radius", dp.radius)?;
+    let n_lat = clamp_count(dp.n_lat, 4, 400);
+    let cyl = dp.surface == DRAPE_CYL[0];
     let surf = if cyl {
-        let l = pos(p, "length")?;
+        let l = check_pos(name, "length", dp.length)?;
         half_cylinder(r, l, n_lat, ((n_lat as f64 * l / (PI * r)).ceil() as usize).max(2))
     } else {
         TriSurface::hemisphere(r, n_lat, (n_lat * 8 / 3).max(8))
     };
-    let d = pos(p, "cell")?;
-    let wa = p.num("warp_angle")?.to_radians();
-    let net = drape(&surf, &DrapeOptions { seed: [0.0, 0.0, r], warp_dir: [wa.cos(), wa.sin(), 0.0], cell: d, max_cells: count(p, "max_cells", 1, 1000)? })?;
+    let d = check_pos(name, "cell", dp.cell)?;
+    let wa = dp.warp_angle.to_radians();
+    let net = drape(
+        &surf,
+        &DrapeOptions {
+            seed: [0.0, 0.0, r],
+            warp_dir: [wa.cos(), wa.sin(), 0.0],
+            cell: d,
+            max_cells: clamp_count(dp.max_cells, 1, 1000),
+        },
+    )?;
     let els = map_to_elements(&net, &surf, [1.0, 0.0, 0.0]);
     let draped: Vec<_> = els.iter().filter(|e| e.draped).collect();
     let n = net.n as i64;
@@ -147,7 +136,13 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
     }
     let gmax = shears.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
     let gmean = shears.iter().map(|g| g.abs()).sum::<f64>() / shears.len().max(1) as f64;
-    log(format!("{}: {} draped nodes, {} of {} surface triangles covered; max shear {gmax:.2}°", p.comp.name, net.n_draped(), draped.len(), els.len()));
+    log(format!(
+        "{}: {} draped nodes, {} of {} surface triangles covered; max shear {gmax:.2}°",
+        p.comp.name,
+        net.n_draped(),
+        draped.len(),
+        els.len()
+    ));
     out.both("draped nodes", "-", net.n_draped() as f64);
     out.both("covered surface fraction", "-", draped.len() as f64 / els.len().max(1) as f64);
     out.both("max shear angle", "deg", gmax);
@@ -184,36 +179,49 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         out.curve("shear on the diagonal (Chebyshev net)", "K u v", "-", "deg", xs, th);
     }
     // laminate
-    let angles = parse_angles(&p.text("angles"))?;
+    let angles = parse_angles(&dp.angles)?;
     if angles.is_empty() {
-        return Err(format!("{}: no ply angles", p.comp.name));
+        return Err(format!("{name}: no ply angles"));
     }
     let mut mat = PlyMaterial::carbon_epoxy_as4_3501_6();
     mat.name = "ply".into();
-    mat.e1 = pos(p, "e1")?;
-    mat.e2 = pos(p, "e2")?;
-    mat.g12 = pos(p, "g12")?;
-    mat.nu12 = p.num("nu12")?;
-    let tp = pos(p, "t_ply")?;
-    let alpha1 = p.num("alpha1")?;
-    let alpha2 = p.num("alpha2")?;
-    let t_ref = pos(p, "t_ref")?;
+    mat.e1 = check_pos(name, "e1", dp.e1)?;
+    mat.e2 = check_pos(name, "e2", dp.e2)?;
+    mat.g12 = check_pos(name, "g12", dp.g12)?;
+    mat.nu12 = dp.nu12;
+    let tp = check_pos(name, "t_ply", dp.t_ply)?;
+    let alpha1 = dp.alpha1;
+    let alpha2 = dp.alpha2;
+    let t_ref = check_pos(name, "t_ref", dp.t_ref)?;
     let t_op = map_temp(p).unwrap_or(t_ref);
     let dt = t_op - t_ref;
-    let layup = LaminateLayup { layers: angles.iter().map(|&a| PlyLayer { thickness: tp, angle_deg: a, material: mat.clone() }).collect(), symmetric: false, offset: 0.0 };
+    let layup = LaminateLayup {
+        layers: angles.iter().map(|&a| PlyLayer { thickness: tp, angle_deg: a, material: mat.clone() }).collect(),
+        symmetric: false,
+        offset: 0.0,
+    };
     let flat = compute_abd(&layup)?;
     let (nt_flat, _, eps_flat, _) = clt_thermal(&flat, alpha1, alpha2, dt);
     out.metric("operating temperature", t_op, "K");
     out.both("N_Tx flat", "N/m", nt_flat[0]);
     out.both("thermal strain ε_Tx flat", "-", eps_flat[0]);
-    let tc = p.boolean("thickness_corr");
-    if let Some(worst) = draped.iter().copied().max_by(|a, b| a.shear_deg.abs().partial_cmp(&b.shear_deg.abs()).unwrap_or(std::cmp::Ordering::Equal)) {
+    let tc = dp.thickness_corr;
+    if let Some(worst) = draped
+        .iter()
+        .copied()
+        .max_by(|a, b| a.shear_deg.abs().partial_cmp(&b.shear_deg.abs()).unwrap_or(std::cmp::Ordering::Equal))
+    {
         let dr = draped_abd(&layup, worst, tc)?;
         let (nt_dr, _, eps_dr, _) = clt_thermal(&dr, alpha1, alpha2, dt);
         out.metric("most sheared element: shear", worst.shear_deg, "deg");
         out.metric("most sheared element: warp angle", worst.warp_angle_deg, "deg");
         out.metric("most sheared element: weft angle", worst.weft_angle_deg, "deg");
-        for (nm, fl, dv) in [("A11", flat.a[0][0], dr.a[0][0]), ("A22", flat.a[1][1], dr.a[1][1]), ("A12", flat.a[0][1], dr.a[0][1]), ("A66", flat.a[2][2], dr.a[2][2])] {
+        for (nm, fl, dv) in [
+            ("A11", flat.a[0][0], dr.a[0][0]),
+            ("A22", flat.a[1][1], dr.a[1][1]),
+            ("A12", flat.a[0][1], dr.a[0][1]),
+            ("A66", flat.a[2][2], dr.a[2][2]),
+        ] {
             out.metric(format!("{nm} flat"), fl, "N/m");
             out.metric(format!("{nm} draped (most sheared)"), dv, "N/m");
         }
@@ -250,13 +258,24 @@ pub(super) fn run(p: &P, out: &mut Out, log: &mut dyn FnMut(String)) -> Result<(
         lines: vec![],
         points: vec![[0.0, 0.0, r as f32]],
     };
-    out.fields(&fm, &[0.0], &[vec![nf("shear angle γ", "deg", col(0)), nf("warp angle", "deg", col(1)), nf("ply thickness factor", "-", col(2)), nf("A11 of the draped layup", "N/m", col(3)), nf("thermal resultant N_Tx", "N/m", col(4))]], "");
+    out.fields(
+        &fm,
+        &[0.0],
+        &[vec![
+            nf("shear angle γ", "deg", col(0)),
+            nf("warp angle", "deg", col(1)),
+            nf("ply thickness factor", "-", col(2)),
+            nf("A11 of the draped layup", "N/m", col(3)),
+            nf("thermal resultant N_Tx", "N/m", col(4)),
+        ]],
+        "",
+    );
     Ok(())
 }
 
 pub(super) fn validate(p: &P, v: &mut Checks) {
     v.positive(p, &["radius", "cell", "t_ply", "e1", "e2", "g12", "n_lat", "max_cells"]);
-    if p.choice("surface") == CYL[0] {
+    if p.choice("surface") == DRAPE_CYL[0] {
         v.positive(p, &["length"]);
     }
     let (r, d) = (p.num("radius").unwrap_or(1.0), p.num("cell").unwrap_or(0.0));

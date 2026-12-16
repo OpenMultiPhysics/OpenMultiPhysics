@@ -102,7 +102,13 @@ pub struct Cavity {
 }
 
 /// Quadrature over the boundary facets with one of `tags`: calls `f(x, weight, N(x) values, cell dofs)`.
-fn facet_quadrature(mesh: &SimplexMesh, space: &Space, tags: &[u32], deg: usize, mut f: impl FnMut([f64; 3], f64, &[f64], &[u32])) {
+fn facet_quadrature(
+    mesh: &SimplexMesh,
+    space: &Space,
+    tags: &[u32],
+    deg: usize,
+    mut f: impl FnMut([f64; 3], f64, &[f64], &[u32]),
+) {
     let rule = quad::simplex(mesh.dim - 1, deg);
     let ref_measure = if mesh.dim == 3 { 0.5 } else { 1.0 };
     let order = space.kind.order();
@@ -137,7 +143,15 @@ impl Cavity {
     /// Assembles the fluid matrices on a Lagrange space of `mesh` (2D: per unit depth, 3D) and the coupling to
     /// `modes` over the boundary facets tagged `interface` (straight-sided cells; quadrature of degree `deg`
     /// for the mode shapes, e.g. 8).
-    pub fn new(mesh: &SimplexMesh, space: &Space, rho: f64, c: f64, interface: &[u32], modes: &StructuralModes, deg: usize) -> Result<Self, String> {
+    pub fn new(
+        mesh: &SimplexMesh,
+        space: &Space,
+        rho: f64,
+        c: f64,
+        interface: &[u32],
+        modes: &StructuralModes,
+        deg: usize,
+    ) -> Result<Self, String> {
         if !(rho > 0.0 && c > 0.0) {
             return Err(format!("vibroacoustic cavity: density {rho} and sound speed {c} must be positive"));
         }
@@ -217,11 +231,17 @@ impl Cavity {
         let (om2, psi) = self.cavity_modes(nf.max(1))?;
         let zero: Vec<bool> = om2.iter().map(|&v| v == 0.0).collect();
         if zero.iter().filter(|z| **z).count() > 1 {
-            return Err("vibroacoustic cavity: more than one constant-pressure mode (disconnected fluid regions)".into());
+            return Err(
+                "vibroacoustic cavity: more than one constant-pressure mode (disconnected fluid regions)".into()
+            );
         }
         // mass-normalized coupling Ĉ = diag(1/√m) C and L = Ĉ Ψ
-        let chat: Vec<Vec<f64>> = self.coupling.iter().zip(&modes.mass).map(|(row, m)| row.iter().map(|v| v / m.sqrt()).collect()).collect();
-        let l: Vec<Vec<f64>> = chat.iter().map(|row| psi.iter().map(|p| row.iter().zip(p).map(|(a, b)| a * b).sum::<f64>()).collect()).collect();
+        let chat: Vec<Vec<f64>> =
+            self.coupling.iter().zip(&modes.mass).map(|(row, m)| row.iter().map(|v| v / m.sqrt()).collect()).collect();
+        let l: Vec<Vec<f64>> = chat
+            .iter()
+            .map(|row| psi.iter().map(|p| row.iter().zip(p).map(|(a, b)| a * b).sum::<f64>()).collect())
+            .collect();
         let plus: Vec<usize> = (0..om2.len()).filter(|&r| !zero[r]).collect();
         let nt = plus.len();
         let rho = self.rho;
@@ -272,12 +292,15 @@ impl Cavity {
         let ks: Vec<Vec<f64>> = (0..nn).map(|i| (0..nn).map(|j| k[i][j] * d[i] * d[j]).collect()).collect();
         let msc: Vec<Vec<f64>> = (0..nn).map(|i| (0..nn).map(|j| m[i][j] * d[i] * d[j]).collect()).collect();
         let (vals, vecs) = dense_gen_eig(&ks, &msc)?;
-        let q: Vec<Vec<f64>> = vecs.iter().map(|y| (0..ns).map(|a| y[a] * d[a] / modes.mass[a].sqrt()).collect()).collect();
+        let q: Vec<Vec<f64>> =
+            vecs.iter().map(|y| (0..ns).map(|a| y[a] * d[a] / modes.mass[a].sqrt()).collect()).collect();
         let structural_fraction = vecs
             .iter()
             .map(|y| {
                 let x: Vec<f64> = (0..nn).map(|i| y[i] * d[i]).collect();
-                let form = |lo: usize, hi: usize| -> f64 { (lo..hi).map(|i| (lo..hi).map(|j| x[i] * m[i][j] * x[j]).sum::<f64>()).sum() };
+                let form = |lo: usize, hi: usize| -> f64 {
+                    (lo..hi).map(|i| (lo..hi).map(|j| x[i] * m[i][j] * x[j]).sum::<f64>()).sum()
+                };
                 let tot = form(0, nn);
                 if tot > 0.0 { form(0, ns) / tot } else { 0.0 }
             })
@@ -286,13 +309,24 @@ impl Cavity {
     }
 
     /// `Y[n] = K_f⁺ Ĉ_nᵀ` (M-orthogonal to the constant mode when the cavity is closed).
-    fn pseudo_inverse_solves(&self, chat: &[Vec<f64>], psi: &[Vec<f64>], zero: &[bool]) -> Result<Vec<Vec<f64>>, String> {
+    fn pseudo_inverse_solves(
+        &self,
+        chat: &[Vec<f64>],
+        psi: &[Vec<f64>],
+        zero: &[bool],
+    ) -> Result<Vec<Vec<f64>>, String> {
         let n = self.n;
         let mc = Csr::from_triplets(n, &self.mf);
         let z: Option<&Vec<f64>> = psi.iter().zip(zero).find(|(_, z)| **z).map(|(p, _)| p);
         // pin DOF 0 when a constant mode exists (K_f singular)
         let trips: Vec<Trip<f64>> = match z {
-            Some(_) => self.kf.iter().copied().filter(|&(i, j, _)| i != 0 && j != 0).chain(std::iter::once((0u32, 0u32, 1.0))).collect(),
+            Some(_) => self
+                .kf
+                .iter()
+                .copied()
+                .filter(|&(i, j, _)| i != 0 && j != 0)
+                .chain(std::iter::once((0u32, 0u32, 1.0)))
+                .collect(),
             None => self.kf.clone(),
         };
         let solver = DirectSolver::factor(n, &trips, true)?;
@@ -326,13 +360,26 @@ impl Cavity {
 
     /// Monolithic harmonic response at angular frequency `w` [rad/s] to the modal forces `f` [N per unit modal
     /// coordinate] with structural loss factor `eta`.
-    pub fn harmonic_response(&self, modes: &StructuralModes, f: &[C64], w: f64, eta: f64) -> Result<HarmonicResponse, String> {
+    pub fn harmonic_response(
+        &self,
+        modes: &StructuralModes,
+        f: &[C64],
+        w: f64,
+        eta: f64,
+    ) -> Result<HarmonicResponse, String> {
         self.harmonic_response_with_sources(modes, f, &[], w, eta)
     }
 
     /// [`Self::harmonic_response`] with acoustic sources: `g` = (DOF, value) entries of the fluid right-hand side
     /// (e.g. from [`point_source`] scaled by jωρQ), summed.
-    pub fn harmonic_response_with_sources(&self, modes: &StructuralModes, f: &[C64], g: &[(u32, C64)], w: f64, eta: f64) -> Result<HarmonicResponse, String> {
+    pub fn harmonic_response_with_sources(
+        &self,
+        modes: &StructuralModes,
+        f: &[C64],
+        g: &[(u32, C64)],
+        w: f64,
+        eta: f64,
+    ) -> Result<HarmonicResponse, String> {
         let ns = modes.len();
         if f.len() != ns {
             return Err(format!("vibroacoustic response: {} modal forces for {ns} modes", f.len()));
@@ -381,9 +428,13 @@ impl Cavity {
         // power balance
         let v: Vec<C64> = q.iter().map(|qi| j * w * *qi).collect();
         let p_in = 0.5 * f.iter().zip(&v).map(|(fi, vi)| (*fi * vi.conj()).re).sum::<f64>();
-        let p_struct = 0.5 * (0..ns).map(|a| w * eta * modes.mass[a] * modes.omega[a] * modes.omega[a] * q[a].norm_sqr()).sum::<f64>();
+        let p_struct = 0.5
+            * (0..ns).map(|a| w * eta * modes.mass[a] * modes.omega[a] * modes.omega[a] * q[a].norm_sqr()).sum::<f64>();
         // ∫ p v_n* = Σ_n v_n* (C p)_n
-        let p_fluid = 0.5 * (0..ns).map(|a| (self.coupling[a].iter().zip(&p).map(|(c, pj)| *pj * *c).sum::<C64>() * v[a].conj()).re).sum::<f64>();
+        let p_fluid = 0.5
+            * (0..ns)
+                .map(|a| (self.coupling[a].iter().zip(&p).map(|(c, pj)| *pj * *c).sum::<C64>() * v[a].conj()).re)
+                .sum::<f64>();
         let mut p_wall = 0.0;
         for (b, z) in &self.walls {
             let re_adm = z.inv().re;
@@ -393,7 +444,15 @@ impl Cavity {
         // source power Im(pᴴ g) / (2ωρ)
         let pg: C64 = g.iter().map(|&(d, v)| p[d as usize].conj() * v).sum();
         let p_src = pg.im / (2.0 * w * self.rho);
-        Ok(HarmonicResponse { q, p, power_in: p_in, power_structure: p_struct, power_to_fluid: p_fluid, power_walls: p_wall, power_sources: p_src })
+        Ok(HarmonicResponse {
+            q,
+            p,
+            power_in: p_in,
+            power_structure: p_struct,
+            power_to_fluid: p_fluid,
+            power_walls: p_wall,
+            power_sources: p_src,
+        })
     }
 }
 

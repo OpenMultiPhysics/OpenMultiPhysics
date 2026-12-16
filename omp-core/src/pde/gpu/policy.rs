@@ -80,7 +80,8 @@ pub fn resolve_precision(requested: Precision, adapter_has_f64: bool) -> Result<
         Precision::F32 => Ok(Precision::F32),
         Precision::F64 if adapter_has_f64 => Ok(Precision::F64),
         Precision::F64 => Err(GpuError::Unsupported(
-            "the adapter has no SHADER_F64 (Metal and DirectX 12 never have it); use f32 with iterative refinement".into(),
+            "the adapter has no SHADER_F64 (Metal and DirectX 12 never have it); use f32 with iterative refinement"
+                .into(),
         )),
     }
 }

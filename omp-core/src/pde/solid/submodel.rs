@@ -129,11 +129,7 @@ pub fn inverse_map(mesh: &Mesh2d, e: usize, p: [f64; 2]) -> Option<([f64; 2], f6
     let xc = [xi[0].clamp(-1.0, 1.0), xi[1].clamp(-1.0, 1.0)];
     let (x, _) = map(xc);
     let dist = (x[0] - p[0]).hypot(x[1] - p[1]);
-    if inside && dist <= 1e-9 * size {
-        Some((xc, 0.0))
-    } else {
-        Some((xc, dist.max(1e-300)))
-    }
+    if inside && dist <= 1e-9 * size { Some((xc, 0.0)) } else { Some((xc, dist.max(1e-300))) }
 }
 
 /// Interpolates a nodal field with `ncomp` components per node at natural coordinates `xi` of `e`.
@@ -151,12 +147,20 @@ pub fn interpolate(mesh: &Mesh2d, field: &[f64], ncomp: usize, e: usize, xi: [f6
 /// Prescribed displacements (dof, value) of the submodel cut-boundary nodes `cut` (indices into
 /// `sub_nodes`) interpolated from the global displacement `u_global` (2 per node). `tol` (m): accepted
 /// distance of cut nodes outside the global mesh (curved-boundary discretization).
-pub fn cut_boundary_dirichlet(global: &Mesh2d, u_global: &[f64], sub_nodes: &[[f64; 2]], cut: &[usize], tol: f64) -> Result<Vec<(usize, f64)>, String> {
+pub fn cut_boundary_dirichlet(
+    global: &Mesh2d,
+    u_global: &[f64],
+    sub_nodes: &[[f64; 2]],
+    cut: &[usize],
+    tol: f64,
+) -> Result<Vec<(usize, f64)>, String> {
     let loc = PointLocator::new(global);
     let mut out = Vec::with_capacity(2 * cut.len());
     for &n in cut {
         let p = sub_nodes[n];
-        let (e, xi) = loc.locate(global, p, tol).ok_or_else(|| format!("cut-boundary node {n} at ({:.6e}, {:.6e}) lies outside the global mesh", p[0], p[1]))?;
+        let (e, xi) = loc.locate(global, p, tol).ok_or_else(|| {
+            format!("cut-boundary node {n} at ({:.6e}, {:.6e}) lies outside the global mesh", p[0], p[1])
+        })?;
         let u = interpolate(global, u_global, 2, e, xi);
         out.push((2 * n, u[0]));
         out.push((2 * n + 1, u[1]));

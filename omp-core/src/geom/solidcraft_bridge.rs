@@ -10,31 +10,185 @@
 //! - Live [`CaseSetup`] geometric parameter overrides & parametric rebuild per physics case.
 
 use super::{
-    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector,
-    GeometryAsset, ImportSource, MeshSpec, PreviewMesh, RegionTag, v3_num,
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset,
+    ImportSource, MeshSpec, PreviewMesh, RegionTag, v3_num,
 };
 use crate::chrono::cad::CadMassProps;
 use crate::fe::ElemShape;
-use crate::model::{CaseParam, CaseSetup, Project};
-use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadEntityId, CadFeatureKind, CadParam, CadPart, EvaluatedSolid,
-    ExposedCadParam, JointKind, PartInstance, PhysicsRole, Transform3D, build_evaluated_solid,
-};
-use serde_json::{Value, json};
+#[cfg(feature = "cad-solidcraft")]
+use crate::model::CaseParam;
+use crate::model::{CaseSetup, Project};
+use omp_cad::{AssemblyAsset, CadEntityId, CadPart, EvaluatedSolid, JointKind, build_evaluated_solid};
+#[cfg(feature = "cad-solidcraft")]
+use omp_cad::{AssemblyJoint, CadFeatureKind, CadParam, ExposedCadParam, PartInstance, PhysicsRole, Transform3D};
+use serde_json::Value;
+#[cfg(feature = "cad-solidcraft")]
+use serde_json::json;
+#[cfg(feature = "cad-solidcraft")]
 use solidcraft_embed::{
-    BatchReport, BodyTessSi, BodyTopologySi, JointSummarySi, M_TO_MM, MeasureSummarySi,
-    RouteFeatureSummarySi, SolidCraftHost, WeldFeatureSummarySi,
+    BatchReport, BodyTessSi, BodyTopologySi, JointSummarySi, M_TO_MM, MeasureSummarySi, RouteFeatureSummarySi,
+    SolidCraftHost, WeldFeatureSummarySi,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "cad-solidcraft")]
+use std::collections::HashSet;
+
+#[cfg(not(feature = "cad-solidcraft"))]
+const CAD_DISABLED_ERR: &str =
+    "SolidCraft CAD kernel is not enabled in this headless build (enable feature `cad-solidcraft`)";
+
+/// Opaque stub handle used when `omp-core` is compiled without the `cad-solidcraft` feature.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default)]
+pub struct SolidCraftHost;
+
+/// Stub mirror of `solidcraft_embed::JointSummarySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct JointSummarySi {
+    pub id: u64,
+    pub name: String,
+    pub kind: String,
+    pub occ_a: u64,
+    pub occ_b: u64,
+    pub origin_m: [f64; 3],
+    pub axis: [f64; 3],
+    pub limits: Vec<Option<(f64, f64)>>,
+    pub suppressed: bool,
+}
+
+/// Stub mirror of `solidcraft_embed::BodyMeasureSi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct BodyMeasureSi {
+    pub name: String,
+    pub is_closed: bool,
+    pub volume_m3: f64,
+    pub area_m2: f64,
+    pub centroid_m: [f64; 3],
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+}
+
+/// Stub mirror of `solidcraft_embed::MeasureSummarySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MeasureSummarySi {
+    pub body_count: usize,
+    pub closed_count: usize,
+    pub total_volume_m3: f64,
+    pub total_area_m2: f64,
+    pub centroid_m: [f64; 3],
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+    pub bodies: Vec<BodyMeasureSi>,
+}
+
+/// Stub mirror of `solidcraft_embed::BatchReport` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct BatchReport {
+    pub steps_executed: usize,
+    pub rolled_back: bool,
+    pub results: Vec<Value>,
+    pub measure: MeasureSummarySi,
+    pub assertions_passed: usize,
+}
+
+/// Stub mirror of `solidcraft_embed::FaceTopologySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FaceTopologySi {
+    pub face_id: u32,
+    pub body: String,
+    pub surface_kind: String,
+    pub area_m2: f64,
+    pub centroid_m: [f64; 3],
+    pub normal: [f64; 3],
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+    pub adj_faces: Vec<u32>,
+}
+
+/// Stub mirror of `solidcraft_embed::EdgeTopologySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EdgeTopologySi {
+    pub edge_id: u32,
+    pub body: String,
+    pub length_m: f64,
+    pub start_m: [f64; 3],
+    pub end_m: [f64; 3],
+    pub midpoint_m: [f64; 3],
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+}
+
+/// Stub mirror of `solidcraft_embed::BodyTopologySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct BodyTopologySi {
+    pub body: String,
+    pub faces: Vec<FaceTopologySi>,
+    pub edges: Vec<EdgeTopologySi>,
+}
+
+/// Stub mirror of `solidcraft_embed::WeldFeatureSummarySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct WeldFeatureSummarySi {
+    pub id: u64,
+    pub name: String,
+    pub kind: String,
+    pub path_m: Vec<[f64; 3]>,
+    pub normal: [f64; 3],
+    pub size_m: f64,
+    pub body_a: Option<String>,
+    pub body_b: Option<String>,
+}
+
+/// Stub mirror of `solidcraft_embed::RouteFeatureSummarySi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RouteFeatureSummarySi {
+    pub id: u64,
+    pub name: String,
+    pub anchors_m: Vec<[f64; 3]>,
+    pub diameter_m: f64,
+    pub min_bend_radius_m: f64,
+    pub length_m: f64,
+    pub max_turn_deg: f64,
+}
+
+/// Stub mirror of `solidcraft_embed::BodyTessSi` used when `cad-solidcraft` is disabled.
+#[cfg(not(feature = "cad-solidcraft"))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct BodyTessSi {
+    pub name: String,
+    pub feature_id: u64,
+    pub is_closed: bool,
+    pub is_surface: bool,
+    pub verts_m: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub tris: Vec<[u32; 3]>,
+    pub tri_face: Vec<u32>,
+    pub edges_m: Vec<Vec<[f64; 3]>>,
+    pub volume_m3: f64,
+    pub area_m2: f64,
+    pub centroid_m: [f64; 3],
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+    pub faces_count: usize,
+    pub edges_count: usize,
+    pub vertices_count: usize,
+    pub inertia_unit_m5: [f64; 6],
+}
 
 /// Convert an evaluated SolidCraft B-rep body (`BodyTessSi`, SI metres) into an OMP [`PreviewMesh`]
 /// with persistent B-rep face IDs, sharp feature edge polylines, and exact `solidcore` mass props.
 pub fn body_to_preview_mesh(body: &BodyTessSi) -> PreviewMesh {
-    let face_ids = if body.tri_face.len() == body.tris.len() {
-        body.tri_face.clone()
-    } else {
-        vec![0u32; body.tris.len()]
-    };
+    let face_ids =
+        if body.tri_face.len() == body.tris.len() { body.tri_face.clone() } else { vec![0u32; body.tris.len()] };
 
     let mut edge_pts = Vec::new();
     let mut edge_segs = Vec::new();
@@ -72,6 +226,7 @@ pub fn body_to_preview_mesh(body: &BodyTessSi) -> PreviewMesh {
 
 /// Merge all evaluated SolidCraft bodies from a host into a single combined [`PreviewMesh`]
 /// suitable for OMP's `View3D` viewport.
+#[cfg(feature = "cad-solidcraft")]
 pub fn host_to_preview_mesh(host: &mut SolidCraftHost) -> (PreviewMesh, Vec<BodyTessSi>) {
     let bodies = host.bodies_si();
     let mut verts = Vec::new();
@@ -138,15 +293,18 @@ pub fn host_to_preview_mesh(host: &mut SolidCraftHost) -> (PreviewMesh, Vec<Body
         edge_ids,
         vertices: Vec::new(),
         open_profiles: BTreeMap::new(),
-        props: CadMassProps {
-            volume: total_vol,
-            area: total_area,
-            centroid,
-            inertia,
-        },
+        props: CadMassProps { volume: total_vol, area: total_area, centroid, inertia },
         used_occt: false,
     };
     (mesh, bodies)
+}
+
+/// Merge all evaluated SolidCraft bodies from a host into a single combined [`PreviewMesh`]
+/// suitable for OMP's `View3D` viewport.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn host_to_preview_mesh(host: &mut SolidCraftHost) -> (PreviewMesh, Vec<BodyTessSi>) {
+    let _ = host;
+    (PreviewMesh::default(), Vec::new())
 }
 
 /// Convert a SolidCraft B-rep body (`BodyTessSi`) into an [`omp_cad::EvaluatedSolid`] preserving
@@ -155,10 +313,7 @@ pub fn host_to_preview_mesh(host: &mut SolidCraftHost) -> (PreviewMesh, Vec<Body
 pub fn body_to_evaluated_solid(body: &BodyTessSi) -> EvaluatedSolid {
     let feat_id = (body.feature_id.min(u32::MAX as u64)) as u32;
     let face_tags: Vec<CadEntityId> = if body.tri_face.len() == body.tris.len() {
-        body.tri_face
-            .iter()
-            .map(|&f| CadEntityId::face(feat_id, format!("sc_face_{f}")))
-            .collect()
+        body.tri_face.iter().map(|&f| CadEntityId::face(feat_id, format!("sc_face_{f}"))).collect()
     } else {
         vec![CadEntityId::face(feat_id, "sc_face_0".to_string()); body.tris.len()]
     };
@@ -195,6 +350,7 @@ pub fn map_solidcraft_joint_kind(kind: &str) -> JointKind {
 /// Convert a live [`SolidCraftHost`] document (its B-rep bodies, parameters, and assembly joints)
 /// into an OMP [`AssemblyAsset`] ready for E1 materials, Mate Migration Wizard, `CaseSetup` sweeps,
 /// and one-click `convert_assembly_to_project`.
+#[cfg(feature = "cad-solidcraft")]
 pub fn host_to_assembly_asset(
     host: &mut SolidCraftHost,
     asm_name: &str,
@@ -296,17 +452,25 @@ pub fn host_to_assembly_asset(
     asm
 }
 
+/// Convert a live [`SolidCraftHost`] document into an OMP [`AssemblyAsset`].
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn host_to_assembly_asset(
+    host: &mut SolidCraftHost,
+    asm_name: &str,
+    default_material_id: Option<&str>,
+) -> AssemblyAsset {
+    let _ = (host, default_material_id);
+    AssemblyAsset::new(asm_name)
+}
+
 /// Expose all SolidCraft user parameters into OMP's `Project::cases.params` (`CaseSetup`) so
 /// parameter sweeps, DOE, optimization, and UQ can drive SolidCraft geometry directly.
+#[cfg(feature = "cad-solidcraft")]
 pub fn expose_solidcraft_params_to_project(host: &SolidCraftHost, project: &mut Project) -> usize {
     let n_cases = project.cases.cases.len().max(1);
     let mut added = 0;
     for p in host.parameters() {
-        let unit = if p.unit == "mm" || p.unit == "cm" || p.unit == "in" {
-            "m".to_string()
-        } else {
-            p.unit.clone()
-        };
+        let unit = if p.unit == "mm" || p.unit == "cm" || p.unit == "in" { "m".to_string() } else { p.unit.clone() };
         if let Some(existing) = project.cases.params.iter_mut().find(|cp| cp.name == p.name) {
             if existing.values.is_empty() {
                 existing.values = vec![p.value_si; n_cases];
@@ -333,9 +497,17 @@ pub fn expose_solidcraft_params_to_project(host: &SolidCraftHost, project: &mut 
     added
 }
 
+/// Expose all SolidCraft user parameters into OMP's `Project::cases.params` (`CaseSetup`).
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn expose_solidcraft_params_to_project(host: &SolidCraftHost, project: &mut Project) -> usize {
+    let _ = (host, project);
+    0
+}
+
 /// Apply active OMP `CaseSetup` parameter values for `case_index` into a live [`SolidCraftHost`],
 /// converting SI metres back to SolidCraft millimetres when the SolidCraft parameter unit is `mm`,
 /// and triggering an incremental `solidcore` B-rep rebuild.
+#[cfg(feature = "cad-solidcraft")]
 pub fn apply_casesetup_to_solidcraft(
     host: &mut SolidCraftHost,
     cases: &CaseSetup,
@@ -360,6 +532,17 @@ pub fn apply_casesetup_to_solidcraft(
     Ok(updated)
 }
 
+/// Apply active OMP `CaseSetup` parameter values for `case_index` into a live [`SolidCraftHost`].
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn apply_casesetup_to_solidcraft(
+    host: &mut SolidCraftHost,
+    cases: &CaseSetup,
+    case_index: usize,
+) -> Result<usize, String> {
+    let _ = (host, cases, case_index);
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Evaluated SolidCraft assembly snapshot for a specific simulation case or parameter override set.
 #[derive(Clone, Debug)]
 pub struct EvaluatedSolidCraftAssembly {
@@ -374,6 +557,7 @@ pub struct EvaluatedSolidCraftAssembly {
 /// Re-evaluate an [`AssemblyAsset`] whose `solidcraft_json` is populated using a map of SI
 /// parameter overrides (`name -> value_si`), converting SI metres/radians back to SolidCraft's
 /// native parameter unit (`ParamSummary::unit`) before triggering a live `solidcore` rebuild.
+#[cfg(feature = "cad-solidcraft")]
 pub fn evaluate_solidcraft_assembly_for_case(
     asm: &AssemblyAsset,
     overrides: &BTreeMap<String, f64>,
@@ -393,11 +577,10 @@ pub fn evaluate_solidcraft_assembly_for_case(
 
     let sc_params = host.parameters();
     for sp in sc_params {
-        let override_val = overrides.get(&sp.name).copied().or_else(|| {
-            alias_to_sc
-                .get(sp.name.as_str())
-                .and_then(|exposed| overrides.get(*exposed).copied())
-        });
+        let override_val = overrides
+            .get(&sp.name)
+            .copied()
+            .or_else(|| alias_to_sc.get(sp.name.as_str()).and_then(|exposed| overrides.get(*exposed).copied()));
         if let Some(val_si) = override_val {
             let expr = format_si_param_expr(val_si, &sp.unit);
             host.set_parameter(&sp.name, &expr)?;
@@ -438,13 +621,21 @@ pub fn evaluate_solidcraft_assembly_for_case(
         instances.insert(key, body_to_preview_mesh(body));
     }
 
-    Ok(EvaluatedSolidCraftAssembly {
-        instances,
-        joints,
-        measure,
-    })
+    Ok(EvaluatedSolidCraftAssembly { instances, joints, measure })
 }
 
+/// Re-evaluate an [`AssemblyAsset`] whose `solidcraft_json` is populated using a map of SI
+/// parameter overrides (`name -> value_si`).
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn evaluate_solidcraft_assembly_for_case(
+    asm: &AssemblyAsset,
+    overrides: &BTreeMap<String, f64>,
+) -> Result<EvaluatedSolidCraftAssembly, String> {
+    let _ = (asm, overrides);
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
+#[cfg(feature = "cad-solidcraft")]
 fn format_si_param_expr(val_si: f64, unit: &str) -> String {
     match unit {
         "mm" => format!("{:.9} mm", val_si * M_TO_MM),
@@ -460,6 +651,7 @@ fn format_si_param_expr(val_si: f64, unit: &str) -> String {
 /// Build a parametric SolidCraft starter bracket using real SolidCraft commands (`parameters.add`,
 /// `sketch.create`, `sketch.rect`, `sketch.finish`, `solid.extrude`, `solid.cylinder` cut) so users
 /// and demos start with an editable parametric `solidcore` B-rep solid immediately.
+#[cfg(feature = "cad-solidcraft")]
 pub fn create_starter_parametric_part(name: &str) -> Result<SolidCraftHost, String> {
     let mut host = SolidCraftHost::new(name);
     host.add_parameter("length", "120 mm", "mm", "Bracket length")?;
@@ -490,12 +682,27 @@ pub fn create_starter_parametric_part(name: &str) -> Result<SolidCraftHost, Stri
     Ok(host)
 }
 
+/// Build a parametric SolidCraft starter bracket.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn create_starter_parametric_part(name: &str) -> Result<SolidCraftHost, String> {
+    let _ = name;
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Import a STEP (`.step` / `.stp`) file via SolidCraft's real `solidcore-step` reader and convert it
 /// into an OMP [`AssemblyAsset`] with exact B-rep tessellation and `solidcraft_json`.
+#[cfg(feature = "cad-solidcraft")]
 pub fn import_step_to_assembly(path: &str, name: &str, material_id: Option<&str>) -> Result<AssemblyAsset, String> {
     let mut host = SolidCraftHost::new(name);
     host.import_step(path)?;
     Ok(host_to_assembly_asset(&mut host, name, material_id))
+}
+
+/// Import a STEP (`.step` / `.stp`) file into an OMP [`AssemblyAsset`].
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn import_step_to_assembly(path: &str, name: &str, material_id: Option<&str>) -> Result<AssemblyAsset, String> {
+    let _ = (path, name, material_id);
+    Err(CAD_DISABLED_ERR.to_string())
 }
 
 /// Non-destructively merge an evaluated [`SolidCraftHost`] into an existing [`AssemblyAsset`].
@@ -503,6 +710,7 @@ pub fn import_step_to_assembly(path: &str, name: &str, material_id: Option<&str>
 /// Matches bodies/parts/instances by stable name or ID so existing `PhysicsRole`, `material_id` /
 /// `material_override`, `transform` overrides, `fixed` flags, user/custom joints, and
 /// `exposed_params` bounds (`min`/`max`) are preserved across SolidCraft edits and batch rebuilds.
+#[cfg(feature = "cad-solidcraft")]
 fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) {
     let default_mat = asm.parts.first().and_then(|p| p.material_id.clone());
     let refreshed = host_to_assembly_asset(host, &asm.name, default_mat.as_deref());
@@ -519,11 +727,7 @@ fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) 
         let mut merged_parts = Vec::with_capacity(refreshed.parts.len());
         let mut merged_instances = Vec::with_capacity(refreshed.instances.len());
 
-        for (mut new_part, mut new_inst) in refreshed
-            .parts
-            .into_iter()
-            .zip(refreshed.instances.into_iter())
-        {
+        for (mut new_part, mut new_inst) in refreshed.parts.into_iter().zip(refreshed.instances.into_iter()) {
             let new_pid = new_part.id.clone();
 
             let matched_part_idx = old_parts
@@ -566,9 +770,7 @@ fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) 
                 .enumerate()
                 .find(|(i, inst)| {
                     !used_old_insts[*i]
-                        && (inst.name == new_inst.name
-                            || inst.id == new_inst.id
-                            || inst.part_id == canonical_pid)
+                        && (inst.name == new_inst.name || inst.id == new_inst.id || inst.part_id == canonical_pid)
                 })
                 .map(|(i, _)| i);
 
@@ -597,10 +799,7 @@ fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) 
         let mut kept_native_part_ids = HashSet::new();
         for (i, p) in old_parts.into_iter().enumerate() {
             if !used_old_parts[i] {
-                let is_imported_mesh = p
-                    .features
-                    .iter()
-                    .any(|f| matches!(f.kind, CadFeatureKind::ImportedMesh { .. }));
+                let is_imported_mesh = p.features.iter().any(|f| matches!(f.kind, CadFeatureKind::ImportedMesh { .. }));
                 if !is_imported_mesh {
                     kept_native_part_ids.insert(p.id.clone());
                     merged_parts.push(p);
@@ -653,21 +852,13 @@ fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) 
 
     // 3. Non-destructively merge exposed_params: preserve min/max bounds and custom exposed params.
     let valid_part_ids: HashSet<String> = asm.parts.iter().map(|p| p.id.clone()).collect();
-    let fallback_part = asm
-        .parts
-        .first()
-        .map(|p| p.id.clone())
-        .unwrap_or_else(|| "part_1".to_string());
+    let fallback_part = asm.parts.first().map(|p| p.id.clone()).unwrap_or_else(|| "part_1".to_string());
     for mut rp in refreshed.exposed_params {
         rp.part_id = remap_id(rp.part_id);
         if !valid_part_ids.contains(&rp.part_id) {
             rp.part_id = fallback_part.clone();
         }
-        if let Some(ep) = asm
-            .exposed_params
-            .iter_mut()
-            .find(|e| e.name == rp.name || e.param_name == rp.param_name)
-        {
+        if let Some(ep) = asm.exposed_params.iter_mut().find(|e| e.name == rp.name || e.param_name == rp.param_name) {
             ep.value = rp.value;
             if !rp.unit.is_empty() {
                 ep.unit = rp.unit;
@@ -684,6 +875,7 @@ fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) 
 /// Execute an arbitrary SolidCraft command on an [`AssemblyAsset`]'s embedded SolidCraft document
 /// (creating a fresh SolidCraft document if none is attached yet), non-destructively merging
 /// updated `parts`, `instances`, `joints`, `exposed_params`, and `solidcraft_json`.
+#[cfg(feature = "cad-solidcraft")]
 pub fn run_solidcraft_command_on_assembly(
     asm: &mut AssemblyAsset,
     cmd_id: &str,
@@ -699,13 +891,22 @@ pub fn run_solidcraft_command_on_assembly(
     Ok((reply, bodies))
 }
 
+/// Execute an arbitrary SolidCraft command on an [`AssemblyAsset`]'s embedded SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn run_solidcraft_command_on_assembly(
+    asm: &mut AssemblyAsset,
+    cmd_id: &str,
+    params: Value,
+) -> Result<(Value, Vec<BodyTessSi>), String> {
+    let _ = (asm, cmd_id, params);
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Execute a transactional SolidCraft batch (`vars`, `repeat`, `$select`, `assertions`) on an
 /// [`AssemblyAsset`]'s embedded SolidCraft document, updating `solidcraft_json` and
 /// non-destructively merging into `asm`.
-pub fn run_solidcraft_batch_on_assembly(
-    asm: &mut AssemblyAsset,
-    batch_json: &Value,
-) -> Result<BatchReport, String> {
+#[cfg(feature = "cad-solidcraft")]
+pub fn run_solidcraft_batch_on_assembly(asm: &mut AssemblyAsset, batch_json: &Value) -> Result<BatchReport, String> {
     let mut host = match asm.solidcraft_json.as_deref() {
         Some(js) => SolidCraftHost::from_design_json(js)?,
         None => SolidCraftHost::new(&asm.name),
@@ -717,7 +918,15 @@ pub fn run_solidcraft_batch_on_assembly(
     Ok(report)
 }
 
+/// Execute a transactional SolidCraft batch on an [`AssemblyAsset`]'s embedded SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn run_solidcraft_batch_on_assembly(asm: &mut AssemblyAsset, batch_json: &Value) -> Result<BatchReport, String> {
+    let _ = (asm, batch_json);
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Return aggregate SI measurements for an [`AssemblyAsset`]'s embedded SolidCraft document.
+#[cfg(feature = "cad-solidcraft")]
 pub fn measure_solidcraft_assembly(asm: &AssemblyAsset) -> Result<MeasureSummarySi, String> {
     let js = asm
         .solidcraft_json
@@ -727,8 +936,16 @@ pub fn measure_solidcraft_assembly(asm: &AssemblyAsset) -> Result<MeasureSummary
     Ok(host.measure_si())
 }
 
+/// Return aggregate SI measurements for an [`AssemblyAsset`]'s embedded SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn measure_solidcraft_assembly(asm: &AssemblyAsset) -> Result<MeasureSummarySi, String> {
+    let _ = asm;
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Return per-body SI face and edge topology summaries for an [`AssemblyAsset`]'s embedded
 /// SolidCraft document.
+#[cfg(feature = "cad-solidcraft")]
 pub fn topology_solidcraft_assembly(asm: &AssemblyAsset) -> Result<Vec<BodyTopologySi>, String> {
     let js = asm
         .solidcraft_json
@@ -738,9 +955,18 @@ pub fn topology_solidcraft_assembly(asm: &AssemblyAsset) -> Result<Vec<BodyTopol
     Ok(host.topology_summary_si())
 }
 
+/// Return per-body SI face and edge topology summaries for an [`AssemblyAsset`]'s embedded
+/// SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn topology_solidcraft_assembly(asm: &AssemblyAsset) -> Result<Vec<BodyTopologySi>, String> {
+    let _ = asm;
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Run a semantic SI topology query (`top_face`, `bottom_face`, `largest_planar_face`,
 /// `coplanar_with`, `cylindrical_faces`, `edges_along_axis`, `nearest_face`, `nearest_edge`)
 /// against an [`AssemblyAsset`]'s embedded SolidCraft document.
+#[cfg(feature = "cad-solidcraft")]
 pub fn query_solidcraft_topology(asm: &AssemblyAsset, query: &Value) -> Result<Value, String> {
     let js = asm
         .solidcraft_json
@@ -750,10 +976,18 @@ pub fn query_solidcraft_topology(asm: &AssemblyAsset, query: &Value) -> Result<V
     host.query_topology_si(query)
 }
 
+/// Run a semantic SI topology query against an [`AssemblyAsset`]'s embedded SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn query_solidcraft_topology(asm: &AssemblyAsset, query: &Value) -> Result<Value, String> {
+    let _ = (asm, query);
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Extract SolidCraft `feature-weld` seam, fillet, butt, and spot weld paths from an
 /// [`AssemblyAsset`]'s embedded SolidCraft document in SI metres (`m`).
 ///
 /// Returns an empty `Vec` if the assembly has no embedded SolidCraft document or defines no welds.
+#[cfg(feature = "cad-solidcraft")]
 pub fn extract_weld_paths(asm: &AssemblyAsset) -> Result<Vec<WeldFeatureSummarySi>, String> {
     let Some(js) = asm.solidcraft_json.as_deref() else {
         return Ok(Vec::new());
@@ -762,16 +996,41 @@ pub fn extract_weld_paths(asm: &AssemblyAsset) -> Result<Vec<WeldFeatureSummaryS
     Ok(host.weld_features_si())
 }
 
+/// Extract SolidCraft `feature-weld` seam, fillet, butt, and spot weld paths from an
+/// [`AssemblyAsset`]'s embedded SolidCraft document in SI metres (`m`).
+///
+/// Returns an empty `Vec` if the assembly has no embedded SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn extract_weld_paths(asm: &AssemblyAsset) -> Result<Vec<WeldFeatureSummarySi>, String> {
+    if asm.solidcraft_json.is_none() {
+        return Ok(Vec::new());
+    }
+    Err(CAD_DISABLED_ERR.to_string())
+}
+
 /// Extract SolidCraft `feature-route` cable/hose routes (world anchors, diameter, min bend radius,
 /// length, and max turn angle) from an [`AssemblyAsset`]'s embedded SolidCraft document in SI units.
 ///
 /// Returns an empty `Vec` if the assembly has no embedded SolidCraft document or defines no routes.
+#[cfg(feature = "cad-solidcraft")]
 pub fn extract_cable_routes(asm: &AssemblyAsset) -> Result<Vec<RouteFeatureSummarySi>, String> {
     let Some(js) = asm.solidcraft_json.as_deref() else {
         return Ok(Vec::new());
     };
     let host = SolidCraftHost::from_design_json(js)?;
     Ok(host.route_features_si())
+}
+
+/// Extract SolidCraft `feature-route` cable/hose routes from an [`AssemblyAsset`]'s embedded
+/// SolidCraft document in SI units.
+///
+/// Returns an empty `Vec` if the assembly has no embedded SolidCraft document.
+#[cfg(not(feature = "cad-solidcraft"))]
+pub fn extract_cable_routes(asm: &AssemblyAsset) -> Result<Vec<RouteFeatureSummarySi>, String> {
+    if asm.solidcraft_json.is_none() {
+        return Ok(Vec::new());
+    }
+    Err(CAD_DISABLED_ERR.to_string())
 }
 
 /// Helper: convert a SolidCraft body into a standalone minimal [`GeometryAsset`] with `MeshSpec`
@@ -789,18 +1048,11 @@ pub fn body_to_minimal_asset(body: &BodyTessSi) -> GeometryAsset {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: None,
-                shape: GeomOp::Box {
-                    center: v3_num([0.0; 3]),
-                    size: v3_num([0.01; 3]),
-                    rot_deg: v3_num([0.0; 3]),
-                },
+                shape: GeomOp::Box { center: v3_num([0.0; 3]), size: v3_num([0.01; 3]), rot_deg: v3_num([0.0; 3]) },
             }],
             regions: Vec::new(),
             interfaces: Vec::new(),
-            mesh_spec: Some(MeshSpec {
-                shape: ElemShape::Tet4,
-                ..MeshSpec::default()
-            }),
+            mesh_spec: Some(MeshSpec { shape: ElemShape::Tet4, ..MeshSpec::default() }),
             node_overrides: Vec::new(),
             next_feature_id: 2,
             cad_link: None,

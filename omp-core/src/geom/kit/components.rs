@@ -10,15 +10,13 @@
 
 use super::{
     GAP, add_joint, box_mass, c_channel_x_mass, cyl_mass, expose_param, make_andon_tier_part,
-    make_beveled_housing_part, make_c_channel_x_part, make_camera_lens_part, make_domed_cap_part,
-    make_hex_nut_part, make_hollow_pipe_part, make_l_bracket_part, make_metadata,
-    make_pipe_flange_part, make_port, make_prox_barrel_part, make_ribbed_pedestal_part,
-    make_signal, make_stepped_drum_part, make_window_frame_part, param_range, place_part,
+    make_beveled_housing_part, make_c_channel_x_part, make_camera_lens_part, make_domed_cap_part, make_hex_nut_part,
+    make_hollow_pipe_part, make_l_bracket_part, make_metadata, make_pipe_flange_part, make_port, make_prox_barrel_part,
+    make_ribbed_pedestal_part, make_signal, make_stepped_drum_part, make_window_frame_part, param_range, place_part,
     resolve_preset_param, ribbed_pedestal_mass, window_frame_mass,
 };
 use omp_cad::{
-    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind,
-    SimReadyMetadata, SizePreset,
+    AssemblyAsset, JointKind, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoType, PortKind, SimReadyMetadata, SizePreset,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -31,9 +29,33 @@ pub fn build_control_cabinet_din(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("width", 0.80, 0.45, 1.40, "m", "Control cabinet width (X)", "IEC 62208 / NEMA 12 industrial enclosure dimensions"),
-        param_range("depth", 0.50, 0.30, 0.80, "m", "Control cabinet depth (Y)", "IEC 62208 industrial enclosure dimensions"),
-        param_range("height", 1.80, 0.80, 2.20, "m", "Control cabinet total height including plinth (Z)", "IEC 62208 / NFPA 79 ergonomics"),
+        param_range(
+            "width",
+            0.80,
+            0.45,
+            1.40,
+            "m",
+            "Control cabinet width (X)",
+            "IEC 62208 / NEMA 12 industrial enclosure dimensions",
+        ),
+        param_range(
+            "depth",
+            0.50,
+            0.30,
+            0.80,
+            "m",
+            "Control cabinet depth (Y)",
+            "IEC 62208 industrial enclosure dimensions",
+        ),
+        param_range(
+            "height",
+            1.80,
+            0.80,
+            2.20,
+            "m",
+            "Control cabinet total height including plinth (Z)",
+            "IEC 62208 / NFPA 79 ergonomics",
+        ),
     ];
 
     let w = resolve_preset_param(&ranges, "width", preset, 0.60, 0.80, 1.20, overrides);
@@ -73,9 +95,28 @@ pub fn build_control_cabinet_din(
         true,
         PhysicsRole::RigidBody,
     );
-    let side_p = make_beveled_housing_part("cab_side", "Cabinet Side Panel", "sheet_metal_enclosure", wall_t, d, body_h, 0.005);
-    place_part(&mut asm, "wall_left", "Left Side Panel", side_p.clone(), [-0.5 * w + 0.5 * wall_t, 0.0, z_body], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "wall_right", "Right Side Panel", side_p, [0.5 * w - 0.5 * wall_t, 0.0, z_body], [0.0; 3], true, PhysicsRole::RigidBody);
+    let side_p =
+        make_beveled_housing_part("cab_side", "Cabinet Side Panel", "sheet_metal_enclosure", wall_t, d, body_h, 0.005);
+    place_part(
+        &mut asm,
+        "wall_left",
+        "Left Side Panel",
+        side_p.clone(),
+        [-0.5 * w + 0.5 * wall_t, 0.0, z_body],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "wall_right",
+        "Right Side Panel",
+        side_p,
+        [0.5 * w - 0.5 * wall_t, 0.0, z_body],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     let roof_t = 0.025;
     let z_roof = plinth_h + GAP + body_h + GAP + 0.5 * roof_t;
@@ -113,9 +154,28 @@ pub fn build_control_cabinet_din(
     let y_din = rear_y - 0.5 * wall_t - GAP - 0.5 * din_d;
     let z_din_u = plinth_h + 0.70 * body_h;
     let z_din_l = plinth_h + 0.35 * body_h;
-    let din_p = make_c_channel_x_part("cab_din", "IEC 60715 35mm DIN Rail", "steel_aisi304", din_w, din_d, din_h, false);
-    place_part(&mut asm, "din_rail_upper", "Upper DIN Rail", din_p.clone(), [0.0, y_din, z_din_u], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "din_rail_lower", "Lower DIN Rail", din_p, [0.0, y_din, z_din_l], [0.0; 3], true, PhysicsRole::RigidBody);
+    let din_p =
+        make_c_channel_x_part("cab_din", "IEC 60715 35mm DIN Rail", "steel_aisi304", din_w, din_d, din_h, false);
+    place_part(
+        &mut asm,
+        "din_rail_upper",
+        "Upper DIN Rail",
+        din_p.clone(),
+        [0.0, y_din, z_din_u],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "din_rail_lower",
+        "Lower DIN Rail",
+        din_p,
+        [0.0, y_din, z_din_l],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     // 5. Internal PLC rack, VFD inverter, and main circuit breaker mounted on front of DIN rails.
     let mod_d = (0.36 * d).min(0.16);
@@ -183,8 +243,22 @@ pub fn build_control_cabinet_din(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("power_inlet", PortKind::PowerInlet, [0.0, 0.5 * d, 0.25], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], Some(0.05)),
-        make_port("cable_entry", PortKind::CableEntry, [0.0, 0.0, z_roof + 0.5 * roof_t], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(0.08)),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [0.0, 0.5 * d, 0.25],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.05),
+        ),
+        make_port(
+            "cable_entry",
+            PortKind::CableEntry,
+            [0.0, 0.0, z_roof + 0.5 * roof_t],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            Some(0.08),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -194,12 +268,66 @@ pub fn build_control_cabinet_din(
             interlock switch, and internal VFD thermal rise to control cooling fan."
             .into(),
         signals: vec![
-            make_signal("CAB_PWR_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "3-phase main breaker & 24VDC supply OK", "main_breaker", "pwr_ok"),
-            make_signal("CAB_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Master safety relay healthy", "plc_rack", "estop_ok"),
-            make_signal("CAB_DOOR_OPEN", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Enclosure door limit switch", "j_door_hinge", "open"),
-            make_signal("CAB_TEMP_C", PlcIoDir::Ai, PlcIoType::Real, "degC", 32.0, "Cabinet internal air temperature", "vfd_drive", "temp_c"),
-            make_signal("CAB_OVERTEMP", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Thermostat > 50 degC alarm", "vfd_drive", "overtemp"),
-            make_signal("CAB_FAN_RUN", PlcIoDir::Do, PlcIoType::Bool, "", 1.0, "Enclosure ventilation fan command", "roof_panel", "fan_en"),
+            make_signal(
+                "CAB_PWR_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "3-phase main breaker & 24VDC supply OK",
+                "main_breaker",
+                "pwr_ok",
+            ),
+            make_signal(
+                "CAB_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Master safety relay healthy",
+                "plc_rack",
+                "estop_ok",
+            ),
+            make_signal(
+                "CAB_DOOR_OPEN",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Enclosure door limit switch",
+                "j_door_hinge",
+                "open",
+            ),
+            make_signal(
+                "CAB_TEMP_C",
+                PlcIoDir::Ai,
+                PlcIoType::Real,
+                "degC",
+                32.0,
+                "Cabinet internal air temperature",
+                "vfd_drive",
+                "temp_c",
+            ),
+            make_signal(
+                "CAB_OVERTEMP",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Thermostat > 50 degC alarm",
+                "vfd_drive",
+                "overtemp",
+            ),
+            make_signal(
+                "CAB_FAN_RUN",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Enclosure ventilation fan command",
+                "roof_panel",
+                "fan_en",
+            ),
         ],
     };
 
@@ -218,13 +346,26 @@ pub fn build_control_cabinet_din(
 
 /// Build a parametric Operator HMI Floor Pedestal (`hmi_pedestal`) with base plate, tubular
 /// column, tilted touchscreen bezel, and E-stop pushbutton pod.
-pub fn build_hmi_pedestal(
-    preset: SizePreset,
-    overrides: &BTreeMap<String, f64>,
-) -> (AssemblyAsset, SimReadyMetadata) {
+pub fn build_hmi_pedestal(preset: SizePreset, overrides: &BTreeMap<String, f64>) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("pedestal_height", 1.25, 0.90, 1.60, "m", "HMI screen center elevation above floor", "ISO 14738 / MIL-STD-1472 standing operator console height"),
-        param_range("screen_width", 0.38, 0.24, 0.58, "m", "Industrial HMI touchscreen enclosure width", "Standard 10-21 inch industrial panel bezel sizing"),
+        param_range(
+            "pedestal_height",
+            1.25,
+            0.90,
+            1.60,
+            "m",
+            "HMI screen center elevation above floor",
+            "ISO 14738 / MIL-STD-1472 standing operator console height",
+        ),
+        param_range(
+            "screen_width",
+            0.38,
+            0.24,
+            0.58,
+            "m",
+            "Industrial HMI touchscreen enclosure width",
+            "Standard 10-21 inch industrial panel bezel sizing",
+        ),
     ];
 
     let ph = resolve_preset_param(&ranges, "pedestal_height", preset, 1.12, 1.25, 1.38, overrides);
@@ -295,7 +436,14 @@ pub fn build_hmi_pedestal(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("cable_entry", PortKind::CableEntry, [0.0, 0.5 * base_w, base_t], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], Some(0.032)),
+        make_port(
+            "cable_entry",
+            PortKind::CableEntry,
+            [0.0, 0.5 * base_w, base_t],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.032),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -305,12 +453,66 @@ pub fn build_hmi_pedestal(
             hardwired E-stop pushbutton, and active alarm banner."
             .into(),
         signals: vec![
-            make_signal("HMI_START_PB", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Operator cycle start pushbutton", "hmi_panel", "start_pb"),
-            make_signal("HMI_STOP_PB", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Operator cycle stop pushbutton", "hmi_panel", "stop_pb"),
-            make_signal("HMI_RESET_PB", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Fault acknowledge / reset", "hmi_panel", "reset_pb"),
-            make_signal("HMI_AUTO_MODE", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Auto (1) vs Manual (0) keyswitch", "hmi_panel", "auto_mode"),
-            make_signal("HMI_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Hardwired E-stop mushroom NC contact", "estop_button", "estop_ok"),
-            make_signal("HMI_ALARM_ACT", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Active alarm indicator to HMI", "hmi_panel", "alarm"),
+            make_signal(
+                "HMI_START_PB",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Operator cycle start pushbutton",
+                "hmi_panel",
+                "start_pb",
+            ),
+            make_signal(
+                "HMI_STOP_PB",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Operator cycle stop pushbutton",
+                "hmi_panel",
+                "stop_pb",
+            ),
+            make_signal(
+                "HMI_RESET_PB",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Fault acknowledge / reset",
+                "hmi_panel",
+                "reset_pb",
+            ),
+            make_signal(
+                "HMI_AUTO_MODE",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Auto (1) vs Manual (0) keyswitch",
+                "hmi_panel",
+                "auto_mode",
+            ),
+            make_signal(
+                "HMI_ESTOP_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Hardwired E-stop mushroom NC contact",
+                "estop_button",
+                "estop_ok",
+            ),
+            make_signal(
+                "HMI_ALARM_ACT",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Active alarm indicator to HMI",
+                "hmi_panel",
+                "alarm",
+            ),
         ],
     };
 
@@ -334,9 +536,33 @@ pub fn build_safety_fence_cell(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("cell_width", 3.00, 1.50, 6.00, "m", "Perimeter cell width (X)", "ISO 13857 machinery safety perimeter layout"),
-        param_range("cell_depth", 2.50, 1.50, 5.00, "m", "Perimeter cell depth (Y)", "ISO 13857 machinery safety perimeter layout"),
-        param_range("fence_height", 2.00, 1.40, 2.50, "m", "Protective guard panel height (Z)", "ISO 13857 Table 2 reach-over barrier height"),
+        param_range(
+            "cell_width",
+            3.00,
+            1.50,
+            6.00,
+            "m",
+            "Perimeter cell width (X)",
+            "ISO 13857 machinery safety perimeter layout",
+        ),
+        param_range(
+            "cell_depth",
+            2.50,
+            1.50,
+            5.00,
+            "m",
+            "Perimeter cell depth (Y)",
+            "ISO 13857 machinery safety perimeter layout",
+        ),
+        param_range(
+            "fence_height",
+            2.00,
+            1.40,
+            2.50,
+            "m",
+            "Protective guard panel height (Z)",
+            "ISO 13857 Table 2 reach-over barrier height",
+        ),
     ];
 
     let cw = resolve_preset_param(&ranges, "cell_width", preset, 2.20, 3.00, 4.20, overrides);
@@ -352,8 +578,18 @@ pub fn build_safety_fence_cell(
 
     // 4 flanged steel corner posts at z = 0..fh.
     let post_p = make_ribbed_pedestal_part("sf_post", "Safety Fence Post", "steel_s355", post_s, post_s, fh);
-    for (id, sx, sy) in [("post_fl", -1.0, -1.0), ("post_fr", 1.0, -1.0), ("post_rl", -1.0, 1.0), ("post_rr", 1.0, 1.0)] {
-        place_part(&mut asm, id, "Corner Steel Post", post_p.clone(), [sx * px, sy * py, 0.5 * fh], [0.0; 3], true, PhysicsRole::RigidBody);
+    for (id, sx, sy) in [("post_fl", -1.0, -1.0), ("post_fr", 1.0, -1.0), ("post_rl", -1.0, 1.0), ("post_rr", 1.0, 1.0)]
+    {
+        place_part(
+            &mut asm,
+            id,
+            "Corner Steel Post",
+            post_p.clone(),
+            [sx * px, sy * py, 0.5 * fh],
+            [0.0; 3],
+            true,
+            PhysicsRole::RigidBody,
+        );
     }
 
     // Rear, left, right framed wire-mesh panels cleanly seated between posts.
@@ -373,9 +609,28 @@ pub fn build_safety_fence_cell(
         true,
         PhysicsRole::RigidBody,
     );
-    let side_p = make_window_frame_part("sf_side", "Side Guard Panel", "safety_mesh", 'x', pan_t, side_l, pan_h, frame_w);
-    place_part(&mut asm, "panel_left", "Left Guard Panel", side_p.clone(), [-px, 0.0, z_pan], [0.0; 3], true, PhysicsRole::RigidBody);
-    place_part(&mut asm, "panel_right", "Right Guard Panel", side_p, [px, 0.0, z_pan], [0.0; 3], true, PhysicsRole::RigidBody);
+    let side_p =
+        make_window_frame_part("sf_side", "Side Guard Panel", "safety_mesh", 'x', pan_t, side_l, pan_h, frame_w);
+    place_part(
+        &mut asm,
+        "panel_left",
+        "Left Guard Panel",
+        side_p.clone(),
+        [-px, 0.0, z_pan],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
+    place_part(
+        &mut asm,
+        "panel_right",
+        "Right Guard Panel",
+        side_p,
+        [px, 0.0, z_pan],
+        [0.0; 3],
+        true,
+        PhysicsRole::RigidBody,
+    );
 
     // Front fixed left panel + hinged interlocked access gate on right.
     let gate_w = (rear_l * 0.42).clamp(0.75, 1.15);
@@ -426,7 +681,14 @@ pub fn build_safety_fence_cell(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("workpiece_origin", PortKind::WorkpieceOrigin, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], None),
+        make_port(
+            "workpiece_origin",
+            PortKind::WorkpieceOrigin,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            None,
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -436,10 +698,46 @@ pub fn build_safety_fence_cell(
             until cell motion reaches safe standstill, then allow gate unlock request."
             .into(),
         signals: vec![
-            make_signal("FNC_GATE_CLOSED", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "RFID safety gate closed sensor", "j_gate_hinge", "closed"),
-            make_signal("FNC_GATE_LOCKED", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Solenoid guard lock engaged", "j_gate_hinge", "locked"),
-            make_signal("FNC_UNLOCK_CMD", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Gate solenoid unlock command", "j_gate_hinge", "unlock_cmd"),
-            make_signal("FNC_SAFETY_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Dual-channel OSSD safety relay OK", "post_fr", "safety_ok"),
+            make_signal(
+                "FNC_GATE_CLOSED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "RFID safety gate closed sensor",
+                "j_gate_hinge",
+                "closed",
+            ),
+            make_signal(
+                "FNC_GATE_LOCKED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Solenoid guard lock engaged",
+                "j_gate_hinge",
+                "locked",
+            ),
+            make_signal(
+                "FNC_UNLOCK_CMD",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Gate solenoid unlock command",
+                "j_gate_hinge",
+                "unlock_cmd",
+            ),
+            make_signal(
+                "FNC_SAFETY_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Dual-channel OSSD safety relay OK",
+                "post_fr",
+                "safety_ok",
+            ),
         ],
     };
 
@@ -463,8 +761,24 @@ pub fn build_andon_stack_light(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("pole_height", 0.30, 0.10, 1.00, "m", "Tubular aluminum mounting pole height", "IEC 60073 visual indicator visibility elevation"),
-        param_range("lens_diameter", 0.070, 0.045, 0.100, "m", "Stack light modular tier outer diameter", "IEC 60073 industrial beacon sizing"),
+        param_range(
+            "pole_height",
+            0.30,
+            0.10,
+            1.00,
+            "m",
+            "Tubular aluminum mounting pole height",
+            "IEC 60073 visual indicator visibility elevation",
+        ),
+        param_range(
+            "lens_diameter",
+            0.070,
+            0.045,
+            0.100,
+            "m",
+            "Stack light modular tier outer diameter",
+            "IEC 60073 industrial beacon sizing",
+        ),
     ];
 
     let pole_h = resolve_preset_param(&ranges, "pole_height", preset, 0.20, 0.30, 0.50, overrides);
@@ -538,9 +852,14 @@ pub fn build_andon_stack_light(
     );
     mass_est += 0.65 * cyl_mass(tier_r, cap_h, "abs");
 
-    let ports = vec![
-        make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(2.0 * base_r)),
-    ];
+    let ports = vec![make_port(
+        "base_mount",
+        PortKind::BaseMount,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        Some(2.0 * base_r),
+    )];
 
     let plc_io = PlcIoProfile {
         plc_ready: true,
@@ -549,11 +868,56 @@ pub fn build_andon_stack_light(
             Red (fault/E-stop), Blue (operator assist), and piezo buzzer DOs."
             .into(),
         signals: vec![
-            make_signal("ANDON_RED", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Red fault indicator lamp", "tier_red", "on"),
-            make_signal("ANDON_AMBER", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Amber warning/idle lamp", "tier_amber", "on"),
-            make_signal("ANDON_GREEN", PlcIoDir::Do, PlcIoType::Bool, "", 1.0, "Green normal cycle lamp", "tier_green", "on"),
-            make_signal("ANDON_BLUE", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Blue operator call lamp", "tier_blue", "on"),
-            make_signal("ANDON_BUZZER", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Audible alarm buzzer", "buzzer_cap", "on"),
+            make_signal(
+                "ANDON_RED",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Red fault indicator lamp",
+                "tier_red",
+                "on",
+            ),
+            make_signal(
+                "ANDON_AMBER",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Amber warning/idle lamp",
+                "tier_amber",
+                "on",
+            ),
+            make_signal(
+                "ANDON_GREEN",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Green normal cycle lamp",
+                "tier_green",
+                "on",
+            ),
+            make_signal(
+                "ANDON_BLUE",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Blue operator call lamp",
+                "tier_blue",
+                "on",
+            ),
+            make_signal(
+                "ANDON_BUZZER",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Audible alarm buzzer",
+                "buzzer_cap",
+                "on",
+            ),
         ],
     };
 
@@ -575,12 +939,17 @@ pub fn build_plc_compact_rack(
     preset: SizePreset,
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
-    let ranges = vec![
-        param_range("io_slices", 4.0, 1.0, 12.0, "slices", "Number of modular DI/DO/AI/AO expansion slices", "IEC 61131-2 programmable controller modular I/O rack"),
-    ];
-    let n_slices = resolve_preset_param(&ranges, "io_slices", preset, 2.0, 4.0, 8.0, overrides)
-        .round()
-        .clamp(1.0, 12.0) as usize;
+    let ranges = vec![param_range(
+        "io_slices",
+        4.0,
+        1.0,
+        12.0,
+        "slices",
+        "Number of modular DI/DO/AI/AO expansion slices",
+        "IEC 61131-2 programmable controller modular I/O rack",
+    )];
+    let n_slices =
+        resolve_preset_param(&ranges, "io_slices", preset, 2.0, 4.0, 8.0, overrides).round().clamp(1.0, 12.0) as usize;
 
     let mut asm = AssemblyAsset::new("plc_compact_rack");
     let mut mass_est = 0.0;
@@ -652,8 +1021,22 @@ pub fn build_plc_compact_rack(
     }
 
     let ports = vec![
-        make_port("base_mount", PortKind::BaseMount, [0.0, y_rail + 0.5 * rail_d, 0.5 * mod_h], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], None),
-        make_port("power_inlet", PortKind::PowerInlet, [-0.5 * total_w + 0.5 * psu_w, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(0.015)),
+        make_port(
+            "base_mount",
+            PortKind::BaseMount,
+            [0.0, y_rail + 0.5 * rail_d, 0.5 * mod_h],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        make_port(
+            "power_inlet",
+            PortKind::PowerInlet,
+            [-0.5 * total_w + 0.5 * psu_w, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            Some(0.015),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -664,10 +1047,46 @@ pub fn build_plc_compact_rack(
              and publishes CPU run, rack diagnostic, heartbeat, and fieldbus health signals."
         ),
         signals: vec![
-            make_signal("PLC_CPU_RUN", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "PLC CPU in RUN mode", "cpu_module", "run"),
-            make_signal("PLC_RACK_FAULT", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Backplane I/O slice diagnostic fault", "cpu_module", "fault"),
-            make_signal("PLC_HEARTBEAT", PlcIoDir::Ai, PlcIoType::Int, "", 0.0, "Rolling 16-bit scan heartbeat counter", "cpu_module", "heartbeat"),
-            make_signal("PLC_COMMS_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Industrial Ethernet fieldbus link OK", "cpu_module", "comms_ok"),
+            make_signal(
+                "PLC_CPU_RUN",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "PLC CPU in RUN mode",
+                "cpu_module",
+                "run",
+            ),
+            make_signal(
+                "PLC_RACK_FAULT",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Backplane I/O slice diagnostic fault",
+                "cpu_module",
+                "fault",
+            ),
+            make_signal(
+                "PLC_HEARTBEAT",
+                PlcIoDir::Ai,
+                PlcIoType::Int,
+                "",
+                0.0,
+                "Rolling 16-bit scan heartbeat counter",
+                "cpu_module",
+                "heartbeat",
+            ),
+            make_signal(
+                "PLC_COMMS_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Industrial Ethernet fieldbus link OK",
+                "cpu_module",
+                "comms_ok",
+            ),
         ],
     };
 
@@ -690,8 +1109,24 @@ pub fn build_smart_camera_unit(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("body_length", 0.085, 0.050, 0.150, "m", "Camera housing length along optical axis (+X)", "EMVA 1288 / industrial C-mount smart camera form factor"),
-        param_range("focal_length_mm", 16.0, 6.0, 50.0, "mm", "C-mount lens nominal focal length", "Standard C-mount machine-vision optics"),
+        param_range(
+            "body_length",
+            0.085,
+            0.050,
+            0.150,
+            "m",
+            "Camera housing length along optical axis (+X)",
+            "EMVA 1288 / industrial C-mount smart camera form factor",
+        ),
+        param_range(
+            "focal_length_mm",
+            16.0,
+            6.0,
+            50.0,
+            "mm",
+            "C-mount lens nominal focal length",
+            "Standard C-mount machine-vision optics",
+        ),
     ];
     let bl = resolve_preset_param(&ranges, "body_length", preset, 0.068, 0.085, 0.115, overrides);
     let fl_mm = resolve_preset_param(&ranges, "focal_length_mm", preset, 12.0, 16.0, 25.0, overrides);
@@ -748,8 +1183,22 @@ pub fn build_smart_camera_unit(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("sensor_mount", PortKind::SensorMount, [x_lens + 0.5 * lens_l, 0.0, z_cam], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(2.0 * lens_r)),
-        make_port("cable_entry", PortKind::CableEntry, [-0.5 * bl, 0.0, z_cam], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.012)),
+        make_port(
+            "sensor_mount",
+            PortKind::SensorMount,
+            [x_lens + 0.5 * lens_l, 0.0, z_cam],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(2.0 * lens_r),
+        ),
+        make_port(
+            "cable_entry",
+            PortKind::CableEntry,
+            [-0.5 * bl, 0.0, z_cam],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.012),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -760,11 +1209,56 @@ pub fn build_smart_camera_unit(
              output CAM_PASS / CAM_FAIL digital I/O."
         ),
         signals: vec![
-            make_signal("CAM_TRIG", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Hardware image capture trigger", "camera_body", "trigger"),
-            make_signal("CAM_READY", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Camera ready for trigger", "camera_body", "ready"),
-            make_signal("CAM_PASS", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Inspection pass result", "camera_body", "pass"),
-            make_signal("CAM_FAIL", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Inspection fail result", "camera_body", "fail"),
-            make_signal("CAM_EXPOSURE_MS", PlcIoDir::Ao, PlcIoType::Real, "ms", 2.0, "Shutter exposure time setpoint", "camera_body", "exposure_ms"),
+            make_signal(
+                "CAM_TRIG",
+                PlcIoDir::Do,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Hardware image capture trigger",
+                "camera_body",
+                "trigger",
+            ),
+            make_signal(
+                "CAM_READY",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "Camera ready for trigger",
+                "camera_body",
+                "ready",
+            ),
+            make_signal(
+                "CAM_PASS",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Inspection pass result",
+                "camera_body",
+                "pass",
+            ),
+            make_signal(
+                "CAM_FAIL",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Inspection fail result",
+                "camera_body",
+                "fail",
+            ),
+            make_signal(
+                "CAM_EXPOSURE_MS",
+                PlcIoDir::Ao,
+                PlcIoType::Real,
+                "ms",
+                2.0,
+                "Shutter exposure time setpoint",
+                "camera_body",
+                "exposure_ms",
+            ),
         ],
     };
 
@@ -787,8 +1281,24 @@ pub fn build_inductive_prox_sensor(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("thread_diameter", 0.018, 0.008, 0.036, "m", "Metric barrel nominal thread diameter (M12=0.012, M18=0.018, M30=0.030)", "IEC 60947-5-2 inductive proximity switch sizing"),
-        param_range("barrel_length", 0.065, 0.035, 0.110, "m", "Threaded stainless sensor barrel length", "IEC 60947-5-2 cylindrical body length"),
+        param_range(
+            "thread_diameter",
+            0.018,
+            0.008,
+            0.036,
+            "m",
+            "Metric barrel nominal thread diameter (M12=0.012, M18=0.018, M30=0.030)",
+            "IEC 60947-5-2 inductive proximity switch sizing",
+        ),
+        param_range(
+            "barrel_length",
+            0.065,
+            0.035,
+            0.110,
+            "m",
+            "Threaded stainless sensor barrel length",
+            "IEC 60947-5-2 cylindrical body length",
+        ),
     ];
     let dia = resolve_preset_param(&ranges, "thread_diameter", preset, 0.012, 0.018, 0.030, overrides);
     let len = resolve_preset_param(&ranges, "barrel_length", preset, 0.050, 0.065, 0.080, overrides);
@@ -842,8 +1352,22 @@ pub fn build_inductive_prox_sensor(
 
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(dia)),
-        make_port("sensor_mount", PortKind::SensorMount, [x_cap + 0.5 * cap_l, 0.0, z_c], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(dia)),
-        make_port("cable_entry", PortKind::CableEntry, [x_conn - 0.5 * conn_l, 0.0, z_c], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(0.012)),
+        make_port(
+            "sensor_mount",
+            PortKind::SensorMount,
+            [x_cap + 0.5 * cap_l, 0.0, z_c],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(dia),
+        ),
+        make_port(
+            "cable_entry",
+            PortKind::CableEntry,
+            [x_conn - 0.5 * conn_l, 0.0, z_c],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(0.012),
+        ),
     ];
 
     let plc_io = PlcIoProfile {
@@ -855,8 +1379,26 @@ pub fn build_inductive_prox_sensor(
             dia * 1000.0
         ),
         signals: vec![
-            make_signal("PROX_DETECTED", PlcIoDir::Di, PlcIoType::Bool, "", 0.0, "Ferrous target detected (PNP NO)", "sensing_face", "detected"),
-            make_signal("PROX_HEALTH_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "IO-Link / wire-break sensor healthy", "threaded_barrel", "health"),
+            make_signal(
+                "PROX_DETECTED",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                0.0,
+                "Ferrous target detected (PNP NO)",
+                "sensing_face",
+                "detected",
+            ),
+            make_signal(
+                "PROX_HEALTH_OK",
+                PlcIoDir::Di,
+                PlcIoType::Bool,
+                "",
+                1.0,
+                "IO-Link / wire-break sensor healthy",
+                "threaded_barrel",
+                "health",
+            ),
         ],
     };
 
@@ -881,14 +1423,29 @@ pub fn build_bolted_pipe_flange(
     overrides: &BTreeMap<String, f64>,
 ) -> (AssemblyAsset, SimReadyMetadata) {
     let ranges = vec![
-        param_range("pipe_od", 0.089, 0.033, 0.273, "m", "Nominal pipe outside diameter (DN50..DN250)", "ASME B16.5 / Shigley's Mechanical Engineering Design flange proportions"),
-        param_range("bolt_count", 8.0, 4.0, 12.0, "bolts", "Number of circumferential flange stud bolts", "ASME B16.5 Class 150/300 bolt circle geometry"),
+        param_range(
+            "pipe_od",
+            0.089,
+            0.033,
+            0.273,
+            "m",
+            "Nominal pipe outside diameter (DN50..DN250)",
+            "ASME B16.5 / Shigley's Mechanical Engineering Design flange proportions",
+        ),
+        param_range(
+            "bolt_count",
+            8.0,
+            4.0,
+            12.0,
+            "bolts",
+            "Number of circumferential flange stud bolts",
+            "ASME B16.5 Class 150/300 bolt circle geometry",
+        ),
     ];
 
     let pipe_od = resolve_preset_param(&ranges, "pipe_od", preset, 0.060, 0.089, 0.168, overrides);
-    let n_bolts = resolve_preset_param(&ranges, "bolt_count", preset, 4.0, 8.0, 8.0, overrides)
-        .round()
-        .clamp(4.0, 12.0) as usize;
+    let n_bolts =
+        resolve_preset_param(&ranges, "bolt_count", preset, 4.0, 8.0, 8.0, overrides).round().clamp(4.0, 12.0) as usize;
 
     let mut asm = AssemblyAsset::new("bolted_pipe_flange");
     let mut mass_est = 0.0;
@@ -907,7 +1464,16 @@ pub fn build_bolted_pipe_flange(
         &mut asm,
         "gasket",
         "Elastomeric Ring Gasket",
-        make_hollow_pipe_part("flg_gasket", "Flange Gasket", "natural_rubber_mr", [1.0, 0.0, 0.0], r_bore, r_gasket, g_t, 24),
+        make_hollow_pipe_part(
+            "flg_gasket",
+            "Flange Gasket",
+            "natural_rubber_mr",
+            [1.0, 0.0, 0.0],
+            r_bore,
+            r_gasket,
+            g_t,
+            24,
+        ),
         [0.0, 0.0, z_c],
         [0.0; 3],
         true,
@@ -917,18 +1483,83 @@ pub fn build_bolted_pipe_flange(
 
     // Left & right raised-face hollow companion flanges (raised faces oriented toward gasket).
     let x_flg = 0.5 * g_t + GAP + 0.5 * f_t;
-    let flg_l = make_pipe_flange_part("flg_disk_l", "Left Raised-Face Flange", "steel_aisi304", [1.0, 0.0, 0.0], r_bore, r_flange, f_t, true, 24);
-    let flg_r = make_pipe_flange_part("flg_disk_r", "Right Raised-Face Flange", "steel_aisi304", [1.0, 0.0, 0.0], r_bore, r_flange, f_t, false, 24);
-    place_part(&mut asm, "flange_left", "Left Companion Flange", flg_l, [-x_flg, 0.0, z_c], [0.0; 3], true, PhysicsRole::FeSolid);
-    place_part(&mut asm, "flange_right", "Right Companion Flange", flg_r, [x_flg, 0.0, z_c], [0.0; 3], false, PhysicsRole::FeSolid);
+    let flg_l = make_pipe_flange_part(
+        "flg_disk_l",
+        "Left Raised-Face Flange",
+        "steel_aisi304",
+        [1.0, 0.0, 0.0],
+        r_bore,
+        r_flange,
+        f_t,
+        true,
+        24,
+    );
+    let flg_r = make_pipe_flange_part(
+        "flg_disk_r",
+        "Right Raised-Face Flange",
+        "steel_aisi304",
+        [1.0, 0.0, 0.0],
+        r_bore,
+        r_flange,
+        f_t,
+        false,
+        24,
+    );
+    place_part(
+        &mut asm,
+        "flange_left",
+        "Left Companion Flange",
+        flg_l,
+        [-x_flg, 0.0, z_c],
+        [0.0; 3],
+        true,
+        PhysicsRole::FeSolid,
+    );
+    place_part(
+        &mut asm,
+        "flange_right",
+        "Right Companion Flange",
+        flg_r,
+        [x_flg, 0.0, z_c],
+        [0.0; 3],
+        false,
+        PhysicsRole::FeSolid,
+    );
     mass_est += 2.0 * 0.88 * (cyl_mass(r_flange, f_t, "steel_aisi304") - cyl_mass(r_bore, f_t, "steel_aisi304"));
     expose_param(&mut asm, "pipe_od", "flg_stub", "radius", r_pipe, "m", 0.0165, 0.1365);
 
     // Hollow pipe weld-neck stubs extending outward from each flange.
     let x_stub = x_flg + 0.5 * f_t + GAP + 0.5 * stub_l;
-    let stub_p = make_hollow_pipe_part("flg_stub", "Pipe Weld-Neck Stub", "steel_aisi304", [1.0, 0.0, 0.0], r_bore, r_pipe, stub_l, 22);
-    place_part(&mut asm, "pipe_stub_in", "Inlet Pipe Stub", stub_p.clone(), [-x_stub, 0.0, z_c], [0.0; 3], true, PhysicsRole::FeSolid);
-    place_part(&mut asm, "pipe_stub_out", "Outlet Pipe Stub", stub_p, [x_stub, 0.0, z_c], [0.0; 3], false, PhysicsRole::FeSolid);
+    let stub_p = make_hollow_pipe_part(
+        "flg_stub",
+        "Pipe Weld-Neck Stub",
+        "steel_aisi304",
+        [1.0, 0.0, 0.0],
+        r_bore,
+        r_pipe,
+        stub_l,
+        22,
+    );
+    place_part(
+        &mut asm,
+        "pipe_stub_in",
+        "Inlet Pipe Stub",
+        stub_p.clone(),
+        [-x_stub, 0.0, z_c],
+        [0.0; 3],
+        true,
+        PhysicsRole::FeSolid,
+    );
+    place_part(
+        &mut asm,
+        "pipe_stub_out",
+        "Outlet Pipe Stub",
+        stub_p,
+        [x_stub, 0.0, z_c],
+        [0.0; 3],
+        false,
+        PhysicsRole::FeSolid,
+    );
     mass_est += 2.0 * (cyl_mass(r_pipe, stub_l, "steel_aisi304") - cyl_mass(r_bore, stub_l, "steel_aisi304"));
 
     // Circumferential hex bolt heads / nuts seated cleanly on outer flange faces along bolt circle.
@@ -941,19 +1572,75 @@ pub fn build_bolted_pipe_flange(
         let th = (i as f64) * TAU / (n_bolts as f64);
         let yb = r_bc * th.cos();
         let zb = z_c + r_bc * th.sin();
-        place_part(&mut asm, &format!("bolt_l_{}", i + 1), &format!("Bolt Head L{}", i + 1), nut_p.clone(), [-x_nut, yb, zb], [0.0; 3], true, PhysicsRole::RigidBody);
-        place_part(&mut asm, &format!("bolt_r_{}", i + 1), &format!("Bolt Nut R{}", i + 1), nut_p.clone(), [x_nut, yb, zb], [0.0; 3], false, PhysicsRole::RigidBody);
+        place_part(
+            &mut asm,
+            &format!("bolt_l_{}", i + 1),
+            &format!("Bolt Head L{}", i + 1),
+            nut_p.clone(),
+            [-x_nut, yb, zb],
+            [0.0; 3],
+            true,
+            PhysicsRole::RigidBody,
+        );
+        place_part(
+            &mut asm,
+            &format!("bolt_r_{}", i + 1),
+            &format!("Bolt Nut R{}", i + 1),
+            nut_p.clone(),
+            [x_nut, yb, zb],
+            [0.0; 3],
+            false,
+            PhysicsRole::RigidBody,
+        );
         mass_est += 2.0 * 0.827 * cyl_mass(bolt_r, nut_h, "steel_s355");
     }
 
-    add_joint(&mut asm, "j_flange_clamp", "Bolted Flange Clamping Joint", JointKind::Fixed, Some("flange_left"), "flange_right", [0.0, 0.0, z_c], [1.0, 0.0, 0.0], None, None, "kit:flange_bolted_joint");
-    add_joint(&mut asm, "j_stub_out", "Outlet Pipe Weld", JointKind::Fixed, Some("flange_right"), "pipe_stub_out", [x_flg + 0.5 * f_t, 0.0, z_c], [1.0, 0.0, 0.0], None, None, "kit:flange_weld_out");
+    add_joint(
+        &mut asm,
+        "j_flange_clamp",
+        "Bolted Flange Clamping Joint",
+        JointKind::Fixed,
+        Some("flange_left"),
+        "flange_right",
+        [0.0, 0.0, z_c],
+        [1.0, 0.0, 0.0],
+        None,
+        None,
+        "kit:flange_bolted_joint",
+    );
+    add_joint(
+        &mut asm,
+        "j_stub_out",
+        "Outlet Pipe Weld",
+        JointKind::Fixed,
+        Some("flange_right"),
+        "pipe_stub_out",
+        [x_flg + 0.5 * f_t, 0.0, z_c],
+        [1.0, 0.0, 0.0],
+        None,
+        None,
+        "kit:flange_weld_out",
+    );
 
     let x_end = x_stub + 0.5 * stub_l;
     let ports = vec![
         make_port("base_mount", PortKind::BaseMount, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
-        make_port("coolant_in", PortKind::CoolantIn, [-x_end, 0.0, z_c], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(pipe_od)),
-        make_port("coolant_out", PortKind::CoolantOut, [x_end, 0.0, z_c], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], Some(pipe_od)),
+        make_port(
+            "coolant_in",
+            PortKind::CoolantIn,
+            [-x_end, 0.0, z_c],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(pipe_od),
+        ),
+        make_port(
+            "coolant_out",
+            PortKind::CoolantOut,
+            [x_end, 0.0, z_c],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            Some(pipe_od),
+        ),
     ];
 
     let plc_io = PlcIoProfile {

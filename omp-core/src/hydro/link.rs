@@ -5,10 +5,11 @@
 //! settings of the single TDPF fluid system); the bodies are added to it in component order. The system is created at
 //! assembly with the step size of the study and initialized at the first step (after the Chrono system is initialized).
 
-use super::{KIND, RADIATION, WAVES, resolve_h5};
-use crate::assemble::{Ctx, P, Probe};
+use super::{HydroBodyParams, KIND, RADIATION, WAVES, resolve_h5};
+use crate::assemble::{Ctx, Probe};
 use crate::chrono::{FrameRef, Sim};
 use crate::model::Project;
+use crate::params::P;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +51,12 @@ fn read_h5_water_depth(path: &std::path::Path) -> Option<f64> {
 }
 
 /// Builds the TDPF system; None without `hydro_body` components.
-pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interfaces: &HashMap<(u32, String), FrameRef>) -> Result<Option<HydroRt>, String> {
+pub(crate) fn build(
+    cx: &mut Ctx,
+    project: &Project,
+    case: usize,
+    mech_interfaces: &HashMap<(u32, String), FrameRef>,
+) -> Result<Option<HydroRt>, String> {
     let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| c.kind == KIND).collect();
     if comps.is_empty() {
         return Ok(None);
@@ -71,35 +77,46 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
     }
     // file, sea state and radiation method of the first component (validate rejects differing ones)
     let p0 = P { comp: comps[0], project, case };
-    let path = resolve_h5(&p0.text("h5")).map_err(|e| format!("{}: {e}", comps[0].name))?;
+    let hp0 = HydroBodyParams::try_read(&p0)?;
+    let path = resolve_h5(&hp0.h5).map_err(|e| format!("{}: {e}", comps[0].name))?;
     cx.sim.tdpf_create(&path.to_string_lossy(), dt).map_err(|e| format!("{}: {e}", comps[0].name))?;
     let mut bodies = vec![];
     for c in &comps {
         let p = P { comp: c, project, case };
+        let hp = HydroBodyParams::try_read(&p)?;
         let body = match mech_interfaces.get(&(c.id, "body".to_string())) {
             Some(FrameRef::Body(b)) if *b >= 0 => *b,
             _ => return Err(format!("{}: wire 'body' to a rigid body", c.name)),
         };
         let q = cx.sim.body_get(body);
-        let rp = if p.boolean("custom_ref") { Some(p.vec3("ref_point")?) } else { None };
-        let idx = cx.sim.tdpf_add_body(body, p.text("hydro_name").trim(), rp).map_err(|e| format!("{}: {e}", c.name))?;
+        let rp = if hp.custom_ref { Some(hp.ref_point) } else { None };
+        let idx = cx.sim.tdpf_add_body(body, hp.hydro_name.trim(), rp).map_err(|e| format!("{}: {e}", c.name))?;
         bodies.push(HBody { body, idx, pos0: [q[0], q[1], q[2]] });
     }
     // sea state
-    let wave = p0.choice("wave");
-    let kind = WAVES.iter().position(|w| *w == wave).ok_or_else(|| format!("{}: unknown wave type '{wave}'", comps[0].name))? as i32;
-    let (h, period) = (p0.num("height")?, p0.num("period")?);
-    let depth_param = p0.num("depth")?;
+    let wave = hp0.wave;
+    let kind =
+        WAVES.iter().position(|w| *w == wave).ok_or_else(|| format!("{}: unknown wave type '{wave}'", comps[0].name))?
+            as i32;
+    let (h, period) = (hp0.height, hp0.period);
+    let depth_param = hp0.depth;
     // regular: amplitude H/2; irregular: significant height Hs
     let amp_or_hs = if kind == 1 { 0.5 * h } else { h };
     cx.sim
-        .tdpf_set_waves(kind, amp_or_hs, period, p0.num("direction")?, p0.num("gamma")?, depth_param, p0.num("ramp")?, p0.int("n_omega")?, p0.int("seed")?)
+        .tdpf_set_waves(
+            kind,
+            amp_or_hs,
+            period,
+            hp0.direction,
+            hp0.gamma,
+            depth_param,
+            hp0.ramp,
+            hp0.n_omega as i32,
+            hp0.seed as i32,
+        )
         .map_err(|e| format!("{}: {e}", comps[0].name))?;
-    let water_depth = if depth_param > 0.0 && depth_param.is_finite() {
-        Some(depth_param)
-    } else {
-        read_h5_water_depth(&path)
-    };
+    let water_depth =
+        if depth_param > 0.0 && depth_param.is_finite() { Some(depth_param) } else { read_h5_water_depth(&path) };
     let g_mag = project.study.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
     let g = if g_mag > 1e-6 && g_mag.is_finite() { g_mag } else { 9.81 };
     let k_char = if kind != 0 && period > 0.0 && period.is_finite() {
@@ -109,9 +126,15 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, mech_interface
         0.0
     };
     let irregular = kind == 2 || kind == 3;
-    let method = RADIATION.iter().position(|r| *r == p0.choice("radiation")).unwrap_or(0) as i32;
-    cx.sim.tdpf_set_radiation(method, p0.num("rad_trunc")?).map_err(|e| format!("{}: {e}", comps[0].name))?;
-    cx.log.push(format!("hydrodynamics: {} body(ies), file {}, {} waves, step {} s", bodies.len(), path.display(), wave.to_lowercase(), crate::model::fmt_num(dt)));
+    let method = RADIATION.iter().position(|r| *r == hp0.radiation).unwrap_or(0) as i32;
+    cx.sim.tdpf_set_radiation(method, hp0.rad_trunc).map_err(|e| format!("{}: {e}", comps[0].name))?;
+    cx.log.push(format!(
+        "hydrodynamics: {} body(ies), file {}, {} waves, step {} s",
+        bodies.len(),
+        path.display(),
+        wave.to_lowercase(),
+        crate::model::fmt_num(dt)
+    ));
 
     let buf = Arc::new(Mutex::new(vec![0.0; N_OUT * bodies.len()]));
     for (k, (c, hb)) in comps.iter().zip(&bodies).enumerate() {

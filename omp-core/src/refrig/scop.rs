@@ -155,11 +155,7 @@ pub fn evaluate_reverse_cycle_defrost(s: &ReverseCycleDefrostSpec) -> ReverseCyc
         + s.coil_heat_cap_j_per_k.max(0.0) * s.coil_dt_k.max(0.0);
 
     let q_def_w = (s.cop_defrost.max(1.0) * s.p_comp_defrost_w).max(1.0);
-    let t_defrost_s = if e_melt_j > 0.0 {
-        e_melt_j / (s.eta_defrost.clamp(0.05, 1.0) * q_def_w)
-    } else {
-        0.0
-    };
+    let t_defrost_s = if e_melt_j > 0.0 { e_melt_j / (s.eta_defrost.clamp(0.05, 1.0) * q_def_w) } else { 0.0 };
     let q_indoor_ext_w = (q_def_w - s.p_comp_defrost_w).max(0.0);
     let e_indoor_extracted_j = q_indoor_ext_w * t_defrost_s;
 
@@ -199,10 +195,7 @@ pub enum ClimateZone {
     /// Open parametric Colder-climate bin distribution ($T_{\text{design,h}} = -22\ ^\circ\text{C}$, 6446 h).
     Colder,
     /// User-supplied custom climate bins `(t_out_c, hours)` and design outdoor temperature [°C].
-    Custom {
-        t_design_h_c: f64,
-        bins: Vec<(f64, f64)>,
-    },
+    Custom { t_design_h_c: f64, bins: Vec<(f64, f64)> },
 }
 
 impl ClimateZone {
@@ -275,10 +268,7 @@ pub struct StandbyModes {
 impl StandbyModes {
     /// Total seasonal auxiliary electrical energy [kWh].
     pub fn energy_kwh(&self) -> f64 {
-        (self.p_off_w * self.h_off
-            + self.p_sb_w * self.h_sb
-            + self.p_to_w * self.h_to
-            + self.p_ck_w * self.h_ck)
+        (self.p_off_w * self.h_off + self.p_sb_w * self.h_sb + self.p_to_w * self.h_to + self.p_ck_w * self.h_ck)
             / 1000.0
     }
 }
@@ -297,11 +287,7 @@ pub struct BinDefrostPenalty {
 impl BinDefrostPenalty {
     /// Derives a seasonal bin defrost envelope from a [`ReverseCycleDefrostResult`].
     pub fn from_cycle(res: &ReverseCycleDefrostResult) -> Self {
-        Self {
-            t_frost_min_c: -7.0,
-            t_frost_max_c: 6.0,
-            min_cop_factor: res.cop_factor.clamp(0.5, 1.0),
-        }
+        Self { t_frost_min_c: -7.0, t_frost_max_c: 6.0, min_cop_factor: res.cop_factor.clamp(0.5, 1.0) }
     }
 
     /// Smooth triangular/raised-cosine defrost COP factor $f_{\text{def}}(T_j) \in [\text{min}, 1]$
@@ -423,12 +409,12 @@ pub fn compute_scop(spec: &ScopSpec, rating_points: &[HeatPumpRatingPoint]) -> R
     let t_design = spec.climate.t_design_h_c();
     let t_bal = spec.t_balance_c;
     if t_design >= t_bal {
-        return Err(format!("design outdoor temperature ({t_design} °C) must be below balance temperature ({t_bal} °C)"));
+        return Err(format!(
+            "design outdoor temperature ({t_design} °C) must be below balance temperature ({t_bal} °C)"
+        ));
     }
 
-    let load_at = |tj: f64| -> f64 {
-        (spec.p_design_h_kw * (tj - t_bal) / (t_design - t_bal)).max(0.0)
-    };
+    let load_at = |tj: f64| -> f64 { (spec.p_design_h_kw * (tj - t_bal) / (t_design - t_bal)).max(0.0) };
 
     // Locate bivalent temperature T_biv in [t_design, t_bal] where cap(T) == load(T)
     let t_bivalent_c = {
@@ -494,11 +480,7 @@ pub fn compute_scop(spec: &ScopSpec, rating_points: &[HeatPumpRatingPoint]) -> R
 
     let q_elec_aux_kwh = spec.standby.energy_kwh();
     let scop_on = if q_elec_on_kwh > 0.0 { q_heat_kwh / q_elec_on_kwh } else { 0.0 };
-    let scop = if q_elec_on_kwh + q_elec_aux_kwh > 0.0 {
-        q_heat_kwh / (q_elec_on_kwh + q_elec_aux_kwh)
-    } else {
-        0.0
-    };
+    let scop = if q_elec_on_kwh + q_elec_aux_kwh > 0.0 { q_heat_kwh / (q_elec_on_kwh + q_elec_aux_kwh) } else { 0.0 };
     let backup_heat_share = if q_heat_kwh > 0.0 { backup_heat_kwh / q_heat_kwh } else { 0.0 };
 
     Ok(ScopSummary {

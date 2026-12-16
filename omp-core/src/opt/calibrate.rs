@@ -49,10 +49,10 @@
 //! noise in normalized units; they describe the local (linearized) uncertainty and are marked `at_bound` when the
 //! optimum sits on a parameter bound.
 
-use crate::daq::{resample_linear, DaqFile};
+use crate::daq::{DaqFile, resample_linear};
 use crate::materials::{TableAsset, TableAxis, TableExtrap, TableInterp};
 use crate::model::{CaseParam, Project};
-use crate::opt::lbfgsb::{minimize_box, LbfgsbConfig};
+use crate::opt::lbfgsb::{LbfgsbConfig, minimize_box};
 use crate::opt::local::nelder_mead_box;
 use crate::opt::schema::{DesignVar, GradMode, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind};
 use crate::run::{EvalMode, EvalRequest};
@@ -283,19 +283,39 @@ impl CalResult {
                 cp.values = vec![fit.value; n];
             } else {
                 let n = project.cases.cases.len().max(1);
-                project.cases.params.push(CaseParam { name: fit.name.clone(), unit: fit.unit.clone(), description: "calibrated".into(), values: vec![fit.value; n] });
+                project.cases.params.push(CaseParam {
+                    name: fit.name.clone(),
+                    unit: fit.unit.clone(),
+                    description: "calibrated".into(),
+                    values: vec![fit.value; n],
+                });
             }
         }
     }
 
     /// Plain-text summary (parameters with confidence intervals, channel fit quality).
     pub fn summary(&self) -> String {
-        let mut s = format!("calibration ({}) — {} model evaluations, NRMSE {:.4e}, {} samples, {} dof\n", self.method_used, self.evals, self.nrmse_total, self.n_samples, self.dof);
+        let mut s = format!(
+            "calibration ({}) — {} model evaluations, NRMSE {:.4e}, {} samples, {} dof\n",
+            self.method_used, self.evals, self.nrmse_total, self.n_samples, self.dof
+        );
         for p in self.params.iter().chain(self.time_offset.iter()) {
-            s.push_str(&format!("  {} = {:.6e} {} (95 % CI {:.4e} .. {:.4e}, initial {:.4e}){}\n", p.name, p.value, p.unit, p.ci_lo, p.ci_hi, p.initial, if p.at_bound { "  [at bound]" } else { "" }));
+            s.push_str(&format!(
+                "  {} = {:.6e} {} (95 % CI {:.4e} .. {:.4e}, initial {:.4e}){}\n",
+                p.name,
+                p.value,
+                p.unit,
+                p.ci_lo,
+                p.ci_hi,
+                p.initial,
+                if p.at_bound { "  [at bound]" } else { "" }
+            ));
         }
         for c in &self.channels {
-            s.push_str(&format!("  {} <- {}: RMSE {:.4e}, NRMSE {:.4e}, R2 {:.5}, max |err| {:.4e}\n", c.model, c.measured, c.rmse, c.nrmse, c.r2, c.max_abs_err));
+            s.push_str(&format!(
+                "  {} <- {}: RMSE {:.4e}, NRMSE {:.4e}, R2 {:.5}, max |err| {:.4e}\n",
+                c.model, c.measured, c.rmse, c.nrmse, c.r2, c.max_abs_err
+            ));
         }
         for l in &self.log {
             s.push_str(&format!("  note: {l}\n"));
@@ -334,7 +354,10 @@ fn validate_setup(setup: &CalSetup) -> Result<(), String> {
     }
     for p in &setup.params {
         if !(p.lo.is_finite() && p.hi.is_finite() && p.lo < p.hi) {
-            return Err(format!("parameter '{}': bounds must be finite with lo < hi (got {} .. {})", p.name, p.lo, p.hi));
+            return Err(format!(
+                "parameter '{}': bounds must be finite with lo < hi (got {} .. {})",
+                p.name, p.lo, p.hi
+            ));
         }
         if p.log_scale && p.lo <= 0.0 {
             return Err(format!("parameter '{}': a log scale needs lo > 0", p.name));
@@ -366,7 +389,9 @@ pub fn build_problem(setup: &CalSetup, data: &DaqFile) -> Result<Problem, String
     let mut names = Vec::new();
     let mut n_res = 0usize;
     for ch in &setup.channels {
-        let meas = data.find(&ch.measured).ok_or_else(|| format!("measured channel '{}' not found; available: {}", ch.measured, data.channel_names().join(", ")))?;
+        let meas = data.find(&ch.measured).ok_or_else(|| {
+            format!("measured channel '{}' not found; available: {}", ch.measured, data.channel_names().join(", "))
+        })?;
         let times = meas.times();
         let lo = setup.t_start.unwrap_or(f64::NEG_INFINITY);
         let hi = setup.t_end.unwrap_or(f64::INFINITY);
@@ -380,7 +405,10 @@ pub fn build_problem(setup: &CalSetup, data: &DaqFile) -> Result<Problem, String
             }
         }
         if t.len() < 3 {
-            return Err(format!("measured channel '{}' has fewer than 3 finite samples in the fit window", ch.measured));
+            return Err(format!(
+                "measured channel '{}' has fewer than 3 finite samples in the fit window",
+                ch.measured
+            ));
         }
         let max_s = setup.max_samples.max(8);
         if t.len() > max_s {
@@ -397,7 +425,14 @@ pub fn build_problem(setup: &CalSetup, data: &DaqFile) -> Result<Problem, String
         let scale = scale.abs();
         let n = t.len();
         n_res += n;
-        series.push(Series { t, y, factor: (ch.weight / (wsum * n as f64)).sqrt() / scale, scale, gain: ch.gain, offset: ch.offset });
+        series.push(Series {
+            t,
+            y,
+            factor: (ch.weight / (wsum * n as f64)).sqrt() / scale,
+            scale,
+            gain: ch.gain,
+            offset: ch.offset,
+        });
         names.push((ch.measured.clone(), ch.model.clone()));
     }
     Ok(Problem { series, params: setup.params.clone(), names, shift: setup.max_time_shift, n_res })
@@ -423,7 +458,8 @@ impl Problem {
     fn unit_of(&self, k: usize, v: f64) -> f64 {
         if k < self.params.len() {
             let p = &self.params[k];
-            let u = if p.log_scale { (v / p.lo).max(1e-300).ln() / (p.hi / p.lo).ln() } else { (v - p.lo) / (p.hi - p.lo) };
+            let u =
+                if p.log_scale { (v / p.lo).max(1e-300).ln() / (p.hi / p.lo).ln() } else { (v - p.lo) / (p.hi - p.lo) };
             u.clamp(0.0, 1.0)
         } else {
             let m = self.shift.unwrap_or(1.0);
@@ -465,11 +501,15 @@ impl Problem {
 /// Inverse of a small dense matrix by Gauss–Jordan elimination with partial pivoting.
 fn invert(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     let n = a.len();
-    let mut m: Vec<Vec<f64>> = a.iter().enumerate().map(|(i, row)| {
-        let mut r = row.clone();
-        r.extend((0..n).map(|j| if i == j { 1.0 } else { 0.0 }));
-        r
-    }).collect();
+    let mut m: Vec<Vec<f64>> = a
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut r = row.clone();
+            r.extend((0..n).map(|j| if i == j { 1.0 } else { 0.0 }));
+            r
+        })
+        .collect();
     for c in 0..n {
         let mut piv = c;
         for r in c + 1..n {
@@ -508,7 +548,8 @@ fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
 /// Two-sided 97.5 % quantile of Student's t distribution (Cornish–Fisher expansion about the normal quantile).
 pub fn student_t_975(dof: f64) -> f64 {
     const SMALL: [f64; 30] = [
-        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131,
+        2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
     ];
     let z = 1.959_963_984_540_054_f64;
     if !(dof > 0.0) {
@@ -670,7 +711,8 @@ impl<'a> Fitter<'a> {
         let f = Self::cost_of(&r);
         match self.jacobian(u, &r, &trace, false) {
             Some(cols) => {
-                let g: Vec<f64> = cols.iter().map(|c| 2.0 * c.iter().zip(r.iter()).map(|(a, b)| a * b).sum::<f64>()).collect();
+                let g: Vec<f64> =
+                    cols.iter().map(|c| 2.0 * c.iter().zip(r.iter()).map(|(a, b)| a * b).sum::<f64>()).collect();
                 (f, g)
             }
             None => (BIG, vec![0.0; n]),
@@ -740,7 +782,12 @@ fn nan_safe(v: f64) -> f64 {
 
 // --------------------------------------------------------------------------------------------- driver
 
-fn run_optimizer(fit: &mut Fitter, setup: &CalSetup, u0: &[f64], log: &mut Vec<String>) -> Result<(Vec<f64>, String), String> {
+fn run_optimizer(
+    fit: &mut Fitter,
+    setup: &CalSetup,
+    u0: &[f64],
+    log: &mut Vec<String>,
+) -> Result<(Vec<f64>, String), String> {
     let n = u0.len();
     let lo = vec![0.0; n];
     let hi = vec![1.0; n];
@@ -763,13 +810,31 @@ fn run_optimizer(fit: &mut Fitter, setup: &CalSetup, u0: &[f64], log: &mut Vec<S
                 return Ok((polish(fit, u0, budget), "L-BFGS-B (finite-difference Gauss-Newton gradient)".into()));
             }
             let vars: Vec<DesignVar> = (0..n)
-                .map(|k| DesignVar { param: format!("u{k}"), kind: VarKind::Continuous { lo: 0.0, hi: 1.0, log_scale: false }, unit: String::new(), initial: Some(u0[k]) })
+                .map(|k| DesignVar {
+                    param: format!("u{k}"),
+                    kind: VarKind::Continuous { lo: 0.0, hi: 1.0, log_scale: false },
+                    unit: String::new(),
+                    initial: Some(u0[k]),
+                })
                 .collect();
             let bo = OptSetup {
                 vars,
-                objectives: vec![Objective { name: "misfit".into(), expr: String::new(), goal: OptGoal::Minimize, weight: 1.0, unit: String::new() }],
+                objectives: vec![Objective {
+                    name: "misfit".into(),
+                    expr: String::new(),
+                    goal: OptGoal::Minimize,
+                    weight: 1.0,
+                    unit: String::new(),
+                }],
                 constraints: Vec::new(),
-                settings: OptSettings { method: OptMethod::BayesianOpt, max_evals: budget.min(120), doe_samples: (2 * (n + 1)).max(8), seed: setup.seed, deterministic: true, ..OptSettings::default() },
+                settings: OptSettings {
+                    method: OptMethod::BayesianOpt,
+                    max_evals: budget.min(120),
+                    doe_samples: (2 * (n + 1)).max(8),
+                    seed: setup.seed,
+                    deterministic: true,
+                    ..OptSettings::default()
+                },
             };
             let res = crate::opt::optimize_fn(&bo, |x: &[f64]| {
                 let c = fit.cost(x);
@@ -778,7 +843,11 @@ fn run_optimizer(fit: &mut Fitter, setup: &CalSetup, u0: &[f64], log: &mut Vec<S
             let best = res
                 .best_index
                 .and_then(|i| res.candidates.get(i))
-                .or_else(|| res.candidates.iter().filter(|c| c.objectives.first().is_some_and(|v| v.is_finite())).min_by(|a, b| a.objectives[0].partial_cmp(&b.objectives[0]).unwrap_or(std::cmp::Ordering::Equal)))
+                .or_else(|| {
+                    res.candidates.iter().filter(|c| c.objectives.first().is_some_and(|v| v.is_finite())).min_by(
+                        |a, b| a.objectives[0].partial_cmp(&b.objectives[0]).unwrap_or(std::cmp::Ordering::Equal),
+                    )
+                })
                 .ok_or_else(|| "Bayesian optimization returned no candidate".to_string())?;
             let x: Vec<f64> = best.params.iter().map(|v| v.clamp(0.0, 1.0)).collect();
             // local refinement of the global result
@@ -793,8 +862,18 @@ fn run_optimizer(fit: &mut Fitter, setup: &CalSetup, u0: &[f64], log: &mut Vec<S
     }
 }
 
-fn finish(prob: &Problem, setup: &CalSetup, fit: &mut Fitter, u: &[f64], u0: &[f64], method_used: String, mut log: Vec<String>) -> Result<CalResult, String> {
-    let (r, trace) = fit.eval(u).ok_or_else(|| fit.err.clone().unwrap_or_else(|| "model evaluation failed at the optimum".into()))?;
+fn finish(
+    prob: &Problem,
+    setup: &CalSetup,
+    fit: &mut Fitter,
+    u: &[f64],
+    u0: &[f64],
+    method_used: String,
+    mut log: Vec<String>,
+) -> Result<CalResult, String> {
+    let (r, trace) = fit
+        .eval(u)
+        .ok_or_else(|| fit.err.clone().unwrap_or_else(|| "model evaluation failed at the optimum".into()))?;
     let cost = Fitter::cost_of(&r);
     let n_p = prob.n_params();
     let n_s = r.len();
@@ -806,7 +885,11 @@ fn finish(prob: &Problem, setup: &CalSetup, fit: &mut Fitter, u: &[f64], u0: &[f
     let mut ch_fits = Vec::new();
     for (k, s) in prob.series.iter().enumerate() {
         let tq: Vec<f64> = s.t.iter().map(|t| t - shift).collect();
-        let ym = trace.channels.get(k).map(|y| resample_linear(&trace.time, y, &tq)).unwrap_or_else(|| vec![f64::NAN; s.t.len()]);
+        let ym = trace
+            .channels
+            .get(k)
+            .map(|y| resample_linear(&trace.time, y, &tq))
+            .unwrap_or_else(|| vec![f64::NAN; s.t.len()]);
         let n = s.t.len() as f64;
         let err: Vec<f64> = ym.iter().zip(s.y.iter()).map(|(m, y)| s.gain * m + s.offset - y).collect();
         let sse: f64 = err.iter().map(|e| e * e).sum();
@@ -862,7 +945,10 @@ fn finish(prob: &Problem, setup: &CalSetup, fit: &mut Fitter, u: &[f64], u0: &[f
                         }
                     }
                 }
-                None => log.push("JtJ is singular: the parameters are not identifiable from these data (no confidence intervals)".into()),
+                None => log.push(
+                    "JtJ is singular: the parameters are not identifiable from these data (no confidence intervals)"
+                        .into(),
+                ),
             }
         }
     } else if dof <= 0 {
@@ -871,7 +957,11 @@ fn finish(prob: &Problem, setup: &CalSetup, fit: &mut Fitter, u: &[f64], u0: &[f
     let tq = student_t_975(dof.max(1) as f64);
     let mut fits: Vec<CalParamFit> = Vec::new();
     for k in 0..n_p {
-        let (name, unit) = if k < np { (prob.params[k].name.clone(), prob.params[k].unit.clone()) } else { ("time_offset".to_string(), "s".to_string()) };
+        let (name, unit) = if k < np {
+            (prob.params[k].name.clone(), prob.params[k].unit.clone())
+        } else {
+            ("time_offset".to_string(), "s".to_string())
+        };
         let v = phys[k];
         let half = tq * se[k];
         fits.push(CalParamFit {
@@ -890,18 +980,41 @@ fn finish(prob: &Problem, setup: &CalSetup, fit: &mut Fitter, u: &[f64], u0: &[f
         log.push("a parameter sits on its bound: widen the range or check the model / data".into());
     }
     let _ = setup;
-    Ok(CalResult { params: fits, time_offset, channels: ch_fits, cost, nrmse_total: cost.sqrt(), n_samples: n_s, dof, covariance: cov_phys, correlation: corr, evals: fit.evals, method_used, log })
+    Ok(CalResult {
+        params: fits,
+        time_offset,
+        channels: ch_fits,
+        cost,
+        nrmse_total: cost.sqrt(),
+        n_samples: n_s,
+        dof,
+        covariance: cov_phys,
+        correlation: corr,
+        evals: fit.evals,
+        method_used,
+        log,
+    })
 }
 
 /// Calibrates `model` (a closure returning the simulated channels for a parameter vector in the order of
 /// [`CalSetup::params`]) against `data`.
-pub fn calibrate(setup: &CalSetup, data: &DaqFile, model: &mut dyn FnMut(&[f64]) -> Result<ModelTrace, String>, cancel: Option<&AtomicBool>) -> Result<CalResult, String> {
+pub fn calibrate(
+    setup: &CalSetup,
+    data: &DaqFile,
+    model: &mut dyn FnMut(&[f64]) -> Result<ModelTrace, String>,
+    cancel: Option<&AtomicBool>,
+) -> Result<CalResult, String> {
     let prob = build_problem(setup, data)?;
     calibrate_problem(&prob, setup, model, cancel)
 }
 
 /// As [`calibrate`] for a prepared [`Problem`].
-pub fn calibrate_problem(prob: &Problem, setup: &CalSetup, model: &mut dyn FnMut(&[f64]) -> Result<ModelTrace, String>, cancel: Option<&AtomicBool>) -> Result<CalResult, String> {
+pub fn calibrate_problem(
+    prob: &Problem,
+    setup: &CalSetup,
+    model: &mut dyn FnMut(&[f64]) -> Result<ModelTrace, String>,
+    cancel: Option<&AtomicBool>,
+) -> Result<CalResult, String> {
     let np = prob.params.len();
     let mut log: Vec<String> = Vec::new();
     let mut u0: Vec<f64> = (0..np)
@@ -937,7 +1050,12 @@ pub fn calibrate_problem(prob: &Problem, setup: &CalSetup, model: &mut dyn FnMut
     }
     // never return a point worse than the start
     let c_best = fit.cost(&u_best);
-    let (u_final, method_used) = if c_best <= cost0 { (u_best, method_used) } else { log.push("the search did not improve on the initial parameters".into()); (u0.clone(), method_used) };
+    let (u_final, method_used) = if c_best <= cost0 {
+        (u_best, method_used)
+    } else {
+        log.push("the search did not improve on the initial parameters".into());
+        (u0.clone(), method_used)
+    };
     finish(prob, setup, &mut fit, &u_final, &u0, method_used, log)
 }
 
@@ -945,7 +1063,8 @@ pub fn calibrate_problem(prob: &Problem, setup: &CalSetup, model: &mut dyn FnMut
 
 /// Runs `project` with the case parameters overridden and returns the mapped model channels.
 fn project_model(project: &Project, setup: &CalSetup, cancel: &AtomicBool, p: &[f64]) -> Result<ModelTrace, String> {
-    let overrides: Vec<(String, f64)> = setup.params.iter().zip(p.iter()).map(|(cp, v)| (cp.name.clone(), *v)).collect();
+    let overrides: Vec<(String, f64)> =
+        setup.params.iter().zip(p.iter()).map(|(cp, v)| (cp.name.clone(), *v)).collect();
     let res = crate::run::run_eval_single(project, &EvalRequest { id: 0, overrides, mode: EvalMode::KpiOnly }, cancel);
     if let Some(e) = &res.error {
         return Err(e.clone());
@@ -964,15 +1083,29 @@ pub fn check_project(project: &Project, setup: &CalSetup, cancel: &AtomicBool) -
     for p in &setup.params {
         if !project.cases.params.iter().any(|c| c.name == p.name) {
             let names: Vec<String> = project.cases.params.iter().map(|c| c.name.clone()).collect();
-            return Err(format!("'{}' is not a case parameter of the model (case parameters: {}); bind the attribute to [{}] first", p.name, names.join(", "), p.name));
+            return Err(format!(
+                "'{}' is not a case parameter of the model (case parameters: {}); bind the attribute to [{}] first",
+                p.name,
+                names.join(", "),
+                p.name
+            ));
         }
     }
-    let start: Vec<f64> = setup.params.iter().map(|p| p.initial.unwrap_or(if p.log_scale { (p.lo * p.hi).sqrt() } else { 0.5 * (p.lo + p.hi) })).collect();
+    let start: Vec<f64> = setup
+        .params
+        .iter()
+        .map(|p| p.initial.unwrap_or(if p.log_scale { (p.lo * p.hi).sqrt() } else { 0.5 * (p.lo + p.hi) }))
+        .collect();
     project_model(project, setup, cancel, &start).map(|_| ())
 }
 
 /// Calibrates the case parameters of `project` against `data`.
-pub fn calibrate_project(project: &Project, data: &DaqFile, setup: &CalSetup, cancel: &AtomicBool) -> Result<CalResult, String> {
+pub fn calibrate_project(
+    project: &Project,
+    data: &DaqFile,
+    setup: &CalSetup,
+    cancel: &AtomicBool,
+) -> Result<CalResult, String> {
     let prob = build_problem(setup, data)?;
     check_project(project, setup, cancel)?;
     let mut pre_log: Vec<String> = Vec::new();
@@ -998,7 +1131,11 @@ pub fn calibrate_project(project: &Project, data: &DaqFile, setup: &CalSetup, ca
     let mut model = |p: &[f64]| project_model(project, setup, cancel, p);
     let mut res = calibrate_problem(&prob, &s2, &mut model, Some(cancel))?;
     if setup.method == CalMethod::Adjoint {
-        res.method_used = if warm.is_some() { "adjoint L-BFGS-B (engine) + finite-difference refinement".into() } else { res.method_used };
+        res.method_used = if warm.is_some() {
+            "adjoint L-BFGS-B (engine) + finite-difference refinement".into()
+        } else {
+            res.method_used
+        };
         for l in pre_log.into_iter().rev() {
             res.log.insert(0, l);
         }
@@ -1013,7 +1150,12 @@ pub fn calibrate_project(project: &Project, data: &DaqFile, setup: &CalSetup, ca
 }
 
 /// Misfit as a measurement expression of at most `m` sampled terms per channel, minimized by the optimization engine.
-fn adjoint_fit(project: &Project, prob: &Problem, setup: &CalSetup, cancel: &AtomicBool) -> Result<(Vec<f64>, String), String> {
+fn adjoint_fit(
+    project: &Project,
+    prob: &Problem,
+    setup: &CalSetup,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f64>, String), String> {
     if setup.max_time_shift.is_some() {
         return Err("a fitted time offset is not part of the adjoint objective".into());
     }
@@ -1026,20 +1168,40 @@ fn adjoint_fit(project: &Project, prob: &Problem, setup: &CalSetup, cancel: &Ato
         let ch = &setup.channels[k];
         let w = ch.weight / setup.channels.iter().map(|c| c.weight).sum::<f64>() / take as f64;
         for &i in &idx {
-            terms.push(format!("{w:e} * (({:e} * at_time(\"{}\", {:e}) + {:e} - {:e}) / {:e})^2", s.gain, ch.model, s.t[i], s.offset, s.y[i], s.scale));
+            terms.push(format!(
+                "{w:e} * (({:e} * at_time(\"{}\", {:e}) + {:e} - {:e}) / {:e})^2",
+                s.gain, ch.model, s.t[i], s.offset, s.y[i], s.scale
+            ));
         }
     }
     let expr = terms.join(" + ");
     let vars: Vec<DesignVar> = setup
         .params
         .iter()
-        .map(|p| DesignVar { param: p.name.clone(), kind: VarKind::Continuous { lo: p.lo, hi: p.hi, log_scale: p.log_scale }, unit: String::new(), initial: p.initial })
+        .map(|p| DesignVar {
+            param: p.name.clone(),
+            kind: VarKind::Continuous { lo: p.lo, hi: p.hi, log_scale: p.log_scale },
+            unit: String::new(),
+            initial: p.initial,
+        })
         .collect();
     let os = OptSetup {
         vars,
-        objectives: vec![Objective { name: "calibration misfit".into(), expr, goal: OptGoal::Minimize, weight: 1.0, unit: String::new() }],
+        objectives: vec![Objective {
+            name: "calibration misfit".into(),
+            expr,
+            goal: OptGoal::Minimize,
+            weight: 1.0,
+            unit: String::new(),
+        }],
         constraints: Vec::new(),
-        settings: OptSettings { method: OptMethod::LbfgsB, use_gradients: GradMode::Auto, max_evals: setup.max_evals.max(20), seed: setup.seed, ..OptSettings::default() },
+        settings: OptSettings {
+            method: OptMethod::LbfgsB,
+            use_gradients: GradMode::Auto,
+            max_evals: setup.max_evals.max(20),
+            seed: setup.seed,
+            ..OptSettings::default()
+        },
     };
     let res = crate::opt::engine::run_optimization_with_setup(project, &os, cancel, None)?;
     let idx = res.best_index.ok_or_else(|| "the optimization engine found no feasible candidate".to_string())?;
@@ -1091,7 +1253,10 @@ pub fn export_luts(setup: &CalSetup, result: &CalResult) -> Result<Vec<TableAsse
             }
         }
         if vals.iter().all(|v| v.is_none()) {
-            return Err(format!("no fitted parameter belongs to table '{}' (expected names like {}[0])", lut.name, lut.name));
+            return Err(format!(
+                "no fitted parameter belongs to table '{}' (expected names like {}[0])",
+                lut.name, lut.name
+            ));
         }
         // fill gaps by the nearest fitted flat index
         let known: Vec<usize> = (0..total).filter(|&i| vals[i].is_some()).collect();
@@ -1133,7 +1298,15 @@ pub fn install_tables(project: &mut Project, tables: Vec<TableAsset>) {
 /// Bins measured samples `(x, y)` into `n_bins` uniform bins and returns the bin-mean 1-D lookup table (empty bins are
 /// interpolated from their neighbours). Use it to turn a measured map (efficiency vs speed, resistance vs temperature)
 /// into an E1 table without fitting.
-pub fn measured_lut_1d(name: &str, axis_name: &str, axis_unit: &str, x: &[f64], y: &[f64], n_bins: usize, value_unit: &str) -> Result<TableAsset, String> {
+pub fn measured_lut_1d(
+    name: &str,
+    axis_name: &str,
+    axis_unit: &str,
+    x: &[f64],
+    y: &[f64],
+    n_bins: usize,
+    value_unit: &str,
+) -> Result<TableAsset, String> {
     let n = x.len().min(y.len());
     if n < 2 || n_bins < 2 {
         return Err("need at least 2 samples and 2 bins".into());
@@ -1206,7 +1379,12 @@ fn alnum_key(s: &str) -> String {
 /// case, blanks, dots and underscores ignored; a unique channel name without the component also matches) and fits every
 /// case parameter of `project` within a factor `span` (>1) around its current value on a log scale. `result` is any
 /// result of the project (it provides the channel list). Returns the setup and the log of the choices.
-pub fn guide_setup(project: &Project, data: &DaqFile, result: &crate::run::CaseResult, span: f64) -> Result<(CalSetup, Vec<String>), String> {
+pub fn guide_setup(
+    project: &Project,
+    data: &DaqFile,
+    result: &crate::run::CaseResult,
+    span: f64,
+) -> Result<(CalSetup, Vec<String>), String> {
     if !(span > 1.0) {
         return Err("span must be > 1".into());
     }
@@ -1233,7 +1411,12 @@ pub fn guide_setup(project: &Project, data: &DaqFile, result: &crate::run::CaseR
         } else if hit.is_empty() {
             log.push(format!("measured '{}/{}': no model channel of that name, left out", g.name, c.name));
         } else {
-            log.push(format!("measured '{}/{}': {} model channels match, left out (name it 'Component.channel')", g.name, c.name, hit.len()));
+            log.push(format!(
+                "measured '{}/{}': {} model channels match, left out (name it 'Component.channel')",
+                g.name,
+                c.name,
+                hit.len()
+            ));
         }
     }
     if setup.channels.is_empty() {

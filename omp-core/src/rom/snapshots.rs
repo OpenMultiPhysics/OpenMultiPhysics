@@ -88,7 +88,14 @@ impl SnapshotSet {
     }
 
     /// Appends one snapshot.
-    pub fn push(&mut self, x: Vec<f64>, t: f64, params: Vec<f64>, trajectory: usize, input: Vec<f64>) -> Result<(), String> {
+    pub fn push(
+        &mut self,
+        x: Vec<f64>,
+        t: f64,
+        params: Vec<f64>,
+        trajectory: usize,
+        input: Vec<f64>,
+    ) -> Result<(), String> {
         if x.len() != self.n_dof {
             return Err(format!("snapshot has {} values, the set {}", x.len(), self.n_dof));
         }
@@ -169,7 +176,14 @@ pub struct CollectOptions {
 
 impl Default for CollectOptions {
     fn default() -> Self {
-        CollectOptions { every: 1, t_min: f64::NEG_INFINITY, t_max: f64::INFINITY, last_only: false, time_as_param: false, inputs: vec![] }
+        CollectOptions {
+            every: 1,
+            t_min: f64::NEG_INFINITY,
+            t_max: f64::INFINITY,
+            last_only: false,
+            time_as_param: false,
+            inputs: vec![],
+        }
     }
 }
 
@@ -235,7 +249,9 @@ fn frame_values(res: &CaseResult, src: &FieldSource, k: usize) -> Option<(Vec<f6
 
 fn frame_count(res: &CaseResult, src: &FieldSource) -> usize {
     match src {
-        FieldSource::PdeField { comp } => res.pde_fields.iter().find(|f| comp.is_empty() || f.comp == *comp).map(|f| f.frames.len()).unwrap_or(0),
+        FieldSource::PdeField { comp } => {
+            res.pde_fields.iter().find(|f| comp.is_empty() || f.comp == *comp).map(|f| f.frames.len()).unwrap_or(0)
+        }
         FieldSource::Channels { .. } => res.time.len(),
         _ => res.frames.len(),
     }
@@ -249,7 +265,10 @@ pub fn field_meta(res: &CaseResult, src: &FieldSource) -> FieldMeta {
                 name: format!("{} {}", f.comp, f.field).trim().to_string(),
                 unit: f.unit.clone(),
                 location: FieldLocation::Nodes,
-                mesh: Some(FieldMesh { nodes: f.nodes.iter().map(|p| [p[0] as f64, p[1] as f64, 0.0]).collect(), tris: f.tris.clone() }),
+                mesh: Some(FieldMesh {
+                    nodes: f.nodes.iter().map(|p| [p[0] as f64, p[1] as f64, 0.0]).collect(),
+                    tris: f.tris.clone(),
+                }),
                 labels: vec![],
             },
             None => FieldMeta::default(),
@@ -258,12 +277,39 @@ pub fn field_meta(res: &CaseResult, src: &FieldSource) -> FieldMeta {
             let (name, unit) = split_name_unit(&res.field_name);
             FieldMeta { name, unit, location: FieldLocation::Nodes, mesh: None, labels: vec![] }
         }
-        FieldSource::PartTemperature { part } => FieldMeta { name: format!("T (part {part})"), unit: "K".into(), location: FieldLocation::Nodes, mesh: None, labels: vec![] },
-        FieldSource::Stress { part } => FieldMeta { name: format!("von Mises stress (part {part})"), unit: "Pa".into(), location: FieldLocation::Elements, mesh: None, labels: vec![] },
+        FieldSource::PartTemperature { part } => FieldMeta {
+            name: format!("T (part {part})"),
+            unit: "K".into(),
+            location: FieldLocation::Nodes,
+            mesh: None,
+            labels: vec![],
+        },
+        FieldSource::Stress { part } => FieldMeta {
+            name: format!("von Mises stress (part {part})"),
+            unit: "Pa".into(),
+            location: FieldLocation::Elements,
+            mesh: None,
+            labels: vec![],
+        },
         FieldSource::Channels { names } => {
-            let units: Vec<String> = names.iter().map(|n| channel_index(res, n).and_then(|i| res.channels.get(i)).map(|c| c.unit.clone()).unwrap_or_default()).collect();
-            let unit = if units.iter().all(|u| *u == units[0]) { units.first().cloned().unwrap_or_default() } else { String::new() };
-            FieldMeta { name: "channels".into(), unit, location: FieldLocation::Values, mesh: None, labels: names.clone() }
+            let units: Vec<String> = names
+                .iter()
+                .map(|n| {
+                    channel_index(res, n).and_then(|i| res.channels.get(i)).map(|c| c.unit.clone()).unwrap_or_default()
+                })
+                .collect();
+            let unit = if units.iter().all(|u| *u == units[0]) {
+                units.first().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            FieldMeta {
+                name: "channels".into(),
+                unit,
+                location: FieldLocation::Values,
+                mesh: None,
+                labels: names.clone(),
+            }
         }
     }
 }
@@ -283,8 +329,16 @@ fn split_name_unit(s: &str) -> (String, String) {
 
 /// Collects the snapshot matrix of field `src` from the results of `project` (one [`CaseResult`] per
 /// case; results with an error are skipped).
-pub fn collect(project: &Project, results: &[CaseResult], src: &FieldSource, opts: &CollectOptions) -> Result<SnapshotSet, String> {
-    let first = results.iter().find(|r| r.error.is_none() && frame_count(r, src) > 0).ok_or("no result holds the requested field")?;
+pub fn collect(
+    project: &Project,
+    results: &[CaseResult],
+    src: &FieldSource,
+    opts: &CollectOptions,
+) -> Result<SnapshotSet, String> {
+    let first = results
+        .iter()
+        .find(|r| r.error.is_none() && frame_count(r, src) > 0)
+        .ok_or("no result holds the requested field")?;
     let meta = field_meta(first, src);
     let mut set: Option<SnapshotSet> = None;
     let every = opts.every.max(1);
@@ -317,7 +371,12 @@ pub fn collect(project: &Project, results: &[CaseResult], src: &FieldSource, opt
                 s
             });
             if x.len() != s.n_dof {
-                return Err(format!("{}: field has {} values at t = {t} s, earlier snapshots {} (the mesh changed between cases?)", res.case_name, x.len(), s.n_dof));
+                return Err(format!(
+                    "{}: field has {} values at t = {t} s, earlier snapshots {} (the mesh changed between cases?)",
+                    res.case_name,
+                    x.len(),
+                    s.n_dof
+                ));
             }
             let mut p = pv.clone();
             if opts.time_as_param {

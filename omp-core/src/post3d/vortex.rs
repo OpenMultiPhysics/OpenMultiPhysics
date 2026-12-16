@@ -129,7 +129,9 @@ pub fn velocity_gradient(dom: &dyn Domain3, ux: &[f64], uy: &[f64], uz: &[f64]) 
     let gx = dom.grad_scalar(ux);
     let gy = dom.grad_scalar(uy);
     let gz = dom.grad_scalar(uz);
-    (0..gx.len()).map(|p| [gx[p][0], gx[p][1], gx[p][2], gy[p][0], gy[p][1], gy[p][2], gz[p][0], gz[p][1], gz[p][2]]).collect()
+    (0..gx.len())
+        .map(|p| [gx[p][0], gx[p][1], gx[p][2], gy[p][0], gy[p][1], gy[p][2], gz[p][0], gz[p][1], gz[p][2]])
+        .collect()
 }
 
 /// Q, λ2 and vorticity magnitude at the points (or elements) of a domain.
@@ -165,10 +167,13 @@ impl VortexField {
         VortexField {
             q: g.iter().map(q_criterion).collect(),
             lambda2: g.iter().map(lambda2).collect(),
-            vorticity: g.iter().map(|g| {
-                let w = vorticity(g);
-                (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt()
-            }).collect(),
+            vorticity: g
+                .iter()
+                .map(|g| {
+                    let w = vorticity(g);
+                    (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt()
+                })
+                .collect(),
             weights,
             valid: match valid {
                 Some(v) if v.len() == g.len() => v.to_vec(),
@@ -188,7 +193,9 @@ impl VortexField {
         let gx = mesh.element_gradients(u[0]);
         let gy = mesh.element_gradients(u[1]);
         let gz = mesh.element_gradients(u[2]);
-        let g: Vec<[f64; 9]> = (0..gx.len()).map(|e| [gx[e][0], gx[e][1], gx[e][2], gy[e][0], gy[e][1], gy[e][2], gz[e][0], gz[e][1], gz[e][2]]).collect();
+        let g: Vec<[f64; 9]> = (0..gx.len())
+            .map(|e| [gx[e][0], gx[e][1], gx[e][2], gy[e][0], gy[e][1], gy[e][2], gz[e][0], gz[e][1], gz[e][2]])
+            .collect();
         VortexField::from_gradients(&g, mesh.volumes(), None)
     }
 
@@ -226,6 +233,8 @@ impl VortexField {
 
     /// Core indicator (1 inside a vortex core, else 0) for export.
     pub fn core_indicator(&self, q_threshold: f64) -> Vec<f64> {
-        (0..self.q.len()).map(|p| if self.valid[p] && self.q[p] > q_threshold && self.lambda2[p] < 0.0 { 1.0 } else { 0.0 }).collect()
+        (0..self.q.len())
+            .map(|p| if self.valid[p] && self.q[p] > q_threshold && self.lambda2[p] < 0.0 { 1.0 } else { 0.0 })
+            .collect()
     }
 }

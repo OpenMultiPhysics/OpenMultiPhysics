@@ -55,12 +55,15 @@ const HEX: [[f64; 3]; 8] = [
 fn hex_grads(h: f64) -> Vec<[[f64; 3]; 8]> {
     let g = 1.0 / 3.0f64.sqrt();
     let mut out = Vec::with_capacity(8);
-    for &(a, b, c) in &[(-g, -g, -g), (g, -g, -g), (g, g, -g), (-g, g, -g), (-g, -g, g), (g, -g, g), (g, g, g), (-g, g, g)] {
+    for &(a, b, c) in
+        &[(-g, -g, -g), (g, -g, -g), (g, g, -g), (-g, g, -g), (-g, -g, g), (g, -g, g), (g, g, g), (-g, g, g)]
+    {
         let mut d = [[0.0f64; 3]; 8];
         for (n, x) in HEX.iter().enumerate() {
             let (s0, s1, s2) = (1.0 + x[0] * a, 1.0 + x[1] * b, 1.0 + x[2] * c);
             // ∂N/∂ξ · (2/h)
-            d[n] = [0.125 * x[0] * s1 * s2 * 2.0 / h, 0.125 * x[1] * s0 * s2 * 2.0 / h, 0.125 * x[2] * s0 * s1 * 2.0 / h];
+            d[n] =
+                [0.125 * x[0] * s1 * s2 * 2.0 / h, 0.125 * x[1] * s0 * s2 * 2.0 / h, 0.125 * x[2] * s0 * s1 * 2.0 / h];
         }
         out.push(d);
     }
@@ -234,7 +237,11 @@ impl VoxelRve {
             let mut eb = [0.0f64; 6];
             eb[case] = 1.0;
             // tensor strain for the affine field
-            let et = [[eb[0], 0.5 * eb[5], 0.5 * eb[4]], [0.5 * eb[5], eb[1], 0.5 * eb[3]], [0.5 * eb[4], 0.5 * eb[3], eb[2]]];
+            let et = [
+                [eb[0], 0.5 * eb[5], 0.5 * eb[4]],
+                [0.5 * eb[5], eb[1], 0.5 * eb[3]],
+                [0.5 * eb[4], 0.5 * eb[3], eb[2]],
+            ];
             let mut rhs = vec![0.0f64; ndof];
             for (nodes, f, dofs) in &elems {
                 let mut ua = [0.0f64; 24];
@@ -307,7 +314,8 @@ impl VoxelRve {
                     let mut s = 0.0f64;
                     for c in 0..8 {
                         let x = nodes[c].1;
-                        s += ((1.0 - f) * kt0[r * 8 + c] + f * kt1[r * 8 + c]) * (gb[0] * x[0] + gb[1] * x[1] + gb[2] * x[2]);
+                        s += ((1.0 - f) * kt0[r * 8 + c] + f * kt1[r * 8 + c])
+                            * (gb[0] * x[0] + gb[1] * x[1] + gb[2] * x[2]);
                     }
                     rhs[nodes[r].0] -= s;
                 }

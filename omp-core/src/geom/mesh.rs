@@ -2,23 +2,17 @@
 //! and topological / geometric interface node & facet resolution with [`NodeOverride`] persistence.
 
 use super::convert::to_fe_part_env;
-use super::eval::{
-    EvalOutcome, asset_eval_fingerprint, eval_asset_cached, materialize_import_file,
-    write_cached_obj,
-};
+use super::eval::{EvalOutcome, asset_eval_fingerprint, eval_asset_cached, materialize_import_file, write_cached_obj};
 use super::{
-    GeomDim, GeomSelector, GeometryAsset, MeshPreset, MeshQuality, MeshSpec, NodeOverride,
-    ParamEnv, PreviewMesh,
+    GeomDim, GeomSelector, GeometryAsset, MeshPreset, MeshQuality, MeshSpec, NodeOverride, ParamEnv, PreviewMesh,
 };
 use crate::fe::cache::KeyedOnce;
 use crate::fe::geom::{V3, add, cross, dist, dot, norm, scale, sub, unit};
 use crate::fe::mesh2d::mesh_multiregion_2d;
-use crate::fe::mesh3d::{
-    hex_gauss_jacobian, hex_scaled_jacobian, mesh_multiregion_3d, tet_quality,
-};
+use crate::fe::mesh3d::{hex_gauss_jacobian, hex_scaled_jacobian, mesh_multiregion_3d, tet_quality};
 use crate::fe::{
-    self, Area, BFace, BoolOp as FeBoolOp, ElemShape, FePart, Feature as FeFeature, Mesh,
-    MeshParams, Selector as FeSelector, Shape as FeShape,
+    self, Area, BFace, BoolOp as FeBoolOp, ElemShape, FePart, Feature as FeFeature, Mesh, MeshParams,
+    Selector as FeSelector, Shape as FeShape,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,11 +68,7 @@ fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
     if n_pts == 0 {
         return (1.0, 0.2, 0.2);
     }
-    let ext = [
-        (hi[0] - lo[0]).max(0.0),
-        (hi[1] - lo[1]).max(0.0),
-        (hi[2] - lo[2]).max(0.0),
-    ];
+    let ext = [(hi[0] - lo[0]).max(0.0), (hi[1] - lo[1]).max(0.0), (hi[2] - lo[2]).max(0.0)];
     let diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-6);
 
     match dim {
@@ -101,10 +91,9 @@ fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
                 }
             } else {
                 for &[a, b] in &outcome.preview.edge_segs {
-                    if let (Some(&pa), Some(&pb)) = (
-                        outcome.preview.edge_pts.get(a as usize),
-                        outcome.preview.edge_pts.get(b as usize),
-                    ) {
+                    if let (Some(&pa), Some(&pb)) =
+                        (outcome.preview.edge_pts.get(a as usize), outcome.preview.edge_pts.get(b as usize))
+                    {
                         let d = dist(pa, pb);
                         if d.is_finite() && d > 1e-12 {
                             total_len += d;
@@ -113,25 +102,16 @@ fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
                 }
             }
             let char_len = total_len.max(diag).max(1e-6);
-            let t_feat = if min_seg.is_finite() {
-                min_seg.clamp(char_len / 40.0, char_len)
-            } else {
-                char_len
-            };
+            let t_feat = if min_seg.is_finite() { min_seg.clamp(char_len / 40.0, char_len) } else { char_len };
             (char_len, t_feat, t_feat)
         }
         GeomDim::D2 => {
-            let min_ext = ext
-                .iter()
-                .copied()
-                .filter(|&e| e > diag * 1e-5)
-                .fold(diag, f64::min);
+            let min_ext = ext.iter().copied().filter(|&e| e > diag * 1e-5).fold(diag, f64::min);
             let mut perim = 0.0f64;
             for &[a, b] in &outcome.preview.edge_segs {
-                if let (Some(&pa), Some(&pb)) = (
-                    outcome.preview.edge_pts.get(a as usize),
-                    outcome.preview.edge_pts.get(b as usize),
-                ) {
+                if let (Some(&pa), Some(&pb)) =
+                    (outcome.preview.edge_pts.get(a as usize), outcome.preview.edge_pts.get(b as usize))
+                {
                     let d = dist(pa, pb);
                     if d.is_finite() {
                         perim += d;
@@ -139,20 +119,13 @@ fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
                 }
             }
             let area = outcome.preview.props.area;
-            let t_hyd = if area.is_finite() && area > 1e-18 && perim > 1e-12 {
-                (2.0 * area / perim) * 1.4
-            } else {
-                min_ext
-            };
+            let t_hyd =
+                if area.is_finite() && area > 1e-18 && perim > 1e-12 { (2.0 * area / perim) * 1.4 } else { min_ext };
             let t_feat = min_ext.min(t_hyd).clamp(diag / 80.0, diag);
             (diag, min_ext, t_feat)
         }
         GeomDim::D3 => {
-            let min_ext = ext
-                .iter()
-                .copied()
-                .filter(|&e| e > diag * 1e-5)
-                .fold(diag, f64::min);
+            let min_ext = ext.iter().copied().filter(|&e| e > diag * 1e-5).fold(diag, f64::min);
             let vol = outcome.preview.props.volume;
             let area = outcome.preview.props.area;
             // Hydraulic thickness `2 * V / A` equals wall thickness `t` for thin plates/shells
@@ -171,28 +144,20 @@ fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
 /// Automatically computes geometry-aware `(size, min_size, growth)` for a [`MeshPreset`] level
 /// from the evaluated geometry's bounding box, hydraulic thin-wall thickness, dimension, and
 /// element shape.
-pub fn auto_mesh_params(
-    dim: GeomDim,
-    outcome: &EvalOutcome,
-    shape: ElemShape,
-    preset: MeshPreset,
-) -> (f64, f64, f64) {
+pub fn auto_mesh_params(dim: GeomDim, outcome: &EvalOutcome, shape: ElemShape, preset: MeshPreset) -> (f64, f64, f64) {
     let (diag, _, t_feat) = outcome_geom_scales(dim, outcome);
 
     // (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div)
-    let (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div) =
-        match preset {
-            MeshPreset::VeryCoarse => (7.0, 8.0, 8.0, 1.65, 1.50, 0.70, 0.85, 45.0),
-            MeshPreset::Coarse => (10.5, 13.0, 16.0, 1.50, 1.40, 0.60, 0.65, 65.0),
-            MeshPreset::Medium => (15.5, 20.0, 28.0, 1.35, 1.30, 0.50, 0.50, 90.0),
-            MeshPreset::Fine => (22.5, 32.0, 48.0, 1.25, 1.20, 0.42, 0.38, 120.0),
-            MeshPreset::VeryFine => (31.0, 48.0, 80.0, 1.15, 1.12, 0.35, 0.28, 160.0),
-        };
+    let (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div) = match preset {
+        MeshPreset::VeryCoarse => (7.0, 8.0, 8.0, 1.65, 1.50, 0.70, 0.85, 45.0),
+        MeshPreset::Coarse => (10.5, 13.0, 16.0, 1.50, 1.40, 0.60, 0.65, 65.0),
+        MeshPreset::Medium => (15.5, 20.0, 28.0, 1.35, 1.30, 0.50, 0.50, 90.0),
+        MeshPreset::Fine => (22.5, 32.0, 48.0, 1.25, 1.20, 0.42, 0.38, 120.0),
+        MeshPreset::VeryFine => (31.0, 48.0, 80.0, 1.15, 1.12, 0.35, 0.28, 160.0),
+    };
 
-    let is_quadratic = matches!(
-        shape,
-        ElemShape::Seg3 | ElemShape::Tri6 | ElemShape::Quad8 | ElemShape::Tet10 | ElemShape::Hex20
-    );
+    let is_quadratic =
+        matches!(shape, ElemShape::Seg3 | ElemShape::Tri6 | ElemShape::Quad8 | ElemShape::Tet10 | ElemShape::Hex20);
     let quad_scale = if is_quadratic { 1.35 } else { 1.0 };
 
     let (mut size, mut min_size, growth) = match dim {
@@ -274,10 +239,7 @@ fn cache_key(
     asset_eval_fingerprint(asset, env, all_assets, Some(spec))
 }
 
-pub fn mesh_asset(
-    asset: &GeometryAsset,
-    env: &ParamEnv,
-) -> Result<Arc<Mesh>, String> {
+pub fn mesh_asset(asset: &GeometryAsset, env: &ParamEnv) -> Result<Arc<Mesh>, String> {
     let spec = asset.effective_mesh_spec();
     mesh_asset_with_spec(asset, &spec, env, None, None)
 }
@@ -301,10 +263,7 @@ pub fn mesh_asset_ready_with_assets(
     geom_mesh_cache().peek(&key)
 }
 
-pub fn mesh_asset_ready(
-    asset: &GeometryAsset,
-    env: &ParamEnv,
-) -> Option<Arc<Mesh>> {
+pub fn mesh_asset_ready(asset: &GeometryAsset, env: &ParamEnv) -> Option<Arc<Mesh>> {
     mesh_asset_ready_with_assets(asset, env, None)
 }
 
@@ -383,9 +342,7 @@ pub fn mesh_asset_with_spec_cancel(
         });
         match res {
             Err(ref e)
-                if e == fe::CANCELLED
-                    && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                    && attempt + 1 < 8 =>
+                if e == fe::CANCELLED && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) && attempt + 1 < 8 =>
             {
                 std::thread::yield_now();
                 continue;
@@ -451,11 +408,7 @@ fn build_mesh_from_outcome(
                 return Ok(m);
             }
             if !spec.auto_refine {
-                return if m.elems.is_empty() {
-                    Err("mesher produced zero elements".into())
-                } else {
-                    Ok(m)
-                };
+                return if m.elems.is_empty() { Err("mesher produced zero elements".into()) } else { Ok(m) };
             }
             if !m.elems.is_empty() {
                 best_fallback = Some((n_inv, m));
@@ -520,9 +473,7 @@ fn build_mesh_from_outcome(
                     ));
                     return Ok(m_arc);
                 }
-                if !m_arc.elems.is_empty()
-                    && best_fallback.as_ref().is_none_or(|(prev_inv, _)| n_inv < *prev_inv)
-                {
+                if !m_arc.elems.is_empty() && best_fallback.as_ref().is_none_or(|(prev_inv, _)| n_inv < *prev_inv) {
                     best_fallback = Some((n_inv, m_arc));
                 }
                 last_err = if best_fallback.is_some() {
@@ -550,14 +501,9 @@ fn build_mesh_from_outcome(
     Err(first_err)
 }
 
-fn attach_region_and_warnings(
-    mut m_arc: Arc<Mesh>,
-    rid: u32,
-    warnings: &[String],
-) -> Arc<Mesh> {
-    let need_region = rid != 0
-        && (m_arc.elem_region.len() != m_arc.elems.len()
-            || m_arc.elem_region.iter().any(|&r| r != rid));
+fn attach_region_and_warnings(mut m_arc: Arc<Mesh>, rid: u32, warnings: &[String]) -> Arc<Mesh> {
+    let need_region =
+        rid != 0 && (m_arc.elem_region.len() != m_arc.elems.len() || m_arc.elem_region.iter().any(|&r| r != rid));
     if need_region || !warnings.is_empty() {
         let m = Arc::make_mut(&mut m_arc);
         if need_region {
@@ -583,9 +529,7 @@ fn build_mesh_once(
             let res = fe::mesh_with_cancel(part, params, cancel);
             match res {
                 Err(ref e)
-                    if e == fe::CANCELLED
-                        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                        && attempt + 1 < 8 =>
+                    if e == fe::CANCELLED && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) && attempt + 1 < 8 =>
                 {
                     std::thread::yield_now();
                     continue;
@@ -611,17 +555,9 @@ fn build_mesh_once(
             let features: Vec<FeFeature> = outcome
                 .curves_1d
                 .iter()
-                .map(|pts| FeFeature {
-                    op: FeBoolOp::Union,
-                    shape: FeShape::Polyline { pts: pts.clone() },
-                })
+                .map(|pts| FeFeature { op: FeBoolOp::Union, shape: FeShape::Polyline { pts: pts.clone() } })
                 .collect();
-            let part = FePart {
-                dim: fe::PartDim::Line,
-                features,
-                plane: asset.plane,
-                areas: Vec::new(),
-            };
+            let part = FePart { dim: fe::PartDim::Line, features, plane: asset.plane, areas: Vec::new() };
             let mut m_arc = run_fe(&part)?;
             let m = Arc::make_mut(&mut m_arc);
             // Assign each 1D element to nearest source curve region
@@ -654,11 +590,7 @@ fn build_mesh_once(
                     dim: fe::PartDim::Shell,
                     features: vec![FeFeature {
                         op: FeBoolOp::Union,
-                        shape: FeShape::ShellMesh {
-                            path,
-                            scale: src.scale,
-                            offset: src.offset,
-                        },
+                        shape: FeShape::ShellMesh { path, scale: src.scale, offset: src.offset },
                     }],
                     plane: asset.plane,
                     areas: Vec::new(),
@@ -686,11 +618,7 @@ fn build_mesh_once(
                     dim: fe::PartDim::Solid,
                     features: vec![FeFeature {
                         op: FeBoolOp::Union,
-                        shape: FeShape::VolumeMesh {
-                            path,
-                            scale: src.scale,
-                            offset: src.offset,
-                        },
+                        shape: FeShape::VolumeMesh { path, scale: src.scale, offset: src.offset },
                     }],
                     plane: asset.plane,
                     areas: Vec::new(),
@@ -711,11 +639,7 @@ fn build_mesh_once(
             let obj_path = if let Some(ref p) = outcome.brep_obj_path {
                 p.clone()
             } else if !outcome.preview.tris.is_empty() {
-                write_cached_obj(
-                    &outcome.preview.verts,
-                    &outcome.preview.tris,
-                    &outcome.preview.face_ids,
-                )?
+                write_cached_obj(&outcome.preview.verts, &outcome.preview.tris, &outcome.preview.face_ids)?
             } else {
                 return Err("missing surface representation for 3D meshing".into());
             };
@@ -861,14 +785,7 @@ fn tet_min_dihedral_deg(p: &[V3; 4]) -> f64 {
 }
 
 fn hex_min_dihedral_deg(p: &[V3]) -> f64 {
-    let faces: [[usize; 4]; 6] = [
-        [0, 3, 2, 1],
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
-    ];
+    let faces: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
     let cen = scale(p[..8].iter().copied().fold([0.0; 3], add), 0.125);
     let mut normals = [[0.0; 3]; 6];
     for (i, f) in faces.iter().enumerate() {
@@ -878,11 +795,7 @@ fn hex_min_dihedral_deg(p: &[V3]) -> f64 {
         }
         normals[i] = n;
     }
-    let adj_pairs = [
-        (0, 2), (0, 3), (0, 4), (0, 5),
-        (1, 2), (1, 3), (1, 4), (1, 5),
-        (2, 3), (3, 4), (4, 5), (5, 2),
-    ];
+    let adj_pairs = [(0, 2), (0, 3), (0, 4), (0, 5), (1, 2), (1, 3), (1, 4), (1, 5), (2, 3), (3, 4), (4, 5), (5, 2)];
     let mut min_deg = 180.0f64;
     for (i, j) in adj_pairs {
         let d = (std::f64::consts::PI - dot(normals[i], normals[j]).clamp(-1.0, 1.0).acos()).to_degrees();
@@ -972,9 +885,8 @@ pub fn compute_mesh_quality(mesh: &Mesh) -> MeshQuality {
                 ];
                 let mut q = quad_scaled_quality_3d(&corners, plane_n);
                 if e.len() >= 8 {
-                    let ref_n = plane_n.unwrap_or_else(|| {
-                        unit(cross(sub(corners[2], corners[0]), sub(corners[3], corners[1])))
-                    });
+                    let ref_n = plane_n
+                        .unwrap_or_else(|| unit(cross(sub(corners[2], corners[0]), sub(corners[3], corners[1]))));
                     // Check corner tangent Jacobian against the adjacent mid-side nodes
                     let mid_pairs = [(4usize, 7usize), (5, 4), (6, 5), (7, 6)];
                     for (k, &(m_next, m_prev)) in mid_pairs.iter().enumerate() {
@@ -1109,14 +1021,8 @@ pub fn record_node_override(
     add_nodes: Vec<u32>,
     remove_nodes: Vec<u32>,
 ) -> NodeOverride {
-    let add_positions = add_nodes
-        .iter()
-        .filter_map(|&n| mesh.nodes.get(n as usize).copied())
-        .collect();
-    let remove_positions = remove_nodes
-        .iter()
-        .filter_map(|&n| mesh.nodes.get(n as usize).copied())
-        .collect();
+    let add_positions = add_nodes.iter().filter_map(|&n| mesh.nodes.get(n as usize).copied()).collect();
+    let remove_positions = remove_nodes.iter().filter_map(|&n| mesh.nodes.get(n as usize).copied()).collect();
     NodeOverride {
         interface_name: iface_name.to_string(),
         topology_hash: Some(mesh_topology_hash(mesh)),
@@ -1152,8 +1058,7 @@ fn dedup_facets_preserving(
     pref_regions: &HashSet<u32>,
     pref_normals: &[V3],
 ) -> Vec<usize> {
-    let mut by_key: HashMap<Vec<u32>, (u8, u8, u8, u32, u32, usize)> =
-        HashMap::with_capacity(fs.len());
+    let mut by_key: HashMap<Vec<u32>, (u8, u8, u8, u32, u32, usize)> = HashMap::with_capacity(fs.len());
     for fi in fs {
         let Some(f) = rb_facets.get(fi) else {
             continue;
@@ -1161,11 +1066,7 @@ fn dedup_facets_preserving(
         let key = facet_corner_key(f, nc);
         let reg = mesh.elem_region_of(f.elem as usize);
         let rank_auto = u8::from(auto_facet_by_key.get(&key).copied() != Some(fi));
-        let rank_reg = if !pref_regions.is_empty() {
-            u8::from(!pref_regions.contains(&reg))
-        } else {
-            1
-        };
+        let rank_reg = if !pref_regions.is_empty() { u8::from(!pref_regions.contains(&reg)) } else { 1 };
         let rank_norm = if !pref_normals.is_empty() {
             let area = mesh.facet_area(f);
             u8::from(!pref_normals.iter().any(|&n| dot(area, unit(n)) >= 0.0))
@@ -1209,13 +1110,7 @@ fn dedup_facets(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usize) -> 
     out
 }
 
-fn dedup_facets_plane(
-    mesh: &Mesh,
-    rb_facets: &[BFace],
-    fs: Vec<usize>,
-    nc: usize,
-    normal: V3,
-) -> Vec<usize> {
+fn dedup_facets_plane(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usize, normal: V3) -> Vec<usize> {
     let n = unit(normal);
     let mut by_key: HashMap<Vec<u32>, (f64, u32, u32, usize)> = HashMap::with_capacity(fs.len());
     for fi in fs {
@@ -1285,9 +1180,7 @@ impl<'a> SpatialTriGrid<'a> {
                 ((hi[1] + pad) / cell).floor() as i64,
                 ((hi[2] + pad) / cell).floor() as i64,
             ];
-            let span = (c1[0] - c0[0] + 1)
-                .saturating_mul(c1[1] - c0[1] + 1)
-                .saturating_mul(c1[2] - c0[2] + 1);
+            let span = (c1[0] - c0[0] + 1).saturating_mul(c1[1] - c0[1] + 1).saturating_mul(c1[2] - c0[2] + 1);
             if span <= 512 && c0.iter().chain(c1.iter()).all(|&c| c.abs() <= 1_000_000) {
                 for ix in c0[0]..=c1[0] {
                     for iy in c0[1]..=c1[1] {
@@ -1321,8 +1214,7 @@ impl<'a> SpatialTriGrid<'a> {
                 ),
             ) <= tol
         };
-        self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check))
-            || self.large_tris.iter().copied().any(check)
+        self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check)) || self.large_tris.iter().copied().any(check)
     }
 }
 
@@ -1381,13 +1273,8 @@ fn eval_geom_selectors_on_region_facets(
             if mesh.cad_face.is_empty()
                 && let Some(prev) = preview
             {
-                let face_tris: Vec<[u32; 3]> = prev
-                    .tris
-                    .iter()
-                    .zip(&prev.face_ids)
-                    .filter(|(_, fid)| **fid == *face)
-                    .map(|(t, _)| *t)
-                    .collect();
+                let face_tris: Vec<[u32; 3]> =
+                    prev.tris.iter().zip(&prev.face_ids).filter(|(_, fid)| **fid == *face).map(|(t, _)| *t).collect();
                 if !face_tris.is_empty() {
                     let facet_h = |f: &BFace| -> f64 {
                         let mut mh = 0.0f64;
@@ -1455,11 +1342,7 @@ fn eval_geom_selectors_on_region_facets(
                             continue;
                         }
                         if segs.iter().any(|s| {
-                            point_seg_dist(
-                                p,
-                                prev.edge_pts[s[0] as usize],
-                                prev.edge_pts[s[1] as usize],
-                            ) <= tol
+                            point_seg_dist(p, prev.edge_pts[s[0] as usize], prev.edge_pts[s[1] as usize]) <= tol
                         }) {
                             ns.push(ni as u32);
                         }
@@ -1473,11 +1356,7 @@ fn eval_geom_selectors_on_region_facets(
             if let Some(prev) = preview
                 && let Some(&target) = prev.vertices.get(*vertex as usize)
             {
-                let area = Area {
-                    name: String::new(),
-                    sel: vec![FeSelector::Nearest { point: target }],
-                    surface_only,
-                };
+                let area = Area { name: String::new(), sel: vec![FeSelector::Nearest { point: target }], surface_only };
                 let (ns, fs) = mesh.select_area(&area, pdim);
                 return (ns, dedup_facets(mesh, rb_facets, remap_bf(fs), nc));
             }
@@ -1487,36 +1366,21 @@ fn eval_geom_selectors_on_region_facets(
             // Plane / Box / Sphere / Nearest / All / Tangent / TangentEdge: map to `FeSelector`
             let plane_tol = |tol: f64| tol.max(1e-9 * (1.0 + diag));
             let fe_sel = match other {
-                GeomSelector::Tangent { seed, angle_deg } => {
-                    FeSelector::Tangent { seed: *seed, angle: *angle_deg }
+                GeomSelector::Tangent { seed, angle_deg } => FeSelector::Tangent { seed: *seed, angle: *angle_deg },
+                GeomSelector::TangentEdge { seed, angle_deg, crease } => {
+                    FeSelector::TangentEdge { seed: *seed, angle: *angle_deg, crease: *crease }
                 }
-                GeomSelector::TangentEdge { seed, angle_deg, crease } => FeSelector::TangentEdge {
-                    seed: *seed,
-                    angle: *angle_deg,
-                    crease: *crease,
-                },
-                GeomSelector::Plane { point, normal, tol } => FeSelector::Plane {
-                    point: *point,
-                    normal: *normal,
-                    tol: plane_tol(*tol),
-                },
+                GeomSelector::Plane { point, normal, tol } => {
+                    FeSelector::Plane { point: *point, normal: *normal, tol: plane_tol(*tol) }
+                }
                 GeomSelector::Box { min, max } => FeSelector::Box { min: *min, max: *max },
-                GeomSelector::Sphere { center, radius } => {
-                    FeSelector::Sphere { center: *center, r: *radius }
-                }
-                GeomSelector::Paint { pts, radius } => FeSelector::Paint {
-                    pts: pts.clone(),
-                    radius: *radius,
-                },
+                GeomSelector::Sphere { center, radius } => FeSelector::Sphere { center: *center, r: *radius },
+                GeomSelector::Paint { pts, radius } => FeSelector::Paint { pts: pts.clone(), radius: *radius },
                 GeomSelector::Nearest { point } => FeSelector::Nearest { point: *point },
                 GeomSelector::All => FeSelector::All,
                 _ => unreachable!(),
             };
-            let area = Area {
-                name: String::new(),
-                sel: vec![fe_sel],
-                surface_only,
-            };
+            let area = Area { name: String::new(), sel: vec![fe_sel], surface_only };
             let (base_ns, base_fs) = mesh.select_area(&area, pdim);
             let mut picked_nodes: HashSet<u32> = base_ns.into_iter().collect();
             let mut fs: Vec<usize> = remap_bf(base_fs);
@@ -1525,10 +1389,7 @@ fn eval_geom_selectors_on_region_facets(
             // internal interface nodes and facets lying inside geometric selectors.
             let multi_reg = rb_facets.len() != mesh.bfaces.len();
             if multi_reg
-                && matches!(
-                    other,
-                    GeomSelector::Plane { .. } | GeomSelector::Box { .. } | GeomSelector::Sphere { .. }
-                )
+                && matches!(other, GeomSelector::Plane { .. } | GeomSelector::Box { .. } | GeomSelector::Sphere { .. })
             {
                 let mut hit_nodes = HashSet::new();
                 for f in rb_facets {
@@ -1825,15 +1686,16 @@ mod tests {
             (rect2d("shell", [0.0, 0.0], [1.0, 0.4], 0.0), ElemShape::Tri3),
             (box3d("block", [1.5, -0.5, 0.25], [0.005, 0.005, 0.005], [0.0; 3]), ElemShape::Tet4),
         ] {
-            asset.mesh_spec = Some(MeshSpec {
-                shape,
-                preset: Some(MeshPreset::Medium),
-                ..Default::default()
-            });
+            asset.mesh_spec = Some(MeshSpec { shape, preset: Some(MeshPreset::Medium), ..Default::default() });
             let mesh = mesh_asset(&asset, &env).unwrap();
             let qual = compute_mesh_quality(&mesh);
             assert!(qual.n_elems > 0, "expected elements for {}", asset.name);
-            assert!(qual.min_jacobian > 0.0, "expected positive Jacobian for {}, got {}", asset.name, qual.min_jacobian);
+            assert!(
+                qual.min_jacobian > 0.0,
+                "expected positive Jacobian for {}, got {}",
+                asset.name,
+                qual.min_jacobian
+            );
         }
     }
 

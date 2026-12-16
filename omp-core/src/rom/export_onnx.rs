@@ -118,7 +118,13 @@ fn value_info(name: &str, cols: i64) -> Vec<u8> {
     vi
 }
 
-fn model(graph_name: &str, nodes: &[Vec<u8>], inits: &[Vec<u8>], inputs: &[(&str, i64)], outputs: &[(&str, i64)]) -> Vec<u8> {
+fn model(
+    graph_name: &str,
+    nodes: &[Vec<u8>],
+    inits: &[Vec<u8>],
+    inputs: &[(&str, i64)],
+    outputs: &[(&str, i64)],
+) -> Vec<u8> {
     let mut g = Vec::new();
     for n in nodes {
         write_bytes(&mut g, 1, n);
@@ -163,13 +169,25 @@ impl Rhs<'_> {
         let mut acc = lin;
         if sys.h.cols > 0 {
             // quadratic: outer product [batch, r, r] -> [batch, r²] -> Gemm with the expanded H (r × r²)
-            let (xa, xb, outer, flat, quad, s1) =
-                (format!("{tag}_xa"), format!("{tag}_xb"), format!("{tag}_outer"), format!("{tag}_flat"), format!("{tag}_quad"), format!("{tag}_s1"));
+            let (xa, xb, outer, flat, quad, s1) = (
+                format!("{tag}_xa"),
+                format!("{tag}_xb"),
+                format!("{tag}_outer"),
+                format!("{tag}_flat"),
+                format!("{tag}_quad"),
+                format!("{tag}_s1"),
+            );
             self.nodes.push(node("Unsqueeze", &format!("{tag}_unsq_a"), &[x_in, "axes2"], &[&xa], &[]));
             self.nodes.push(node("Unsqueeze", &format!("{tag}_unsq_b"), &[x_in, "axes1"], &[&xb], &[]));
             self.nodes.push(node("Mul", &format!("{tag}_outer"), &[&xa, &xb], &[&outer], &[]));
             self.nodes.push(node("Reshape", &format!("{tag}_reshape"), &[&outer, "shape_rr"], &[&flat], &[]));
-            self.nodes.push(node("Gemm", &format!("{tag}_gemm_h"), &[&flat, "Hfull"], &[&quad], std::slice::from_ref(&tb)));
+            self.nodes.push(node(
+                "Gemm",
+                &format!("{tag}_gemm_h"),
+                &[&flat, "Hfull"],
+                &[&quad],
+                std::slice::from_ref(&tb),
+            ));
             self.nodes.push(node("Add", &format!("{tag}_add_h"), &[&acc, &quad], &[&s1], &[]));
             acc = s1;
         }

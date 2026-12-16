@@ -101,7 +101,13 @@ pub struct Objective {
 
 impl Default for Objective {
     fn default() -> Self {
-        Objective { name: String::new(), expr: String::new(), goal: OptGoal::Minimize, weight: 1.0, unit: String::new() }
+        Objective {
+            name: String::new(),
+            expr: String::new(),
+            goal: OptGoal::Minimize,
+            weight: 1.0,
+            unit: String::new(),
+        }
     }
 }
 
@@ -721,8 +727,5 @@ fn nan_pair_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; 2], D::E
     Ok([a.unwrap_or(f64::NAN), b.unwrap_or(f64::NAN)])
 }
 fn nan_conv<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(usize, f64)>, D::Error> {
-    Ok(Vec::<(usize, Option<f64>)>::deserialize(d)?
-        .into_iter()
-        .map(|(id, v)| (id, v.unwrap_or(f64::NAN)))
-        .collect())
+    Ok(Vec::<(usize, Option<f64>)>::deserialize(d)?.into_iter().map(|(id, v)| (id, v.unwrap_or(f64::NAN))).collect())
 }

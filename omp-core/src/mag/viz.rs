@@ -52,13 +52,7 @@ pub struct CoreBhViz {
 impl CoreBhViz {
     /// Samples `n_pts` points along `bh` from `-h_max` to `+h_max` (or table extent).
     pub fn from_bh_curve(comp: impl Into<String>, bh: &BhCurve, h_max: f64, n_pts: usize) -> Self {
-        let h_lim = h_max.max(
-            bh.points()
-                .last()
-                .map(|p| p[0])
-                .unwrap_or(1e4)
-                .max(100.0),
-        );
+        let h_lim = h_max.max(bh.points().last().map(|p| p[0]).unwrap_or(1e4).max(100.0));
         let n = n_pts.max(21);
         let mut curve = Vec::with_capacity(n);
         for i in 0..n {
@@ -68,11 +62,7 @@ impl CoreBhViz {
             let b = bh.b_of_h(h);
             curve.push([h as f32, b as f32]);
         }
-        Self {
-            comp: comp.into(),
-            curve,
-            history: Vec::new(),
-        }
+        Self { comp: comp.into(), curve, history: Vec::new() }
     }
 
     pub fn push_sample(&mut self, t: f64, h: f64, b: f64) {
@@ -137,12 +127,7 @@ pub struct MagFrame {
 }
 
 impl MagFrame {
-    pub fn from_fem2d(
-        t: f64,
-        sol: &Fem2dSolution,
-        rotor_angle: f64,
-        translation: f64,
-    ) -> Self {
+    pub fn from_fem2d(t: f64, sol: &Fem2dSolution, rotor_angle: f64, translation: f64) -> Self {
         Self {
             t,
             freq: None,
@@ -176,11 +161,7 @@ impl MagFrame {
             by: sol.elem_b.iter().map(|b| b[1].re as f32).collect(),
             bx_im: sol.elem_b.iter().map(|b| b[0].im as f32).collect(),
             by_im: sol.elem_b.iter().map(|b| b[1].im as f32).collect(),
-            b_mag: sol
-                .elem_b
-                .iter()
-                .map(|b| (b[0].norm_sqr() + b[1].norm_sqr()).sqrt() as f32)
-                .collect(),
+            b_mag: sol.elem_b.iter().map(|b| (b[0].norm_sqr() + b[1].norm_sqr()).sqrt() as f32).collect(),
             hx: sol.elem_h.iter().map(|h| h[0].re as f32).collect(),
             hy: sol.elem_h.iter().map(|h| h[1].re as f32).collect(),
             hx_im: sol.elem_h.iter().map(|h| h[0].im as f32).collect(),
@@ -227,11 +208,7 @@ impl MagFrame {
             by: sol.elem_b.iter().map(|b| b[1].re as f32).collect(),
             bx_im: sol.elem_b.iter().map(|b| b[0].im as f32).collect(),
             by_im: sol.elem_b.iter().map(|b| b[1].im as f32).collect(),
-            b_mag: sol
-                .elem_b
-                .iter()
-                .map(|b| (b[0].norm_sqr() + b[1].norm_sqr()).sqrt() as f32)
-                .collect(),
+            b_mag: sol.elem_b.iter().map(|b| (b[0].norm_sqr() + b[1].norm_sqr()).sqrt() as f32).collect(),
             hx: sol.elem_h.iter().map(|h| h[0].re as f32).collect(),
             hy: sol.elem_h.iter().map(|h| h[1].re as f32).collect(),
             hx_im: sol.elem_h.iter().map(|h| h[0].im as f32).collect(),
@@ -293,19 +270,9 @@ impl MagDomainViz {
         region_kinds: Vec<MagRegionKind>,
         probes: Vec<MagProbeViz>,
     ) -> Self {
-        let nodes: Vec<[f32; 2]> = model
-            .nodes
-            .iter()
-            .map(|p| [p[0] as f32, p[1] as f32])
-            .collect();
-        let tris: Vec<[u32; 3]> = model
-            .elems
-            .iter()
-            .map(|e| [e[0] as u32, e[1] as u32, e[2] as u32])
-            .collect();
-        let elem_region: Vec<u32> = (0..model.elems.len())
-            .map(|ei| model.mesh.elem_region_of(ei))
-            .collect();
+        let nodes: Vec<[f32; 2]> = model.nodes.iter().map(|p| [p[0] as f32, p[1] as f32]).collect();
+        let tris: Vec<[u32; 3]> = model.elems.iter().map(|e| [e[0] as u32, e[1] as u32, e[2] as u32]).collect();
+        let elem_region: Vec<u32> = (0..model.elems.len()).map(|ei| model.mesh.elem_region_of(ei)).collect();
         let boundary_edges = model
             .mesh
             .region_boundary_facets()
@@ -343,19 +310,9 @@ impl MagDomainViz {
         region_kinds: Vec<MagRegionKind>,
         probes: Vec<MagProbeViz>,
     ) -> Self {
-        let nodes: Vec<[f32; 2]> = model
-            .nodes
-            .iter()
-            .map(|p| [p[0] as f32, p[1] as f32])
-            .collect();
-        let tris: Vec<[u32; 3]> = model
-            .elems
-            .iter()
-            .map(|e| [e[0] as u32, e[1] as u32, e[2] as u32])
-            .collect();
-        let elem_region: Vec<u32> = (0..model.elems.len())
-            .map(|ei| model.mesh.elem_region_of(ei))
-            .collect();
+        let nodes: Vec<[f32; 2]> = model.nodes.iter().map(|p| [p[0] as f32, p[1] as f32]).collect();
+        let tris: Vec<[u32; 3]> = model.elems.iter().map(|e| [e[0] as u32, e[1] as u32, e[2] as u32]).collect();
+        let elem_region: Vec<u32> = (0..model.elems.len()).map(|ei| model.mesh.elem_region_of(ei)).collect();
         let boundary_edges = model
             .mesh
             .region_boundary_facets()
@@ -501,13 +458,7 @@ pub fn build_mag_net_layout(project: &crate::model::Project) -> Option<MagNetLay
         lo[1] = lo[1].min(c.pos[1] - 0.5 * size[1]);
         hi[0] = hi[0].max(c.pos[0] + 0.5 * size[0]);
         hi[1] = hi[1].max(c.pos[1] + 0.5 * size[1]);
-        layout.comps.push(MagNetComp {
-            name: c.name.clone(),
-            kind: c.kind.clone(),
-            pos: c.pos,
-            size,
-            pins,
-        });
+        layout.comps.push(MagNetComp { name: c.name.clone(), kind: c.kind.clone(), pos: c.pos, size, pins });
     }
     if layout.comps.is_empty() {
         return None;
@@ -624,10 +575,7 @@ pub struct MagViz {
 
 impl MagViz {
     pub fn is_empty(&self) -> bool {
-        self.domains.is_empty()
-            && self.cores.is_empty()
-            && self.islands.is_empty()
-            && self.devices.is_empty()
+        self.domains.is_empty() && self.cores.is_empty() && self.islands.is_empty() && self.devices.is_empty()
     }
 
     /// Merges another `MagViz` (e.g. circuit-native magnetic devices & B-H curves) into `self`.
@@ -713,12 +661,7 @@ impl Mag3dFrame {
         j_mag: &[f32],
         loss_density: &[f32],
     ) -> Self {
-        let b_mag: Vec<f32> = bx
-            .iter()
-            .zip(by)
-            .zip(bz)
-            .map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt())
-            .collect();
+        let b_mag: Vec<f32> = bx.iter().zip(by).zip(bz).map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt()).collect();
         Self {
             t,
             freq,
@@ -727,21 +670,12 @@ impl Mag3dFrame {
             by: QField::new(by),
             bz: QField::new(bz),
             b_mag: QField::new(&b_mag),
-            j_mag: if j_mag.is_empty() {
-                QField::default()
-            } else {
-                QField::new(j_mag)
-            },
-            loss_density: if loss_density.is_empty() {
-                QField::default()
-            } else {
-                QField::new(loss_density)
-            },
+            j_mag: if j_mag.is_empty() { QField::default() } else { QField::new(j_mag) },
+            loss_density: if loss_density.is_empty() { QField::default() } else { QField::new(loss_density) },
             ..Default::default()
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn from_harmonic_slices(
         t: f64,
         freq: Option<f64>,
@@ -785,20 +719,10 @@ impl Mag3dFrame {
 
     /// Attaches element magnetic field intensity `(hx, hy, hz)` [A/m] and magnetic energy density
     /// `w_m = 0.5 * (B · H)` [J/m³] (computed from decoded `B` when `energy_density` is empty).
-    pub fn with_h_and_energy(
-        mut self,
-        hx: &[f32],
-        hy: &[f32],
-        hz: &[f32],
-        energy_density: &[f32],
-    ) -> Self {
+    pub fn with_h_and_energy(mut self, hx: &[f32], hy: &[f32], hz: &[f32], energy_density: &[f32]) -> Self {
         if !hx.is_empty() && hx.len() == hy.len() && hx.len() == hz.len() {
-            let h_mag: Vec<f32> = hx
-                .iter()
-                .zip(hy)
-                .zip(hz)
-                .map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt())
-                .collect();
+            let h_mag: Vec<f32> =
+                hx.iter().zip(hy).zip(hz).map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt()).collect();
             self.hx = QField::new(hx);
             self.hy = QField::new(hy);
             self.hz = QField::new(hz);
@@ -877,8 +801,7 @@ pub fn has_mag_frames(v: &Option<MagViz>) -> bool {
 }
 
 pub fn has_mag3d_frames(v: &Option<Mag3dViz>) -> bool {
-    v.as_ref()
-        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()))
+    v.as_ref().is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()))
 }
 
 /// True when the case has any magnetics field/device data that can be rendered in the 3D Animation view
@@ -905,7 +828,6 @@ pub fn has_primary_mag(mag: &Option<MagViz>, mag_3d: &Option<Mag3dViz>) -> bool 
 }
 
 /// Builds a generic complex [`FieldResult`] for the `Fields` tab from harmonic magnetic solutions.
-#[allow(clippy::too_many_arguments)]
 pub fn build_harmonic_field_result(
     comp: impl Into<String>,
     name: impl Into<String>,
@@ -942,37 +864,20 @@ pub fn build_harmonic_field_result_2d(
     sols: &[Fem2dHarmonicSolution],
     probes: &[[f64; 2]],
 ) -> FieldResult {
-    let verts: Vec<[f32; 3]> = model
-        .nodes
-        .iter()
-        .map(|p| [p[0] as f32, p[1] as f32, 0.0])
-        .collect();
-    let tris: Vec<[u32; 3]> = model
-        .elems
-        .iter()
-        .map(|e| [e[0] as u32, e[1] as u32, e[2] as u32])
-        .collect();
+    let verts: Vec<[f32; 3]> = model.nodes.iter().map(|p| [p[0] as f32, p[1] as f32, 0.0]).collect();
+    let tris: Vec<[u32; 3]> = model.elems.iter().map(|e| [e[0] as u32, e[1] as u32, e[2] as u32]).collect();
     let kinds = vec![0u8; tris.len()];
     let lines: Vec<[[f32; 3]; 2]> = model
         .mesh
         .region_boundary_facets()
         .into_iter()
         .filter_map(|bf| {
-            if bf.nodes.len() >= 2 {
-                Some([verts[bf.nodes[0] as usize], verts[bf.nodes[1] as usize]])
-            } else {
-                None
-            }
+            if bf.nodes.len() >= 2 { Some([verts[bf.nodes[0] as usize], verts[bf.nodes[1] as usize]]) } else { None }
         })
         .collect();
-    let points: Vec<[f32; 3]> = probes
-        .iter()
-        .map(|p| [p[0] as f32, p[1] as f32, 0.0])
-        .collect();
-    let values: Vec<Vec<[f32; 2]>> = sols
-        .iter()
-        .map(|s| s.az.iter().map(|v| [v.re as f32, v.im as f32]).collect())
-        .collect();
+    let points: Vec<[f32; 3]> = probes.iter().map(|p| [p[0] as f32, p[1] as f32, 0.0]).collect();
+    let values: Vec<Vec<[f32; 2]>> =
+        sols.iter().map(|s| s.az.iter().map(|v| [v.re as f32, v.im as f32]).collect()).collect();
     build_harmonic_field_result(
         comp,
         "Vector potential Az",

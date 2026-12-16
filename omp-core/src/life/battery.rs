@@ -141,10 +141,8 @@ pub fn repeats_to_eol(q_cyc1: f64, q_cal1: f64, eol: f64, z_cyc: f64, z_cal: f64
 use crate::life::rainflow;
 
 /// Battery aging chemistry presets.
-pub const BATTERY_CHEMISTRIES: &[&str] = &[
-    "LiFePO4 (Wang 2011 cycle + Schmalstieg calendar)",
-    "NMC / NCA (Schmalstieg 2014 + resistance rise)",
-];
+pub const BATTERY_CHEMISTRIES: &[&str] =
+    &["LiFePO4 (Wang 2011 cycle + Schmalstieg calendar)", "NMC / NCA (Schmalstieg 2014 + resistance rise)"];
 
 /// Schmalstieg et al. (2014, *J. Power Sources* 257, 325–334) NMC cycle capacity-loss slope
 /// $\beta_{\text{cap}}$ in $Q_{\text{cyc}}[\%] = 100\,\beta_{\text{cap}}\,\sqrt{Q_{\text{Ah}}}$

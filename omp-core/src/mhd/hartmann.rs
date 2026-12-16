@@ -47,7 +47,14 @@ impl MhdFluid {
                 let k = 14.51 + 0.01963 * (t - 273.15);
                 let rho_e = 1.023e-6 + 4.26e-10 * (t - 273.15);
                 let sigma = 1.0 / rho_e;
-                MhdFluidProps { rho_kg_m3: rho, mu_pa_s: mu, cp_j_kg_k: cp, k_w_m_k: k, sigma_s_m: sigma, prandtl: mu * cp / k }
+                MhdFluidProps {
+                    rho_kg_m3: rho,
+                    mu_pa_s: mu,
+                    cp_j_kg_k: cp,
+                    k_w_m_k: k,
+                    sigma_s_m: sigma,
+                    prandtl: mu * cp / k,
+                }
             }
             MhdFluid::NaK78 => {
                 // Foust / ANL NaK-78 eutectic open handbook correlations
@@ -59,7 +66,14 @@ impl MhdFluid {
                 let k = 21.4 + 0.009 * tc;
                 let rho_e = (36.5 + 0.064 * tc) * 1.0e-8;
                 let sigma = 1.0 / rho_e;
-                MhdFluidProps { rho_kg_m3: rho, mu_pa_s: mu, cp_j_kg_k: cp, k_w_m_k: k, sigma_s_m: sigma, prandtl: mu * cp / k }
+                MhdFluidProps {
+                    rho_kg_m3: rho,
+                    mu_pa_s: mu,
+                    cp_j_kg_k: cp,
+                    k_w_m_k: k,
+                    sigma_s_m: sigma,
+                    prandtl: mu * cp / k,
+                }
             }
             MhdFluid::Flibe => {
                 // Serrano-López et al. (2013) open correlations for FLiBe
@@ -71,7 +85,14 @@ impl MhdFluid {
                 let k = 0.7662 + 0.0005 * tc;
                 // Low ionic conductivity (~150-220 S/m)
                 let sigma = 380.0 * (-850.0 / t).exp();
-                MhdFluidProps { rho_kg_m3: rho, mu_pa_s: mu, cp_j_kg_k: cp, k_w_m_k: k, sigma_s_m: sigma, prandtl: mu * cp / k }
+                MhdFluidProps {
+                    rho_kg_m3: rho,
+                    mu_pa_s: mu,
+                    cp_j_kg_k: cp,
+                    k_w_m_k: k,
+                    sigma_s_m: sigma,
+                    prandtl: mu * cp / k,
+                }
             }
         }
     }
@@ -126,14 +147,7 @@ pub fn shercliff_series_dpdx(a_m: f64, b_m: f64, ha: f64, u_mean_m_s: f64, mu_pa
 /// Exact Hunt (1965) analytical series pressure gradient $-dp/dx$ [Pa/m] for a rectangular duct
 /// $[-a, a] \times [-b, b]$ with conducting Hartmann walls ($y = \pm a$, conductance ratio $c_H$)
 /// and insulating side walls ($z = \pm b$). Reduces to Shercliff (1953) when $c_H = 0$.
-pub fn hunt_1965_series_dpdx(
-    a_m: f64,
-    b_m: f64,
-    ha: f64,
-    c_hartmann: f64,
-    u_mean_m_s: f64,
-    mu_pa_s: f64,
-) -> f64 {
+pub fn hunt_1965_series_dpdx(a_m: f64, b_m: f64, ha: f64, c_hartmann: f64, u_mean_m_s: f64, mu_pa_s: f64) -> f64 {
     let a = a_m.max(1e-9);
     let l = (b_m / a).max(1e-4);
     let m_ha = ha.max(1e-6);
@@ -193,12 +207,7 @@ pub struct MhdDuctSolver2d {
 }
 
 impl MhdDuctSolver2d {
-    pub fn solve(
-        &self,
-        b0_t: f64,
-        u_mean_m_s: f64,
-        props: MhdFluidProps,
-    ) -> Result<MhdDuct2dResult, String> {
+    pub fn solve(&self, b0_t: f64, u_mean_m_s: f64, props: MhdFluidProps) -> Result<MhdDuct2dResult, String> {
         let a = self.half_height_a_m.max(1e-6);
         let b = self.half_width_b_m.max(1e-6);
         let ny = self.ny.max(8);

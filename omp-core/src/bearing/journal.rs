@@ -330,7 +330,19 @@ pub fn eccentricity_from_sommerfeld(s: f64, l_over_d: f64) -> f64 {
 
 impl JournalBearing {
     pub fn new(r: f64, l: f64, c: f64, mu: f64, film: Film) -> JournalBearing {
-        JournalBearing { r, l, c, mu, film, k_contact: 0.0, k_axial: 0.0, k_tilt: 0.0, friction: false, gl: gauss_legendre(48), scratch: Mutex::new(FiniteScratch::default()) }
+        JournalBearing {
+            r,
+            l,
+            c,
+            mu,
+            film,
+            k_contact: 0.0,
+            k_axial: 0.0,
+            k_tilt: 0.0,
+            friction: false,
+            gl: gauss_legendre(48),
+            scratch: Mutex::new(FiniteScratch::default()),
+        }
     }
 
     /// Short-bearing film force on the journal [N] (|e| < c).
@@ -413,7 +425,6 @@ impl JournalBearing {
     /// Finite-length Reynolds LCP solve by Primal–Dual Active Set (PDAS) with exact banded LDL^T
     /// and Woodbury periodic wrap, plus optional exact 4-DOF active-set tangent `(K, C)` reusing
     /// the converged factorization.
-    #[allow(clippy::too_many_arguments)]
     fn finite_solve_pdas(
         &self,
         e: [f64; 2],
@@ -748,11 +759,8 @@ impl JournalBearing {
                 let i = (shift + si) % nt;
                 let ip = if i + 1 < nt { i + 1 } else { 0 };
                 let im = if i > 0 { i - 1 } else { nt - 1 };
-                let db_i = if axis == 0 {
-                    -6.0 * self.mu * omega * sc.sin_t[i]
-                } else {
-                    6.0 * self.mu * omega * sc.cos_t[i]
-                };
+                let db_i =
+                    if axis == 0 { -6.0 * self.mu * omega * sc.sin_t[i] } else { 6.0 * self.mu * omega * sc.cos_t[i] };
                 let dap_i = sc.dap[i];
                 let dam_i = sc.dap[im];
                 let daz_i = sc.daz[i];
@@ -824,7 +832,8 @@ impl JournalBearing {
     /// attitude angle `phi` [rad].
     pub fn friction_torque(&self, eps: f64, omega: f64, w: f64, phi: f64) -> f64 {
         let eps = eps.min(EPS_MAX);
-        2.0 * PI * self.mu * omega.abs() * self.r.powi(3) * self.l / (self.c * (1.0 - eps * eps).sqrt()) + 0.5 * eps * self.c * w * phi.sin().abs()
+        2.0 * PI * self.mu * omega.abs() * self.r.powi(3) * self.l / (self.c * (1.0 - eps * eps).sqrt())
+            + 0.5 * eps * self.c * w * phi.sin().abs()
     }
 
     /// Stiffness $K_{ij} = -\partial F_i/\partial x_j$ [N/m] and damping $C_{ij} = -\partial F_i/\partial \dot x_j$
@@ -849,7 +858,10 @@ impl JournalBearing {
                     let (mut ep, mut em) = (e, e);
                     ep[j] += h;
                     em[j] -= h;
-                    let (fp, fm) = (self.film_force_ex(ep, [0.0; 2], omega, false), self.film_force_ex(em, [0.0; 2], omega, false));
+                    let (fp, fm) = (
+                        self.film_force_ex(ep, [0.0; 2], omega, false),
+                        self.film_force_ex(em, [0.0; 2], omega, false),
+                    );
                     let mut vp = [0.0f64; 2];
                     vp[j] = hv;
                     let vm = [-vp[0], -vp[1]];
@@ -910,7 +922,18 @@ impl BodyLaw for JournalBearing {
         let n = omega.abs() / (2.0 * PI);
         let som = if fm > 0.0 { self.mu * n * self.l * 2.0 * self.r / fm * (self.r / self.c).powi(2) } else { 0.0 };
         let t = if omega != 0.0 { self.friction_torque(eps, omega, fm, phi) } else { 0.0 };
-        let vals = [fm, f[0], f[1], eps, phi.to_degrees(), (self.c - en).max(0.0), som, t, t * omega.abs(), omega * 60.0 / (2.0 * PI)];
+        let vals = [
+            fm,
+            f[0],
+            f[1],
+            eps,
+            phi.to_degrees(),
+            (self.c - en).max(0.0),
+            som,
+            t,
+            t * omega.abs(),
+            omega * 60.0 / (2.0 * PI),
+        ];
         for (o, v) in out.iter_mut().zip(vals.iter()) {
             *o = *v;
         }
@@ -1050,7 +1073,8 @@ mod tests {
         // radial component pushes back toward the centre, the tangential one leads in the direction of rotation
         assert!((f[0] + wr).abs() < 1e-10 * wr, "{} vs {}", f[0], -wr);
         assert!((f[1] - wt).abs() < 1e-10 * wt, "{} vs {wt}", f[1]);
-        let w_total = MU * W * R * L.powi(3) / (4.0 * C * C) * eps / (1.0 - eps * eps).powi(2) * (PI * PI * (1.0 - eps * eps) + 16.0 * eps * eps).sqrt();
+        let w_total = MU * W * R * L.powi(3) / (4.0 * C * C) * eps / (1.0 - eps * eps).powi(2)
+            * (PI * PI * (1.0 - eps * eps) + 16.0 * eps * eps).sqrt();
         assert!((f[0].hypot(f[1]) / w_total - 1.0).abs() < 1e-10);
         assert!((attitude([eps * C, 0.0], f) - ocvirk_attitude(eps)).abs() < 1e-10);
         assert!((ocvirk_attitude(0.5).to_degrees() - 53.680).abs() < 1e-3);

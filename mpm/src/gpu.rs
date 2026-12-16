@@ -14,8 +14,8 @@ use cubecl::server::Handle;
 
 use crate::gpu_rt::{DeviceCapabilities, DeviceInfo, HostStaging, init_client, refine_capabilities, select_device};
 use crate::materials::{
-    DerivedConfig, MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState,
-    RigidWrench, SolverMode, StepStats,
+    DerivedConfig, MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState, RigidWrench, SolverMode,
+    StepStats,
 };
 
 const WORKGROUP_128: u32 = 128;
@@ -82,23 +82,11 @@ fn q_rot_cube(qw: f32, qx: f32, qy: f32, qz: f32, vx: f32, vy: f32, vz: f32) -> 
     let tx = 2.0_f32 * (qy * vz - qz * vy);
     let ty = 2.0_f32 * (qz * vx - qx * vz);
     let tz = 2.0_f32 * (qx * vy - qy * vx);
-    (
-        vx + qw * tx + (qy * tz - qz * ty),
-        vy + qw * ty + (qz * tx - qx * tz),
-        vz + qw * tz + (qx * ty - qy * tx),
-    )
+    (vx + qw * tx + (qy * tz - qz * ty), vy + qw * ty + (qz * tx - qx * tz), vz + qw * tz + (qx * ty - qy * tx))
 }
 
 #[cube]
-fn body_sdf_cube(
-    kind: u32,
-    xlx: f32,
-    xly: f32,
-    xlz: f32,
-    d0: f32,
-    d1: f32,
-    d2: f32,
-) -> (f32, f32, f32, f32) {
+fn body_sdf_cube(kind: u32, xlx: f32, xly: f32, xlz: f32, d0: f32, d1: f32, d2: f32) -> (f32, f32, f32, f32) {
     let mut phi = 1.0_f32;
     let mut nx = 0.0_f32;
     let mut ny = 0.0_f32;
@@ -412,13 +400,7 @@ fn jacobi_pair_cube(s: &mut Array<f32>, v: &mut Array<f32>, p: usize, q: usize) 
 }
 
 #[cube]
-fn sort_col_pair_cube(
-    b: &mut Array<f32>,
-    v: &mut Array<f32>,
-    n2: &mut Array<f32>,
-    i: usize,
-    j: usize,
-) {
+fn sort_col_pair_cube(b: &mut Array<f32>, v: &mut Array<f32>, n2: &mut Array<f32>, i: usize, j: usize) {
     if n2[i] < n2[j] {
         let tn = n2[i];
         n2[i] = n2[j];
@@ -441,12 +423,7 @@ fn sort_col_pair_cube(
 
 /// Branch-safe 3x3 signed SVD on GPU (`F = U * diag(sig) * V^T`, `det(U) = det(V) = +1`).
 #[cube]
-fn svd3_cube(
-    f: &Array<f32>,
-    u_out: &mut Array<f32>,
-    sig_out: &mut Array<f32>,
-    v_out: &mut Array<f32>,
-) {
+fn svd3_cube(f: &Array<f32>, u_out: &mut Array<f32>, sig_out: &mut Array<f32>, v_out: &mut Array<f32>) {
     let mut s = Array::<f32>::new(9usize);
     for i in 0usize..3usize {
         for j in 0usize..3usize {
@@ -716,17 +693,7 @@ pub fn mpm_p2g_native_kernel(
             for m in 0usize..9usize {
                 f_arr[m] = p_ftau[m * np_u + p];
             }
-            compute_tau_cube(
-                &f_arr,
-                &c_arr,
-                jpp,
-                mu0,
-                lam0,
-                bulk,
-                viscosity,
-                &mut tau,
-                mat_code,
-            );
+            compute_tau_cube(&f_arr, &c_arr, jpp, mu0, lam0, bulk, viscosity, &mut tau, mat_code);
         }
 
         let stress_scale = 4.0_f32 * dt * inv_dx * inv_dx * vol0;
@@ -757,13 +724,7 @@ pub fn mpm_p2g_native_kernel(
         wz[1usize] = 0.75_f32 - (fz - 1.0_f32) * (fz - 1.0_f32);
         wz[2usize] = 0.5_f32 * (fz - 0.5_f32) * (fz - 0.5_f32);
 
-        if bx >= 0_i32
-            && bx + 2_i32 < nx_i
-            && by >= 0_i32
-            && by + 2_i32 < ny_i
-            && bz >= 0_i32
-            && bz + 2_i32 < nz_i
-        {
+        if bx >= 0_i32 && bx + 2_i32 < nx_i && by >= 0_i32 && by + 2_i32 < ny_i && bz >= 0_i32 && bz + 2_i32 < nz_i {
             key = ((bx as u32) * ny + (by as u32)) * nz + (bz as u32);
         }
     }
@@ -1115,17 +1076,7 @@ pub fn mpm_p2g_cas_kernel(
             for m in 0usize..9usize {
                 f_arr[m] = p_ftau[m * np_u + p];
             }
-            compute_tau_cube(
-                &f_arr,
-                &c_arr,
-                jpp,
-                mu0,
-                lam0,
-                bulk,
-                viscosity,
-                &mut tau,
-                mat_code,
-            );
+            compute_tau_cube(&f_arr, &c_arr, jpp, mu0, lam0, bulk, viscosity, &mut tau, mat_code);
         }
 
         let stress_scale = 4.0_f32 * dt * inv_dx * inv_dx * vol0;
@@ -1156,13 +1107,7 @@ pub fn mpm_p2g_cas_kernel(
         wz[1usize] = 0.75_f32 - (fz - 1.0_f32) * (fz - 1.0_f32);
         wz[2usize] = 0.5_f32 * (fz - 0.5_f32) * (fz - 0.5_f32);
 
-        if bx >= 0_i32
-            && bx + 2_i32 < nx_i
-            && by >= 0_i32
-            && by + 2_i32 < ny_i
-            && bz >= 0_i32
-            && bz + 2_i32 < nz_i
-        {
+        if bx >= 0_i32 && bx + 2_i32 < nx_i && by >= 0_i32 && by + 2_i32 < ny_i && bz >= 0_i32 && bz + 2_i32 < nz_i {
             key = ((bx as u32) * ny + (by as u32)) * nz + (bz as u32);
         }
     }
@@ -1611,9 +1556,7 @@ fn eval_body_pose_sdf_cube(
             let nqx = dqw * qx + dqx * qw + dqy * qz - dqz * qy;
             let nqy = dqw * qy - dqx * qz + dqy * qw + dqz * qx;
             let nqz = dqw * qz + dqx * qy - dqy * qx + dqz * qw;
-            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz)
-                .sqrt()
-                .max(1.0e-12_f32);
+            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz).sqrt().max(1.0e-12_f32);
             let inv_q = 1.0_f32 / qn;
             qw = nqw * inv_q;
             qx = nqx * inv_q;
@@ -1647,9 +1590,8 @@ fn eval_body_pose_sdf_cube(
         let sny = ((bodies[base + 26usize] + 0.5_f32).floor() as u32) as usize;
         let snz = ((bodies[base + 27usize] + 0.5_f32).floor() as u32) as usize;
         let sdf_off = ((bodies[base + 28usize] + 0.5_f32).floor() as u32) as usize;
-        let (p_m, nx_m, ny_m, nz_m) = body_mesh_sdf_cube(
-            xlx, xly, xlz, sdf_ox, sdf_oy, sdf_oz, sdf_h, snx, sny, snz, sdf_off, sdf_data,
-        );
+        let (p_m, nx_m, ny_m, nz_m) =
+            body_mesh_sdf_cube(xlx, xly, xlz, sdf_ox, sdf_oy, sdf_oz, sdf_h, snx, sny, snz, sdf_off, sdf_data);
         phi = p_m;
         nlx = nx_m;
         nly = ny_m;
@@ -1824,9 +1766,7 @@ fn collide_body_cube(
             let nqx = dqw * qx + dqx * qw + dqy * qz - dqz * qy;
             let nqy = dqw * qy - dqx * qz + dqy * qw + dqz * qx;
             let nqz = dqw * qz + dqx * qy - dqy * qx + dqz * qw;
-            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz)
-                .sqrt()
-                .max(1.0e-12_f32);
+            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz).sqrt().max(1.0e-12_f32);
             let inv_q = 1.0_f32 / qn;
             qw = nqw * inv_q;
             qx = nqx * inv_q;
@@ -1861,9 +1801,8 @@ fn collide_body_cube(
         let sny = ((bodies[base + 26usize] + 0.5_f32).floor() as u32) as usize;
         let snz = ((bodies[base + 27usize] + 0.5_f32).floor() as u32) as usize;
         let sdf_off = ((bodies[base + 28usize] + 0.5_f32).floor() as u32) as usize;
-        let (p_m, nx_m, ny_m, nz_m) = body_mesh_sdf_cube(
-            xlx, xly, xlz, sdf_ox, sdf_oy, sdf_oz, sdf_h, snx, sny, snz, sdf_off, sdf_data,
-        );
+        let (p_m, nx_m, ny_m, nz_m) =
+            body_mesh_sdf_cube(xlx, xly, xlz, sdf_ox, sdf_oy, sdf_oz, sdf_h, snx, sny, snz, sdf_off, sdf_data);
         phi = p_m;
         nlx = nx_m;
         nly = ny_m;
@@ -1931,13 +1870,7 @@ fn collide_body_cube(
 
 /// Computes harmonic cell mass `8 / sum(1 / m_i)` for active Q1 cells (`m_i > 1e-18`).
 #[cube(launch_unchecked)]
-pub fn mpm_pcg_init_cells_kernel(
-    grid: &[f32],
-    pcg_diag_cm: &mut [f32],
-    nx: u32,
-    ny: u32,
-    nz: u32,
-) {
+pub fn mpm_pcg_init_cells_kernel(grid: &[f32], pcg_diag_cm: &mut [f32], nx: u32, ny: u32, nz: u32) {
     let c_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_256) + UNIT_POS;
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -1973,15 +1906,7 @@ pub fn mpm_pcg_init_cells_kernel(
     let m111 = grid[b11 + 1usize];
 
     let eps = 1.0e-18_f32;
-    if m000 > eps
-        && m001 > eps
-        && m010 > eps
-        && m011 > eps
-        && m100 > eps
-        && m101 > eps
-        && m110 > eps
-        && m111 > eps
-    {
+    if m000 > eps && m001 > eps && m010 > eps && m011 > eps && m100 > eps && m101 > eps && m110 > eps && m111 > eps {
         let m_sum = m000 + m001 + m010 + m011 + m100 + m101 + m110 + m111;
         pcg_diag_cm[n_nodes + cidx] = 0.125_f32 * m_sum;
     } else {
@@ -1991,14 +1916,7 @@ pub fn mpm_pcg_init_cells_kernel(
 
 /// Builds diagonal Jacobi preconditioner `diag[i] = m_i + d_unit * sum_{c ni i} m_c` (0 on empty nodes).
 #[cube(launch_unchecked)]
-pub fn mpm_pcg_build_diag_kernel(
-    grid: &[f32],
-    pcg_diag_cm: &mut [f32],
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    d_unit: f32,
-) {
+pub fn mpm_pcg_build_diag_kernel(grid: &[f32], pcg_diag_cm: &mut [f32], nx: u32, ny: u32, nz: u32, d_unit: f32) {
     let n_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_256) + UNIT_POS;
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -2041,7 +1959,6 @@ pub fn mpm_pcg_build_diag_kernel(
 /// velocity so the implicit volumetric operator sees wall impacts), copies to `pcg_p`, and
 /// reduces `||M v*||^2` -> `pcg_reduce[5]`.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn mpm_pcg_prepare_vel_native_kernel(
     grid: &mut [f32],
     pcg_p: &mut [f32],
@@ -2132,7 +2049,6 @@ pub fn mpm_pcg_prepare_vel_native_kernel(
 }
 
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn mpm_pcg_prepare_vel_cas_kernel(
     grid: &mut [f32],
     pcg_p: &mut [f32],
@@ -2271,7 +2187,6 @@ fn eval_cell_walsh_cube(
 
 /// Evaluates Q1 cell-centered symmetric strain-rate stress and 4 Flanagan-Belytschko hourglass modes.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn mpm_pcg_cell_eval_kernel(
     pcg_p: &[f32],
     pcg_diag_cm: &[f32],
@@ -2317,8 +2232,7 @@ pub fn mpm_pcg_cell_eval_kernel(
 
     let (g00, g01, g02, hxy0, hyz0, hzx0, hxyz0) = eval_cell_walsh_cube(pcg_p, 0usize, b00, b01, b10, b11);
     let (g10, g11, g12, hxy1, hyz1, hzx1, hxyz1) = eval_cell_walsh_cube(pcg_p, n_nodes, b00, b01, b10, b11);
-    let (g20, g21, g22, hxy2, hyz2, hzx2, hxyz2) =
-        eval_cell_walsh_cube(pcg_p, 2usize * n_nodes, b00, b01, b10, b11);
+    let (g20, g21, g22, hxy2, hyz2, hzx2, hxyz2) = eval_cell_walsh_cube(pcg_p, 2usize * n_nodes, b00, b01, b10, b11);
 
     let dxx = g00;
     let dyy = g11;
@@ -2354,7 +2268,6 @@ pub fn mpm_pcg_cell_eval_kernel(
 
 /// Gathers cell stresses and hourglass modes onto nodes: `pcg_q = K * p`.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn mpm_pcg_node_kv_kernel(
     cell_stress: &[f32],
     cell_hg_a: &[f32],
@@ -2571,10 +2484,7 @@ pub fn mpm_pcg_init_rzp_cas_kernel(
 /// Initializes on-device PCG tolerance `tol2 -> pcg_scalars[3]` and early-exit convergence flag
 /// `done -> pcg_scalars[2]` directly from `pcg_reduce[1, 2, 5]`, avoiding an init host readback.
 #[cube(launch_unchecked)]
-pub fn mpm_pcg_init_scalars_kernel(
-    pcg_reduce: &[f32],
-    pcg_scalars: &mut [f32],
-) {
+pub fn mpm_pcg_init_scalars_kernel(pcg_reduce: &[f32], pcg_scalars: &mut [f32]) {
     if UNIT_POS != 0u32 {
         terminate!();
     }
@@ -2582,11 +2492,7 @@ pub fn mpm_pcg_init_scalars_kernel(
     let rz = pcg_reduce[2usize];
     let rhs_norm2 = pcg_reduce[5usize];
     let scaled = 1.0e-12_f32 * rhs_norm2;
-    let tol2 = if scaled > 1.0e-36_f32 {
-        scaled
-    } else {
-        1.0e-36_f32
-    };
+    let tol2 = if scaled > 1.0e-36_f32 { scaled } else { 1.0e-36_f32 };
     pcg_scalars[3usize] = tol2;
     if is_finite_pos_f32(rhs_norm2)
         && is_finite_pos_f32(r_norm2)
@@ -2707,10 +2613,7 @@ pub fn mpm_pcg_mass_dot_cas_kernel(
 
 /// Computes `alpha = rz / pq` on-device and clears `r_norm2_new, rz_new`.
 #[cube(launch_unchecked)]
-pub fn mpm_pcg_scalar_alpha_kernel(
-    pcg_reduce: &mut [f32],
-    pcg_scalars: &mut [f32],
-) {
+pub fn mpm_pcg_scalar_alpha_kernel(pcg_reduce: &mut [f32], pcg_scalars: &mut [f32]) {
     if UNIT_POS != 0u32 {
         terminate!();
     }
@@ -2738,12 +2641,7 @@ pub fn mpm_pcg_scalar_alpha_kernel(
 
 /// Updates grid velocity `v += alpha * p`.
 #[cube(launch_unchecked)]
-pub fn mpm_pcg_update_v_kernel(
-    grid: &mut [f32],
-    pcg_p: &[f32],
-    pcg_scalars: &[f32],
-    n_nodes: u32,
-) {
+pub fn mpm_pcg_update_v_kernel(grid: &mut [f32], pcg_p: &[f32], pcg_scalars: &[f32], n_nodes: u32) {
     if pcg_scalars[2usize] > 0.5_f32 {
         terminate!();
     }
@@ -2875,10 +2773,7 @@ pub fn mpm_pcg_update_rz_cas_kernel(
 
 /// Computes `beta = rz_new / rz` on-device, advances `r_norm2/rz`, and clears `pq`.
 #[cube(launch_unchecked)]
-pub fn mpm_pcg_scalar_beta_kernel(
-    pcg_reduce: &mut [f32],
-    pcg_scalars: &mut [f32],
-) {
+pub fn mpm_pcg_scalar_beta_kernel(pcg_reduce: &mut [f32], pcg_scalars: &mut [f32]) {
     if UNIT_POS != 0u32 {
         terminate!();
     }
@@ -2929,20 +2824,14 @@ pub fn mpm_pcg_update_p_kernel(
         let beta = pcg_scalars[1usize];
         pcg_p[nidx] = pcg_r[nidx] * inv_d + beta * pcg_p[nidx];
         pcg_p[n_u + nidx] = pcg_r[n_u + nidx] * inv_d + beta * pcg_p[n_u + nidx];
-        pcg_p[2usize * n_u + nidx] =
-            pcg_r[2usize * n_u + nidx] * inv_d + beta * pcg_p[2usize * n_u + nidx];
+        pcg_p[2usize * n_u + nidx] = pcg_r[2usize * n_u + nidx] * inv_d + beta * pcg_p[2usize * n_u + nidx];
     }
 }
 
 /// Copies at most `out_count` deterministically strided particle `[x, y, z]` positions into
 /// a compact AoS staging buffer (`3 * out_count` floats).
 #[cube(launch_unchecked)]
-pub fn mpm_downsample_pos_kernel(
-    p_xv: &[f32],
-    out_pos: &mut [f32],
-    np: u32,
-    out_count: u32,
-) {
+pub fn mpm_downsample_pos_kernel(p_xv: &[f32], out_pos: &mut [f32], np: u32, out_count: u32) {
     let k = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_256) + UNIT_POS;
     if k >= out_count {
         terminate!();
@@ -2956,11 +2845,7 @@ pub fn mpm_downsample_pos_kernel(
         (k * q + (k * r) / out_count) as usize
     } else {
         let est = ((k as f32) * ((np as f32) / (out_count as f32))).floor() as u32;
-        if est >= np {
-            (np - 1u32) as usize
-        } else {
-            est as usize
-        }
+        if est >= np { (np - 1u32) as usize } else { est as usize }
     };
     let ko = (k as usize) * 3usize;
     out_pos[ko] = p_xv[idx];
@@ -3010,21 +2895,11 @@ pub fn mpm_grid_update_native_kernel(
     }
 
     let inv_m = 1.0_f32 / mi;
-    let mut vx = if vel_ready == 0u32 {
-        grid[n_nodes + nidx] * inv_m + dt * gx
-    } else {
-        grid[n_nodes + nidx]
-    };
-    let mut vy = if vel_ready == 0u32 {
-        grid[2usize * n_nodes + nidx] * inv_m + dt * gy
-    } else {
-        grid[2usize * n_nodes + nidx]
-    };
-    let mut vz = if vel_ready == 0u32 {
-        grid[3usize * n_nodes + nidx] * inv_m + dt * gz
-    } else {
-        grid[3usize * n_nodes + nidx]
-    };
+    let mut vx = if vel_ready == 0u32 { grid[n_nodes + nidx] * inv_m + dt * gx } else { grid[n_nodes + nidx] };
+    let mut vy =
+        if vel_ready == 0u32 { grid[2usize * n_nodes + nidx] * inv_m + dt * gy } else { grid[2usize * n_nodes + nidx] };
+    let mut vz =
+        if vel_ready == 0u32 { grid[3usize * n_nodes + nidx] * inv_m + dt * gz } else { grid[3usize * n_nodes + nidx] };
 
     let iz = nidx % nz_u;
     let tmp = nidx / nz_u;
@@ -3054,9 +2929,8 @@ pub fn mpm_grid_update_native_kernel(
         bi += 1usize;
     }
 
-    let (fx, fy, fz) = apply_wall_bc_cube(
-        ix, iy, iz, nx as usize, ny_u, nz_u, wall_mu, side_mu, floor_face, vx, vy, vz,
-    );
+    let (fx, fy, fz) =
+        apply_wall_bc_cube(ix, iy, iz, nx as usize, ny_u, nz_u, wall_mu, side_mu, floor_face, vx, vy, vz);
     grid[n_nodes + nidx] = fx;
     grid[2usize * n_nodes + nidx] = fy;
     grid[3usize * n_nodes + nidx] = fz;
@@ -3104,21 +2978,11 @@ pub fn mpm_grid_update_cas_kernel(
     }
 
     let inv_m = 1.0_f32 / mi;
-    let mut vx = if vel_ready == 0u32 {
-        grid[n_nodes + nidx] * inv_m + dt * gx
-    } else {
-        grid[n_nodes + nidx]
-    };
-    let mut vy = if vel_ready == 0u32 {
-        grid[2usize * n_nodes + nidx] * inv_m + dt * gy
-    } else {
-        grid[2usize * n_nodes + nidx]
-    };
-    let mut vz = if vel_ready == 0u32 {
-        grid[3usize * n_nodes + nidx] * inv_m + dt * gz
-    } else {
-        grid[3usize * n_nodes + nidx]
-    };
+    let mut vx = if vel_ready == 0u32 { grid[n_nodes + nidx] * inv_m + dt * gx } else { grid[n_nodes + nidx] };
+    let mut vy =
+        if vel_ready == 0u32 { grid[2usize * n_nodes + nidx] * inv_m + dt * gy } else { grid[2usize * n_nodes + nidx] };
+    let mut vz =
+        if vel_ready == 0u32 { grid[3usize * n_nodes + nidx] * inv_m + dt * gz } else { grid[3usize * n_nodes + nidx] };
 
     let iz = nidx % nz_u;
     let tmp = nidx / nz_u;
@@ -3148,9 +3012,8 @@ pub fn mpm_grid_update_cas_kernel(
         bi += 1usize;
     }
 
-    let (fx, fy, fz) = apply_wall_bc_cube(
-        ix, iy, iz, nx as usize, ny_u, nz_u, wall_mu, side_mu, floor_face, vx, vy, vz,
-    );
+    let (fx, fy, fz) =
+        apply_wall_bc_cube(ix, iy, iz, nx as usize, ny_u, nz_u, wall_mu, side_mu, floor_face, vx, vy, vz);
     grid[n_nodes + nidx] = fx;
     grid[2usize * n_nodes + nidx] = fy;
     grid[3usize * n_nodes + nidx] = fz;
@@ -3408,10 +3271,7 @@ pub fn mpm_g2p_kernel(
             let jp_new = (p_mjp[np_u + p] * (det_tr / det_c)).clamp(0.05_f32, 20.0_f32);
             p_mjp[np_u + p] = jp_new;
 
-            let h_fac = (hardening * (1.0_f32 - jp_new))
-                .clamp(-10.0_f32, 3.0_f32)
-                .exp()
-                .min(20.0_f32);
+            let h_fac = (hardening * (1.0_f32 - jp_new)).clamp(-10.0_f32, 3.0_f32).exp().min(20.0_f32);
             let mu_e = mu0 * h_fac;
             let lam_e = lam0 * h_fac;
             let je = det_c.max(0.05_f32);
@@ -3481,7 +3341,6 @@ pub fn mpm_g2p_kernel(
 /// (native f32 atomic wrench path). Prevents thin blades (thickness <= dx) from tunneling between
 /// Eulerian grid nodes while conserving exact action-reaction impulses.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn mpm_particle_collide_native_kernel(
     p_xv: &mut [f32],
     p_mjp: &[f32],
@@ -3524,7 +3383,21 @@ pub fn mpm_particle_collide_native_kernel(
     let mut bi = 0usize;
     while bi < nb {
         let (hit, imp_hit, npx, npy, npz, nvx, nvy, nvz, arm_x, arm_y) = project_particle_body_cube(
-            xox, xoy, xoz, px, py, pz, vx, vy, vz, dt, dx, bodies, sdf_data, bi, sub_elapsed,
+            xox,
+            xoy,
+            xoz,
+            px,
+            py,
+            pz,
+            vx,
+            vy,
+            vz,
+            dt,
+            dx,
+            bodies,
+            sdf_data,
+            bi,
+            sub_elapsed,
         );
         if hit {
             hit_any = true;
@@ -3570,7 +3443,6 @@ pub fn mpm_particle_collide_native_kernel(
 /// Post-G2P particle-level rigid-body SDF non-penetration and Coulomb friction projection
 /// (CAS atomic wrench path for WebGPU / Metal).
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn mpm_particle_collide_cas_kernel(
     p_xv: &mut [f32],
     p_mjp: &[f32],
@@ -3613,7 +3485,21 @@ pub fn mpm_particle_collide_cas_kernel(
     let mut bi = 0usize;
     while bi < nb {
         let (hit, imp_hit, npx, npy, npz, nvx, nvy, nvz, arm_x, arm_y) = project_particle_body_cube(
-            xox, xoy, xoz, px, py, pz, vx, vy, vz, dt, dx, bodies, sdf_data, bi, sub_elapsed,
+            xox,
+            xoy,
+            xoz,
+            px,
+            py,
+            pz,
+            vx,
+            vy,
+            vz,
+            dt,
+            dx,
+            bodies,
+            sdf_data,
+            bi,
+            sub_elapsed,
         );
         if hit {
             hit_any = true;
@@ -3660,9 +3546,7 @@ pub fn mpm_particle_collide_cas_kernel(
 fn clean_speed_sq_bits(v2: f32) -> u32 {
     let bits = u32::reinterpret(v2);
     let is_zero = v2 == 0.0_f32;
-    let is_bad = !is_zero
-        && (((bits & 0x7F80_0000_u32) == 0x7F80_0000_u32)
-            || ((bits & 0x8000_0000_u32) != 0u32));
+    let is_bad = !is_zero && (((bits & 0x7F80_0000_u32) == 0x7F80_0000_u32) || ((bits & 0x8000_0000_u32) != 0u32));
     if is_bad {
         comptime!(NON_FINITE_SENTINEL_BITS)
     } else if is_zero {
@@ -3686,11 +3570,7 @@ fn encode_ordered_f32_bits(v: f32) -> u32 {
 
 #[inline]
 fn decode_ordered_u32(ord: u32) -> f32 {
-    let bits = if (ord & 0x8000_0000) != 0 {
-        ord ^ 0x8000_0000
-    } else {
-        !ord
-    };
+    let bits = if (ord & 0x8000_0000) != 0 { ord ^ 0x8000_0000 } else { !ord };
     f32::from_bits(bits)
 }
 
@@ -4044,11 +3924,8 @@ impl MpmGpuEngine {
         let has_tau_cache = matches!(params.material, MaterialKind::Sand | MaterialKind::Snow);
         let p_ftau_len = if has_tau_cache { 15usize * np } else { 9usize * np };
         let grid_bytes = (4usize * cfg.n_nodes * 4) as u64;
-        let imp_max_bytes = if params.solver_mode == SolverMode::Implicit {
-            (6usize * cfg.n_nodes * 4) as u64
-        } else {
-            0
-        };
+        let imp_max_bytes =
+            if params.solver_mode == SolverMode::Implicit { (6usize * cfg.n_nodes * 4) as u64 } else { 0 };
         let max_part_bytes = (p_ftau_len.max(9 * np) * 4) as u64;
         if caps.max_storage_buffer_binding_size > 0
             && (grid_bytes.max(imp_max_bytes) > caps.max_storage_buffer_binding_size
@@ -4186,35 +4063,22 @@ impl MpmGpuEngine {
     }
 
     /// Advances over macro interval `dt` [s] on GPU and reads back compact summary + wrenches.
-    pub fn step_macro(
-        &mut self,
-        dt: f64,
-        bodies: &[RigidBodyState],
-    ) -> Result<(StepStats, Vec<RigidWrench>), String> {
+    pub fn step_macro(&mut self, dt: f64, bodies: &[RigidBodyState]) -> Result<(StepStats, Vec<RigidWrench>), String> {
         if !(dt.is_finite() && dt >= 0.0) {
             return Err("step dt must be finite and >= 0".into());
         }
         if dt == 0.0 {
             let stats = self.read_stats(0)?;
-            let wrenches = bodies
-                .iter()
-                .map(|b| RigidWrench {
-                    id: b.id,
-                    force: [0.0; 3],
-                    torque: [0.0; 3],
-                })
-                .collect();
+            let wrenches = bodies.iter().map(|b| RigidWrench { id: b.id, force: [0.0; 3], torque: [0.0; 3] }).collect();
             return Ok((stats, wrenches));
         }
 
         let nb = bodies.len();
         if nb > self.bodies_cap {
             self.bodies_cap = nb.next_power_of_two();
-            self.bodies_buf =
-                HostStaging::upload_slice(&self.client, &vec![0.0_f32; self.bodies_cap * BODY_STRIDE]);
+            self.bodies_buf = HostStaging::upload_slice(&self.client, &vec![0.0_f32; self.bodies_cap * BODY_STRIDE]);
             self.wrenches_cap = self.bodies_cap;
-            self.wrenches_buf =
-                HostStaging::upload_slice(&self.client, &vec![0.0_f32; self.wrenches_cap * 6]);
+            self.wrenches_buf = HostStaging::upload_slice(&self.client, &vec![0.0_f32; self.wrenches_cap * 6]);
         }
 
         // Clear wrench & stats accumulators
@@ -4224,27 +4088,18 @@ impl MpmGpuEngine {
             .iter()
             .map(|b| (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]).sqrt())
             .fold(0.0_f64, f64::max);
-        let (n_sub, dt_sub) = self
-            .params
-            .substeps_for(&self.cfg, dt, self.last_max_speed.max(body_max_v));
+        let (n_sub, dt_sub) = self.params.substeps_for(&self.cfg, dt, self.last_max_speed.max(body_max_v));
         let dt_f32 = dt_sub as f32;
         let dx_f32 = self.params.dx as f32;
         let inv_dx = 1.0_f32 / dx_f32;
-        let [nx, ny, nz] = [
-            self.cfg.dims[0] as u32,
-            self.cfg.dims[1] as u32,
-            self.cfg.dims[2] as u32,
-        ];
+        let [nx, ny, nz] = [self.cfg.dims[0] as u32, self.cfg.dims[1] as u32, self.cfg.dims[2] as u32];
         let n_nodes = self.cfg.n_nodes;
         let mat_code = material_code(self.params.material);
         let native_f32_atomic = self.caps.shader_float32_atomic;
 
         // Resolve per-body mesh SDF metadata (pre-registered or inline)
-        let has_inline_sdf = bodies
-            .iter()
-            .any(|b| b.kind == RigidBodyKind::MeshSdf && b.mesh_sdf.is_some());
-        let mut step_sdf_meta: Vec<([f32; 3], f32, [u32; 3], u32)> =
-            vec![([0.0; 3], 1.0, [0; 3], 0); nb];
+        let has_inline_sdf = bodies.iter().any(|b| b.kind == RigidBodyKind::MeshSdf && b.mesh_sdf.is_some());
+        let mut step_sdf_meta: Vec<([f32; 3], f32, [u32; 3], u32)> = vec![([0.0; 3], 1.0, [0; 3], 0); nb];
         let (active_sdf_buf, active_sdf_len) = if has_inline_sdf {
             let mut combined = self.registered_sdf_values.clone();
             for (bi, b) in bodies.iter().enumerate() {
@@ -4288,11 +4143,7 @@ impl MpmGpuEngine {
         if nb > 0 {
             let mut body_packed = vec![0.0_f32; nb * BODY_STRIDE];
             pack_bodies(bodies, &step_sdf_meta, &mut body_packed);
-            HostStaging::write_bytes(
-                &self.client,
-                &self.bodies_buf,
-                bytemuck::cast_slice(&body_packed),
-            );
+            HostStaging::write_bytes(&self.client, &self.bodies_buf, bytemuck::cast_slice(&body_packed));
         }
 
         let is_implicit = self.params.solver_mode == SolverMode::Implicit;
@@ -4305,11 +4156,7 @@ impl MpmGpuEngine {
         let alpha_mu = dt_f32 * dt_f32 * (self.cfg.implicit_shear_speed_sq as f32) * inv_dx2 + visc_alpha;
         let alpha_lam = dt_f32 * dt_f32 * (self.cfg.implicit_lame_speed_sq as f32) * inv_dx2;
         let alpha_hg = 0.25_f32 * (2.0_f32 * alpha_mu + alpha_lam);
-        let vel_ready: u32 = if is_implicit && (alpha_mu > 0.0_f32 || alpha_lam > 0.0_f32) {
-            1
-        } else {
-            0
-        };
+        let vel_ready: u32 = if is_implicit && (alpha_mu > 0.0_f32 || alpha_lam > 0.0_f32) { 1 } else { 0 };
         let d_unit = (4.0_f32 * alpha_mu + alpha_lam) / 16.0_f32 + 0.5_f32 * alpha_hg;
         let max_wg = self.caps.max_workgroups_per_dim.clamp(1, MAX_GRID_X);
         let n_groups_grid = (n_nodes as u32).div_ceil(WORKGROUP_256).clamp(1, max_wg);
@@ -4601,7 +4448,6 @@ impl MpmGpuEngine {
         Ok((stats, wrenches))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_implicit_gpu(
         &self,
         nx: u32,
@@ -4664,15 +4510,12 @@ impl MpmGpuEngine {
                 nz,
                 d_unit,
             );
-            let hi_ix = (((self.params.box_max[0] - self.cfg.origin[0]) / self.params.dx) - 1e-6)
-                .ceil()
-                .max(0.0) as u32;
-            let hi_iy = (((self.params.box_max[1] - self.cfg.origin[1]) / self.params.dx) - 1e-6)
-                .ceil()
-                .max(0.0) as u32;
-            let hi_iz = (((self.params.box_max[2] - self.cfg.origin[2]) / self.params.dx) - 1e-6)
-                .ceil()
-                .max(0.0) as u32;
+            let hi_ix =
+                (((self.params.box_max[0] - self.cfg.origin[0]) / self.params.dx) - 1e-6).ceil().max(0.0) as u32;
+            let hi_iy =
+                (((self.params.box_max[1] - self.cfg.origin[1]) / self.params.dx) - 1e-6).ceil().max(0.0) as u32;
+            let hi_iz =
+                (((self.params.box_max[2] - self.cfg.origin[2]) / self.params.dx) - 1e-6).ceil().max(0.0) as u32;
             if native_f32_atomic {
                 mpm_pcg_prepare_vel_native_kernel::launch_unchecked(
                     &self.client,
@@ -5002,11 +4845,7 @@ impl MpmGpuEngine {
             particle_count: self.np,
             total_mass,
             kinetic_energy: ke,
-            com: [
-                f64::from(sums[2]) * inv_m,
-                f64::from(sums[3]) * inv_m,
-                f64::from(sums[4]) * inv_m,
-            ],
+            com: [f64::from(sums[2]) * inv_m, f64::from(sums[3]) * inv_m, f64::from(sums[4]) * inv_m],
             max_speed: f64::from(v2_max.max(0.0).sqrt()),
             bbox_min,
             bbox_max,
@@ -5017,10 +4856,7 @@ impl MpmGpuEngine {
     pub fn read_stats(&self, substeps: u32) -> Result<StepStats, String> {
         self.clear_stats_buffers();
         self.launch_stats_kernel();
-        let raw = HostStaging::read_many_sync(
-            &self.client,
-            vec![self.stats_sums.clone(), self.stats_max_v2.clone()],
-        )?;
+        let raw = HostStaging::read_many_sync(&self.client, vec![self.stats_sums.clone(), self.stats_max_v2.clone()])?;
         self.parse_stats_bytes(&raw[0], &raw[1], substeps)
     }
 
@@ -5073,11 +4909,7 @@ impl MpmGpuEngine {
     }
 }
 
-fn pack_bodies(
-    bodies: &[RigidBodyState],
-    sdf_meta: &[([f32; 3], f32, [u32; 3], u32)],
-    dst: &mut [f32],
-) {
+fn pack_bodies(bodies: &[RigidBodyState], sdf_meta: &[([f32; 3], f32, [u32; 3], u32)], dst: &mut [f32]) {
     for (bi, b) in bodies.iter().enumerate() {
         let o = bi * BODY_STRIDE;
         dst[o] = (b.kind as u32) as f32;
@@ -5101,10 +4933,7 @@ fn pack_bodies(
         dst[o + 18] = b.offset[1] as f32;
         dst[o + 19] = b.offset[2] as f32;
         dst[o + 20] = b.mu as f32;
-        let (so, sh, sdims, soff) = sdf_meta
-            .get(bi)
-            .copied()
-            .unwrap_or(([0.0; 3], 1.0, [0; 3], 0));
+        let (so, sh, sdims, soff) = sdf_meta.get(bi).copied().unwrap_or(([0.0; 3], 1.0, [0; 3], 0));
         dst[o + 21] = so[0];
         dst[o + 22] = so[1];
         dst[o + 23] = so[2];
@@ -5121,11 +4950,7 @@ fn pack_bodies(
 #[inline]
 pub fn pcg_init_scalars_host(r_norm2: f32, rz: f32, rhs_norm2: f32) -> (f32, f32) {
     let scaled = 1.0e-12_f32 * rhs_norm2;
-    let tol2 = if scaled > 1.0e-36_f32 {
-        scaled
-    } else {
-        1.0e-36_f32
-    };
+    let tol2 = if scaled > 1.0e-36_f32 { scaled } else { 1.0e-36_f32 };
     let active = rhs_norm2.is_finite()
         && rhs_norm2 > 0.0_f32
         && r_norm2.is_finite()
@@ -5141,7 +4966,6 @@ mod tests {
 
     /// Host mirror of the workgroup-coalesced P2G scatter (same-cell run reduction + overlapping
     /// z-pencil carry) returning `(grid_4n, global_atomic_node_writes)` for parity verification.
-    #[allow(clippy::too_many_arguments)]
     fn p2g_coalesced_workgroup_host(
         nx: usize,
         ny: usize,
@@ -5192,13 +5016,7 @@ mod tests {
                         0.5_f32 * (f - 0.5_f32) * (f - 0.5_f32),
                     ];
                 }
-                if bx >= 0
-                    && bx + 2 < nx as i32
-                    && by >= 0
-                    && by + 2 < ny as i32
-                    && bz >= 0
-                    && bz + 2 < nz as i32
-                {
+                if bx >= 0 && bx + 2 < nx as i32 && by >= 0 && by + 2 < ny as i32 && bz >= 0 && bz + 2 < nz as i32 {
                     keys[up] = (((bx as u32) * (ny as u32) + (by as u32)) * (nz as u32)) + (bz as u32);
                 }
             }
@@ -5351,25 +5169,14 @@ mod tests {
                             }
                             emit(nidx0, c0[0], c0[1], c0[2], c0[3]);
                             if !has_next[up] {
-                                let mut c1 = [
-                                    sh_carry[up][0],
-                                    sh_carry[up][1],
-                                    sh_carry[up][2],
-                                    sh_carry[up][3],
-                                ];
+                                let mut c1 = [sh_carry[up][0], sh_carry[up][1], sh_carry[up][2], sh_carry[up][3]];
                                 if has_prev[up] {
                                     for c in 0..4 {
                                         c1[c] += sh_carry[prev_head[up]][4 + c];
                                     }
                                 }
                                 emit(nidx0 + 1, c1[0], c1[1], c1[2], c1[3]);
-                                emit(
-                                    nidx0 + 2,
-                                    sh_carry[up][4],
-                                    sh_carry[up][5],
-                                    sh_carry[up][6],
-                                    sh_carry[up][7],
-                                );
+                                emit(nidx0 + 2, sh_carry[up][4], sh_carry[up][5], sh_carry[up][6], sh_carry[up][7]);
                             }
                         }
                     }
@@ -5499,9 +5306,7 @@ mod tests {
                     let pz = (iz as f32 + 0.5) * 0.5 * dx;
                     let f = (idx as f32) * 0.013;
                     particles.push([px, py, pz, 0.2 * f.sin(), -0.15 * f.cos(), 0.3, 0.02 + 0.001 * (idx % 5) as f32]);
-                    q_mats.push([
-                        0.1, -0.02, 0.03, -0.02, 0.08, 0.01, 0.03, 0.01, -0.05,
-                    ]);
+                    q_mats.push([0.1, -0.02, 0.03, -0.02, 0.08, 0.01, 0.03, 0.01, -0.05]);
                     idx += 1;
                 }
             }
@@ -5509,12 +5314,12 @@ mod tests {
 
         // Also append non-monotonic & gap-2 & singleton patterns in an extra workgroup
         let extra = [
-            [0.21, 0.21, 0.11, 0.1, -0.2, 0.3, 0.05], // cell z=2
-            [0.21, 0.21, 0.21, -0.1, 0.2, 0.1, 0.04], // cell z=4 (gap of 2)
-            [0.21, 0.21, 0.26, 0.2, 0.1, -0.3, 0.03], // cell z=5 (+1)
-            [0.21, 0.21, 0.16, 0.3, -0.1, 0.2, 0.06], // cell z=3 (non-monotonic jump back)
+            [0.21, 0.21, 0.11, 0.1, -0.2, 0.3, 0.05],  // cell z=2
+            [0.21, 0.21, 0.21, -0.1, 0.2, 0.1, 0.04],  // cell z=4 (gap of 2)
+            [0.21, 0.21, 0.26, 0.2, 0.1, -0.3, 0.03],  // cell z=5 (+1)
+            [0.21, 0.21, 0.16, 0.3, -0.1, 0.2, 0.06],  // cell z=3 (non-monotonic jump back)
             [0.01, 0.01, 0.01, -0.2, 0.3, -0.1, 0.02], // boundary (bx=0, invalid or edge)
-            [0.48, 0.48, 0.58, 0.1, 0.2, 0.3, 0.02], // near upper boundary (invalid key)
+            [0.48, 0.48, 0.58, 0.1, 0.2, 0.3, 0.02],   // near upper boundary (invalid key)
         ];
         for (k, p) in extra.iter().enumerate() {
             particles.push(*p);
@@ -5522,15 +5327,11 @@ mod tests {
         }
 
         let ref_grid = p2g_direct_ref_host(nx, ny, nz, dx, ox, oy, oz, &particles, &q_mats);
-        let (coal_grid, atomic_nodes) =
-            p2g_coalesced_workgroup_host(nx, ny, nz, dx, ox, oy, oz, &particles, &q_mats);
+        let (coal_grid, atomic_nodes) = p2g_coalesced_workgroup_host(nx, ny, nz, dx, ox, oy, oz, &particles, &q_mats);
 
         assert_eq!(ref_grid.len(), coal_grid.len());
         for (i, (&r, &c)) in ref_grid.iter().zip(coal_grid.iter()).enumerate() {
-            assert!(
-                (r - c).abs() <= 1.0e-5 * r.abs().max(1.0),
-                "node slot {i} mismatch: ref={r}, coalesced={c}"
-            );
+            assert!((r - c).abs() <= 1.0e-5 * r.abs().max(1.0), "node slot {i} mismatch: ref={r}, coalesced={c}");
         }
         // Direct scatter issues 27 node atomics per interior particle; coalescing should cut by > 3x
         let direct_est = particles.len() * 27;

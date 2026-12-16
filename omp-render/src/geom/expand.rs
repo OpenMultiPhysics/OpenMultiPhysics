@@ -66,11 +66,29 @@ pub struct ExpandInput<'a> {
 
 impl<'a> ExpandInput<'a> {
     pub fn tubes(points: &'a [[f32; 4]], radius: f32) -> Self {
-        Self { kind: ExpandKind::Tube, points, vectors: &[], radius, glyph_scale: 1.0, right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: None }
+        Self {
+            kind: ExpandKind::Tube,
+            points,
+            vectors: &[],
+            radius,
+            glyph_scale: 1.0,
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            color: None,
+        }
     }
 
     pub fn glyphs(points: &'a [[f32; 4]], vectors: &'a [[f32; 4]], radius: f32, glyph_scale: f32) -> Self {
-        Self { kind: ExpandKind::Glyph, points, vectors, radius, glyph_scale, right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: None }
+        Self {
+            kind: ExpandKind::Glyph,
+            points,
+            vectors,
+            radius,
+            glyph_scale,
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            color: None,
+        }
     }
 
     pub fn particles(points: &'a [[f32; 4]], radius: f32, right: [f32; 3], up: [f32; 3]) -> Self {
@@ -125,8 +143,18 @@ impl ExpandGpu {
             kind: input.kind,
             items,
             params: buffer_with(rd, "expand params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&ex)),
-            points: buffer_with(rd, "expand points", st, bytemuck::cast_slice(&input.points[..n.min(input.points.len())])),
-            vectors: buffer_with(rd, "expand vectors", st, bytemuck::cast_slice(&input.vectors[..(items as usize).min(input.vectors.len())])),
+            points: buffer_with(
+                rd,
+                "expand points",
+                st,
+                bytemuck::cast_slice(&input.points[..n.min(input.points.len())]),
+            ),
+            vectors: buffer_with(
+                rd,
+                "expand vectors",
+                st,
+                bytemuck::cast_slice(&input.vectors[..(items as usize).min(input.vectors.len())]),
+            ),
         }
     }
 
@@ -144,12 +172,30 @@ impl ExpandGpu {
 }
 
 fn ro_storage(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None }
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 fn input_layout_entries(vis: wgpu::ShaderStages) -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
-        wgpu::BindGroupLayoutEntry { binding: 1, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: vis,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
         ro_storage(2, vis),
         ro_storage(3, vis),
     ]
@@ -182,30 +228,63 @@ impl ExpandCx {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 8,
             visibility: vis,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         });
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("expand cx bgl"), entries: &entries });
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("expand cx layout"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("expand cx bgl"),
+            entries: &entries,
+        });
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("expand cx layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
         let src = source(&[DRAW_WGSL, EXPAND_WGSL, EXPAND_CX_WGSL]);
         let pipeline = with_error_scopes(rd, || {
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("geom_expand_cx"), source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)) });
-            rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("ex_cx_main"), layout: Some(&layout), module: &module, entry_point: Some("ex_cx_main"), compilation_options: Default::default(), cache: None })
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("geom_expand_cx"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)),
+            });
+            rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ex_cx_main"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("ex_cx_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
         })
         .map_err(|e| format!("geom_expand_cx.wgsl: {e}"))?;
         Ok(Self { pipeline, bgl, tris: None, capacity: 0, count: 0 })
     }
 
     /// Records the expansion of `input` into the triangle buffer.
-    pub fn record(&mut self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, input: &ExpandGpu) -> Result<(), String> {
+    pub fn record(
+        &mut self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        input: &ExpandGpu,
+    ) -> Result<(), String> {
         let total = input.triangles();
         if total > self.capacity {
             let cap = total.max(self.capacity.saturating_mul(2)).max(256);
             let bytes = cap as u64 * 3 * VERTEX_STRIDE;
-            if bytes > rd.device.limits().max_storage_buffer_binding_size as u64 || bytes > rd.device.limits().max_buffer_size {
+            if bytes > rd.device.limits().max_storage_buffer_binding_size as u64
+                || bytes > rd.device.limits().max_buffer_size
+            {
                 return Err(format!("{total} triangles need more than the device's buffer limits allow"));
             }
-            self.tris = Some(buffer_empty(rd, "expand triangles", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC, bytes));
+            self.tris = Some(buffer_empty(
+                rd,
+                "expand triangles",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+                bytes,
+            ));
             self.capacity = cap;
         }
         self.count = total;
@@ -215,10 +294,15 @@ impl ExpandCx {
         }
         let mut entries = input_bind_entries(input);
         entries.push(wgpu::BindGroupEntry { binding: 8, resource: tris.as_entire_binding() });
-        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("expand cx bind"), layout: &self.bgl, entries: &entries });
+        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("expand cx bind"),
+            layout: &self.bgl,
+            entries: &entries,
+        });
         let groups = total.div_ceil(64);
         let (gx, gy) = if groups <= 65535 { (groups, 1) } else { (65535, groups.div_ceil(65535)) };
-        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("expand"), timestamp_writes: None });
+        let mut p =
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("expand"), timestamp_writes: None });
         p.set_pipeline(&self.pipeline);
         p.set_bind_group(0, &bind, &[]);
         p.dispatch_workgroups(gx, gy, 1);
@@ -235,7 +319,8 @@ impl ExpandCx {
     /// Expands `input` and returns its triangles (degenerate ones, of invalid items, left out) in the space of the points,
     /// for the BVH of the path tracer.
     pub fn readback_triangles(&mut self, rd: &RenderDevice, input: &ExpandGpu) -> Result<Vec<[[f32; 3]; 3]>, String> {
-        let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("expand readback") });
+        let mut enc =
+            rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("expand readback") });
         self.record(rd, &mut enc, input)?;
         rd.queue.submit([enc.finish()]);
         let (Some(tris), true) = (&self.tris, self.count > 0) else { return Ok(Vec::new()) };
@@ -243,7 +328,9 @@ impl ExpandCx {
         let f: Vec<f32> = bytemuck::pod_collect_to_vec(&raw);
         Ok(f.chunks_exact(24)
             .map(|t| [[t[0], t[1], t[2]], [t[8], t[9], t[10]], [t[16], t[17], t[18]]])
-            .filter(|t| t.iter().flatten().all(|c| c.is_finite()) && crate::geom::iso::area(std::slice::from_ref(t)) > 0.0)
+            .filter(|t| {
+                t.iter().flatten().all(|c| c.is_finite()) && crate::geom::iso::area(std::slice::from_ref(t)) > 0.0
+            })
             .collect())
     }
 }
@@ -258,7 +345,12 @@ pub struct ExpandMs {
 }
 
 impl ExpandMs {
-    pub fn new(rd: &RenderDevice, color: wgpu::TextureFormat, depth: wgpu::TextureFormat, samples: u32) -> Result<Self, String> {
+    pub fn new(
+        rd: &RenderDevice,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Result<Self, String> {
         if !rd.request.mesh_shaders {
             return Err("the device was created without mesh shaders".into());
         }
@@ -266,25 +358,52 @@ impl ExpandMs {
         let mut entries = vec![wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: mesh,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         }];
         entries.extend(input_layout_entries(mesh));
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("expand ms bgl"), entries: &entries });
+        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("expand ms bgl"),
+            entries: &entries,
+        });
         let frag = FragGroup::new(rd);
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("expand ms layout"), bind_group_layouts: &[Some(&bgl), Some(&frag.layout)], immediate_size: 0 });
-        let src = format!("enable wgpu_mesh_shader;\n{}", source(&[DRAW_WGSL, EXPAND_WGSL, EXPAND_MS_WGSL, &frag_wgsl()]));
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("expand ms layout"),
+            bind_group_layouts: &[Some(&bgl), Some(&frag.layout)],
+            immediate_size: 0,
+        });
+        let src =
+            format!("enable wgpu_mesh_shader;\n{}", source(&[DRAW_WGSL, EXPAND_WGSL, EXPAND_MS_WGSL, &frag_wgsl()]));
         let pipeline = mesh_pipeline(rd, "geom_expand_ms", src, &layout, None, "ex_ms", color, depth, samples)?;
         Ok(Self { pipeline, bgl, frag })
     }
 
     /// Records the render pass of the expansion of `input` into `color` (resolved into `resolve` when multisampled) and `depth`.
-    pub fn record(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, frame: &FrameUniforms, input: &ExpandGpu, color: &wgpu::TextureView, resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView, clear: wgpu::Color) -> Result<(), String> {
+    pub fn record(
+        &self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        frame: &FrameUniforms,
+        input: &ExpandGpu,
+        color: &wgpu::TextureView,
+        resolve: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        clear: wgpu::Color,
+    ) -> Result<(), String> {
         let groups = input.items().div_ceil(input.kind().items_per_group());
-        let (gx, gy) = mesh_grid(rd, groups).ok_or_else(|| format!("{groups} mesh workgroups exceed the device's dispatch limits"))?;
+        let (gx, gy) = mesh_grid(rd, groups)
+            .ok_or_else(|| format!("{groups} mesh workgroups exceed the device's dispatch limits"))?;
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: frame.params.as_entire_binding() }];
         entries.extend(input_bind_entries(input));
-        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("expand ms bind"), layout: &self.bgl, entries: &entries });
+        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("expand ms bind"),
+            layout: &self.bgl,
+            entries: &entries,
+        });
         let frag_bind = self.frag.bind(rd, frame);
         let mut p = begin_draw_pass(enc, "expand ms draw", color, resolve, depth, clear);
         if groups > 0 {

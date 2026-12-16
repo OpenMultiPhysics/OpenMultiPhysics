@@ -8,10 +8,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use super::shaders::{self, *};
 use omp_core::pde::gpu::{
     Device, GpuError, GpuInfo, GpuKrylov, Precision, auto_min_nnz, disabled_by_env, resolve_precision, wants_gpu,
 };
-use super::shaders::{self, *};
 use omp_core::pde::krylov::{LinearOperator, SolveStats, SolverOptions, StopReason};
 use omp_core::pde::sparse::{CsrMatrix, Scalar, norm2};
 
@@ -192,7 +192,8 @@ impl Ctx {
     }
 
     fn pipeline<'a>(&self, pipes: &'a [wgpu::ComputePipeline], name: &str) -> &'a wgpu::ComputePipeline {
-        let i = shaders::ENTRIES.iter().position(|e| *e == name).unwrap_or_else(|| panic!("unknown GPU kernel '{name}'"));
+        let i =
+            shaders::ENTRIES.iter().position(|e| *e == name).unwrap_or_else(|| panic!("unknown GPU kernel '{name}'"));
         &pipes[i]
     }
 
@@ -201,11 +202,7 @@ impl Ctx {
             return Err(GpuError::Device(format!("device lost: {why}")));
         }
         let v = self.rd.take_errors();
-        if v.is_empty() {
-            Ok(())
-        } else {
-            Err(GpuError::Device(v.join("; ")))
-        }
+        if v.is_empty() { Ok(()) } else { Err(GpuError::Device(v.join("; "))) }
     }
 
     fn max_binding(&self) -> u64 {
@@ -223,7 +220,12 @@ impl Ctx {
 
     fn buffer_with(&self, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) -> Result<wgpu::Buffer, GpuError> {
         let size = (bytes.len() as u64).max(16).next_multiple_of(4);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: true,
+        });
         {
             let mut view = buf
                 .slice(..)
@@ -238,9 +240,7 @@ impl Ctx {
 
     fn take_cached(&self, key: &PatternKey, row_ptr: &[usize], col_idx: &[usize]) -> Option<CachedEntry> {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = guard
-            .iter()
-            .rposition(|e| e.key == *key && e.row_ptr == row_ptr && e.col_idx == col_idx)?;
+        let pos = guard.iter().rposition(|e| e.key == *key && e.row_ptr == row_ptr && e.col_idx == col_idx)?;
         Some(guard.remove(pos))
     }
 
@@ -502,9 +502,17 @@ impl GpuCsr {
             )));
         }
         let st = wgpu::BufferUsages::STORAGE;
-        let vecs = ctx.buffer_empty("omp-pde-gpu vectors", st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, vec_bytes);
+        let vecs = ctx.buffer_empty(
+            "omp-pde-gpu vectors",
+            st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            vec_bytes,
+        );
         let part = ctx.buffer_empty("omp-pde-gpu partials", st, (2 * self.nparts * e) as u64);
-        let sc = ctx.buffer_empty("omp-pde-gpu scalars", st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, (SC_LEN * e) as u64);
+        let sc = ctx.buffer_empty(
+            "omp-pde-gpu scalars",
+            st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            (SC_LEN * e) as u64,
+        );
         let rd = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
         let vstage = ctx.buffer_empty("omp-pde-gpu vector readback", rd, (self.n * e) as u64);
         let sstage = ctx.buffer_empty("omp-pde-gpu scalar readback", rd, (SC_LEN * e) as u64);
@@ -549,7 +557,8 @@ impl GpuCsr {
         iter: &[Step],
         reps: usize,
     ) {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("omp-pde-gpu"), timestamp_writes: None });
+        let mut pass =
+            enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("omp-pde-gpu"), timestamp_writes: None });
         pass.set_bind_group(0, &w.bind, &[]);
         let wide = self.nparts as u32;
         let mut run = |steps: &[Step]| {
@@ -587,7 +596,12 @@ impl GpuCsr {
     /// error of about `1e-7` (use the solvers, which refine in `f64`, when accuracy matters).
     pub fn spmv(&self, x: &[f64], y: &mut [f64]) -> Result<(), GpuError> {
         if x.len() != self.n || y.len() != self.n {
-            return Err(GpuError::Unsupported(format!("spmv: x {} and y {} must have {} entries", x.len(), y.len(), self.n)));
+            return Err(GpuError::Unsupported(format!(
+                "spmv: x {} and y {} must have {} entries",
+                x.len(),
+                y.len(),
+                self.n
+            )));
         }
         let pipes = self.ctx.pipelines(self.prec)?;
         let guard = self.work(NSLOTS_SPMV)?;
@@ -609,12 +623,26 @@ impl GpuCsr {
     /// Preconditioned CG on the GPU for symmetric positive definite `a` (the matrix that was uploaded), Jacobi
     /// preconditioner when `jacobi`. `x` holds the initial guess and receives the solution; see [`GpuCsr`] for the
     /// precision handling. Stops at `||b - A x|| <= max(rtol ||b||, atol)` with the true `f64` residual.
-    pub fn cg(&self, a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64], jacobi: bool, opts: &SolverOptions) -> Result<SolveStats, GpuError> {
+    pub fn cg(
+        &self,
+        a: &CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+        jacobi: bool,
+        opts: &SolverOptions,
+    ) -> Result<SolveStats, GpuError> {
         self.krylov(GpuKrylov::Cg, a, b, x, jacobi, opts)
     }
 
     /// Right-preconditioned BiCGStab on the GPU for a general nonsingular `a`; arguments as [`GpuCsr::cg`].
-    pub fn bicgstab(&self, a: &CsrMatrix<f64>, b: &[f64], x: &mut [f64], jacobi: bool, opts: &SolverOptions) -> Result<SolveStats, GpuError> {
+    pub fn bicgstab(
+        &self,
+        a: &CsrMatrix<f64>,
+        b: &[f64],
+        x: &mut [f64],
+        jacobi: bool,
+        opts: &SolverOptions,
+    ) -> Result<SolveStats, GpuError> {
         self.krylov(GpuKrylov::BiCgStab, a, b, x, jacobi, opts)
     }
 
@@ -664,7 +692,8 @@ impl GpuCsr {
             hist.push(rn / scale_h);
         }
         let mut iters = 0usize;
-        let mut breakdown: Option<String> = if rn.is_finite() { None } else { Some("non-finite initial residual".into()) };
+        let mut breakdown: Option<String> =
+            if rn.is_finite() { None } else { Some("non-finite initial residual".into()) };
 
         if breakdown.is_none() && rn > target && opts.max_iter > 0 {
             let pipes = self.ctx.pipelines(prec)?;
@@ -840,10 +869,8 @@ pub fn try_solve<T: Scalar>(
             return None;
         }
     };
-    let requested = std::env::var("OMP_PDE_GPU_PRECISION")
-        .ok()
-        .and_then(|s| Precision::parse(&s))
-        .unwrap_or(Precision::Auto);
+    let requested =
+        std::env::var("OMP_PDE_GPU_PRECISION").ok().and_then(|s| Precision::parse(&s)).unwrap_or(Precision::Auto);
     let prec = match resolve_precision(requested, ctx.info.has_f64) {
         Ok(p) => p,
         Err(e) => {
@@ -866,12 +893,7 @@ pub fn try_solve<T: Scalar>(
                 return None;
             }
         };
-        CachedEntry {
-            key,
-            row_ptr: a64.row_ptr().to_vec(),
-            col_idx: a64.col_idx().to_vec(),
-            gpu,
-        }
+        CachedEntry { key, row_ptr: a64.row_ptr().to_vec(), col_idx: a64.col_idx().to_vec(), gpu }
     };
     let b64: Vec<f64> = b.iter().map(|v| v.re()).collect();
     let mut x64: Vec<f64> = x.iter().map(|v| v.re()).collect();

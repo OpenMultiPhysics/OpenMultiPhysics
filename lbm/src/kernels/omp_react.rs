@@ -22,10 +22,10 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_MOVING, CELL_TEMP_FIXED};
+use crate::flags::{CELL_FLUID, CELL_MOVING, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, lattice_neighbor_indices_linear, decode_ddf_elem, encode_ddf_elem,
-    esoteric_slot, load_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_neighbor_indices_linear,
+    load_neighbor_idx,
 };
 
 pub const CH_MAX_REACTIONS: usize = 4;
@@ -64,15 +64,7 @@ fn ch_is_fluid_flag(f: u32) -> bool {
 
 #[cube]
 fn thermal_w(#[comptime] q_t: usize, i: usize) -> f32 {
-    if i == 0usize {
-        if comptime!(q_t == 5usize) {
-            0.5_f32
-        } else {
-            0.25_f32
-        }
-    } else {
-        0.125_f32
-    }
+    if i == 0usize { if comptime!(q_t == 5usize) { 0.5_f32 } else { 0.25_f32 } } else { 0.125_f32 }
 }
 
 #[cube]
@@ -110,8 +102,7 @@ fn ch_lambda(y: &Array<f32>, temp_k: f32, rho: f32, tab: &[f32], r_off: usize) -
     let yo = y[o_idx].max(1.0e-12_f32 * s_o);
     let z = yf.min(yo / s_o);
 
-    let l = tab[r_off]
-        - tab[r_off + 1usize] / temp_k.max(50.0_f32)
+    let l = tab[r_off] - tab[r_off + 1usize] / temp_k.max(50.0_f32)
         + tab[r_off + 2usize] * (rho * yf / w_f).ln()
         + tab[r_off + 3usize] * (rho * yo / w_o).ln()
         + (w_f / (rho * z)).ln();
@@ -203,14 +194,7 @@ fn ch_apply(
 }
 
 #[cube]
-fn ch_cell(
-    y: &mut Array<f32>,
-    th_in: f32,
-    ns: usize,
-    dts: f32,
-    tab: &[f32],
-    burned: &mut Array<f32>,
-) -> (f32, u32) {
+fn ch_cell(y: &mut Array<f32>, th_in: f32, ns: usize, dts: f32, tab: &[f32], burned: &mut Array<f32>) -> (f32, u32) {
     let nr = tab[0usize] as usize;
     let rl = 10usize + ns;
     let smax = tab[7usize] as u32;
@@ -395,11 +379,7 @@ fn ch_cell_react<F: Float>(
             }
             it_f = it as f32;
         } else {
-            let th0 = if nt > 0u32 {
-                y_buf[ns_u * n_cells + n]
-            } else {
-                0.0_f32
-            };
+            let th0 = if nt > 0u32 { y_buf[ns_u * n_cells + n] } else { 0.0_f32 };
             let (th1, it) = ch_cell(&mut y_loc, th0, ns_u, k_steps * tab[2usize], tab, v);
 
             let mut kw = 0usize;
@@ -455,8 +435,8 @@ pub fn ch_react_cas_kernel<F: Float>(
 ) {
     let mut v = Array::<f32>::new(CH_MAX_REACTIONS);
     let it_f = ch_cell_react::<F>(
-        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, hx, hy, hz, inx, iny,
-        inz, lattice, q_t, fp16s, parity, thermal, subgrid,
+        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, hx, hy, hz, inx, iny, inz, lattice, q_t,
+        fp16s, parity, thermal, subgrid,
     );
 
     comptime!(assert_eq!(CH_WORKGROUP, 256));
@@ -533,8 +513,8 @@ pub fn ch_react_native_kernel<F: Float>(
 ) {
     let mut v = Array::<f32>::new(CH_MAX_REACTIONS);
     let it_f = ch_cell_react::<F>(
-        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, hx, hy, hz, inx, iny,
-        inz, lattice, q_t, fp16s, parity, thermal, subgrid,
+        flags, y_buf, mcell, tab, gi, &mut v, ns, nt, k_steps, nx, ny, nz, hx, hy, hz, inx, iny, inz, lattice, q_t,
+        fp16s, parity, thermal, subgrid,
     );
 
     comptime!(assert_eq!(CH_WORKGROUP, 256));
@@ -582,7 +562,6 @@ pub fn ch_react_native_kernel<F: Float>(
 
 /// Dispatches `ch_react` over interior box `ibox` for non-thermal (`thermal = false`, `gi` ignored)
 /// or thermal (`thermal = true`, `gi` updated at Esoteric Pull parity `t`) modes.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_ch_react_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -608,11 +587,7 @@ pub fn launch_ch_react_sub(
     if n_cells == 0 || n_sub == 0 || nsc == 0 || k_steps <= 0.0 {
         return;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let subgrid = !(ibox.hx == 0
         && ibox.hy == 0
         && ibox.hz == 0
@@ -771,7 +746,6 @@ pub fn launch_ch_react_sub(
 
 /// Dispatches `ch_react` over all cells for non-thermal (`thermal = false`, `gi` ignored) or
 /// thermal (`thermal = true`, `gi` updated at Esoteric Pull parity `t`) modes.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_ch_react(
     client: &Client,
     cfg: CoreLaunchCfg,

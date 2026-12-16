@@ -208,14 +208,7 @@ impl Default for HudConfig {
 ///
 /// Safe for any frame dimensions (including tiny or empty buffers): out-of-bounds pixels and
 /// panels that cannot fit within the frame are skipped without panicking.
-pub fn composite_hud_rgba(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    frame_t: f64,
-    cfg: &HudConfig,
-    res: &CaseResult,
-) {
+pub fn composite_hud_rgba(rgba: &mut [u8], width: u32, height: u32, frame_t: f64, cfg: &HudConfig, res: &CaseResult) {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
@@ -364,10 +357,10 @@ impl CornerLayout {
 // ------------------------------------------------------------------------------------ data queries
 
 fn find_channel<'a>(res: &'a CaseResult, comp: &str, channel: &str) -> Option<(usize, &'a [f64], &'a str)> {
-    let exact = res.channels.iter().position(|c| {
-        (comp.is_empty() || c.comp.eq_ignore_ascii_case(comp))
-            && c.name.eq_ignore_ascii_case(channel)
-    });
+    let exact = res
+        .channels
+        .iter()
+        .position(|c| (comp.is_empty() || c.comp.eq_ignore_ascii_case(comp)) && c.name.eq_ignore_ascii_case(channel));
     let idx = exact.or_else(|| {
         res.channels.iter().position(|c| {
             (comp.is_empty() || c.comp.to_ascii_lowercase().contains(&comp.to_ascii_lowercase()))
@@ -467,11 +460,7 @@ fn point_to_polyline_dist(p: [f64; 2], poly: &[[f64; 2]]) -> f64 {
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let len2 = dx * dx + dy * dy;
-        let t = if len2 > 1e-18 {
-            (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let t = if len2 > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
         let qx = a[0] + t * dx;
         let qy = a[1] + t * dy;
         let d = ((p[0] - qx).powi(2) + (p[1] - qy).powi(2)).sqrt();
@@ -494,14 +483,7 @@ fn draw_panel_frame(c: &mut Canvas<'_>, r: Rect, scale: usize, bg_alpha: u8, tit
     let ty = r.y + ((header_h - 7 * scale as i32) / 2).max(1);
     let pad = 5 * scale as i32;
     let right_w = if right_text.is_empty() { 0 } else { text_width(right_text, scale) + pad };
-    c.draw_text_clipped(
-        title,
-        r.x + pad,
-        ty,
-        scale,
-        [226, 238, 252, 255],
-        r.right() - right_w - pad,
-    );
+    c.draw_text_clipped(title, r.x + pad, ty, scale, [226, 238, 252, 255], r.right() - right_w - pad);
     if !right_text.is_empty() {
         let rx = (r.right() - pad - text_width(right_text, scale)).max(r.x + pad);
         c.draw_text_clipped(right_text, rx, ty, scale, [120, 224, 255, 255], r.right() - 2);
@@ -535,11 +517,7 @@ fn draw_time_series_panel(
     res: &CaseResult,
 ) {
     let found = find_channel(res, &cfg.comp, &cfg.channel);
-    let unit = if !cfg.unit.is_empty() {
-        cfg.unit.as_str()
-    } else {
-        found.map(|(_, _, u)| u).unwrap_or("")
-    };
+    let unit = if !cfg.unit.is_empty() { cfg.unit.as_str() } else { found.map(|(_, _, u)| u).unwrap_or("") };
     let cur_val = found.and_then(|(_, data, _)| sample_at(&res.time, data, frame_t));
     let readout = match cur_val {
         Some(v) if unit.is_empty() => format!("{v:.1}"),
@@ -608,7 +586,8 @@ fn draw_time_series_panel(
     }
 
     let map_x = |t: f64| -> f64 { px0 as f64 + ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) * (px1 - px0 - 1) as f64 };
-    let map_y = |v: f64| -> f64 { py1 as f64 - 1.0 - ((v - y_lo) / (y_hi - y_lo)).clamp(0.0, 1.0) * (py1 - py0 - 2) as f64 };
+    let map_y =
+        |v: f64| -> f64 { py1 as f64 - 1.0 - ((v - y_lo) / (y_hi - y_lo)).clamp(0.0, 1.0) * (py1 - py0 - 2) as f64 };
 
     // Axis min/max labels.
     let fmt_axis = |v: f64| -> String {
@@ -621,10 +600,24 @@ fn draw_time_series_panel(
         }
     };
     c.draw_text_clipped(&fmt_axis(y_hi), r.x + 3, py0, scale, [175, 192, 214, 240], px0 - 2);
-    c.draw_text_clipped(&fmt_axis(y_lo), r.x + 3, (py1 - 7 * scale as i32).max(py0), scale, [175, 192, 214, 240], px0 - 2);
+    c.draw_text_clipped(
+        &fmt_axis(y_lo),
+        r.x + 3,
+        (py1 - 7 * scale as i32).max(py0),
+        scale,
+        [175, 192, 214, 240],
+        px0 - 2,
+    );
     c.draw_text_clipped(&format!("{t0:.1}s"), px0, py1 + 2, scale, [155, 170, 192, 230], (px0 + px1) / 2);
     let t1_lbl = format!("{t1:.1}s");
-    c.draw_text_clipped(&t1_lbl, (px1 - text_width(&t1_lbl, scale)).max(px0), py1 + 2, scale, [155, 170, 192, 230], px1);
+    c.draw_text_clipped(
+        &t1_lbl,
+        (px1 - text_width(&t1_lbl, scale)).max(px0),
+        py1 + 2,
+        scale,
+        [155, 170, 192, 230],
+        px1,
+    );
 
     // Optional threshold line (e.g. T_melt).
     if let Some((th, label)) = &cfg.threshold
@@ -693,9 +686,8 @@ fn draw_plc_panel(
             .contacts
             .iter()
             .map(|(comp, ch, tag, nc)| {
-                let raw = find_channel(res, comp, ch)
-                    .and_then(|(_, d, _)| sample_at(&res.time, d, frame_t))
-                    .unwrap_or(0.0);
+                let raw =
+                    find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t)).unwrap_or(0.0);
                 let active = if *nc { raw <= 0.5 } else { raw > 0.5 };
                 (tag.clone(), *nc, active)
             })
@@ -709,9 +701,7 @@ fn draw_plc_panel(
 
     let mut tags: Vec<(String, f64, bool)> = Vec::new();
     for (comp, ch, lbl) in &cfg.tags {
-        let val = find_channel(res, comp, ch)
-            .and_then(|(_, d, _)| sample_at(&res.time, d, frame_t))
-            .unwrap_or(0.0);
+        let val = find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t)).unwrap_or(0.0);
         let is_warn = lbl.to_ascii_lowercase().contains("fault") || lbl.to_ascii_lowercase().contains("estop");
         tags.push((lbl.clone(), val, is_warn));
     }
@@ -849,8 +839,10 @@ fn draw_lidar_map_panel(
         Some((xd, yd))
     });
 
-    let cur_act = actual_pair.and_then(|(xd, yd)| Some([sample_at(&res.time, xd, frame_t)?, sample_at(&res.time, yd, frame_t)?]));
-    let cur_est = est_pair.and_then(|(xd, yd)| Some([sample_at(&res.time, xd, frame_t)?, sample_at(&res.time, yd, frame_t)?]));
+    let cur_act =
+        actual_pair.and_then(|(xd, yd)| Some([sample_at(&res.time, xd, frame_t)?, sample_at(&res.time, yd, frame_t)?]));
+    let cur_est =
+        est_pair.and_then(|(xd, yd)| Some([sample_at(&res.time, xd, frame_t)?, sample_at(&res.time, yd, frame_t)?]));
 
     let pos_err_mm = match (cur_act, cur_est) {
         (Some(a), Some(e)) => Some(((a[0] - e[0]).powi(2) + (a[1] - e[1]).powi(2)).sqrt() * 1000.0),
@@ -874,12 +866,8 @@ fn draw_lidar_map_panel(
     }
 
     // Floorplan bounding box.
-    let [mut xmin, mut ymin, mut xmax, mut ymax] = cfg.floorplan_m.unwrap_or([
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ]);
+    let [mut xmin, mut ymin, mut xmax, mut ymax] =
+        cfg.floorplan_m.unwrap_or([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]);
     if cfg.floorplan_m.is_none() {
         for p in &cfg.planned_path {
             xmin = xmin.min(p[0]);
@@ -992,7 +980,14 @@ fn draw_lidar_map_panel(
     let badge_bg = if err_ok { [24, 96, 68, 235] } else { [176, 68, 36, 235] };
     let by = my1 + 3;
     c.fill_rect(mx0, by, mx1 - mx0, badge_h, badge_bg);
-    c.draw_text_clipped(&badge, mx0 + 4 * scale as i32, by + ((badge_h - 7 * scale as i32) / 2).max(1), scale, [242, 252, 248, 255], mx1 - 2);
+    c.draw_text_clipped(
+        &badge,
+        mx0 + 4 * scale as i32,
+        by + ((badge_h - 7 * scale as i32) / 2).max(1),
+        scale,
+        [242, 252, 248, 255],
+        mx1 - 2,
+    );
 }
 
 fn draw_camera_inset(
@@ -1015,9 +1010,7 @@ fn draw_camera_inset(
     };
 
     let pass = if let Some((comp, ch)) = &cfg.pass_channel {
-        find_channel(res, comp, ch)
-            .and_then(|(_, d, _)| sample_at(&res.time, d, frame_t))
-            .is_some_and(|v| v > 0.5)
+        find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t)).is_some_and(|v| v > 0.5)
     } else if let (Some(v), Some((lo, hi))) = (metric_val, cfg.pass_range) {
         v >= lo && v <= hi
     } else {
@@ -1038,7 +1031,8 @@ fn draw_camera_inset(
 
     c.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, [8, 11, 16, 235]);
     if let Some(frame) = nearest_camera_frame(res, &cfg.camera_comp, frame_t) {
-        if frame.width > 0 && frame.height > 0 && frame.rgba.len() >= (frame.width as usize * frame.height as usize * 4) {
+        if frame.width > 0 && frame.height > 0 && frame.rgba.len() >= (frame.width as usize * frame.height as usize * 4)
+        {
             // Preserve aspect ratio inside viewport.
             let vw = (vx1 - vx0) as f64;
             let vh = (vy1 - vy0) as f64;
@@ -1160,11 +1154,7 @@ impl<'a> Canvas<'a> {
             let fy = py as f64 + 0.5;
             for px in min_x..=max_x {
                 let fx = px as f64 + 0.5;
-                let t = if len2 > 1e-12 {
-                    (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = if len2 > 1e-12 { (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
                 let qx = x0 + t * dx;
                 let qy = y0 + t * dy;
                 let d = ((fx - qx).powi(2) + (fy - qy).powi(2)).sqrt();
@@ -1264,11 +1254,7 @@ impl<'a> Canvas<'a> {
 
 fn text_width(text: &str, scale: usize) -> i32 {
     let n = text.chars().count() as i32;
-    if n == 0 {
-        0
-    } else {
-        (n * 6 - 1) * scale.max(1) as i32
-    }
+    if n == 0 { 0 } else { (n * 6 - 1) * scale.max(1) as i32 }
 }
 
 // ------------------------------------------------------------------------------------ clean-room 5x7 ASCII font
@@ -1475,11 +1461,7 @@ mod tests {
         let mut rgba = base.clone();
         composite_hud_rgba(&mut rgba, w, h, 2.0, &cfg, &res);
 
-        let changed = rgba
-            .chunks_exact(4)
-            .zip(base.chunks_exact(4))
-            .filter(|(a, b)| a != b)
-            .count();
+        let changed = rgba.chunks_exact(4).zip(base.chunks_exact(4)).filter(|(a, b)| a != b).count();
         assert!(changed > 50_000, "expected substantial HUD overlay pixels, got {changed}");
         // Verify alpha stays opaque on every pixel.
         assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));

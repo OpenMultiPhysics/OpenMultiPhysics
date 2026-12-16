@@ -22,13 +22,12 @@
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_MOVING, CELL_SOLID, CELL_TEMP_FIXED};
+use crate::flags::{CELL_FLUID, CELL_MOVING, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{esoteric_slot, load_neighbor_idx, store_neighbor_idx};
 use crate::kernels::thermal::{
-    THERMAL_CELL_WORKGROUP, ThermalLaunchCfg, calc_geq_shifted, thermal_neighbor_indices_linear,
-    launch_thermal_init_equil, thermal_cx, thermal_cy, thermal_cz, thermal_list_dispatch, thermal_q,
-    thermal_w,
+    THERMAL_CELL_WORKGROUP, ThermalLaunchCfg, calc_geq_shifted, launch_thermal_init_equil, thermal_cx, thermal_cy,
+    thermal_cz, thermal_list_dispatch, thermal_neighbor_indices_linear, thermal_q, thermal_w,
 };
 use crate::lattice::{ThermalLatticeKind, opposite};
 
@@ -157,8 +156,7 @@ pub fn moving_heat_kernel(
         let bo = flag & comptime!(MASK_BOUNDARY);
         let mut e = 0.0_f32;
 
-        if (bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING))
-            && (flag & comptime!(CELL_TEMP_FIXED)) == 0u32
+        if (bo == comptime!(CELL_FLUID) || bo == comptime!(CELL_MOVING)) && (flag & comptime!(CELL_TEMP_FIXED)) == 0u32
         {
             let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
             #[unroll]
@@ -168,9 +166,7 @@ pub fn moving_heat_kernel(
                     let cx = comptime!(thermal_cx(lattice, i) as f32);
                     let cy = comptime!(thermal_cy(lattice, i) as f32);
                     let cz = comptime!(thermal_cz(lattice, i) as f32);
-                    e += cx * u[s]
-                        + cy * u[n_cells_tot + s]
-                        + cz * u[2usize * n_cells_tot + s];
+                    e += cx * u[s] + cy * u[n_cells_tot + s] + cz * u[2usize * n_cells_tot + s];
                 }
             }
             e *= t_buf[cn] - 1.0_f32;
@@ -225,8 +221,7 @@ pub fn wall_dv_thermal_kernel(
                     let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
                     let s_bo = flags[s] & comptime!(MASK_BOUNDARY);
                     if s_bo == comptime!(CELL_FLUID) || s_bo == comptime!(CELL_MOVING) {
-                        let cell_a =
-                            *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                        let cell_a = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                         let idx_a = cell_a + slot * n_cells_tot;
                         gi[idx_a] += d;
                     }
@@ -357,7 +352,6 @@ pub fn add_heat_kernel(
 /// Executes one thermal shell step (`omp_shell_step`) over `cells[0..n_cells]`: reads incoming
 /// thermal energy at step `t`, sets `t_buf[c] = tw`, and accumulates Kahan-compensated
 /// per-cell heat `(tw - 1) - sum(g_in)` into `acc` (`2 * n_cells` floats).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_shell_step(
     client: &Client,
     cfg: ThermalLaunchCfg,
@@ -398,7 +392,6 @@ pub fn launch_shell_step(
 }
 
 /// Computes conservative thermal pool energy per listed cell (`out_pool` length `n_cells`).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pool_thermal(
     client: &Client,
     cfg: ThermalLaunchCfg,
@@ -439,7 +432,6 @@ pub fn launch_pool_thermal(
 }
 
 /// Computes per-step excess moving-wall heat `(T - 1) sum (c_T · u_s)` per listed shell fluid cell.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_moving_heat(
     client: &Client,
     cfg: ThermalLaunchCfg,
@@ -477,7 +469,6 @@ pub fn launch_moving_heat(
 
 /// No-op for excess-temperature thermal DDFs (`\theta = T - 1` has no baseline `1 \cdot (\mathbf{c}_i^T \cdot \mathbf{u}_w)`
 /// bounce-back shift, so solid velocity jumps do not alter the excess thermal pool).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_wall_dv_thermal(
     _client: &Client,
     _cfg: ThermalLaunchCfg,
@@ -492,7 +483,6 @@ pub fn launch_wall_dv_thermal(
 
 /// Refills newly uncovered fluid cells with shifted thermal equilibrium at `refill_t[k]` and
 /// `u[cn]` (`u_old`, previously restored by `launch_refill` / `launch_set_u_cells`).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_trefill(
     client: &Client,
     cfg: ThermalLaunchCfg,
@@ -535,7 +525,6 @@ pub fn launch_trefill(
 }
 
 /// Injects rest-equilibrium heat `dt[k]` into incoming thermal DDF slots of fluid cells `cells[k]`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_add_heat(
     client: &Client,
     cfg: ThermalLaunchCfg,
@@ -587,17 +576,9 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
     let ny = 8u32;
     let nz = 8u32;
     let n_cells = (nx * ny * nz) as usize;
-    let tcfg = ThermalLaunchCfg {
-        lattice: ThermalLatticeKind::D3Q7,
-        nx,
-        ny,
-        nz,
-        alpha_arg: 0.2_f32,
-    };
+    let tcfg = ThermalLaunchCfg { lattice: ThermalLatticeKind::D3Q7, nx, ny, nz, alpha_arg: 0.2_f32 };
 
-    let idx = |x: u32, y: u32, z: u32| -> usize {
-        ((z * ny + y) * nx + x) as usize
-    };
+    let idx = |x: u32, y: u32, z: u32| -> usize { ((z * ny + y) * nx + x) as usize };
 
     let mut flags_host = vec![CELL_FLUID; n_cells];
     let mut u_host = vec![0.0_f32; 3 * n_cells];
@@ -663,38 +644,9 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
     // 1. Initialize at `u_old`, measure thermal pool, jump velocity with `wall_dv_thermal`, re-measure.
     launch_thermal_init_equil(client, tcfg, &gi, &t_buf, &u_old_gpu);
     let t_step = 2u64;
-    launch_pool_thermal(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &u_old_gpu,
-        &flags,
-        &d_all,
-        n_cells as u32,
-        &d_pool_before,
-    );
-    launch_wall_dv_thermal(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &flags,
-        &d_solid,
-        &d_du,
-        solid_cells.len() as u32,
-    );
-    launch_pool_thermal(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &u_new_gpu,
-        &flags,
-        &d_all,
-        n_cells as u32,
-        &d_pool_after,
-    );
+    launch_pool_thermal(client, tcfg, t_step, &gi, &u_old_gpu, &flags, &d_all, n_cells as u32, &d_pool_before);
+    launch_wall_dv_thermal(client, tcfg, t_step, &gi, &flags, &d_solid, &d_du, solid_cells.len() as u32);
+    launch_pool_thermal(client, tcfg, t_step, &gi, &u_new_gpu, &flags, &d_all, n_cells as u32, &d_pool_after);
     HostStaging::sync(client)?;
     let pool_before: Vec<f32> = HostStaging::read_typed(client, d_pool_before.clone())?;
     let pool_after: Vec<f32> = HostStaging::read_typed(client, d_pool_after)?;
@@ -712,35 +664,13 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
     let d_add_c = HostStaging::upload_slice(client, &add_cells);
     let d_add_dt = HostStaging::upload_slice(client, &add_dt);
     let d_pool_heat = HostStaging::upload_slice(client, &vec![0.0_f32; n_cells]);
-    launch_add_heat(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &flags,
-        &d_add_c,
-        &d_add_dt,
-        add_cells.len() as u32,
-    );
-    launch_pool_thermal(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &u_new_gpu,
-        &flags,
-        &d_all,
-        n_cells as u32,
-        &d_pool_heat,
-    );
+    launch_add_heat(client, tcfg, t_step, &gi, &flags, &d_add_c, &d_add_dt, add_cells.len() as u32);
+    launch_pool_thermal(client, tcfg, t_step, &gi, &u_new_gpu, &flags, &d_all, n_cells as u32, &d_pool_heat);
     HostStaging::sync(client)?;
     let pool_heat: Vec<f32> = HostStaging::read_typed(client, d_pool_heat)?;
     let sum_heat: f64 = pool_heat.iter().map(|&v| v as f64).sum();
     if ((sum_heat - sum_after_dv) - 0.75_f64).abs() > 1e-4 {
-        return Err(format!(
-            "add_heat pool increment mismatch: got {}, expected 0.75",
-            sum_heat - sum_after_dv
-        ));
+        return Err(format!("add_heat pool increment mismatch: got {}, expected 0.75", sum_heat - sum_after_dv));
     }
 
     // 3. `moving_heat` on one adjacent cell `(3, 3, 3)` whose +x neighbor `(4, 3, 3)` is `CELL_SOLID`
@@ -753,10 +683,7 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
     let mv_out: Vec<f32> = HostStaging::read_typed(client, d_mv_out)?;
     let expected_mv = (1.3_f64 - 1.0_f64) * (-(u_old[0] + du[0]) as f64);
     if ((mv_out[0] as f64) - expected_mv).abs() > 1e-6 {
-        return Err(format!(
-            "moving_heat mismatch: got {}, expected {expected_mv}",
-            mv_out[0]
-        ));
+        return Err(format!("moving_heat mismatch: got {}, expected {expected_mv}", mv_out[0]));
     }
 
     // 4. `shell_step` on untouched cell `(1, 4, 2)` (T_in = 1.3 -> q = Tw - 1.3 = 0.7) and
@@ -769,30 +696,9 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
     let ref_cell = idx(1, 2, 2);
     let d_ref_c = HostStaging::upload_slice(client, &[ref_cell as u32]);
     let d_ref_t = HostStaging::upload_slice(client, &[1.65_f32]);
-    launch_trefill(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &flags,
-        &t_buf,
-        &u_new_gpu,
-        &d_ref_c,
-        &d_ref_t,
-        1,
-    );
+    launch_trefill(client, tcfg, t_step, &gi, &flags, &t_buf, &u_new_gpu, &d_ref_c, &d_ref_t, 1);
     let d_pool_ref = HostStaging::upload_slice(client, &vec![0.0_f32; n_cells]);
-    launch_pool_thermal(
-        client,
-        tcfg,
-        t_step,
-        &gi,
-        &u_new_gpu,
-        &flags,
-        &d_all,
-        n_cells as u32,
-        &d_pool_ref,
-    );
+    launch_pool_thermal(client, tcfg, t_step, &gi, &u_new_gpu, &flags, &d_all, n_cells as u32, &d_pool_ref);
     HostStaging::sync(client)?;
     let acc_out: Vec<f32> = HostStaging::read_typed(client, d_sh_acc)?;
     let t_after: Vec<f32> = HostStaging::read_typed(client, t_buf)?;
@@ -800,28 +706,16 @@ pub fn check_omp_thermal_phase5(client: &Client) -> Result<(), String> {
     let sum_ref: f64 = pool_ref.iter().map(|&v| v as f64).sum();
 
     if (t_after[shell_cell] - 2.0_f32).abs() > 1e-6 {
-        return Err(format!(
-            "shell_step did not assign Tw=2.0: got {}",
-            t_after[shell_cell]
-        ));
+        return Err(format!("shell_step did not assign Tw=2.0: got {}", t_after[shell_cell]));
     }
     if ((acc_out[0] as f64) - 0.7_f64).abs() > 1e-4 {
-        return Err(format!(
-            "shell_step Kahan heat flux mismatch: got {}, expected 0.7",
-            acc_out[0]
-        ));
+        return Err(format!("shell_step Kahan heat flux mismatch: got {}, expected 0.7", acc_out[0]));
     }
     if (t_after[ref_cell] - 1.65_f32).abs() > 1e-6 {
-        return Err(format!(
-            "trefill did not assign T_bar=1.65: got {}",
-            t_after[ref_cell]
-        ));
+        return Err(format!("trefill did not assign T_bar=1.65: got {}", t_after[ref_cell]));
     }
     if ((sum_ref - sum_heat) - 0.35_f64).abs() > 1e-4 {
-        return Err(format!(
-            "trefill pool delta mismatch: got {}, expected 0.35",
-            sum_ref - sum_heat
-        ));
+        return Err(format!("trefill pool delta mismatch: got {}, expected 0.35", sum_ref - sum_heat));
     }
 
     Ok(())

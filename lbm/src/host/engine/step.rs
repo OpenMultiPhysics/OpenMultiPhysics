@@ -1,0 +1,2016 @@
+//! Simulation lifecycle (`start`), time-stepping (`step`), and conservation budget (`budget`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use crate::domain::runtime::{MultiDomainRuntime, finalize_grid_for_start};
+use crate::flags::{
+    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
+    OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_WALL_FACE, is_fluid_or_moving,
+};
+use crate::gpu::staging::HostStaging;
+use crate::host::freesurf::FsStepReport;
+use crate::host::ibm::{IBM_MS_STRIDE, collect_set_averages};
+use crate::host::objects::{
+    Placement, build_world_geom, coords, on_closed_face, rasterize_inside_cells, wall_velocity_at,
+};
+use crate::host::react::CH_MAX_REACTIONS;
+use crate::host::scalars::{SC_BLOCK, resolve_all_non_qwall_sources};
+use crate::host::startup::{StartupState, hydrostatic_free_surface, hydrostatic_single_phase, laplace_free_surface};
+use crate::host::thermal::{budget_thermal_pool_adjusted, kahan_fold_pairs};
+use crate::kernels::core::{
+    InteriorBox, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq, enqueue_temp_minmax,
+    enqueue_thermal_heat_sum, host_compute_pool_budget, launch_apply_boundary_equil, launch_collide_and_stream_mhd,
+    launch_copy_u32, launch_macroscopic_update_mhd, launch_probe_sample, launch_seed_equilibrium,
+    launch_slice_box_filter, launch_volume_box_filter, mhd_mean_u_groups, thermal_heat_sum_groups,
+};
+use crate::kernels::freesurf::{fs_metrics_groups, launch_fs_metrics_sub, sum_fs_metrics_partials};
+use crate::kernels::omp_thermal::launch_pool_thermal;
+use crate::kernels::thermal::{
+    launch_collide_and_stream_thermal_mhd, launch_thermal_apply_boundary_equil, launch_thermal_collide_and_stream_opts,
+    launch_thermal_init_equil, launch_thermal_update_t,
+};
+use crate::kernels::voxel::{launch_classify_moving_cells, launch_force_cells_ext};
+
+use super::state_io::{
+    build_field_payload_ext, build_volume_payload_ext, for_face_layer, parse_i64, run_kernel, sample_probes_ext,
+    strip_stolen_cells,
+};
+use super::{
+    BudgetOutput, FaceType, FsGpuBuffers, GpuBuffers, LbmEngine, StartDomainInfo, StartInfo, StepIbmReport, StepOutput,
+};
+
+impl LbmEngine {
+    pub fn start(&mut self) -> Result<StartInfo, String> {
+        if self.started {
+            return Err("START: already started".to_string());
+        }
+
+        self.grid = finalize_grid_for_start(
+            &self.grid,
+            self.cfg,
+            self.thermal,
+            self.devices.len(),
+            self.explicit_split,
+            &self.all_caps,
+            (!self.device_weights.is_empty()).then_some(self.device_weights.as_slice()),
+            self.scalars.is_on(),
+            &self.ibm,
+        )?;
+        let is_multi = self.grid.subdomains.len() > 1;
+
+        let n_cells = self.n_cells();
+        let ddf_elem_bytes = if self.cfg.fp16s { 2_usize } else { 4_usize };
+        let fi_bytes = self.cfg.lattice.q() * n_cells * ddf_elem_bytes;
+        let vec3_bytes = 3 * n_cells * std::mem::size_of::<f32>();
+        let tcfg = self.thermal_cfg();
+        let gi_bytes = if self.thermal { tcfg.q() * n_cells * std::mem::size_of::<f32>() } else { 0 };
+        if !is_multi {
+            let max_buf = fi_bytes.max(vec3_bytes).max(gi_bytes) as u64;
+            if max_buf > self.caps.max_storage_buffer_binding_size || max_buf > self.caps.max_buffer_size {
+                return Err(format!(
+                    "START: largest buffer ({:.2} MiB) exceeds device limit (binding={} B, buffer={} B)",
+                    max_buf as f64 / (1024.0 * 1024.0),
+                    self.caps.max_storage_buffer_binding_size,
+                    self.caps.max_buffer_size
+                ));
+            }
+        }
+
+        self.host_flags.fill(CELL_FLUID);
+        self.host_owner.fill(OWNER_NONE);
+        let mut rho = vec![1.0_f32; n_cells];
+        let mut u = vec![0.0_f32; 3 * n_cells];
+        let mut t_buf_host = if self.thermal { vec![self.init_t; n_cells] } else { Vec::new() };
+
+        // 1. Apply domain face boundaries first so wall faces claim `OWNER_WALL_FACE`.
+        self.apply_faces_host(&mut rho, &mut u, self.thermal.then_some(t_buf_host.as_mut_slice()));
+
+        // 2. Voxelize posed objects on GPU (walls remain protected; farfield cells can be covered
+        //    and restored if the object later vacates them).
+        let obj_ids: Vec<u16> = self.objects.keys().copied().collect();
+        for id in obj_ids {
+            let (posed, c0, q0, v, w) = {
+                let o = &self.objects[&id];
+                (o.posed, o.c0, o.q0, o.v, o.w)
+            };
+            if !posed {
+                continue;
+            }
+            let (wgeom, pmin, pmax) = build_world_geom(&self.objects[&id], c0, q0);
+            let inside = rasterize_inside_cells(
+                &self.client,
+                &self.faces,
+                self.cfg.nx,
+                self.cfg.ny,
+                self.cfg.nz,
+                &wgeom,
+                pmin,
+                pmax,
+            )?;
+
+            let mut cells = Vec::new();
+            let mut force_cells = Vec::new();
+            let mut stolen: BTreeMap<u16, HashSet<u32>> = BTreeMap::new();
+            for n in inside {
+                let nu = n as usize;
+                let prev_owner = self.host_owner[nu];
+                if prev_owner == OWNER_WALL_FACE {
+                    continue;
+                }
+                if prev_owner <= OWNER_MAX_OBJECT_ID && prev_owner != id {
+                    stolen.entry(prev_owner).or_default().insert(n);
+                }
+                self.host_owner[nu] = id;
+                self.host_flags[nu] = (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED)) | CELL_SOLID;
+                rho[nu] = 1.0;
+                let (cx, cy, cz) = coords(n, self.cfg.nx, self.cfg.ny);
+                let uw = wall_velocity_at(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, cx, cy, cz, c0, v, w);
+                u[nu] = uw[0];
+                u[n_cells + nu] = uw[1];
+                u[2 * n_cells + nu] = uw[2];
+                cells.push(n);
+                if !on_closed_face(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, cx, cy, cz) {
+                    force_cells.push(n);
+                }
+            }
+            strip_stolen_cells(&mut self.objects, stolen);
+            cells.sort_unstable();
+            force_cells.sort_unstable();
+
+            let obj = self.objects.get_mut(&id).expect("object exists");
+            obj.cells = cells;
+            obj.force_cells = force_cells;
+            obj.vox = Some(Placement { c: c0, q: q0, v, w, pmin, pmax });
+        }
+
+        // 3. Apply initial fluid velocity (and initial temperature where not CELL_TEMP_FIXED). With a startup ramp the
+        //    fluid and the far-field faces start at rest; `STEP` brings them to `INITFLOW` / `FARFIELD`.
+        let init_u0 = if self.startup.ramps_farfield() { [0.0_f32; 3] } else { self.init_u };
+        if self.startup.ramps_farfield() {
+            for f in 0..6 {
+                if !self.face_active(f) || self.faces[f].kind != FaceType::Farfield {
+                    continue;
+                }
+                if self.freesurf.wave_makers.iter().any(|w| w.face as usize == f) {
+                    continue;
+                }
+                for_face_layer(f, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |nu| {
+                    if (self.host_flags[nu] & MASK_BOUNDARY) == CELL_EQUIL {
+                        u[nu] = 0.0;
+                        u[n_cells + nu] = 0.0;
+                        u[2 * n_cells + nu] = 0.0;
+                    }
+                });
+            }
+        }
+        for n in 0..n_cells {
+            if (self.host_flags[n] & MASK_BOUNDARY) == CELL_FLUID {
+                u[n] = init_u0[0];
+                u[n_cells + n] = init_u0[1];
+                u[2 * n_cells + n] = init_u0[2];
+                if self.thermal && (self.host_flags[n] & CELL_TEMP_FIXED) == 0 {
+                    t_buf_host[n] = self.init_t;
+                }
+            }
+        }
+        // Hydrostatic initial density of a single-phase lattice that carries its weight (free surface below).
+        if self.startup.hydro && !self.thermal && !self.fs {
+            let f = self.cfg.f_vol;
+            if f[0] != 0.0 || f[1] != 0.0 || f[2] != 0.0 {
+                hydrostatic_single_phase([self.cfg.nx, self.cfg.ny, self.cfg.nz], &self.host_flags, f, &mut rho);
+            }
+        }
+        self.rebuild_porous_table_and_flags(false)?;
+
+        // 4. Build initial thermal shells around placed objects before initializing thermal DDFs,
+        //    or initialize VOF free-surface fill/mass/phase flags when `fs=1`.
+        if self.thermal {
+            let placed_ids: Vec<u16> =
+                self.objects.iter().filter(|(_, o)| o.vox.is_some()).map(|(&id, _)| id).collect();
+            for id in placed_ids {
+                self.make_shell_on_host(id, &mut t_buf_host);
+            }
+        }
+        let fs_init = if self.fs {
+            let mut init = self.freesurf.finalize_initial_fields(
+                self.cfg.nx,
+                self.cfg.ny,
+                self.cfg.nz,
+                self.cfg.lattice,
+                &mut self.host_flags,
+                &mut rho,
+                &mut u,
+            );
+            let g_dims = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+            for wm in &mut self.freesurf.wave_makers {
+                wm.refine_swl_from_phi(g_dims, &self.host_flags, &init.0);
+            }
+            if self.startup.hydro {
+                hydrostatic_free_surface(g_dims, &self.host_flags, self.cfg.f_vol, &init.0, &mut rho, &mut init.1);
+            }
+            // Young–Laplace pressure of drops and bubbles (on top of the hydrostatic profile)
+            if self.startup.laplace && self.freesurf.sigma > 0.0 {
+                laplace_free_surface(g_dims, &self.host_flags, &init.0, self.freesurf.sigma, &mut rho, &mut init.1);
+            }
+            Some(init)
+        } else {
+            None
+        };
+
+        if is_multi {
+            let has_moving_thermal = self.has_moving_thermal_boundary();
+            let mut multi = MultiDomainRuntime::allocate(
+                &self.clients,
+                &self.all_caps,
+                self.grid.clone(),
+                self.cfg,
+                self.thermal,
+                self.alpha,
+                self.beta,
+                has_moving_thermal,
+                &mut self.host_flags,
+                &rho,
+                &u,
+                &self.host_f_field,
+                &t_buf_host,
+                fs_init.as_ref().map(|(p, m)| (p.as_slice(), m.as_slice())),
+                self.mhd,
+            )?;
+            if !self.porous_table.is_empty() {
+                multi.sync_porous_table(&self.clients, &self.porous_table);
+            }
+            self.multi = Some(multi);
+            self.gpu = None;
+        } else {
+            let porous_table = self.porous_table.clone();
+            let gpu = catch_unwind(AssertUnwindSafe(|| {
+                let fi = self.client.empty(fi_bytes);
+                let flags_h = HostStaging::upload_slice(&self.client, &self.host_flags);
+                let rho_h = HostStaging::upload_slice(&self.client, &rho);
+                let u_h = HostStaging::upload_slice(&self.client, &u);
+                let f_h = HostStaging::upload_slice(&self.client, &self.host_f_field);
+                let (gi, t_buf, t_frozen) = if self.thermal {
+                    (
+                        Some(self.client.empty(gi_bytes)),
+                        Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
+                        Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                let full_ibox = InteriorBox::full(self.cfg.nx, self.cfg.ny, self.cfg.nz);
+                let fs_gpu = fs_init.as_ref().map(|(h_phi, h_mass)| {
+                    let z_f32 = vec![0.0_f32; n_cells];
+                    let z_u32 = vec![0_u32; n_cells];
+                    let metrics_groups = fs_metrics_groups(full_ibox);
+                    let max_dim = self.cfg.nx.max(self.cfg.ny).max(self.cfg.nz).max(1) as usize;
+                    FsGpuBuffers {
+                        mass: HostStaging::upload_slice(&self.client, h_mass),
+                        phi: HostStaging::upload_slice(&self.client, h_phi),
+                        kappa: HostStaging::upload_slice(&self.client, &z_f32),
+                        fs_mark: HostStaging::upload_slice(&self.client, &z_u32),
+                        dm_redist: HostStaging::upload_slice(&self.client, &z_f32),
+                        metrics_out: HostStaging::upload_slice(
+                            &self.client,
+                            &vec![0.0_f32; 3 * (metrics_groups.max(1) as usize)],
+                        ),
+                        metrics_groups,
+                        wave_prof: HostStaging::upload_slice(&self.client, &vec![0.0_f32; 2 * max_dim]),
+                    }
+                });
+                let (porous_tab, porous_len) = if porous_table.is_empty() {
+                    (None, 0)
+                } else {
+                    (Some(HostStaging::upload_slice(&self.client, &porous_table)), porous_table.len())
+                };
+                GpuBuffers {
+                    fi,
+                    flags: flags_h,
+                    rho: rho_h,
+                    u: u_h,
+                    f_field: f_h,
+                    max_u_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
+                    trange_buf: HostStaging::upload_slice(&self.client, &[0_u32; 2]),
+                    heat_buf: self.thermal.then(|| {
+                        let ng = thermal_heat_sum_groups(n_cells).max(1) as usize;
+                        HostStaging::upload_slice(&self.client, &vec![0.0_f32; ng])
+                    }),
+                    field_out: None,
+                    field_out_len: 0,
+                    vol_out: None,
+                    vol_out_len: 0,
+                    mhd_mean_buf: HostStaging::upload_slice(
+                        &self.client,
+                        &vec![0.0_f32; 4 * (mhd_mean_u_groups(full_ibox) as usize)],
+                    ),
+                    vf_cells: None,
+                    vf_df: None,
+                    vf_cap: 0,
+                    probe_cells: None,
+                    probe_out: None,
+                    probe_cap_n: 0,
+                    probe_cap_stride: 0,
+                    move_cells: None,
+                    move_pool: None,
+                    move_tpool: None,
+                    move_u_cl: None,
+                    move_u32: None,
+                    move_f32_a: None,
+                    move_f32_b: None,
+                    move_cap: 0,
+                    move_fs_cells: None,
+                    move_fs_flags: None,
+                    move_fs_cap: 0,
+                    gi,
+                    t_buf,
+                    t_frozen,
+                    fs: fs_gpu,
+                    shells: BTreeMap::new(),
+                    sc: None,
+                    ch: None,
+                    ibms: BTreeMap::new(),
+                    particles: BTreeMap::new(),
+                    dep_grids: BTreeMap::new(),
+                    part_mig_flag: HostStaging::upload_slice(&self.client, &[0_u32; 1]),
+                    porous_tab,
+                    porous_len,
+                    omega_t_frozen: None,
+                }
+            }))
+            .map_err(|_| "START: GPU buffer allocation panicked".to_string())?;
+
+            {
+                let cfg = self.cfg;
+                let beta = self.beta;
+                let thermal = self.thermal;
+                let client = &self.client;
+                run_kernel("launch_seed_equilibrium", || {
+                    launch_seed_equilibrium(client, cfg, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                })?;
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(client, cfg, 0, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                        run_kernel("launch_thermal_init_equil", || {
+                            launch_thermal_init_equil(client, tcfg, gi, th, &gpu.u);
+                        })?;
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(client, tcfg, 0, gi, &gpu.flags, th, &gpu.u);
+                        })?;
+                    }
+                }
+                run_kernel("launch_classify_moving_cells", || {
+                    launch_classify_moving_cells(client, cfg, &gpu.flags, &gpu.u);
+                })?;
+                if !self.fs {
+                    let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                    let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                    run_kernel("launch_macroscopic_update_mhd", || {
+                        launch_macroscopic_update_mhd(
+                            client,
+                            cfg,
+                            0,
+                            &gpu.fi,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
+                            &gpu.f_field,
+                            th_param,
+                            porous,
+                            self.mhd,
+                        );
+                    })?;
+                }
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                        let has_moving_thermal = self.has_moving_thermal_boundary();
+                        let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                        run_kernel("launch_thermal_update_t", || {
+                            launch_thermal_update_t(client, tcfg, 0, gi, &gpu.flags, th, t_fr, &gpu.u);
+                        })?;
+                        if let Some(fr) = t_fr {
+                            HostStaging::sync(client)?;
+                            let t_bytes = HostStaging::read_sync(client, th.clone())?;
+                            HostStaging::write_bytes(client, fr, &t_bytes);
+                        }
+                    }
+                }
+                HostStaging::sync(client)?;
+                self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
+            }
+
+            self.gpu = Some(gpu);
+            self.multi = None;
+        }
+        self.started = true;
+        self.t = 0;
+        self.t_flow = 0;
+        self.startup = StartupState {
+            ramp: self.startup.ramp,
+            hydro: self.startup.hydro,
+            laplace: self.startup.laplace,
+            ff_fixed: self.startup.ff_fixed,
+            ..StartupState::default()
+        };
+        self.t_eval = None;
+        self.step_calls = 0;
+        self.last_max_u = 0.0;
+        self.rest_dirty = true;
+        self.rest_acc = None;
+        self.mov_dirty = true;
+        self.mov_acc = None;
+        self.saved = None;
+        self.saved_gpu = None;
+
+        // 5. Allocate GPU buffers for pre-START IBM sets, particles, scalars, sources, and chemistry.
+        let ibm_ids: Vec<i32> = self.ibm.sets.keys().copied().collect();
+        for id in ibm_ids {
+            if let Some(s) = self.ibm.sets.get_mut(&id) {
+                s.t0 = 0;
+            }
+            self.ibm_alloc_gpu(id)?;
+        }
+        let part_ids: Vec<u16> = self.particles.sets.keys().copied().collect();
+        for id in part_ids {
+            self.part_alloc_gpu(id)?;
+        }
+        self.sync_dep_grids_gpu()?;
+
+        if self.scalars.is_on() || !self.scalars.sources.is_empty() {
+            resolve_all_non_qwall_sources(&mut self.scalars, self.cfg.nx, self.cfg.ny, self.cfg.nz, &self.host_flags);
+            self.scalars.refresh_qwall_sources(
+                &self.faces,
+                self.cfg.nx,
+                self.cfg.ny,
+                self.cfg.nz,
+                &self.objects,
+                &self.host_flags,
+            );
+            if self.scalars.is_on() {
+                self.sc_alloc_gpu()?;
+            }
+            self.sc_sync_sources_and_map()?;
+        }
+        if self.frozen_flow {
+            self.enter_frozen_flow_gpu()?;
+        }
+
+        if let Some(ref multi) = self.multi {
+            return Ok(multi.build_start_info(&self.devices, &self.scalars, self.thermal, self.fs));
+        }
+
+        let sc_bytes = if self.scalars.is_on() { (self.scalars.device_bytes_per_cell() as usize) * n_cells } else { 0 };
+        let th_bytes = if self.thermal { gi_bytes + 2 * n_cells * std::mem::size_of::<f32>() } else { 0 };
+        let fs_bytes = if self.fs { 20 * n_cells } else { 0 };
+        let total_bytes = (fi_bytes
+            + n_cells * std::mem::size_of::<u32>()
+            + n_cells * std::mem::size_of::<f32>()
+            + 2 * vec3_bytes
+            + th_bytes
+            + fs_bytes
+            + sc_bytes) as u64;
+        let total_memory_mb = total_bytes.div_ceil(1024 * 1024);
+
+        Ok(StartInfo {
+            total_memory_mb,
+            split: [1, 1, 1],
+            domains: vec![StartDomainInfo {
+                sid: 0,
+                device_id: self.device.id,
+                runtime: self.device.runtime.as_str(),
+                ox: 0,
+                oy: 0,
+                oz: 0,
+                inx: self.cfg.nx,
+                iny: self.cfg.ny,
+                inz: self.cfg.nz,
+                memory_mb: total_memory_mb,
+            }],
+        })
+    }
+
+    pub fn step(&mut self, tokens: &[&str]) -> Result<StepOutput, String> {
+        if tokens.len() != 4 {
+            return Err(format!("STEP expects 3 arguments, got {}", tokens.len().saturating_sub(1)));
+        }
+        if !self.started {
+            return Err("STEP needs START first".to_string());
+        }
+        let n_steps = parse_i64("STEP", tokens[1])?;
+        let revox = parse_i64("STEP", tokens[2])?;
+        let field = parse_i64("STEP", tokens[3])?;
+        if n_steps < 0 {
+            return Err("STEP: n must be >= 0".to_string());
+        }
+        if revox < 1 {
+            return Err("STEP: revox must be >= 1".to_string());
+        }
+        if field != 0 && field != 1 {
+            return Err("STEP: field must be 0 or 1".to_string());
+        }
+        if field == 1 && self.slice.is_none() {
+            return Err("STEP: field = 1 needs a SLICE first".to_string());
+        }
+
+        self.fold_all_shells_into_sq()?;
+        self.thermal_state.begin_step_call();
+        for obj in self.objects.values_mut() {
+            obj.s_f = [0.0; 3];
+            obj.s_t = [0.0; 3];
+            obj.n_f = 0;
+        }
+        self.scalars.refresh_qwall_sources(
+            &self.faces,
+            self.cfg.nx,
+            self.cfg.ny,
+            self.cfg.nz,
+            &self.objects,
+            &self.host_flags,
+        );
+        self.scalars.sub_max = 0;
+        self.react.begin_step_call();
+
+        let frozen = self.frozen_flow;
+        let any_moving = !frozen && self.objects.values().any(|o| o.posed && o.moving());
+        let any_rest = !frozen && self.objects.values().any(|o| o.posed && !o.moving());
+        let any_objects = any_moving || any_rest;
+        let has_moving_thermal = any_moving || (!frozen && self.has_moving_thermal_boundary());
+        let any_ibm = !frozen && self.ibm.any_allocated();
+        let any_particles = !self.particles.is_empty();
+        let any_src = !self.scalars.sources.is_empty() && (!frozen || self.thermal);
+        let any_shell = self.thermal
+            && self.objects.iter().any(|(&id, o)| {
+                o.vox.is_some()
+                    && self.thermal_state.objects.get(&id).is_some_and(|st| st.tw_on && !st.shell_cells.is_empty())
+            });
+
+        if any_ibm {
+            self.ibm_enclosed_measure_start()?;
+        }
+
+        let n_steps_u64 = n_steps as u64;
+        let revox_u64 = revox as u64;
+        let n_cells = self.n_cells();
+        let cfg = self.cfg;
+        let tcfg = self.thermal_cfg();
+        let beta = self.beta;
+        let thermal = self.thermal;
+
+        let mut lbm_seconds = 0.0_f64;
+        let t_step_wall = Instant::now();
+        let mut evaluated = false;
+        let mut deferred_rest_steps = 0_u64;
+        let mut deferred_rest_handle: Option<Handle> = None;
+        let mut deferred_mov_steps = 0_u64;
+        let mut deferred_mov_handle: Option<Handle> = None;
+
+        if n_steps_u64 == 0 {
+            if any_objects && self.t_eval != Some(self.t) {
+                self.evaluate_all_objects_instant()?;
+                evaluated = true;
+            }
+        } else {
+            let mut done = 0_u64;
+            while done < n_steps_u64 {
+                let mut k = if any_moving { revox_u64.min(n_steps_u64 - done) } else { n_steps_u64 - done };
+                // startup ramp: every block starts with the far field and the frame acceleration of its ramp
+                // interval and ends at the interval's end; the first block after the ramp sets the final far field
+                if !frozen {
+                    k = k.min(self.startup_block()?);
+                }
+                if any_moving && thermal {
+                    self.moving_heat_block(k)?;
+                }
+                if any_rest && self.rest_dirty {
+                    self.rebuild_rest_accumulator()?;
+                }
+                if any_moving && self.mov_dirty {
+                    self.rebuild_moving_accumulator()?;
+                }
+
+                let need_mhd_ind = !frozen && self.mhd.enabled && self.mhd.wall_c >= 0.0;
+                let need_per_step = any_moving
+                    || any_ibm
+                    || any_src
+                    || any_rest
+                    || any_shell
+                    || (!frozen && self.fs)
+                    || any_particles
+                    || need_mhd_ind;
+                let mut rest_steps = 0_u64;
+                let mut mov_steps = 0_u64;
+                let t0 = Instant::now();
+
+                if need_per_step {
+                    for s in 0..k {
+                        if frozen {
+                            if any_particles {
+                                self.part_step_all()?;
+                            }
+                            if any_shell {
+                                self.shell_step_all(done + s, n_steps_u64)?;
+                            }
+                            if thermal {
+                                let t_cur = self.t;
+                                if let Some(ref mut multi) = self.multi {
+                                    multi.step_thermal_only_and_exchange(
+                                        &self.clients,
+                                        cfg,
+                                        self.alpha,
+                                        has_moving_thermal,
+                                        t_cur,
+                                    )?;
+                                } else {
+                                    let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                                    let client = &self.client;
+                                    let gi = gpu.gi.as_ref().expect("thermal gi");
+                                    let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                                    let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                                    run_kernel("launch_thermal_collide_and_stream_opts", || {
+                                        launch_thermal_collide_and_stream_opts(
+                                            client,
+                                            tcfg,
+                                            t_cur,
+                                            gi,
+                                            &gpu.flags,
+                                            th,
+                                            t_fr,
+                                            &gpu.u,
+                                            gpu.omega_t_frozen.as_ref(),
+                                            cfg.les,
+                                        );
+                                    })?;
+                                }
+                            }
+                            self.t += 1;
+                            if any_src {
+                                self.sources_step()?;
+                            }
+                            if s + 1 < k {
+                                self.sc_steps_done(1, false)?;
+                            }
+                            continue;
+                        }
+                        if any_particles {
+                            self.part_step_all()?;
+                        }
+                        if any_ibm {
+                            self.ibm_step_all()?;
+                        }
+                        if any_shell {
+                            self.shell_step_all(done + s, n_steps_u64)?;
+                        }
+                        if need_mhd_ind {
+                            self.update_mhd_induced_e()?;
+                        }
+                        if self.fs {
+                            let t_cur = self.t_flow;
+                            let wave_profiles = self.eval_wave_profiles(t_cur);
+                            if let Some(ref mut multi) = self.multi {
+                                multi.step_freesurf_and_exchange_opts(
+                                    &self.clients,
+                                    &self.all_caps,
+                                    cfg,
+                                    self.freesurf.sigma,
+                                    self.freesurf.contact_angle_deg,
+                                    self.rheo,
+                                    &wave_profiles,
+                                    t_cur,
+                                )?;
+                            } else {
+                                self.step_freesurf_single(t_cur)?;
+                            }
+                        } else if let Some(ref mut multi) = self.multi {
+                            let t_cur = self.t_flow;
+                            multi.step_collide_and_exchange_opts(
+                                &self.clients,
+                                cfg,
+                                self.alpha,
+                                beta,
+                                thermal,
+                                has_moving_thermal,
+                                self.rheo,
+                                t_cur,
+                            )?;
+                        } else {
+                            let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                            let client = &self.client;
+                            let t_cur = self.t_flow;
+                            let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                            if thermal {
+                                let gi = gpu.gi.as_ref().expect("thermal gi");
+                                let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                                let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                                run_kernel("launch_collide_and_stream_thermal_mhd", || {
+                                    launch_collide_and_stream_thermal_mhd(
+                                        client,
+                                        cfg,
+                                        tcfg,
+                                        t_cur,
+                                        &gpu.fi,
+                                        gi,
+                                        &gpu.flags,
+                                        &gpu.rho,
+                                        th,
+                                        t_fr,
+                                        &gpu.u,
+                                        &gpu.f_field,
+                                        beta,
+                                        self.rheo,
+                                        porous,
+                                        self.mhd,
+                                    );
+                                })?;
+                            } else {
+                                run_kernel("launch_collide_and_stream_mhd", || {
+                                    launch_collide_and_stream_mhd(
+                                        client,
+                                        cfg,
+                                        t_cur,
+                                        &gpu.fi,
+                                        &gpu.flags,
+                                        &gpu.rho,
+                                        &gpu.u,
+                                        &gpu.f_field,
+                                        None,
+                                        self.rheo,
+                                        porous,
+                                        self.mhd,
+                                    );
+                                })?;
+                            }
+                        }
+                        self.t += 1;
+                        self.t_flow += 1;
+
+                        if any_src {
+                            self.sources_step()?;
+                        }
+                        if any_rest {
+                            if let Some(ref multi) = self.multi {
+                                multi.step_rest_forces(&self.clients, self.t_flow)?;
+                            } else if let Some(ref acc) = self.rest_acc {
+                                if acc.total_cells > 0 {
+                                    let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                                    let client = &self.client;
+                                    let t_now = self.t_flow;
+                                    let fs_phi = gpu.fs.as_ref().map(|f| &f.phi);
+                                    run_kernel("launch_force_cells(rest)", || {
+                                        launch_force_cells_ext(
+                                            client,
+                                            cfg,
+                                            t_now,
+                                            &gpu.fi,
+                                            &gpu.flags,
+                                            &gpu.u,
+                                            fs_phi,
+                                            &acc.cells_handle,
+                                            acc.total_cells,
+                                            &acc.fx_handle,
+                                            &acc.fy_handle,
+                                            &acc.fz_handle,
+                                            true,
+                                        );
+                                    })?;
+                                }
+                            }
+                            rest_steps += 1;
+                        }
+                        if any_moving {
+                            let accum = mov_steps > 0;
+                            if let Some(ref multi) = self.multi {
+                                multi.step_moving_forces(&self.clients, self.t_flow, accum)?;
+                            } else if let Some(ref acc) = self.mov_acc {
+                                if acc.total_cells > 0 {
+                                    let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                                    let client = &self.client;
+                                    let t_now = self.t_flow;
+                                    let fs_phi = gpu.fs.as_ref().map(|f| &f.phi);
+                                    run_kernel("launch_force_cells(moving)", || {
+                                        launch_force_cells_ext(
+                                            client,
+                                            cfg,
+                                            t_now,
+                                            &gpu.fi,
+                                            &gpu.flags,
+                                            &gpu.u,
+                                            fs_phi,
+                                            &acc.cells_handle,
+                                            acc.total_cells,
+                                            &acc.fx_handle,
+                                            &acc.fy_handle,
+                                            &acc.fz_handle,
+                                            accum,
+                                        );
+                                    })?;
+                                }
+                            }
+                            mov_steps += 1;
+                        }
+                        if s + 1 < k {
+                            self.sc_steps_done(1, false)?;
+                        }
+                    }
+                    if let Some(ref multi) = self.multi {
+                        multi.sync_all_clients(&self.clients)?;
+                        lbm_seconds += t0.elapsed().as_secs_f64();
+                    }
+                    done += k;
+
+                    let defer_to_end = self.multi.is_none() && done == n_steps_u64;
+                    if any_rest && rest_steps > 0 {
+                        if defer_to_end {
+                            deferred_rest_handle = self.enqueue_rest_reduce()?;
+                            deferred_rest_steps = rest_steps;
+                        } else {
+                            self.fold_rest_accumulator(rest_steps)?;
+                        }
+                    }
+                    if any_moving && mov_steps > 0 {
+                        if defer_to_end {
+                            deferred_mov_handle = self.enqueue_moving_reduce()?;
+                            deferred_mov_steps = mov_steps;
+                        } else {
+                            self.fold_moving_accumulator(mov_steps)?;
+                        }
+                    } else if any_moving {
+                        self.evaluate_moving_objects_instant()?;
+                    }
+                    if any_objects {
+                        evaluated = true;
+                    }
+                    if self.scalars.is_on() {
+                        self.sc_steps_done(1, true)?;
+                    }
+                } else {
+                    let mut left = k;
+                    while left > 0 {
+                        let c = if self.scalars.is_on() { left.min(SC_BLOCK) } else { left };
+                        if frozen {
+                            if thermal {
+                                if let Some(ref mut multi) = self.multi {
+                                    for s in 0..c {
+                                        multi.step_thermal_only_and_exchange(
+                                            &self.clients,
+                                            cfg,
+                                            self.alpha,
+                                            has_moving_thermal,
+                                            self.t + s,
+                                        )?;
+                                    }
+                                } else {
+                                    let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                                    let client = &self.client;
+                                    let gi = gpu.gi.as_ref().expect("thermal gi");
+                                    let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                                    let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                                    run_kernel("launch_thermal_collide_and_stream_opts", || {
+                                        for s in 0..c {
+                                            launch_thermal_collide_and_stream_opts(
+                                                client,
+                                                tcfg,
+                                                self.t + s,
+                                                gi,
+                                                &gpu.flags,
+                                                th,
+                                                t_fr,
+                                                &gpu.u,
+                                                gpu.omega_t_frozen.as_ref(),
+                                                cfg.les,
+                                            );
+                                        }
+                                    })?;
+                                }
+                            }
+                            self.t += c;
+                        } else {
+                            if let Some(ref mut multi) = self.multi {
+                                for s in 0..c {
+                                    multi.step_collide_and_exchange_opts(
+                                        &self.clients,
+                                        cfg,
+                                        self.alpha,
+                                        beta,
+                                        thermal,
+                                        has_moving_thermal,
+                                        self.rheo,
+                                        self.t_flow + s,
+                                    )?;
+                                }
+                            } else {
+                                let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                                let client = &self.client;
+                                let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                                run_kernel("launch_collide_and_stream", || {
+                                    for s in 0..c {
+                                        if thermal {
+                                            let gi = gpu.gi.as_ref().expect("thermal gi");
+                                            let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                                            let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                                            launch_collide_and_stream_thermal_mhd(
+                                                client,
+                                                cfg,
+                                                tcfg,
+                                                self.t_flow + s,
+                                                &gpu.fi,
+                                                gi,
+                                                &gpu.flags,
+                                                &gpu.rho,
+                                                th,
+                                                t_fr,
+                                                &gpu.u,
+                                                &gpu.f_field,
+                                                beta,
+                                                self.rheo,
+                                                porous,
+                                                self.mhd,
+                                            );
+                                        } else {
+                                            launch_collide_and_stream_mhd(
+                                                client,
+                                                cfg,
+                                                self.t_flow + s,
+                                                &gpu.fi,
+                                                &gpu.flags,
+                                                &gpu.rho,
+                                                &gpu.u,
+                                                &gpu.f_field,
+                                                None,
+                                                self.rheo,
+                                                porous,
+                                                self.mhd,
+                                            );
+                                        }
+                                    }
+                                })?;
+                            }
+                            self.t += c;
+                            self.t_flow += c;
+                        }
+                        left -= c;
+                        if left == 0 {
+                            if let Some(ref multi) = self.multi {
+                                multi.sync_all_clients(&self.clients)?;
+                                lbm_seconds += t0.elapsed().as_secs_f64();
+                            }
+                        }
+                        if left > 0 {
+                            self.sc_steps_done(c, false)?;
+                        } else if self.scalars.is_on() {
+                            self.scalars.pending_steps += c;
+                        }
+                    }
+                    done += k;
+                    if self.scalars.is_on() {
+                        self.sc_steps_done(0, true)?;
+                    }
+                }
+
+                if any_moving {
+                    let moving_ids: Vec<u16> =
+                        self.objects.iter().filter(|(_, o)| o.posed && o.moving()).map(|(&id, _)| id).collect();
+                    let mut any_moved = false;
+                    for id in moving_ids {
+                        let (c_new, q_new, v, w, skip_fs_revox) = {
+                            let o = &self.objects[&id];
+                            let (cn, qn) = o.pose_at(self.t);
+                            let skip = self.fs
+                                && o.vox.as_ref().is_some_and(|vox| {
+                                    if vox.v != o.v || vox.w != o.w {
+                                        return false;
+                                    }
+                                    let dc = ((cn[0] - vox.c[0]).powi(2)
+                                        + (cn[1] - vox.c[1]).powi(2)
+                                        + (cn[2] - vox.c[2]).powi(2))
+                                    .sqrt();
+                                    let dot_q = (qn.w * vox.q.w + qn.x * vox.q.x + qn.y * vox.q.y + qn.z * vox.q.z)
+                                        .abs()
+                                        .min(1.0);
+                                    let dtheta = 2.0 * dot_q.acos();
+                                    let reach = 0.5
+                                        * ((vox.pmax[0] - vox.pmin[0]).powi(2)
+                                            + (vox.pmax[1] - vox.pmin[1]).powi(2)
+                                            + (vox.pmax[2] - vox.pmin[2]).powi(2))
+                                        .sqrt();
+                                    (dc + dtheta * reach) < 0.15
+                                });
+                            (cn, qn, o.v, o.w, skip)
+                        };
+                        if skip_fs_revox {
+                            continue;
+                        }
+                        any_moved = true;
+                        self.move_object(id, c_new, q_new, v, w)?;
+                        let obj = self.objects.get_mut(&id).expect("object exists");
+                        for a in 0..3 {
+                            obj.s_f[a] += obj.f_p[a];
+                            obj.s_t[a] += obj.f_l[a];
+                            obj.f_p[a] = 0.0;
+                            obj.f_l[a] = 0.0;
+                        }
+                    }
+                    if any_moved && !self.scalars.sources.is_empty() {
+                        self.scalars.refresh_qwall_sources(
+                            &self.faces,
+                            cfg.nx,
+                            cfg.ny,
+                            cfg.nz,
+                            &self.objects,
+                            &self.host_flags,
+                        );
+                    }
+                }
+            }
+        }
+
+        let read_umax = if frozen { false } else { field == 1 || self.step_calls < 4 || (self.step_calls % 8 == 0) };
+        let need_fields = field == 1 || read_umax || !self.probes.is_empty();
+        let want_heat = thermal && field == 1;
+        let want_trange = thermal && self.is_3d() && (read_umax || field == 1);
+        let need_t = want_heat || want_trange || (thermal && (field == 1 || !self.probes.is_empty()));
+
+        let mut single_gpu_field: Option<Vec<f32>> = None;
+        let mut single_gpu_volume: Option<Vec<f32>> = None;
+        let mut single_handled_end = false;
+
+        let (
+            host_flags,
+            host_rho,
+            host_u,
+            host_t,
+            host_sc,
+            host_phi,
+            heat,
+            trange,
+            scal_multi,
+            probe_raw,
+            fs_metrics_single,
+        ) = if self.multi.is_some() {
+            if evaluated {
+                self.fold_all_shells_into_sq()?;
+                self.thermal_state.finish_step_call(n_steps_u64);
+            } else if frozen && any_shell {
+                self.fold_all_shells_into_sq()?;
+                self.thermal_state.finish_step_call(n_steps_u64);
+            }
+            if !self.fs && ((need_fields && !frozen) || need_t || (thermal && need_fields)) {
+                let mut multi = self.multi.take().unwrap();
+                let res = multi.post_step_update_split(
+                    &self.clients,
+                    cfg,
+                    self.alpha,
+                    beta,
+                    thermal,
+                    has_moving_thermal,
+                    self.t,
+                    self.t_flow,
+                    need_t,
+                    need_fields && !frozen,
+                );
+                self.multi = Some(multi);
+                res?;
+            }
+            if !any_moving && (need_t || (thermal && need_fields)) {
+                self.sync_t_frozen_if_needed()?;
+            }
+            let is_3d = self.is_3d();
+            let mut multi = self.multi.take().unwrap();
+            let diag_res = multi.read_step_diagnostics(
+                &self.clients,
+                cfg,
+                thermal,
+                self.fs,
+                &self.scalars,
+                &self.probe_cells,
+                &mut self.probes_dirty,
+                field,
+                read_umax,
+                is_3d,
+            );
+            self.multi = Some(multi);
+            let diag = diag_res?;
+
+            if let Some(mut max_u) = diag.max_u {
+                if let (Some(flags), Some(u_buf)) = (diag.host_flags.as_ref(), diag.host_u.as_ref()) {
+                    for i in 0..n_cells {
+                        if (flags[i] & MASK_BOUNDARY) == CELL_SOLID {
+                            continue;
+                        }
+                        let u2 = u_buf[i] * u_buf[i]
+                            + u_buf[n_cells + i] * u_buf[n_cells + i]
+                            + u_buf[2 * n_cells + i] * u_buf[2 * n_cells + i];
+                        if !u2.is_finite() {
+                            max_u = f32::NAN;
+                            break;
+                        }
+                    }
+                }
+                self.last_max_u = max_u;
+            }
+            self.step_calls += 1;
+
+            (
+                diag.host_flags,
+                diag.host_rho,
+                diag.host_u,
+                diag.host_t,
+                diag.host_sc,
+                diag.host_phi,
+                diag.heat,
+                diag.trange,
+                diag.scal,
+                diag.probes_out,
+                None,
+            )
+        } else {
+            single_handled_end = true;
+            if !self.fs && ((need_fields && !frozen) || need_t || (thermal && need_fields)) {
+                let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                let client = &self.client;
+                let t_now = self.t;
+                let t_flow_now = self.t_flow;
+                let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                // `launch_thermal_update_t` must run before `launch_macroscopic_update_opts` so fluid
+                // `t_buf` is fresh when Boussinesq Guo forcing evaluates `(T - 1) * beta`.
+                if need_t || (thermal && need_fields) {
+                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                        let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                        run_kernel("launch_thermal_update_t", || {
+                            launch_thermal_update_t(client, tcfg, t_now, gi, &gpu.flags, th, t_fr, &gpu.u);
+                        })?;
+                    }
+                }
+                if need_fields && !frozen {
+                    let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                    run_kernel("launch_macroscopic_update_mhd", || {
+                        launch_macroscopic_update_mhd(
+                            client,
+                            cfg,
+                            t_flow_now,
+                            &gpu.fi,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
+                            &gpu.f_field,
+                            th_param,
+                            porous,
+                            self.mhd,
+                        );
+                    })?;
+                }
+            }
+            if !any_moving && (need_t || (thermal && need_fields)) {
+                self.sync_t_frozen_if_needed()?;
+            }
+
+            let use_gpu_probes = !self.probes.is_empty();
+            let probe_stride = 5usize + if self.scalars.is_on() { self.scalars.ns as usize } else { 0 };
+            if use_gpu_probes {
+                let np = self.probe_cells.len();
+                let client = &self.client;
+                let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
+                if self.probes_dirty || gpu.probe_cells.is_none() || gpu.probe_cap_n != np {
+                    if gpu.probe_cap_n == np && gpu.probe_cells.is_some() {
+                        HostStaging::write_bytes(
+                            client,
+                            gpu.probe_cells.as_ref().unwrap(),
+                            bytemuck::cast_slice(&self.probe_cells),
+                        );
+                    } else {
+                        gpu.probe_cells = Some(HostStaging::upload_slice(client, &self.probe_cells));
+                    }
+                }
+                if gpu.probe_out.is_none() || gpu.probe_cap_n != np || gpu.probe_cap_stride != probe_stride {
+                    gpu.probe_out = Some(HostStaging::upload_slice(client, &vec![0.0_f32; np * probe_stride]));
+                }
+                gpu.probe_cap_n = np;
+                gpu.probe_cap_stride = probe_stride;
+                self.probes_dirty = false;
+            }
+
+            // Allocate/reuse GPU output buffers for GPU-side 2D slice & 3D volume box-filtering.
+            let slice_cfg_opt = if field == 1 { self.slice } else { None };
+            let vol_cfg_opt = if field == 1 { self.volume } else { None };
+            let out_n_planes =
+                6usize + if self.scalars.is_on() { self.scalars.ns as usize } else { 0 } + usize::from(self.fs);
+            if let Some(sl) = slice_cfg_opt {
+                let need_len = out_n_planes * (sl.w as usize) * (sl.h as usize);
+                let client = &self.client;
+                let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
+                if gpu.field_out.is_none() || gpu.field_out_len != need_len {
+                    gpu.field_out = Some(client.empty(need_len * std::mem::size_of::<f32>()));
+                    gpu.field_out_len = need_len;
+                }
+            }
+            if let Some(vol) = vol_cfg_opt {
+                let need_len = out_n_planes * (vol.w as usize) * (vol.h as usize) * (vol.d as usize);
+                let client = &self.client;
+                let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
+                if gpu.vol_out.is_none() || gpu.vol_out_len != need_len {
+                    gpu.vol_out = Some(client.empty(need_len * std::mem::size_of::<f32>()));
+                    gpu.vol_out_len = need_len;
+                }
+            }
+
+            // Enqueue closed-surface IBM enclosed-fluid measurements prior to the single sync.
+            let mut ibm_enc_enqueued: Vec<(i32, Handle, u32)> = Vec::new();
+            if any_ibm {
+                let closed_ids: Vec<i32> =
+                    self.ibm.sets.iter().filter(|(_, s)| s.allocated && s.is_closed()).map(|(&id, _)| id).collect();
+                for id in closed_ids {
+                    if let Some((red_h, launched)) = self.ibm_enclosed_enqueue_one(id)? {
+                        ibm_enc_enqueued.push((id, red_h, launched));
+                    } else if let Some(s) = self.ibm.sets.get_mut(&id) {
+                        s.enclosed.vol = 0.0;
+                        s.enclosed.p1 = [0.0; 3];
+                        s.enclosed.l1 = [0.0; 3];
+                    }
+                }
+            }
+
+            let use_gpu_trange = want_trange;
+            let collect_shells = evaluated || (frozen && any_shell);
+            let collect_chem = self.scalars.is_on() && self.react.nr > 0 && self.react.ran;
+            let collect_cmax = self.scalars.is_on() && self.scalars.cmax_enqueued;
+
+            let (
+                max_u_raw,
+                trange_raw,
+                heat_val,
+                fs_metrics_single,
+                probe_raw_flat,
+                bacc_host,
+                cmax_measured,
+                chem_raw,
+                rest_raw,
+                mov_raw,
+                shell_results,
+                ibm_ms_tot_raw,
+                ibm_enc_raw,
+                part_raw,
+                gpu_field_vec,
+                gpu_vol_vec,
+            ) = {
+                let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+                let client = &self.client;
+
+                if read_umax {
+                    HostStaging::write_bytes(client, &gpu.max_u_buf, bytemuck::cast_slice(&[0_u32]));
+                    run_kernel("enqueue_max_speed_sq", || {
+                        enqueue_max_speed_sq(client, cfg, &gpu.flags, &gpu.u, &gpu.max_u_buf);
+                    })?;
+                }
+                if use_gpu_trange {
+                    let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                    HostStaging::write_bytes(client, &gpu.trange_buf, bytemuck::cast_slice(&[0_u32; 2]));
+                    run_kernel("enqueue_temp_minmax", || {
+                        enqueue_temp_minmax(client, cfg, &gpu.flags, th, &gpu.trange_buf);
+                    })?;
+                }
+                let heat_groups = if want_heat {
+                    if let (Some(th), Some(hb)) = (gpu.t_buf.as_ref(), gpu.heat_buf.as_ref()) {
+                        run_kernel("enqueue_thermal_heat_sum", || {
+                            enqueue_thermal_heat_sum(client, n_cells, &gpu.flags, th, hb)
+                        })?
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let fs_metrics_launched = if self.fs {
+                    if let Some(fs_g) = gpu.fs.as_ref() {
+                        if fs_g.metrics_groups > 0 {
+                            run_kernel("launch_fs_metrics_sub", || {
+                                launch_fs_metrics_sub(
+                                    client,
+                                    cfg,
+                                    &gpu.flags,
+                                    &fs_g.phi,
+                                    &gpu.rho,
+                                    &fs_g.mass,
+                                    &fs_g.metrics_out,
+                                    InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+                                )
+                            })?
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let sc_h =
+                    if self.scalars.is_on() { gpu.sc.as_ref().map(|sc| &sc.buf[self.scalars.cur_buf]) } else { None };
+                let phi_h = if self.fs { gpu.fs.as_ref().map(|fs_g| &fs_g.phi) } else { None };
+                if use_gpu_probes {
+                    let p_cells_h = gpu.probe_cells.as_ref().expect("probe_cells allocated");
+                    let p_out_h = gpu.probe_out.as_ref().expect("probe_out allocated");
+                    let np = self.probe_cells.len() as u32;
+                    let sc_ns = self.scalars.ns;
+                    let sc_nt = self.scalars.nt;
+                    run_kernel("launch_probe_sample", || {
+                        launch_probe_sample(
+                            client,
+                            n_cells,
+                            p_cells_h,
+                            np,
+                            &gpu.rho,
+                            &gpu.u,
+                            gpu.t_buf.as_ref(),
+                            sc_h,
+                            sc_ns,
+                            sc_nt,
+                            p_out_h,
+                        );
+                    })?;
+                }
+                if let Some(sl) = slice_cfg_opt {
+                    let f_out_h = gpu.field_out.as_ref().expect("field_out allocated");
+                    let sc_ns = self.scalars.ns;
+                    let sc_nt = self.scalars.nt;
+                    run_kernel("launch_slice_box_filter", || {
+                        launch_slice_box_filter(
+                            client,
+                            cfg.nx,
+                            cfg.ny,
+                            cfg.nz,
+                            sl.axis,
+                            sl.index,
+                            sl.w,
+                            sl.h,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
+                            gpu.t_buf.as_ref(),
+                            sc_h,
+                            phi_h,
+                            sc_ns,
+                            sc_nt,
+                            f_out_h,
+                        );
+                    })?;
+                }
+                if let Some(vol) = vol_cfg_opt {
+                    let v_out_h = gpu.vol_out.as_ref().expect("vol_out allocated");
+                    let sc_ns = self.scalars.ns;
+                    let sc_nt = self.scalars.nt;
+                    run_kernel("launch_volume_box_filter", || {
+                        launch_volume_box_filter(
+                            client,
+                            cfg.nx,
+                            cfg.ny,
+                            cfg.nz,
+                            vol.w,
+                            vol.h,
+                            vol.d,
+                            &gpu.flags,
+                            &gpu.rho,
+                            &gpu.u,
+                            gpu.t_buf.as_ref(),
+                            sc_h,
+                            phi_h,
+                            sc_ns,
+                            sc_nt,
+                            v_out_h,
+                        );
+                    })?;
+                }
+
+                let bacc_h = if self.scalars.is_on() { gpu.sc.as_ref().and_then(|s| s.bacc.as_ref()) } else { None };
+                let cmax_h = if collect_cmax { gpu.sc.as_ref().map(|s| &s.cmax_buf) } else { None };
+                let ch_h = if collect_chem { gpu.ch.as_ref() } else { None };
+
+                // Pack EVERY end-of-STEP readback into ONE single `HostStaging::read_many_sync`.
+                let mut handles = Vec::with_capacity(24);
+                let max_u_idx = read_umax.then(|| {
+                    handles.push(gpu.max_u_buf.clone());
+                    handles.len() - 1
+                });
+                let trange_idx = use_gpu_trange.then(|| {
+                    handles.push(gpu.trange_buf.clone());
+                    handles.len() - 1
+                });
+                let heat_idx = if heat_groups > 0 {
+                    gpu.heat_buf.as_ref().map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    })
+                } else {
+                    None
+                };
+                let fs_metrics_idx = if self.fs && fs_metrics_launched > 0 {
+                    gpu.fs.as_ref().map(|fs_g| {
+                        handles.push(fs_g.metrics_out.clone());
+                        handles.len() - 1
+                    })
+                } else {
+                    None
+                };
+                let probe_out_idx = if use_gpu_probes {
+                    gpu.probe_out.as_ref().map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    })
+                } else {
+                    None
+                };
+                let bacc_idx = bacc_h.map(|h| {
+                    handles.push(h.clone());
+                    handles.len() - 1
+                });
+                let cmax_idx = cmax_h.map(|h| {
+                    handles.push(h.clone());
+                    handles.len() - 1
+                });
+                let chem_idx = ch_h.map(|ch| {
+                    let i = handles.len();
+                    handles.push(ch.acc.clone());
+                    handles.push(ch.smax.clone());
+                    i
+                });
+                let rest_idx = deferred_rest_handle.as_ref().map(|h| {
+                    handles.push(h.clone());
+                    handles.len() - 1
+                });
+                let mov_idx = deferred_mov_handle.as_ref().map(|h| {
+                    handles.push(h.clone());
+                    handles.len() - 1
+                });
+                let field_out_idx = slice_cfg_opt.and_then(|_| {
+                    gpu.field_out.as_ref().map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    })
+                });
+                let vol_out_idx = vol_cfg_opt.and_then(|_| {
+                    gpu.vol_out.as_ref().map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    })
+                });
+
+                let mut shell_items: Vec<(u16, Handle, u32, usize)> = Vec::new();
+                if collect_shells && !gpu.shells.is_empty() {
+                    for (&id, sh) in &gpu.shells {
+                        if sh.n_cells > 0 {
+                            let idx = handles.len();
+                            handles.push(sh.acc.clone());
+                            shell_items.push((id, sh.acc.clone(), sh.n_cells, idx));
+                        }
+                    }
+                }
+
+                let mut ibm_active: Vec<(i32, Handle, Handle, Handle, Handle, usize, usize)> = Vec::new();
+                if any_ibm {
+                    for (&id, s) in &self.ibm.sets {
+                        if s.allocated && s.nsum > 0 {
+                            let ig = &gpu.ibms[&id];
+                            let idx = handles.len();
+                            handles.push(ig.ms.clone());
+                            handles.push(ig.tot.clone());
+                            ibm_active.push((
+                                id,
+                                ig.ms.clone(),
+                                ig.tot.clone(),
+                                ig.zero_ms.clone(),
+                                ig.zero_tot.clone(),
+                                (ig.nm as usize) * IBM_MS_STRIDE,
+                                idx,
+                            ));
+                        }
+                    }
+                }
+
+                let mut ibm_enc_items: Vec<(i32, u32, usize)> = Vec::new();
+                for (id, red_h, launched) in ibm_enc_enqueued {
+                    let idx = handles.len();
+                    handles.push(red_h);
+                    ibm_enc_items.push((id, launched, idx));
+                }
+
+                let mut part_items: Vec<(u16, bool, usize, Option<usize>, usize)> = Vec::new();
+                if any_particles {
+                    for (&id, set) in &self.particles.sets {
+                        if !set.allocated || set.n == 0 {
+                            continue;
+                        }
+                        let Some(pg) = gpu.particles.get(&id) else {
+                            continue;
+                        };
+                        let pv_idx = handles.len();
+                        handles.push(pg.pv.clone());
+                        let fj_idx = if set.mode.is_coupled() {
+                            let i = handles.len();
+                            handles.push(pg.old_fj.clone());
+                            Some(i)
+                        } else {
+                            None
+                        };
+                        let act_idx = handles.len();
+                        handles.push(pg.active.clone());
+                        part_items.push((id, set.mode.is_coupled(), pv_idx, fj_idx, act_idx));
+                    }
+                }
+
+                if handles.is_empty() {
+                    HostStaging::sync(client)?;
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                } else {
+                    let bufs = HostStaging::read_many_sync(client, handles)?;
+                    let bacc_vals = bacc_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()).unwrap_or_default();
+                    if let Some(bacc) = bacc_h {
+                        let zeros = vec![0.0_f32; bacc_vals.len()];
+                        HostStaging::write_bytes(client, bacc, bytemuck::cast_slice(&zeros));
+                    }
+                    let cmax_val = cmax_idx.map(|i| {
+                        let bits = u32::from_bytes(&bufs[i]).first().copied().unwrap_or(0);
+                        f32::from_bits(bits)
+                    });
+                    let chem_vals = if let (Some(ci), Some(ch)) = (chem_idx, ch_h) {
+                        let acc = f32::from_bytes(&bufs[ci]).to_vec();
+                        let smax_bits = u32::from_bytes(&bufs[ci + 1]).first().copied().unwrap_or(0) as i32;
+                        let zeros = vec![0.0_f32; CH_MAX_REACTIONS as usize];
+                        HostStaging::write_bytes(client, &ch.acc, bytemuck::cast_slice(&zeros));
+                        HostStaging::write_bytes(client, &ch.smax, bytemuck::cast_slice(&[0_u32; 1]));
+                        Some((acc, smax_bits))
+                    } else {
+                        None
+                    };
+                    let heat_out = heat_idx.map(|i| {
+                        let partials = f32::from_bytes(&bufs[i]);
+                        let mut total = 0.0_f64;
+                        for &p in partials.iter().take(heat_groups as usize) {
+                            total += p as f64;
+                        }
+                        total
+                    });
+
+                    let mut sh_out = Vec::with_capacity(shell_items.len());
+                    if !shell_items.is_empty() {
+                        let max_f32 = shell_items.iter().map(|&(_, _, nc, _)| (nc as usize) * 2).max().unwrap_or(0);
+                        let zeros = vec![0.0_f32; max_f32];
+                        for (id, acc_h, nc, idx) in shell_items {
+                            let dq = kahan_fold_pairs(f32::from_bytes(&bufs[idx]));
+                            let nf = (nc as usize) * 2;
+                            HostStaging::write_bytes(client, &acc_h, bytemuck::cast_slice(&zeros[..nf]));
+                            sh_out.push((id, dq));
+                        }
+                    }
+
+                    let mut ibm_out = Vec::with_capacity(ibm_active.len());
+                    if !ibm_active.is_empty() {
+                        for (id, ms_h, tot_h, zero_ms_h, zero_tot_h, ms_words, idx) in ibm_active {
+                            let dms = f32::from_bytes(&bufs[idx]).to_vec();
+                            let dtot = f32::from_bytes(&bufs[idx + 1]).to_vec();
+                            run_kernel("launch_copy_u32(ibm_zero)", || {
+                                launch_copy_u32(client, &zero_ms_h, &ms_h, ms_words);
+                                launch_copy_u32(client, &zero_tot_h, &tot_h, 6);
+                            })?;
+                            ibm_out.push((id, dms, dtot));
+                        }
+                    }
+
+                    let ibm_enc_out: Vec<(i32, (f64, [f64; 3], [f64; 3]))> = ibm_enc_items
+                        .into_iter()
+                        .map(|(id, launched, idx)| (id, Self::decode_ibm_enclosed(cfg.nz, &bufs[idx], launched)))
+                        .collect();
+
+                    let part_out: Vec<(u16, Vec<f32>, Option<Vec<f32>>, Vec<u32>)> = part_items
+                        .into_iter()
+                        .map(|(id, _coupled, pv_i, fj_i, act_i)| {
+                            (
+                                id,
+                                f32::from_bytes(&bufs[pv_i]).to_vec(),
+                                fj_i.map(|fi| f32::from_bytes(&bufs[fi]).to_vec()),
+                                u32::from_bytes(&bufs[act_i]).to_vec(),
+                            )
+                        })
+                        .collect();
+
+                    (
+                        max_u_idx.map(|i| u32::from_bytes(&bufs[i]).first().copied().unwrap_or(0)),
+                        trange_idx.map(|i| {
+                            let w = u32::from_bytes(&bufs[i]);
+                            [w.first().copied().unwrap_or(0), w.get(1).copied().unwrap_or(0)]
+                        }),
+                        heat_out,
+                        fs_metrics_idx.map(|i| sum_fs_metrics_partials(f32::from_bytes(&bufs[i]), fs_metrics_launched)),
+                        probe_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                        bacc_vals,
+                        cmax_val,
+                        chem_vals,
+                        rest_idx.map(|i| bufs[i].clone()),
+                        mov_idx.map(|i| bufs[i].clone()),
+                        sh_out,
+                        ibm_out,
+                        ibm_enc_out,
+                        part_out,
+                        field_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                        vol_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                    )
+                }
+            };
+            lbm_seconds = t_step_wall.elapsed().as_secs_f64();
+
+            if deferred_rest_steps > 0 {
+                self.apply_rest_reduce_bytes(rest_raw.as_deref(), deferred_rest_steps);
+            }
+            if deferred_mov_steps > 0 {
+                self.apply_moving_reduce_bytes(mov_raw.as_deref(), deferred_mov_steps);
+            }
+            for (id, dq) in shell_results {
+                self.thermal_state.entry_mut(id).sq += dq;
+            }
+            if collect_shells {
+                self.thermal_state.finish_step_call(n_steps_u64);
+            }
+            if let Some(c_meas) = cmax_measured {
+                self.scalars.cached_cmax = Some(c_meas);
+                self.scalars.cmax_enqueued = false;
+            }
+            if let Some((acc, smax_bits)) = chem_raw {
+                self.react.collect_device_sums(&acc, smax_bits);
+            } else if collect_chem {
+                self.react.ran = false;
+            }
+            for (id, dms, dtot) in ibm_ms_tot_raw {
+                if let Some(set) = self.ibm.sets.get_mut(&id) {
+                    collect_set_averages(set, &dms, &dtot);
+                }
+            }
+            for (id, (vol, p1, l1)) in ibm_enc_raw {
+                if let Some(s) = self.ibm.sets.get_mut(&id) {
+                    s.enclosed.vol = vol;
+                    s.enclosed.p1 = p1;
+                    s.enclosed.l1 = l1;
+                }
+            }
+            for (id, pv, old_fj, active) in part_raw {
+                if let Some(set) = self.particles.sets.get_mut(&id) {
+                    set.pv = pv;
+                    if let Some(fj) = old_fj {
+                        set.old_fj = fj;
+                    }
+                    set.active = active;
+                }
+            }
+            single_gpu_field = gpu_field_vec;
+            single_gpu_volume = gpu_vol_vec;
+
+            if let Some(bits) = max_u_raw {
+                let max_u2 = if n_cells == 0 { 0.0 } else { decode_max_speed_sq_bits(bits) };
+                let max_u = if max_u2.is_finite() && max_u2 >= 0.0 { max_u2.sqrt() } else { f32::NAN };
+                self.last_max_u = max_u;
+            }
+            self.step_calls += 1;
+
+            let (heat, trange) = if thermal {
+                let tr = trange_raw.and_then(|[min_inv, max_k]| decode_temp_minmax_bits(min_inv, max_k));
+                (heat_val, tr)
+            } else {
+                (None, None)
+            };
+
+            let scal_single = if self.scalars.is_on() {
+                let (fl, fin) = self.scalars.reduce_boundary_fluxes(&bacc_host);
+                Some((self.scalars.sub_max, fl, fin))
+            } else {
+                None
+            };
+
+            let probe_rows =
+                probe_raw_flat.map(|flat| flat.chunks_exact(probe_stride).map(|row| row.to_vec()).collect());
+
+            (None, None, None, None, None, None, heat, trange, scal_single, probe_rows, fs_metrics_single)
+        };
+
+        if evaluated {
+            for obj in self.objects.values_mut() {
+                if !obj.posed {
+                    continue;
+                }
+                let nf = obj.n_f.max(1) as f64;
+                obj.last_f = [(obj.s_f[0] / nf) as f32, (obj.s_f[1] / nf) as f32, (obj.s_f[2] / nf) as f32];
+                obj.last_tq = [(obj.s_t[0] / nf) as f32, (obj.s_t[1] / nf) as f32, (obj.s_t[2] / nf) as f32];
+            }
+            self.t_eval = Some(self.t);
+        }
+
+        let mlups = if n_steps_u64 > 0 && lbm_seconds > 0.0 {
+            (n_cells as f64) * (n_steps_u64 as f64) / (lbm_seconds * 1e6)
+        } else {
+            0.0
+        };
+
+        let fs_report = if self.fs {
+            let (liquid_volume, liquid_mass, interface_area) = if let Some(ref multi) = self.multi {
+                multi.fs_eval_metrics(&self.clients)?
+            } else {
+                fs_metrics_single.unwrap_or((0.0, 0.0, 0.0))
+            };
+            Some(FsStepReport { liquid_volume, liquid_mass, interface_area })
+        } else {
+            None
+        };
+
+        let (scal, chem) = if self.scalars.is_on() {
+            let chem_out = if self.react.nr > 0 {
+                if !single_handled_end {
+                    self.ch_collect()?;
+                }
+                let mut burned = self.react.burned.clone();
+                burned.resize(self.react.nr as usize, 0.0);
+                Some((self.react.sub_max, burned))
+            } else {
+                None
+            };
+            (scal_multi, chem_out)
+        } else {
+            (None, None)
+        };
+
+        let forces =
+            self.objects.iter().map(|(&id, o)| (id, o.last_f, o.last_tq, self.thermal_state.last_q(id))).collect();
+
+        if any_ibm && !single_handled_end {
+            self.ibm_collect_all()?;
+            self.ibm_enclosed_measure_end()?;
+        }
+        let ibm_reports = self
+            .ibm
+            .sets
+            .values()
+            .map(|s| StepIbmReport {
+                id: s.id,
+                force: s.force,
+                torque: s.torque,
+                enclosed: (s.allocated && s.is_closed()).then_some(s.enclosed),
+                mean: s.mean.clone(),
+            })
+            .collect();
+
+        let probes = if self.probes.is_empty() {
+            Vec::new()
+        } else if let Some(rows) = probe_raw {
+            rows
+        } else {
+            let r = host_rho.as_ref().expect("rho read for probes");
+            let u_buf = host_u.as_ref().expect("u read for probes");
+            sample_probes_ext(
+                &self.probes,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                r,
+                u_buf,
+                host_t.as_deref(),
+                host_sc.as_deref(),
+                self.scalars.ns,
+                self.scalars.nt,
+            )
+        };
+
+        if any_particles && !single_handled_end {
+            self.part_collect_all()?;
+        }
+        let part_reports = self.particles.build_step_reports();
+
+        let (field_out, volume_out) = if field == 1 {
+            let slice = self.slice.as_ref().expect("slice checked above");
+            let fp = if let Some(gpu_fp) = single_gpu_field {
+                gpu_fp
+            } else {
+                let f_buf = host_flags.as_ref().expect("flags read for field");
+                let r_buf = host_rho.as_ref().expect("rho read for field");
+                let u_buf = host_u.as_ref().expect("u read for field");
+                build_field_payload_ext(
+                    slice,
+                    cfg.nx,
+                    cfg.ny,
+                    cfg.nz,
+                    f_buf,
+                    r_buf,
+                    u_buf,
+                    host_t.as_deref(),
+                    host_sc.as_deref(),
+                    host_phi.as_deref(),
+                    self.scalars.ns,
+                    self.scalars.nt,
+                )
+            };
+            let vp = self.volume.as_ref().map(|vol| {
+                let data = if let Some(gpu_vp) = single_gpu_volume {
+                    gpu_vp
+                } else {
+                    let f_buf = host_flags.as_ref().expect("flags read for field");
+                    let r_buf = host_rho.as_ref().expect("rho read for field");
+                    let u_buf = host_u.as_ref().expect("u read for field");
+                    build_volume_payload_ext(
+                        vol,
+                        cfg.nx,
+                        cfg.ny,
+                        cfg.nz,
+                        f_buf,
+                        r_buf,
+                        u_buf,
+                        host_t.as_deref(),
+                        host_sc.as_deref(),
+                        host_phi.as_deref(),
+                        self.scalars.ns,
+                        self.scalars.nt,
+                    )
+                };
+                (vol.w, vol.h, vol.d, data)
+            });
+            (Some((slice.w, slice.h, fp)), vp)
+        } else {
+            (None, None)
+        };
+
+        Ok(StepOutput {
+            t: self.t,
+            max_u: self.last_max_u,
+            mlups,
+            heat,
+            trange,
+            fs: fs_report,
+            scal,
+            chem,
+            forces,
+            ibm: ibm_reports,
+            part: part_reports,
+            probes,
+            field: field_out,
+            volume: volume_out,
+        })
+    }
+
+    pub fn budget(&mut self, tokens: &[&str]) -> Result<BudgetOutput, String> {
+        if tokens.len() != 1 {
+            return Err(format!("BUDGET expects 0 arguments, got {}", tokens.len().saturating_sub(1)));
+        }
+        if !self.started {
+            return Err("BUDGET needs START first".to_string());
+        }
+        if self.multi.is_some() {
+            let has_moving_thermal = !self.frozen_flow && self.has_moving_thermal_boundary();
+            let mut multi = self.multi.take().unwrap();
+            let res = multi.budget_split(
+                &self.clients,
+                self.cfg,
+                self.alpha,
+                self.beta,
+                self.thermal,
+                self.fs,
+                has_moving_thermal,
+                self.frozen_flow,
+                &self.thermal_state,
+                &self.scalars,
+                self.t,
+                self.t_flow,
+            );
+            self.multi = Some(multi);
+            let (vals, scal_budget) = res?;
+            return Ok(BudgetOutput { vals, scal_budget });
+        }
+        let cfg = self.cfg;
+        let tcfg = self.thermal_cfg();
+        let beta = self.beta;
+        let t = self.t;
+        let t_flow = self.t_flow;
+        let frozen = self.frozen_flow;
+        let n_cells = self.n_cells();
+        let gpu = self.gpu.as_ref().ok_or("BUDGET: missing GPU buffers")?;
+        let client = &self.client;
+
+        if self.thermal {
+            if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                let has_moving_thermal = !frozen && self.has_moving_thermal_boundary();
+                let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
+                run_kernel("launch_thermal_update_t", || {
+                    launch_thermal_update_t(client, tcfg, t, gi, &gpu.flags, th, t_fr, &gpu.u);
+                })?;
+            }
+        }
+        if !self.fs && !frozen {
+            let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+            let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+            run_kernel("launch_macroscopic_update_mhd", || {
+                launch_macroscopic_update_mhd(
+                    client,
+                    cfg,
+                    t_flow,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.rho,
+                    &gpu.u,
+                    &gpu.f_field,
+                    th_param,
+                    porous,
+                    self.mhd,
+                );
+            })?;
+        }
+        HostStaging::sync(client)?;
+
+        let fi_bytes = HostStaging::read_sync(client, gpu.fi.clone())?;
+        let flags: Vec<u32> = HostStaging::read_typed(client, gpu.flags.clone())?;
+        let rho: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
+        let u: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
+        let f_field: Vec<f32> = HostStaging::read_typed(client, gpu.f_field.clone())?;
+
+        let mut vals = if self.fs {
+            let fs_g = gpu.fs.as_ref().ok_or("BUDGET: missing FS GPU buffers")?;
+            let mass: Vec<f32> = HostStaging::read_typed(client, fs_g.mass.clone())?;
+            let mut fluid_mass = 0.0_f64;
+            let mut fluid_px = 0.0_f64;
+            let mut fluid_py = 0.0_f64;
+            let mut fluid_pz = 0.0_f64;
+            for i in 0..n_cells {
+                let fc = flags[i];
+                if !is_fluid_or_moving(fc) || (fc & FS_MASK) == FS_GAS {
+                    continue;
+                }
+                let m_cell = if (fc & FS_MASK) == FS_INTERFACE { mass[i] as f64 } else { rho[i] as f64 };
+                fluid_mass += m_cell;
+                fluid_px += m_cell * (u[i] as f64);
+                fluid_py += m_cell * (u[n_cells + i] as f64);
+                fluid_pz += m_cell * (u[2 * n_cells + i] as f64);
+            }
+            vec![fluid_mass, fluid_px, fluid_py, fluid_pz, fluid_mass, fluid_px, fluid_py, fluid_pz]
+        } else {
+            host_compute_pool_budget(cfg, t_flow, &fi_bytes, &flags, &rho, &u, &f_field).to_vec()
+        };
+
+        if self.thermal {
+            let t_host: Vec<f32> = HostStaging::read_typed(client, gpu.t_buf.as_ref().unwrap().clone())?;
+            let mut th = 0.0_f64;
+            for i in 0..n_cells {
+                let bo = flags[i] & MASK_BOUNDARY;
+                if bo != CELL_SOLID && bo != CELL_EQUIL {
+                    th += t_host[i] as f64;
+                }
+            }
+            let all_cells: Vec<u32> = (0..n_cells as u32).collect();
+            let d_all = HostStaging::upload_slice(client, &all_cells);
+            let d_tp = HostStaging::upload_slice(client, &vec![0.0_f32; n_cells]);
+            run_kernel("launch_pool_thermal(budget)", || {
+                launch_pool_thermal(
+                    client,
+                    tcfg,
+                    t,
+                    gpu.gi.as_ref().unwrap(),
+                    &gpu.u,
+                    &gpu.flags,
+                    &d_all,
+                    n_cells as u32,
+                    &d_tp,
+                );
+            })?;
+            HostStaging::sync(client)?;
+            let raw_tp: Vec<f32> = HostStaging::read_typed(client, d_tp)?;
+            let tp = budget_thermal_pool_adjusted(&raw_tp, &self.thermal_state);
+            vals.push(th);
+            vals.push(tp);
+        }
+
+        let scal_budget = if self.scalars.is_on() {
+            if let Some(sc) = gpu.sc.as_ref() {
+                let sc_buf: Vec<f32> = HostStaging::read_typed(client, sc.buf[self.scalars.cur_buf].clone())?;
+                Some(self.scalars.compute_budget_inventories(n_cells, &flags, &rho, &sc_buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(BudgetOutput { vals, scal_budget })
+    }
+}

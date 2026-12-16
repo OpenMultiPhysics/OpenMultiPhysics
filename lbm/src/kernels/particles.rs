@@ -17,7 +17,7 @@
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::flags::{CELL_FLUID, FS_GAS, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID};
+use crate::flags::{CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_GAS, FS_MASK, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::InteriorBox;
 use crate::kernels::omp_ibm::ibm_cell_masked;
@@ -103,15 +103,8 @@ impl ParticleGpuBuffers {
 
     /// Reads back `[pv, old_fj, active]` synchronously from `client`.
     pub fn read_all(&self, client: &Client) -> Result<(Vec<f32>, Vec<f32>, Vec<u32>), String> {
-        let raw = HostStaging::read_many_sync(
-            client,
-            vec![self.pv.clone(), self.old_fj.clone(), self.active.clone()],
-        )?;
-        Ok((
-            f32::from_bytes(&raw[0]).to_vec(),
-            f32::from_bytes(&raw[1]).to_vec(),
-            u32::from_bytes(&raw[2]).to_vec(),
-        ))
+        let raw = HostStaging::read_many_sync(client, vec![self.pv.clone(), self.old_fj.clone(), self.active.clone()])?;
+        Ok((f32::from_bytes(&raw[0]).to_vec(), f32::from_bytes(&raw[1]).to_vec(), u32::from_bytes(&raw[2]).to_vec()))
     }
 }
 
@@ -120,10 +113,7 @@ fn linear_dispatch_64(n_items: u32) -> (CubeCount, CubeDim) {
     let n_groups = n_items.div_ceil(PART_WORKGROUP).max(1);
     let gx = n_groups.min(PART_MAX_GRID_X);
     let gy = n_groups.div_ceil(PART_MAX_GRID_X);
-    (
-        CubeCount::Static(gx, gy, 1),
-        CubeDim::new_1d(PART_WORKGROUP),
-    )
+    (CubeCount::Static(gx, gy, 1), CubeDim::new_1d(PART_WORKGROUP))
 }
 
 #[cube]
@@ -189,18 +179,7 @@ fn part_weight(
     let mut w_res = 0.0_f32;
     let mut n_res = 0usize;
     if !skip {
-        let (ok, n) = ibm_cell_masked(
-            x,
-            y,
-            z,
-            nx,
-            ny,
-            nz,
-            flags,
-            split_mask,
-            closed_outer_mask,
-            halo_w,
-        );
+        let (ok, n) = ibm_cell_masked(x, y, z, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
         if ok {
             let wx = if i != 0_i32 { frx } else { 1.0_f32 - frx };
             let wy = if jj != 0_i32 { fry } else { 1.0_f32 - fry };
@@ -249,22 +228,8 @@ fn part_sample_rho_u(
     let mut usz = 0.0_f32;
 
     for c in 0u32..8u32 {
-        let (wc, n) = part_weight(
-            bx,
-            by,
-            bz,
-            frx,
-            fry,
-            frz,
-            c,
-            nx,
-            ny,
-            nz,
-            flags,
-            split_mask,
-            closed_outer_mask,
-            halo_w,
-        );
+        let (wc, n) =
+            part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
         if wc > 0.0_f32 && part_is_valid_fluid(flags[n], fs_enabled) {
             ws += wc;
             if comptime!(sample_rho) {
@@ -313,22 +278,8 @@ fn part_spread_sum_weights(
 ) -> f32 {
     let mut ws = 0.0_f32;
     for c in 0u32..8u32 {
-        let (wc, n) = part_weight(
-            bx,
-            by,
-            bz,
-            frx,
-            fry,
-            frz,
-            c,
-            nx,
-            ny,
-            nz,
-            flags,
-            split_mask,
-            closed_outer_mask,
-            halo_w,
-        );
+        let (wc, n) =
+            part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
         if wc > 0.0_f32 && part_is_valid_fluid(flags[n], false) {
             ws += wc;
         }
@@ -354,43 +305,16 @@ fn part_spread_at_native(
     halo_w: u32,
 ) -> bool {
     let (bx, by, bz, frx, fry, frz) = part_stencil(px, py, pz);
-    let ws = part_spread_sum_weights(
-        bx,
-        by,
-        bz,
-        frx,
-        fry,
-        frz,
-        nx,
-        ny,
-        nz,
-        flags,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-    );
+    let ws =
+        part_spread_sum_weights(bx, by, bz, frx, fry, frz, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
     let mut spread_ok = false;
     if ws > 0.0_f32 {
         spread_ok = true;
         let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
         let inv_ws = 1.0_f32 / ws;
         for c in 0u32..8u32 {
-            let (wc, n) = part_weight(
-                bx,
-                by,
-                bz,
-                frx,
-                fry,
-                frz,
-                c,
-                nx,
-                ny,
-                nz,
-                flags,
-                split_mask,
-                closed_outer_mask,
-                halo_w,
-            );
+            let (wc, n) =
+                part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
             if wc > 0.0_f32 && part_is_valid_fluid(flags[n], false) {
                 let s = wc * inv_ws;
                 let fcx = fx * s;
@@ -429,43 +353,16 @@ fn part_spread_at_cas(
     halo_w: u32,
 ) -> bool {
     let (bx, by, bz, frx, fry, frz) = part_stencil(px, py, pz);
-    let ws = part_spread_sum_weights(
-        bx,
-        by,
-        bz,
-        frx,
-        fry,
-        frz,
-        nx,
-        ny,
-        nz,
-        flags,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-    );
+    let ws =
+        part_spread_sum_weights(bx, by, bz, frx, fry, frz, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
     let mut spread_ok = false;
     if ws > 0.0_f32 {
         spread_ok = true;
         let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
         let inv_ws = 1.0_f32 / ws;
         for c in 0u32..8u32 {
-            let (wc, n) = part_weight(
-                bx,
-                by,
-                bz,
-                frx,
-                fry,
-                frz,
-                c,
-                nx,
-                ny,
-                nz,
-                flags,
-                split_mask,
-                closed_outer_mask,
-                halo_w,
-            );
+            let (wc, n) =
+                part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
             if wc > 0.0_f32 && part_is_valid_fluid(flags[n], false) {
                 let s = wc * inv_ws;
                 let fcx = fx * s;
@@ -505,24 +402,9 @@ fn wrap_float_coord(x: f32, len: f32) -> f32 {
 /// outer faces so out-of-bounds checks inspect the outer boundary layer instead of wrapped neighbor
 /// halos.
 #[cube]
-fn part_clamp_axis_coord(
-    c: i32,
-    n: u32,
-    is_split: bool,
-    closed_neg: bool,
-    closed_pos: bool,
-    halo_w: u32,
-) -> usize {
-    let lo = if is_split && closed_neg {
-        halo_w as i32
-    } else {
-        0_i32
-    };
-    let raw_hi = if is_split && closed_pos {
-        (n as i32) - (halo_w as i32) - 1_i32
-    } else {
-        (n as i32) - 1_i32
-    };
+fn part_clamp_axis_coord(c: i32, n: u32, is_split: bool, closed_neg: bool, closed_pos: bool, halo_w: u32) -> usize {
+    let lo = if is_split && closed_neg { halo_w as i32 } else { 0_i32 };
+    let raw_hi = if is_split && closed_pos { (n as i32) - (halo_w as i32) - 1_i32 } else { (n as i32) - 1_i32 };
     let hi = if raw_hi < lo { lo } else { raw_hi };
     c.clamp(lo, hi) as usize
 }
@@ -545,18 +427,7 @@ fn part_classify_pos(
     let ix = px.floor() as i32;
     let iy = py.floor() as i32;
     let iz = if nz == 1u32 { 0_i32 } else { pz.floor() as i32 };
-    let (ok, n) = ibm_cell_masked(
-        ix,
-        iy,
-        iz,
-        nx,
-        ny,
-        nz,
-        flags,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-    );
+    let (ok, n) = ibm_cell_masked(ix, iy, iz, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
     let mut state = 0u32;
     if ok {
         let bo = flags[n] & comptime!(MASK_BOUNDARY);
@@ -670,18 +541,7 @@ fn part_apply_bc(
     let mut vz_out = if nz == 1u32 { 0.0_f32 } else { vz_cand };
     let mut act_out = 1u32;
 
-    let st = part_classify_pos(
-        x_out,
-        y_out,
-        z_out,
-        nx,
-        ny,
-        nz,
-        flags,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-    );
+    let st = part_classify_pos(x_out, y_out, z_out, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
     if st == 2u32 {
         act_out = 0u32;
     } else if st == 1u32 {
@@ -696,11 +556,7 @@ fn part_apply_bc(
         // First reflection across the primary solid entry face (largest entry t in [0, 1]).
         let (tx, fx, dx_dir) = part_entry_t(x0, x_out, ix0, ix1);
         let (ty, fy, dy_dir) = part_entry_t(y0, y_out, iy0, iy1);
-        let (tz, fz, dz_dir) = if nz > 1u32 {
-            part_entry_t(z0, z_out, iz0, iz1)
-        } else {
-            (-1.0_f32, 0.0_f32, 0_i32)
-        };
+        let (tz, fz, dz_dir) = if nz > 1u32 { part_entry_t(z0, z_out, iz0, iz1) } else { (-1.0_f32, 0.0_f32, 0_i32) };
 
         let mut hit_ax = 3u32;
         let mut best_t = f32::cast_from(-0.5_f32);
@@ -730,18 +586,7 @@ fn part_apply_bc(
             vz_out = rvz;
         }
 
-        let st2 = part_classify_pos(
-            x_out,
-            y_out,
-            z_out,
-            nx,
-            ny,
-            nz,
-            flags,
-            split_mask,
-            closed_outer_mask,
-            halo_w,
-        );
+        let st2 = part_classify_pos(x_out, y_out, z_out, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
         if st2 == 2u32 {
             act_out = 0u32;
         } else if st2 == 1u32 {
@@ -751,11 +596,8 @@ fn part_apply_bc(
             iz1 = if nz == 1u32 { 0_i32 } else { z_out.floor() as i32 };
             let (tx2, fx2, dx2) = part_entry_t(x0, x_out, ix0, ix1);
             let (ty2, fy2, dy2) = part_entry_t(y0, y_out, iy0, iy1);
-            let (tz2, fz2, dz2) = if nz > 1u32 {
-                part_entry_t(z0, z_out, iz0, iz1)
-            } else {
-                (-1.0_f32, 0.0_f32, 0_i32)
-            };
+            let (tz2, fz2, dz2) =
+                if nz > 1u32 { part_entry_t(z0, z_out, iz0, iz1) } else { (-1.0_f32, 0.0_f32, 0_i32) };
             let mut hit2 = 3u32;
             let mut bt2 = f32::cast_from(-0.5_f32);
             if dx2 != 0_i32 && tx2 >= bt2 && tx2 <= 1.0001_f32 {
@@ -783,18 +625,7 @@ fn part_apply_bc(
                 vz_out = rvz;
             }
 
-            let st3 = part_classify_pos(
-                x_out,
-                y_out,
-                z_out,
-                nx,
-                ny,
-                nz,
-                flags,
-                split_mask,
-                closed_outer_mask,
-                halo_w,
-            );
+            let st3 = part_classify_pos(x_out, y_out, z_out, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
             if st3 == 2u32 {
                 act_out = 0u32;
             } else if st3 == 1u32 {
@@ -821,20 +652,13 @@ fn part_apply_bc(
 
     if act_out != 0u32 && split_mask != 0u32 {
         let mut migrated = false;
-        if (split_mask & 1u32) != 0u32
-            && (x_out < (hx as f32) || x_out >= ((hx + inx) as f32))
-        {
+        if (split_mask & 1u32) != 0u32 && (x_out < (hx as f32) || x_out >= ((hx + inx) as f32)) {
             migrated = true;
         }
-        if (split_mask & 2u32) != 0u32
-            && (y_out < (hy as f32) || y_out >= ((hy + iny) as f32))
-        {
+        if (split_mask & 2u32) != 0u32 && (y_out < (hy as f32) || y_out >= ((hy + iny) as f32)) {
             migrated = true;
         }
-        if nz > 1u32
-            && (split_mask & 4u32) != 0u32
-            && (z_out < (hz as f32) || z_out >= ((hz + inz) as f32))
-        {
+        if nz > 1u32 && (split_mask & 4u32) != 0u32 && (z_out < (hz as f32) || z_out >= ((hz + inz) as f32)) {
             migrated = true;
         }
         if migrated {
@@ -876,105 +700,91 @@ fn dep_sample_grad(
             out_y = dep_fy;
             out_z = dep_fz;
         } else {
-        let gx = px - dep_off_x;
-        let gy = py - dep_off_y;
-        let gz = pz - dep_off_z;
+            let gx = px - dep_off_x;
+            let gy = py - dep_off_y;
+            let gz = pz - dep_off_z;
 
-        let nx_max = (dep_nx - 1u32) as f32;
-        let ny_max = (dep_ny - 1u32) as f32;
-        let nz_max = (dep_nz - 1u32) as f32;
+            let nx_max = (dep_nx - 1u32) as f32;
+            let ny_max = (dep_ny - 1u32) as f32;
+            let nz_max = (dep_nz - 1u32) as f32;
 
-        let sx = ((gx / (glob_nx as f32).max(1.0_f32)) * (dep_nx as f32) - 0.5_f32)
-            .clamp(0.0_f32, nx_max);
-        let sy = ((gy / (glob_ny as f32).max(1.0_f32)) * (dep_ny as f32) - 0.5_f32)
-            .clamp(0.0_f32, ny_max);
-        let sz = if dep_nz <= 1u32 || glob_nz <= 1u32 {
-            0.0_f32
-        } else {
-            ((gz / (glob_nz as f32)) * (dep_nz as f32) - 0.5_f32).clamp(0.0_f32, nz_max)
-        };
+            let sx = ((gx / (glob_nx as f32).max(1.0_f32)) * (dep_nx as f32) - 0.5_f32).clamp(0.0_f32, nx_max);
+            let sy = ((gy / (glob_ny as f32).max(1.0_f32)) * (dep_ny as f32) - 0.5_f32).clamp(0.0_f32, ny_max);
+            let sz = if dep_nz <= 1u32 || glob_nz <= 1u32 {
+                0.0_f32
+            } else {
+                ((gz / (glob_nz as f32)) * (dep_nz as f32) - 0.5_f32).clamp(0.0_f32, nz_max)
+            };
 
-        let i0f = sx.floor();
-        let j0f = sy.floor();
-        let k0f = sz.floor();
-        let wx = sx - i0f;
-        let wy = sy - j0f;
-        let wz = sz - k0f;
+            let i0f = sx.floor();
+            let j0f = sy.floor();
+            let k0f = sz.floor();
+            let wx = sx - i0f;
+            let wy = sy - j0f;
+            let wz = sz - k0f;
 
-        let i0 = i0f as usize;
-        let j0 = j0f as usize;
-        let k0 = k0f as usize;
-        let i1 = if i0 + 1usize < dep_nx as usize {
-            i0 + 1usize
-        } else {
-            i0
-        };
-        let j1 = if j0 + 1usize < dep_ny as usize {
-            j0 + 1usize
-        } else {
-            j0
-        };
-        let k1 = if k0 + 1usize < dep_nz as usize {
-            k0 + 1usize
-        } else {
-            k0
-        };
+            let i0 = i0f as usize;
+            let j0 = j0f as usize;
+            let k0 = k0f as usize;
+            let i1 = if i0 + 1usize < dep_nx as usize { i0 + 1usize } else { i0 };
+            let j1 = if j0 + 1usize < dep_ny as usize { j0 + 1usize } else { j0 };
+            let k1 = if k0 + 1usize < dep_nz as usize { k0 + 1usize } else { k0 };
 
-        let dx_u = dep_nx as usize;
-        let dy_u = dep_ny as usize;
-        let ng_cells = dx_u * dy_u * (dep_nz as usize);
+            let dx_u = dep_nx as usize;
+            let dy_u = dep_ny as usize;
+            let ng_cells = dx_u * dy_u * (dep_nz as usize);
 
-        let r00 = k0 * dy_u;
-        let r10 = k1 * dy_u;
-        let n000 = (r00 + j0) * dx_u + i0;
-        let n100 = (r00 + j0) * dx_u + i1;
-        let n010 = (r00 + j1) * dx_u + i0;
-        let n110 = (r00 + j1) * dx_u + i1;
-        let n001 = (r10 + j0) * dx_u + i0;
-        let n101 = (r10 + j0) * dx_u + i1;
-        let n011 = (r10 + j1) * dx_u + i0;
-        let n111 = (r10 + j1) * dx_u + i1;
+            let r00 = k0 * dy_u;
+            let r10 = k1 * dy_u;
+            let n000 = (r00 + j0) * dx_u + i0;
+            let n100 = (r00 + j0) * dx_u + i1;
+            let n010 = (r00 + j1) * dx_u + i0;
+            let n110 = (r00 + j1) * dx_u + i1;
+            let n001 = (r10 + j0) * dx_u + i0;
+            let n101 = (r10 + j0) * dx_u + i1;
+            let n011 = (r10 + j1) * dx_u + i0;
+            let n111 = (r10 + j1) * dx_u + i1;
 
-        let ox = 1.0_f32 - wx;
-        let oy = 1.0_f32 - wy;
-        let oz = 1.0_f32 - wz;
-        let w000 = ox * oy * oz;
-        let w100 = wx * oy * oz;
-        let w010 = ox * wy * oz;
-        let w110 = wx * wy * oz;
-        let w001 = ox * oy * wz;
-        let w101 = wx * oy * wz;
-        let w011 = ox * wy * wz;
-        let w111 = wx * wy * wz;
+            let ox = 1.0_f32 - wx;
+            let oy = 1.0_f32 - wy;
+            let oz = 1.0_f32 - wz;
+            let w000 = ox * oy * oz;
+            let w100 = wx * oy * oz;
+            let w010 = ox * wy * oz;
+            let w110 = wx * wy * oz;
+            let w001 = ox * oy * wz;
+            let w101 = wx * oy * wz;
+            let w011 = ox * wy * wz;
+            let w111 = wx * wy * wz;
 
-        let gx_v = w000 * dep_grid[n000]
-            + w100 * dep_grid[n100]
-            + w010 * dep_grid[n010]
-            + w110 * dep_grid[n110]
-            + w001 * dep_grid[n001]
-            + w101 * dep_grid[n101]
-            + w011 * dep_grid[n011]
-            + w111 * dep_grid[n111];
-        let gy_v = w000 * dep_grid[ng_cells + n000]
-            + w100 * dep_grid[ng_cells + n100]
-            + w010 * dep_grid[ng_cells + n010]
-            + w110 * dep_grid[ng_cells + n110]
-            + w001 * dep_grid[ng_cells + n001]
-            + w101 * dep_grid[ng_cells + n101]
-            + w011 * dep_grid[ng_cells + n011]
-            + w111 * dep_grid[ng_cells + n111];
-        let gz_v = if glob_nz <= 1u32 {
-            0.0_f32
-        } else {
-            w000 * dep_grid[2usize * ng_cells + n000]
-                + w100 * dep_grid[2usize * ng_cells + n100]
-                + w010 * dep_grid[2usize * ng_cells + n010]
-                + w110 * dep_grid[2usize * ng_cells + n110]
-                + w001 * dep_grid[2usize * ng_cells + n001]
-                + w101 * dep_grid[2usize * ng_cells + n101]
-                + w011 * dep_grid[2usize * ng_cells + n011]
-                + w111 * dep_grid[2usize * ng_cells + n111]
-        };
+            let gx_v = w000 * dep_grid[n000]
+                + w100 * dep_grid[n100]
+                + w010 * dep_grid[n010]
+                + w110 * dep_grid[n110]
+                + w001 * dep_grid[n001]
+                + w101 * dep_grid[n101]
+                + w011 * dep_grid[n011]
+                + w111 * dep_grid[n111];
+            let gy_v = w000 * dep_grid[ng_cells + n000]
+                + w100 * dep_grid[ng_cells + n100]
+                + w010 * dep_grid[ng_cells + n010]
+                + w110 * dep_grid[ng_cells + n110]
+                + w001 * dep_grid[ng_cells + n001]
+                + w101 * dep_grid[ng_cells + n101]
+                + w011 * dep_grid[ng_cells + n011]
+                + w111 * dep_grid[ng_cells + n111];
+            let gz_v = if glob_nz <= 1u32 {
+                0.0_f32
+            } else {
+                w000 * dep_grid[2usize * ng_cells + n000]
+                    + w100 * dep_grid[2usize * ng_cells + n100]
+                    + w010 * dep_grid[2usize * ng_cells + n010]
+                    + w110 * dep_grid[2usize * ng_cells + n110]
+                    + w001 * dep_grid[2usize * ng_cells + n001]
+                    + w101 * dep_grid[2usize * ng_cells + n101]
+                    + w011 * dep_grid[2usize * ng_cells + n011]
+                    + w111 * dep_grid[2usize * ng_cells + n111]
+            };
 
             out_x = dep_alpha_scale * gx_v;
             out_y = dep_alpha_scale * gy_v;
@@ -1011,11 +821,7 @@ fn part_schiller_naumann_step(
     let dvz = if nz == 1u32 { 0.0_f32 } else { ufz - vz };
     let v_rel = (dvx * dvx + dvy * dvy + dvz * dvz).sqrt();
     let re_p = v_rel * d / nu;
-    let re_pow = if re_p > 1.0e-30_f32 {
-        (0.687_f32 * re_p.ln()).exp()
-    } else {
-        0.0_f32
-    };
+    let re_pow = if re_p > 1.0e-30_f32 { (0.687_f32 * re_p.ln()).exp() } else { 0.0_f32 };
     let c_sn = 1.0_f32 + 0.15_f32 * re_pow;
     let tau_p = (rho_p * d * d) / (18.0_f32 * nu * c_sn);
 
@@ -1023,11 +829,7 @@ fn part_schiller_naumann_step(
     let inv_mp = 1.0_f32 / mp.max(1.0e-30_f32);
     let geff_x = g_scale * gx + f_dep_x * inv_mp;
     let geff_y = g_scale * gy + f_dep_y * inv_mp;
-    let geff_z = if nz == 1u32 {
-        0.0_f32
-    } else {
-        g_scale * gz + f_dep_z * inv_mp
-    };
+    let geff_z = if nz == 1u32 { 0.0_f32 } else { g_scale * gz + f_dep_z * inv_mp };
 
     let inv_tau = 1.0_f32 / tau_p.max(1.0e-30_f32);
     let (alpha_p, drift_g) = if inv_tau < 1.0e-4_f32 {
@@ -1041,20 +843,12 @@ fn part_schiller_naumann_step(
 
     let vx_new = decay * vx + alpha_p * ufx + drift_g * geff_x;
     let vy_new = decay * vy + alpha_p * ufy + drift_g * geff_y;
-    let vz_new = if nz == 1u32 {
-        0.0_f32
-    } else {
-        decay * vz + alpha_p * ufz + drift_g * geff_z
-    };
+    let vz_new = if nz == 1u32 { 0.0_f32 } else { decay * vz + alpha_p * ufz + drift_g * geff_z };
 
     let submerged_w = (rho_p - 1.0_f32) * vp;
     let jx = submerged_w * gx + f_dep_x - mp * (vx_new - vx);
     let jy = submerged_w * gy + f_dep_y - mp * (vy_new - vy);
-    let jz = if nz == 1u32 {
-        0.0_f32
-    } else {
-        submerged_w * gz + f_dep_z - mp * (vz_new - vz)
-    };
+    let jz = if nz == 1u32 { 0.0_f32 } else { submerged_w * gz + f_dep_z - mp * (vz_new - vz) };
     (vx_new, vy_new, vz_new, jx, jy, jz)
 }
 
@@ -1162,11 +956,7 @@ pub fn particles_advect_passive_kernel(
 
     let xm = x0 + 0.5_f32 * u0x;
     let ym = y0 + 0.5_f32 * u0y;
-    let zm = if nz == 1u32 {
-        0.5_f32
-    } else {
-        z0 + 0.5_f32 * u0z
-    };
+    let zm = if nz == 1u32 { 0.5_f32 } else { z0 + 0.5_f32 * u0z };
 
     let (_, _, umx_f, umy_f, umz_f) = part_sample_rho_u(
         xm,
@@ -1389,22 +1179,8 @@ pub fn particles_couple_native_kernel(
     let vy0 = pv[base + 4usize];
     let vz0 = if nz == 1u32 { 0.0_f32 } else { pv[base + 5usize] };
 
-    let (_, _rf, ufx, ufy, ufz) = part_sample_rho_u(
-        x0,
-        y0,
-        z0,
-        rho,
-        u,
-        flags,
-        nx,
-        ny,
-        nz,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-        false,
-        true,
-    );
+    let (_, _rf, ufx, ufy, ufz) =
+        part_sample_rho_u(x0, y0, z0, rho, u, flags, nx, ny, nz, split_mask, closed_outer_mask, halo_w, false, true);
     let (fdx, fdy, fdz) = dep_sample_grad(
         x0,
         y0,
@@ -1427,17 +1203,12 @@ pub fn particles_couple_native_kernel(
         dep_has_grid,
     );
 
-    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) = part_schiller_naumann_step(
-        vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz,
-    );
+    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) =
+        part_schiller_naumann_step(vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz);
 
     let x_cand = x0 + 0.5_f32 * (vx0 + vx_cand);
     let y_cand = y0 + 0.5_f32 * (vy0 + vy_cand);
-    let z_cand = if nz == 1u32 {
-        0.5_f32
-    } else {
-        z0 + 0.5_f32 * (vz0 + vz_cand)
-    };
+    let z_cand = if nz == 1u32 { 0.5_f32 } else { z0 + 0.5_f32 * (vz0 + vz_cand) };
 
     let (x_new, y_new, z_new, vx_new, vy_new, vz_new, act_new) = part_apply_bc(
         x0,
@@ -1604,22 +1375,8 @@ pub fn particles_couple_cas_kernel(
     let vy0 = pv[base + 4usize];
     let vz0 = if nz == 1u32 { 0.0_f32 } else { pv[base + 5usize] };
 
-    let (_, _rf, ufx, ufy, ufz) = part_sample_rho_u(
-        x0,
-        y0,
-        z0,
-        rho,
-        u,
-        flags,
-        nx,
-        ny,
-        nz,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-        false,
-        true,
-    );
+    let (_, _rf, ufx, ufy, ufz) =
+        part_sample_rho_u(x0, y0, z0, rho, u, flags, nx, ny, nz, split_mask, closed_outer_mask, halo_w, false, true);
     let (fdx, fdy, fdz) = dep_sample_grad(
         x0,
         y0,
@@ -1642,17 +1399,12 @@ pub fn particles_couple_cas_kernel(
         dep_has_grid,
     );
 
-    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) = part_schiller_naumann_step(
-        vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz,
-    );
+    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) =
+        part_schiller_naumann_step(vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz);
 
     let x_cand = x0 + 0.5_f32 * (vx0 + vx_cand);
     let y_cand = y0 + 0.5_f32 * (vy0 + vy_cand);
-    let z_cand = if nz == 1u32 {
-        0.5_f32
-    } else {
-        z0 + 0.5_f32 * (vz0 + vz_cand)
-    };
+    let z_cand = if nz == 1u32 { 0.5_f32 } else { z0 + 0.5_f32 * (vz0 + vz_cand) };
 
     let (x_new, y_new, z_new, vx_new, vy_new, vz_new, act_new) = part_apply_bc(
         x0,
@@ -1930,7 +1682,6 @@ pub fn particles_seed_forces_cas_kernel(
 }
 
 /// Dispatches RK2 passive particle advection (`particles_advect_passive_kernel`) with optional DEP drift.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_particles_advect_passive_dep(
     client: &Client,
     cfg: ParticlesLaunchCfg,
@@ -1950,9 +1701,7 @@ pub fn launch_particles_advect_passive_dep(
     let nu = cfg.nu_lat.max(1.0e-12_f32);
     let dep_has_grid = dep.enabled && dep.has_grid && dep_grid.is_some();
     let (dep_handle, dep_len) = if let (true, Some(h)) = (dep_has_grid, dep_grid) {
-        let nc = (dep.grid_dims[0] as usize)
-            * (dep.grid_dims[1] as usize)
-            * (dep.grid_dims[2] as usize);
+        let nc = (dep.grid_dims[0] as usize) * (dep.grid_dims[1] as usize) * (dep.grid_dims[2] as usize);
         (h, (3 * nc).max(3))
     } else {
         (u, 3 * n_cells)
@@ -2007,7 +1756,6 @@ pub fn launch_particles_advect_passive_dep(
 }
 
 /// Dispatches RK2 passive particle advection (`particles_advect_passive_kernel`).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_particles_advect_passive(
     client: &Client,
     cfg: ParticlesLaunchCfg,
@@ -2032,7 +1780,6 @@ pub fn launch_particles_advect_passive(
 
 /// Dispatches two-way coupled Schiller–Naumann / Stokes particle update with optional DEP forcing
 /// and Peskin impulse spread.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_particles_couple_stokes_dep(
     client: &Client,
     cfg: ParticlesLaunchCfg,
@@ -2056,9 +1803,7 @@ pub fn launch_particles_couple_stokes_dep(
     let nu = cfg.nu_lat.max(1.0e-12_f32);
     let dep_has_grid = dep.enabled && dep.has_grid && dep_grid.is_some();
     let (dep_handle, dep_len) = if let (true, Some(h)) = (dep_has_grid, dep_grid) {
-        let nc = (dep.grid_dims[0] as usize)
-            * (dep.grid_dims[1] as usize)
-            * (dep.grid_dims[2] as usize);
+        let nc = (dep.grid_dims[0] as usize) * (dep.grid_dims[1] as usize) * (dep.grid_dims[2] as usize);
         (h, (3 * nc).max(3))
     } else {
         (rho, n_cells)
@@ -2172,7 +1917,6 @@ pub fn launch_particles_couple_stokes_dep(
 }
 
 /// Dispatches two-way coupled Schiller–Naumann / Stokes particle update and Peskin impulse spread.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_particles_couple_stokes(
     client: &Client,
     cfg: ParticlesLaunchCfg,
@@ -2204,7 +1948,6 @@ pub fn launch_particles_couple_stokes(
 }
 
 /// Subtracts previously applied impulses (`-J_old` at `X_old`) from `f_field` and optionally zeroes `old_fj`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_particles_remove_forces(
     client: &Client,
     cfg: ParticlesLaunchCfg,
@@ -2260,7 +2003,6 @@ pub fn launch_particles_remove_forces(
 }
 
 /// Spreads stored impulses (`+J_old` at `X_old`) into `f_field` for `RESTORE` or post-migration seeding.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_particles_seed_forces(
     client: &Client,
     cfg: ParticlesLaunchCfg,
@@ -2317,7 +2059,6 @@ pub fn launch_particles_seed_forces(
 
 /// CPU-mirrored Schiller–Naumann semi-implicit step with Taylor cancellation guard (`1/tau_p < 1e-4`)
 /// and optional external dielectrophoretic force `f_dep`, matching `part_schiller_naumann_step`.
-#[allow(clippy::too_many_arguments)]
 pub fn host_eval_coupled_stokes_dep(
     v0: [f32; 3],
     u_f: [f32; 3],
@@ -2336,11 +2077,7 @@ pub fn host_eval_coupled_stokes_dep(
     let dvz = if is_2d { 0.0_f32 } else { u_f[2] - v0[2] };
     let v_rel = (dvx * dvx + dvy * dvy + dvz * dvz).sqrt();
     let re_p = v_rel * d / nu;
-    let re_pow = if re_p > 1.0e-30_f32 {
-        (0.687_f32 * re_p.ln()).exp()
-    } else {
-        0.0_f32
-    };
+    let re_pow = if re_p > 1.0e-30_f32 { (0.687_f32 * re_p.ln()).exp() } else { 0.0_f32 };
     let c_sn = 1.0_f32 + 0.15_f32 * re_pow;
     let tau_p = (rho_p * d * d) / (18.0_f32 * nu * c_sn);
 
@@ -2349,11 +2086,7 @@ pub fn host_eval_coupled_stokes_dep(
     let geff = [
         g_scale * g_lat[0] + f_dep[0] * inv_mp,
         g_scale * g_lat[1] + f_dep[1] * inv_mp,
-        if is_2d {
-            0.0_f32
-        } else {
-            g_scale * g_lat[2] + f_dep[2] * inv_mp
-        },
+        if is_2d { 0.0_f32 } else { g_scale * g_lat[2] + f_dep[2] * inv_mp },
     ];
 
     let inv_tau = 1.0_f32 / tau_p.max(1.0e-30_f32);
@@ -2369,28 +2102,19 @@ pub fn host_eval_coupled_stokes_dep(
     let v_new = [
         decay * v0[0] + alpha_p * u_f[0] + drift_g * geff[0],
         decay * v0[1] + alpha_p * u_f[1] + drift_g * geff[1],
-        if is_2d {
-            0.0_f32
-        } else {
-            decay * v0[2] + alpha_p * u_f[2] + drift_g * geff[2]
-        },
+        if is_2d { 0.0_f32 } else { decay * v0[2] + alpha_p * u_f[2] + drift_g * geff[2] },
     ];
     let submerged_w = (rho_p - 1.0_f32) * vp;
     let j = [
         submerged_w * g_lat[0] + f_dep[0] - mp * (v_new[0] - v0[0]),
         submerged_w * g_lat[1] + f_dep[1] - mp * (v_new[1] - v0[1]),
-        if is_2d {
-            0.0_f32
-        } else {
-            submerged_w * g_lat[2] + f_dep[2] - mp * (v_new[2] - v0[2])
-        },
+        if is_2d { 0.0_f32 } else { submerged_w * g_lat[2] + f_dep[2] - mp * (v_new[2] - v0[2]) },
     ];
     (v_new, j, tau_p)
 }
 
 /// CPU-mirrored Schiller–Naumann semi-implicit step with Taylor cancellation guard (`1/tau_p < 1e-4`),
 /// matching `part_schiller_naumann_step`.
-#[allow(clippy::too_many_arguments)]
 pub fn host_eval_coupled_stokes(
     v0: [f32; 3],
     u_f: [f32; 3],
@@ -2409,11 +2133,7 @@ where
     F: Fn([f32; 3]) -> [f32; 3],
 {
     let u0 = u_fn(x0);
-    let xm = [
-        x0[0] + 0.5_f32 * u0[0],
-        x0[1] + 0.5_f32 * u0[1],
-        x0[2] + 0.5_f32 * u0[2],
-    ];
+    let xm = [x0[0] + 0.5_f32 * u0[0], x0[1] + 0.5_f32 * u0[1], x0[2] + 0.5_f32 * u0[2]];
     let um = u_fn(xm);
     let x1 = [x0[0] + um[0], x0[1] + um[1], x0[2] + um[2]];
     let v1 = u_fn(x1);
@@ -2422,12 +2142,7 @@ where
 
 /// CPU-mirrored wall face reflection across the primary solid entry face with restitution `e_p`
 /// (returning `(x_refl, v_refl)`).
-pub fn host_reflect_solid_face(
-    x0: [f32; 3],
-    x_cand: [f32; 3],
-    v_cand: [f32; 3],
-    e_p: f32,
-) -> ([f32; 3], [f32; 3]) {
+pub fn host_reflect_solid_face(x0: [f32; 3], x_cand: [f32; 3], v_cand: [f32; 3], e_p: f32) -> ([f32; 3], [f32; 3]) {
     let mut best_ax = None;
     let mut best_t = -0.5_f32;
     let mut best_face = 0.0_f32;
@@ -2532,8 +2247,7 @@ mod tests {
         let rho_heavy = 1.0e6_f32;
         let nu_tiny = 1.0e-3_f32;
         let g_tiny = [0.0_f32, -1.0e-5_f32, 0.0_f32];
-        let (v_big, _, tau_big) =
-            host_eval_coupled_stokes([0.0; 3], [0.0; 3], rho_heavy, d, nu_tiny, g_tiny, true);
+        let (v_big, _, tau_big) = host_eval_coupled_stokes([0.0; 3], [0.0; 3], rho_heavy, d, nu_tiny, g_tiny, true);
         assert!(1.0_f32 / tau_big < 1.0e-4_f32);
         let expected_step = (1.0 - 1.0 / rho_heavy) * g_tiny[1];
         assert!(
@@ -2559,32 +2273,26 @@ mod tests {
         for ax in 0..3 {
             let lhs = (j[ax] as f64) + mp * ((v1[ax] as f64) - (v0[ax] as f64));
             let rhs = ((rho_p as f64) - 1.0) * vp * (g[ax] as f64);
-            assert!(
-                (lhs - rhs).abs() < 1e-9,
-                "impulse balance mismatch on axis {ax}: lhs={lhs} rhs={rhs}"
-            );
+            assert!((lhs - rhs).abs() < 1e-9, "impulse balance mismatch on axis {ax}: lhs={lhs} rhs={rhs}");
         }
     }
 
     #[test]
     fn solid_wall_reflection_restitution() {
         // Elastic bounce e_p = 1.0 across x = 1.0.
-        let (xr1, vr1) =
-            host_reflect_solid_face([1.1, 4.2, 0.5], [0.9, 4.3, 0.5], [-0.2, 0.1, 0.0], 1.0);
+        let (xr1, vr1) = host_reflect_solid_face([1.1, 4.2, 0.5], [0.9, 4.3, 0.5], [-0.2, 0.1, 0.0], 1.0);
         assert!((xr1[0] - 1.1).abs() < 1e-6);
         assert!((xr1[1] - 4.3).abs() < 1e-6);
         assert!((vr1[0] - 0.2).abs() < 1e-6);
         assert!((vr1[1] - 0.1).abs() < 1e-6);
 
         // Partial restitution e_p = 0.5 across y = 10.0.
-        let (xr2, vr2) =
-            host_reflect_solid_face([5.2, 9.8, 2.1], [5.3, 10.4, 2.2], [0.1, 0.6, 0.1], 0.5);
+        let (xr2, vr2) = host_reflect_solid_face([5.2, 9.8, 2.1], [5.3, 10.4, 2.2], [0.1, 0.6, 0.1], 0.5);
         assert!((xr2[1] - 9.8).abs() < 1e-6);
         assert!((vr2[1] - (-0.3)).abs() < 1e-6);
 
         // Sticky wall e_p = 0.0 stays strictly outside solid cell [10, 11).
-        let (xr0, vr0) =
-            host_reflect_solid_face([5.2, 9.8, 2.1], [5.3, 10.4, 2.2], [0.1, 0.6, 0.1], 0.0);
+        let (xr0, vr0) = host_reflect_solid_face([5.2, 9.8, 2.1], [5.3, 10.4, 2.2], [0.1, 0.6, 0.1], 0.0);
         assert!(xr0[1] < 10.0);
         assert!((vr0[1] - 0.0).abs() < 1e-6);
     }
@@ -2596,28 +2304,21 @@ mod tests {
         let rho_p = 1.0_f32;
         let f_dep = [1.5e-5_f32, -2.5e-5_f32, 0.0_f32];
         let stokes_drag = 3.0_f64 * std::f64::consts::PI * (nu as f64) * (d as f64);
-        let expected_v = [
-            (f_dep[0] as f64) / stokes_drag,
-            (f_dep[1] as f64) / stokes_drag,
-            0.0_f64,
-        ];
+        let expected_v = [(f_dep[0] as f64) / stokes_drag, (f_dep[1] as f64) / stokes_drag, 0.0_f64];
 
         // Passive RK2 tracer velocity in quiescent fluid matches Stokes-DEP terminal velocity directly.
-        let (_, v_pass) = host_eval_passive_rk2([4.0, 4.0, 0.5], |_| {
-            [expected_v[0] as f32, expected_v[1] as f32, 0.0]
-        });
+        let (_, v_pass) = host_eval_passive_rk2([4.0, 4.0, 0.5], |_| [expected_v[0] as f32, expected_v[1] as f32, 0.0]);
         assert!(((v_pass[0] as f64) - expected_v[0]).abs() < 1e-10);
         assert!(((v_pass[1] as f64) - expected_v[1]).abs() < 1e-10);
 
         // Coupled Schiller–Naumann converges to F_DEP / (3 pi nu d) with exact momentum transfer.
         let mut v = [0.0_f32; 3];
         for _ in 0..200 {
-            let (vn, _, _) =
-                host_eval_coupled_stokes_dep(v, [0.0; 3], rho_p, d, nu, [0.0; 3], f_dep, true);
+            let (vn, _, _) = host_eval_coupled_stokes_dep(v, [0.0; 3], rho_p, d, nu, [0.0; 3], f_dep, true);
             v = vn;
         }
-        let rel_err = ((v[0] as f64 - expected_v[0]).hypot(v[1] as f64 - expected_v[1]))
-            / expected_v[0].hypot(expected_v[1]);
+        let rel_err =
+            ((v[0] as f64 - expected_v[0]).hypot(v[1] as f64 - expected_v[1])) / expected_v[0].hypot(expected_v[1]);
         assert!(rel_err < 1e-3, "coupled Stokes-DEP rel_err={rel_err}");
     }
 }

@@ -52,7 +52,11 @@ pub struct VolumeGrid {
 impl VolumeGrid {
     /// A grid from its values (length `n[0]·n[1]·n[2]`); computes the range and the brick ranges.
     pub fn new(name: impl Into<String>, n: [u32; 3], lo: [f64; 3], h: [f64; 3], values: Vec<f32>) -> VolumeGrid {
-        assert_eq!(values.len(), (n[0] as usize) * (n[1] as usize) * (n[2] as usize), "volume values do not match the grid");
+        assert_eq!(
+            values.len(),
+            (n[0] as usize) * (n[1] as usize) * (n[2] as usize),
+            "volume values do not match the grid"
+        );
         let mut g = VolumeGrid { name: name.into(), n, lo, h, values, ..Default::default() };
         g.update_ranges();
         g
@@ -60,8 +64,18 @@ impl VolumeGrid {
 
     /// A grid from its values (length `n[0]·n[1]·n[2]`) without computing `range` or `brick_minmax`
     /// (avoids redundant brick scans when only CPU marching tetrahedra or point sampling consumes the grid).
-    pub fn new_without_ranges(name: impl Into<String>, n: [u32; 3], lo: [f64; 3], h: [f64; 3], values: Vec<f32>) -> VolumeGrid {
-        assert_eq!(values.len(), (n[0] as usize) * (n[1] as usize) * (n[2] as usize), "volume values do not match the grid");
+    pub fn new_without_ranges(
+        name: impl Into<String>,
+        n: [u32; 3],
+        lo: [f64; 3],
+        h: [f64; 3],
+        values: Vec<f32>,
+    ) -> VolumeGrid {
+        assert_eq!(
+            values.len(),
+            (n[0] as usize) * (n[1] as usize) * (n[2] as usize),
+            "volume values do not match the grid"
+        );
         VolumeGrid { name: name.into(), n, lo, h, values, ..Default::default() }
     }
 
@@ -127,7 +141,11 @@ impl VolumeGrid {
 /// GPU memory one volume field may take before it is downsampled ([`VolumeGrid::fit_budget`]): `OMP_RENDER_VOLUME_MB`
 /// megabytes (fractions allowed), default 512 (a 256³ grid takes 64 MiB; the `omp-lbm` helper may share the GPU).
 pub fn volume_budget_bytes() -> u64 {
-    let mb = std::env::var("OMP_RENDER_VOLUME_MB").ok().and_then(|s| s.trim().parse::<f64>().ok()).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(512.0);
+    let mb = std::env::var("OMP_RENDER_VOLUME_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .unwrap_or(512.0);
     (mb * 1_048_576.0) as u64
 }
 
@@ -180,7 +198,8 @@ impl VolumeGrid {
     /// When the field takes more than `max_bytes` on the GPU (4 bytes per cell) or an axis has more than `max_dim` cells:
     /// the grid halved ([`Self::downsampled2`]) until it fits, and the number of halvings. `None` when it fits as it is.
     pub fn fit_budget(&self, max_bytes: u64, max_dim: u32) -> Option<(VolumeGrid, u32)> {
-        let fits = |g: &VolumeGrid| 4 * g.values.len() as u64 <= max_bytes.max(4) && g.n.iter().all(|&x| x <= max_dim.max(1));
+        let fits =
+            |g: &VolumeGrid| 4 * g.values.len() as u64 <= max_bytes.max(4) && g.n.iter().all(|&x| x <= max_dim.max(1));
         if fits(self) {
             return None;
         }
@@ -220,14 +239,28 @@ impl VolumeGpu {
         });
         if !g.values.is_empty() {
             rd.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
                 bytemuck::cast_slice(&g.values),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * g.n[0]), rows_per_image: Some(g.n[1]) },
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * g.n[0]),
+                    rows_per_image: Some(g.n[1]),
+                },
                 size,
             );
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bricks = buffer_with(rd, "omp-render volume bricks", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&g.brick_minmax));
+        let bricks = buffer_with(
+            rd,
+            "omp-render volume bricks",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&g.brick_minmax),
+        );
         VolumeGpu { texture, view, bricks, n: g.n, nb: g.nb }
     }
 }
@@ -329,7 +362,16 @@ pub struct TransferFunction {
 
 impl Default for TransferFunction {
     fn default() -> Self {
-        TransferFunction { colormap: "auto".into(), range: None, opacity: vec![[0.0, 0.0], [0.15, 0.0], [1.0, 0.35]], unit_distance: None, density_scale: 1.0, albedo: 0.0, emission: 1.0, anisotropy: 0.0 }
+        TransferFunction {
+            colormap: "auto".into(),
+            range: None,
+            opacity: vec![[0.0, 0.0], [0.15, 0.0], [1.0, 0.35]],
+            unit_distance: None,
+            density_scale: 1.0,
+            albedo: 0.0,
+            emission: 1.0,
+            anisotropy: 0.0,
+        }
     }
 }
 
@@ -429,7 +471,12 @@ impl TransferFunction {
                 let a = self.alpha(u) as f64;
                 let sigma = -(1.0 - a).ln() / unit_distance * self.density_scale.max(0.0) as f64;
                 let e = self.emission.max(0.0);
-                [srgb_to_linear(c.r() as f32 / 255.0) * e, srgb_to_linear(c.g() as f32 / 255.0) * e, srgb_to_linear(c.b() as f32 / 255.0) * e, sigma as f32]
+                [
+                    srgb_to_linear(c.r() as f32 / 255.0) * e,
+                    srgb_to_linear(c.g() as f32 / 255.0) * e,
+                    srgb_to_linear(c.b() as f32 / 255.0) * e,
+                    sigma as f32,
+                ]
             })
             .collect()
     }
@@ -624,7 +671,9 @@ fn velocity_invariants(n: [usize; 3], h: [f64; 3], u: &[Vec<f32>; 3], want_q: bo
 /// output or the quantity is not in the result.
 pub fn cfd_volume(d: &DomainViz, fi: usize, q: &CfdQuantity) -> Result<VolumeGrid, String> {
     let fr = d.frames.get(fi).ok_or_else(|| format!("domain '{}' has no frame {fi}", d.comp))?;
-    let v = fr.vol.as_ref().ok_or_else(|| format!("domain '{}' has no volume output (3D domains store it with the volume output setting)", d.comp))?;
+    let v = fr.vol.as_ref().ok_or_else(|| {
+        format!("domain '{}' has no volume output (3D domains store it with the volume output setting)", d.comp)
+    })?;
     let n = v.n;
     let nn = n[0] * n[1] * n[2];
     if nn == 0 || !(d.size[0] > 0.0) {
@@ -632,7 +681,9 @@ pub fn cfd_volume(d: &DomainViz, fi: usize, q: &CfdQuantity) -> Result<VolumeGri
     }
     let h = [0, 1, 2].map(|k| d.size[k] / n[k].max(1) as f64);
     let lo = fr.lo(d.axes);
-    let check = |x: &omp_core::cfd::viz::QField, what: &str| if x.len() == nn { Ok(()) } else { Err(format!("domain '{}' stores no {what} in its volume output", d.comp)) };
+    let check = |x: &omp_core::cfd::viz::QField, what: &str| {
+        if x.len() == nn { Ok(()) } else { Err(format!("domain '{}' stores no {what} in its volume output", d.comp)) }
+    };
     let vel = || -> Result<[Vec<f32>; 3], String> {
         check(&v.ux, "velocity")?;
         let ((ux, uy), uz) = rayon::join(|| rayon::join(|| v.ux.decode(), || v.uy.decode()), || v.uz.decode());
@@ -641,7 +692,10 @@ pub fn cfd_volume(d: &DomainViz, fi: usize, q: &CfdQuantity) -> Result<VolumeGri
     let (vals, label) = match q {
         CfdQuantity::Speed => {
             let u = vel()?;
-            ((0..nn).map(|i| (u[0][i] * u[0][i] + u[1][i] * u[1][i] + u[2][i] * u[2][i]).sqrt()).collect(), "speed |u| [m/s]".to_string())
+            (
+                (0..nn).map(|i| (u[0][i] * u[0][i] + u[1][i] * u[1][i] + u[2][i] * u[2][i]).sqrt()).collect(),
+                "speed |u| [m/s]".to_string(),
+            )
         }
         CfdQuantity::Vorticity => (velocity_invariants(n, h, &vel()?, false), "vorticity |ω| [1/s]".to_string()),
         CfdQuantity::QCriterion => (velocity_invariants(n, h, &vel()?, true), "Q-criterion [1/s²]".to_string()),
@@ -656,16 +710,28 @@ pub fn cfd_volume(d: &DomainViz, fi: usize, q: &CfdQuantity) -> Result<VolumeGri
         CfdQuantity::Extra(name) => {
             let k = cfd_extra_index(d, name).ok_or_else(|| {
                 let known: Vec<&str> = d.extras.iter().map(|m| m.name.as_str()).collect();
-                format!("domain '{}' has no field '{name}' (speed, vorticity, qcrit, temperature, pressure{}{})", d.comp, if known.is_empty() { "" } else { ", " }, known.join(", "))
+                format!(
+                    "domain '{}' has no field '{name}' (speed, vorticity, qcrit, temperature, pressure{}{})",
+                    d.comp,
+                    if known.is_empty() { "" } else { ", " },
+                    known.join(", ")
+                )
             })?;
-            let qf = v.extra.get(k).ok_or_else(|| format!("domain '{}' stores no volume of '{}'", d.comp, d.extras[k].name))?;
+            let qf = v
+                .extra
+                .get(k)
+                .ok_or_else(|| format!("domain '{}' stores no volume of '{}'", d.comp, d.extras[k].name))?;
             check(qf, &d.extras[k].name)?;
             let m = &d.extras[k];
-            (qf.decode(), if m.unit.is_empty() || m.unit == "-" { m.name.clone() } else { format!("{} [{}]", m.name, m.unit) })
+            (
+                qf.decode(),
+                if m.unit.is_empty() || m.unit == "-" { m.name.clone() } else { format!("{} [{}]", m.name, m.unit) },
+            )
         }
     };
     let solid = |i: usize| v.solid.get(i).is_some_and(|s| *s >= 128);
-    let vals: Vec<f32> = vals.into_iter().enumerate().map(|(i, x)| if solid(i) || !x.is_finite() { f32::NAN } else { x }).collect();
+    let vals: Vec<f32> =
+        vals.into_iter().enumerate().map(|(i, x)| if solid(i) || !x.is_finite() { f32::NAN } else { x }).collect();
     Ok(VolumeGrid::new(label, n.map(|x| x as u32), lo, h, vals))
 }
 
@@ -712,7 +778,12 @@ fn sph_cubic_spline_f32(q: f32) -> f32 {
 /// * Color field: `phi(x) = clamp( ((spacing / h_s)³ / π) Σ_p W_0(|x - x_p| / h_s), 0, 1 )`, so a uniform bulk lattice
 ///   yields `phi ≈ 1` and a planar free surface lies at `phi = 0.5` at any stride and any voxel cap.
 /// * Surface speed: `|u|(x) = (Σ_p |v_p| W_0(|x - x_p| / h_s)) / (Σ_p W_0(|x - x_p| / h_s))`.
-pub fn sph_color_field_from_particles(positions: &[[f32; 3]], velocities: &[[f32; 3]], spacing: f64, max_cells: u32) -> Option<(VolumeGrid, VolumeGrid)> {
+pub fn sph_color_field_from_particles(
+    positions: &[[f32; 3]],
+    velocities: &[[f32; 3]],
+    spacing: f64,
+    max_cells: u32,
+) -> Option<(VolumeGrid, VolumeGrid)> {
     let mut lo_p = [f64::INFINITY; 3];
     let mut hi_p = [f64::NEG_INFINITY; 3];
     let mut count = 0usize;
@@ -814,10 +885,8 @@ pub fn sph_color_field_from_particles(positions: &[[f32; 3]], velocities: &[[f32
     let mut phi = vec![0.0f32; total];
     let mut speed = vec![0.0f32; total];
     let slab_cells = slab_z * layer;
-    phi.par_chunks_mut(slab_cells)
-        .zip(speed.par_chunks_mut(slab_cells))
-        .enumerate()
-        .for_each(|(s, (phi_slab, spd_slab))| {
+    phi.par_chunks_mut(slab_cells).zip(speed.par_chunks_mut(slab_cells)).enumerate().for_each(
+        |(s, (phi_slab, spd_slab))| {
             let k_start = s * slab_z;
             let k_end = (k_start + slab_z).min(nz);
             for &pi in &slab_bins[s] {
@@ -886,7 +955,8 @@ pub fn sph_color_field_from_particles(positions: &[[f32; 3]], velocities: &[[f32
                 *p_val = (w * norm_f32).clamp(0.0, 1.0);
                 *u_val = if w > 1e-6 { *u_val / w } else { 0.0 };
             }
-        });
+        },
+    );
 
     Some((
         VolumeGrid::new_without_ranges("SPH fill fraction", n, lo, [h; 3], phi),
@@ -970,9 +1040,8 @@ pub fn build_2d_liquid_grids(d: &DomainViz, fi: usize, sph_surface_res: u32) -> 
             None => d.is_sph,
         }
     };
-    let force_sph_particles = is_sph_dom
-        && sph_surface_res > 0
-        && fr.particles.iter().any(|pf| !pf.pos.is_empty() && is_liq_pf(pf.set_id));
+    let force_sph_particles =
+        is_sph_dom && sph_surface_res > 0 && fr.particles.iter().any(|pf| !pf.pos.is_empty() && is_liq_pf(pf.set_id));
 
     // 1. Obtain 2D (phi, speed, solid) at moderate resolution (<= 140 on longer side)
     let (fw, fh, phi2, spd2, sol2): (usize, usize, Vec<f32>, Vec<f32>, Vec<f32>) = if !force_sph_particles
@@ -1324,9 +1393,8 @@ fn taubin_smooth_pinned(verts: &mut [[f64; 3]], adj: &MeshAdjacency, iters: usiz
         return;
     }
     let nv = verts.len();
-    let pin: Vec<u8> = (0..nv)
-        .map(|i| adj.boundary_pin[i] | extra_pin.and_then(|p| p.get(i).copied()).unwrap_or(0))
-        .collect();
+    let pin: Vec<u8> =
+        (0..nv).map(|i| adj.boundary_pin[i] | extra_pin.and_then(|p| p.get(i).copied()).unwrap_or(0)).collect();
     let mut scratch = vec![[0.0f64; 3]; nv];
     let mut max_disp_pair = vec![0.0f64; nv];
     let mut cur: &mut [[f64; 3]] = verts;
@@ -1335,48 +1403,45 @@ fn taubin_smooth_pinned(verts: &mut [[f64; 3]], adj: &MeshAdjacency, iters: usiz
         // Pass 1 (shrink, λ): compute per-vertex mean initial edge length and displacement cap for the pair
         {
             let src: &[[f64; 3]] = cur;
-            nxt.par_iter_mut()
-                .zip(max_disp_pair.par_iter_mut())
-                .enumerate()
-                .for_each(|(i, (dst, md))| {
-                    let p = src[i];
-                    let m = pin[i];
-                    let start = adj.offsets[i];
-                    let end = adj.offsets[i + 1];
-                    if m == 0b111 || start == end {
-                        *dst = p;
-                        *md = 0.0;
-                        return;
-                    }
-                    let mut sum = [0.0f64; 3];
-                    let mut edge_sum = 0.0f64;
-                    for &nb in &adj.neighbors[start..end] {
-                        let q = src[nb as usize];
-                        sum[0] += q[0];
-                        sum[1] += q[1];
-                        sum[2] += q[2];
-                        let dx = q[0] - p[0];
-                        let dy = q[1] - p[1];
-                        let dz = q[2] - p[2];
-                        edge_sum += (dx * dx + dy * dy + dz * dz).sqrt();
-                    }
-                    let inv = 1.0 / (end - start) as f64;
-                    let max_disp = 0.30 * (edge_sum * inv);
-                    *md = max_disp;
-                    let mut d = [
-                        if (m & 1) != 0 { 0.0 } else { LAMBDA * (sum[0] * inv - p[0]) },
-                        if (m & 2) != 0 { 0.0 } else { LAMBDA * (sum[1] * inv - p[1]) },
-                        if (m & 4) != 0 { 0.0 } else { LAMBDA * (sum[2] * inv - p[2]) },
-                    ];
-                    let dlen = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if dlen > max_disp && dlen > 1e-18 {
-                        let s = max_disp / dlen;
-                        d[0] *= s;
-                        d[1] *= s;
-                        d[2] *= s;
-                    }
-                    *dst = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
-                });
+            nxt.par_iter_mut().zip(max_disp_pair.par_iter_mut()).enumerate().for_each(|(i, (dst, md))| {
+                let p = src[i];
+                let m = pin[i];
+                let start = adj.offsets[i];
+                let end = adj.offsets[i + 1];
+                if m == 0b111 || start == end {
+                    *dst = p;
+                    *md = 0.0;
+                    return;
+                }
+                let mut sum = [0.0f64; 3];
+                let mut edge_sum = 0.0f64;
+                for &nb in &adj.neighbors[start..end] {
+                    let q = src[nb as usize];
+                    sum[0] += q[0];
+                    sum[1] += q[1];
+                    sum[2] += q[2];
+                    let dx = q[0] - p[0];
+                    let dy = q[1] - p[1];
+                    let dz = q[2] - p[2];
+                    edge_sum += (dx * dx + dy * dy + dz * dz).sqrt();
+                }
+                let inv = 1.0 / (end - start) as f64;
+                let max_disp = 0.30 * (edge_sum * inv);
+                *md = max_disp;
+                let mut d = [
+                    if (m & 1) != 0 { 0.0 } else { LAMBDA * (sum[0] * inv - p[0]) },
+                    if (m & 2) != 0 { 0.0 } else { LAMBDA * (sum[1] * inv - p[1]) },
+                    if (m & 4) != 0 { 0.0 } else { LAMBDA * (sum[2] * inv - p[2]) },
+                ];
+                let dlen = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if dlen > max_disp && dlen > 1e-18 {
+                    let s = max_disp / dlen;
+                    d[0] *= s;
+                    d[1] *= s;
+                    d[2] *= s;
+                }
+                *dst = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+            });
         }
         std::mem::swap(&mut cur, &mut nxt);
 
@@ -1455,11 +1520,7 @@ pub fn recompute_normals(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[f32; 3]>
             let (a, b, c) = (verts[i0], verts[i1], verts[i2]);
             let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let n = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            ];
+            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
             for idx in [i0, i1, i2] {
                 acc[idx][0] += n[0];
                 acc[idx][1] += n[1];
@@ -1475,10 +1536,7 @@ pub fn recompute_normals(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> Vec<[f32; 3]>
 
     // Bounded-memory deterministic parallel chunked scatter + parallel vertex reduction
     let max_chunks_mem = (64 * 1024 * 1024) / (nv * std::mem::size_of::<[f64; 3]>()).max(1);
-    let n_chunks = (tris.len() / 16_384)
-        .min(rayon::current_num_threads())
-        .min(max_chunks_mem)
-        .max(1);
+    let n_chunks = (tris.len() / 16_384).min(rayon::current_num_threads()).min(max_chunks_mem).max(1);
     if n_chunks <= 1 {
         let acc = accum_chunk(tris);
         acc.into_par_iter().map(normalize).collect()
@@ -1520,7 +1578,14 @@ fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// * Recomputes smooth area-weighted outward unit normals ([`recompute_normals`]).
 /// * Samples `speed` [m/s] onto each vertex when `speed` is provided, and computes per-vertex `foam ∈ [0, 1]` from dimensionless
 ///   outward crest curvature `κ = -(Δx · n) / l_mean` combined with normalized fluid speed (zero on calm pools and wall caps).
-pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth_iters: usize, speed: Option<&VolumeGrid>, style: LiquidAppearance) -> LiquidMesh {
+pub fn liquid_surface_with(
+    phi: &VolumeGrid,
+    level: f32,
+    max_tris: usize,
+    smooth_iters: usize,
+    speed: Option<&VolumeGrid>,
+    style: LiquidAppearance,
+) -> LiquidMesh {
     // Six positively oriented Kuhn tetrahedra of the unit cube: det(v1 - v0, v2 - v0, v3 - v0) = +1.
     const TETS: [[usize; 4]; 6] = [[0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7], [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]];
     // Topological triangle table for all 16 inside (phi >= level) bitmasks of a positively oriented tetrahedron
@@ -1558,47 +1623,56 @@ pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth
     let p_layer = p[0] * p[1];
     let mut pv = vec![0f32; p_layer * p[2]];
     let src_vals = &phi.values;
-    pv[p_layer..p_layer * (n[2] + 1)]
-        .par_chunks_mut(p_layer)
-        .enumerate()
-        .for_each(|(k, plane)| {
-            let k_off = k * n[1];
-            for j in 0..n[1] {
-                let row_src = (k_off + j) * n[0];
-                let row_dst = (j + 1) * p[0];
-                for i in 0..n[0] {
-                    let x = src_vals[row_src + i];
-                    let val = if x.is_finite() {
-                        x.clamp(0.0, 1.0)
-                    } else {
-                        let (mut sum, mut cnt) = (0.0f32, 0u32);
-                        let (mut min_nb, mut max_nb) = (f32::INFINITY, f32::NEG_INFINITY);
-                        let mut check = |ii: usize, jj: usize, kk: usize| {
-                            let nb = src_vals[(kk * n[1] + jj) * n[0] + ii];
-                            if nb.is_finite() {
-                                let c = nb.clamp(0.0, 1.0);
-                                sum += c;
-                                cnt += 1;
-                                min_nb = min_nb.min(c);
-                                max_nb = max_nb.max(c);
-                            }
-                        };
-                        if i > 0 { check(i - 1, j, k); }
-                        if i + 1 < n[0] { check(i + 1, j, k); }
-                        if j > 0 { check(i, j - 1, k); }
-                        if j + 1 < n[1] { check(i, j + 1, k); }
-                        if k > 0 { check(i, j, k - 1); }
-                        if k + 1 < n[2] { check(i, j, k + 1); }
-                        if cnt == 0 || (max_nb >= level && min_nb < level) {
-                            0.0
-                        } else {
-                            (sum / cnt as f32).clamp(0.0, 1.0)
+    pv[p_layer..p_layer * (n[2] + 1)].par_chunks_mut(p_layer).enumerate().for_each(|(k, plane)| {
+        let k_off = k * n[1];
+        for j in 0..n[1] {
+            let row_src = (k_off + j) * n[0];
+            let row_dst = (j + 1) * p[0];
+            for i in 0..n[0] {
+                let x = src_vals[row_src + i];
+                let val = if x.is_finite() {
+                    x.clamp(0.0, 1.0)
+                } else {
+                    let (mut sum, mut cnt) = (0.0f32, 0u32);
+                    let (mut min_nb, mut max_nb) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let mut check = |ii: usize, jj: usize, kk: usize| {
+                        let nb = src_vals[(kk * n[1] + jj) * n[0] + ii];
+                        if nb.is_finite() {
+                            let c = nb.clamp(0.0, 1.0);
+                            sum += c;
+                            cnt += 1;
+                            min_nb = min_nb.min(c);
+                            max_nb = max_nb.max(c);
                         }
                     };
-                    plane[row_dst + i + 1] = val;
-                }
+                    if i > 0 {
+                        check(i - 1, j, k);
+                    }
+                    if i + 1 < n[0] {
+                        check(i + 1, j, k);
+                    }
+                    if j > 0 {
+                        check(i, j - 1, k);
+                    }
+                    if j + 1 < n[1] {
+                        check(i, j + 1, k);
+                    }
+                    if k > 0 {
+                        check(i, j, k - 1);
+                    }
+                    if k + 1 < n[2] {
+                        check(i, j, k + 1);
+                    }
+                    if cnt == 0 || (max_nb >= level && min_nb < level) {
+                        0.0
+                    } else {
+                        (sum / cnt as f32).clamp(0.0, 1.0)
+                    }
+                };
+                plane[row_dst + i + 1] = val;
             }
-        });
+        }
+    });
 
     // Parallel Z-slab Marching Tetrahedra with canonical 64-bit grid-edge IDs and fast non-SipHash deduplication.
     struct MtSlab {
@@ -1636,7 +1710,8 @@ pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth
                 *edges.entry(key).or_insert_with(|| {
                     let va = pv_ref[ids[ca]];
                     let vb = pv_ref[ids[cb]];
-                    let t = if (vb - va).abs() > 1e-30 { ((level - va) / (vb - va)).clamp(0.0, 1.0) as f64 } else { 0.5 };
+                    let t =
+                        if (vb - va).abs() > 1e-30 { ((level - va) / (vb - va)).clamp(0.0, 1.0) as f64 } else { 0.5 };
                     let qa = [i + (ca & 1), j + ((ca >> 1) & 1), k + ((ca >> 2) & 1)];
                     let qb = [i + (cb & 1), j + ((cb >> 1) & 1), k + ((cb >> 2) & 1)];
                     let pa = [
@@ -1649,11 +1724,7 @@ pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth
                         phi_lo[1] + (qb[1] as f64 - 0.5) * phi_h[1],
                         phi_lo[2] + (qb[2] as f64 - 0.5) * phi_h[2],
                     ];
-                    verts.push([
-                        pa[0] + t * (pb[0] - pa[0]),
-                        pa[1] + t * (pb[1] - pa[1]),
-                        pa[2] + t * (pb[2] - pa[2]),
-                    ]);
+                    verts.push([pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])]);
                     let mut mask = 0u8;
                     for ax in 0..3 {
                         if qa[ax] == 0 || qb[ax] == 0 || qa[ax] == p[ax] - 1 || qb[ax] == p[ax] - 1 {
@@ -1675,7 +1746,8 @@ pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth
                     let r01 = z1 + j * p[0];
                     let r11 = r01 + p[0];
                     for i in 0..p[0] - 1 {
-                        let ids = [r00 + i, r00 + i + 1, r10 + i, r10 + i + 1, r01 + i, r01 + i + 1, r11 + i, r11 + i + 1];
+                        let ids =
+                            [r00 + i, r00 + i + 1, r10 + i, r10 + i + 1, r01 + i, r01 + i + 1, r11 + i, r11 + i + 1];
                         let mut cell_mask = 0u8;
                         for b in 0..8 {
                             if pv_ref[ids[b]] >= level {
@@ -1827,7 +1899,8 @@ pub fn liquid_surface_with(phi: &VolumeGrid, level: f32, max_tris: usize, smooth
                 }
                 let inv = 1.0 / (end - start) as f64;
                 let mean_len = (len_sum * inv).max(1e-12);
-                let l_dot_n = (lap[0] * inv) * n[0] as f64 + (lap[1] * inv) * n[1] as f64 + (lap[2] * inv) * n[2] as f64;
+                let l_dot_n =
+                    (lap[0] * inv) * n[0] as f64 + (lap[1] * inv) * n[1] as f64 + (lap[2] * inv) * n[2] as f64;
                 let kappa_crest = (-l_dot_n / mean_len) as f32;
                 smoothstep_f32(0.10, 0.42, kappa_crest)
             } else {
@@ -1923,7 +1996,8 @@ pub fn mag_volume(viz: &Mag3dViz, frame: usize, q: MagQuantity, max_cells: u32) 
                 MagQuantity::HMag => &fr.h_mag,
                 MagQuantity::JMag => &fr.j_mag,
             };
-            (qf.len() == d.tets.len() && !d.tets.is_empty() && !d.verts.is_empty()).then(|| Dom { d, vals: qf.decode() })
+            (qf.len() == d.tets.len() && !d.tets.is_empty() && !d.verts.is_empty())
+                .then(|| Dom { d, vals: qf.decode() })
         })
         .collect();
     if doms.is_empty() {
@@ -1959,15 +2033,29 @@ pub fn mag_volume(viz: &Mag3dViz, frame: usize, q: MagQuantity, max_cells: u32) 
             let p = t.map(|i| dm.d.verts.get(i as usize).map_or([0.0; 3], |v| [v[0] as f64, v[1] as f64, v[2] as f64]));
             let e = [0, 1, 2].map(|k| [p[k + 1][0] - p[0][0], p[k + 1][1] - p[0][1], p[k + 1][2] - p[0][2]]);
             // columns e0 e1 e2: solve M x = r with M = [e0 e1 e2]
-            let det = e[0][0] * (e[1][1] * e[2][2] - e[2][1] * e[1][2]) - e[1][0] * (e[0][1] * e[2][2] - e[2][1] * e[0][2]) + e[2][0] * (e[0][1] * e[1][2] - e[1][1] * e[0][2]);
+            let det = e[0][0] * (e[1][1] * e[2][2] - e[2][1] * e[1][2])
+                - e[1][0] * (e[0][1] * e[2][2] - e[2][1] * e[0][2])
+                + e[2][0] * (e[0][1] * e[1][2] - e[1][1] * e[0][2]);
             if det.abs() < 1e-300 || !dm.vals[ti].is_finite() {
                 continue;
             }
             let m = |r: usize, c: usize| e[c][r];
             let inv = [
-                [(m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1)) / det, (m(0, 2) * m(2, 1) - m(0, 1) * m(2, 2)) / det, (m(0, 1) * m(1, 2) - m(0, 2) * m(1, 1)) / det],
-                [(m(1, 2) * m(2, 0) - m(1, 0) * m(2, 2)) / det, (m(0, 0) * m(2, 2) - m(0, 2) * m(2, 0)) / det, (m(0, 2) * m(1, 0) - m(0, 0) * m(1, 2)) / det],
-                [(m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0)) / det, (m(0, 1) * m(2, 0) - m(0, 0) * m(2, 1)) / det, (m(0, 0) * m(1, 1) - m(0, 1) * m(1, 0)) / det],
+                [
+                    (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1)) / det,
+                    (m(0, 2) * m(2, 1) - m(0, 1) * m(2, 2)) / det,
+                    (m(0, 1) * m(1, 2) - m(0, 2) * m(1, 1)) / det,
+                ],
+                [
+                    (m(1, 2) * m(2, 0) - m(1, 0) * m(2, 2)) / det,
+                    (m(0, 0) * m(2, 2) - m(0, 2) * m(2, 0)) / det,
+                    (m(0, 2) * m(1, 0) - m(0, 0) * m(1, 2)) / det,
+                ],
+                [
+                    (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0)) / det,
+                    (m(0, 1) * m(2, 0) - m(0, 0) * m(2, 1)) / det,
+                    (m(0, 0) * m(1, 1) - m(0, 1) * m(1, 0)) / det,
+                ],
             ];
             let tl = [0, 1, 2].map(|a| p.iter().map(|x| x[a]).fold(f64::INFINITY, f64::min));
             let th = [0, 1, 2].map(|a| p.iter().map(|x| x[a]).fold(f64::NEG_INFINITY, f64::max));
@@ -2106,7 +2194,15 @@ impl PtVolume {
     /// The volume of `m` (table from its transfer function, the unit distance from the grid when not given).
     pub fn from_medium(m: &MediumVolume) -> PtVolume {
         let ud = m.tf.unit_distance_for(&m.grid);
-        PtVolume { grid: m.grid.clone(), lut: m.tf.lut(m.cmap, ud), range: m.range, albedo: m.tf.albedo.clamp(0.0, 1.0), anisotropy: m.tf.anisotropy.clamp(-0.99, 0.99), majorant_scale: 1.0, shadows: m.shadows }
+        PtVolume {
+            grid: m.grid.clone(),
+            lut: m.tf.lut(m.cmap, ud),
+            range: m.range,
+            albedo: m.tf.albedo.clamp(0.0, 1.0),
+            anisotropy: m.tf.anisotropy.clamp(-0.99, 0.99),
+            majorant_scale: 1.0,
+            shadows: m.shadows,
+        }
     }
 
     /// `1 / (range[1] - range[0])`.
@@ -2148,9 +2244,18 @@ fn r32_texture_3d(rd: &RenderDevice, label: &str, n: [u32; 3], data: &[f32]) -> 
         &zeros
     };
     rd.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         bytemuck::cast_slice(bytes),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * size.width), rows_per_image: Some(size.height) },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * size.width),
+            rows_per_image: Some(size.height),
+        },
         size,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2177,7 +2282,11 @@ impl VolumeBinding {
         let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
             count: None,
         };
         [
@@ -2186,7 +2295,11 @@ impl VolumeBinding {
             wgpu::BindGroupLayoutEntry {
                 binding: first + 2,
                 visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(VOL_UNIFORM_BYTES) },
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(VOL_UNIFORM_BYTES),
+                },
                 count: None,
             },
         ]
@@ -2195,12 +2308,24 @@ impl VolumeBinding {
     /// Uploads `vol` for the render space `space` (None: an empty binding).
     pub fn new(rd: &RenderDevice, vol: Option<&PtVolume>, space: &RenderSpace) -> VolumeBinding {
         let radius = space.radius.max(1e-300);
-        let mut head = VolHeader { lo: [0.0; 4], h: [1.0, 1.0, 1.0, 0.0], n: [1, 1, 1, 0], nb: [1, 1, 1, BRICK], tf: [0.0, 1.0, 0.0, 0.0], misc: [radius as f32, 1.0, 0.0, 0.0] };
+        let mut head = VolHeader {
+            lo: [0.0; 4],
+            h: [1.0, 1.0, 1.0, 0.0],
+            n: [1, 1, 1, 0],
+            nb: [1, 1, 1, BRICK],
+            tf: [0.0, 1.0, 0.0, 0.0],
+            misc: [radius as f32, 1.0, 0.0, 0.0],
+        };
         let mut lut = vec![[0f32; 4]; TF_LUT];
         let (field, major, bytes) = match vol.filter(|v| !v.grid.is_empty() && v.lut.len() == TF_LUT) {
             Some(v) => {
                 let g = &v.grid;
-                head.lo = [((g.lo[0] - space.center[0]) / radius) as f32, ((g.lo[1] - space.center[1]) / radius) as f32, ((g.lo[2] - space.center[2]) / radius) as f32, 1.0];
+                head.lo = [
+                    ((g.lo[0] - space.center[0]) / radius) as f32,
+                    ((g.lo[1] - space.center[1]) / radius) as f32,
+                    ((g.lo[2] - space.center[2]) / radius) as f32,
+                    1.0,
+                ];
                 head.h = [(g.h[0] / radius) as f32, (g.h[1] / radius) as f32, (g.h[2] / radius) as f32, 0.0];
                 let flags = VOL_FLAG_ON | if v.shadows { VOL_FLAG_SECONDARY } else { 0 };
                 head.n = [g.n[0].max(1), g.n[1].max(1), g.n[2].max(1), flags];
@@ -2214,7 +2339,11 @@ impl VolumeBinding {
                 let m = r32_texture_3d(rd, "pt volume majorants", g.nb, &maj);
                 (f, m, 4 * (g.values.len() + maj.len()) as u64)
             }
-            None => (r32_texture_3d(rd, "pt volume field (none)", [1; 3], &[0.0]), r32_texture_3d(rd, "pt volume majorants (none)", [1; 3], &[0.0]), 8),
+            None => (
+                r32_texture_3d(rd, "pt volume field (none)", [1; 3], &[0.0]),
+                r32_texture_3d(rd, "pt volume majorants (none)", [1; 3], &[0.0]),
+                8,
+            ),
         };
         let mut bytes_u: Vec<u8> = bytemuck::bytes_of(&head).to_vec();
         bytes_u.extend_from_slice(bytemuck::cast_slice(&lut));

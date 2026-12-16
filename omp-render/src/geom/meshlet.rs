@@ -101,7 +101,12 @@ fn morton(p: [f32; 3], lo: [f32; 3], ext: [f32; 3]) -> u32 {
 
 /// Bounding sphere (box center, radius to the farthest vertex) and normal cone of one meshlet: `verts` are the mesh
 /// vertex indices, `tri_ids` the triangles (indices into `valid`).
-fn bounds_of(positions: &[[f32; 3]], valid: &[&[u32; 3]], verts: &[u32], tri_ids: &[u32]) -> ([f32; 3], f32, [f32; 3], f32) {
+fn bounds_of(
+    positions: &[[f32; 3]],
+    valid: &[&[u32; 3]],
+    verts: &[u32],
+    tri_ids: &[u32],
+) -> ([f32; 3], f32, [f32; 3], f32) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for &v in verts {
         for k in 0..3 {
@@ -116,7 +121,10 @@ fn bounds_of(positions: &[[f32; 3]], valid: &[&[u32; 3]], verts: &[u32], tri_ids
         .iter()
         .filter_map(|&i| {
             let t = valid[i as usize];
-            let n = cross(sub(positions[t[1] as usize], positions[t[0] as usize]), sub(positions[t[2] as usize], positions[t[0] as usize]));
+            let n = cross(
+                sub(positions[t[1] as usize], positions[t[0] as usize]),
+                sub(positions[t[2] as usize], positions[t[0] as usize]),
+            );
             let l = len(n);
             (l > 0.0).then(|| [n[0] / l, n[1] / l, n[2] / l])
         })
@@ -150,7 +158,10 @@ fn bounds_of(positions: &[[f32; 3]], valid: &[&[u32; 3]], verts: &[u32], tri_ids
 /// number of threads.
 pub fn build_meshlets(positions: &[[f32; 3]], triangles: &[[u32; 3]], params: MeshletParams) -> Meshlets {
     let nv = positions.len() as u32;
-    let params = MeshletParams { max_vertices: params.max_vertices.clamp(3, 255), max_triangles: params.max_triangles.clamp(1, 512) };
+    let params = MeshletParams {
+        max_vertices: params.max_vertices.clamp(3, 255),
+        max_triangles: params.max_triangles.clamp(1, 512),
+    };
     let valid: Vec<&[u32; 3]> = triangles.iter().filter(|t| t.iter().all(|&i| i < nv)).collect();
     if valid.is_empty() {
         return Meshlets::default();
@@ -283,7 +294,12 @@ impl MeshletCache {
     }
 
     /// The meshlets of the mesh, built on a miss. The second value tells whether they came from the cache.
-    pub fn get_or_build(&mut self, positions: &[[f32; 3]], triangles: &[[u32; 3]], params: MeshletParams) -> (std::sync::Arc<Meshlets>, bool) {
+    pub fn get_or_build(
+        &mut self,
+        positions: &[[f32; 3]],
+        triangles: &[[u32; 3]],
+        params: MeshletParams,
+    ) -> (std::sync::Arc<Meshlets>, bool) {
         let key = topology_key(positions.len(), triangles, params);
         if let Some(m) = self.entries.get(&key) {
             self.hits += 1;
@@ -315,15 +331,27 @@ impl MeshletCache {
 
 /// Checks the invariants: every valid triangle in exactly one meshlet, caps respected, the
 /// sphere contains every vertex and the cone contains every triangle normal. Returns the first violation.
-pub fn validate(positions: &[[f32; 3]], triangles: &[[u32; 3]], m: &Meshlets, params: MeshletParams) -> Result<(), String> {
+pub fn validate(
+    positions: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    m: &Meshlets,
+    params: MeshletParams,
+) -> Result<(), String> {
     let nv = positions.len() as u32;
     let expected = triangles.iter().filter(|t| t.iter().all(|&i| i < nv)).count();
     if m.triangles.len() != expected {
-        return Err(format!("{} triangles in the meshlets, {} valid triangles in the mesh", m.triangles.len(), expected));
+        return Err(format!(
+            "{} triangles in the meshlets, {} valid triangles in the mesh",
+            m.triangles.len(),
+            expected
+        ));
     }
     for (k, ml) in m.meshlets.iter().enumerate() {
         if ml.vertex_count > params.max_vertices || ml.triangle_count > params.max_triangles {
-            return Err(format!("meshlet {k} exceeds the caps ({} vertices, {} triangles)", ml.vertex_count, ml.triangle_count));
+            return Err(format!(
+                "meshlet {k} exceeds the caps ({} vertices, {} triangles)",
+                ml.vertex_count, ml.triangle_count
+            ));
         }
         let verts = &m.vertices[ml.vertex_offset as usize..(ml.vertex_offset + ml.vertex_count) as usize];
         for &v in verts {
@@ -340,7 +368,9 @@ pub fn validate(positions: &[[f32; 3]], triangles: &[[u32; 3]], m: &Meshlets, pa
                 let p: Vec<[f32; 3]> = l.iter().map(|&i| positions[verts[i as usize] as usize]).collect();
                 let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
                 let nl = len(n);
-                if nl > 0.0 && dot(n, ml.cone_axis) / nl < (1.0 - ml.cone_cutoff * ml.cone_cutoff).max(0.0).sqrt() - 1e-4 {
+                if nl > 0.0
+                    && dot(n, ml.cone_axis) / nl < (1.0 - ml.cone_cutoff * ml.cone_cutoff).max(0.0).sqrt() - 1e-4
+                {
                     return Err(format!("meshlet {k}: a triangle normal is outside the cone"));
                 }
             }

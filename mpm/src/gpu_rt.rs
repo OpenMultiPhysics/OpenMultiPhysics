@@ -12,8 +12,8 @@ use cubecl::features::AtomicUsage;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl::wgpu::{
-    AutoGraphicsApi, MemoryConfiguration, RuntimeOptions, WgpuBackend, WgpuDevice, WgpuDeviceKind,
-    WgpuInitError, try_init_setup,
+    AutoGraphicsApi, MemoryConfiguration, RuntimeOptions, WgpuBackend, WgpuDevice, WgpuDeviceKind, WgpuInitError,
+    try_init_setup,
 };
 use serde::Serialize;
 
@@ -105,9 +105,7 @@ pub fn cuda_available() -> bool {
         if cudarc::driver::result::init().is_err() {
             return false;
         }
-        cudarc::driver::result::device::get_count()
-            .map(|count| count > 0)
-            .unwrap_or(false)
+        cudarc::driver::result::device::get_count().map(|count| count > 0).unwrap_or(false)
     }));
     probe.unwrap_or(false)
 }
@@ -153,8 +151,8 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
             let Ok(cu_dev) = cudarc::driver::result::device::get(ord) else {
                 continue;
             };
-            let raw_name = cudarc::driver::result::device::get_name(cu_dev)
-                .unwrap_or_else(|_| format!("CUDA Device {ord}"));
+            let raw_name =
+                cudarc::driver::result::device::get_name(cu_dev).unwrap_or_else(|_| format!("CUDA Device {ord}"));
             let name = sanitize_device_name(&raw_name);
             let sm_count = unsafe {
                 cudarc::driver::result::device::get_attribute(
@@ -173,15 +171,10 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
                     .map(|v| v as u32)
                     .unwrap_or(65535)
             };
-            let max_workgroups_per_dim = query_grid_dim(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
-            )
-            .min(query_grid_dim(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y,
-            ))
-            .min(query_grid_dim(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z,
-            ));
+            let max_workgroups_per_dim =
+                query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)
+                    .min(query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y))
+                    .min(query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z));
             let mem_bytes = cudarc::driver::CudaContext::new(ord as usize)
                 .and_then(|ctx| ctx.mem_get_info())
                 .map(|(_free, total)| total)
@@ -224,9 +217,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                 continue;
             };
             let type_ord = {
-                let entry = type_counts
-                    .entry((info.backend, info.device_type))
-                    .or_insert(0);
+                let entry = type_counts.entry((info.backend, info.device_type)).or_insert(0);
                 let cur = *entry;
                 *entry += 1;
                 cur
@@ -242,9 +233,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
             let limits = adapter.limits();
             let is_gpu = matches!(
                 info.device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::VirtualGpu
             );
             let is_discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
             let backend = if info.device_type == wgpu::DeviceType::Cpu {
@@ -259,11 +248,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                 }
             };
             let memory_mb = query_wgpu_vram_mb(adapter, &limits);
-            let name = sanitize_device_name(if info.name.trim().is_empty() {
-                "wgpu Adapter"
-            } else {
-                &info.name
-            });
+            let name = sanitize_device_name(if info.name.trim().is_empty() { "wgpu Adapter" } else { &info.name });
             out.push(DeviceInfo {
                 id: 0,
                 runtime: RuntimeKind::Wgpu,
@@ -276,9 +261,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                 name,
                 capabilities: DeviceCapabilities {
                     shader_float32_atomic: features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC),
-                    max_storage_buffer_binding_size: u64::from(
-                        limits.max_storage_buffer_binding_size,
-                    ),
+                    max_storage_buffer_binding_size: u64::from(limits.max_storage_buffer_binding_size),
                     max_buffer_size: limits.max_buffer_size,
                     max_workgroups_per_dim: limits.max_compute_workgroups_per_dimension,
                 },
@@ -345,20 +328,12 @@ pub fn select_device(devices: &[DeviceInfo], device_id: i32, require_gpu: bool) 
         }
         return Ok(dev.clone());
     }
-    let mut candidates: Vec<&DeviceInfo> = devices
-        .iter()
-        .filter(|d| !require_gpu || d.is_gpu)
-        .collect();
+    let mut candidates: Vec<&DeviceInfo> = devices.iter().filter(|d| !require_gpu || d.is_gpu).collect();
     if candidates.is_empty() {
         return Err("no GPU device available".into());
     }
     candidates.sort_by_key(|d| {
-        (
-            u8::from(d.is_gpu),
-            u8::from(d.runtime == RuntimeKind::Cuda),
-            u8::from(d.is_discrete),
-            d.memory_mb,
-        )
+        (u8::from(d.is_gpu), u8::from(d.runtime == RuntimeKind::Cuda), u8::from(d.is_discrete), d.memory_mb)
     });
     Ok((*candidates.last().unwrap()).clone())
 }
@@ -371,25 +346,16 @@ pub fn init_client(dev: &DeviceInfo) -> Result<Client, String> {
 }
 
 fn init_wgpu_client(dev: &DeviceInfo) -> Result<Client, String> {
-    let (kind, backend) = dev
-        .wgpu_selector
-        .clone()
-        .ok_or_else(|| format!("device {} ({}) has no wgpu selector", dev.id, dev.name))?;
+    let (kind, backend) =
+        dev.wgpu_selector.clone().ok_or_else(|| format!("device {} ({}) has no wgpu selector", dev.id, dev.name))?;
     let wgpu_dev = WgpuDevice::new(kind).on(backend);
 
     let set = INITIALIZED_WGPU.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = set
-        .lock()
-        .map_err(|_| "wgpu init registry mutex poisoned".to_string())?;
+    let mut guard = set.lock().map_err(|_| "wgpu init registry mutex poisoned".to_string())?;
 
     if !guard.contains(&wgpu_dev) {
-        let opts = RuntimeOptions {
-            memory_config: MemoryConfiguration::ExclusivePages,
-            ..Default::default()
-        };
-        let setup_res = catch_unwind(AssertUnwindSafe(|| {
-            try_init_setup::<AutoGraphicsApi>(&wgpu_dev, opts)
-        }));
+        let opts = RuntimeOptions { memory_config: MemoryConfiguration::ExclusivePages, ..Default::default() };
+        let setup_res = catch_unwind(AssertUnwindSafe(|| try_init_setup::<AutoGraphicsApi>(&wgpu_dev, opts)));
         match setup_res {
             Ok(Ok(_)) | Ok(Err(WgpuInitError::Registration { .. })) => {
                 guard.insert(wgpu_dev.clone());
@@ -404,9 +370,8 @@ fn init_wgpu_client(dev: &DeviceInfo) -> Result<Client, String> {
     }
     drop(guard);
 
-    catch_unwind(AssertUnwindSafe(|| Device::Wgpu(wgpu_dev).client())).map_err(|_| {
-        format!("wgpu client creation panicked for {} ({})", dev.id, dev.name)
-    })
+    catch_unwind(AssertUnwindSafe(|| Device::Wgpu(wgpu_dev).client()))
+        .map_err(|_| format!("wgpu client creation panicked for {} ({})", dev.id, dev.name))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -415,10 +380,8 @@ fn init_cuda_client(dev: &DeviceInfo) -> Result<Client, String> {
         return Err(format!("CUDA driver unavailable for {} ({})", dev.id, dev.name));
     }
     let idx = dev.runtime_index;
-    catch_unwind(AssertUnwindSafe(|| {
-        Device::Cuda(cubecl::device::CudaDevice::new(idx)).client()
-    }))
-    .map_err(|_| format!("CUDA client init failed for {} ({})", dev.id, dev.name))
+    catch_unwind(AssertUnwindSafe(|| Device::Cuda(cubecl::device::CudaDevice::new(idx)).client()))
+        .map_err(|_| format!("CUDA client init failed for {} ({})", dev.id, dev.name))
 }
 
 #[cfg(target_os = "macos")]
@@ -464,10 +427,8 @@ impl HostStaging {
     }
 
     pub fn read_typed<T: CubeElement>(client: &Client, handle: Handle) -> Result<Vec<T>, String> {
-        let bytes = client
-            .read_one(handle)
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("device read_one failed: {e:?}"))?;
+        let bytes =
+            client.read_one(handle).map(|b| b.to_vec()).map_err(|e| format!("device read_one failed: {e:?}"))?;
         Ok(T::from_bytes(&bytes).to_vec())
     }
 }

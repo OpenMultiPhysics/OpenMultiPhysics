@@ -9,18 +9,21 @@
 //! measured time of the dispatches so that none of them takes much longer than [`PtOptions::target_dispatch_ms`].
 
 use super::accel::BuildQuality;
+use super::accel::RenderSpace;
 use super::device::RenderDevice;
 use super::project::Cam;
 use super::pt_rq::{RqPipes, RqScene};
-use super::pt_scene::{self, DataLayout, HdriCdf, LightDerived, MaterialKind, NONE, PtBuildStats, PtCpu, PtGeometry, PtLighting, assemble_data, cmap_lut, comp_tables, linear_to_srgb};
-use super::accel::RenderSpace;
+use super::pt_scene::{
+    self, DataLayout, HdriCdf, LightDerived, MaterialKind, NONE, PtBuildStats, PtCpu, PtGeometry, PtLighting,
+    assemble_data, cmap_lut, comp_tables, linear_to_srgb,
+};
 use super::util::{buffer_empty, buffer_with, read_buffer, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const SRC_COMMON: &str = include_str!("shaders/pt_common.wgsl");
 const SRC_GEOM: &str = include_str!("shaders/pt_geom.wgsl");
@@ -45,7 +48,9 @@ pub(super) fn shader_source(rq: Option<bool>) -> String {
     parts.push(Cow::Borrowed(SRC_GEOM));
     parts.push(match rq {
         None => Cow::Borrowed(SRC_TRACE_BVH),
-        Some(procedural) => Cow::Owned(SRC_TRACE_RQ.replace("/*PROCEDURAL*/true", if procedural { "true" } else { "false" })),
+        Some(procedural) => {
+            Cow::Owned(SRC_TRACE_RQ.replace("/*PROCEDURAL*/true", if procedural { "true" } else { "false" }))
+        }
     });
     parts.extend(SRC_SHADING.iter().map(|f| Cow::Borrowed(*f)));
     parts.join("\n")
@@ -148,7 +153,23 @@ pub struct PtOptions {
 
 impl Default for PtOptions {
     fn default() -> Self {
-        PtOptions { spp: 16, max_depth: 6, seed: 1, mode: ColorMode::DataFaithful, exposure_ev: 0.0, tile: 256, target_dispatch_ms: 15.0, time_budget_ms: None, jitter: true, compensation: true, tier: TierChoice::Auto, live: false, shadows: true, ao: true, cancel: None }
+        PtOptions {
+            spp: 16,
+            max_depth: 6,
+            seed: 1,
+            mode: ColorMode::DataFaithful,
+            exposure_ev: 0.0,
+            tile: 256,
+            target_dispatch_ms: 15.0,
+            time_budget_ms: None,
+            jitter: true,
+            compensation: true,
+            tier: TierChoice::Auto,
+            live: false,
+            shadows: true,
+            ao: true,
+            cancel: None,
+        }
     }
 }
 
@@ -172,7 +193,11 @@ impl PtCamera {
     /// The camera of the viewer for an image of `width` x `height` pixels (one point per pixel).
     pub fn from_cam(cam: &Cam, space: &RenderSpace, width: u32, height: u32) -> Self {
         let v = |a: [f64; 3]| [a[0] as f32, a[1] as f32, a[2] as f32];
-        let eye = [(cam.eye[0] - space.center[0]) / space.radius, (cam.eye[1] - space.center[1]) / space.radius, (cam.eye[2] - space.center[2]) / space.radius];
+        let eye = [
+            (cam.eye[0] - space.center[0]) / space.radius,
+            (cam.eye[1] - space.center[1]) / space.radius,
+            (cam.eye[2] - space.center[2]) / space.radius,
+        ];
         PtCamera {
             o: v(eye),
             f: v(cam.f),
@@ -300,9 +325,27 @@ impl SceneSig {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        let textures = self.textures.len() == o.textures.len() && self.textures.iter().zip(&o.textures).all(|(a, b)| Arc::ptr_eq(a, b));
-        !self.volume && !o.volume && hdri && textures && self.tex_rec == o.tex_rec && self.materials == o.materials && self.lut == o.lut
+        let textures = self.textures.len() == o.textures.len()
+            && self.textures.iter().zip(&o.textures).all(|(a, b)| Arc::ptr_eq(a, b));
+        !self.volume
+            && !o.volume
+            && hdri
+            && textures
+            && self.tex_rec == o.tex_rec
+            && self.materials == o.materials
+            && self.lut == o.lut
     }
+}
+
+/// Outcome of [`PathTracer::try_refit`] (fast in-place BVH refit without rebuilding the scene).
+#[derive(Clone, Copy, Debug)]
+pub enum RefitAttempt {
+    /// The trees were refitted in place and GPU buffers rewritten (call [`PtScene::record_updates`] for T2).
+    Refit(pt_scene::RefitStats),
+    /// The primitive counts matched, but the refit degraded BVH quality and a full rebuild is required.
+    Degraded,
+    /// The scene signature or primitive counts changed and a full rebuild is required.
+    Incompatible,
 }
 
 /// What [`PathTracer::update_scene`] did.
@@ -346,12 +389,20 @@ impl TexArray {
             bytes[i * layer..(i + 1) * layer].copy_from_slice(&t.resampled(size));
         }
         rd.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
             &bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * size), rows_per_image: Some(size) },
             extent,
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let sampler = rd.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pt textures"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -487,7 +538,10 @@ impl PtLiveTargets {
         let px = w as u64 * h as u64;
         let max = rd.caps.limits.max_storage_buffer_binding_size.min(rd.caps.limits.max_buffer_size);
         if 64 * px > max {
-            return Err(format!("live render: the G-buffer of {w} x {h} pixels ({} B) is larger than the storage binding limit of {max} B", 64 * px));
+            return Err(format!(
+                "live render: the G-buffer of {w} x {h} pixels ({} B) is larger than the storage binding limit of {max} B",
+                64 * px
+            ));
         }
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         Ok(PtLiveTargets {
@@ -496,8 +550,18 @@ impl PtLiveTargets {
             accum: buffer_empty(rd, "pt live accum", rw, 16 * px),
             gbuf: [buffer_empty(rd, "pt live gbuf 0", rw, 64 * px), buffer_empty(rd, "pt live gbuf 1", rw, 64 * px)],
             counters: buffer_empty(rd, "pt live counters", rw, 16),
-            frame: buffer_empty(rd, "pt live frame", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, FRAME_SIZE),
-            tiles: buffer_empty(rd, "pt live tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, 64 * SLOT),
+            frame: buffer_empty(
+                rd,
+                "pt live frame",
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                FRAME_SIZE,
+            ),
+            tiles: buffer_empty(
+                rd,
+                "pt live tiles",
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                64 * SLOT,
+            ),
             tile_slots: 64,
             cap_px: px,
         })
@@ -522,14 +586,21 @@ pub struct PtLiveFrame<'a> {
 pub struct PathTracer {
     pub rd: Arc<RenderDevice>,
     bgl: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
     pt_pipe: wgpu::ComputePipeline,
-    trace_pipe: wgpu::ComputePipeline,
+    /// Diagnostic `trace_main` pipeline, compiled lazily on first `trace_rays` / `occluded_rays` call.
+    trace_pipe: OnceLock<Result<wgpu::ComputePipeline, String>>,
     pub compile_ms: f64,
-    /// tier T2 pipelines (`None`: not available, see `rq_error`)
-    pub(super) rq: Option<RqPipes>,
-    /// why T2 is not available on this tracer
-    pub rq_error: Option<String>,
-    /// set after a device or validation error in a T2 render: later renders use T1
+    /// Whether the device and overrides allow compiling T2 ray-query pipelines on demand.
+    rq_eligible: bool,
+    /// Placement of spheres and capsules if T2 pipelines are compiled.
+    rq_procedural: bool,
+    /// Why T2 is disabled before any compilation attempt (`None` when `rq_eligible`).
+    rq_disabled_reason: Option<String>,
+    /// Tier T2 pipelines, compiled lazily when a scene qualifies for T2 (`n_tri >= T2_MIN_TRIANGLES`) or T2 is explicitly requested.
+    rq: OnceLock<Result<RqPipes, String>>,
+    /// Set after a device or validation error in a T2 render: later renders use T1.
     rq_failed: AtomicBool,
 }
 
@@ -566,11 +637,20 @@ pub fn job_lock() -> std::sync::MutexGuard<'static, ()> {
     })
 }
 
-pub(super) fn entry(binding: u32, ty: wgpu::BufferBindingType, dynamic: bool, min: Option<u64>) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    dynamic: bool,
+    min: Option<u64>,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: dynamic, min_binding_size: min.and_then(std::num::NonZeroU64::new) },
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: dynamic,
+            min_binding_size: min.and_then(std::num::NonZeroU64::new),
+        },
         count: None,
     }
 }
@@ -585,10 +665,26 @@ fn mulc(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 /// exposure applied in, display-encoded sRGB out. The inset / outset matrices, the EV bounds and the sixth-order contrast
 /// polynomial below are that fit.
 pub fn agx(lin: [f32; 3], exposure: f32) -> [f32; 3] {
-    const SRGB_TO_2020: [[f32; 3]; 3] = [[0.627_403_9, 0.069_097_29, 0.016_391_44], [0.329_283_04, 0.919_540_4, 0.088_013_31], [0.043_313_07, 0.011_362_316, 0.895_595_25]];
-    const R2020_TO_SRGB: [[f32; 3]; 3] = [[1.660_491, -0.124_550_47, -0.018_150_763], [-0.587_641_1, 1.132_899_9, -0.100_578_9], [-0.072_849_86, -0.008_349_423, 1.118_729_7]];
-    const INSET: [[f32; 3]; 3] = [[0.856_627_15, 0.137_318_97, 0.111_898_21], [0.095_121_24, 0.761_241_97, 0.076_799_42], [0.048_251_606, 0.101_439_04, 0.811_302_4]];
-    const OUTSET: [[f32; 3]; 3] = [[1.127_100_6, -0.141_329_77, -0.141_329_77], [-0.110_606_64, 1.157_823_7, -0.110_606_64], [-0.016_493_94, -0.016_493_94, 1.251_936_4]];
+    const SRGB_TO_2020: [[f32; 3]; 3] = [
+        [0.627_403_9, 0.069_097_29, 0.016_391_44],
+        [0.329_283_04, 0.919_540_4, 0.088_013_31],
+        [0.043_313_07, 0.011_362_316, 0.895_595_25],
+    ];
+    const R2020_TO_SRGB: [[f32; 3]; 3] = [
+        [1.660_491, -0.124_550_47, -0.018_150_763],
+        [-0.587_641_1, 1.132_899_9, -0.100_578_9],
+        [-0.072_849_86, -0.008_349_423, 1.118_729_7],
+    ];
+    const INSET: [[f32; 3]; 3] = [
+        [0.856_627_15, 0.137_318_97, 0.111_898_21],
+        [0.095_121_24, 0.761_241_97, 0.076_799_42],
+        [0.048_251_606, 0.101_439_04, 0.811_302_4],
+    ];
+    const OUTSET: [[f32; 3]; 3] = [
+        [1.127_100_6, -0.141_329_77, -0.141_329_77],
+        [-0.110_606_64, 1.157_823_7, -0.110_606_64],
+        [-0.016_493_94, -0.016_493_94, 1.251_936_4],
+    ];
     let (min_ev, max_ev) = (-12.47393f32, 4.026_069f32);
     let c = mulc(INSET, mulc(SRGB_TO_2020, lin.map(|x| x * exposure)));
     let c = c.map(|x| ((x.max(1e-10).log2() - min_ev) / (max_ev - min_ev)).clamp(0.0, 1.0));
@@ -609,44 +705,103 @@ impl PathTracer {
     /// 1176 spheres 2.4 times slower than T1, the BVH placement 1.4 times). T2 failing to build is not an error: the tracer then
     /// renders with T1 and `rq_error` says why.
     pub fn new(rd: Arc<RenderDevice>) -> Result<Self, String> {
-        let procedural = std::env::var("OMP_RENDER_RQ_PROCEDURAL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let procedural = std::env::var("OMP_RENDER_RQ_PROCEDURAL")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
         Self::with_procedural(rd, procedural)
     }
 
     /// As [`new`](Self::new) with the placement of the spheres and capsules in T2 chosen by the caller.
+    ///
+    /// Only compiles the T1 `pt_main` integrator up front; `trace_main` and the T2 ray-query pipelines
+    /// (`RqPipes`) are compiled lazily on demand so interactive startup stays fast and small scenes
+    /// avoid compiling an unused 3,358-line ray-query shader module.
     pub fn with_procedural(rd: Arc<RenderDevice>, procedural: bool) -> Result<Self, String> {
         let t0 = Instant::now();
         let rd_only = wgpu::BufferBindingType::Storage { read_only: true };
         let rw = wgpu::BufferBindingType::Storage { read_only: false };
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("pt bgl"), entries: &Self::layout_entries(rd_only, rw) });
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("pt layout"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pt bgl"),
+            entries: &Self::layout_entries(rd_only, rw),
+        });
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pt layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
         let source = shader_source(None);
-        let (pt_pipe, trace_pipe) = with_error_scopes(&rd, || {
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pt"), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) });
-            let mk = |name: &str| {
-                rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&layout), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None })
-            };
-            (mk("pt_main"), mk("trace_main"))
+        let (module, pt_pipe) = with_error_scopes(&rd, || {
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pt"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+            });
+            let pt_pipe = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pt_main"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("pt_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (module, pt_pipe)
         })
         .map_err(|e| format!("pt_*.wgsl: {e}"))?;
-        let (rq, rq_error) = if rd.request.ray_queries && !rd.caps.overrides.no_rq {
-            match RqPipes::new(&rd, procedural) {
-                Ok(p) => (Some(p), None),
-                Err(e) => (None, Some(e)),
-            }
+        let rq_eligible = rd.request.ray_queries && !rd.caps.overrides.no_rq;
+        let rq_disabled_reason = if rq_eligible {
+            None
         } else if rd.caps.overrides.no_rq {
-            (None, Some("OMP_RENDER_NO_RQ=1: ray queries are not used".to_string()))
+            Some("OMP_RENDER_NO_RQ=1: ray queries are not used".to_string())
         } else if !rd.caps.features.ray_query {
-            (None, Some(format!("the adapter does not report EXPERIMENTAL_RAY_QUERY ({})", rd.caps.adapter.backend)))
+            Some(format!("the adapter does not report EXPERIMENTAL_RAY_QUERY ({})", rd.caps.adapter.backend))
         } else {
-            (None, Some("the device was created without ray queries".to_string()))
+            Some("the device was created without ray queries".to_string())
         };
-        Ok(PathTracer { rd, bgl, pt_pipe, trace_pipe, compile_ms: t0.elapsed().as_secs_f64() * 1e3, rq, rq_error, rq_failed: AtomicBool::new(false) })
+        Ok(PathTracer {
+            rd,
+            bgl,
+            layout,
+            module,
+            pt_pipe,
+            trace_pipe: OnceLock::new(),
+            compile_ms: t0.elapsed().as_secs_f64() * 1e3,
+            rq_eligible,
+            rq_procedural: procedural,
+            rq_disabled_reason,
+            rq: OnceLock::new(),
+            rq_failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Lazily compiles and returns the T2 ray-query pipelines when eligible.
+    pub(super) fn ensure_rq_pipes(&self) -> Result<&RqPipes, String> {
+        if !self.rq_eligible {
+            return Err(self.rq_disabled_reason.clone().unwrap_or_else(|| "T2 is not available".to_string()));
+        }
+        let res = self.rq.get_or_init(|| RqPipes::new(&self.rd, self.rq_procedural));
+        res.as_ref().map_err(|e| e.clone())
+    }
+
+    /// Why T2 is not available on this tracer (`None` if eligible and not failed).
+    pub fn rq_error(&self) -> Option<String> {
+        if let Some(reason) = &self.rq_disabled_reason {
+            return Some(reason.clone());
+        }
+        match self.rq.get() {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a scene of `n_tri` triangles and `n_other` spheres/capsules qualifies for T2 under [`TierChoice::Auto`].
+    fn scene_qualifies_for_t2(n_tri: usize, n_other: usize) -> bool {
+        n_tri >= T2_MIN_TRIANGLES && n_tri >= 4 * n_other
     }
 
     /// The bindings 0 to 9, the volume bindings 11 to 13 and the texture layers and sampler 14, 15 shared by both tiers (10 is the
     /// TLAS of T2).
-    pub(super) fn layout_entries(rd_only: wgpu::BufferBindingType, rw: wgpu::BufferBindingType) -> Vec<wgpu::BindGroupLayoutEntry> {
+    pub(super) fn layout_entries(
+        rd_only: wgpu::BufferBindingType,
+        rw: wgpu::BufferBindingType,
+    ) -> Vec<wgpu::BindGroupLayoutEntry> {
         let mut v = vec![
             entry(0, wgpu::BufferBindingType::Uniform, false, Some(FRAME_SIZE)),
             entry(1, wgpu::BufferBindingType::Uniform, true, Some(TILE_SIZE)),
@@ -663,21 +818,30 @@ impl PathTracer {
         v.push(wgpu::BindGroupLayoutEntry {
             binding: 14,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
             count: None,
         });
-        v.push(wgpu::BindGroupLayoutEntry { binding: 15, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None });
+        v.push(wgpu::BindGroupLayoutEntry {
+            binding: 15,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
         v
     }
 
-    /// Whether T2 pipelines exist and no T2 render has failed since.
+    /// Whether T2 pipelines are eligible (and have not failed compilation or runtime).
     pub fn rq_usable(&self) -> bool {
-        self.rq.is_some() && !self.rq_failed.load(Ordering::Relaxed)
+        self.rq_eligible && !self.rq_failed.load(Ordering::Relaxed) && !matches!(self.rq.get(), Some(Err(_)))
     }
 
     /// Whether the T2 tier of this tracer keeps the spheres and capsules as procedural box geometry (`None` without T2).
     pub fn rq_procedural(&self) -> Option<bool> {
-        self.rq.as_ref().map(|p| p.procedural)
+        self.rq_usable().then_some(self.rq_procedural)
     }
 
     /// The tier a render of `sc` with `choice` would start with.
@@ -690,7 +854,7 @@ impl PathTracer {
                 // triangles and 1.2 times on 16k, but 1.2 to 1.6 times slower on scenes of 1k triangles or mostly spheres / capsules
                 let n_tri = sc.cpu.tris.len();
                 let n_other = sc.cpu.spheres.len() + sc.cpu.capsules.len();
-                if self.rq_usable() && sc.has_rq() && n_tri >= T2_MIN_TRIANGLES && n_tri >= 4 * n_other {
+                if self.rq_usable() && sc.has_rq() && Self::scene_qualifies_for_t2(n_tri, n_other) {
                     Tier::T2
                 } else {
                     Tier::T1
@@ -709,11 +873,41 @@ impl PathTracer {
         self.upload(cpu, geom, lighting)
     }
 
+    /// As [`prepare`](Self::prepare), forcing T2 acceleration structure construction even for small scenes
+    /// (used by tier-agreement verification in `pt_rq::check_g3`).
+    pub(super) fn prepare_with_rq(
+        &self,
+        geom: &PtGeometry,
+        lighting: &PtLighting,
+        quality: BuildQuality,
+    ) -> Result<PtScene, String> {
+        let cpu = PtCpu::build(geom, quality);
+        self.upload_inner(cpu, geom, lighting, true)
+    }
+
     pub fn upload(&self, cpu: PtCpu, geom: &PtGeometry, lighting: &PtLighting) -> Result<PtScene, String> {
+        self.upload_inner(cpu, geom, lighting, false)
+    }
+
+    fn upload_inner(
+        &self,
+        cpu: PtCpu,
+        geom: &PtGeometry,
+        lighting: &PtLighting,
+        force_rq: bool,
+    ) -> Result<PtScene, String> {
         let t0 = Instant::now();
         let limits = &self.rd.caps.limits;
         let max = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        let check = |what: &str, bytes: usize| if bytes as u64 > max { Err(format!("{what} need {bytes} bytes, more than the storage binding limit of {max}; use --preset raster")) } else { Ok(()) };
+        let check = |what: &str, bytes: usize| {
+            if bytes as u64 > max {
+                Err(format!(
+                    "{what} need {bytes} bytes, more than the storage binding limit of {max}; use --preset raster"
+                ))
+            } else {
+                Ok(())
+            }
+        };
         check("BVH nodes", cpu.nodes.len() * 32)?;
         check("triangles", cpu.tris.len() * 48)?;
         check("triangle attributes", cpu.vattr.len() * 16)?;
@@ -728,7 +922,8 @@ impl PathTracer {
             _ => None,
         };
         let (_, tex_rec) = geom.tex_records();
-        let (data, layout) = assemble_data(&geom.materials, &lut, comp_tables(), env.as_ref().map(|(m, c)| (m.as_ref(), c)), &tex_rec);
+        let (data, layout) =
+            assemble_data(&geom.materials, &lut, comp_tables(), env.as_ref().map(|(m, c)| (m.as_ref(), c)), &tex_rec);
         check("environment and tables", data.len() * 4)?;
         let ro = wgpu::BufferUsages::STORAGE;
         let rd = &self.rd;
@@ -740,16 +935,23 @@ impl PathTracer {
             }
             v
         };
+        // Defer T2 pipeline compilation and BLAS/TLAS build until a scene actually qualifies for T2 (or force_rq is set).
+        let want_t2 = self.rq_usable()
+            && (force_rq || Self::scene_qualifies_for_t2(cpu.tris.len(), cpu.spheres.len() + cpu.capsules.len()));
+        let rq_pipes = if want_t2 { self.ensure_rq_pipes().ok() } else { None };
         // the triangle buffer is also the vertex buffer of the BLAS (T2): 16-byte records, three per triangle
-        let tri_usage = if self.rq.is_some() { ro | wgpu::BufferUsages::BLAS_INPUT } else { ro };
+        let tri_usage = if rq_pipes.is_some() { ro | wgpu::BufferUsages::BLAS_INPUT } else { ro };
         let tris = buffer_with(rd, "pt tris", tri_usage, &padded(bytemuck::cast_slice(&cpu.tris), 48));
-        let (rq, rq_error) = match &self.rq {
-            Some(pipes) if self.rq_usable() => match RqScene::build(rd, pipes, &cpu, &tris) {
+        let (rq, rq_error) = match rq_pipes {
+            Some(pipes) => match RqScene::build(rd, pipes, &cpu, &tris) {
                 Ok(r) => (Some(r), None),
                 Err(e) => (None, Some(e)),
             },
-            Some(_) => (None, Some("a T2 render failed earlier on this device".to_string())),
-            None => (None, self.rq_error.clone()),
+            None if !want_t2 && self.rq_usable() => (None, None),
+            None if self.rq_failed.load(Ordering::Relaxed) => {
+                (None, Some("a T2 render failed earlier on this device".to_string()))
+            }
+            None => (None, self.rq_error()),
         };
         let scene = PtScene {
             light: lighting.derived(),
@@ -770,8 +972,45 @@ impl PathTracer {
             rq_dirty: false,
             sig: SceneSig::of(geom, lighting),
         };
-        rd.wait();
+        rd.wait_timeout(Duration::from_secs(15))?;
         Ok(PtScene { upload_ms: t0.elapsed().as_secs_f64() * 1e3, ..scene })
+    }
+
+    /// Attempts an in-place BVH refit of `sc` without blocking or rebuilding the scene.
+    pub fn try_refit(&self, sc: &mut PtScene, geom: &PtGeometry, lighting: &PtLighting) -> RefitAttempt {
+        let sig = SceneSig::of(geom, lighting);
+        if !sc.sig.same_as(&sig) {
+            return RefitAttempt::Incompatible;
+        }
+        let same_counts = geom.tris.len() == sc.cpu.tris.len()
+            && geom.spheres.len() == sc.cpu.spheres.len()
+            && geom.capsules.len() == sc.cpu.capsules.len();
+        if !same_counts {
+            return RefitAttempt::Incompatible;
+        }
+        let Some(st) = sc.cpu.refit(geom) else {
+            return RefitAttempt::Incompatible;
+        };
+        if st.degraded() {
+            return RefitAttempt::Degraded;
+        }
+        let rd = &self.rd;
+        let cpu = &sc.cpu;
+        rd.queue.write_buffer(&sc.nodes, 0, bytemuck::cast_slice(&cpu.nodes));
+        rd.queue.write_buffer(&sc.tris, 0, bytemuck::cast_slice(&cpu.tris));
+        rd.queue.write_buffer(&sc.vattr, 0, bytemuck::cast_slice(&cpu.vattr));
+        rd.queue.write_buffer(&sc.prims, 0, bytemuck::cast_slice(&cpu.prims));
+        if sc.layout.tex_rec != NONE {
+            // the object-frame corners of the textured triangles (same count, checked by the signature)
+            let (_, rec) = geom.tex_records();
+            rd.queue.write_buffer(&sc.data, sc.layout.tex_rec as u64 * 4, bytemuck::cast_slice(&rec));
+        }
+        sc.light = lighting.derived();
+        sc.lighting = lighting.clone();
+        if sc.rq.is_some() {
+            sc.rq_dirty = true;
+        }
+        RefitAttempt::Refit(st)
     }
 
     /// Brings `sc` to the state of `geom` and `lighting`. When the new frame has the primitives, materials, colormap and environment
@@ -779,34 +1018,18 @@ impl PathTracer {
     /// rewritten and, with T2, the acceleration structures marked for a rebuild ([`PtScene::record_updates`] puts it in a command
     /// encoder, or [`update_scene_blocking`](Self::update_scene_blocking)); the render space stays. Otherwise, and when the refitted
     /// trees cost more than 1.5 times the built ones to traverse, a new scene is built and uploaded in its place.
-    pub fn update_scene(&self, sc: &mut PtScene, geom: &PtGeometry, lighting: &PtLighting, quality: BuildQuality) -> Result<SceneUpdate, String> {
-        let sig = SceneSig::of(geom, lighting);
-        let mut degraded_refit = false;
-        if sc.sig.same_as(&sig) {
-            let same_counts = geom.tris.len() == sc.cpu.tris.len() && geom.spheres.len() == sc.cpu.spheres.len() && geom.capsules.len() == sc.cpu.capsules.len();
-            if same_counts && let Some(st) = sc.cpu.refit(geom) {
-                if !st.degraded() {
-                    let rd = &self.rd;
-                    let cpu = &sc.cpu;
-                    rd.queue.write_buffer(&sc.nodes, 0, bytemuck::cast_slice(&cpu.nodes));
-                    rd.queue.write_buffer(&sc.tris, 0, bytemuck::cast_slice(&cpu.tris));
-                    rd.queue.write_buffer(&sc.vattr, 0, bytemuck::cast_slice(&cpu.vattr));
-                    rd.queue.write_buffer(&sc.prims, 0, bytemuck::cast_slice(&cpu.prims));
-                    if sc.layout.tex_rec != NONE {
-                        // the object-frame corners of the textured triangles (same count, checked by the signature)
-                        let (_, rec) = geom.tex_records();
-                        rd.queue.write_buffer(&sc.data, sc.layout.tex_rec as u64 * 4, bytemuck::cast_slice(&rec));
-                    }
-                    sc.light = lighting.derived();
-                    sc.lighting = lighting.clone();
-                    if sc.rq.is_some() {
-                        sc.rq_dirty = true;
-                    }
-                    return Ok(SceneUpdate::Refit(st));
-                }
-                degraded_refit = true;
-            }
-        }
+    pub fn update_scene(
+        &self,
+        sc: &mut PtScene,
+        geom: &PtGeometry,
+        lighting: &PtLighting,
+        quality: BuildQuality,
+    ) -> Result<SceneUpdate, String> {
+        let degraded_refit = match self.try_refit(sc, geom, lighting) {
+            RefitAttempt::Refit(st) => return Ok(SceneUpdate::Refit(st)),
+            RefitAttempt::Degraded => true,
+            RefitAttempt::Incompatible => false,
+        };
         let cpu = PtCpu::build(geom, quality);
         *sc = self.upload(cpu, geom, lighting)?;
         Ok(SceneUpdate::Rebuilt { degraded_refit })
@@ -829,12 +1052,19 @@ impl PathTracer {
     }
 
     /// As [`update_scene`](Self::update_scene), then records the T2 rebuild, submits it and waits (headless use and the timing checks).
-    pub fn update_scene_blocking(&self, sc: &mut PtScene, geom: &PtGeometry, lighting: &PtLighting, quality: BuildQuality) -> Result<SceneUpdate, String> {
+    pub fn update_scene_blocking(
+        &self,
+        sc: &mut PtScene,
+        geom: &PtGeometry,
+        lighting: &PtLighting,
+        quality: BuildQuality,
+    ) -> Result<SceneUpdate, String> {
         let u = self.update_scene(sc, geom, lighting, quality)?;
-        let mut enc = self.rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt scene update") });
+        let mut enc =
+            self.rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt scene update") });
         sc.record_updates(&self.rd, &mut enc);
         self.rd.queue.submit([enc.finish()]);
-        self.rd.wait();
+        self.rd.wait_timeout(Duration::from_secs(15))?;
         Ok(u)
     }
 
@@ -845,12 +1075,21 @@ impl PathTracer {
     /// of the frame also writes the G-buffer of its primary hit to `t.gbuf[f.gbuf_index]`: four `vec4<f32>` per pixel, (position in
     /// render space, field value), (shading normal, id; -1 without a hit), (albedo, scalar flag) and (foreground radiance, background weight).
     /// `f.opts.live` is set by this call. One compute pass per sample, tiles of `opts.tile` pixels.
-    pub fn encode_live(&self, enc: &mut wgpu::CommandEncoder, t: &mut PtLiveTargets, f: &PtLiveFrame, ts: Option<wgpu::ComputePassTimestampWrites<'_>>) -> Result<(), String> {
+    pub fn encode_live(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        t: &mut PtLiveTargets,
+        f: &PtLiveFrame,
+        ts: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> Result<(), String> {
         let rd = &self.rd;
         if f.camera.width != t.w || f.camera.height != t.h {
-            return Err(format!("live render: the camera is {} x {} but the targets are {} x {}", f.camera.width, f.camera.height, t.w, t.h));
+            return Err(format!(
+                "live render: the camera is {} x {} but the targets are {} x {}",
+                f.camera.width, f.camera.height, t.w, t.h
+            ));
         }
-        let (pt_pipe, _) = self.pipes(f.tier)?;
+        let pt_pipe = self.pt_pipe(f.tier)?;
         let opts = PtOptions { live: true, ..f.opts.clone() };
         let frame = self.frame(f.scene, f.camera, &opts);
         rd.queue.write_buffer(&t.frame, 0, bytemuck::bytes_of(&frame));
@@ -861,14 +1100,22 @@ impl PathTracer {
         let slots = n * spp;
         if slots > t.tile_slots {
             t.tile_slots = slots.next_power_of_two();
-            t.tiles = buffer_empty(rd, "pt live tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, t.tile_slots as u64 * SLOT);
+            t.tiles = buffer_empty(
+                rd,
+                "pt live tiles",
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                t.tile_slots as u64 * SLOT,
+            );
         }
         let mut bytes = vec![0u8; slots as usize * SLOT as usize];
         for smp in 0..spp {
             for j in 0..ty {
                 for i in 0..tx {
                     let (x0, y0) = (i * tile, j * tile);
-                    let rec = TileGpu { rect: [x0, y0, tile.min(t.w - x0), tile.min(t.h - y0)], smp: [f.sample0.wrapping_add(smp), (smp == 0) as u32, 0, 0] };
+                    let rec = TileGpu {
+                        rect: [x0, y0, tile.min(t.w - x0), tile.min(t.h - y0)],
+                        smp: [f.sample0.wrapping_add(smp), (smp == 0) as u32, 0, 0],
+                    };
                     let off = ((smp * n + j * tx + i) as usize) * SLOT as usize;
                     bytes[off..off + TILE_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&rec));
                 }
@@ -880,7 +1127,10 @@ impl PathTracer {
         enc.clear_buffer(&t.accum, 0, None);
         let mut ts = ts;
         for smp in 0..spp {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt live"), timestamp_writes: if smp == 0 { ts.take() } else { None } });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pt live"),
+                timestamp_writes: if smp == 0 { ts.take() } else { None },
+            });
             pass.set_pipeline(pt_pipe);
             for slot in 0..n {
                 pass.set_bind_group(0, &bind, &[(smp * n + slot) * SLOT as u32]);
@@ -923,7 +1173,10 @@ impl PathTracer {
         let (sun_dir, sun_rad) = match &sc.lighting.sun {
             Some(s) if l.p_sun > 0.0 => {
                 let n = (s.dir[0] * s.dir[0] + s.dir[1] * s.dir[1] + s.dir[2] * s.dir[2]).sqrt().max(1e-300);
-                ([(s.dir[0] / n) as f32, (s.dir[1] / n) as f32, (s.dir[2] / n) as f32, l.sun_h as f32], [l.sun_radiance[0], l.sun_radiance[1], l.sun_radiance[2], 1.0])
+                (
+                    [(s.dir[0] / n) as f32, (s.dir[1] / n) as f32, (s.dir[2] / n) as f32, l.sun_h as f32],
+                    [l.sun_radiance[0], l.sun_radiance[1], l.sun_radiance[2], 1.0],
+                )
             }
             _ => ([0.0, 0.0, 1.0, 0.0], [0.0; 4]),
         };
@@ -940,7 +1193,13 @@ impl PathTracer {
             super::env::GroundMode::Plane => 1.0,
             super::env::GroundMode::ShadowCatcher => 2.0,
         };
-        let lo_z = sc.cpu.roots.iter().filter(|r| **r != NONE).map(|r| sc.cpu.nodes[*r as usize].bmin[2]).fold(f32::INFINITY, f32::min);
+        let lo_z = sc
+            .cpu
+            .roots
+            .iter()
+            .filter(|r| **r != NONE)
+            .map(|r| sc.cpu.nodes[*r as usize].bmin[2])
+            .fold(f32::INFINITY, f32::min);
         let ground_z = if lo_z.is_finite() { lo_z - 1.0e-3 } else { -1.0 };
         let (cp, lay) = (&sc.cpu, &sc.layout);
         FrameGpu {
@@ -961,15 +1220,36 @@ impl PathTracer {
             offs1: [lay.ebar, lay.env_marg, lay.env_cond, lay.env_tex],
             env_dims: [sc.env_dims[0], sc.env_dims[1], 0, 0],
             stage: [ground_mode, ground_z, pt_scene::GROUND_ALBEDO, l.e_ground as f32],
-            stage2: [sc.cpu.space.radius as f32, if stage.env_visible { 1.0 } else { 0.0 }, stage.env_scale.max(0.0), stage.env_rot],
+            stage2: [
+                sc.cpu.space.radius as f32,
+                if stage.env_visible { 1.0 } else { 0.0 },
+                stage.env_scale.max(0.0),
+                stage.env_rot,
+            ],
             texp: [lay.tex_rec, sc.tex.layers, 0, 0],
         }
     }
 
-    fn bind(&self, tier: Tier, frame: &wgpu::Buffer, tile: &wgpu::Buffer, accum: &wgpu::Buffer, counters: &wgpu::Buffer, sc: &PtScene, rayio: &wgpu::Buffer) -> Result<wgpu::BindGroup, String> {
+    fn bind(
+        &self,
+        tier: Tier,
+        frame: &wgpu::Buffer,
+        tile: &wgpu::Buffer,
+        accum: &wgpu::Buffer,
+        counters: &wgpu::Buffer,
+        sc: &PtScene,
+        rayio: &wgpu::Buffer,
+    ) -> Result<wgpu::BindGroup, String> {
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: tile, offset: 0, size: std::num::NonZeroU64::new(TILE_SIZE) }) },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: tile,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(TILE_SIZE),
+                }),
+            },
             wgpu::BindGroupEntry { binding: 2, resource: accum.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: counters.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: sc.nodes.as_entire_binding() },
@@ -985,21 +1265,49 @@ impl PathTracer {
         let layout = match tier {
             Tier::T1 => &self.bgl,
             Tier::T2 => {
-                let (Some(pipes), Some(rqs)) = (&self.rq, &sc.rq) else {
-                    return Err("T2 needs the ray query pipelines and the acceleration structures of the scene".to_string());
+                let pipes = self.ensure_rq_pipes()?;
+                let Some(rqs) = &sc.rq else {
+                    return Err("T2 needs the acceleration structures of the scene".to_string());
                 };
                 entries.push(wgpu::BindGroupEntry { binding: 10, resource: rqs.tlas.as_binding() });
                 &pipes.bgl
             }
         };
-        Ok(self.rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("pt bind"), layout, entries: &entries }))
+        Ok(self.rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pt bind"),
+            layout,
+            entries: &entries,
+        }))
     }
 
-    /// The pipelines (integrator, trace kernel) of a tier.
-    fn pipes(&self, tier: Tier) -> Result<(&wgpu::ComputePipeline, &wgpu::ComputePipeline), String> {
+    /// The integrator (`pt_main`) compute pipeline of `tier`.
+    fn pt_pipe(&self, tier: Tier) -> Result<&wgpu::ComputePipeline, String> {
         match tier {
-            Tier::T1 => Ok((&self.pt_pipe, &self.trace_pipe)),
-            Tier::T2 => self.rq.as_ref().map(|p| (&p.pt_pipe, &p.trace_pipe)).ok_or_else(|| format!("T2 is not available: {}", self.rq_error.as_deref().unwrap_or("no ray query pipelines"))),
+            Tier::T1 => Ok(&self.pt_pipe),
+            Tier::T2 => self.ensure_rq_pipes().map(|p| &p.pt_pipe).map_err(|e| format!("T2 is not available: {e}")),
+        }
+    }
+
+    /// The diagnostic ray-query (`trace_main`) compute pipeline of `tier`, compiled lazily on first call.
+    fn trace_pipe(&self, tier: Tier) -> Result<&wgpu::ComputePipeline, String> {
+        match tier {
+            Tier::T1 => {
+                let res = self.trace_pipe.get_or_init(|| {
+                    with_error_scopes(&self.rd, || {
+                        self.rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("trace_main"),
+                            layout: Some(&self.layout),
+                            module: &self.module,
+                            entry_point: Some("trace_main"),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        })
+                    })
+                    .map_err(|e| format!("pt_*.wgsl trace_main: {e}"))
+                });
+                res.as_ref().map_err(|e| e.clone())
+            }
+            Tier::T2 => self.ensure_rq_pipes()?.trace_pipe(&self.rd),
         }
     }
 
@@ -1023,7 +1331,9 @@ impl PathTracer {
             self.rq_failed.store(true, Ordering::Relaxed);
             note = Some(format!("T2 abandoned after a device error: {failure}"));
         } else if opts.tier == TierChoice::Auto && !self.rq_usable() {
-            note = self.rq_error.clone().or_else(|| self.rq_failed.load(Ordering::Relaxed).then(|| "a T2 render failed earlier on this device".to_string()));
+            note = self.rq_error().or_else(|| {
+                self.rq_failed.load(Ordering::Relaxed).then(|| "a T2 render failed earlier on this device".to_string())
+            });
         } else if opts.tier == TierChoice::Auto {
             note = sc.rq_error.clone();
         }
@@ -1035,7 +1345,7 @@ impl PathTracer {
     /// One render with the pipelines of `tier` (no fallback).
     pub fn render_tier(&self, tier: Tier, sc: &PtScene, cam: &PtCamera, opts: &PtOptions) -> Result<PtRender, String> {
         let rd = &self.rd;
-        let (pt_pipe, _) = self.pipes(tier)?;
+        let pt_pipe = self.pt_pipe(tier)?;
         if let Some(why) = rd.lost() {
             return Err(format!("the graphics device was lost ({why}); use --preset raster"));
         }
@@ -1045,7 +1355,9 @@ impl PathTracer {
         let accum_bytes = w as u64 * h as u64 * 16;
         let max_binding = rd.caps.limits.max_storage_buffer_binding_size.min(rd.caps.limits.max_buffer_size);
         if accum_bytes > max_binding {
-            return Err(format!("the image accumulation buffer ({w} x {h} x 16 B = {accum_bytes} B) is larger than the storage binding limit of {max_binding} B; use a smaller --size or --preset raster"));
+            return Err(format!(
+                "the image accumulation buffer ({w} x {h} x 16 B = {accum_bytes} B) is larger than the storage binding limit of {max_binding} B; use a smaller --size or --preset raster"
+            ));
         }
         let frame_buf = buffer_with(rd, "pt frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
         let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
@@ -1053,7 +1365,8 @@ impl PathTracer {
         let counters = buffer_empty(rd, "pt counters", storage_rw, 16);
         let rayio = buffer_empty(rd, "pt rayio", storage_rw, 16);
         let max_tiles = (w.div_ceil(64) * h.div_ceil(64)) as u64;
-        let tile_buf = buffer_empty(rd, "pt tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, max_tiles * SLOT);
+        let tile_buf =
+            buffer_empty(rd, "pt tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, max_tiles * SLOT);
         let bind = self.bind(tier, &frame_buf, &tile_buf, &accum, &counters, sc, &rayio)?;
 
         let tiles_of = |tile: u32| (w.div_ceil(tile), h.div_ceil(tile));
@@ -1072,7 +1385,8 @@ impl PathTracer {
             tx * ty
         };
         let encode_tile = |enc: &mut wgpu::CommandEncoder, slot: u32, tile: u32| {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt tile"), timestamp_writes: None });
+            let mut pass =
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt tile"), timestamp_writes: None });
             pass.set_pipeline(pt_pipe);
             pass.set_bind_group(0, &bind, &[slot * SLOT as u32]);
             pass.dispatch_workgroups(tile.div_ceil(8), tile.div_ceil(8), 1);
@@ -1117,7 +1431,8 @@ impl PathTracer {
                 if is_cancelled() {
                     return Err(CANCELLED.to_string());
                 }
-                let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt probe") });
+                let mut enc =
+                    rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt probe") });
                 encode_tile(&mut enc, slot, tile);
                 let t = Instant::now();
                 rd.queue.submit([enc.finish()]);
@@ -1163,7 +1478,8 @@ impl PathTracer {
                     rd.wait();
                     return Err(CANCELLED.to_string());
                 }
-                let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt pass") });
+                let mut enc =
+                    rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt pass") });
                 for s in slot..(slot + group).min(ntiles) {
                     encode_tile(&mut enc, s, tile);
                 }
@@ -1225,19 +1541,33 @@ impl PathTracer {
     }
 
     /// As [`trace_rays`](Self::trace_rays) with the traversal of `tier`.
-    pub fn trace_rays_tier(&self, tier: Tier, sc: &PtScene, rays: &[([f32; 3], [f32; 3])]) -> Result<Vec<RayHit>, String> {
+    pub fn trace_rays_tier(
+        &self,
+        tier: Tier,
+        sc: &PtScene,
+        rays: &[([f32; 3], [f32; 3])],
+    ) -> Result<Vec<RayHit>, String> {
         let res = self.trace_io(tier, sc, rays, None)?;
         let n = rays.len();
         Ok((0..n)
             .map(|i| {
                 let (a, b) = (res[2 * i], res[2 * i + 1]);
-                if a[1] < 0.0 { RayHit { t: f32::MAX, kind: NONE, slot: 0, b: [0.0; 3] } } else { RayHit { t: a[0], kind: a[1] as u32, slot: a[2] as u32, b: [b[0], b[1], b[2]] } }
+                if a[1] < 0.0 {
+                    RayHit { t: f32::MAX, kind: NONE, slot: 0, b: [0.0; 3] }
+                } else {
+                    RayHit { t: a[0], kind: a[1] as u32, slot: a[2] as u32, b: [b[0], b[1], b[2]] }
+                }
             })
             .collect())
     }
 
     /// Whether anything blocks ray i on (0, `t_max[i]`), by the shadow-ray traversal of the shader (`occluded`, tier T1).
-    pub fn occluded_rays(&self, sc: &PtScene, rays: &[([f32; 3], [f32; 3])], t_max: &[f32]) -> Result<Vec<bool>, String> {
+    pub fn occluded_rays(
+        &self,
+        sc: &PtScene,
+        rays: &[([f32; 3], [f32; 3])],
+        t_max: &[f32],
+    ) -> Result<Vec<bool>, String> {
         if t_max.len() != rays.len() {
             return Err(format!("occluded_rays: {} rays but {} distances", rays.len(), t_max.len()));
         }
@@ -1246,14 +1576,30 @@ impl PathTracer {
     }
 
     /// Runs `trace_main` on `rays` (with the shadow-ray test up to `t_occ[i]` when given); the 2 n result `vec4`s.
-    fn trace_io(&self, tier: Tier, sc: &PtScene, rays: &[([f32; 3], [f32; 3])], t_occ: Option<&[f32]>) -> Result<Vec<[f32; 4]>, String> {
+    fn trace_io(
+        &self,
+        tier: Tier,
+        sc: &PtScene,
+        rays: &[([f32; 3], [f32; 3])],
+        t_occ: Option<&[f32]>,
+    ) -> Result<Vec<[f32; 4]>, String> {
         let rd = &self.rd;
-        let (_, trace_pipe) = self.pipes(tier)?;
+        let trace_pipe = self.trace_pipe(tier)?;
         let n = rays.len() as u32;
         if n == 0 {
             return Ok(vec![]);
         }
-        let cam = PtCamera { o: [0.0; 3], f: [0.0, 0.0, 1.0], r: [1.0, 0.0, 0.0], u: [0.0, 1.0, 0.0], c: [0.0; 2], scale: 1.0, ortho: false, width: 1, height: 1 };
+        let cam = PtCamera {
+            o: [0.0; 3],
+            f: [0.0, 0.0, 1.0],
+            r: [1.0, 0.0, 0.0],
+            u: [0.0, 1.0, 0.0],
+            c: [0.0; 2],
+            scale: 1.0,
+            ortho: false,
+            width: 1,
+            height: 1,
+        };
         let frame = self.frame(sc, &cam, &PtOptions::default());
         let frame_buf = buffer_with(rd, "pt frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
         let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
@@ -1268,7 +1614,12 @@ impl PathTracer {
         let rayio = buffer_with(rd, "pt rayio", storage_rw, bytemuck::cast_slice(&io));
         let chunk = 1u32 << 16;
         let chunks = n.div_ceil(chunk);
-        let tile_buf = buffer_empty(rd, "pt tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, chunks as u64 * SLOT);
+        let tile_buf = buffer_empty(
+            rd,
+            "pt tiles",
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            chunks as u64 * SLOT,
+        );
         let mut slots = vec![0u8; chunks as usize * SLOT as usize];
         for c in 0..chunks {
             let t = TileGpu { rect: [0; 4], smp: [0, c * chunk, chunk.min(n - c * chunk), n] };
@@ -1279,13 +1630,14 @@ impl PathTracer {
         let bind = self.bind(tier, &frame_buf, &tile_buf, &accum, &counters, sc, &rayio)?;
         let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt trace") });
         for c in 0..chunks {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt trace"), timestamp_writes: None });
+            let mut pass = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt trace"), timestamp_writes: None });
             pass.set_pipeline(trace_pipe);
             pass.set_bind_group(0, &bind, &[c * SLOT as u32]);
             pass.dispatch_workgroups(chunk.min(n - c * chunk).div_ceil(64), 1, 1);
         }
         rd.queue.submit([enc.finish()]);
-        rd.wait();
+        rd.wait_timeout(Duration::from_secs(15))?;
         let errors = rd.take_errors();
         if !errors.is_empty() {
             return Err(format!("trace dispatch failed: {}", errors.join("; ")));
@@ -1395,7 +1747,12 @@ impl PathTracer {
         let mut t = PtLiveTargets::new(rd, w, h)?;
         let o = PtOptions { spp: 1, jitter: false, mode: ColorMode::DataFaithful, live: true, ..opts.clone() };
         let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt aux") });
-        self.encode_live(&mut enc, &mut t, &PtLiveFrame { scene: sc, camera: cam, opts: &o, tier, sample0: 0, spp: 1, gbuf_index: 0 }, None)?;
+        self.encode_live(
+            &mut enc,
+            &mut t,
+            &PtLiveFrame { scene: sc, camera: cam, opts: &o, tier, sample0: 0, spp: 1, gbuf_index: 0 },
+            None,
+        )?;
         rd.queue.submit([enc.finish()]);
         let bytes = read_buffer(rd, &t.gbuf[0], 64 * w as u64 * h as u64)?;
         let errors = rd.take_errors();
@@ -1413,7 +1770,12 @@ impl PathTracer {
                 continue;
             }
             let d = [p[0] - cam.o[0], p[1] - cam.o[1], p[2] - cam.o[2]];
-            depth[i] = radius * if cam.ortho { d[0] * cam.f[0] + d[1] * cam.f[1] + d[2] * cam.f[2] } else { (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() };
+            depth[i] = radius
+                * if cam.ortho {
+                    d[0] * cam.f[0] + d[1] * cam.f[1] + d[2] * cam.f[2]
+                } else {
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                };
             normal[3 * i..3 * i + 3].copy_from_slice(&p[4..7]);
             albedo[3 * i..3 * i + 3].copy_from_slice(&p[8..11]);
             if p[11] > 0.5 {

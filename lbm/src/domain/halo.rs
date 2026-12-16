@@ -60,18 +60,9 @@ impl HaloPlan {
     /// Unsplit axes (`split[axis] == 1`) produce empty transfer lists.
     pub fn from_grid(grid: &DomainGrid) -> Self {
         let mut axes = [
-            AxisSweep {
-                axis: 0,
-                transfers: Vec::new(),
-            },
-            AxisSweep {
-                axis: 1,
-                transfers: Vec::new(),
-            },
-            AxisSweep {
-                axis: 2,
-                transfers: Vec::new(),
-            },
+            AxisSweep { axis: 0, transfers: Vec::new() },
+            AxisSweep { axis: 1, transfers: Vec::new() },
+            AxisSweep { axis: 2, transfers: Vec::new() },
         ];
 
         for axis in 0..3_usize {
@@ -139,19 +130,8 @@ mod tests {
 
     #[test]
     fn split_2x1x1_generates_x_sweep_only() {
-        let grid = plan_decomposition(
-            16,
-            10,
-            8,
-            LatticeKind::D3Q19,
-            true,
-            1,
-            2,
-            Some([2, 1, 1]),
-            1 << 32,
-            1 << 32,
-        )
-        .expect("2x1x1");
+        let grid = plan_decomposition(16, 10, 8, LatticeKind::D3Q19, true, 1, 2, Some([2, 1, 1]), 1 << 32, 1 << 32)
+            .expect("2x1x1");
         let plan = HaloPlan::from_grid(&grid);
         assert_eq!(plan.axes[0].transfers.len(), 4);
         assert!(plan.axes[1].transfers.is_empty());
@@ -168,19 +148,8 @@ mod tests {
 
     #[test]
     fn split_2x2x1_carries_x_halos_into_y_spans() {
-        let grid = plan_decomposition(
-            20,
-            16,
-            1,
-            LatticeKind::D2Q9,
-            false,
-            1,
-            2,
-            Some([2, 2, 1]),
-            1 << 32,
-            1 << 32,
-        )
-        .expect("2x2x1");
+        let grid = plan_decomposition(20, 16, 1, LatticeKind::D2Q9, false, 1, 2, Some([2, 2, 1]), 1 << 32, 1 << 32)
+            .expect("2x2x1");
         let plan = HaloPlan::from_grid(&grid);
         assert_eq!(plan.axes[0].transfers.len(), 8);
         assert_eq!(plan.axes[1].transfers.len(), 8);
@@ -201,19 +170,8 @@ mod tests {
 
     #[test]
     fn split_2x2x2_covers_all_three_axes_and_spans() {
-        let grid = plan_decomposition(
-            16,
-            12,
-            8,
-            LatticeKind::D3Q19,
-            true,
-            2,
-            4,
-            Some([2, 2, 2]),
-            1 << 32,
-            1 << 32,
-        )
-        .expect("2x2x2");
+        let grid = plan_decomposition(16, 12, 8, LatticeKind::D3Q19, true, 2, 4, Some([2, 2, 2]), 1 << 32, 1 << 32)
+            .expect("2x2x2");
         let plan = HaloPlan::from_grid(&grid);
         assert_eq!(plan.axes[0].transfers.len(), 16);
         assert_eq!(plan.axes[1].transfers.len(), 16);

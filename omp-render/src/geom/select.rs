@@ -45,7 +45,11 @@ impl PathChoice {
 
     /// The same path with another reason (when a path that was chosen failed to build).
     pub fn fallback(&self, path: GeometryPath, why: &str) -> PathChoice {
-        PathChoice { path, reason: format!("{} failed ({why}); {}", self.label(), self.reason), requested: self.requested.clone() }
+        PathChoice {
+            path,
+            reason: format!("{} failed ({why}); {}", self.label(), self.reason),
+            requested: self.requested.clone(),
+        }
     }
 }
 
@@ -72,7 +76,11 @@ pub fn select_path_with(rd: &RenderDevice, force: Option<&str>, no_cx: bool) -> 
     } else {
         "mesh shaders are not available".to_string()
     };
-    let why_no_cx = if no_cx { format!("{ENV_NO_CX}=1") } else { "the adapter has no compute shaders with indirect execution".to_string() };
+    let why_no_cx = if no_cx {
+        format!("{ENV_NO_CX}=1")
+    } else {
+        "the adapter has no compute shaders with indirect execution".to_string()
+    };
     let want = match requested.as_deref() {
         Some("ms") => GeometryPath::Ms,
         Some("cx") => GeometryPath::Cx,
@@ -82,7 +90,9 @@ pub fn select_path_with(rd: &RenderDevice, force: Option<&str>, no_cx: bool) -> 
     let bad = requested.as_deref().filter(|r| !matches!(*r, "ms" | "cx" | "cpu"));
     let (path, reason) = match want {
         GeometryPath::Ms if ms_ok => (GeometryPath::Ms, "mesh shaders available".to_string()),
-        GeometryPath::Ms | GeometryPath::Cx if cx_ok => (GeometryPath::Cx, format!("no mesh shaders ({why_no_ms}); compute + indirect draw")),
+        GeometryPath::Ms | GeometryPath::Cx if cx_ok => {
+            (GeometryPath::Cx, format!("no mesh shaders ({why_no_ms}); compute + indirect draw"))
+        }
         GeometryPath::Cpu => (GeometryPath::Cpu, format!("{ENV_FORCE}=cpu")),
         _ => (GeometryPath::Cpu, format!("no mesh shaders ({why_no_ms}) and no compute geometry ({why_no_cx})")),
     };

@@ -2,10 +2,16 @@
 
 use super::device::RenderDevice;
 use std::sync::mpsc;
+use std::time::Duration;
 
 /// A buffer of `size` bytes (rounded up to 4, at least 16).
 pub fn buffer_empty(rd: &RenderDevice, label: &str, usage: wgpu::BufferUsages, size: u64) -> wgpu::Buffer {
-    rd.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16).next_multiple_of(4), usage, mapped_at_creation: false })
+    rd.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(16).next_multiple_of(4),
+        usage,
+        mapped_at_creation: false,
+    })
 }
 
 /// A buffer holding `bytes` (`COPY_DST` is added to `usage`).
@@ -19,8 +25,10 @@ pub fn buffer_with(rd: &RenderDevice, label: &str, usage: wgpu::BufferUsages, by
 
 /// Copies `bytes` bytes of `src` to the host (blocks until the GPU is done).
 pub fn read_buffer(rd: &RenderDevice, src: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, String> {
-    let staging = buffer_empty(rd, "omp-render readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, bytes);
-    let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("omp-render readback") });
+    let staging =
+        buffer_empty(rd, "omp-render readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, bytes);
+    let mut enc =
+        rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("omp-render readback") });
     enc.copy_buffer_to_buffer(src, 0, &staging, 0, bytes.next_multiple_of(4));
     rd.queue.submit([enc.finish()]);
     let slice = staging.slice(..bytes);
@@ -28,8 +36,16 @@ pub fn read_buffer(rd: &RenderDevice, src: &wgpu::Buffer, bytes: u64) -> Result<
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    rd.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
-    rx.recv().map_err(|e| format!("map callback lost: {e}"))?.map_err(|e| format!("map_async: {e}"))?;
+    rd.wait_timeout(Duration::from_secs(30))?;
+    let mapped = match rx.try_recv() {
+        Ok(r) => r,
+        Err(mpsc::TryRecvError::Empty) => {
+            let _ = rd.device.poll(wgpu::PollType::Poll);
+            rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("map callback timed out: {e}"))?
+        }
+        Err(mpsc::TryRecvError::Disconnected) => return Err("map callback lost: channel disconnected".to_string()),
+    };
+    mapped.map_err(|e| format!("map_async: {e}"))?;
     let out = {
         let view = slice.get_mapped_range().map_err(|e| format!("get_mapped_range: {e}"))?;
         view.to_vec()

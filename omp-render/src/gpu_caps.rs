@@ -162,7 +162,10 @@ pub struct Overrides {
 
 impl Overrides {
     pub fn from_env() -> Self {
-        let on = |k: &str| std::env::var(k).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let on = |k: &str| {
+            std::env::var(k)
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        };
         Self { no_ms: on("OMP_RENDER_NO_MS"), no_rq: on("OMP_RENDER_NO_RQ") }
     }
 }
@@ -193,6 +196,41 @@ pub const MIN_STORAGE_BUFFERS_T1: u32 = 8;
 /// A meshlet of 64 vertices and 124 triangles (the builder's default caps) must fit the mesh stage output.
 pub const MESHLET_MAX_VERTICES: u32 = 64;
 pub const MESHLET_MAX_TRIANGLES: u32 = 124;
+
+/// Returns `true` when `adapter` is running on DirectX 12 with the legacy FXC (Shader Model 5.1)
+/// compiler instead of DXC (Shader Model 6.0+).
+///
+/// FXC cannot reliably compile large compute megakernels in release builds and may hang or run out
+/// of memory during pipeline creation.
+pub fn is_dx12_fxc(adapter: &wgpu::Adapter) -> bool {
+    if adapter.get_info().backend != wgpu::Backend::Dx12 {
+        return false;
+    }
+    if std::env::var("WGPU_DX12_COMPILER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fxc")) {
+        return true;
+    }
+    let feats = adapter.features();
+    // In wgpu's DX12 backend, SUBGROUP requires Shader Model >= 6.0 (WaveOps, mandatory for SM 6.0),
+    // SHADER_F16 requires >= 6.2, and EXPERIMENTAL_RAY_QUERY / EXPERIMENTAL_MESH_SHADER require >= 6.5.
+    // All require DXC; if none is reported on DX12, wgpu fell back to FXC (SM 5.1).
+    if feats.intersects(
+        wgpu::Features::SUBGROUP
+            | wgpu::Features::SHADER_F16
+            | wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            | wgpu::Features::EXPERIMENTAL_MESH_SHADER,
+    ) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        static HAS_DXC_DLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let _ = *HAS_DXC_DLL.get_or_init(|| {
+            // SAFETY: probing whether dxcompiler.dll is loadable on the system or app search path.
+            unsafe { libloading::Library::new("dxcompiler.dll").is_ok() }
+        });
+    }
+    true
+}
 
 impl GpuCaps {
     /// Detects the capabilities of `adapter` with the overrides of the environment.
@@ -231,6 +269,11 @@ impl GpuCaps {
 
         let mut notes = Vec::new();
         let mesh_source = mesh_source_for_backend(info.backend);
+        if is_dx12_fxc(adapter) {
+            notes.push(
+                "DirectX 12 is using legacy FXC (Shader Model 5.1; DXC / dxcompiler.dll unavailable)".to_string(),
+            );
+        }
 
         // tracing tier of the hardware
         let t1_ok = features.compute_shaders
@@ -272,7 +315,10 @@ impl GpuCaps {
             ));
         }
         if features.mesh_shader && !ms_source_ok {
-            notes.push(format!("mesh shaders on {} need passthrough shaders, which the adapter does not report", info.backend));
+            notes.push(format!(
+                "mesh shaders on {} need passthrough shaders, which the adapter does not report",
+                info.backend
+            ));
         }
         if !features.mesh_shader {
             notes.push("no mesh shaders (EXPERIMENTAL_MESH_SHADER is not reported)".to_string());
@@ -362,18 +408,28 @@ pub struct DeviceRequest {
 /// binding size and storage buffers per stage (at most 16), plus the optional features of `want` that the adapter
 /// reports and `caps` does not disable. An adapter without any of them gets the default request (this is also
 /// what `wbm/src/gpu.rs` should return per adapter).
-pub fn device_descriptor(adapter: &wgpu::Adapter, caps: &GpuCaps, want: DeviceWant, label: &'static str) -> (wgpu::DeviceDescriptor<'static>, DeviceRequest) {
+pub fn device_descriptor(
+    adapter: &wgpu::Adapter,
+    caps: &GpuCaps,
+    want: DeviceWant,
+    label: &'static str,
+) -> (wgpu::DeviceDescriptor<'static>, DeviceRequest) {
     let limits = adapter.limits();
-    let mut required = if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
-    // never ask for less than the base, never for more than the adapter has
-    required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(required.max_storage_buffer_binding_size);
-    required.max_buffer_size = limits.max_buffer_size.max(required.max_buffer_size);
-    required.max_storage_buffers_per_shader_stage = limits.max_storage_buffers_per_shader_stage.min(16).max(required.max_storage_buffers_per_shader_stage);
-    required.max_compute_workgroup_storage_size = limits.max_compute_workgroup_storage_size.max(required.max_compute_workgroup_storage_size);
-    required.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup.max(required.max_compute_invocations_per_workgroup);
-    required.max_compute_workgroup_size_x = limits.max_compute_workgroup_size_x.max(required.max_compute_workgroup_size_x);
-    required.max_compute_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension.max(required.max_compute_workgroups_per_dimension);
-    required.max_texture_dimension_2d = limits.max_texture_dimension_2d.min(16384).max(required.max_texture_dimension_2d);
+    let mut required = if adapter.get_info().backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::default()
+    };
+    // raise renderer-relevant limits up to what the adapter supports, then clamp every field strictly within adapter.limits()
+    required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
+    required.max_buffer_size = limits.max_buffer_size;
+    required.max_storage_buffers_per_shader_stage = limits.max_storage_buffers_per_shader_stage.min(16);
+    required.max_compute_workgroup_storage_size = limits.max_compute_workgroup_storage_size;
+    required.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup;
+    required.max_compute_workgroup_size_x = limits.max_compute_workgroup_size_x;
+    required.max_compute_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension;
+    required.max_texture_dimension_2d = limits.max_texture_dimension_2d.min(16384);
+    required = required.or_worse_values_from(&limits);
 
     let mut features = wgpu::Features::empty();
     let mut req = DeviceRequest::default();
@@ -398,6 +454,7 @@ pub fn device_descriptor(adapter: &wgpu::Adapter, caps: &GpuCaps, want: DeviceWa
         req.ray_queries = true;
         required = required.using_acceleration_structure_values(limits.clone());
     }
+    required = required.or_worse_values_from(&limits);
     if want.timestamps && caps.features.timestamp_query {
         features |= wgpu::Features::TIMESTAMP_QUERY;
         req.timestamps = true;
@@ -414,7 +471,11 @@ pub fn device_descriptor(adapter: &wgpu::Adapter, caps: &GpuCaps, want: DeviceWa
         // SAFETY (the contract of the token): experimental features may contain bugs that show as undefined
         // behavior. They are requested only on adapters that report them, only for the paths of this renderer that
         // each have a compute fallback, and `OMP_RENDER_NO_MS` / `OMP_RENDER_NO_RQ` switch them off.
-        experimental_features: if experimental { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
+        experimental_features: if experimental {
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        },
         ..Default::default()
     };
     (desc, req)

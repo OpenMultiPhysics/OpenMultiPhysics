@@ -22,14 +22,27 @@ fn backdrop(g: &mut PtGeometry, z0: f64, y_wall: f64, top: f64) {
     let y_front = y_wall - n as f64 * tile;
     let quad = |g: &mut PtGeometry, c: [[f64; 3]; 4], nrm: [f32; 3], col: [u8; 4]| {
         for idx in [[0usize, 1, 2], [0, 2, 3]] {
-            g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [nrm; 3], rgba: [col; 3], val: [f32::NAN; 3], mat, unlit: false, no_shadow: false });
+            g.tris.push(PtTri {
+                v: idx.map(|i| c[i]),
+                n: [nrm; 3],
+                rgba: [col; 3],
+                val: [f32::NAN; 3],
+                mat,
+                unlit: false,
+                no_shadow: false,
+            });
         }
     };
     for i in 0..n {
         for j in 0..n {
             let (xa, ya) = (x0 + i as f64 * tile, y_front + j as f64 * tile);
             let col = if (i + j) % 2 == 0 { light } else { dark };
-            quad(g, [[xa, ya, z0], [xa + tile, ya, z0], [xa + tile, ya + tile, z0], [xa, ya + tile, z0]], [0.0, 0.0, 1.0], col);
+            quad(
+                g,
+                [[xa, ya, z0], [xa + tile, ya, z0], [xa + tile, ya + tile, z0], [xa, ya + tile, z0]],
+                [0.0, 0.0, 1.0],
+                col,
+            );
         }
     }
     // the wall: the same checker, facing -y (toward the camera)
@@ -38,7 +51,12 @@ fn backdrop(g: &mut PtGeometry, z0: f64, y_wall: f64, top: f64) {
         for k in 0..rows {
             let (xa, za) = (x0 + i as f64 * tile, z0 + k as f64 * tile);
             let col = if (i + k) % 2 == 0 { dark } else { light };
-            quad(g, [[xa, y_wall, za], [xa, y_wall, za + tile], [xa + tile, y_wall, za + tile], [xa + tile, y_wall, za]], [0.0, -1.0, 0.0], col);
+            quad(
+                g,
+                [[xa, y_wall, za], [xa, y_wall, za + tile], [xa + tile, y_wall, za + tile], [xa + tile, y_wall, za]],
+                [0.0, -1.0, 0.0],
+                col,
+            );
         }
     }
 }
@@ -46,7 +64,12 @@ fn backdrop(g: &mut PtGeometry, z0: f64, y_wall: f64, top: f64) {
 /// A `size` x `size` RGBA8 image (rows from the top) of a unit sphere of the appearance `app` on a checkered floor, lit by the
 /// `Studio` environment, with `spp` samples per pixel (cinematic tone curve). Texture paths are resolved against `base_dir`.
 /// Err without a graphics adapter with compute shaders, or when the size is outside 16 to 1024 pixels.
-pub fn material_preview(app: &MaterialAppearance, base_dir: Option<&Path>, size: u32, spp: u32) -> Result<Vec<u8>, String> {
+pub fn material_preview(
+    app: &MaterialAppearance,
+    base_dir: Option<&Path>,
+    size: u32,
+    spp: u32,
+) -> Result<Vec<u8>, String> {
     if !(16..=1024).contains(&size) {
         return Err(format!("material preview: size {size} is outside 16 to 1024 pixels"));
     }
@@ -99,8 +122,25 @@ pub fn material_preview(app: &MaterialAppearance, base_dir: Option<&Path>, size:
     let v = |a: [f64; 3]| a.map(|x| x as f32);
     // vertical field of view 30 deg
     let focal = (size as f64 * 0.5) / 15f64.to_radians().tan();
-    let cam = PtCamera { o: to_r(eye), f: v(f), r: v(r), u: v(up), c: [size as f32 * 0.5, size as f32 * 0.5], scale: focal as f32, ortho: false, width: size, height: size };
-    let opts = PtOptions { spp: spp.max(1), max_depth: 8, seed: 1, mode: ColorMode::Cinematic, exposure_ev: 0.0, ..Default::default() };
+    let cam = PtCamera {
+        o: to_r(eye),
+        f: v(f),
+        r: v(r),
+        u: v(up),
+        c: [size as f32 * 0.5, size as f32 * 0.5],
+        scale: focal as f32,
+        ortho: false,
+        width: size,
+        height: size,
+    };
+    let opts = PtOptions {
+        spp: spp.max(1),
+        max_depth: 8,
+        seed: 1,
+        mode: ColorMode::Cinematic,
+        exposure_ev: 0.0,
+        ..Default::default()
+    };
     let img = tracer.render(&sc, &cam, &opts)?;
     Ok(img.to_rgba8(BG, ColorMode::Cinematic, 0.0))
 }

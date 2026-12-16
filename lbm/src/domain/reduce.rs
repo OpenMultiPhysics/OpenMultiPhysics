@@ -59,16 +59,8 @@ pub fn reduce_trange(per_domain: &[(f64, f64)]) -> (f64, f64) {
         return (0.0, 0.0);
     };
     for &(lo, hi) in &per_domain[1..] {
-        t_min = if t_min.is_nan() || lo.is_nan() {
-            f64::NAN
-        } else {
-            t_min.min(lo)
-        };
-        t_max = if t_max.is_nan() || hi.is_nan() {
-            f64::NAN
-        } else {
-            t_max.max(hi)
-        };
+        t_min = if t_min.is_nan() || lo.is_nan() { f64::NAN } else { t_min.min(lo) };
+        t_max = if t_max.is_nan() || hi.is_nan() { f64::NAN } else { t_max.max(hi) };
     }
     (t_min, t_max)
 }
@@ -174,10 +166,7 @@ mod tests {
     #[test]
     fn trange_handles_empty_and_minmax() {
         assert_eq!(reduce_trange(&[]), (0.0, 0.0));
-        assert_eq!(
-            reduce_trange(&[(0.98, 1.05), (0.95, 1.02), (0.99, 1.12)]),
-            (0.95, 1.12)
-        );
+        assert_eq!(reduce_trange(&[(0.98, 1.05), (0.95, 1.02), (0.99, 1.12)]), (0.95, 1.12));
         let (lo, hi) = reduce_trange(&[(1.0, 1.1), (f64::NAN, 1.2)]);
         assert!(lo.is_nan());
         assert_eq!(hi, 1.2);
@@ -186,36 +175,24 @@ mod tests {
     #[test]
     fn deterministic_summations_preserve_order_and_handle_empty() {
         assert_eq!(reduce_budget_vals(&[]), Vec::<f64>::new());
-        assert_eq!(
-            reduce_budget_vals(&[vec![1.0, 2.0], vec![3.5, 4.5]]),
-            vec![4.5, 6.5]
-        );
+        assert_eq!(reduce_budget_vals(&[vec![1.0, 2.0], vec![3.5, 4.5]]), vec![4.5, 6.5]);
         assert_eq!(reduce_heat(&[]), 0.0);
         assert_eq!(reduce_heat(&[1.25, -0.5, 0.75]), 1.5);
 
         assert_eq!(reduce_obj_forces(&[]), ([0.0; 3], [0.0; 3], 0));
         assert_eq!(
-            reduce_obj_forces(&[
-                ([1.0, 2.0, 3.0], [0.1, 0.2, 0.3], 4),
-                ([-0.5, 1.0, 2.0], [0.4, -0.1, 0.2], 6),
-            ]),
+            reduce_obj_forces(&[([1.0, 2.0, 3.0], [0.1, 0.2, 0.3], 4), ([-0.5, 1.0, 2.0], [0.4, -0.1, 0.2], 6),]),
             ([0.5, 3.0, 5.0], [0.5, 0.1, 0.5], 10)
         );
 
         assert_eq!(reduce_scal(&[]), (0, Vec::new(), Vec::new()));
         assert_eq!(
-            reduce_scal(&[
-                (4, vec![1.0, 2.0], vec![0.5]),
-                (8, vec![2.5, -0.5], vec![1.5]),
-            ]),
+            reduce_scal(&[(4, vec![1.0, 2.0], vec![0.5]), (8, vec![2.5, -0.5], vec![1.5]),]),
             (8, vec![3.5, 1.5], vec![2.0])
         );
 
         assert_eq!(reduce_chem(&[]), (0.0, Vec::new()));
-        assert_eq!(
-            reduce_chem(&[(3.0, vec![1.0, 2.0]), (7.0, vec![0.5, 1.5])]),
-            (7.0, vec![1.5, 3.5])
-        );
+        assert_eq!(reduce_chem(&[(3.0, vec![1.0, 2.0]), (7.0, vec![0.5, 1.5])]), (7.0, vec![1.5, 3.5]));
         assert!(reduce_chem(&[(f32::NAN, vec![1.0]), (2.0, vec![2.0])]).0.is_nan());
 
         assert_eq!(
@@ -226,9 +203,6 @@ mod tests {
             reduce_ibm_enclosed(&[(10.0, [1.0, 2.0, 3.0], [0.5, 0.5, 0.5]), (5.0, [-1.0, 1.0, 0.0], [0.5, -0.5, 0.0])]),
             (15.0, [0.0, 3.0, 3.0], [1.0, 0.0, 0.5])
         );
-        assert_eq!(
-            reduce_fs_metrics(&[(12.5, 12.4, 3.2), (7.5, 7.6, 2.8)]),
-            (20.0, 20.0, 6.0)
-        );
+        assert_eq!(reduce_fs_metrics(&[(12.5, 12.4, 3.2), (7.5, 7.6, 2.8)]), (20.0, 20.0, 6.0));
     }
 }

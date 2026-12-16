@@ -193,17 +193,8 @@ pub const D2Q9_C: [[i32; 3]; D2Q9_Q] = [
     [-1, 1, 0],  // 8
 ];
 
-pub const D2Q9_W: [f32; D2Q9_Q] = [
-    4.0 / 9.0,
-    1.0 / 9.0,
-    1.0 / 9.0,
-    1.0 / 9.0,
-    1.0 / 9.0,
-    1.0 / 36.0,
-    1.0 / 36.0,
-    1.0 / 36.0,
-    1.0 / 36.0,
-];
+pub const D2Q9_W: [f32; D2Q9_Q] =
+    [4.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0];
 
 // ============================================================================
 // D3Q19
@@ -385,11 +376,7 @@ mod tests {
                     m2 += (w[i] as f64) * (c[i][a] as f64) * (c[i][b] as f64);
                 }
                 let expected = if a == b { CS2 as f64 } else { 0.0 };
-                assert!(
-                    (m2 - expected).abs() < 1e-6,
-                    "{} m2[{a},{b}]={m2} != {expected}",
-                    kind.name()
-                );
+                assert!((m2 - expected).abs() < 1e-6, "{} m2[{a},{b}]={m2} != {expected}", kind.name());
             }
         }
 
@@ -409,14 +396,8 @@ mod tests {
                         let delta = |x: usize, y: usize| if x == y { 1.0 } else { 0.0 };
                         let expected = (CS2 as f64)
                             * (CS2 as f64)
-                            * (delta(a, b) * delta(g, h)
-                                + delta(a, g) * delta(b, h)
-                                + delta(a, h) * delta(b, g));
-                        assert!(
-                            (m4 - expected).abs() < 1e-6,
-                            "{} m4[{a},{b},{g},{h}]={m4} != {expected}",
-                            kind.name()
-                        );
+                            * (delta(a, b) * delta(g, h) + delta(a, g) * delta(b, h) + delta(a, h) * delta(b, g));
+                        assert!((m4 - expected).abs() < 1e-6, "{} m4[{a},{b},{g},{h}]={m4} != {expected}", kind.name());
                     }
                 }
             }
@@ -429,11 +410,8 @@ mod tests {
         verify_hydro_isotropy(LatticeKind::D3Q19);
         verify_hydro_isotropy(LatticeKind::D3Q27);
 
-        let d3q27_m6: f64 = D3Q27_C
-            .iter()
-            .zip(D3Q27_W.iter())
-            .map(|(c, &w)| (w as f64) * ((c[0] * c[1] * c[2]).pow(2) as f64))
-            .sum();
+        let d3q27_m6: f64 =
+            D3Q27_C.iter().zip(D3Q27_W.iter()).map(|(c, &w)| (w as f64) * ((c[0] * c[1] * c[2]).pow(2) as f64)).sum();
         assert!((d3q27_m6 - 1.0 / 27.0).abs() < 1e-6);
     }
 
@@ -448,11 +426,8 @@ mod tests {
 
             for a in 0..d {
                 for b in 0..d {
-                    let m2: f64 = c
-                        .iter()
-                        .zip(w.iter())
-                        .map(|(ci, &wi)| (wi as f64) * (ci[a] as f64) * (ci[b] as f64))
-                        .sum();
+                    let m2: f64 =
+                        c.iter().zip(w.iter()).map(|(ci, &wi)| (wi as f64) * (ci[a] as f64) * (ci[b] as f64)).sum();
                     let expected = if a == b { CS2_THERMAL as f64 } else { 0.0 };
                     assert!((m2 - expected).abs() < 1e-7);
                 }

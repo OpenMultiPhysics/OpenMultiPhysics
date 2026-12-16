@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::flags::{MASK_BOUNDARY, CELL_EQUIL, CELL_SOLID, is_fluid_or_moving};
+use crate::flags::{CELL_EQUIL, CELL_SOLID, MASK_BOUNDARY, is_fluid_or_moving};
 use crate::host::engine::{FACE_NAMES, FaceConfig, FaceType};
 use crate::host::objects::{LbmObject, coords};
 use crate::host::probes::nearest_cell;
@@ -114,11 +114,7 @@ impl ScalarsState {
 
     #[inline]
     pub fn device_bytes_per_cell(&self) -> u32 {
-        if self.is_on() {
-            8 * self.total_scalars() + 8
-        } else {
-            0
-        }
+        if self.is_on() { 8 * self.total_scalars() + 8 } else { 0 }
     }
 
     /// Applies `SCALARS ns nt Dy Dt` (`lbm/PROTOCOL.md`). Returns reported `device bytes per cell`.
@@ -146,8 +142,7 @@ impl ScalarsState {
         }
         if nt == 1 && thermal {
             return Err(
-                "SCALARS: the thermal variants carry the temperature on their own lattice (nt must be 0)"
-                    .to_string(),
+                "SCALARS: the thermal variants carry the temperature on their own lattice (nt must be 0)".to_string()
             );
         }
         if !dy.is_finite() || !dt.is_finite() || dy < 0.0 || dt < 0.0 {
@@ -174,11 +169,7 @@ impl ScalarsState {
             return Err("SPINIT is only allowed before START".to_string());
         }
         if args.len() != self.ns as usize {
-            return Err(format!(
-                "SPINIT expects {} mass fractions, got {}",
-                self.ns,
-                args.len()
-            ));
+            return Err(format!("SPINIT expects {} mass fractions, got {}", self.ns, args.len()));
         }
         self.init_y = parse_composition("SPINIT", args, self.ns)?;
         Ok(())
@@ -192,11 +183,7 @@ impl ScalarsState {
             .position(|&name| name == face_name)
             .ok_or_else(|| format!("SPFACE: unknown face {face_name} (x0 x1 y0 y1 z0 z1)"))?;
         if y_tokens.len() != self.ns as usize {
-            return Err(format!(
-                "SPFACE expects {} mass fractions, got {}",
-                self.ns,
-                y_tokens.len()
-            ));
+            return Err(format!("SPFACE expects {} mass fractions, got {}", self.ns, y_tokens.len()));
         }
         self.face_y[face_idx] = Some(parse_composition("SPFACE", y_tokens, self.ns)?);
         Ok(face_idx)
@@ -212,7 +199,6 @@ impl ScalarsState {
 
     /// Registers, updates, or removes (`n == 0`) a `SOURCE` entry (`lbm/PROTOCOL.md`).
     /// Returns `Some(cell_count)` when added/updated, or `None` when removed (`n == 0`).
-    #[allow(clippy::too_many_arguments)]
     pub fn set_source(
         &mut self,
         id: i64,
@@ -245,11 +231,7 @@ impl ScalarsState {
             return Err("SOURCE: the mass must be >= 0 (a source, not a sink)".to_string());
         }
         if y_tokens.len() != self.ns as usize {
-            return Err(format!(
-                "SOURCE expects {} species mass fractions, got {}",
-                self.ns,
-                y_tokens.len()
-            ));
+            return Err(format!("SOURCE expects {} species mass fractions, got {}", self.ns, y_tokens.len()));
         }
         let y = parse_composition("SOURCE", y_tokens, self.ns)?;
 
@@ -289,7 +271,6 @@ impl ScalarsState {
 
     /// Registers, updates, or removes (`h == 0`) a `QWALL` entry (`lbm/PROTOCOL.md`).
     /// Returns `Some(cell_count)` when active or `None` when removed (`h == 0`).
-    #[allow(clippy::too_many_arguments)]
     pub fn set_qwall(
         &mut self,
         obj_id: u16,
@@ -311,10 +292,7 @@ impl ScalarsState {
             return Err("QWALL: heat rate must be finite".to_string());
         }
         if !thermal && self.nt == 0 && h != 0.0 {
-            return Err(
-                "QWALL needs a thermal variant or a passive temperature (SCALARS … 1 …)"
-                    .to_string(),
-            );
+            return Err("QWALL needs a thermal variant or a passive temperature (SCALARS … 1 …)".to_string());
         }
         let key = -1 - (obj_id as i64);
         if h == 0.0 {
@@ -376,9 +354,7 @@ impl ScalarsState {
                 }
                 continue;
             };
-            let same = !vox.moving()
-                && s.qwall_at == Some(vox.c)
-                && !s.cells.is_empty();
+            let same = !vox.moving() && s.qwall_at == Some(vox.c) && !s.cells.is_empty();
             if same {
                 continue;
             }
@@ -444,14 +420,7 @@ impl ScalarsState {
     pub fn rebuild_boundary_cells(&mut self, nx: u32, ny: u32, nz: u32, flags: &[u32]) {
         self.bcells.clear();
         let dim = if nz == 1 { 2 } else { 3 };
-        const OFFSETS: [[i64; 3]; 6] = [
-            [-1, 0, 0],
-            [1, 0, 0],
-            [0, -1, 0],
-            [0, 1, 0],
-            [0, 0, -1],
-            [0, 0, 1],
-        ];
+        const OFFSETS: [[i64; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
         for (nu, &fl) in flags.iter().enumerate() {
             if !is_fluid_or_moving(fl) {
                 continue;
@@ -569,9 +538,7 @@ pub fn parse_composition(cmd: &str, tokens: &[&str], ns: u32) -> Result<Vec<f32>
     let mut y = Vec::with_capacity(ns as usize);
     let mut sum = 0.0_f64;
     for &tok in tokens {
-        let v = tok
-            .parse::<f32>()
-            .map_err(|_| format!("{cmd}: invalid mass fraction '{tok}'"))?;
+        let v = tok.parse::<f32>().map_err(|_| format!("{cmd}: invalid mass fraction '{tok}'"))?;
         if !v.is_finite() || !(0.0..=1.0).contains(&v) {
             return Err(format!("{cmd}: mass fractions must be 0 ... 1"));
         }
@@ -584,14 +551,7 @@ pub fn parse_composition(cmd: &str, tokens: &[&str], ns: u32) -> Result<Vec<f32>
     Ok(y)
 }
 
-fn resolve_source_cells(
-    s: &mut SourceEntry,
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    started: bool,
-    flags: &[u32],
-) {
+fn resolve_source_cells(s: &mut SourceEntry, nx: u32, ny: u32, nz: u32, started: bool, flags: &[u32]) {
     let mut uniq = BTreeSet::new();
     for &p in &s.points {
         uniq.insert(nearest_cell(p[0], p[1], p[2], nx, ny, nz) as u32);
@@ -630,13 +590,7 @@ fn for_face_layer_indices<F: FnMut(usize)>(f: usize, nx: u32, ny: u32, nz: u32, 
 }
 
 /// Refreshes `SOURCE` cell lists after `START` once final solid flags exist.
-pub fn resolve_all_non_qwall_sources(
-    state: &mut ScalarsState,
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    flags: &[u32],
-) {
+pub fn resolve_all_non_qwall_sources(state: &mut ScalarsState, nx: u32, ny: u32, nz: u32, flags: &[u32]) {
     for src in state.sources.values_mut() {
         if src.obj_id.is_none() {
             resolve_source_cells(src, nx, ny, nz, true, flags);

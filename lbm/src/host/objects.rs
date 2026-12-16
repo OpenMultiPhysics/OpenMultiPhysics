@@ -23,21 +23,13 @@ pub struct Quat {
 
 impl Default for Quat {
     fn default() -> Self {
-        Self {
-            w: 1.0,
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        }
+        Self { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
     }
 }
 
 impl Quat {
     pub fn normalized(self) -> Option<Self> {
-        let n2 = (self.w as f64).powi(2)
-            + (self.x as f64).powi(2)
-            + (self.y as f64).powi(2)
-            + (self.z as f64).powi(2);
+        let n2 = (self.w as f64).powi(2) + (self.x as f64).powi(2) + (self.y as f64).powi(2) + (self.z as f64).powi(2);
         if !(n2 > 0.0) {
             return None;
         }
@@ -93,11 +85,7 @@ pub fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
 
 #[inline]
 pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -192,10 +180,7 @@ impl LbmObject {
             (self.c0[1] as f64 + (self.v[1] as f64) * dt) as f32,
             (self.c0[2] as f64 + (self.v[2] as f64) * dt) as f32,
         ];
-        let q = Quat::exp_rot(self.w, dt)
-            .mul(self.q0)
-            .normalized()
-            .unwrap_or_default();
+        let q = Quat::exp_rot(self.w, dt).mul(self.q0).normalized().unwrap_or_default();
         (c, q)
     }
 }
@@ -215,11 +200,7 @@ pub fn build_world_geom(obj: &LbmObject, c: [f32; 3], q: Quat) -> (WorldGeom, [f
             let mut out = Vec::with_capacity(obj.geom.len());
             for v in obj.geom.chunks_exact(3) {
                 let r = q.rotate_vec([v[0], v[1], v[2]]);
-                let p = [
-                    c[0] + r[0] + JITTER[0],
-                    c[1] + r[1] + JITTER[1],
-                    c[2] + r[2] + JITTER[2],
-                ];
+                let p = [c[0] + r[0] + JITTER[0], c[1] + r[1] + JITTER[1], c[2] + r[2] + JITTER[2]];
                 for a in 0..3 {
                     pmin[a] = pmin[a].min(p[a]);
                     pmax[a] = pmax[a].max(p[a]);
@@ -264,16 +245,7 @@ pub fn on_closed_face(faces: &[FaceConfig; 6], nx: u32, ny: u32, nz: u32, x: u32
 }
 
 #[inline]
-pub fn arm(
-    faces: &[FaceConfig; 6],
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    x: u32,
-    y: u32,
-    z: u32,
-    c: [f32; 3],
-) -> [f64; 3] {
+pub fn arm(faces: &[FaceConfig; 6], nx: u32, ny: u32, nz: u32, x: u32, y: u32, z: u32, c: [f32; 3]) -> [f64; 3] {
     let mut r = [
         (x as f64) + 0.5 - (c[0] as f64),
         (y as f64) + 0.5 - (c[1] as f64),
@@ -311,23 +283,11 @@ pub fn wall_velocity_at(
         v[1] as f64 + (w[2] as f64) * r[0] - (w[0] as f64) * r[2],
         v[2] as f64 + (w[0] as f64) * r[1] - (w[1] as f64) * r[0],
     ];
-    [
-        u[0] as f32,
-        u[1] as f32,
-        if nz == 1 { 0.0 } else { u[2] as f32 },
-    ]
+    [u[0] as f32, u[1] as f32, if nz == 1 { 0.0 } else { u[2] as f32 }]
 }
 
 #[inline]
-pub fn cell_at(
-    faces: &[FaceConfig; 6],
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    x: i64,
-    y: i64,
-    z: i64,
-) -> Option<u32> {
+pub fn cell_at(faces: &[FaceConfig; 6], nx: u32, ny: u32, nz: u32, x: i64, y: i64, z: i64) -> Option<u32> {
     let mut c = [x, y, z];
     let dims = [nx as i64, ny as i64, nz as i64];
     for a in 0..3 {
@@ -400,9 +360,7 @@ pub fn box_of_protocol(
     let dim = if nz == 1 { 2 } else { 3 };
     for a in 0..dim {
         let lo = (pmin[a] as f64 - margin as f64 - 0.5).ceil().max(0.0);
-        let hi_incl = (pmax[a] as f64 + margin as f64 - 0.5)
-            .floor()
-            .min((dims[a] - 1) as f64);
+        let hi_incl = (pmax[a] as f64 + margin as f64 - 0.5).floor().min((dims[a] - 1) as f64);
         if lo > hi_incl {
             return None;
         }
@@ -432,8 +390,7 @@ pub fn image_box_cells(
     let nxy = (nx as usize) * (ny as usize);
     let nxu = nx as usize;
     for sh in image_shifts(faces, nx, ny, nz, pmin, pmax) {
-        let Some((bmin, bmax)) = box_of_protocol(nx, ny, nz, add3(pmin, sh), add3(pmax, sh), margin)
-        else {
+        let Some((bmin, bmax)) = box_of_protocol(nx, ny, nz, add3(pmin, sh), add3(pmax, sh), margin) else {
             continue;
         };
         for z in (bmin[2] as usize)..(bmax[2] as usize) {
@@ -467,8 +424,7 @@ pub fn rasterize_inside_cells(
     let nxu = nx as usize;
 
     for sh in image_shifts(faces, nx, ny, nz, pmin, pmax) {
-        let Some((bmin, bmax)) = box_of_protocol(nx, ny, nz, add3(pmin, sh), add3(pmax, sh), 1)
-        else {
+        let Some((bmin, bmax)) = box_of_protocol(nx, ny, nz, add3(pmin, sh), add3(pmax, sh), 1) else {
             continue;
         };
         let bx = (bmax[0] - bmin[0]) as usize;
@@ -491,17 +447,7 @@ pub fn rasterize_inside_cells(
                 }
                 let n_tris = (shifted.len() / 9) as u32;
                 let tri_handle = HostStaging::upload_slice(client, &shifted);
-                launch_rasterize_mesh_to_cells(
-                    client,
-                    nx,
-                    ny,
-                    nz,
-                    bmin,
-                    bmax,
-                    &tri_handle,
-                    n_tris,
-                    &mask_handle,
-                );
+                launch_rasterize_mesh_to_cells(client, nx, ny, nz, bmin, bmax, &tri_handle, n_tris, &mask_handle);
             }
             WorldGeom::Poly(verts) => {
                 let mut shifted = Vec::with_capacity(verts.len());

@@ -469,11 +469,7 @@ fn init_ctx() -> Result<SphGpuCtx, String> {
     let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
+        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
         count: None,
     };
     let uni = wgpu::BufferBindingType::Uniform;
@@ -496,15 +492,7 @@ fn init_ctx() -> Result<SphGpuCtx, String> {
     });
     let bgl_adami = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("omp-sph-gpu bgl_adami"),
-        entries: &[
-            entry(0, uni),
-            entry(1, ro),
-            entry(2, ro),
-            entry(3, ro),
-            entry(4, ro),
-            entry(5, ro),
-            entry(6, rw),
-        ],
+        entries: &[entry(0, uni), entry(1, ro), entry(2, ro), entry(3, ro), entry(4, ro), entry(5, ro), entry(6, rw)],
     });
     let bgl_reduce = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("omp-sph-gpu bgl_reduce"),
@@ -597,11 +585,7 @@ impl SphGpuCtx {
             return Err(format!("SPH GPU device lost: {why}"));
         }
         let errs = self.rd.take_errors();
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(errs.join("; "))
-        }
+        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
     }
 
     fn make_buf(&self, label: &str, usage: wgpu::BufferUsages, size: u64) -> Result<wgpu::Buffer, String> {
@@ -623,16 +607,10 @@ impl SphGpuCtx {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("SPH GPU poll: {e}"))?;
-        rx.recv()
-            .map_err(|e| format!("SPH GPU map callback: {e}"))?
-            .map_err(|e| format!("SPH GPU map_async: {e}"))?;
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("SPH GPU poll: {e}"))?;
+        rx.recv().map_err(|e| format!("SPH GPU map callback: {e}"))?.map_err(|e| format!("SPH GPU map_async: {e}"))?;
         let out = {
-            let view = slice
-                .get_mapped_range()
-                .map_err(|e| format!("SPH GPU get_mapped_range: {e}"))?;
+            let view = slice.get_mapped_range().map_err(|e| format!("SPH GPU get_mapped_range: {e}"))?;
             view.to_vec()
         };
         buf.unmap();
@@ -921,10 +899,7 @@ impl NativeSphGpuWork {
             self.host_aedges.clear();
             self.host_aedges.reserve(inp.adami_i.len());
             for s in 0..inp.adami_i.len() {
-                self.host_aedges.push(GpuAdamiEdge {
-                    i: inp.adami_i[s],
-                    wnorm: inp.adami_wnorm[s],
-                });
+                self.host_aedges.push(GpuAdamiEdge { i: inp.adami_i[s], wnorm: inp.adami_wnorm[s] });
             }
             if !self.host_aedges.is_empty() {
                 self.ctx.queue.write_buffer(&self.adami_edges_buf, 0, bytemuck::cast_slice(&self.host_aedges));
@@ -933,8 +908,7 @@ impl NativeSphGpuWork {
             self.host_wet_pos.reserve(n_wet);
             for &jb in inp.wet_b_list {
                 let bp = inp.b_pos[jb as usize];
-                self.host_wet_pos
-                    .push([bp[0] as f32, bp[1] as f32, bp[2] as f32, f32::from_bits(jb)]);
+                self.host_wet_pos.push([bp[0] as f32, bp[1] as f32, bp[2] as f32, f32::from_bits(jb)]);
             }
             self.ctx.queue.write_buffer(&self.wet_b_pos_buf, 0, bytemuck::cast_slice(&self.host_wet_pos));
         }
@@ -1004,9 +978,8 @@ fn solve_dfsph_density_gpu_native(
 
     // Initial rho_star + reduction
     {
-        let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sph dfsph init"),
-        });
+        let mut enc =
+            w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph init") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sph dfsph init pass"),
@@ -1042,9 +1015,10 @@ fn solve_dfsph_density_gpu_native(
         }
         if any_warm {
             w.ctx.queue.write_buffer(&w.p_dyn_buf, 0, bytemuck::cast_slice(&w.host_p_dyn));
-            let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sph dfsph density warmstart"),
-            });
+            let mut enc = w
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph density warmstart") });
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("sph dfsph density warmstart pass"),
@@ -1116,9 +1090,10 @@ fn solve_dfsph_density_gpu_native(
             break;
         }
         let batch = (inp.max_iters - it).min(BATCH_ITERS);
-        let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sph dfsph density batch"),
-        });
+        let mut enc = w
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph density batch") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sph dfsph density pass"),
@@ -1167,9 +1142,8 @@ fn solve_dfsph_density_gpu_native(
     let vel_bytes = (nf * 16) as u64;
     let bd_bytes = (inp.nb.max(1) * 16) as u64;
     {
-        let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sph dfsph readback"),
-        });
+        let mut enc =
+            w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph readback") });
         enc.copy_buffer_to_buffer(&w.vel_buf, 0, &w.stage_vel, 0, vel_bytes);
         enc.copy_buffer_to_buffer(&w.p_dyn_buf, 0, &w.stage_p_dyn, 0, vel_bytes);
         if inp.nb > 0 && !inp.wet_b_list.is_empty() {
@@ -1244,9 +1218,8 @@ fn solve_dfsph_divergence_gpu_native(
     let wg_wet = (inp.wet_b_list.len() as u32).div_ceil(WG_SIZE);
 
     {
-        let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sph dfsph div init"),
-        });
+        let mut enc =
+            w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph div init") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sph dfsph div init pass"),
@@ -1283,9 +1256,10 @@ fn solve_dfsph_divergence_gpu_native(
         }
         if any_warm {
             w.ctx.queue.write_buffer(&w.p_dyn_buf, 0, bytemuck::cast_slice(&w.host_p_dyn));
-            let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sph dfsph div warmstart"),
-            });
+            let mut enc = w
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph div warmstart") });
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("sph dfsph div warmstart pass"),
@@ -1345,15 +1319,12 @@ fn solve_dfsph_divergence_gpu_native(
     let mut it = 0usize;
 
     while it < inp.max_iters {
-        if davg < inp.tol
-            && (dmax < inp.max_guard || (it >= 10 && davg < 0.5 * inp.tol && dmax > 0.98 * prev_dmax))
-        {
+        if davg < inp.tol && (dmax < inp.max_guard || (it >= 10 && davg < 0.5 * inp.tol && dmax > 0.98 * prev_dmax)) {
             break;
         }
         let batch = (inp.max_iters - it).min(BATCH_ITERS);
-        let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sph dfsph div batch"),
-        });
+        let mut enc =
+            w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph div batch") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sph dfsph div pass"),
@@ -1400,9 +1371,10 @@ fn solve_dfsph_divergence_gpu_native(
 
     let vel_bytes = (nf * 16) as u64;
     {
-        let mut enc = w.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sph dfsph div readback"),
-        });
+        let mut enc = w
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sph dfsph div readback") });
         enc.copy_buffer_to_buffer(&w.vel_buf, 0, &w.stage_vel, 0, vel_bytes);
         enc.copy_buffer_to_buffer(&w.p_dyn_buf, 0, &w.stage_p_dyn, 0, vel_bytes);
         w.ctx.queue.submit(std::iter::once(enc.finish()));
@@ -1437,7 +1409,6 @@ fn solve_dfsph_divergence_gpu_native(
     Ok(())
 }
 
-
 pub fn solve_dfsph_density_gpu(
     work: &mut Option<SphGpuWork>,
     inp: &DfsphGpuInput<'_>,
@@ -1445,9 +1416,7 @@ pub fn solve_dfsph_density_gpu(
     kr: &mut [f64],
     b_kappa: &mut [f64],
 ) -> Result<(), String> {
-    let mut native_opt = work
-        .take()
-        .and_then(|w| w.downcast::<NativeSphGpuWork>().ok());
+    let mut native_opt = work.take().and_then(|w| w.downcast::<NativeSphGpuWork>().ok());
     let res = solve_dfsph_density_gpu_native(&mut native_opt, inp, vel, kr, b_kappa);
     if let Some(nw) = native_opt {
         *work = Some(SphGpuWork::new(nw));
@@ -1461,9 +1430,7 @@ pub fn solve_dfsph_divergence_gpu(
     vel: &mut [[f64; 3]],
     kv: &mut [f64],
 ) -> Result<(), String> {
-    let mut native_opt = work
-        .take()
-        .and_then(|w| w.downcast::<NativeSphGpuWork>().ok());
+    let mut native_opt = work.take().and_then(|w| w.downcast::<NativeSphGpuWork>().ok());
     let res = solve_dfsph_divergence_gpu_native(&mut native_opt, inp, vel, kv);
     if let Some(nw) = native_opt {
         *work = Some(SphGpuWork::new(nw));

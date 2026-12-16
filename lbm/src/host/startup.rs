@@ -21,7 +21,7 @@
 //! `Δp = σ κ` (`ρ = 1 + 3 σ κ` in lattice units, the density the free-surface step imposes at the interface), so
 //! a drop does not first get squeezed to its pressure and ring at `σ κ`.
 
-use crate::flags::{FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_SOLID, is_fluid_or_moving};
+use crate::flags::{CELL_SOLID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, is_fluid_or_moving};
 
 /// Number of far-field and frame-acceleration updates over one ramp. The staircase of the far-field velocity
 /// leaves a ripple of about `1.9 / RAMP_UPDATES` of the impulsive pressure jump (D2Q9 test runs: no visible
@@ -76,11 +76,7 @@ pub fn smoothstep5(x: f64) -> f64 {
 /// Ramp factor `s(t / ramp)` at flow step `t` (`1` without a ramp).
 #[inline]
 pub fn ramp_factor(t: u64, ramp: u64) -> f64 {
-    if ramp == 0 {
-        1.0
-    } else {
-        smoothstep5(t as f64 / ramp as f64)
-    }
+    if ramp == 0 { 1.0 } else { smoothstep5(t as f64 / ramp as f64) }
 }
 
 /// Length of one ramp update interval in flow steps.
@@ -117,11 +113,7 @@ pub fn chunk_factors(t0: u64, t1: u64, ramp: u64) -> (f64, f64) {
 /// equilibrium cells included, so an open face holds the same profile on top of its prescribed density.
 pub fn hydrostatic_single_phase(dims: [u32; 3], flags: &[u32], f: [f32; 3], rho: &mut [f32]) {
     let (nx, ny, nz) = (dims[0] as usize, dims[1] as usize, dims[2] as usize);
-    let c = [
-        0.5 * dims[0] as f64,
-        0.5 * dims[1] as f64,
-        0.5 * dims[2] as f64,
-    ];
+    let c = [0.5 * dims[0] as f64, 0.5 * dims[1] as f64, 0.5 * dims[2] as f64];
     let f = [f[0] as f64, f[1] as f64, f[2] as f64];
     for z in 0..nz {
         for y in 0..ny {
@@ -130,9 +122,8 @@ pub fn hydrostatic_single_phase(dims: [u32; 3], flags: &[u32], f: [f32; 3], rho:
                 if (flags[n] & MASK_BOUNDARY) == CELL_SOLID {
                     continue;
                 }
-                let d = f[0] * (x as f64 + 0.5 - c[0])
-                    + f[1] * (y as f64 + 0.5 - c[1])
-                    + f[2] * (z as f64 + 0.5 - c[2]);
+                let d =
+                    f[0] * (x as f64 + 0.5 - c[0]) + f[1] * (y as f64 + 0.5 - c[1]) + f[2] * (z as f64 + 0.5 - c[2]);
                 rho[n] = (rho[n] as f64 + 3.0 * d) as f32;
             }
         }
@@ -209,11 +200,7 @@ pub fn hydrostatic_free_surface(
     if g == 0.0 || !g.is_finite() {
         return 0;
     }
-    let stride = [
-        1usize,
-        dims[0] as usize,
-        (dims[0] as usize) * (dims[1] as usize),
-    ];
+    let stride = [1usize, dims[0] as usize, (dims[0] as usize) * (dims[1] as usize)];
     let (b, c) = match a {
         0 => (1, 2),
         1 => (0, 2),
@@ -281,11 +268,7 @@ pub fn hydrostatic_free_surface(
             Some(e) => e,
             None => {
                 let r = label[idx(top)] as usize;
-                if level_n[r] > 0 {
-                    level_sum[r] / level_n[r] as f64
-                } else {
-                    top as f64 + 1.0
-                }
+                if level_n[r] > 0 { level_sum[r] / level_n[r] as f64 } else { top as f64 + 1.0 }
             }
         };
         for k in bottom..=top {
@@ -296,11 +279,7 @@ pub fn hydrostatic_free_surface(
             }
             let r = ((1.0 + 3.0 * g_abs * depth) as f32).max(0.5);
             rho[n] = r;
-            mass[n] = if (flags[n] & FS_MASK) == FS_INTERFACE {
-                phi[n] * r
-            } else {
-                r
-            };
+            mass[n] = if (flags[n] & FS_MASK) == FS_INTERFACE { phi[n] * r } else { r };
             count += 1;
         }
     }
@@ -440,12 +419,7 @@ pub fn hf_curvature(dims: [u32; 3], flags: &[u32], phi: &[f32], n: usize) -> Opt
 /// cell is liquid) or gas `Σ (1 − φ)` for a bubble, over the ball of the mean distance plus 2 cells:
 /// `V = 4/3 π R³` (3D), `V = π R²` (2D, per cell of depth), accurate to `O(Δx²)` (test run: 0.05 % at
 /// `R = 5`). Returns `+κ` for a drop and `−κ` for a bubble, `κ = 2/R` (3D) or `1/R` (2D).
-pub fn sphere_fit_curvature(
-    dims: [u32; 3],
-    flags: &[u32],
-    phi: &[f32],
-    surf: &[usize],
-) -> Option<f64> {
+pub fn sphere_fit_curvature(dims: [u32; 3], flags: &[u32], phi: &[f32], surf: &[usize]) -> Option<f64> {
     let d3 = dims[2] > 1;
     let nd = if d3 { 3 } else { 2 };
     if surf.len() < 8 {
@@ -478,20 +452,13 @@ pub fn sphere_fit_curvature(
     }
     let dist = |n: usize| -> f64 {
         let p = coords(n, dims);
-        (0..nd)
-            .map(|a| (p[a] as f64 + 0.5 - c[a]).powi(2))
-            .sum::<f64>()
-            .sqrt()
+        (0..nd).map(|a| (p[a] as f64 + 0.5 - c[a]).powi(2)).sum::<f64>().sqrt()
     };
     let r_mean = surf.iter().map(|&n| dist(n)).sum::<f64>() * inv;
     if surf.iter().any(|&n| (dist(n) - r_mean).abs() > 1.25) {
         return None;
     }
-    let pc = [
-        c[0].floor() as usize,
-        c[1].floor() as usize,
-        if d3 { c[2].floor() as usize } else { 0 },
-    ];
+    let pc = [c[0].floor() as usize, c[1].floor() as usize, if d3 { c[2].floor() as usize } else { 0 }];
     let nc = lin(pc, dims);
     if !is_fluid_or_moving(flags[nc]) {
         return None;
@@ -511,11 +478,7 @@ pub fn sphere_fit_curvature(
                 }
                 let r2 = (x as f64 + 0.5 - c[0]).powi(2)
                     + (y as f64 + 0.5 - c[1]).powi(2)
-                    + if d3 {
-                        (z as f64 + 0.5 - c[2]).powi(2)
-                    } else {
-                        0.0
-                    };
+                    + if d3 { (z as f64 + 0.5 - c[2]).powi(2) } else { 0.0 };
                 if r2 > rb * rb {
                     continue;
                 }
@@ -652,11 +615,8 @@ pub fn laplace_free_surface(
             for &n in &cells {
                 let r = rho[n] + d_rho as f32;
                 rho[n] = r;
-                mass[n] = if (flags[n] & FS_MASK) == FS_INTERFACE {
-                    (phi[n] as f64).clamp(0.0, 1.0) as f32 * r
-                } else {
-                    r
-                };
+                mass[n] =
+                    if (flags[n] & FS_MASK) == FS_INTERFACE { (phi[n] as f64).clamp(0.0, 1.0) as f32 * r } else { r };
             }
         }
         out.push(LaplaceRegion {
@@ -673,7 +633,7 @@ pub fn laplace_free_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::{CELL_FLUID, FS_FLUID, CELL_EQUIL};
+    use crate::flags::{CELL_EQUIL, CELL_FLUID, FS_FLUID};
 
     #[test]
     fn smoothstep_ends_and_monotone() {
@@ -784,14 +744,7 @@ mod tests {
         phi2[4] = 0.5;
         let mut rho2 = vec![1.0f32; 12];
         let mut mass2 = phi2.clone();
-        hydrostatic_free_surface(
-            [1, 1, 12],
-            &flags2,
-            [0.0, 0.0, g],
-            &phi2,
-            &mut rho2,
-            &mut mass2,
-        );
+        hydrostatic_free_surface([1, 1, 12], &flags2, [0.0, 0.0, g], &phi2, &mut rho2, &mut mass2);
         assert!((rho2[10] as f64 - (1.0 + 3.0 * 1e-3 * 6.0)).abs() < 1e-6);
     }
 
@@ -811,11 +764,7 @@ mod tests {
                     for ix in 0..ss {
                         let x = p[0] as f64 + (ix as f64 + 0.5) / ss as f64 - c[0];
                         let y = p[1] as f64 + (iy as f64 + 0.5) / ss as f64 - c[1];
-                        let z = if d3 {
-                            p[2] as f64 + (iz as f64 + 0.5) / ss as f64 - c[2]
-                        } else {
-                            0.0
-                        };
+                        let z = if d3 { p[2] as f64 + (iz as f64 + 0.5) / ss as f64 - c[2] } else { 0.0 };
                         if x * x + y * y + z * z < r * r {
                             inside += 1;
                         }
@@ -912,9 +861,7 @@ mod tests {
     #[test]
     fn sphere_fit_gives_exact_curvature_and_sign() {
         let surface = |flags: &[u32]| -> Vec<usize> {
-            (0..flags.len())
-                .filter(|&n| (flags[n] & FS_MASK) == FS_INTERFACE)
-                .collect()
+            (0..flags.len()).filter(|&n| (flags[n] & FS_MASK) == FS_INTERFACE).collect()
         };
         for (dims, c, r) in [
             ([40u32, 40, 1], [20.3, 19.6, 0.5], 6.0),
@@ -925,18 +872,10 @@ mod tests {
             let exact = nd / r;
             let (fl, ph) = ball_field(dims, c, r, false);
             let k = sphere_fit_curvature(dims, &fl, &ph, &surface(&fl)).expect("drop is a sphere");
-            assert!(
-                (k / exact - 1.0).abs() < 0.01,
-                "drop R = {r}: κ = {k} vs {exact}"
-            );
+            assert!((k / exact - 1.0).abs() < 0.01, "drop R = {r}: κ = {k} vs {exact}");
             let (fl, ph) = ball_field(dims, c, r, true);
-            let k =
-                sphere_fit_curvature(dims, &fl, &ph, &surface(&fl)).expect("bubble is a sphere");
-            assert!(
-                (k / -exact - 1.0).abs() < 0.01,
-                "bubble R = {r}: κ = {k} vs {}",
-                -exact
-            );
+            let k = sphere_fit_curvature(dims, &fl, &ph, &surface(&fl)).expect("bubble is a sphere");
+            assert!((k / -exact - 1.0).abs() < 0.01, "bubble R = {r}: κ = {k} vs {}", -exact);
         }
         // an ellipse (axes 15.6 and 9.2) is not a circle
         let dims = [48u32, 48, 1];
@@ -985,11 +924,7 @@ mod tests {
         assert!(regs[0].from_geometry);
         let exact = 1.0 + 3.0 * sigma as f64 / 10.0;
         let center = 23 * 48 + 24;
-        assert!(
-            (rho[center] as f64 - exact).abs() < 1e-3 * (exact - 1.0),
-            "ρ = {}",
-            rho[center]
-        );
+        assert!((rho[center] as f64 - exact).abs() < 1e-3 * (exact - 1.0), "ρ = {}", rho[center]);
         for n in 0..fl.len() {
             match fl[n] & FS_MASK {
                 FS_INTERFACE => {
@@ -1016,11 +951,7 @@ mod tests {
         assert!(regs[0].from_geometry && regs[0].kappa < 0.0);
         let exact = 1.0 - 3.0 * sigma as f64 * 2.0 / 6.0;
         let corner = lin([2, 2, 2], dims);
-        assert!(
-            (rho[corner] as f64 - exact).abs() < 1e-2 * (1.0 - exact),
-            "ρ = {}",
-            rho[corner]
-        );
+        assert!((rho[corner] as f64 - exact).abs() < 1e-2 * (1.0 - exact), "ρ = {}", rho[corner]);
         // flat pool on a floor: nothing to add (and the hydrostatic profile stays as it is)
         let (nx, ny) = (24usize, 16usize);
         let mut flags = vec![CELL_FLUID | FS_GAS; nx * ny];
@@ -1034,40 +965,16 @@ mod tests {
         }
         let mut rho = vec![1.0f32; nx * ny];
         let mut mass = phi.clone();
-        hydrostatic_free_surface(
-            [nx as u32, ny as u32, 1],
-            &flags,
-            [0.0, -1e-3, 0.0],
-            &phi,
-            &mut rho,
-            &mut mass,
-        );
+        hydrostatic_free_surface([nx as u32, ny as u32, 1], &flags, [0.0, -1e-3, 0.0], &phi, &mut rho, &mut mass);
         let before = rho.clone();
-        let regs = laplace_free_surface(
-            [nx as u32, ny as u32, 1],
-            &flags,
-            &phi,
-            sigma,
-            &mut rho,
-            &mut mass,
-        );
+        let regs = laplace_free_surface([nx as u32, ny as u32, 1], &flags, &phi, sigma, &mut rho, &mut mass);
         assert_eq!(regs.len(), 1);
         assert!(!regs[0].from_geometry);
         assert!(regs[0].kappa.abs() < 1e-9);
         assert_eq!(rho, before);
         // no surface tension: untouched
         let mut rho2 = rho.clone();
-        assert!(
-            laplace_free_surface(
-                [nx as u32, ny as u32, 1],
-                &flags,
-                &phi,
-                0.0,
-                &mut rho2,
-                &mut mass
-            )
-            .is_empty()
-        );
+        assert!(laplace_free_surface([nx as u32, ny as u32, 1], &flags, &phi, 0.0, &mut rho2, &mut mass).is_empty());
         assert_eq!(rho2, rho);
     }
 
@@ -1091,11 +998,7 @@ mod tests {
         assert_eq!(regs.len(), 1);
         assert!(!regs[0].from_geometry);
         let k = regs[0].kappa;
-        assert!(
-            k > 0.0 && (k * 10.0 - 1.0).abs() < 0.2,
-            "sessile κR = {}",
-            k * 10.0
-        );
+        assert!(k > 0.0 && (k * 10.0 - 1.0).abs() < 0.2, "sessile κR = {}", k * 10.0);
         let n = nx + 24;
         assert!(hydro[n] > 1.0);
         assert!(((rho[n] - hydro[n]) as f64 - 3.0 * sigma as f64 * k).abs() < 1e-6);
@@ -1130,10 +1033,7 @@ mod tests {
         for y in 1..5 {
             let open = rho[at(2, y)];
             let under = rho[at(7, y)];
-            assert!(
-                (under - open).abs() < 1e-6,
-                "y = {y}: under the hull {under} vs open {open}"
-            );
+            assert!((under - open).abs() < 1e-6, "y = {y}: under the hull {under} vs open {open}");
             assert!((open as f64 - (1.0 + 3.0 * 1e-3 * (7.5 - (y as f64 + 0.5)))).abs() < 1e-6);
         }
         // a full closed tank (no free surface) takes its lid as the surface
@@ -1145,14 +1045,7 @@ mod tests {
         }
         let mut rho2 = vec![1.0f32; 18];
         let mut mass2 = phi2.clone();
-        hydrostatic_free_surface(
-            [3, 6, 1],
-            &flags2,
-            [0.0, -g, 0.0],
-            &phi2,
-            &mut rho2,
-            &mut mass2,
-        );
+        hydrostatic_free_surface([3, 6, 1], &flags2, [0.0, -g, 0.0], &phi2, &mut rho2, &mut mass2);
         // the top liquid cell (y = 4, center 4.5) lies half a cell below the lid at η = 5
         assert!((rho2[4 * 3 + 1] as f64 - (1.0 + 3.0 * 1e-3 * 0.5)).abs() < 1e-6);
     }

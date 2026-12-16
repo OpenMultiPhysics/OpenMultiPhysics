@@ -20,14 +20,100 @@ pub mod selftest;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn print_usage() {
+    println!(
+        "omp-mpm {} (OpenMultiPhysics MLS-MPM Continuum & Granular Engine)\n\
+         \n\
+         USAGE:\n\
+         \tomp-mpm [OPTIONS]\n\
+         \n\
+         Without options, runs the JSON-line stdin/stdout co-simulation loop \
+         (commands: hello, init, step, particles, get_particles, quit).\n\
+         \n\
+         OPTIONS:\n\
+         \t--info              Print active CubeCL compute runtimes and devices\n\
+         \t--selftest          Run 3D Drucker-Prager sand slump check on CPU and GPU(s)\n\
+         \t--require-device    With --selftest, fail if no GPU compute device is found\n\
+         \t--version           Print version information and exit\n\
+         \t-h, --help          Print this help message and exit",
+        VERSION
+    );
+}
+
+/// Shared CLI entry point used by both the standalone `omp-mpm` executable and the unified
+/// multi-call `omp-gpu` helper (`omp-gpu mpm ...`).
+pub fn run_cli(args: &[String]) -> std::process::ExitCode {
+    use std::io::ErrorKind;
+    use std::process::ExitCode;
+
+    let mut info = false;
+    let mut selftest = false;
+    let mut require_device = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--info" => info = true,
+            "--selftest" => selftest = true,
+            "--require-device" => require_device = true,
+            "--version" | "-V" => {
+                println!("omp-mpm {VERSION}");
+                return ExitCode::SUCCESS;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("omp-mpm: unknown option '{other}'");
+                print_usage();
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if require_device && !selftest {
+        eprintln!("omp-mpm: --require-device must be paired with --selftest");
+        return ExitCode::from(2);
+    }
+
+    if info {
+        return match crate::selftest::print_info() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("omp-mpm --info failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if selftest {
+        return match crate::selftest::run_selftest(require_device) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("omp-mpm --selftest failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    match crate::protocol::run_stdio_loop() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("omp-mpm I/O error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use crate::cpu::MpmCpuEngine;
     use crate::materials::{
-        MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState, SolverMode,
-        advance_quat_f64, cross_f64, mat3_det_f64, qrot_f64, svd3_f64, u_diag_vt_f64,
+        MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState, SolverMode, advance_quat_f64, cross_f64,
+        mat3_det_f64, qrot_f64, svd3_f64, u_diag_vt_f64,
     };
     use crate::protocol::run_loop;
 
@@ -126,8 +212,7 @@ mod tests {
                 mom[2] += mi * vi[2];
             }
             let exact_pz = -9.81 * m0 * t;
-            let err = ((mom[0] * mom[0] + mom[1] * mom[1] + (mom[2] - exact_pz).powi(2)).sqrt())
-                / (m0 * 9.81 * 0.08);
+            let err = ((mom[0] * mom[0] + mom[1] * mom[1] + (mom[2] - exact_pz).powi(2)).sqrt()) / (m0 * 9.81 * 0.08);
             assert!(err < 1e-12, "free-fall momentum error {err} at step {step}");
         }
         let t_tot = n_steps as f64 * dt;
@@ -172,11 +257,7 @@ mod tests {
             for i in 0..s.x.len() {
                 let r = [s.x[i][0] - 0.5, s.x[i][1] - 0.5, s.x[i][2] - 0.5];
                 let rxv = cross_f64(r, s.v[i]);
-                let c_ax = [
-                    s.c[i][2][1] - s.c[i][1][2],
-                    s.c[i][0][2] - s.c[i][2][0],
-                    s.c[i][1][0] - s.c[i][0][1],
-                ];
+                let c_ax = [s.c[i][2][1] - s.c[i][1][2], s.c[i][0][2] - s.c[i][2][0], s.c[i][1][0] - s.c[i][0][1]];
                 for a in 0..3 {
                     l[a] += s.m[i] * (rxv[a] + d * c_ax[a]);
                 }
@@ -191,8 +272,7 @@ mod tests {
         let ke1 = apic_ke(&spin);
         let l1 = apic_ang_mom(&spin);
         let ke_drift = (ke1 - ke0).abs() / ke0;
-        let l_err = ((l1[0] - l0[0]).powi(2) + (l1[1] - l0[1]).powi(2) + (l1[2] - l0[2]).powi(2))
-            .sqrt()
+        let l_err = ((l1[0] - l0[0]).powi(2) + (l1[1] - l0[1]).powi(2) + (l1[2] - l0[2]).powi(2)).sqrt()
             / (l0[0] * l0[0] + l0[1] * l0[1] + l0[2] * l0[2]).sqrt();
         assert!(ke_drift < 1e-2, "APIC spin KE drift {ke_drift}");
         assert!(l_err < 1e-12, "APIC angular momentum error {l_err}");
@@ -333,8 +413,7 @@ mod tests {
                 mom[2] += mi * vi[2];
             }
             let exact_pz = -9.81 * m0 * t;
-            let err = (mom[0] * mom[0] + mom[1] * mom[1] + (mom[2] - exact_pz).powi(2)).sqrt()
-                / (m0 * 9.81 * 0.05);
+            let err = (mom[0] * mom[0] + mom[1] * mom[1] + (mom[2] - exact_pz).powi(2)).sqrt() / (m0 * 9.81 * 0.05);
             assert!(err < 1e-11, "implicit free-fall momentum error {err} at step {step}");
         }
 
@@ -352,25 +431,14 @@ mod tests {
 
         let mut sim_imp = MpmCpuEngine::new(p_stiff.clone()).unwrap();
         let m_imp0 = sim_imp.total_mass;
-        let e0 = 0.5 * m_imp0 * 1.0
-            + sim_imp
-                .m
-                .iter()
-                .zip(sim_imp.x.iter())
-                .map(|(m, x)| m * 9.81 * x[2])
-                .sum::<f64>();
+        let e0 = 0.5 * m_imp0 * 1.0 + sim_imp.m.iter().zip(sim_imp.x.iter()).map(|(m, x)| m * 9.81 * x[2]).sum::<f64>();
         let dt_big = 3.0e-3;
         for _ in 0..60 {
             sim_imp.step_sub(dt_big, &[], &mut []);
         }
         let st_imp = sim_imp.stats(60);
         let e_imp = st_imp.kinetic_energy
-            + sim_imp
-                .m
-                .iter()
-                .zip(sim_imp.x.iter())
-                .map(|(m, x)| m * 9.81 * x[2])
-                .sum::<f64>()
+            + sim_imp.m.iter().zip(sim_imp.x.iter()).map(|(m, x)| m * 9.81 * x[2]).sum::<f64>()
             + sim_imp.elastic_energy();
         assert!(st_imp.max_speed.is_finite() && st_imp.max_speed < 25.0, "implicit speed={}", st_imp.max_speed);
         assert!((st_imp.total_mass - m_imp0).abs() / m_imp0 < 1e-12);
@@ -453,8 +521,7 @@ mod tests {
     }
 
     fn decode_b64_test(s: &str) -> Vec<u8> {
-        const B64: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut val = [255u8; 256];
         for (i, &c) in B64.iter().enumerate() {
             val[c as usize] = i as u8;
@@ -570,11 +637,7 @@ mod tests {
             for i in 0..s.x.len() {
                 let r = [s.x[i][0] - 0.5, s.x[i][1] - 0.5, s.x[i][2] - 0.5];
                 let rxv = cross_f64(r, s.v[i]);
-                let c_ax = [
-                    s.c[i][2][1] - s.c[i][1][2],
-                    s.c[i][0][2] - s.c[i][2][0],
-                    s.c[i][1][0] - s.c[i][0][1],
-                ];
+                let c_ax = [s.c[i][2][1] - s.c[i][1][2], s.c[i][0][2] - s.c[i][2][0], s.c[i][1][0] - s.c[i][0][1]];
                 for a in 0..3 {
                     l[a] += s.m[i] * (rxv[a] + d * c_ax[a]);
                 }
@@ -588,9 +651,7 @@ mod tests {
             sim.step_sub(5.0e-3, &[], &mut []);
         }
         let l1 = ang_mom(&sim);
-        let l_err = ((l1[0] - l0[0]).powi(2) + (l1[1] - l0[1]).powi(2) + (l1[2] - l0[2]).powi(2))
-            .sqrt()
-            / l0_norm;
+        let l_err = ((l1[0] - l0[0]).powi(2) + (l1[1] - l0[1]).powi(2) + (l1[2] - l0[2]).powi(2)).sqrt() / l0_norm;
         assert!(
             l_err < 1e-11,
             "implicit free rigid rotation destroyed angular momentum: rel_err={l_err}, L0={l0:?}, L1={l1:?}"
@@ -621,11 +682,7 @@ mod tests {
             for i in 0..s.x.len() {
                 let r = [s.x[i][0] - 0.5, s.x[i][1] - 0.5, s.x[i][2] - 0.5];
                 let rxv = cross_f64(r, s.v[i]);
-                let c_ax = [
-                    s.c[i][2][1] - s.c[i][1][2],
-                    s.c[i][0][2] - s.c[i][2][0],
-                    s.c[i][1][0] - s.c[i][0][1],
-                ];
+                let c_ax = [s.c[i][2][1] - s.c[i][1][2], s.c[i][0][2] - s.c[i][2][0], s.c[i][1][0] - s.c[i][0][1]];
                 for a in 0..3 {
                     l[a] += s.m[i] * (rxv[a] + d * c_ax[a]);
                 }
@@ -638,9 +695,7 @@ mod tests {
             sv.step_sub(5.0e-3, &[], &mut []);
         }
         let lv1 = ang_mom(&sv);
-        let lv_err = ((lv1[0] - lv0[0]).powi(2) + (lv1[1] - lv0[1]).powi(2) + (lv1[2] - lv0[2]).powi(2))
-            .sqrt()
-            / lv0_n;
+        let lv_err = ((lv1[0] - lv0[0]).powi(2) + (lv1[1] - lv0[1]).powi(2) + (lv1[2] - lv0[2]).powi(2)).sqrt() / lv0_n;
         assert!(lv_err < 1e-8, "viscous implicit spin error {lv_err}");
 
         // 2. Near-incompressible elastomer (nu = 0.48) impact stability at dt = 3e-3 s
@@ -654,8 +709,7 @@ mod tests {
         pe.solver_mode = SolverMode::Implicit;
         let mut se = MpmCpuEngine::new(pe).unwrap();
         let m0 = se.total_mass;
-        let e0 = 0.5 * m0
-            + se.m.iter().zip(se.x.iter()).map(|(m, x)| m * 9.81 * x[2]).sum::<f64>();
+        let e0 = 0.5 * m0 + se.m.iter().zip(se.x.iter()).map(|(m, x)| m * 9.81 * x[2]).sum::<f64>();
         for _ in 0..40 {
             se.step_sub(3.0e-3, &[], &mut []);
         }

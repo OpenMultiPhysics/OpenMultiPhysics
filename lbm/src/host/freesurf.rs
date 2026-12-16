@@ -83,13 +83,7 @@ impl Default for FreeSurfState {
 impl FreeSurfState {
     /// Creates free-surface host state (`sigma = 0.0`, `contact_angle = 90.0` deg, empty fill/wave lists).
     pub fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            sigma: 0.0,
-            contact_angle_deg: 90.0,
-            regions: Vec::new(),
-            wave_makers: Vec::new(),
-        }
+        Self { enabled, sigma: 0.0, contact_angle_deg: 90.0, regions: Vec::new(), wave_makers: Vec::new() }
     }
 
     /// Resets configured `FILL` regions (`FILL clear`) before `START`.
@@ -107,7 +101,6 @@ impl FreeSurfState {
     /// Adds an axis-aligned liquid region (`FILL box x0 y0 z0 x1 y1 z1`) before `START`.
     ///
     /// Per `lbm/PROTOCOL.md`, `z0` and `z1` are ignored in 2D (`nz == 1`).
-    #[allow(clippy::too_many_arguments)]
     pub fn add_box(
         &mut self,
         x0: f32,
@@ -205,7 +198,6 @@ impl FreeSurfState {
     }
 
     /// Configures or clears (`amp == 0 || n_comp == 0`) a regular/JONSWAP wave-maker BC on `face`.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_wave(
         &mut self,
         face: u32,
@@ -399,15 +391,7 @@ impl FreeSurfState {
 // Sub-Cell Voxelization Helpers (`box`, `poly`, `mesh`)
 // ============================================================================
 
-fn apply_box_fill(
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    min: [f32; 3],
-    max: [f32; 3],
-    flags: &[u32],
-    phi: &mut [f32],
-) {
+fn apply_box_fill(nx: u32, ny: u32, nz: u32, min: [f32; 3], max: [f32; 3], flags: &[u32], phi: &mut [f32]) {
     let x0 = min[0] as f64;
     let y0 = min[1] as f64;
     let z0 = min[2] as f64;
@@ -417,25 +401,13 @@ fn apply_box_fill(
 
     let ix_start = (x0.floor().max(0.0) as u32).min(nx);
     let iy_start = (y0.floor().max(0.0) as u32).min(ny);
-    let iz_start = if nz == 1 {
-        0
-    } else {
-        (z0.floor().max(0.0) as u32).min(nz)
-    };
+    let iz_start = if nz == 1 { 0 } else { (z0.floor().max(0.0) as u32).min(nz) };
     let ix_end = (x1.ceil().max(0.0) as u32).min(nx);
     let iy_end = (y1.ceil().max(0.0) as u32).min(ny);
-    let iz_end = if nz == 1 {
-        1
-    } else {
-        (z1.ceil().max(0.0) as u32).min(nz)
-    };
+    let iz_end = if nz == 1 { 1 } else { (z1.ceil().max(0.0) as u32).min(nz) };
 
     for z in iz_start..iz_end {
-        let fz = if nz == 1 {
-            1.0
-        } else {
-            (z1.min(z as f64 + 1.0) - z0.max(z as f64)).clamp(0.0, 1.0)
-        };
+        let fz = if nz == 1 { 1.0 } else { (z1.min(z as f64 + 1.0) - z0.max(z as f64)).clamp(0.0, 1.0) };
         if fz == 0.0 {
             continue;
         }
@@ -520,13 +492,7 @@ fn apply_poly_fill(nx: u32, ny: u32, verts: &[f32], flags: &[u32], phi: &mut [f3
     }
 }
 
-fn ray_z_hits_column(
-    px: f64,
-    py: f64,
-    tri_ids: &[usize],
-    tris_j: &[[f64; 9]],
-    hits: &mut Vec<f64>,
-) {
+fn ray_z_hits_column(px: f64, py: f64, tri_ids: &[usize], tris_j: &[[f64; 9]], hits: &mut Vec<f64>) {
     hits.clear();
     for &ti in tri_ids {
         let t = &tris_j[ti];
@@ -659,11 +625,11 @@ fn apply_mesh_fill(nx: u32, ny: u32, nz: u32, tris: &[f32], flags: &[u32], phi: 
         }
 
         let s_x0 = ((tx_min - 0.5).floor().max(x0 as f64) as u32).min(x1);
-        let s_x1 = (((tx_max + 0.5).ceil().max(x0 as f64) as u32)).min(x1);
+        let s_x1 = ((tx_max + 0.5).ceil().max(x0 as f64) as u32).min(x1);
         let s_y0 = ((ty_min - 0.5).floor().max(y0 as f64) as u32).min(y1);
-        let s_y1 = (((ty_max + 0.5).ceil().max(y0 as f64) as u32)).min(y1);
+        let s_y1 = ((ty_max + 0.5).ceil().max(y0 as f64) as u32).min(y1);
         let s_z0 = ((tz_min - 0.5).floor().max(z0 as f64) as u32).min(z1);
-        let s_z1 = (((tz_max + 0.5).ceil().max(z0 as f64) as u32)).min(z1);
+        let s_z1 = ((tz_max + 0.5).ceil().max(z0 as f64) as u32).min(z1);
         for zz in s_z0..s_z1 {
             for yy in s_y0..s_y1 {
                 for xx in s_x0..s_x1 {
@@ -805,8 +771,7 @@ pub fn err_ibm() -> String {
 /// Exact §12 error when `PSEED ... coupled` is called while `fs=1`.
 #[inline]
 pub fn err_coupled_particles() -> String {
-    "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive"
-        .to_string()
+    "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive".to_string()
 }
 
 /// Exact §12 error when `SAVE` / `RESTORE` is called while `fs=1`.
@@ -882,7 +847,6 @@ pub fn gravity_vertical_axis(f_vol: [f32; 3], nz: u32) -> (u32, i32, f64) {
 }
 
 impl WaveMaker {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         face: u32,
         amp: f64,
@@ -903,12 +867,7 @@ impl WaveMaker {
         if n_comp <= 1 || jonswap_gamma <= 0.0 {
             let omega = 2.0 * std::f64::consts::PI / period;
             let k = solve_airy_dispersion(omega, depth, g_lat);
-            comps.push(WaveComponent {
-                amp,
-                omega,
-                k,
-                phase: 0.0,
-            });
+            comps.push(WaveComponent { amp, omega, k, phase: 0.0 });
         } else {
             let m = n_comp as usize;
             let fp = 1.0 / period;
@@ -923,9 +882,7 @@ impl WaveMaker {
                 let ratio = f / fp;
                 let sigma = if f <= fp { 0.07 } else { 0.09 };
                 let r_exp = (-0.5 * ((ratio - 1.0) / sigma).powi(2)).exp();
-                let s_val = f.powi(-5)
-                    * (-1.25 * (fp / f).powi(4)).exp()
-                    * jonswap_gamma.powf(r_exp);
+                let s_val = f.powi(-5) * (-1.25 * (fp / f).powi(4)).exp() * jonswap_gamma.powf(r_exp);
                 let w = s_val * df;
                 weights.push(w);
                 freqs.push(f);
@@ -944,29 +901,11 @@ impl WaveMaker {
                 let omega = 2.0 * std::f64::consts::PI * f;
                 let k = solve_airy_dispersion(omega, depth, g_lat);
                 let a_m = amp * (w / sum_safe).sqrt();
-                comps.push(WaveComponent {
-                    amp: a_m,
-                    omega,
-                    k,
-                    phase,
-                });
+                comps.push(WaveComponent { amp: a_m, omega, k, phase });
             }
         }
 
-        Self {
-            face,
-            amp,
-            period,
-            depth,
-            jonswap_gamma,
-            n_comp,
-            v_ax,
-            v_sign,
-            z_swl,
-            g_lat,
-            inward_sign,
-            comps,
-        }
+        Self { face, amp, period, depth, jonswap_gamma, n_comp, v_ax, v_sign, z_swl, g_lat, inward_sign, comps }
     }
 
     /// Updates `z_swl` from initial filled liquid column on `face` (if water touches `face` at `START`).
@@ -1059,7 +998,7 @@ impl WaveMaker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::{CELL_FLUID, CELL_EQUIL, CELL_SOLID};
+    use crate::flags::{CELL_EQUIL, CELL_FLUID, CELL_SOLID};
 
     fn make_cube_mesh(bmin: [f32; 3], bmax: [f32; 3]) -> Vec<f32> {
         let [x0, y0, z0] = bmin;
@@ -1182,10 +1121,7 @@ mod tests {
         let phi = fs.fill_phi_host(n, n, n, &flags);
         let vol: f64 = phi.iter().map(|&p| p as f64).sum();
         let exact_cube_vol = 4.5 * 4.0 * 4.0;
-        assert!(
-            (vol - exact_cube_vol).abs() < 1.0,
-            "mesh cube vol={vol} exact={exact_cube_vol}"
-        );
+        assert!((vol - exact_cube_vol).abs() < 1.0, "mesh cube vol={vol} exact={exact_cube_vol}");
 
         let mut fs_sph = FreeSurfState::new(true);
         let r = 6.0_f32;
@@ -1195,10 +1131,7 @@ mod tests {
         let phi3 = fs_sph.fill_phi_host(20, 20, 20, &flags3);
         let vol3: f64 = phi3.iter().map(|&p| p as f64).sum();
         let exact_sph_vol = (4.0 / 3.0) * std::f64::consts::PI * (r as f64).powi(3);
-        assert!(
-            ((vol3 - exact_sph_vol) / exact_sph_vol).abs() < 0.03,
-            "sphere vol={vol3} exact={exact_sph_vol}"
-        );
+        assert!(((vol3 - exact_sph_vol) / exact_sph_vol).abs() < 0.03, "sphere vol={vol3} exact={exact_sph_vol}");
         // Surface cells have smooth fractional fills in (0, 1)
         assert!(phi3.iter().any(|&p| p > 0.05 && p < 0.95));
     }
@@ -1209,11 +1142,7 @@ mod tests {
         // Integer-aligned box creates sharp 1.0 | 0.0 step that MUST receive a 1-cell barrier
         fs.add_box(2.0, 2.0, 2.0, 7.0, 7.0, 7.0, 10, false).unwrap();
         for kind in [LatticeKind::D2Q9, LatticeKind::D3Q19, LatticeKind::D3Q27] {
-            let (nx, ny, nz) = if kind == LatticeKind::D2Q9 {
-                (10, 10, 1)
-            } else {
-                (10, 10, 10)
-            };
+            let (nx, ny, nz) = if kind == LatticeKind::D2Q9 { (10, 10, 1) } else { (10, 10, 10) };
             let n_cells = (nx * ny * nz) as usize;
             let mut flags = vec![CELL_FLUID; n_cells];
             // Solid floor & farfield ceiling
@@ -1225,9 +1154,7 @@ mod tests {
             }
             let mut rho = vec![1.02_f32; n_cells];
             let mut u = vec![0.03_f32; 3 * n_cells];
-            let (phi, mass) = fs.finalize_initial_fields(
-                nx, ny, nz, kind, &mut flags, &mut rho, &mut u,
-            );
+            let (phi, mass) = fs.finalize_initial_fields(nx, ny, nz, kind, &mut flags, &mut rho, &mut u);
 
             let vels = kind.velocities();
             for z in 0..(nz as i64) {
@@ -1249,12 +1176,7 @@ mod tests {
                                 let gz = (z + c[2] as i64).rem_euclid(nz as i64) as usize;
                                 let nb = (gz * ny as usize + gy) * nx as usize + gx;
                                 if is_fluid_or_moving(flags[nb]) {
-                                    assert_ne!(
-                                        flags[nb] & FS_MASK,
-                                        FS_GAS,
-                                        "barrier violated on {:?} link",
-                                        kind
-                                    );
+                                    assert_ne!(flags[nb] & FS_MASK, FS_GAS, "barrier violated on {:?} link", kind);
                                 }
                             }
                         } else if ph == FS_GAS {
@@ -1277,10 +1199,7 @@ mod tests {
     #[test]
     fn surftens_and_section12_compatibility_messages() {
         let mut fs_off = FreeSurfState::new(false);
-        assert_eq!(
-            fs_off.set_sigma(0.01).unwrap_err(),
-            "SURFTENS: free surface is not enabled (fs=1 required)"
-        );
+        assert_eq!(fs_off.set_sigma(0.01).unwrap_err(), "SURFTENS: free surface is not enabled (fs=1 required)");
         assert_eq!(
             fs_off.add_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1, false).unwrap_err(),
             "FILL: free surface is not enabled (fs=1 required)"

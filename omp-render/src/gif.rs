@@ -94,7 +94,8 @@ fn expand5(v: usize) -> u8 {
 
 /// Up to 256 colors representing a histogram of 15-bit colors (median cut).
 fn median_cut(hist: &[u32]) -> Vec<[u8; 3]> {
-    let items: Vec<(u16, u32)> = hist.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| (k as u16, *c)).collect();
+    let items: Vec<(u16, u32)> =
+        hist.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| (k as u16, *c)).collect();
     if items.is_empty() {
         return vec![[0, 0, 0]];
     }
@@ -138,7 +139,11 @@ fn median_cut(hist: &[u32]) -> Vec<[u8; 3]> {
                     *v += chan(x.0, c) as f64 * x.1 as f64;
                 }
             }
-            [expand5((m[0] / total).round() as usize), expand5((m[1] / total).round() as usize), expand5((m[2] / total).round() as usize)]
+            [
+                expand5((m[0] / total).round() as usize),
+                expand5((m[1] / total).round() as usize),
+                expand5((m[2] / total).round() as usize),
+            ]
         })
         .collect()
 }

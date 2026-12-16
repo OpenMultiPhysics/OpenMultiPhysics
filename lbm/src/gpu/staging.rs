@@ -25,10 +25,7 @@ impl HostStaging {
 
     /// Synchronously reads a single device buffer back to host bytes.
     pub fn read_sync(client: &Client, handle: Handle) -> Result<Vec<u8>, String> {
-        client
-            .read_one(handle)
-            .map(|bytes| bytes.to_vec())
-            .map_err(|err| format!("device read_one failed: {err:?}"))
+        client.read_one(handle).map(|bytes| bytes.to_vec()).map_err(|err| format!("device read_one failed: {err:?}"))
     }
 
     /// Asynchronously reads multiple device buffers back to host bytes.

@@ -12,11 +12,11 @@ solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 wbm = { path = "../wbm", default-features = false }
 libloading = "0.8"
 ureq = { workspace = true, features = ["json"] }
-sha2 = "0.10"
+sha2.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 obvhs = { version = "0.4", features = ["parallel"] }
-exr = "1"
+exr.workspace = true
 ecolor.workspace = true
 emath.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
@@ -26,3 +26,6 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 flate2.workspace = true
 faer.workspace = true
+
+[lints]
+workspace = true

@@ -81,13 +81,27 @@ pub struct Pose {
 /// else the orbit around the target, the default of every missing value from the thumbnail view).
 pub fn pose_of(p: &CameraParams, ctx: &PathCtx) -> Pose {
     let target = p.target.unwrap_or(ctx.center);
-    let eye = p.eye.unwrap_or_else(|| Cam::basis(p.yaw.map_or(YAW0, f64::to_radians), p.pitch.map_or(PITCH0, f64::to_radians), p.dist.unwrap_or(ctx.dist), target).3);
+    let eye = p.eye.unwrap_or_else(|| {
+        Cam::basis(
+            p.yaw.map_or(YAW0, f64::to_radians),
+            p.pitch.map_or(PITCH0, f64::to_radians),
+            p.dist.unwrap_or(ctx.dist),
+            target,
+        )
+        .3
+    });
     Pose { eye, target, up: p.up.unwrap_or([0.0, 0.0, 1.0]), fov: p.fov.unwrap_or(FOV0.to_degrees()) }
 }
 
 /// The orbit camera of the path parameter `s` (0 at the first frame, 1 after `turns` revolutions).
 pub fn orbit_params(turns: f64, elevation_deg: Option<f64>, ctx: &PathCtx, s: f64) -> CameraParams {
-    CameraParams { target: Some(ctx.center), yaw: Some(YAW0.to_degrees() + 360.0 * turns * s), pitch: Some(elevation_deg.unwrap_or(PITCH0.to_degrees())), dist: Some(ctx.dist), ..Default::default() }
+    CameraParams {
+        target: Some(ctx.center),
+        yaw: Some(YAW0.to_degrees() + 360.0 * turns * s),
+        pitch: Some(elevation_deg.unwrap_or(PITCH0.to_degrees())),
+        dist: Some(ctx.dist),
+        ..Default::default()
+    }
 }
 
 impl CameraPath {
@@ -113,7 +127,9 @@ impl CameraPath {
                     return Err("orbit: turns must be a number".to_string());
                 }
                 match elevation_deg {
-                    Some(e) if !(e.is_finite() && e.abs() < 90.0) => Err(format!("orbit: the elevation must be inside (-90, 90) degrees (got {e})")),
+                    Some(e) if !(e.is_finite() && e.abs() < 90.0) => {
+                        Err(format!("orbit: the elevation must be inside (-90, 90) degrees (got {e})"))
+                    }
                     _ => Ok(()),
                 }
             }
@@ -160,12 +176,22 @@ impl CameraPath {
     pub fn spec_at(&self, ctx: &PathCtx, s: f64, t: f64, follow: Option<[f64; 3]>) -> Result<CameraSpec, String> {
         match self {
             CameraPath::Fixed(spec) => Ok(spec.clone()),
-            CameraPath::Orbit { turns, elevation_deg } => Ok(CameraSpec::Custom(orbit_params(*turns, *elevation_deg, ctx, s))),
+            CameraPath::Orbit { turns, elevation_deg } => {
+                Ok(CameraSpec::Custom(orbit_params(*turns, *elevation_deg, ctx, s)))
+            }
             CameraPath::Keyframes(keys) => Ok(CameraSpec::Custom(keyframe_params(keys, ctx, t))),
             CameraPath::Follow { body, offset } => {
                 let p = follow.ok_or_else(|| format!("follow: '{body}' has no pose in this frame"))?;
-                let off = if offset.iter().all(|v| *v == 0.0) { Cam::basis(YAW0, PITCH0, ctx.dist, [0.0; 3]).3 } else { *offset };
-                Ok(CameraSpec::Custom(CameraParams { eye: Some([p[0] + off[0], p[1] + off[1], p[2] + off[2]]), target: Some(p), ..Default::default() }))
+                let off = if offset.iter().all(|v| *v == 0.0) {
+                    Cam::basis(YAW0, PITCH0, ctx.dist, [0.0; 3]).3
+                } else {
+                    *offset
+                };
+                Ok(CameraSpec::Custom(CameraParams {
+                    eye: Some([p[0] + off[0], p[1] + off[1], p[2] + off[2]]),
+                    target: Some(p),
+                    ..Default::default()
+                }))
             }
         }
     }
@@ -177,7 +203,9 @@ impl CameraPath {
         let a = arg.trim();
         let path = if let Some(rest) = a.strip_prefix("orbit").filter(|r| r.is_empty() || r.starts_with(':')) {
             let mut it = rest.trim_start_matches(':').split(':').filter(|p| !p.is_empty());
-            let num = |s: &str, what: &str| s.trim().parse::<f64>().map_err(|_| format!("orbit: {what} expects a number (got '{s}')"));
+            let num = |s: &str, what: &str| {
+                s.trim().parse::<f64>().map_err(|_| format!("orbit: {what} expects a number (got '{s}')"))
+            };
             let turns = it.next().map_or(Ok(1.0), |s| num(s, "turns"))?;
             let elevation_deg = it.next().map(|s| num(s, "elevation")).transpose()?;
             if it.next().is_some() {
@@ -194,7 +222,12 @@ impl CameraPath {
                 None => CameraPath::Follow { body: rest.to_string(), offset: [0.0; 3] },
             }
         } else {
-            let text = if a.starts_with('[') { a.to_string() } else { std::fs::read_to_string(Path::new(a)).map_err(|e| format!("--camera-path: not orbit, follow or a keyframe file ('{a}': {e})"))? };
+            let text = if a.starts_with('[') {
+                a.to_string()
+            } else {
+                std::fs::read_to_string(Path::new(a))
+                    .map_err(|e| format!("--camera-path: not orbit, follow or a keyframe file ('{a}': {e})"))?
+            };
             let keys: Vec<CameraKey> = serde_json::from_str(&text).map_err(|e| format!("bad keyframe JSON: {e}"))?;
             CameraPath::Keyframes(keys)
         };
@@ -249,5 +282,12 @@ pub fn keyframe_params(keys: &[CameraKey], ctx: &PathCtx, t: f64) -> CameraParam
         up = [0.0, 0.0, 1.0];
     }
     let nearest = sorted.iter().min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs())).map(|k| k.cam.ortho);
-    CameraParams { eye: Some([v[0], v[1], v[2]]), target: Some([v[3], v[4], v[5]]), up: Some(up), fov: Some(v[9]), ortho: nearest.flatten(), ..Default::default() }
+    CameraParams {
+        eye: Some([v[0], v[1], v[2]]),
+        target: Some([v[3], v[4], v[5]]),
+        up: Some(up),
+        fov: Some(v[9]),
+        ortho: nearest.flatten(),
+        ..Default::default()
+    }
 }

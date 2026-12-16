@@ -67,8 +67,8 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
             let Ok(cu_dev) = cudarc::driver::result::device::get(ord) else {
                 continue;
             };
-            let raw_name = cudarc::driver::result::device::get_name(cu_dev)
-                .unwrap_or_else(|_| format!("CUDA Device {ord}"));
+            let raw_name =
+                cudarc::driver::result::device::get_name(cu_dev).unwrap_or_else(|_| format!("CUDA Device {ord}"));
             let name = sanitize_device_name(&raw_name);
 
             let sm_count = unsafe {
@@ -89,15 +89,12 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
                     .map(|v| v as u32)
                     .unwrap_or(65535)
             };
-            let max_grid_x = query_grid_dim(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X,
-            );
-            let max_grid_y = query_grid_dim(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y,
-            );
-            let max_grid_z = query_grid_dim(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z,
-            );
+            let max_grid_x =
+                query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X);
+            let max_grid_y =
+                query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y);
+            let max_grid_z =
+                query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z);
             let max_workgroups_per_dim = max_grid_x.min(max_grid_y).min(max_grid_z);
 
             // Query total memory via `cuMemGetInfo` (binding primary ctx transiently via
@@ -137,8 +134,7 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
 
 fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
 
         // Track per-(wgpu::Backend, wgpu::DeviceType) ordinal so each `WgpuDevice` selector
@@ -152,9 +148,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
             };
 
             let type_ord = {
-                let entry = type_counts
-                    .entry((info.backend, info.device_type))
-                    .or_insert(0);
+                let entry = type_counts.entry((info.backend, info.device_type)).or_insert(0);
                 let cur = *entry;
                 *entry += 1;
                 cur
@@ -173,9 +167,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
 
             let is_gpu = matches!(
                 info.device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::VirtualGpu
             );
             let is_discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
 
@@ -192,11 +184,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
             };
 
             let memory_mb = query_wgpu_vram_mb(adapter, &limits);
-            let name = sanitize_device_name(if info.name.trim().is_empty() {
-                "wgpu Adapter"
-            } else {
-                &info.name
-            });
+            let name = sanitize_device_name(if info.name.trim().is_empty() { "wgpu Adapter" } else { &info.name });
 
             out.push(DeviceInfo {
                 id: 0,
@@ -211,9 +199,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                 capabilities: DeviceCapabilities {
                     shader_f16: features.contains(wgpu::Features::SHADER_F16),
                     shader_float32_atomic: features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC),
-                    max_storage_buffer_binding_size: u64::from(
-                        limits.max_storage_buffer_binding_size,
-                    ),
+                    max_storage_buffer_binding_size: u64::from(limits.max_storage_buffer_binding_size),
                     max_buffer_size: limits.max_buffer_size,
                     max_workgroups_per_dim: limits.max_compute_workgroups_per_dimension,
                 },

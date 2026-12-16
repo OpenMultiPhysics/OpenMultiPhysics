@@ -103,9 +103,7 @@ impl MeshSdfGrid {
         let ty = (uy - j0 as f64).clamp(0.0, 1.0);
         let tz = (uz - k0 as f64).clamp(0.0, 1.0);
 
-        let at = |i: usize, j: usize, k: usize| -> f64 {
-            f64::from(self.values[(i * ny + j) * nz + k])
-        };
+        let at = |i: usize, j: usize, k: usize| -> f64 { f64::from(self.values[(i * ny + j) * nz + k]) };
 
         let c000 = at(i0, j0, k0);
         let c001 = at(i0, j0, k0 + 1);
@@ -135,21 +133,10 @@ impl MeshSdfGrid {
         }
         let inv_h = 1.0 / self.h;
         let max_u = [(nx - 1) as f64, (ny - 1) as f64, (nz - 1) as f64];
-        let u = [
-            (xl[0] - self.origin[0]) * inv_h,
-            (xl[1] - self.origin[1]) * inv_h,
-            (xl[2] - self.origin[2]) * inv_h,
-        ];
-        let uc = [
-            u[0].clamp(0.0, max_u[0]),
-            u[1].clamp(0.0, max_u[1]),
-            u[2].clamp(0.0, max_u[2]),
-        ];
-        let p_clamped = [
-            self.origin[0] + uc[0] * self.h,
-            self.origin[1] + uc[1] * self.h,
-            self.origin[2] + uc[2] * self.h,
-        ];
+        let u = [(xl[0] - self.origin[0]) * inv_h, (xl[1] - self.origin[1]) * inv_h, (xl[2] - self.origin[2]) * inv_h];
+        let uc = [u[0].clamp(0.0, max_u[0]), u[1].clamp(0.0, max_u[1]), u[2].clamp(0.0, max_u[2])];
+        let p_clamped =
+            [self.origin[0] + uc[0] * self.h, self.origin[1] + uc[1] * self.h, self.origin[2] + uc[2] * self.h];
         let diff = [xl[0] - p_clamped[0], xl[1] - p_clamped[1], xl[2] - p_clamped[2]];
         let dn = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
         let phi_c = self.sample_trilinear(uc);
@@ -166,22 +153,15 @@ impl MeshSdfGrid {
         let uzp = (uc[2] + DU).min(max_u[2]);
         let uzm = (uc[2] - DU).max(0.0);
 
-        let gx = (self.sample_trilinear([uxp, uc[1], uc[2]])
-            - self.sample_trilinear([uxm, uc[1], uc[2]]))
+        let gx = (self.sample_trilinear([uxp, uc[1], uc[2]]) - self.sample_trilinear([uxm, uc[1], uc[2]]))
             / ((uxp - uxm).max(1e-6) * self.h);
-        let gy = (self.sample_trilinear([uc[0], uyp, uc[2]])
-            - self.sample_trilinear([uc[0], uym, uc[2]]))
+        let gy = (self.sample_trilinear([uc[0], uyp, uc[2]]) - self.sample_trilinear([uc[0], uym, uc[2]]))
             / ((uyp - uym).max(1e-6) * self.h);
-        let gz = (self.sample_trilinear([uc[0], uc[1], uzp])
-            - self.sample_trilinear([uc[0], uc[1], uzm]))
+        let gz = (self.sample_trilinear([uc[0], uc[1], uzp]) - self.sample_trilinear([uc[0], uc[1], uzm]))
             / ((uzp - uzm).max(1e-6) * self.h);
 
         let gn = (gx * gx + gy * gy + gz * gz).sqrt();
-        let n_loc = if gn > 1e-12 {
-            [gx / gn, gy / gn, gz / gn]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
+        let n_loc = if gn > 1e-12 { [gx / gn, gy / gn, gz / gn] } else { [0.0, 0.0, 1.0] };
         (phi_c, n_loc)
     }
 }
@@ -419,32 +399,21 @@ impl MpmParams {
             return Err("side_wall_friction must be finite".into());
         }
         for k in 0..3 {
-            if !self.box_min[k].is_finite()
-                || !self.box_max[k].is_finite()
-                || self.box_max[k] <= self.box_min[k]
-            {
+            if !self.box_min[k].is_finite() || !self.box_max[k].is_finite() || self.box_max[k] <= self.box_min[k] {
                 return Err(format!("box_max[{k}] must be > box_min[{k}]"));
             }
-            if !self.seed_min[k].is_finite()
-                || !self.seed_max[k].is_finite()
-                || self.seed_max[k] < self.seed_min[k]
-            {
+            if !self.seed_min[k].is_finite() || !self.seed_max[k].is_finite() || self.seed_max[k] < self.seed_min[k] {
                 return Err(format!("seed_max[{k}] must be >= seed_min[{k}]"));
             }
         }
 
         // 3-node padding outside [box_min, box_max] guarantees all quadratic B-spline
         // stencils of particles inside [box_min, box_max] remain strictly in-bounds.
-        let origin = [
-            self.box_min[0] - 3.0 * self.dx,
-            self.box_min[1] - 3.0 * self.dx,
-            self.box_min[2] - 3.0 * self.dx,
-        ];
+        let origin =
+            [self.box_min[0] - 3.0 * self.dx, self.box_min[1] - 3.0 * self.dx, self.box_min[2] - 3.0 * self.dx];
         let mut dims = [0usize; 3];
         for k in 0..3 {
-            let n_cells = ((self.box_max[k] - self.box_min[k]) / self.dx)
-                .ceil()
-                .max(1.0) as usize;
+            let n_cells = ((self.box_max[k] - self.box_min[k]) / self.dx).ceil().max(1.0) as usize;
             dims[k] = n_cells + 7;
         }
         let n_nodes = dims[0]
@@ -535,10 +504,7 @@ impl MpmParams {
                 self.cfl * self.dx / v_bound
             }
         };
-        if self.solver_mode == SolverMode::Explicit
-            && self.material == MaterialKind::Viscous
-            && self.viscosity > 0.0
-        {
+        if self.solver_mode == SolverMode::Explicit && self.material == MaterialKind::Viscous && self.viscosity > 0.0 {
             let dt_visc = self.cfl * self.rho * self.dx * self.dx / (6.0 * self.viscosity);
             dt_crit = dt_crit.min(dt_visc);
         }
@@ -589,11 +555,7 @@ impl MpmParams {
             }
         }
         if pts.is_empty() {
-            pts.push([
-                0.5 * (lo[0] + hi[0]),
-                0.5 * (lo[1] + hi[1]),
-                0.5 * (lo[2] + hi[2]),
-            ]);
+            pts.push([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]);
         }
         Ok((pts, vol0))
     }
@@ -606,11 +568,7 @@ pub fn qrot_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let tx = 2.0 * (y * v[2] - z * v[1]);
     let ty = 2.0 * (z * v[0] - x * v[2]);
     let tz = 2.0 * (x * v[1] - y * v[0]);
-    [
-        v[0] + w * tx + (y * tz - z * ty),
-        v[1] + w * ty + (z * tx - x * tz),
-        v[2] + w * tz + (x * ty - y * tx),
-    ]
+    [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)]
 }
 
 /// Rotates a vector `v` by conjugate of unit quaternion `q` (world -> body-local).
@@ -652,11 +610,7 @@ pub fn advance_quat_f64(q: [f64; 4], angvel: [f64; 3], dt: f64) -> [f64; 4] {
 
 #[inline]
 pub fn cross_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// Evaluates analytic or voxelized signed distance `phi` (< 0 inside) and world outward unit
@@ -670,17 +624,9 @@ pub fn eval_body_sdf_f64(b: &RigidBodyState, xi: [f64; 3]) -> (f64, [f64; 3]) {
 /// normal `n_out` of a coupled rigid body at world grid node `xi`, resolving `mesh_sdf_id`
 /// against pre-registered `mesh_sdfs` when present.
 #[inline]
-pub fn eval_body_sdf_with_registry_f64(
-    b: &RigidBodyState,
-    xi: [f64; 3],
-    mesh_sdfs: &[MeshSdfGrid],
-) -> (f64, [f64; 3]) {
+pub fn eval_body_sdf_with_registry_f64(b: &RigidBodyState, xi: [f64; 3], mesh_sdfs: &[MeshSdfGrid]) -> (f64, [f64; 3]) {
     let off_w = qrot_f64(b.quat, b.offset);
-    let center_w = [
-        b.pos[0] + off_w[0],
-        b.pos[1] + off_w[1],
-        b.pos[2] + off_w[2],
-    ];
+    let center_w = [b.pos[0] + off_w[0], b.pos[1] + off_w[1], b.pos[2] + off_w[2]];
     let dx = [xi[0] - center_w[0], xi[1] - center_w[1], xi[2] - center_w[2]];
     let xl = qconj_rot_f64(b.quat, dx);
 
@@ -688,11 +634,7 @@ pub fn eval_body_sdf_with_registry_f64(
         RigidBodyKind::Sphere => {
             let r = b.dims[0].max(1e-9);
             let d = (xl[0] * xl[0] + xl[1] * xl[1] + xl[2] * xl[2]).sqrt();
-            let n = if d > 1e-12 {
-                [xl[0] / d, xl[1] / d, xl[2] / d]
-            } else {
-                [0.0, 0.0, 1.0]
-            };
+            let n = if d > 1e-12 { [xl[0] / d, xl[1] / d, xl[2] / d] } else { [0.0, 0.0, 1.0] };
             (d - r, n)
         }
         RigidBodyKind::Box => {
@@ -706,11 +648,7 @@ pub fn eval_body_sdf_with_registry_f64(
             let out_d = (ox * ox + oy * oy + oz * oz).sqrt();
             let in_d = q[0].max(q[1]).max(q[2]).min(0.0);
             let n = if out_d > 1e-12 {
-                [
-                    xl[0].signum() * ox / out_d,
-                    xl[1].signum() * oy / out_d,
-                    xl[2].signum() * oz / out_d,
-                ]
+                [xl[0].signum() * ox / out_d, xl[1].signum() * oy / out_d, xl[2].signum() * oz / out_d]
             } else if q[0] >= q[1] && q[0] >= q[2] {
                 [if xl[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0]
             } else if q[1] >= q[2] {
@@ -738,18 +676,10 @@ pub fn eval_body_sdf_with_registry_f64(
             let in_d = dr.max(dz).min(0.0);
             let (nu, nv, nz) = if out_d > 1e-12 {
                 let nr = odr / out_d;
-                let (cu, cv) = if r_perp > 1e-12 {
-                    (u / r_perp, v / r_perp)
-                } else {
-                    (1.0, 0.0)
-                };
+                let (cu, cv) = if r_perp > 1e-12 { (u / r_perp, v / r_perp) } else { (1.0, 0.0) };
                 (nr * cu, nr * cv, z.signum() * odz / out_d)
             } else if dr >= dz {
-                if r_perp > 1e-12 {
-                    (u / r_perp, v / r_perp, 0.0)
-                } else {
-                    (1.0, 0.0, 0.0)
-                }
+                if r_perp > 1e-12 { (u / r_perp, v / r_perp, 0.0) } else { (1.0, 0.0, 0.0) }
             } else {
                 (0.0, 0.0, if z >= 0.0 { 1.0 } else { -1.0 })
             };
@@ -768,36 +698,17 @@ pub fn eval_body_sdf_with_registry_f64(
             let k0 = (q0[0] * q0[0] + q0[1] * q0[1] + q0[2] * q0[2]).sqrt();
             let q1 = [xl[0] / (rx * rx), xl[1] / (ry * ry), xl[2] / (rz * rz)];
             let k1 = (q1[0] * q1[0] + q1[1] * q1[1] + q1[2] * q1[2]).sqrt();
-            let phi = if k1 > 1e-12 {
-                k0 * (k0 - 1.0) / k1
-            } else {
-                -rx.min(ry).min(rz)
-            };
-            let n = if k1 > 1e-12 {
-                [q1[0] / k1, q1[1] / k1, q1[2] / k1]
-            } else {
-                [0.0, 0.0, 1.0]
-            };
+            let phi = if k1 > 1e-12 { k0 * (k0 - 1.0) / k1 } else { -rx.min(ry).min(rz) };
+            let n = if k1 > 1e-12 { [q1[0] / k1, q1[1] / k1, q1[2] / k1] } else { [0.0, 0.0, 1.0] };
             (phi, n)
         }
         RigidBodyKind::MeshSdf => {
-            let grid = b.mesh_sdf.as_ref().or_else(|| {
-                b.mesh_sdf_id
-                    .and_then(|id| mesh_sdfs.get(id as usize))
-            });
-            if let Some(g) = grid {
-                g.eval_grad_local(xl)
-            } else {
-                (1.0, [0.0, 0.0, 1.0])
-            }
+            let grid = b.mesh_sdf.as_ref().or_else(|| b.mesh_sdf_id.and_then(|id| mesh_sdfs.get(id as usize)));
+            if let Some(g) = grid { g.eval_grad_local(xl) } else { (1.0, [0.0, 0.0, 1.0]) }
         }
         RigidBodyKind::Plane => {
             let nlen = (b.dims[0] * b.dims[0] + b.dims[1] * b.dims[1] + b.dims[2] * b.dims[2]).sqrt();
-            let n = if nlen > 1e-12 {
-                [b.dims[0] / nlen, b.dims[1] / nlen, b.dims[2] / nlen]
-            } else {
-                [0.0, 0.0, 1.0]
-            };
+            let n = if nlen > 1e-12 { [b.dims[0] / nlen, b.dims[1] / nlen, b.dims[2] / nlen] } else { [0.0, 0.0, 1.0] };
             (xl[0] * n[0] + xl[1] * n[1] + xl[2] * n[2], n)
         }
     };
@@ -819,8 +730,7 @@ pub fn mat3_mul_f64(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 #[inline]
 pub fn mat3_det_f64(m: [[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
@@ -901,17 +811,9 @@ pub fn svd3_f64(f: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
     }
 
     let n0 = (b[0][0] * b[0][0] + b[1][0] * b[1][0] + b[2][0] * b[2][0]).sqrt();
-    let u0 = if n0 > 1e-12 {
-        [b[0][0] / n0, b[1][0] / n0, b[2][0] / n0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
+    let u0 = if n0 > 1e-12 { [b[0][0] / n0, b[1][0] / n0, b[2][0] / n0] } else { [1.0, 0.0, 0.0] };
     let dot01 = u0[0] * b[0][1] + u0[1] * b[1][1] + u0[2] * b[2][1];
-    let b1 = [
-        b[0][1] - dot01 * u0[0],
-        b[1][1] - dot01 * u0[1],
-        b[2][1] - dot01 * u0[2],
-    ];
+    let b1 = [b[0][1] - dot01 * u0[0], b[1][1] - dot01 * u0[1], b[2][1] - dot01 * u0[2]];
     let n1 = (b1[0] * b1[0] + b1[1] * b1[1] + b1[2] * b1[2]).sqrt();
     let u1 = if n1 > 1e-12 {
         [b1[0] / n1, b1[1] / n1, b1[2] / n1]
@@ -929,11 +831,7 @@ pub fn svd3_f64(f: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
         [c1[0] / cn, c1[1] / cn, c1[2] / cn]
     };
     let u2 = cross_f64(u0, u1);
-    let u = [
-        [u0[0], u1[0], u2[0]],
-        [u0[1], u1[1], u2[1]],
-        [u0[2], u1[2], u2[2]],
-    ];
+    let u = [[u0[0], u1[0], u2[0]], [u0[1], u1[1], u2[1]], [u0[2], u1[2], u2[2]]];
     let sig = [
         u[0][0] * b[0][0] + u[1][0] * b[1][0] + u[2][0] * b[2][0],
         u[0][1] * b[0][1] + u[1][1] * b[1][1] + u[2][1] * b[2][1],

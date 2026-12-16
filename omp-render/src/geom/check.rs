@@ -5,7 +5,7 @@
 //! [`check_g3m`] needs a device; without one it returns a report that says so. Images and `g3m.json` go to the output
 //! directory. A path that the device lacks (mesh shaders) is reported as `skipped`, it does not fail the check.
 
-use super::bench::{self, COLOR_FORMAT, CLEAR, DEPTH_FORMAT, GeoBenchOptions, Target, compare, time_path};
+use super::bench::{self, CLEAR, COLOR_FORMAT, DEPTH_FORMAT, GeoBenchOptions, Target, compare, time_path};
 use super::cx::{TriDraw, begin_draw_pass};
 use super::expand::{ExpandCx, ExpandGpu, ExpandInput, ExpandMs};
 use super::iso::{IsoCx, IsoMs, IsoSpace, compare_meshes, cpu_isosurface};
@@ -106,7 +106,11 @@ fn png(out_dir: &Path, name: &str, w: u32, h: u32, rgba: &[u8]) {
 fn camera_of(g: &GeoMesh, cam: &crate::project::Cam, w: u32, h: u32) -> Camera {
     let n = g.rest.len().max(1) as f32;
     let c = g.rest.iter().fold([0.0f32; 3], |a, r| [a[0] + r[0] / n, a[1] + r[1] / n, a[2] + r[2] / n]);
-    let radius = g.rest.iter().map(|r| ((r[0] - c[0]).powi(2) + (r[1] - c[1]).powi(2) + (r[2] - c[2]).powi(2)).sqrt()).fold(1e-3f32, f32::max);
+    let radius = g
+        .rest
+        .iter()
+        .map(|r| ((r[0] - c[0]).powi(2) + (r[1] - c[1]).powi(2) + (r[2] - c[2]).powi(2)).sqrt())
+        .fold(1e-3f32, f32::max);
     let d = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
     let near = (0.5 * (d - radius)).max(0.01 * d).max(1e-3);
     let far = 2.0 * (d + radius);
@@ -127,7 +131,11 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
     let b = baseline::baseline_scene(&src.visuals, snap, 0, w as usize, h as usize, true);
 
     let lim = &rd.caps.mesh_limits;
-    let params = if rd.request.mesh_shaders { MeshletParams::for_limits(lim.max_mesh_output_vertices, lim.max_mesh_output_primitives) } else { MeshletParams::default() };
+    let params = if rd.request.mesh_shaders {
+        MeshletParams::for_limits(lim.max_mesh_output_vertices, lim.max_mesh_output_primitives)
+    } else {
+        MeshletParams::default()
+    };
     let mut cache = MeshletCache::new(4);
     let t0 = Instant::now();
     let g = GeoMesh::from_render_scene(&b.scene, b.cam.eye, params, AMPLITUDE, Some(&mut cache));
@@ -141,7 +149,8 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
     }
 
     let cam = camera_of(&g, &b.cam, w, h);
-    let opts = GeoBenchOptions { width: w, height: h, frames: 20, in_flight: 4, amplitude: AMPLITUDE, camera: Some(cam) };
+    let opts =
+        GeoBenchOptions { width: w, height: h, frames: 20, in_flight: 4, amplitude: AMPLITUDE, camera: Some(cam) };
     let (report, images) = bench::run_geom_bench_mesh(rd, &g, params, build_ms, &opts)?;
     let image = |name: &str| images.iter().find(|(n, _)| n == name).map(|(_, p)| p);
     for (name, rgba) in &images {
@@ -169,7 +178,10 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
         let visible = p.and_then(|p| p.visible_meshlets).unwrap_or(0);
         let fg = foreground(img);
         let (max, over) = image("cpu").map_or((0, u32::MAX), |c| compare(c, img));
-        vs_cpu.insert(name.into(), json!({ "visible_meshlets": visible, "foreground": fg, "max_channel_diff": max, "pixels_over_2": over }));
+        vs_cpu.insert(
+            name.into(),
+            json!({ "visible_meshlets": visible, "foreground": fg, "max_channel_diff": max, "pixels_over_2": over }),
+        );
         if visible == 0 {
             problems.push(format!("{name}: no visible meshlets"));
         }
@@ -246,7 +258,9 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
     .unwrap_or_else(|e| json!({ "error": e }));
     match (raster["mean_abs_diff"].as_f64(), raster["fraction_over_24"].as_f64()) {
         (Some(m), Some(f)) if m < RASTER_MEAN_DIFF && f < RASTER_FRACTION_OVER => {}
-        (Some(m), Some(f)) => problems.push(format!("GPU raster differs from the software raster: mean {m:.2}, fraction over 24 {f:.4}")),
+        (Some(m), Some(f)) => {
+            problems.push(format!("GPU raster differs from the software raster: mean {m:.2}, fraction over 24 {f:.4}"))
+        }
         _ => problems.push(format!("GPU raster failed: {}", raster["error"])),
     }
 
@@ -317,8 +331,11 @@ fn iso_params(cam: &Camera, level: f32) -> GeoParams {
 fn check_iso(rd: &RenderDevice, out_dir: &Path) -> Value {
     let mut cases = serde_json::Map::new();
     let mut pass = true;
-    for (name, solid, level) in [("sphere", false, 0.0f32), ("sphere_solid_block", true, 0.0), ("sphere_shell", false, 0.25)] {
-        let r = check_iso_case(rd, out_dir, name, solid, level).unwrap_or_else(|e| json!({ "pass": false, "error": e }));
+    for (name, solid, level) in
+        [("sphere", false, 0.0f32), ("sphere_solid_block", true, 0.0), ("sphere_shell", false, 0.25)]
+    {
+        let r =
+            check_iso_case(rd, out_dir, name, solid, level).unwrap_or_else(|e| json!({ "pass": false, "error": e }));
         pass &= r["pass"].as_bool() == Some(true);
         cases.insert(name.to_string(), r);
     }
@@ -445,14 +462,21 @@ fn check_expand(rd: &RenderDevice, out_dir: &Path) -> Value {
     let mut cases = serde_json::Map::new();
     let mut pass = true;
     for (name, input) in &inputs {
-        let r = check_expand_case(rd, out_dir, name, input, &cam).unwrap_or_else(|e| json!({ "pass": false, "error": e }));
+        let r =
+            check_expand_case(rd, out_dir, name, input, &cam).unwrap_or_else(|e| json!({ "pass": false, "error": e }));
         pass &= r["pass"].as_bool() == Some(true);
         cases.insert(name.to_string(), r);
     }
     json!({ "pass": pass, "cases": Value::Object(cases) })
 }
 
-fn check_expand_case(rd: &RenderDevice, out_dir: &Path, name: &str, input: &ExpandInput, cam: &Camera) -> Result<Value, String> {
+fn check_expand_case(
+    rd: &RenderDevice,
+    out_dir: &Path,
+    name: &str,
+    input: &ExpandInput,
+    cam: &Camera,
+) -> Result<Value, String> {
     let (w, h) = (640u32, 480u32);
     let frame = FrameUniforms::new(rd, &default_lut());
     // value range 0..1 of the field
@@ -478,7 +502,8 @@ fn check_expand_case(rd: &RenderDevice, out_dir: &Path, name: &str, input: &Expa
     let (cx_med, _, cx_pip) = time_path(rd, &opts, &mut cx_frame);
     png(out_dir, &format!("expand_{name}_cx"), w, h, &cx_img);
     let tris = ex.readback_triangles(rd, &gpu).map(|t| t.len()).ok();
-    let non_degenerate = ex.readback_triangles(rd, &gpu).map(|t| t.iter().filter(|t| t[0] != t[1] || t[1] != t[2]).count()).ok();
+    let non_degenerate =
+        ex.readback_triangles(rd, &gpu).map(|t| t.iter().filter(|t| t[0] != t[1] || t[1] != t[2]).count()).ok();
     // something was drawn
     let bg = [(CLEAR.r * 255.0).round() as i32, (CLEAR.g * 255.0).round() as i32, (CLEAR.b * 255.0).round() as i32];
     let drawn = cx_img.chunks_exact(4).filter(|p| (0..3).any(|c| (p[c] as i32 - bg[c]).abs() > 4)).count();

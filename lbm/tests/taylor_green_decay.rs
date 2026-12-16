@@ -51,7 +51,14 @@ fn decay_rate_error(n: usize) -> f64 {
             let (x, y) = (i as f64, j as f64);
             let ux = u0 * (k * x).cos() * (k * y).sin();
             let uy = -u0 * (k * x).sin() * (k * y).cos();
-            forces.extend_from_slice(&[i as f32 + 0.5, j as f32 + 0.5, 0.5, (rate * ux) as f32, (rate * uy) as f32, 0.0]);
+            forces.extend_from_slice(&[
+                i as f32 + 0.5,
+                j as f32 + 0.5,
+                0.5,
+                (rate * ux) as f32,
+                (rate * uy) as f32,
+                0.0,
+            ]);
         }
     }
     cli.send_payload(&format!("VFORCE 0 {}", n * n), &forces);

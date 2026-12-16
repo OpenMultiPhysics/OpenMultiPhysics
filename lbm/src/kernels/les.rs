@@ -29,8 +29,7 @@ pub const SMAGORINSKY_PR_T: f32 = 0.85;
 pub const SMAGORINSKY_TAU_T_SCALE: f32 = 4.0 / (3.0 * SMAGORINSKY_PR_T);
 
 /// Closed-form quadratic prefactor `18 * sqrt(2) * C_s^2` (`c_s^2 = 1/3`).
-pub const SMAGORINSKY_PREFACTOR: f32 =
-    18.0 * std::f32::consts::SQRT_2 * SMAGORINSKY_CS * SMAGORINSKY_CS;
+pub const SMAGORINSKY_PREFACTOR: f32 = 18.0 * std::f32::consts::SQRT_2 * SMAGORINSKY_CS * SMAGORINSKY_CS;
 
 /// Computes the Smagorinsky–Lilly effective relaxation time `\tau_{\text{eff}}` on device
 /// (Hou et al. 1996):
@@ -66,15 +65,7 @@ pub fn tau_smagorinsky_host(tau0: f64, rho: f64, pi_norm_f: f64) -> f64 {
 /// Uses 10 steps of monotone 1D bisection over `[\min(\tau_0, \tau_\infty), \max(\tau_0, \tau_\infty)]`
 /// so both shear-thinning (`n < 1`) and shear-thickening (`n > 1`) regimes converge unconditionally.
 #[cube]
-pub fn tau_carreau_yasuda(
-    nu0: f32,
-    nu_inf: f32,
-    lambda: f32,
-    cy_n: f32,
-    cy_a: f32,
-    rho: f32,
-    pi_norm_f: f32,
-) -> f32 {
+pub fn tau_carreau_yasuda(nu0: f32, nu_inf: f32, lambda: f32, cy_n: f32, cy_a: f32, rho: f32, pi_norm_f: f32) -> f32 {
     let t_a = (3.0_f32 * nu0 + 0.5_f32).clamp(0.51_f32, 5.0_f32);
     let t_b = (3.0_f32 * nu_inf + 0.5_f32).clamp(0.51_f32, 5.0_f32);
     let mut lo = if t_a < t_b { t_a } else { t_b };
@@ -87,11 +78,7 @@ pub fn tau_carreau_yasuda(
     for _it in 0usize..10usize {
         let mid = 0.5_f32 * (lo + hi);
         let ld = lambda * (c_strain / mid);
-        let term_a = if ld > 1.0e-12_f32 {
-            (a_safe * ld.ln()).clamp(-40.0_f32, 40.0_f32).exp()
-        } else {
-            0.0_f32
-        };
+        let term_a = if ld > 1.0e-12_f32 { (a_safe * ld.ln()).clamp(-40.0_f32, 40.0_f32).exp() } else { 0.0_f32 };
         let base = 1.0_f32 + term_a;
         let fac = (exp_p * base.ln()).clamp(-40.0_f32, 40.0_f32).exp();
         let nu_cy = nu_inf + (nu0 - nu_inf) * fac;

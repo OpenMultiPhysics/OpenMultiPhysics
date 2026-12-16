@@ -1,0 +1,1023 @@
+//! Rigid/resting object force accumulators, moving-solid re-voxelization, and free-surface pools.
+
+use super::{
+    MultiDomainRuntime, SubRestAccumulator, global_to_interior_and_halo1_subs, group_global_cells_by_sub,
+    pad_local_idx, scatter_interior_into,
+};
+use crate::domain::reduce::reduce_obj_forces;
+use crate::gpu::staging::HostStaging;
+use crate::host::engine::{FaceConfig, run_kernel};
+use crate::host::objects::{LbmObject, arm, coords};
+use crate::kernels::core::{CoreLaunchCfg, launch_apply_boundary_equil};
+use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
+use crate::kernels::thermal::{ThermalLaunchCfg, launch_thermal_apply_boundary_equil};
+use crate::kernels::voxel::{
+    launch_add_mass, launch_classify_moving_cells_sub, launch_force_cells_ext, launch_pool_cells_ext, launch_refill,
+    launch_set_u_cells, launch_wall_dv,
+};
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+use std::collections::BTreeMap;
+
+/// Snapshot captured before moving-solid re-voxelization across sub-domains.
+pub struct MovePoolSnapshot {
+    pub grouped: Vec<Vec<(usize, u32, u32)>>,
+    pub pb: Vec<f32>,
+    pub tb: Vec<f32>,
+    pub u_cl: Vec<f32>,
+    pub d_cl_subs: Vec<Option<Handle>>,
+    pub d_pool_subs: Vec<Option<Handle>>,
+    pub d_tpool_subs: Vec<Option<Handle>>,
+}
+
+impl MultiDomainRuntime {
+    // ---- Rigid / Resting Objects & Moving-Solid Re-voxelization -------------------------------
+
+    pub fn evaluate_object_list(
+        &self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        t_now: u64,
+        objects: &mut BTreeMap<u16, LbmObject>,
+        ids: &[u16],
+    ) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let g_dims = self.grid.global;
+        let mut sub_lists: Vec<Vec<(u16, u32, u32, [f32; 3])>> = vec![Vec::new(); self.subs.len()];
+        for &id in ids {
+            let obj = &objects[&id];
+            let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
+            for &gc in &obj.force_cells {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                sub_lists[sid].push((id, gc, lc, c_ref));
+            }
+        }
+
+        let mut per_obj_dom: BTreeMap<u16, Vec<([f64; 3], [f64; 3], u64)>> = BTreeMap::new();
+        for &id in ids {
+            per_obj_dom.insert(id, Vec::new());
+        }
+
+        for (sid, items) in sub_lists.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let sub = &self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let n = items.len();
+            let lcells: Vec<u32> = items.iter().map(|x| x.2).collect();
+            let d_cells = HostStaging::upload_slice(client, &lcells);
+            let zeros = vec![0.0_f32; n];
+            let d_fx = HostStaging::upload_slice(client, &zeros);
+            let d_fy = HostStaging::upload_slice(client, &zeros);
+            let d_fz = HostStaging::upload_slice(client, &zeros);
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_force_cells_ext(moving_sub)", || {
+                launch_force_cells_ext(
+                    client, sub.ccfg, t_now, &sub.fi, &sub.flags, &sub.u, fs_phi, &d_cells, n as u32, &d_fx, &d_fy,
+                    &d_fz, false,
+                );
+            })?;
+            let raw = HostStaging::read_many_sync(client, vec![d_fx, d_fy, d_fz])?;
+            let fx = f32::from_bytes(&raw[0]);
+            let fy = f32::from_bytes(&raw[1]);
+            let fz = f32::from_bytes(&raw[2]);
+
+            let mut local_sums: BTreeMap<u16, ([f64; 3], [f64; 3])> = BTreeMap::new();
+            for (k, &(id, gc, _, c_ref)) in items.iter().enumerate() {
+                let (cx, cy, cz) = coords(gc, g_dims[0], g_dims[1]);
+                let r = arm(faces, g_dims[0], g_dims[1], g_dims[2], cx, cy, cz, c_ref);
+                let (fxk, fyk, fzk) = (fx[k] as f64, fy[k] as f64, fz[k] as f64);
+                let e = local_sums.entry(id).or_insert(([0.0; 3], [0.0; 3]));
+                e.0[0] += fxk;
+                e.0[1] += fyk;
+                e.0[2] += fzk;
+                e.1[0] += r[1] * fzk - r[2] * fyk;
+                e.1[1] += r[2] * fxk - r[0] * fzk;
+                e.1[2] += r[0] * fyk - r[1] * fxk;
+            }
+            for (id, (sf, st)) in local_sums {
+                per_obj_dom.get_mut(&id).unwrap().push((sf, st, 0));
+            }
+        }
+
+        for &id in ids {
+            let (sf, st, _) = reduce_obj_forces(&per_obj_dom[&id]);
+            if let Some(obj) = objects.get_mut(&id) {
+                for a in 0..3 {
+                    obj.s_f[a] += sf[a];
+                    obj.s_t[a] += st[a];
+                }
+                obj.n_f += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rebuild_rest_accumulator(&mut self, clients: &[Client], objects: &BTreeMap<u16, LbmObject>) {
+        let g_dims = self.grid.global;
+        let mut per_sub_obj: Vec<BTreeMap<u16, Vec<(u32, u32)>>> = vec![BTreeMap::new(); self.subs.len()];
+        for (&id, obj) in objects {
+            if obj.posed && !obj.moving() && obj.vox.is_some() {
+                for &gc in &obj.force_cells {
+                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                    per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                }
+            }
+        }
+
+        for (sid, by_obj) in per_sub_obj.into_iter().enumerate() {
+            let mut flat_global_cells = Vec::new();
+            let mut flat_local_cells = Vec::new();
+            let mut entries = Vec::new();
+            for (id, pairs) in by_obj {
+                let start = flat_local_cells.len();
+                let len = pairs.len();
+                for (gc, lc) in pairs {
+                    flat_global_cells.push(gc);
+                    flat_local_cells.push(lc);
+                }
+                entries.push((id, start, len));
+            }
+            let total_cells = flat_local_cells.len() as u32;
+            let sub = &mut self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let acc = if total_cells == 0 {
+                SubRestAccumulator {
+                    cells_handle: HostStaging::upload_slice(client, &[0_u32]),
+                    fx_handle: HostStaging::upload_slice(client, &[0.0_f32]),
+                    fy_handle: HostStaging::upload_slice(client, &[0.0_f32]),
+                    fz_handle: HostStaging::upload_slice(client, &[0.0_f32]),
+                    cap: 1,
+                    flat_global_cells,
+                    entries,
+                    total_cells: 0,
+                }
+            } else {
+                let zeros = vec![0.0_f32; flat_local_cells.len()];
+                SubRestAccumulator {
+                    cells_handle: HostStaging::upload_slice(client, &flat_local_cells),
+                    fx_handle: HostStaging::upload_slice(client, &zeros),
+                    fy_handle: HostStaging::upload_slice(client, &zeros),
+                    fz_handle: HostStaging::upload_slice(client, &zeros),
+                    cap: flat_local_cells.len(),
+                    flat_global_cells,
+                    entries,
+                    total_cells,
+                }
+            };
+            sub.rest_acc = Some(acc);
+        }
+    }
+
+    pub fn rebuild_moving_accumulator(&mut self, clients: &[Client], objects: &BTreeMap<u16, LbmObject>) {
+        let g_dims = self.grid.global;
+        let mut per_sub_obj: Vec<BTreeMap<u16, Vec<(u32, u32)>>> = vec![BTreeMap::new(); self.subs.len()];
+        for (&id, obj) in objects {
+            if obj.vox.is_some() && obj.vox_moving() {
+                for &gc in &obj.force_cells {
+                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                    per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                }
+            }
+        }
+
+        for (sid, by_obj) in per_sub_obj.into_iter().enumerate() {
+            let mut flat_global_cells = Vec::new();
+            let mut flat_local_cells = Vec::new();
+            let mut entries = Vec::new();
+            for (id, pairs) in by_obj {
+                let start = flat_local_cells.len();
+                let len = pairs.len();
+                for (gc, lc) in pairs {
+                    flat_global_cells.push(gc);
+                    flat_local_cells.push(lc);
+                }
+                entries.push((id, start, len));
+            }
+            let total_cells = flat_local_cells.len() as u32;
+            let sub = &mut self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let reuse = sub.mov_acc.as_ref().is_some_and(|prev| prev.cap >= flat_local_cells.len() && prev.cap > 0);
+            if reuse {
+                let prev = sub.mov_acc.as_mut().unwrap();
+                if total_cells > 0 {
+                    HostStaging::write_bytes(client, &prev.cells_handle, bytemuck::cast_slice(&flat_local_cells));
+                }
+                prev.flat_global_cells = flat_global_cells;
+                prev.entries = entries;
+                prev.total_cells = total_cells;
+            } else {
+                let cap = flat_local_cells.len().next_power_of_two().max(64);
+                let mut cells_pad = vec![0_u32; cap];
+                cells_pad[..flat_local_cells.len()].copy_from_slice(&flat_local_cells);
+                let zeros = vec![0.0_f32; cap];
+                sub.mov_acc = Some(SubRestAccumulator {
+                    cells_handle: HostStaging::upload_slice(client, &cells_pad),
+                    fx_handle: HostStaging::upload_slice(client, &zeros),
+                    fy_handle: HostStaging::upload_slice(client, &zeros),
+                    fz_handle: HostStaging::upload_slice(client, &zeros),
+                    cap,
+                    flat_global_cells,
+                    entries,
+                    total_cells,
+                });
+            }
+        }
+    }
+
+    pub fn step_moving_forces(&self, clients: &[Client], t_now: u64, accumulate: bool) -> Result<(), String> {
+        for sub in &self.subs {
+            let Some(ref acc) = sub.mov_acc else {
+                continue;
+            };
+            if acc.total_cells == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_force_cells_ext(mov_sub)", || {
+                launch_force_cells_ext(
+                    client,
+                    sub.ccfg,
+                    t_now,
+                    &sub.fi,
+                    &sub.flags,
+                    &sub.u,
+                    fs_phi,
+                    &acc.cells_handle,
+                    acc.total_cells,
+                    &acc.fx_handle,
+                    &acc.fy_handle,
+                    &acc.fz_handle,
+                    accumulate,
+                );
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn fold_moving_accumulator(
+        &self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        objects: &mut BTreeMap<u16, LbmObject>,
+        mov_steps: u64,
+    ) -> Result<(), String> {
+        let g_dims = self.grid.global;
+        let mut per_obj_dom: BTreeMap<u16, Vec<([f64; 3], [f64; 3], u64)>> = BTreeMap::new();
+        for (&id, obj) in objects.iter() {
+            if obj.vox.is_some() && obj.vox_moving() {
+                per_obj_dom.insert(id, Vec::new());
+            }
+        }
+
+        for sub in &self.subs {
+            let Some(ref acc) = sub.mov_acc else {
+                continue;
+            };
+            if acc.total_cells == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let raw = HostStaging::read_many_sync(
+                client,
+                vec![acc.fx_handle.clone(), acc.fy_handle.clone(), acc.fz_handle.clone()],
+            )?;
+            let fx = f32::from_bytes(&raw[0]);
+            let fy = f32::from_bytes(&raw[1]);
+            let fz = f32::from_bytes(&raw[2]);
+
+            for &(id, start, len) in &acc.entries {
+                let Some(obj) = objects.get(&id) else {
+                    continue;
+                };
+                let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
+                let mut sf = [0.0_f64; 3];
+                let mut st = [0.0_f64; 3];
+                for k in start..(start + len) {
+                    let (cx, cy, cz) = coords(acc.flat_global_cells[k], g_dims[0], g_dims[1]);
+                    let r = arm(faces, g_dims[0], g_dims[1], g_dims[2], cx, cy, cz, c_ref);
+                    let (fxk, fyk, fzk) = (fx[k] as f64, fy[k] as f64, fz[k] as f64);
+                    sf[0] += fxk;
+                    sf[1] += fyk;
+                    sf[2] += fzk;
+                    st[0] += r[1] * fzk - r[2] * fyk;
+                    st[1] += r[2] * fxk - r[0] * fzk;
+                    st[2] += r[0] * fyk - r[1] * fxk;
+                }
+                per_obj_dom.entry(id).or_default().push((sf, st, 0));
+            }
+        }
+
+        for (id, list) in per_obj_dom {
+            let (sf, st, _) = reduce_obj_forces(&list);
+            if let Some(obj) = objects.get_mut(&id) {
+                for a in 0..3 {
+                    obj.s_f[a] += sf[a];
+                    obj.s_t[a] += st[a];
+                }
+                obj.n_f += mov_steps;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn step_rest_forces(&self, clients: &[Client], t_now: u64) -> Result<(), String> {
+        for sub in &self.subs {
+            let Some(ref acc) = sub.rest_acc else {
+                continue;
+            };
+            if acc.total_cells == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_force_cells_ext(rest_sub)", || {
+                launch_force_cells_ext(
+                    client,
+                    sub.ccfg,
+                    t_now,
+                    &sub.fi,
+                    &sub.flags,
+                    &sub.u,
+                    fs_phi,
+                    &acc.cells_handle,
+                    acc.total_cells,
+                    &acc.fx_handle,
+                    &acc.fy_handle,
+                    &acc.fz_handle,
+                    true,
+                );
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn fold_rest_accumulator(
+        &self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        objects: &mut BTreeMap<u16, LbmObject>,
+        rest_steps: u64,
+    ) -> Result<(), String> {
+        let g_dims = self.grid.global;
+        let mut per_obj_dom: BTreeMap<u16, Vec<([f64; 3], [f64; 3], u64)>> = BTreeMap::new();
+        for (&id, obj) in objects.iter() {
+            if obj.posed && !obj.moving() && obj.vox.is_some() {
+                per_obj_dom.insert(id, Vec::new());
+            }
+        }
+
+        for sub in &self.subs {
+            let Some(ref acc) = sub.rest_acc else {
+                continue;
+            };
+            if acc.total_cells == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let raw = HostStaging::read_many_sync(
+                client,
+                vec![acc.fx_handle.clone(), acc.fy_handle.clone(), acc.fz_handle.clone()],
+            )?;
+            let fx = f32::from_bytes(&raw[0]);
+            let fy = f32::from_bytes(&raw[1]);
+            let fz = f32::from_bytes(&raw[2]);
+
+            for &(id, start, len) in &acc.entries {
+                let Some(obj) = objects.get(&id) else {
+                    continue;
+                };
+                let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
+                let mut sf = [0.0_f64; 3];
+                let mut st = [0.0_f64; 3];
+                for k in start..(start + len) {
+                    let (cx, cy, cz) = coords(acc.flat_global_cells[k], g_dims[0], g_dims[1]);
+                    let r = arm(faces, g_dims[0], g_dims[1], g_dims[2], cx, cy, cz, c_ref);
+                    let (fxk, fyk, fzk) = (fx[k] as f64, fy[k] as f64, fz[k] as f64);
+                    sf[0] += fxk;
+                    sf[1] += fyk;
+                    sf[2] += fzk;
+                    st[0] += r[1] * fzk - r[2] * fyk;
+                    st[1] += r[2] * fxk - r[0] * fzk;
+                    st[2] += r[0] * fyk - r[1] * fxk;
+                }
+                per_obj_dom.entry(id).or_default().push((sf, st, 0));
+            }
+
+            let zeros = vec![0.0_f32; acc.total_cells as usize];
+            let zb: &[u8] = bytemuck::cast_slice(&zeros);
+            HostStaging::write_bytes(client, &acc.fx_handle, zb);
+            HostStaging::write_bytes(client, &acc.fy_handle, zb);
+            HostStaging::write_bytes(client, &acc.fz_handle, zb);
+        }
+
+        for (id, list) in per_obj_dom {
+            let (sf, st, _) = reduce_obj_forces(&list);
+            if let Some(obj) = objects.get_mut(&id) {
+                for a in 0..3 {
+                    obj.s_f[a] += sf[a];
+                    obj.s_t[a] += st[a];
+                }
+                obj.n_f += rest_steps;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unplace_object_gpu(
+        &mut self,
+        clients: &[Client],
+        _cfg: CoreLaunchCfg,
+        alpha: f32,
+        thermal: bool,
+        t: u64,
+        host_flags: &mut [u32],
+        u_cells: &[u32],
+        u_xyz: &[f32],
+        restored_rho: &[(usize, f32)],
+        restored_t: &[(usize, f32)],
+        need_equil_restore: bool,
+    ) -> Result<(), String> {
+        let g_dims = self.grid.global;
+        let h = self.grid.halo_width;
+        self.upload_host_flags_and_swap(clients, g_dims, host_flags, h)?;
+
+        if !restored_rho.is_empty() {
+            let mut by_sub: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+            for &(nu, rv) in restored_rho {
+                let (gx, gy, gz) = coords(nu as u32, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                by_sub.entry(sid).or_default().push((lc, rv));
+            }
+            for (sid, entries) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let mut rho_pad: Vec<f32> = HostStaging::read_typed(client, sub.rho.clone())?;
+                for (lc, rv) in entries {
+                    rho_pad[lc as usize] = rv;
+                }
+                HostStaging::write_bytes(client, &sub.rho, bytemuck::cast_slice(&rho_pad));
+            }
+            self.swap_rho_halo(clients, h)?;
+        }
+
+        if thermal && !restored_t.is_empty() {
+            let mut by_sub: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+            for &(nu, tv) in restored_t {
+                let (gx, gy, gz) = coords(nu as u32, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                by_sub.entry(sid).or_default().push((lc, tv));
+            }
+            for (sid, entries) in by_sub {
+                let sub = &self.subs[sid];
+                if let Some(ref th) = sub.t_buf {
+                    let client = &clients[sub.spec.device_slot];
+                    let mut t_pad: Vec<f32> = HostStaging::read_typed(client, th.clone())?;
+                    for (lc, tv) in entries {
+                        t_pad[lc as usize] = tv;
+                    }
+                    HostStaging::write_bytes(client, th, bytemuck::cast_slice(&t_pad));
+                }
+            }
+            self.swap_t_buf_halo(clients, h)?;
+        }
+
+        if !u_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>)> = BTreeMap::new();
+            for (idx, &gc) in u_cells.iter().enumerate() {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new()));
+                e.0.push(lc);
+                e.1.extend_from_slice(&u_xyz[idx * 3..idx * 3 + 3]);
+            }
+            for (sid, (lcells, lxyz)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let dc = HostStaging::upload_slice(client, &lcells);
+                let du = HostStaging::upload_slice(client, &lxyz);
+                run_kernel("launch_set_u_cells(unplace_sub)", || {
+                    launch_set_u_cells(client, sub.ccfg, &sub.u, &dc, &du, lcells.len() as u32);
+                })?;
+            }
+            self.swap_u_halo(clients, h)?;
+        }
+
+        if need_equil_restore {
+            for sub in &self.subs {
+                let client = &clients[sub.spec.device_slot];
+                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
+                        })?;
+                    }
+                }
+            }
+        }
+
+        for sub in &self.subs {
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
+                    &clients[sub.spec.device_slot],
+                    sub.ccfg,
+                    &sub.flags,
+                    &sub.u,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_flags_halo(clients, h)?;
+        self.sync_all_clients(clients)?;
+        self.sync_host_flags_from_gpu(clients, g_dims, host_flags)
+    }
+
+    pub fn put_object_gpu(
+        &mut self,
+        clients: &[Client],
+        host_flags: &mut [u32],
+        cells: &[u32],
+        u_xyz: &[f32],
+    ) -> Result<(), String> {
+        let g_dims = self.grid.global;
+        let h = self.grid.halo_width;
+        self.upload_host_flags_and_swap(clients, g_dims, host_flags, h)?;
+
+        if !cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>)> = BTreeMap::new();
+            for (idx, &gc) in cells.iter().enumerate() {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new()));
+                e.0.push(lc);
+                e.1.extend_from_slice(&u_xyz[idx * 3..idx * 3 + 3]);
+            }
+            for (sid, (lcells, lxyz)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let dc = HostStaging::upload_slice(client, &lcells);
+                let du = HostStaging::upload_slice(client, &lxyz);
+                run_kernel("launch_set_u_cells(put_sub)", || {
+                    launch_set_u_cells(client, sub.ccfg, &sub.u, &dc, &du, lcells.len() as u32);
+                })?;
+            }
+            self.swap_u_halo(clients, h)?;
+        }
+
+        for sub in &self.subs {
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
+                    &clients[sub.spec.device_slot],
+                    sub.ccfg,
+                    &sub.flags,
+                    &sub.u,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_flags_halo(clients, h)?;
+        self.sync_all_clients(clients)?;
+        self.sync_host_flags_from_gpu(clients, g_dims, host_flags)
+    }
+
+    /// Snapshots `pool_cells`, optional `pool_thermal`, and `u` for a global cell list `cl`.
+    pub fn snapshot_pool_before_move(
+        &self,
+        clients: &[Client],
+        alpha: f32,
+        thermal: bool,
+        t: u64,
+        cl: &[u32],
+    ) -> Result<MovePoolSnapshot, String> {
+        let g_dims = self.grid.global;
+        let grouped = group_global_cells_by_sub(&self.grid, cl);
+        let nb = cl.len();
+        let mut pb = vec![0.0_f32; 4 * nb];
+        let mut tb = if thermal { vec![0.0_f32; nb] } else { Vec::new() };
+        let mut u_cl = vec![0.0_f32; 3 * nb];
+
+        let mut d_cl_subs: Vec<Option<Handle>> = vec![None; self.subs.len()];
+        let mut d_pool_subs: Vec<Option<Handle>> = vec![None; self.subs.len()];
+        let mut d_tpool_subs: Vec<Option<Handle>> = vec![None; self.subs.len()];
+
+        for (sid, entries) in grouped.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let sub = &self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let lcells: Vec<u32> = entries.iter().map(|&(_, _, lc)| lc).collect();
+            let nl = lcells.len();
+            let d_cl = HostStaging::upload_slice(client, &lcells);
+            let d_pool = HostStaging::upload_slice(client, &vec![0.0_f32; 4 * nl]);
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_pool_cells(before_sub)", || {
+                launch_pool_cells_ext(
+                    client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.u, fs_phi, &d_cl, nl as u32, &d_pool,
+                );
+            })?;
+            let d_tp = if thermal {
+                let dt = HostStaging::upload_slice(client, &vec![0.0_f32; nl]);
+                let gi = sub.gi.as_ref().expect("thermal gi");
+                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                run_kernel("launch_pool_thermal(before_sub)", || {
+                    launch_pool_thermal(client, tcfg, t, gi, &sub.u, &sub.flags, &d_cl, nl as u32, &dt);
+                })?;
+                Some(dt)
+            } else {
+                None
+            };
+            HostStaging::sync(client)?;
+            let pb_sub: Vec<f32> = HostStaging::read_typed(client, d_pool.clone())?;
+            let tb_sub =
+                d_tp.as_ref().map(|h| HostStaging::read_typed(client, h.clone())).transpose()?.unwrap_or_default();
+            let u_sub: Vec<f32> = HostStaging::read_typed(client, sub.u.clone())?;
+            let n_pad = sub.spec.padded_cells() as usize;
+
+            for (i, &(k_global, _, lc)) in entries.iter().enumerate() {
+                pb[4 * k_global..4 * k_global + 4].copy_from_slice(&pb_sub[4 * i..4 * i + 4]);
+                if thermal {
+                    tb[k_global] = tb_sub[i];
+                }
+                let lcu = lc as usize;
+                u_cl[3 * k_global] = u_sub[lcu];
+                u_cl[3 * k_global + 1] = u_sub[n_pad + lcu];
+                u_cl[3 * k_global + 2] = u_sub[2 * n_pad + lcu];
+            }
+
+            d_cl_subs[sid] = Some(d_cl);
+            d_pool_subs[sid] = Some(d_pool);
+            d_tpool_subs[sid] = d_tp;
+        }
+        let _ = g_dims;
+
+        Ok(MovePoolSnapshot { grouped, pb, tb, u_cl, d_cl_subs, d_pool_subs, d_tpool_subs })
+    }
+
+    pub fn apply_move_and_pool_after(
+        &mut self,
+        clients: &[Client],
+        _cfg: CoreLaunchCfg,
+        alpha: f32,
+        thermal: bool,
+        t: u64,
+        host_flags: &mut [u32],
+        snap: &MovePoolSnapshot,
+        restored_rho: &[(usize, f32)],
+        restored_t: &[(usize, f32)],
+        u_upd_cells: &[u32],
+        u_upd_xyz: &[f32],
+        refill_cells: &[u32],
+        refill_rhos: &[f32],
+        refill_u_old: &[f32],
+        refill_t_vals: &[f32],
+        need_equil_restore: bool,
+        wall_dv_cells: &[u32],
+        wall_dv_du: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let g_dims = self.grid.global;
+        let h = self.grid.halo_width;
+
+        self.upload_host_flags_and_swap(clients, g_dims, host_flags, h)?;
+
+        if !restored_rho.is_empty() {
+            let mut by_sub: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+            for &(nu, rv) in restored_rho {
+                let (gx, gy, gz) = coords(nu as u32, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                by_sub.entry(sid).or_default().push((pad_local_idx(&self.subs[sid].spec, lx, ly, lz), rv));
+            }
+            for (sid, entries) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let mut rho_pad: Vec<f32> = HostStaging::read_typed(client, sub.rho.clone())?;
+                for (lc, rv) in entries {
+                    rho_pad[lc as usize] = rv;
+                }
+                HostStaging::write_bytes(client, &sub.rho, bytemuck::cast_slice(&rho_pad));
+            }
+            self.swap_rho_halo(clients, h)?;
+        }
+
+        if thermal && !restored_t.is_empty() {
+            let mut by_sub: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+            for &(nu, tv) in restored_t {
+                let (gx, gy, gz) = coords(nu as u32, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                by_sub.entry(sid).or_default().push((pad_local_idx(&self.subs[sid].spec, lx, ly, lz), tv));
+            }
+            for (sid, entries) in by_sub {
+                let sub = &self.subs[sid];
+                if let Some(ref th) = sub.t_buf {
+                    let client = &clients[sub.spec.device_slot];
+                    let mut t_pad: Vec<f32> = HostStaging::read_typed(client, th.clone())?;
+                    for (lc, tv) in entries {
+                        t_pad[lc as usize] = tv;
+                    }
+                    HostStaging::write_bytes(client, th, bytemuck::cast_slice(&t_pad));
+                }
+            }
+            self.swap_t_buf_halo(clients, h)?;
+        }
+
+        if !u_upd_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>)> = BTreeMap::new();
+            for (idx, &gc) in u_upd_cells.iter().enumerate() {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new()));
+                e.0.push(lc);
+                e.1.extend_from_slice(&u_upd_xyz[idx * 3..idx * 3 + 3]);
+            }
+            for (sid, (lcells, lxyz)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let dc = HostStaging::upload_slice(client, &lcells);
+                let du = HostStaging::upload_slice(client, &lxyz);
+                run_kernel("launch_set_u_cells(move_sub)", || {
+                    launch_set_u_cells(client, sub.ccfg, &sub.u, &dc, &du, lcells.len() as u32);
+                })?;
+            }
+            self.swap_u_halo(clients, h)?;
+        }
+
+        if !refill_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>)> = BTreeMap::new();
+            for (idx, &gc) in refill_cells.iter().enumerate() {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                for (sid, lc) in global_to_interior_and_halo1_subs(&self.grid, gx, gy, gz) {
+                    let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+                    e.0.push(lc);
+                    e.1.push(refill_rhos[idx]);
+                    e.2.extend_from_slice(&refill_u_old[idx * 3..idx * 3 + 3]);
+                    if thermal {
+                        e.3.push(refill_t_vals[idx]);
+                    }
+                }
+            }
+            for (sid, (lcells, lrhos, lu, lt)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let d_rc = HostStaging::upload_slice(client, &lcells);
+                let d_rr = HostStaging::upload_slice(client, &lrhos);
+                let d_ru = HostStaging::upload_slice(client, &lu);
+                run_kernel("launch_refill(sub)", || {
+                    launch_refill(
+                        client,
+                        sub.ccfg,
+                        t,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.rho,
+                        &sub.u,
+                        &d_rc,
+                        &d_rr,
+                        &d_ru,
+                        lcells.len() as u32,
+                    );
+                })?;
+                if thermal {
+                    let gi = sub.gi.as_ref().expect("thermal gi");
+                    let th = sub.t_buf.as_ref().expect("thermal t_buf");
+                    let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                    let d_rt = HostStaging::upload_slice(client, &lt);
+                    run_kernel("launch_trefill(sub)", || {
+                        launch_trefill(client, tcfg, t, gi, &sub.flags, th, &sub.u, &d_rc, &d_rt, lcells.len() as u32);
+                    })?;
+                }
+            }
+        }
+
+        if need_equil_restore {
+            for sub in &self.subs {
+                let client = &clients[sub.spec.device_slot];
+                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
+                        })?;
+                    }
+                }
+            }
+        }
+
+        if !wall_dv_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>)> = BTreeMap::new();
+            for (idx, &gc) in wall_dv_cells.iter().enumerate() {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                for (sid, lc) in global_to_interior_and_halo1_subs(&self.grid, gx, gy, gz) {
+                    let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new()));
+                    e.0.push(lc);
+                    e.1.extend_from_slice(&wall_dv_du[idx * 3..idx * 3 + 3]);
+                }
+            }
+            for (sid, (lcells, ldu)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let d_wc = HostStaging::upload_slice(client, &lcells);
+                let d_du = HostStaging::upload_slice(client, &ldu);
+                run_kernel("launch_wall_dv(sub)", || {
+                    launch_wall_dv(client, sub.ccfg, t, &sub.fi, &sub.flags, &d_wc, &d_du, lcells.len() as u32);
+                })?;
+                if thermal {
+                    let gi = sub.gi.as_ref().expect("thermal gi");
+                    let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                    run_kernel("launch_wall_dv_thermal(sub)", || {
+                        launch_wall_dv_thermal(client, tcfg, t, gi, &sub.flags, &d_wc, &d_du, lcells.len() as u32);
+                    })?;
+                }
+            }
+        }
+
+        for sub in &self.subs {
+            run_kernel("launch_classify_moving_cells_sub", || {
+                launch_classify_moving_cells_sub(
+                    &clients[sub.spec.device_slot],
+                    sub.ccfg,
+                    &sub.flags,
+                    &sub.u,
+                    sub.ibox,
+                );
+            })?;
+        }
+        self.swap_flags_halo(clients, h)?;
+        self.swap_rho_halo(clients, h)?;
+        self.swap_u_halo(clients, h)?;
+        if thermal {
+            self.swap_t_buf_halo(clients, h)?;
+        }
+        self.sync_all_clients(clients)?;
+        self.sync_host_flags_from_gpu(clients, g_dims, host_flags)?;
+
+        let nb = snap.pb.len() / 4;
+        let mut pa = vec![0.0_f32; 4 * nb];
+        let mut ta = if thermal { vec![0.0_f32; nb] } else { Vec::new() };
+        for (sid, entries) in snap.grouped.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let sub = &self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let d_cl = snap.d_cl_subs[sid].as_ref().unwrap();
+            let d_pool = snap.d_pool_subs[sid].as_ref().unwrap();
+            let nl = entries.len() as u32;
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_pool_cells(after_sub)", || {
+                launch_pool_cells_ext(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.u, fs_phi, d_cl, nl, d_pool);
+            })?;
+            if let Some(ref d_tp) = snap.d_tpool_subs[sid] {
+                let gi = sub.gi.as_ref().expect("thermal gi");
+                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                run_kernel("launch_pool_thermal(after_sub)", || {
+                    launch_pool_thermal(client, tcfg, t, gi, &sub.u, &sub.flags, d_cl, nl, d_tp);
+                })?;
+            }
+            HostStaging::sync(client)?;
+            let pa_sub: Vec<f32> = HostStaging::read_typed(client, d_pool.clone())?;
+            let ta_sub = snap.d_tpool_subs[sid]
+                .as_ref()
+                .map(|h| HostStaging::read_typed(client, h.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            for (i, &(k_global, _, _)) in entries.iter().enumerate() {
+                pa[4 * k_global..4 * k_global + 4].copy_from_slice(&pa_sub[4 * i..4 * i + 4]);
+                if thermal {
+                    ta[k_global] = ta_sub[i];
+                }
+            }
+        }
+        Ok((pa, ta))
+    }
+
+    /// Reads global `phi` and `mass` fields across all free-surface subdomains.
+    pub fn read_fs_phi_mass(&self, clients: &[Client]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let g_dims = self.grid.global;
+        let n_global = (g_dims[0] as usize) * (g_dims[1] as usize) * (g_dims[2] as usize);
+        let mut phi_g = vec![0.0_f32; n_global];
+        let mut mass_g = vec![0.0_f32; n_global];
+        let p_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.fs.as_ref().map(|fs| fs.phi.clone())).collect();
+        let m_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.fs.as_ref().map(|fs| fs.mass.clone())).collect();
+        if p_hs.len() == self.subs.len() {
+            let raw_p = self.read_handles_batched(clients, &p_hs)?;
+            let raw_m = self.read_handles_batched(clients, &m_hs)?;
+            for (sid, sub) in self.subs.iter().enumerate() {
+                scatter_interior_into(f32::from_bytes(&raw_p[sid]), &sub.spec, &mut phi_g, g_dims, 1);
+                scatter_interior_into(f32::from_bytes(&raw_m[sid]), &sub.spec, &mut mass_g, g_dims, 1);
+            }
+        }
+        Ok((phi_g, mass_g))
+    }
+
+    /// Writes sparse global `(gc, phi, mass)` entries to owning subdomains and refreshes FS halos.
+    pub fn write_fs_phi_mass_entries(&mut self, clients: &[Client], entries: &[(u32, f32, f32)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let g_dims = self.grid.global;
+        let mut by_sub: BTreeMap<usize, Vec<(u32, f32, f32)>> = BTreeMap::new();
+        for &(gc, p, m) in entries {
+            let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+            let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+            let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+            by_sub.entry(sid).or_default().push((lc, p, m));
+        }
+        for (sid, list) in by_sub {
+            let sub = &self.subs[sid];
+            let Some(ref fs) = sub.fs else { continue };
+            let client = &clients[sub.spec.device_slot];
+            let mut phi_pad: Vec<f32> = HostStaging::read_typed(client, fs.phi.clone())?;
+            let mut mass_pad: Vec<f32> = HostStaging::read_typed(client, fs.mass.clone())?;
+            for (lc, p, m) in list {
+                let lu = lc as usize;
+                phi_pad[lu] = p;
+                mass_pad[lu] = m;
+            }
+            HostStaging::write_bytes(client, &fs.phi, bytemuck::cast_slice(&phi_pad));
+            HostStaging::write_bytes(client, &fs.mass, bytemuck::cast_slice(&mass_pad));
+        }
+        let h = self.grid.halo_width;
+        self.swap_fs_phi_halo(clients, h)?;
+        self.swap_fs_mass_halo(clients, 1)?;
+        self.sync_all_clients(clients)
+    }
+
+    pub fn apply_add_mass_and_heat(
+        &self,
+        clients: &[Client],
+        alpha: f32,
+        thermal: bool,
+        t: u64,
+        mass_cells: &[u32],
+        mass_dm: &[f32],
+        heat_cells: &[u32],
+        heat_dh: &[f32],
+    ) -> Result<(), String> {
+        let g_dims = self.grid.global;
+        if !mass_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>)> = BTreeMap::new();
+            for (&gc, &dm) in mass_cells.iter().zip(mass_dm.iter()) {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                for (sid, lc) in global_to_interior_and_halo1_subs(&self.grid, gx, gy, gz) {
+                    let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new()));
+                    e.0.push(lc);
+                    e.1.push(dm);
+                }
+            }
+            for (sid, (lcells, ldm)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let d_ac = HostStaging::upload_slice(client, &lcells);
+                let d_am = HostStaging::upload_slice(client, &ldm);
+                run_kernel("launch_add_mass(move_sub)", || {
+                    launch_add_mass(client, sub.ccfg, t, &sub.fi, &d_ac, &d_am, lcells.len() as u32);
+                })?;
+            }
+        }
+        if thermal && !heat_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, (Vec<u32>, Vec<f32>)> = BTreeMap::new();
+            for (&gc, &dh) in heat_cells.iter().zip(heat_dh.iter()) {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                for (sid, lc) in global_to_interior_and_halo1_subs(&self.grid, gx, gy, gz) {
+                    let e = by_sub.entry(sid).or_insert_with(|| (Vec::new(), Vec::new()));
+                    e.0.push(lc);
+                    e.1.push(dh);
+                }
+            }
+            for (sid, (lcells, ldh)) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let gi = sub.gi.as_ref().expect("thermal gi");
+                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                let d_ac = HostStaging::upload_slice(client, &lcells);
+                let d_ah = HostStaging::upload_slice(client, &ldh);
+                run_kernel("launch_add_heat(move_sub)", || {
+                    launch_add_heat(client, tcfg, t, gi, &sub.flags, &d_ac, &d_ah, lcells.len() as u32);
+                })?;
+            }
+        }
+        self.sync_all_clients(clients)
+    }
+}

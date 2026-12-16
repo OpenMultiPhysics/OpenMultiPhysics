@@ -56,7 +56,13 @@ pub struct EnvSettings {
 
 impl Default for EnvSettings {
     fn default() -> Self {
-        EnvSettings { preset: EnvPreset::Default, intensity: 1.0, rotation_deg: 0.0, sun: true, ground: GroundMode::None }
+        EnvSettings {
+            preset: EnvPreset::Default,
+            intensity: 1.0,
+            rotation_deg: 0.0,
+            sun: true,
+            ground: GroundMode::None,
+        }
     }
 }
 
@@ -78,7 +84,12 @@ impl EnvSettings {
             GroundMode::Plane => "plane",
             GroundMode::ShadowCatcher => "catcher",
         };
-        format!("{p},intensity={},rot={},sun={},ground={g}", self.intensity, self.rotation_deg, if self.sun { "on" } else { "off" })
+        format!(
+            "{p},intensity={},rot={},sun={},ground={g}",
+            self.intensity,
+            self.rotation_deg,
+            if self.sun { "on" } else { "off" }
+        )
     }
 }
 
@@ -92,10 +103,26 @@ struct Bundled {
 
 /// CC0 maps from Poly Haven (THIRD_PARTY_NOTICES.md), 1024 x 512 Radiance HDR.
 static BUNDLED: [Bundled; 4] = [
-    Bundled { id: "studio", label: "Studio (Poly Haven studio_small_09)", bytes: include_bytes!("../../assets/hdri/studio_small_09_1k.hdr") },
-    Bundled { id: "overcast", label: "Overcast sky (Poly Haven kloofendal_overcast_puresky)", bytes: include_bytes!("../../assets/hdri/kloofendal_overcast_puresky_1k.hdr") },
-    Bundled { id: "sunny", label: "Clear noon sky with sun (Poly Haven qwantani_noon_puresky)", bytes: include_bytes!("../../assets/hdri/qwantani_noon_puresky_1k.hdr") },
-    Bundled { id: "industrial", label: "Industrial workshop (Poly Haven industrial_workshop_foundry)", bytes: include_bytes!("../../assets/hdri/industrial_workshop_foundry_1k.hdr") },
+    Bundled {
+        id: "studio",
+        label: "Studio (Poly Haven studio_small_09)",
+        bytes: include_bytes!("../../assets/hdri/studio_small_09_1k.hdr"),
+    },
+    Bundled {
+        id: "overcast",
+        label: "Overcast sky (Poly Haven kloofendal_overcast_puresky)",
+        bytes: include_bytes!("../../assets/hdri/kloofendal_overcast_puresky_1k.hdr"),
+    },
+    Bundled {
+        id: "sunny",
+        label: "Clear noon sky with sun (Poly Haven qwantani_noon_puresky)",
+        bytes: include_bytes!("../../assets/hdri/qwantani_noon_puresky_1k.hdr"),
+    },
+    Bundled {
+        id: "industrial",
+        label: "Industrial workshop (Poly Haven industrial_workshop_foundry)",
+        bytes: include_bytes!("../../assets/hdri/industrial_workshop_foundry_1k.hdr"),
+    },
 ];
 
 static BUNDLED_LIST: [(&str, &str); 4] = [
@@ -135,10 +162,21 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
     let mut opts: Vec<(&str, &str)> = vec![];
     for p in parts {
         match p.split_once('=') {
-            Some((k, v)) if matches!(k.trim().to_ascii_lowercase().as_str(), "intensity" | "i" | "rot" | "rotation" | "rotation_deg" | "sun" | "ground") => opts.push((k.trim(), v.trim())),
+            Some((k, v))
+                if matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "intensity" | "i" | "rot" | "rotation" | "rotation_deg" | "sun" | "ground"
+                ) =>
+            {
+                opts.push((k.trim(), v.trim()))
+            }
             // a comma inside a file path
             _ if opts.is_empty() => path_extra.push(p),
-            _ => return Err(format!("environment option '{p}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher)")),
+            _ => {
+                return Err(format!(
+                    "environment option '{p}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher)"
+                ));
+            }
         }
     }
     let lower = head.to_ascii_lowercase();
@@ -159,15 +197,28 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
     } else if bundled(head).is_some() {
         EnvPreset::Hdri(head.to_string())
     } else {
-        return Err(format!("unknown environment '{head}' (default, studio, hdri:<{}> or hdri:<file.hdr|.exr>)", ids()));
+        return Err(format!(
+            "unknown environment '{head}' (default, studio, hdri:<{}> or hdri:<file.hdr|.exr>)",
+            ids()
+        ));
     };
     if !path_extra.is_empty() && !matches!(e.preset, EnvPreset::Hdri(_)) {
-        return Err(format!("environment option '{}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher)", path_extra[0]));
+        return Err(format!(
+            "environment option '{}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher)",
+            path_extra[0]
+        ));
     }
     for (k, v) in opts {
         match k.to_ascii_lowercase().as_str() {
-            "intensity" | "i" => e.intensity = v.parse::<f32>().map_err(|_| format!("environment intensity '{v}' is not a number"))?,
-            "rot" | "rotation" | "rotation_deg" => e.rotation_deg = v.trim_end_matches("deg").parse::<f32>().map_err(|_| format!("environment rotation '{v}' is not a number [deg]"))?,
+            "intensity" | "i" => {
+                e.intensity = v.parse::<f32>().map_err(|_| format!("environment intensity '{v}' is not a number"))?
+            }
+            "rot" | "rotation" | "rotation_deg" => {
+                e.rotation_deg = v
+                    .trim_end_matches("deg")
+                    .parse::<f32>()
+                    .map_err(|_| format!("environment rotation '{v}' is not a number [deg]"))?
+            }
             "sun" => {
                 e.sun = match v.to_ascii_lowercase().as_str() {
                     "on" | "1" | "true" | "yes" => true,
@@ -236,9 +287,13 @@ fn to_map(w: usize, h: usize, rgb: &[f32]) -> Result<HdriMap, String> {
 
 fn decode_hdr_bytes(bytes: &[u8], what: &str) -> Result<HdriMap, String> {
     // the size from the header first: a huge map is refused before it is decoded
-    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Hdr).into_dimensions().map_err(|e| format!("{what}: {e}"))?;
+    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Hdr)
+        .into_dimensions()
+        .map_err(|e| format!("{what}: {e}"))?;
     super::pt_scene::check_image_size(w as u64, h as u64, &format!("environment map {what}"))?;
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Hdr).map_err(|e| format!("{what}: {e}"))?.to_rgb32f();
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Hdr)
+        .map_err(|e| format!("{what}: {e}"))?
+        .to_rgb32f();
     let (w, h) = (img.width() as usize, img.height() as usize);
     to_map(w, h, img.as_raw())
 }
@@ -247,7 +302,11 @@ fn decode_exr(path: &Path) -> Result<HdriMap, String> {
     use exr::prelude::*;
     let meta = exr::meta::MetaData::read_from_file(path, false).map_err(|e| format!("{}: {e}", path.display()))?;
     for hd in meta.headers.iter() {
-        super::pt_scene::check_image_size(hd.layer_size.width() as u64, hd.layer_size.height() as u64, &format!("environment map {}", path.display()))?;
+        super::pt_scene::check_image_size(
+            hd.layer_size.width() as u64,
+            hd.layer_size.height() as u64,
+            &format!("environment map {}", path.display()),
+        )?;
     }
     let img = read_first_rgba_layer_from_file(
         path,
@@ -270,7 +329,11 @@ pub fn load_map(src: &str, base_dir: Option<&Path>) -> Result<HdriMap, String> {
         return decode_hdr_bytes(b.bytes, b.id);
     }
     let p = Path::new(src.trim());
-    let path = if p.is_absolute() || base_dir.is_none() { p.to_path_buf() } else { base_dir.map(|d| d.join(p)).unwrap_or_else(|| p.to_path_buf()) };
+    let path = if p.is_absolute() || base_dir.is_none() {
+        p.to_path_buf()
+    } else {
+        base_dir.map(|d| d.join(p)).unwrap_or_else(|| p.to_path_buf())
+    };
     if !path.is_file() {
         return Err(format!("environment map {} not found", path.display()));
     }
@@ -315,8 +378,20 @@ struct Prepared {
 /// and `peaks_off`.
 fn prepared(src: &str, base_dir: Option<&Path>, peaks_off: bool) -> Result<(Arc<HdriMap>, f64, f64), String> {
     static CACHE: Mutex<Vec<Prepared>> = Mutex::new(Vec::new());
-    let resolved = if bundled(src).is_some() { format!("bundled:{}", src.trim().to_ascii_lowercase()) } else { base_dir.map_or(src.to_string(), |d| d.join(src).display().to_string()) };
-    let mtime = if resolved.starts_with("bundled:") { 0 } else { std::fs::metadata(Path::new(&resolved)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()) };
+    let resolved = if bundled(src).is_some() {
+        format!("bundled:{}", src.trim().to_ascii_lowercase())
+    } else {
+        base_dir.map_or(src.to_string(), |d| d.join(src).display().to_string())
+    };
+    let mtime = if resolved.starts_with("bundled:") {
+        0
+    } else {
+        std::fs::metadata(Path::new(&resolved))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos())
+    };
     let key = format!("{resolved}|{mtime}|{peaks_off}");
     if let Ok(c) = CACHE.lock()
         && let Some(p) = c.iter().find(|p| p.key == key)
@@ -328,7 +403,8 @@ fn prepared(src: &str, base_dir: Option<&Path>, peaks_off: bool) -> Result<(Arc<
         clamp_peaks(&mut m, 100.0);
     }
     // the exposure reference of the map (the expensive search of PtLighting::derived, done once here)
-    let e_max_unit = PtLighting { sun: None, env: Environment::Hdri(Arc::new(m.clone())), stage: Stage::default() }.derived().e_ref;
+    let e_max_unit =
+        PtLighting { sun: None, env: Environment::Hdri(Arc::new(m.clone())), stage: Stage::default() }.derived().e_ref;
     let e = m.irradiance_z();
     let e_ground_unit = lum([e[0] as f32, e[1] as f32, e[2] as f32]) as f64;
     let map = Arc::new(m);
@@ -378,9 +454,16 @@ pub fn lighting(env: &EnvSettings, light_dir: [f64; 3], base_dir: Option<&Path>)
             stage.env_rot = env.rotation_deg.to_radians();
             // a key light as strong as the studio's own brightest orientation, soft (a large box) and from the viewer's light
             // (scaled by the intensity like the map; the exposure stays the one of intensity 1)
-            let sun = env.sun.then(|| SunLight { dir: light_dir, irradiance: e_max_unit * k as f64, radius: STUDIO_KEY_RADIUS, color: [1.0; 3] });
+            let sun = env.sun.then(|| SunLight {
+                dir: light_dir,
+                irradiance: e_max_unit * k as f64,
+                radius: STUDIO_KEY_RADIUS,
+                color: [1.0; 3],
+            });
             let e_sun_unit = if env.sun { e_max_unit } else { 0.0 };
-            let e_sun_ground = sun.as_ref().map_or(0.0, |s| s.irradiance * s.dir[2].max(0.0) / (s.dir.iter().map(|x| x * x).sum::<f64>()).sqrt().max(1e-300));
+            let e_sun_ground = sun.as_ref().map_or(0.0, |s| {
+                s.irradiance * s.dir[2].max(0.0) / (s.dir.iter().map(|x| x * x).sum::<f64>()).sqrt().max(1e-300)
+            });
             stage.e_ref = Some(e_sun_unit + e_max_unit);
             stage.e_ground = Some(e_ground_unit * k as f64 + e_sun_ground);
             Ok(PtLighting { sun, env: Environment::Hdri(map), stage })

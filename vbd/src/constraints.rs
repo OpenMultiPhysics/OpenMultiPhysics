@@ -230,8 +230,7 @@ impl VbdProblem {
                 let ly = cfg.dims[1].abs().max(1e-4);
                 let th = cfg.dims[2].abs().max(1e-4);
                 let char_len = (lx / nx as f64).min(ly / ny as f64).max(1e-4);
-                contact_margin =
-                    (0.5 * th.max(cfg.contact_thickness.abs())).clamp(1e-4, 0.25 * char_len);
+                contact_margin = (0.5 * th.max(cfg.contact_thickness.abs())).clamp(1e-4, 0.25 * char_len);
 
                 let nv = (nx + 1) * (ny + 1);
                 rest_pos.resize(nv, [0.0; 3]);
@@ -293,12 +292,7 @@ impl VbdProblem {
                 for ((u, v), a_sum) in &edge_area {
                     let l0 = vnorm(vsub(rest_pos[*u as usize], rest_pos[*v as usize]));
                     let ks = cfg.young * th * (*a_sum) / (l0 * l0);
-                    edges.push(StretchEdge {
-                        a: *u,
-                        b: *v,
-                        rest_len: l0,
-                        stiffness: ks,
-                    });
+                    edges.push(StretchEdge { a: *u, b: *v, rest_len: l0, stiffness: ks });
                 }
 
                 if cfg.bending > 0.0 {
@@ -342,9 +336,7 @@ impl VbdProblem {
                 masses.resize(nv, 0.0);
                 pinned.resize(nv, false);
 
-                let vid = |ix: usize, iy: usize, iz: usize| -> usize {
-                    (iz * (ny + 1) + iy) * (nx + 1) + ix
-                };
+                let vid = |ix: usize, iy: usize, iz: usize| -> usize { (iz * (ny + 1) + iy) * (nx + 1) + ix };
 
                 for iz in 0..=nz {
                     let z = cfg.pos[2] - 0.5 * lz + lz * (iz as f64) / (nz as f64);
@@ -415,11 +407,7 @@ impl VbdProblem {
                                 for &vv in &[a, b, c, d] {
                                     masses[vv as usize] += 0.25 * mt;
                                 }
-                                tets.push(TetElement {
-                                    v: [a, b, c, d],
-                                    rest_vol: v0,
-                                    g,
-                                });
+                                tets.push(TetElement { v: [a, b, c, d], rest_vol: v0, g });
                             }
                         }
                     }
@@ -464,9 +452,7 @@ impl VbdProblem {
                     };
                     pinned[ix] = match cfg.pin_mode {
                         PinMode::StartEnd => ix == 0,
-                        PinMode::BothEnds | PinMode::TwoCorners | PinMode::TopEdge => {
-                            ix == 0 || ix == nx
-                        }
+                        PinMode::BothEnds | PinMode::TwoCorners | PinMode::TopEdge => ix == 0 || ix == nx,
                         PinMode::None => false,
                     };
                 }
@@ -479,12 +465,7 @@ impl VbdProblem {
                     masses[a as usize] += 0.5 * m_seg;
                     masses[b as usize] += 0.5 * m_seg;
                     let ks = cfg.young * area / l0;
-                    edges.push(StretchEdge {
-                        a,
-                        b,
-                        rest_len: l0,
-                        stiffness: ks,
-                    });
+                    edges.push(StretchEdge { a, b, rest_len: l0, stiffness: ks });
                 }
 
                 if cfg.bending > 0.0 && nx >= 2 {
@@ -516,7 +497,6 @@ impl VbdProblem {
 
     /// Builds CSR adjacency, 1-hop / 2-hop topological exclusion sets, and graph coloring
     /// from pre-assembled mesh and constraint arrays.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         config: VbdConfig,
         rest_pos: Vec<[f64; 3]>,
@@ -532,8 +512,9 @@ impl VbdProblem {
     ) -> Self {
         let nv = rest_pos.len();
         let char_len = match config.kind {
-            BodyKind::Cloth => (config.dims[0].abs() / config.nx.max(1) as f64)
-                .min(config.dims[1].abs() / config.ny.max(1) as f64),
+            BodyKind::Cloth => {
+                (config.dims[0].abs() / config.nx.max(1) as f64).min(config.dims[1].abs() / config.ny.max(1) as f64)
+            }
             BodyKind::SoftTet => (config.dims[0].abs() / config.nx.max(1) as f64)
                 .min(config.dims[1].abs() / config.ny.max(1) as f64)
                 .min(config.dims[2].abs() / config.nz.max(1) as f64),
@@ -541,17 +522,14 @@ impl VbdProblem {
         }
         .max(1e-4);
         let total_mass = masses.iter().sum::<f64>();
-        let k_pen_base =
-            (total_mass * 2.0e3 / (nv.max(1) as f64)).max(config.young * char_len * 0.05);
+        let k_pen_base = (total_mass * 2.0e3 / (nv.max(1) as f64)).max(config.young * char_len * 0.05);
         let k_pen_max = k_pen_base * 1.0e3;
 
         let (v_edge_off, v_edge_list) = build_csr(nv, edges.iter().map(|e| [e.a, e.b]), 1);
-        let (v_bend_off, v_bend_list) =
-            build_csr(nv, bends.iter().map(|b| [b.v0, b.v1, b.v2, b.v3]), 2);
+        let (v_bend_off, v_bend_list) = build_csr(nv, bends.iter().map(|b| [b.v0, b.v1, b.v2, b.v3]), 2);
         let (v_tet_off, v_tet_list) = build_csr(nv, tets.iter().map(|t| t.v), 2);
         let (v_rod_off, v_rod_list) = build_csr(nv, rods.iter().map(|r| r.v), 2);
-        let (excl1_off, excl1_list, excl2_off, excl2_list) =
-            build_topological_exclusions(nv, &edges, &tets);
+        let (excl1_off, excl1_list, excl2_off, excl2_list) = build_topological_exclusions(nv, &edges, &tets);
         let coloring = build_coloring(nv, &edges, &bends, &tets, &rods);
 
         Self {
@@ -718,11 +696,7 @@ pub fn vnorm(a: [f64; 3]) -> f64 {
 
 #[inline]
 pub fn vcross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -740,17 +714,12 @@ pub fn qrot_inv(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 
 #[inline]
 pub fn m3_cols(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [[f64; 3]; 3] {
-    [
-        [c0[0], c1[0], c2[0]],
-        [c0[1], c1[1], c2[1]],
-        [c0[2], c1[2], c2[2]],
-    ]
+    [[c0[0], c1[0], c2[0]], [c0[1], c1[1], c2[1]], [c0[2], c1[2], c2[2]]]
 }
 
 #[inline]
 pub fn m3_det(a: [[f64; 3]; 3]) -> f64 {
-    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
 }
 
@@ -914,12 +883,7 @@ pub fn eval_tet_neohookean(
 }
 
 /// Evaluates stretch spring energy, gradient on `xa`, and SPD-clamped $3\times 3$ Hessian.
-pub fn eval_stretch_spring(
-    xa: [f64; 3],
-    xb: [f64; 3],
-    rest_len: f64,
-    k_s: f64,
-) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+pub fn eval_stretch_spring(xa: [f64; 3], xb: [f64; 3], rest_len: f64, k_s: f64) -> (f64, [f64; 3], [[f64; 3]; 3]) {
     let d = vsub(xa, xb);
     let l = vnorm(d);
     if l < 1e-12 {
@@ -980,14 +944,8 @@ pub fn eval_dihedral_bend(
 
     let u2 = vscale(n1, e_len / n1_len2);
     let u3 = vscale(n2, e_len / n2_len2);
-    let u0 = vadd(
-        vscale(n1_hat, vdot(e12, e_hat) / n1_len),
-        vscale(n2_hat, vdot(e13, e_hat) / n2_len),
-    );
-    let u1 = vadd(
-        vscale(n1_hat, -vdot(e02, e_hat) / n1_len),
-        vscale(n2_hat, -vdot(e03, e_hat) / n2_len),
-    );
+    let u0 = vadd(vscale(n1_hat, vdot(e12, e_hat) / n1_len), vscale(n2_hat, vdot(e13, e_hat) / n2_len));
+    let u1 = vadd(vscale(n1_hat, -vdot(e02, e_hat) / n1_len), vscale(n2_hat, -vdot(e03, e_hat) / n2_len));
 
     let dtheta = theta - theta0;
     let energy = 0.5 * kb * dtheta * dtheta;
@@ -1058,11 +1016,7 @@ pub fn eval_collider_sdf(x: [f64; 3], col: &Collider) -> (f64, [f64; 3]) {
         ColliderKind::Sphere => {
             let r_rad = col.dims[0].abs().max(1e-6);
             let dist = vnorm(rel);
-            if dist < 1e-10 {
-                (-r_rad, [0.0, 0.0, 1.0])
-            } else {
-                (dist - r_rad, vscale(rel, 1.0 / dist))
-            }
+            if dist < 1e-10 { (-r_rad, [0.0, 0.0, 1.0]) } else { (dist - r_rad, vscale(rel, 1.0 / dist)) }
         }
         ColliderKind::Box => {
             let xl = qrot_inv(col.quat, rel);
@@ -1077,11 +1031,7 @@ pub fn eval_collider_sdf(x: [f64; 3], col: &Collider) -> (f64, [f64; 3]) {
                 let qp = [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)];
                 let d = vnorm(qp);
                 if d > 1e-12 {
-                    let nl = [
-                        xl[0].signum() * qp[0] / d,
-                        xl[1].signum() * qp[1] / d,
-                        xl[2].signum() * qp[2] / d,
-                    ];
+                    let nl = [xl[0].signum() * qp[0] / d, xl[1].signum() * qp[1] / d, xl[2].signum() * qp[2] / d];
                     (d, nl)
                 } else {
                     let mut axis = 0;
@@ -1246,11 +1196,7 @@ pub struct SelfContactList {
 
 impl SelfContactList {
     pub fn empty(nv: usize) -> Self {
-        Self {
-            pairs: Vec::new(),
-            v_off: vec![0; nv + 1],
-            v_list: Vec::new(),
-        }
+        Self { pairs: Vec::new(), v_off: vec![0; nv + 1], v_list: Vec::new() }
     }
 
     /// Packs `v_off`, `v_list`, and pair descriptors `[v0, v1, v2, v3, sc_mult]` into a single
@@ -1510,12 +1456,7 @@ pub fn build_self_contacts_into(
             if s1.a == s2.a || s1.a == s2.b || s1.b == s2.a || s1.b == s2.b {
                 continue;
             }
-            let dist = seg_seg_distance(
-                pos[s1.a as usize],
-                pos[s1.b as usize],
-                pos[s2.a as usize],
-                pos[s2.b as usize],
-            );
+            let dist = seg_seg_distance(pos[s1.a as usize], pos[s1.b as usize], pos[s2.a as usize], pos[s2.b as usize]);
             if dist >= d_detect {
                 continue;
             }
@@ -1552,10 +1493,7 @@ pub fn build_self_contacts_into(
                 }
                 sc_mult_packed |= (cnt.clamp(1, 4)) << (slot * 4);
             }
-            out.pairs.push(SelfContactPair::SegSeg {
-                v: vs,
-                sc_mult_packed,
-            });
+            out.pairs.push(SelfContactPair::SegSeg { v: vs, sc_mult_packed });
         }
     } else {
         // Vertex-vertex broadphase via deterministic 3D spatial hash (`cell_size = d_detect`).
@@ -1569,11 +1507,8 @@ pub fn build_self_contacts_into(
         scratch.counts.clear();
         scratch.counts.resize(table_size, 0);
         for p in pos {
-            let c = [
-                (p[0] * inv_cell).floor() as i32,
-                (p[1] * inv_cell).floor() as i32,
-                (p[2] * inv_cell).floor() as i32,
-            ];
+            let c =
+                [(p[0] * inv_cell).floor() as i32, (p[1] * inv_cell).floor() as i32, (p[2] * inv_cell).floor() as i32];
             let b = spatial_hash_cell(c[0], c[1], c[2], mask);
             scratch.counts[b] += 1;
             scratch.v_cells.push(c);
@@ -1610,15 +1545,10 @@ pub fn build_self_contacts_into(
                             }
                             // Filter hash collisions using exact integer cell difference.
                             let cj = scratch.v_cells[j];
-                            if (cj[0] - ci[0]).abs() > 1
-                                || (cj[1] - ci[1]).abs() > 1
-                                || (cj[2] - ci[2]).abs() > 1
-                            {
+                            if (cj[0] - ci[0]).abs() > 1 || (cj[1] - ci[1]).abs() > 1 || (cj[2] - ci[2]).abs() > 1 {
                                 continue;
                             }
-                            if vnorm2(vsub(xi, pos[j])) < d_detect2
-                                && !problem.within_2hop(i as u32, j_u32)
-                            {
+                            if vnorm2(vsub(xi, pos[j])) < d_detect2 && !problem.within_2hop(i as u32, j_u32) {
                                 scratch.cand.push((i as u32, j_u32));
                             }
                         }
@@ -1631,11 +1561,7 @@ pub fn build_self_contacts_into(
 
         for &(a, b) in &scratch.cand {
             let sc_mult =
-                if problem.coloring.colors[a as usize] == problem.coloring.colors[b as usize] {
-                    2u32
-                } else {
-                    1u32
-                };
+                if problem.coloring.colors[a as usize] == problem.coloring.colors[b as usize] { 2u32 } else { 1u32 };
             out.pairs.push(SelfContactPair::VertexVertex { a, b, sc_mult });
         }
     }
@@ -1693,7 +1619,6 @@ pub fn build_self_contacts_into(
 /// contribution on vertex `x_i` against `x_j` (Chen et al. 2024 VBD formulation, strictly SPD
 /// 3x3 Hessian with same-color Jacobi majorizer `h_scale`). Returns penetration depth `d_pen > 0`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn eval_self_contact_vv(
     x_i: [f64; 3],
     x_j: [f64; 3],
@@ -1713,11 +1638,7 @@ pub fn eval_self_contact_vv(
     if d_pen <= 0.0 {
         return 0.0;
     }
-    let n = if dist > 1.0e-10 {
-        vscale(r, 1.0 / dist)
-    } else {
-        [0.0, 0.0, 1.0]
-    };
+    let n = if dist > 1.0e-10 { vscale(r, 1.0 / dist) } else { [0.0, 0.0, 1.0] };
 
     let fn_mag = k_s * d_pen;
     for a in 0..3 {
@@ -1733,11 +1654,7 @@ pub fn eval_self_contact_vv(
         let u_t = vsub(du, vscale(n, du_n));
         let ut_norm = vnorm(u_t);
         let eps_u = (1.0e-3 * h).max(1.0e-9);
-        let f1_eff = if ut_norm < eps_u {
-            2.0 / eps_u - ut_norm / (eps_u * eps_u)
-        } else {
-            1.0 / ut_norm
-        };
+        let f1_eff = if ut_norm < eps_u { 2.0 / eps_u - ut_norm / (eps_u * eps_u) } else { 1.0 / ut_norm };
         let w_f = mu_f * fn_mag * f1_eff;
         for a in 0..3 {
             f_acc[a] -= w_f * u_t[a];
@@ -1755,7 +1672,6 @@ pub fn eval_self_contact_vv(
 /// yielding strictly SPD 3x3 diagonal Hessian `h_scale * alpha^2 * (k_s n n^T + w_f (I - n n^T))`.
 /// Returns penetration depth `d_pen > 0`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn eval_self_contact_ss(
     x: [[f64; 3]; 4],
     x_prev: [[f64; 3]; 4],
@@ -1782,11 +1698,7 @@ pub fn eval_self_contact_ss(
     } else {
         let cr = vcross(vsub(x[1], x[0]), vsub(x[3], x[2]));
         let cn = vnorm(cr);
-        if cn > 1.0e-10 {
-            vscale(cr, 1.0 / cn)
-        } else {
-            [0.0, 0.0, 1.0]
-        }
+        if cn > 1.0e-10 { vscale(cr, 1.0 / cn) } else { [0.0, 0.0, 1.0] }
     };
 
     let alphas = [1.0 - s, s, -(1.0 - t), -t];
@@ -1813,11 +1725,7 @@ pub fn eval_self_contact_ss(
         let u_t = vsub(du, vscale(n, du_n));
         let ut_norm = vnorm(u_t);
         let eps_u = (1.0e-3 * h).max(1.0e-9);
-        let f1_eff = if ut_norm < eps_u {
-            2.0 / eps_u - ut_norm / (eps_u * eps_u)
-        } else {
-            1.0 / ut_norm
-        };
+        let f1_eff = if ut_norm < eps_u { 2.0 / eps_u - ut_norm / (eps_u * eps_u) } else { 1.0 / ut_norm };
         let w_f = mu_f * fn_mag * f1_eff;
         for a in 0..3 {
             f_acc[a] -= w_f * alpha * u_t[a];
@@ -1836,12 +1744,7 @@ mod tests {
 
     #[test]
     fn seg_seg_self_contact_force_matches_fd_and_hessian_is_spd() {
-        let x = [
-            [0.0, 0.0, 0.0],
-            [0.1, 0.0, 0.0],
-            [0.05, -0.05, 0.005],
-            [0.05, 0.05, 0.005],
-        ];
+        let x = [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.05, -0.05, 0.005], [0.05, 0.05, 0.005]];
         let d_hat = 0.012;
         let k_s = 1000.0;
         let eps = 1e-6;
@@ -1867,11 +1770,7 @@ mod tests {
                 xp[slot][a] += eps;
                 xm[slot][a] -= eps;
                 let f_fd = -(energy(xp) - energy(xm)) / (2.0 * eps);
-                assert!(
-                    (f[a] - f_fd).abs() < 1e-5,
-                    "slot {slot} axis {a}: an={} fd={f_fd}",
-                    f[a]
-                );
+                assert!((f[a] - f_fd).abs() < 1e-5, "slot {slot} axis {a}: an={} fd={f_fd}", f[a]);
             }
             // Check 3x3 Hessian is symmetric positive semi-definite
             for r in 0..3 {
@@ -1888,22 +1787,12 @@ mod tests {
 
     #[test]
     fn analytical_neohookean_grad_and_3x3_hessian_match_finite_differences() {
-        let x_rest = [
-            [0.0, 0.0, 0.0],
-            [0.2, 0.01, -0.02],
-            [0.02, 0.25, 0.01],
-            [0.01, 0.02, 0.3],
-        ];
+        let x_rest = [[0.0, 0.0, 0.0], [0.2, 0.01, -0.02], [0.02, 0.25, 0.01], [0.01, 0.02, 0.3]];
         let (v0, g) = tet_rest_data(x_rest).unwrap();
         let mu = 4.0e4;
         let lam_lame = 6.0e4;
         let lam_nh = lam_lame + mu;
-        let x_def = [
-            [0.01, -0.02, 0.015],
-            [0.23, 0.03, -0.01],
-            [-0.01, 0.28, 0.04],
-            [0.02, -0.01, 0.26],
-        ];
+        let x_def = [[0.01, -0.02, 0.015], [0.23, 0.03, -0.01], [-0.01, 0.28, 0.04], [0.02, -0.01, 0.26]];
         let (_, grad, h_diag, j, _, _) = eval_tet_neohookean(x_def, v0, g, mu, lam_nh);
         assert!(j > 0.0);
 
@@ -1946,12 +1835,7 @@ mod tests {
             assert!(vnorm(vsub([ha[0][a], ha[1][a], ha[2][a]], h_fd)) < 1e-5);
         }
 
-        let pts = [
-            [0.0, 0.0, 0.0],
-            [0.3, 0.02, -0.01],
-            [0.1, 0.25, 0.08],
-            [0.15, -0.28, 0.06],
-        ];
+        let pts = [[0.0, 0.0, 0.0], [0.3, 0.02, -0.01], [0.1, 0.25, 0.08], [0.15, -0.28, 0.06]];
         let (_, gb, _, _, _) = eval_dihedral_bend(pts[0], pts[1], pts[2], pts[3], 0.0, 0.05);
         for k in 0..4 {
             for a in 0..3 {
@@ -2025,17 +1909,8 @@ mod tests {
         };
         // Three 0.5m segments spanning 50 cells each (cell_size = 0.01 m), folded onto each other.
         let prob = VbdProblem::from_config(&cfg).unwrap();
-        let folded = vec![
-            [0.0, 0.0, 0.0],
-            [0.5, 0.0, 0.0],
-            [0.5, 0.004, 0.0],
-            [0.0, 0.004, 0.0],
-        ];
+        let folded = vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.004, 0.0], [0.0, 0.004, 0.0]];
         let sc = build_self_contacts(&prob, &folded);
-        assert_eq!(
-            sc.pairs.len(),
-            1,
-            "expected segment (0,1) vs (2,3) 2-hop folded collision across 50-cell span"
-        );
+        assert_eq!(sc.pairs.len(), 1, "expected segment (0,1) vs (2,3) 2-hop folded collision across 50-cell span");
     }
 }

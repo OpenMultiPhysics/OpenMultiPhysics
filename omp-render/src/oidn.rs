@@ -20,7 +20,7 @@
 //! uses all cores through oneTBB; two denoise calls at once would only compete for them). [`available`], [`version`] and
 //! [`library_path`] never wait for a running denoise call.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,21 +46,22 @@ const OIDN_FORMAT_FLOAT3: c_int = 3;
 /// is never dropped, so the library is never unloaded while a function pointer could still be called).
 struct Api {
     _lib: libloading::Library,
-    new_device: unsafe extern "C" fn(c_int) -> Device,            // OIDNDevice oidnNewDevice(OIDNDeviceType type)
-    release_device: unsafe extern "C" fn(Device),                 // void oidnReleaseDevice(OIDNDevice)
+    new_device: unsafe extern "C" fn(c_int) -> Device, // OIDNDevice oidnNewDevice(OIDNDeviceType type)
+    release_device: unsafe extern "C" fn(Device),      // void oidnReleaseDevice(OIDNDevice)
     set_device_bool: unsafe extern "C" fn(Device, *const c_char, bool), // void oidnSetDeviceBool(OIDNDevice, const char*, bool)
     get_device_bool: unsafe extern "C" fn(Device, *const c_char) -> bool, // bool oidnGetDeviceBool(OIDNDevice, const char*)
     get_device_int: unsafe extern "C" fn(Device, *const c_char) -> c_int, // int oidnGetDeviceInt(OIDNDevice, const char*)
-    commit_device: unsafe extern "C" fn(Device),                  // void oidnCommitDevice(OIDNDevice)
+    commit_device: unsafe extern "C" fn(Device),                          // void oidnCommitDevice(OIDNDevice)
     get_device_error: unsafe extern "C" fn(Device, *mut *const c_char) -> c_int, // OIDNError oidnGetDeviceError(OIDNDevice, const char**)
     new_filter: unsafe extern "C" fn(Device, *const c_char) -> Filter, // OIDNFilter oidnNewFilter(OIDNDevice, const char* type)
-    release_filter: unsafe extern "C" fn(Filter),                 // void oidnReleaseFilter(OIDNFilter)
+    release_filter: unsafe extern "C" fn(Filter),                      // void oidnReleaseFilter(OIDNFilter)
     // void oidnSetSharedFilterImage(OIDNFilter, const char* name, void* devPtr, OIDNFormat, size_t width, size_t height,
     //                               size_t byteOffset, size_t pixelByteStride, size_t rowByteStride)
-    set_shared_filter_image: unsafe extern "C" fn(Filter, *const c_char, *mut c_void, c_int, usize, usize, usize, usize, usize),
+    set_shared_filter_image:
+        unsafe extern "C" fn(Filter, *const c_char, *mut c_void, c_int, usize, usize, usize, usize, usize),
     set_filter_bool: unsafe extern "C" fn(Filter, *const c_char, bool), // void oidnSetFilterBool(OIDNFilter, const char*, bool)
-    commit_filter: unsafe extern "C" fn(Filter),                  // void oidnCommitFilter(OIDNFilter)
-    execute_filter: unsafe extern "C" fn(Filter),                 // void oidnExecuteFilter(OIDNFilter)
+    commit_filter: unsafe extern "C" fn(Filter),                        // void oidnCommitFilter(OIDNFilter)
+    execute_filter: unsafe extern "C" fn(Filter),                       // void oidnExecuteFilter(OIDNFilter)
 }
 
 impl Api {
@@ -99,7 +100,8 @@ impl Api {
         if code == OIDN_ERROR_NONE {
             return None;
         }
-        let text = if msg.is_null() { String::new() } else { unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned() };
+        let text =
+            if msg.is_null() { String::new() } else { unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned() };
         Some(format!("OIDN error {code}: {text}"))
     }
 }
@@ -172,9 +174,14 @@ fn open_library(p: &Path) -> Result<libloading::Library, libloading::Error> {
     #[cfg(windows)]
     {
         if p.is_absolute() {
-            use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR};
+            use libloading::os::windows::{
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
+            };
             // SAFETY: loading OIDN runs its initializers only
-            return unsafe { Library::load_with_flags(p, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.map(Into::into);
+            return unsafe {
+                Library::load_with_flags(p, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+            }
+            .map(Into::into);
         }
     }
     // SAFETY: as above
@@ -199,7 +206,10 @@ fn load() -> Result<Engine, String> {
     }
     Err(match found {
         Some(l) => format!("Open Image Denoise was found but could not be used ({l})"),
-        None => format!("Open Image Denoise is not installed (run `omp-cli oidn-install`, or set OMP_OIDN_LIB to {})", lib_file_names()[0]),
+        None => format!(
+            "Open Image Denoise is not installed (run `omp-cli oidn-install`, or set OMP_OIDN_LIB to {})",
+            lib_file_names()[0]
+        ),
     })
 }
 
@@ -212,7 +222,8 @@ enum TryError {
 
 fn try_load(path: &Path) -> Result<Engine, TryError> {
     let is_bare = path.components().count() == 1;
-    let lib = open_library(path).map_err(|e| if is_bare { TryError::Missing } else { TryError::Failed(e.to_string()) })?;
+    let lib =
+        open_library(path).map_err(|e| if is_bare { TryError::Missing } else { TryError::Failed(e.to_string()) })?;
     create_engine(lib, path).map_err(TryError::Failed)
 }
 
@@ -246,7 +257,13 @@ fn create_engine(lib: libloading::Library, path: &Path) -> Result<Engine, String
         unsafe { (api.release_device)(device) };
         return Err(format!("unsupported version {major}.{minor}.{patch} (this build uses the 2.x C API)"));
     }
-    Ok(Engine { api, device, path: path.to_path_buf(), version: format!("{major}.{minor}.{patch}"), run: Mutex::new(()) })
+    Ok(Engine {
+        api,
+        device,
+        path: path.to_path_buf(),
+        version: format!("{major}.{minor}.{patch}"),
+        run: Mutex::new(()),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -281,12 +298,20 @@ pub fn unavailable_reason() -> Option<String> {
 ///
 /// With a guide image the filter is told that the guides are noise-free (`cleanAux`): give it the converged albedo and normal
 /// AOVs of the renderer (they are exact for a ray-cast first hit, not a Monte Carlo estimate), not a noisy estimate.
-pub fn denoise(color: &mut [f32], albedo: Option<&[f32]>, normal: Option<&[f32]>, w: u32, h: u32) -> Result<(), String> {
+pub fn denoise(
+    color: &mut [f32],
+    albedo: Option<&[f32]>,
+    normal: Option<&[f32]>,
+    w: u32,
+    h: u32,
+) -> Result<(), String> {
     let n = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(3)).ok_or("image too large")?;
     if w == 0 || h == 0 {
         return Err("denoise: empty image".into());
     }
-    for (what, len) in [("color", Some(color.len())), ("albedo", albedo.map(|a| a.len())), ("normal", normal.map(|a| a.len()))] {
+    for (what, len) in
+        [("color", Some(color.len())), ("albedo", albedo.map(|a| a.len())), ("normal", normal.map(|a| a.len()))]
+    {
         if len.is_some_and(|l| l != n) {
             return Err(format!("denoise: {what} has {} values, expected {n} ({w} x {h} x 3)", len.unwrap_or(0)));
         }
@@ -358,9 +383,11 @@ fn asset() -> Result<(&'static str, &'static str, &'static str), String> {
     } else if cfg!(all(windows, target_arch = "x86_64")) {
         ("oidn-2.5.1.x64.windows.zip", "f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f", "bin")
     } else {
-        return Err("Open Image Denoise has no prebuilt release for this platform (macOS arm64 / x86_64, Linux x86_64 and \
+        return Err(
+            "Open Image Denoise has no prebuilt release for this platform (macOS arm64 / x86_64, Linux x86_64 and \
                     Windows x64 only); build it from source and set OMP_OIDN_LIB"
-            .into());
+                .into(),
+        );
     };
     Ok(a)
 }
@@ -371,7 +398,10 @@ fn asset() -> Result<(&'static str, &'static str, &'static str), String> {
 fn keep(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let is_oidn = n.contains("openimagedenoise");
-    (is_oidn && !n.contains("_device_")) || n.contains("openimagedenoise_device_cpu") || n.starts_with("libtbb") || n.starts_with("tbb")
+    (is_oidn && !n.contains("_device_"))
+        || n.contains("openimagedenoise_device_cpu")
+        || n.starts_with("libtbb")
+        || n.starts_with("tbb")
 }
 
 fn ctx<T>(what: &str, r: std::io::Result<T>) -> Result<T, String> {
@@ -436,7 +466,13 @@ pub fn rescan() {
 }
 
 /// Download, verify, extract and sort the files into `<work>/stage`; returns that folder.
-fn install_into(work: &Path, file: &str, sha256: &str, lib_in_archive: &str, progress: &mut impl FnMut(&str)) -> Result<PathBuf, String> {
+fn install_into(
+    work: &Path,
+    file: &str,
+    sha256: &str,
+    lib_in_archive: &str,
+    progress: &mut impl FnMut(&str),
+) -> Result<PathBuf, String> {
     let archive = work.join(file);
     let url = format!("{RELEASE_URL}/v{VERSION}/{file}");
     progress(&format!("downloading {url}"));
@@ -479,12 +515,16 @@ fn install_into(work: &Path, file: &str, sha256: &str, lib_in_archive: &str, pro
     if let Ok(rd) = std::fs::read_dir(top.join("doc")) {
         for e in rd.filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.eq_ignore_ascii_case("LICENSE.txt") || name.to_ascii_lowercase().starts_with("third-party-programs") {
+            if name.eq_ignore_ascii_case("LICENSE.txt") || name.to_ascii_lowercase().starts_with("third-party-programs")
+            {
                 let _ = std::fs::copy(e.path(), lic.join(&name));
             }
         }
     }
-    ctx("write the marker", std::fs::write(stage.join("INSTALLED"), format!("Open Image Denoise {VERSION}\n{url}\nsha256 {sha256}\n")))?;
+    ctx(
+        "write the marker",
+        std::fs::write(stage.join("INSTALLED"), format!("Open Image Denoise {VERSION}\n{url}\nsha256 {sha256}\n")),
+    )?;
     #[cfg(target_os = "macos")]
     {
         // files written by this process carry no quarantine flag; a copy that was moved over from a browser download would, and
@@ -500,7 +540,8 @@ fn download(url: &str, to: &Path, progress: &mut impl FnMut(&str)) -> Result<Str
     if !url.starts_with("https://github.com/RenderKit/oidn/releases/download/") {
         return Err("refusing to download from outside the official release page".into());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(1800))).build().into();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(1800))).build().into();
     let resp = agent.get(url).call().map_err(|e| format!("GET {url}: {e}"))?;
     let total = resp.body().content_length();
     // the archives are 51 to 67 MB: anything above 400 MB is not them
@@ -552,7 +593,9 @@ fn extract(archive: &Path, into: &Path) -> Result<(), String> {
     match out {
         Ok(o) if o.status.success() => return Ok(()),
         Ok(o) if !cfg!(windows) => return Err(format!("tar failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
-        Err(e) if !cfg!(windows) => return Err(format!("cannot run `tar` (needed to unpack {}): {e}", archive.display())),
+        Err(e) if !cfg!(windows) => {
+            return Err(format!("cannot run `tar` (needed to unpack {}): {e}", archive.display()));
+        }
         _ => {}
     }
     // Windows fallback
@@ -563,7 +606,11 @@ fn extract(archive: &Path, into: &Path) -> Result<(), String> {
         .arg(into)
         .output()
         .map_err(|e| format!("neither `tar` nor PowerShell could unpack {}: {e}", archive.display()))?;
-    if o.status.success() { Ok(()) } else { Err(format!("Expand-Archive failed: {}", String::from_utf8_lossy(&o.stderr).trim())) }
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!("Expand-Archive failed: {}", String::from_utf8_lossy(&o.stderr).trim()))
+    }
 }
 
 #[cfg(test)]

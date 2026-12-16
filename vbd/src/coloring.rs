@@ -28,12 +28,7 @@ pub fn build_coloring(
     rods: &[RodBend],
 ) -> Coloring {
     if num_verts == 0 {
-        return Coloring {
-            colors: Vec::new(),
-            num_colors: 0,
-            color_verts: Vec::new(),
-            color_offsets: vec![0],
-        };
+        return Coloring { colors: Vec::new(), num_colors: 0, color_verts: Vec::new(), color_offsets: vec![0] };
     }
 
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); num_verts];
@@ -124,12 +119,7 @@ pub fn build_coloring(
         cursor[c as usize] += 1;
     }
 
-    Coloring {
-        colors,
-        num_colors,
-        color_verts,
-        color_offsets,
-    }
+    Coloring { colors, num_colors, color_verts, color_offsets }
 }
 
 /// Verifies that no two distinct vertices in any constraint element share the same color.
@@ -146,10 +136,7 @@ pub fn verify_coloring(
             for j in (i + 1)..verts.len() {
                 let v = verts[j] as usize;
                 if u != v && coloring.colors[u] == coloring.colors[v] {
-                    return Err(format!(
-                        "{kind} vertices {u} and {v} share color {}",
-                        coloring.colors[u]
-                    ));
+                    return Err(format!("{kind} vertices {u} and {v} share color {}", coloring.colors[u]));
                 }
             }
         }
@@ -243,14 +230,8 @@ mod tests {
 
         for cfg in &configs {
             let prob = VbdProblem::from_config(cfg).expect("valid config");
-            verify_coloring(
-                &prob.coloring,
-                &prob.edges,
-                &prob.bends,
-                &prob.tets,
-                &prob.rods,
-            )
-            .expect("coloring must have zero same-color neighbors");
+            verify_coloring(&prob.coloring, &prob.edges, &prob.bends, &prob.tets, &prob.rods)
+                .expect("coloring must have zero same-color neighbors");
             assert!(prob.coloring.num_colors >= 2);
             assert_eq!(prob.coloring.color_verts.len(), prob.num_verts());
         }

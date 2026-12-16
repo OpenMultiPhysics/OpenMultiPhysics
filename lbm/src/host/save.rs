@@ -133,7 +133,6 @@ impl SavedDeviceSnapshot {
     }
 
     /// Reads the active device buffers synchronously into a host snapshot.
-    #[allow(clippy::too_many_arguments)]
     pub fn capture(
         client: &Client,
         fi: &Handle,
@@ -150,12 +149,8 @@ impl SavedDeviceSnapshot {
         let rho_bytes = HostStaging::read_sync(client, rho.clone())?;
         let u_bytes = HostStaging::read_sync(client, u.clone())?;
         let f_bytes = HostStaging::read_sync(client, f_field.clone())?;
-        let gi_bytes = gi
-            .map(|h| HostStaging::read_sync(client, h.clone()))
-            .transpose()?;
-        let temp_bytes = temp
-            .map(|h| HostStaging::read_sync(client, h.clone()))
-            .transpose()?;
+        let gi_bytes = gi.map(|h| HostStaging::read_sync(client, h.clone())).transpose()?;
+        let temp_bytes = temp.map(|h| HostStaging::read_sync(client, h.clone())).transpose()?;
         Ok(Self {
             fi: fi_bytes,
             flags: flags_bytes,
@@ -168,7 +163,6 @@ impl SavedDeviceSnapshot {
     }
 
     /// Restores the snapshotted buffers back into the active device handles and synchronizes.
-    #[allow(clippy::too_many_arguments)]
     pub fn restore(
         &self,
         client: &Client,
@@ -279,15 +273,7 @@ impl GpuShadowSnapshot {
         let f_field_bytes = 3 * n_cells * 4;
         let gi_bytes = if has_gi { thermal_q * n_cells * 4 } else { 0 };
         let temp_bytes = if has_temp { n_cells * 4 } else { 0 };
-        [
-            fi_bytes,
-            flags_bytes,
-            rho_bytes,
-            u_bytes,
-            f_field_bytes,
-            gi_bytes,
-            temp_bytes,
-        ]
+        [fi_bytes, flags_bytes, rho_bytes, u_bytes, f_field_bytes, gi_bytes, temp_bytes]
     }
 
     /// Whether this allocated shadow snapshot can be reused in-place without reallocating device
@@ -311,7 +297,6 @@ impl GpuShadowSnapshot {
 
     /// Captures live device buffers into `slot` via device-to-device copies, reusing existing
     /// shadow allocations whenever the domain layout matches.
-    #[allow(clippy::too_many_arguments)]
     pub fn capture_into(
         slot: &mut Option<Self>,
         client: &Client,
@@ -374,7 +359,6 @@ impl GpuShadowSnapshot {
     }
 
     /// Restores shadow buffers back into the live device handles via device-to-device copies.
-    #[allow(clippy::too_many_arguments)]
     pub fn restore_to(
         &self,
         client: &Client,
@@ -407,7 +391,6 @@ impl GpuShadowSnapshot {
 
     /// Captures one live IBM set's device `mk` and `mf` buffers into GPU-resident shadow buffers
     /// via asynchronous device-to-device copies, reusing existing allocations when the size matches.
-    #[allow(clippy::too_many_arguments)]
     pub fn capture_ibm_set(
         &mut self,
         client: &Client,
@@ -441,13 +424,7 @@ impl GpuShadowSnapshot {
 
     /// Restores one IBM set's `mk` and `mf` device buffers from GPU-resident shadow buffers via
     /// asynchronous device-to-device copies.
-    pub fn restore_ibm_set(
-        &self,
-        client: &Client,
-        id: i32,
-        mk: &Handle,
-        mf: &Handle,
-    ) -> Result<(), String> {
+    pub fn restore_ibm_set(&self, client: &Client, id: i32, mk: &Handle, mf: &Handle) -> Result<(), String> {
         let Some(shadow) = self.ibms.get(&id) else {
             return Err(format!("RESTORE: missing GPU IBM shadow buffers for set {id}"));
         };
@@ -481,7 +458,6 @@ pub struct SavedState {
 impl SavedState {
     /// Verifies lattice geometry/mode compatibility and checks that active `IBM` and `PSEED`
     /// set ids, counts, and allocation flags match the snapshot (`lbm/PROTOCOL.md`).
-    #[allow(clippy::too_many_arguments)]
     pub fn validate_restore_parity<'a, I, P>(
         &self,
         nx: u32,
@@ -505,19 +481,14 @@ impl SavedState {
             return Err("RESTORE: domain dimensions or configuration changed since the SAVE".into());
         }
 
-        let ibm_map: BTreeMap<i32, (u32, bool)> = current_ibm
-            .into_iter()
-            .map(|(id, n, active)| (id, (n, active)))
-            .collect();
+        let ibm_map: BTreeMap<i32, (u32, bool)> =
+            current_ibm.into_iter().map(|(id, n, active)| (id, (n, active))).collect();
         for (&id, saved_set) in &self.ibm {
             let expected_active = saved_set.allocated || !saved_set.applied_mf.is_empty();
             match ibm_map.get(&id) {
-                Some(&(cur_n, cur_active))
-                    if cur_n == saved_set.n && cur_active == expected_active => {}
+                Some(&(cur_n, cur_active)) if cur_n == saved_set.n && cur_active == expected_active => {}
                 _ => {
-                    return Err(format!(
-                        "RESTORE: marker set {id} changed since the SAVE"
-                    ));
+                    return Err(format!("RESTORE: marker set {id} changed since the SAVE"));
                 }
             }
         }
@@ -530,9 +501,7 @@ impl SavedState {
             match part_map.get(&id) {
                 Some(&cur_n) if cur_n == saved_p.count => {}
                 _ => {
-                    return Err(format!(
-                        "RESTORE: particle set {id} changed since the SAVE"
-                    ));
+                    return Err(format!("RESTORE: particle set {id} changed since the SAVE"));
                 }
             }
         }
@@ -691,23 +660,7 @@ impl SavedState {
             let applied_mf = cur.f32_vec()?;
             let mean = cur.f32_vec()?;
             let allocated = !applied_mf.is_empty();
-            ibm.insert(
-                id,
-                SavedIbmSet {
-                    n,
-                    mode,
-                    allocated,
-                    markers,
-                    applied_mf,
-                    mean,
-                    c0,
-                    v,
-                    w,
-                    t0,
-                    force,
-                    torque,
-                },
-            );
+            ibm.insert(id, SavedIbmSet { n, mode, allocated, markers, applied_mf, mean, c0, v, w, t0, force, torque });
         }
 
         let n_part = cur.u32()? as usize;
@@ -723,16 +676,7 @@ impl SavedState {
             let payload_bytes = cur.bytes()?;
             particles.insert(
                 id,
-                SavedParticleSet {
-                    id,
-                    count,
-                    coupled,
-                    rho_p,
-                    diameter,
-                    restitution,
-                    stride,
-                    payload_bytes,
-                },
+                SavedParticleSet { id, count, coupled, rho_p, diameter, restitution, stride, payload_bytes },
             );
         }
 
@@ -750,11 +694,7 @@ impl SavedState {
             vforces.insert(id, VForceSet { cells, forces });
         }
 
-        let mhd_e_ind = if cur.pos + 12 == bytes.len() {
-            [cur.f32()?, cur.f32()?, cur.f32()?]
-        } else {
-            [0.0; 3]
-        };
+        let mhd_e_ind = if cur.pos + 12 == bytes.len() { [cur.f32()?, cur.f32()?, cur.f32()?] } else { [0.0; 3] };
 
         if cur.pos != bytes.len() {
             return Err("RESTORE: trailing bytes in checkpoint".to_string());
@@ -834,10 +774,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| "RESTORE: checkpoint size overflow".to_string())?;
+        let end = self.pos.checked_add(n).ok_or_else(|| "RESTORE: checkpoint size overflow".to_string())?;
         if end > self.data.len() {
             return Err("RESTORE: unexpected end of checkpoint".to_string());
         }
@@ -875,11 +812,7 @@ impl<'a> Reader<'a> {
         Ok(self.take(len)?.to_vec())
     }
     fn opt_bytes(&mut self) -> Result<Option<Vec<u8>>, String> {
-        if self.u8()? != 0 {
-            Ok(Some(self.bytes()?))
-        } else {
-            Ok(None)
-        }
+        if self.u8()? != 0 { Ok(Some(self.bytes()?)) } else { Ok(None) }
     }
     fn f32_vec(&mut self) -> Result<Vec<f32>, String> {
         let len = self.u64()? as usize;
@@ -904,23 +837,13 @@ mod tests {
         objects.insert(1, stat);
 
         assert_eq!(save_refusal(false, &objects, &[], false, false, 0), None);
-        assert!(save_refusal(true, &objects, &[], false, false, 0)
-            .unwrap()
-            .contains("free surface"));
-        assert!(save_refusal(false, &objects, &[1], false, false, 0)
-            .unwrap()
-            .contains("thermal shell"));
-        assert!(save_refusal(false, &objects, &[], true, false, 0)
-            .unwrap()
-            .contains("sources"));
-        assert!(save_refusal(false, &objects, &[], false, true, 0)
-            .unwrap()
-            .contains("transports scalars"));
+        assert!(save_refusal(true, &objects, &[], false, false, 0).unwrap().contains("free surface"));
+        assert!(save_refusal(false, &objects, &[1], false, false, 0).unwrap().contains("thermal shell"));
+        assert!(save_refusal(false, &objects, &[], true, false, 0).unwrap().contains("sources"));
+        assert!(save_refusal(false, &objects, &[], false, true, 0).unwrap().contains("transports scalars"));
 
         objects.get_mut(&1).unwrap().v = [0.05, 0.0, 0.0];
-        assert!(save_refusal(false, &objects, &[], false, false, 0)
-            .unwrap()
-            .contains("moves"));
+        assert!(save_refusal(false, &objects, &[], false, false, 0).unwrap().contains("moves"));
     }
 
     #[test]
@@ -958,21 +881,9 @@ mod tests {
             },
         );
         let mut vforces = BTreeMap::new();
-        vforces.insert(
-            0_i64,
-            VForceSet {
-                cells: vec![3],
-                forces: vec![[0.1, 0.2, 0.3]],
-            },
-        );
+        vforces.insert(0_i64, VForceSet { cells: vec![3], forces: vec![[0.1, 0.2, 0.3]] });
         let high_id = 1_i64 << 32;
-        vforces.insert(
-            high_id,
-            VForceSet {
-                cells: vec![7],
-                forces: vec![[-0.4, 0.5, -0.6]],
-            },
-        );
+        vforces.insert(high_id, VForceSet { cells: vec![7], forces: vec![[-0.4, 0.5, -0.6]] });
 
         let state = SavedState {
             nx: 8,
@@ -1011,74 +922,35 @@ mod tests {
         assert_eq!(decoded.vforces[&high_id].forces, vec![[-0.4, 0.5, -0.6]]);
         assert_eq!(decoded.buffers.total_bytes(), 4 + 256 + 256 + 768 + 768);
 
-        assert!(decoded
-            .validate_restore_parity(
-                8,
-                8,
-                1,
-                LatticeKind::D2Q9,
-                false,
-                false,
-                [(0, 2, true)],
-                [(2, 5)],
-            )
-            .is_ok());
+        assert!(
+            decoded
+                .validate_restore_parity(8, 8, 1, LatticeKind::D2Q9, false, false, [(0, 2, true)], [(2, 5)],)
+                .is_ok()
+        );
 
         let err_ibm = decoded
-            .validate_restore_parity(
-                8,
-                8,
-                1,
-                LatticeKind::D2Q9,
-                false,
-                false,
-                [(0, 3, true)],
-                [(2, 5)],
-            )
+            .validate_restore_parity(8, 8, 1, LatticeKind::D2Q9, false, false, [(0, 3, true)], [(2, 5)])
             .unwrap_err();
         assert!(err_ibm.contains("marker set 0"));
 
         let err_part = decoded
-            .validate_restore_parity(
-                8,
-                8,
-                1,
-                LatticeKind::D2Q9,
-                false,
-                false,
-                [(0, 2, true)],
-                [(2, 4)],
-            )
+            .validate_restore_parity(8, 8, 1, LatticeKind::D2Q9, false, false, [(0, 2, true)], [(2, 4)])
             .unwrap_err();
         assert!(err_part.contains("particle set 2"));
 
         // GPU-shadow mode: `applied_mf` stays empty on host while `allocated == true`.
         let mut gpu_shadow_state = decoded.clone();
         gpu_shadow_state.ibm.get_mut(&0).unwrap().applied_mf.clear();
-        assert!(gpu_shadow_state
-            .validate_restore_parity(
-                8,
-                8,
-                1,
-                LatticeKind::D2Q9,
-                false,
-                false,
-                [(0, 2, true)],
-                [(2, 5)],
-            )
-            .is_ok());
-        assert!(gpu_shadow_state
-            .validate_restore_parity(
-                8,
-                8,
-                1,
-                LatticeKind::D2Q9,
-                false,
-                false,
-                [(0, 2, false)],
-                [(2, 5)],
-            )
-            .is_err());
+        assert!(
+            gpu_shadow_state
+                .validate_restore_parity(8, 8, 1, LatticeKind::D2Q9, false, false, [(0, 2, true)], [(2, 5)],)
+                .is_ok()
+        );
+        assert!(
+            gpu_shadow_state
+                .validate_restore_parity(8, 8, 1, LatticeKind::D2Q9, false, false, [(0, 2, false)], [(2, 5)],)
+                .is_err()
+        );
     }
 
     #[test]

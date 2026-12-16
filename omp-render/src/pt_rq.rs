@@ -21,48 +21,98 @@ use super::accel::BuildQuality;
 use super::device::RenderDevice;
 use super::export::write_png;
 use super::pt::{self, ColorMode, PathTracer, PtCamera, PtOptions, PtRender, RayHit, Tier, TierChoice};
-use super::pt_scene::{self, Environment, HdriMap, PtCapsule, PtCpu, PtGeometry, PtLighting, PtMaterial, PtSphere, PtTri, Stage, SunLight};
+use super::pt_scene::{
+    self, Environment, HdriMap, PtCapsule, PtCpu, PtGeometry, PtLighting, PtMaterial, PtSphere, PtTri, Stage, SunLight,
+};
 use super::util::{buffer_with, with_error_scopes};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::f64::consts::PI;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------------------------------------ pipelines
 
-/// The T2 compute pipelines of a device: the integrator and the closest-hit kernel with the ray-query traversal.
+/// The T2 compute pipelines of a device: the integrator and the lazily-compiled closest-hit kernel with ray-query traversal.
 pub struct RqPipes {
     pub(super) bgl: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
     pub(super) pt_pipe: wgpu::ComputePipeline,
-    pub(super) trace_pipe: wgpu::ComputePipeline,
+    trace_pipe: OnceLock<Result<wgpu::ComputePipeline, String>>,
     /// spheres and capsules as procedural box geometry (else on the T1 BVH)
     pub procedural: bool,
     pub compile_ms: f64,
 }
 
 impl RqPipes {
-    /// Compiles the T2 shader module in error scopes; any validation error is returned (the tracer then stays on T1).
+    /// Compiles the T2 integrator pipeline in error scopes; any validation error is returned (the tracer then stays on T1).
+    /// The diagnostic `trace_main` entry point is compiled lazily on first [`Self::trace_pipe`] call.
     pub(super) fn new(rd: &RenderDevice, procedural: bool) -> Result<Self, String> {
         let t0 = Instant::now();
         let rd_only = wgpu::BufferBindingType::Storage { read_only: true };
         let rw = wgpu::BufferBindingType::Storage { read_only: false };
         let mut entries = PathTracer::layout_entries(rd_only, rw);
-        entries.push(wgpu::BindGroupLayoutEntry { binding: 10, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None });
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 10,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+            count: None,
+        });
         let source = pt::shader_source(Some(procedural));
-        let (bgl, pt_pipe, trace_pipe) = with_error_scopes(rd, || {
-            let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("pt rq bgl"), entries: &entries });
-            let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("pt rq layout"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pt rq"), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) });
-            let mk = |name: &str| {
-                rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&layout), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None })
-            };
-            let (a, b) = (mk("pt_main"), mk("trace_main"));
-            (bgl, a, b)
+        let (bgl, layout, module, pt_pipe) = with_error_scopes(rd, || {
+            let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pt rq bgl"),
+                entries: &entries,
+            });
+            let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pt rq layout"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pt rq"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+            });
+            let pt_pipe = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pt_main"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("pt_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (bgl, layout, module, pt_pipe)
         })
         .map_err(|e| format!("pt_trace_rq.wgsl: {e}"))?;
-        Ok(RqPipes { bgl, pt_pipe, trace_pipe, procedural, compile_ms: t0.elapsed().as_secs_f64() * 1e3 })
+        Ok(RqPipes {
+            bgl,
+            layout,
+            module,
+            pt_pipe,
+            trace_pipe: OnceLock::new(),
+            procedural,
+            compile_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    /// Compiles and returns the T2 `trace_main` pipeline on first use.
+    pub(super) fn trace_pipe(&self, rd: &RenderDevice) -> Result<&wgpu::ComputePipeline, String> {
+        let res = self.trace_pipe.get_or_init(|| {
+            with_error_scopes(rd, || {
+                rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("trace_main"),
+                    layout: Some(&self.layout),
+                    module: &self.module,
+                    entry_point: Some("trace_main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .map_err(|e| format!("pt_trace_rq.wgsl trace_main: {e}"))
+        });
+        res.as_ref().map_err(|e| e.clone())
     }
 }
 
@@ -93,7 +143,14 @@ fn box_data(cpu: &PtCpu) -> Vec<[f32; 6]> {
     let mut aabbs: Vec<[f32; 6]> = Vec::with_capacity(cpu.spheres.len() + cpu.capsules.len());
     for s in &cpu.spheres {
         let e = s.radius + pad(s.radius);
-        aabbs.push([s.center[0] - e, s.center[1] - e, s.center[2] - e, s.center[0] + e, s.center[1] + e, s.center[2] + e]);
+        aabbs.push([
+            s.center[0] - e,
+            s.center[1] - e,
+            s.center[2] - e,
+            s.center[0] + e,
+            s.center[1] + e,
+            s.center[2] + e,
+        ]);
     }
     for c in &cpu.capsules {
         let e = c.radius + pad(c.radius);
@@ -109,7 +166,9 @@ impl RqScene {
     /// `BLAS_INPUT`. Runs in error scopes: a validation error (size limits, unsupported geometry) is returned as `Err`.
     pub(super) fn build(rd: &RenderDevice, pipes: &RqPipes, cpu: &PtCpu, tris: &wgpu::Buffer) -> Result<Self, String> {
         let t0 = Instant::now();
-        let mut out = with_error_scopes(rd, || Self::build_inner(rd, pipes, cpu, tris)).and_then(|r| r).map_err(|e| format!("acceleration structures: {e}"))?;
+        let mut out = with_error_scopes(rd, || Self::build_inner(rd, pipes, cpu, tris))
+            .and_then(|r| r)
+            .map_err(|e| format!("acceleration structures: {e}"))?;
         out.build_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(out)
     }
@@ -120,7 +179,11 @@ impl RqScene {
         if n_tri == 0 && n_box == 0 {
             return Err("no geometry for the acceleration structures".to_string());
         }
-        let blas_desc = |label| wgpu::CreateBlasDescriptor { label: Some(label), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build };
+        let blas_desc = |label| wgpu::CreateBlasDescriptor {
+            label: Some(label),
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        };
 
         // triangles: the `tris` records are (x y z i) vertices, three per triangle, stride 16
         let tri_size = wgpu::BlasTriangleGeometrySizeDescriptor {
@@ -130,13 +193,27 @@ impl RqScene {
             index_count: None,
             flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
         };
-        let blas_tri = (n_tri > 0).then(|| rd.device.create_blas(&blas_desc("pt triangles"), wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![tri_size.clone()] }));
+        let blas_tri = (n_tri > 0).then(|| {
+            rd.device.create_blas(
+                &blas_desc("pt triangles"),
+                wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![tri_size.clone()] },
+            )
+        });
 
         // spheres, then capsules
         let aabbs: Vec<[f32; 6]> = if n_box > 0 { box_data(cpu) } else { Vec::new() };
-        let box_size = wgpu::BlasAABBGeometrySizeDescriptor { primitive_count: n_box as u32, flags: wgpu::AccelerationStructureGeometryFlags::empty() };
-        let box_buf = (n_box > 0).then(|| buffer_with(rd, "pt boxes", wgpu::BufferUsages::BLAS_INPUT, bytemuck::cast_slice(&aabbs)));
-        let blas_box = (n_box > 0).then(|| rd.device.create_blas(&blas_desc("pt boxes"), wgpu::BlasGeometrySizeDescriptors::AABBs { descriptors: vec![box_size.clone()] }));
+        let box_size = wgpu::BlasAABBGeometrySizeDescriptor {
+            primitive_count: n_box as u32,
+            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
+        };
+        let box_buf = (n_box > 0)
+            .then(|| buffer_with(rd, "pt boxes", wgpu::BufferUsages::BLAS_INPUT, bytemuck::cast_slice(&aabbs)));
+        let blas_box = (n_box > 0).then(|| {
+            rd.device.create_blas(
+                &blas_desc("pt boxes"),
+                wgpu::BlasGeometrySizeDescriptors::AABBs { descriptors: vec![box_size.clone()] },
+            )
+        });
 
         let n_inst = blas_tri.is_some() as u32 + blas_box.is_some() as u32;
         let mut tlas = rd.device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -154,14 +231,28 @@ impl RqScene {
             tlas[k] = Some(wgpu::TlasInstance::new(b, IDENTITY_3X4, 1, 2));
         }
 
-        let out = RqScene { tlas, blas_tri, blas_box, tri_size, box_size, tri_buf: tris.clone(), boxes_buf: box_buf, procedural: pipes.procedural, build_ms: 0.0, triangles: n_tri, boxes: n_box };
-        let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt acceleration structures") });
+        let out = RqScene {
+            tlas,
+            blas_tri,
+            blas_box,
+            tri_size,
+            box_size,
+            tri_buf: tris.clone(),
+            boxes_buf: box_buf,
+            procedural: pipes.procedural,
+            build_ms: 0.0,
+            triangles: n_tri,
+            boxes: n_box,
+        };
+        let mut enc = rd
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt acceleration structures") });
         {
             let entries = out.entries();
             enc.build_acceleration_structures(entries.iter(), std::iter::once(&out.tlas));
         }
         rd.queue.submit([enc.finish()]);
-        rd.wait();
+        rd.wait_timeout(Duration::from_secs(15))?;
         Ok(out)
     }
 
@@ -186,7 +277,12 @@ impl RqScene {
         if let (Some(b), Some(buf)) = (&self.blas_box, &self.boxes_buf) {
             entries.push(wgpu::BlasBuildEntry {
                 blas: b,
-                geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry { size: &self.box_size, stride: 24, aabb_buffer: buf, primitive_offset: 0 }]),
+                geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
+                    size: &self.box_size,
+                    stride: 24,
+                    aabb_buffer: buf,
+                    primitive_offset: 0,
+                }]),
             });
         }
         entries
@@ -258,7 +354,15 @@ fn random_geom(rng: &mut Rng, nt: usize, ns: usize, nc: usize) -> PtGeometry {
             let o = rng.unit();
             *p = [c[0] + s * o[0], c[1] + s * o[1], c[2] + s * o[2]];
         }
-        g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v,
+            n: [[0.0, 0.0, 1.0]; 3],
+            rgba: [white(); 3],
+            val: [f32::NAN; 3],
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     for _ in 0..ns {
         let c = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
@@ -268,7 +372,13 @@ fn random_geom(rng: &mut Rng, nt: usize, ns: usize, nc: usize) -> PtGeometry {
         let a = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
         let d = rng.unit();
         let l = rng.range(0.05, 0.5);
-        g.capsules.push(PtCapsule { a, b: [a[0] + l * d[0], a[1] + l * d[1], a[2] + l * d[2]], r: rng.range(0.01, 0.06), rgba: white(), mat: 0 });
+        g.capsules.push(PtCapsule {
+            a,
+            b: [a[0] + l * d[0], a[1] + l * d[1], a[2] + l * d[2]],
+            r: rng.range(0.01, 0.06),
+            rgba: white(),
+            mat: 0,
+        });
     }
     g
 }
@@ -330,14 +440,26 @@ struct RaySet {
 }
 
 /// T1 against T2 on the rays of one scene of the BVH check: the same kind of closest hit, the same primitive, the same distance.
-fn ray_case(t1: &PathTracer, t2: &PathTracer, name: &'static str, nt: usize, ns: usize, nc: usize, nrays: usize, seed: u64) -> Result<RaySet, String> {
+fn ray_case(
+    t1: &PathTracer,
+    t2: &PathTracer,
+    name: &'static str,
+    nt: usize,
+    ns: usize,
+    nc: usize,
+    nrays: usize,
+    seed: u64,
+) -> Result<RaySet, String> {
     let mut rng = Rng(seed);
     let geom = random_geom(&mut rng, nt, ns, nc);
     let light = PtLighting::uniform([1.0; 3]);
     let sc1 = t1.prepare(&geom, &light, BuildQuality::High)?;
-    let sc2 = t2.prepare(&geom, &light, BuildQuality::High)?;
+    let sc2 = t2.prepare_with_rq(&geom, &light, BuildQuality::High)?;
     if !sc2.has_rq() {
-        return Err(format!("{name}: no acceleration structures ({})", sc2.rq_error.as_deref().unwrap_or("unknown reason")));
+        return Err(format!(
+            "{name}: no acceleration structures ({})",
+            sc2.rq_error.as_deref().unwrap_or("unknown reason")
+        ));
     }
     let space = sc1.space();
     let mut rays: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(nrays);
@@ -364,7 +486,14 @@ fn ray_case(t1: &PathTracer, t2: &PathTracer, name: &'static str, nt: usize, ns:
     let tm = Instant::now();
     t2.trace_rays_tier(Tier::T2, &sc2, &rays)?;
     let t2_ms = tm.elapsed().as_secs_f64() * 1e3;
-    Ok(RaySet { name, cmp: compare_rays(&a, &b), t1_ms, t2_ms, boxes: sc2.rq.as_ref().map_or(0, |r| r.boxes), rq_build_ms: sc2.rq_build_ms() })
+    Ok(RaySet {
+        name,
+        cmp: compare_rays(&a, &b),
+        t1_ms,
+        t2_ms,
+        boxes: sc2.rq.as_ref().map_or(0, |r| r.boxes),
+        rq_build_ms: sc2.rq_build_ms(),
+    })
 }
 
 fn rays_check(t1: &PathTracer, t2: &PathTracer, quick: bool) -> Result<Value, String> {
@@ -373,8 +502,12 @@ fn rays_check(t1: &PathTracer, t2: &PathTracer, quick: bool) -> Result<Value, St
     // with the spheres and capsules on the BVH, a scene without triangles has no acceleration structure: T2 renders it with the T1
     // traversal, so there is nothing to compare
     let bvh_layout = !t2.rq_procedural().unwrap_or(true);
-    let cases: [(&'static str, usize, usize, usize, u64); 4] =
-        [("triangles", 1000 * s, 0, 0, 11), ("spheres", 0, 400 * s, 0, 12), ("capsules", 0, 0, 300 * s, 13), ("mixed", 600 * s, 250 * s, 200 * s, 14)];
+    let cases: [(&'static str, usize, usize, usize, u64); 4] = [
+        ("triangles", 1000 * s, 0, 0, 11),
+        ("spheres", 0, 400 * s, 0, 12),
+        ("capsules", 0, 0, 300 * s, 13),
+        ("mixed", 600 * s, 250 * s, 200 * s, 14),
+    ];
     let mut sets = Vec::new();
     let mut skipped = Vec::new();
     for (name, nt, ns, nc, seed) in cases {
@@ -396,7 +529,9 @@ fn rays_check(t1: &PathTracer, t2: &PathTracer, quick: bool) -> Result<Value, St
                    "t1_trace_ms": r.t1_ms, "t2_trace_ms": r.t2_ms, "speedup_t2": r.t1_ms / r.t2_ms.max(1e-9), "boxes": r.boxes, "rq_build_ms": r.rq_build_ms, "pass": ok})
         })
         .collect();
-    Ok(json!({"pass": pass, "procedural_boxes": t2.rq_procedural(), "tolerance_rel_t": T_TOL, "cases": rows, "skipped_without_triangles": skipped}))
+    Ok(
+        json!({"pass": pass, "procedural_boxes": t2.rq_procedural(), "tolerance_rel_t": T_TOL, "cases": rows, "skipped_without_triangles": skipped}),
+    )
 }
 
 /// A camera of the viewer type for the scene `g` looking from `eye` at `target` (z up), 48 degrees field of view over the height.
@@ -405,16 +540,40 @@ fn camera_for(g: &PtGeometry, eye: [f64; 3], target: [f64; 3], w: u32, h: u32) -
     let f = norm3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
     let r = norm3([f[1], -f[0], 0.0]);
     let up = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-    let to_r = |p: [f64; 3]| [((p[0] - space.center[0]) / space.radius) as f32, ((p[1] - space.center[1]) / space.radius) as f32, ((p[2] - space.center[2]) / space.radius) as f32];
+    let to_r = |p: [f64; 3]| {
+        [
+            ((p[0] - space.center[0]) / space.radius) as f32,
+            ((p[1] - space.center[1]) / space.radius) as f32,
+            ((p[2] - space.center[2]) / space.radius) as f32,
+        ]
+    };
     let v = |a: [f64; 3]| [a[0] as f32, a[1] as f32, a[2] as f32];
     let focal = (h as f64 * 0.5) / (24f64.to_radians()).tan();
-    PtCamera { o: to_r(eye), f: v(f), r: v(r), u: v(up), c: [w as f32 * 0.5, h as f32 * 0.5], scale: focal as f32, ortho: false, width: w, height: h }
+    PtCamera {
+        o: to_r(eye),
+        f: v(f),
+        r: v(r),
+        u: v(up),
+        c: [w as f32 * 0.5, h as f32 * 0.5],
+        scale: focal as f32,
+        ortho: false,
+        width: w,
+        height: h,
+    }
 }
 
 fn ground(g: &mut PtGeometry, half: f64, rgb: [u8; 3]) {
     let c = [[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]];
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [[rgb[0], rgb[1], rgb[2], 255]; 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v: idx.map(|i| c[i]),
+            n: [[0.0, 0.0, 1.0]; 3],
+            rgba: [[rgb[0], rgb[1], rgb[2], 255]; 3],
+            val: [f32::NAN; 3],
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
 }
 
@@ -433,11 +592,22 @@ fn scene_demo(w: u32, h: u32) -> (PtGeometry, PtLighting, PtCamera) {
     sph(&mut g, [2.6, -0.5, 0.5], 0.5, [90, 150, 230], PtMaterial::pbr(0.0, 0.35));
     sph(&mut g, [0.2, 1.8, 2.4], 0.3, [255, 255, 255], PtMaterial::emissive([14.0, 11.0, 7.0]));
     let m = g.add_material(PtMaterial::pbr(0.0, 0.6));
-    g.capsules.push(PtCapsule { a: [-2.8, -1.6, 0.15], b: [2.8, -1.6, 0.15], r: 0.15, rgba: rgba([90, 200, 120]), mat: m });
+    g.capsules.push(PtCapsule {
+        a: [-2.8, -1.6, 0.15],
+        b: [2.8, -1.6, 0.15],
+        r: 0.15,
+        rgba: rgba([90, 200, 120]),
+        mat: m,
+    });
     let th = 40f64.to_radians();
     let ph = 120f64.to_radians();
     let light = PtLighting {
-        sun: Some(SunLight { dir: [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()], irradiance: 2.0, radius: pt_scene::SUN_RADIUS, color: [1.0, 0.96, 0.9] }),
+        sun: Some(SunLight {
+            dir: [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()],
+            irradiance: 2.0,
+            radius: pt_scene::SUN_RADIUS,
+            color: [1.0, 0.96, 0.9],
+        }),
         env: Environment::Hdri(Arc::new(HdriMap::procedural(256, 128))),
         stage: Stage::default(),
     };
@@ -465,15 +635,37 @@ fn scene_mesh(w: u32, h: u32) -> (PtGeometry, PtLighting, PtCamera) {
     }
     for t in tris {
         let v = t.map(|p| [p[0], p[1], p[2] + 1.0]);
-        g.tris.push(PtTri { v, n: t.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), rgba: [white(); 3], val: v.map(|p| (0.5 * p[2]) as f32), mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v,
+            n: t.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+            rgba: [white(); 3],
+            val: v.map(|p| (0.5 * p[2]) as f32),
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     // translucent square above the sphere
     let c = [[-1.4, -1.4, 2.6], [1.4, -1.4, 2.6], [1.4, 1.4, 2.6], [-1.4, 1.4, 2.6]];
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [[230, 120, 60, 110]; 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v: idx.map(|i| c[i]),
+            n: [[0.0, 0.0, 1.0]; 3],
+            rgba: [[230, 120, 60, 110]; 3],
+            val: [f32::NAN; 3],
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     g.capsules.push(PtCapsule { a: [-3.0, 1.8, 0.2], b: [3.0, 1.2, 0.2], r: 0.2, rgba: [70, 120, 210, 255], mat: 0 });
-    g.spheres.push(PtSphere { c: [2.4, -1.2, 0.5], r: 0.5, q: [1.0, 0.0, 0.0, 0.0], rgba: [[240, 200, 80, 255]; 2], mat: 0 });
+    g.spheres.push(PtSphere {
+        c: [2.4, -1.2, 0.5],
+        r: 0.5,
+        q: [1.0, 0.0, 0.0, 0.0],
+        rgba: [[240, 200, 80, 255]; 2],
+        mat: 0,
+    });
     let light = PtLighting::key_light(norm3([0.35, -0.25, 0.9]));
     let cam = camera_for(&g, [5.0, -6.5, 4.0], [0.0, 0.0, 1.0], w, h);
     (g, light, cam)
@@ -518,13 +710,26 @@ fn diff_png(out: &Path, a: &PtRender, b: &PtRender) -> Result<(), String> {
 }
 
 /// One image scene: four renders at one sample count (T1 and T2, two seeds each), the noise level from the two T1 seeds.
-fn image_case(pt: &PathTracer, name: &str, scene: (PtGeometry, PtLighting, PtCamera), mode: ColorMode, exposure_note: &str, spp: u32, out: &Path) -> Result<Value, String> {
+fn image_case(
+    pt: &PathTracer,
+    name: &str,
+    scene: (PtGeometry, PtLighting, PtCamera),
+    mode: ColorMode,
+    exposure_note: &str,
+    spp: u32,
+    out: &Path,
+) -> Result<Value, String> {
     let (geom, light, cam) = scene;
-    let sc = pt.prepare(&geom, &light, BuildQuality::Medium)?;
+    let sc = pt.prepare_with_rq(&geom, &light, BuildQuality::Medium)?;
     if !sc.has_rq() {
-        return Err(format!("{name}: no acceleration structures ({})", sc.rq_error.as_deref().unwrap_or("unknown reason")));
+        return Err(format!(
+            "{name}: no acceleration structures ({})",
+            sc.rq_error.as_deref().unwrap_or("unknown reason")
+        ));
     }
-    let render = |tier: TierChoice, seed: u32| pt.render(&sc, &cam, &PtOptions { spp, max_depth: 8, seed, mode, exposure_ev: 0.0, tier, ..Default::default() });
+    let render = |tier: TierChoice, seed: u32| {
+        pt.render(&sc, &cam, &PtOptions { spp, max_depth: 8, seed, mode, exposure_ev: 0.0, tier, ..Default::default() })
+    };
     let a1 = render(TierChoice::T1, 1)?;
     let a2 = render(TierChoice::T1, 2)?;
     let b1 = render(TierChoice::T2, 1)?;
@@ -566,11 +771,29 @@ fn images_check(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, Strin
     let spp = if quick { 256 } else { 4096 };
     let (w, h) = (192u32, 108u32);
     let cases = [
-        image_case(pt, "demo", scene_demo(w, h), ColorMode::Cinematic, "every material kind, Sun and environment map, spheres and a capsule as procedural boxes", spp, out)?,
-        image_case(pt, "mesh", scene_mesh(w, h), ColorMode::DataFaithful, "colormapped triangles, translucent square (shadow-ray candidates), capsule and sphere", spp, out)?,
+        image_case(
+            pt,
+            "demo",
+            scene_demo(w, h),
+            ColorMode::Cinematic,
+            "every material kind, Sun and environment map, spheres and a capsule as procedural boxes",
+            spp,
+            out,
+        )?,
+        image_case(
+            pt,
+            "mesh",
+            scene_mesh(w, h),
+            ColorMode::DataFaithful,
+            "colormapped triangles, translucent square (shadow-ray candidates), capsule and sphere",
+            spp,
+            out,
+        )?,
     ];
     let pass = cases.iter().all(|c| c["pass"].as_bool().unwrap_or(false));
-    Ok(json!({"pass": pass, "spp": spp, "criterion": "same-seed T2 vs T1 RMS below the noise (RMS of two T1 seeds); independent seeds consistent with the noise (L1 within 10 %, RMS within 25 %); mean difference within 5 sigma; equal coverage", "cases": cases}))
+    Ok(
+        json!({"pass": pass, "spp": spp, "criterion": "same-seed T2 vs T1 RMS below the noise (RMS of two T1 seeds); independent seeds consistent with the noise (L1 within 10 %, RMS within 25 %); mean difference within 5 sigma; equal coverage", "cases": cases}),
+    )
 }
 
 /// The ray-query tier against the compute-shader tier.
@@ -590,16 +813,19 @@ pub fn check_g3(out: &Path, quick: bool) -> Value {
         let pt = pt::shared()?;
         let adapter = pt.adapter();
         if !pt.rd.request.ray_queries || pt.rd.caps.overrides.no_rq {
-            return Ok(json!({"pass": true, "skipped": true, "adapter": adapter, "reason": pt.rq_error, "caps": pt.rd.caps.summary_line()}));
+            return Ok(json!({"pass": true, "skipped": true, "adapter": adapter, "reason": pt.rq_error(), "caps": pt.rd.caps.summary_line()}));
         }
-        if pt.rq.is_none() {
-            return Ok(json!({"pass": false, "adapter": adapter, "error": format!("the device has ray queries but the T2 pipelines failed: {}", pt.rq_error.as_deref().unwrap_or("unknown"))}));
+        if let Err(e) = pt.ensure_rq_pipes() {
+            return Ok(json!({"pass": false, "adapter": adapter, "error": format!("the device has ray queries but the T2 pipelines failed: {e}")}));
         }
         let main_procedural = pt.rq_procedural().unwrap_or(true);
         // the other placement of the spheres and capsules, on the same device
         let alt = PathTracer::with_procedural(pt.rd.clone(), !main_procedural)?;
         let rays_main = rays_check(&pt, &pt, quick).unwrap_or_else(|e| json!({"pass": false, "error": e}));
-        let rays_alt = if alt.rq.is_some() { rays_check(&pt, &alt, quick).unwrap_or_else(|e| json!({"pass": false, "error": e})) } else { json!({"pass": false, "error": alt.rq_error}) };
+        let rays_alt = match alt.ensure_rq_pipes() {
+            Ok(_) => rays_check(&pt, &alt, quick).unwrap_or_else(|e| json!({"pass": false, "error": e})),
+            Err(e) => json!({"pass": false, "error": e}),
+        };
         let images = images_check(&pt, quick, out).unwrap_or_else(|e| json!({"pass": false, "error": e}));
         let (rays_proc, rays_bvh) = if main_procedural { (rays_main, rays_alt) } else { (rays_alt, rays_main) };
         let pass = rays_proc["pass"].as_bool().unwrap_or(false) && rays_bvh["pass"].as_bool().unwrap_or(false) && images["pass"].as_bool().unwrap_or(false);

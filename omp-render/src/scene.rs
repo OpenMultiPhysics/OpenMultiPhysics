@@ -11,10 +11,10 @@
 //! complete and independent of the camera except for the light that follows it.
 
 use super::project::{Cam, NEAR, Scene, Tri};
-use omp_core::assemble::{Anchor, LinkStyle, NodeSrc, TriSurf, Visual, qrot};
-use omp_core::run::Snapshot;
 use ecolor::Color32;
 use emath::Pos2;
+use omp_core::assemble::{Anchor, LinkStyle, NodeSrc, TriSurf, Visual, qrot};
+use omp_core::run::Snapshot;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -517,7 +517,17 @@ impl RenderScene {
     /// An empty scene with the same camera, light and builder state.
     /// (The looks are copied, so that the current look index stays valid in the part; `append` maps them back.)
     fn sub(&self) -> RenderScene {
-        RenderScene { comp: self.comp, blend: self.blend, no_shadow: self.no_shadow, mat: self.mat, look: self.look, look_textured: self.look_textured, frame: self.frame, looks: self.looks.clone(), ..RenderScene::new(&self.camera, self.lod, self.cmap) }
+        RenderScene {
+            comp: self.comp,
+            blend: self.blend,
+            no_shadow: self.no_shadow,
+            mat: self.mat,
+            look: self.look,
+            look_textured: self.look_textured,
+            frame: self.frame,
+            looks: self.looks.clone(),
+            ..RenderScene::new(&self.camera, self.lod, self.cmap)
+        }
     }
     fn append(&mut self, o: RenderScene) {
         // the looks of the part as indices into this scene's looks (added where new)
@@ -534,7 +544,11 @@ impl RenderScene {
             .collect();
         let look_of = |k: u32| if k == u32::MAX { k } else { remap.get(k as usize).copied().unwrap_or(u32::MAX) };
         let base = self.tex_corners.len() as u32;
-        self.tris.extend(o.tris.into_iter().map(|t| WorldTri { tex: if t.tex == u32::MAX { t.tex } else { t.tex + base }, look: look_of(t.look), ..t }));
+        self.tris.extend(o.tris.into_iter().map(|t| WorldTri {
+            tex: if t.tex == u32::MAX { t.tex } else { t.tex + base },
+            look: look_of(t.look),
+            ..t
+        }));
         self.tex_corners.extend(o.tex_corners);
         self.spheres.extend(o.spheres.into_iter().map(|s| WorldSphere { look: look_of(s.look), ..s }));
         self.segs.extend(o.segs);
@@ -557,8 +571,16 @@ impl RenderScene {
         self.push_obj(v, n, col, val, shade, raw, obj);
     }
     /// As `push`, with the corners in the object frame given (`None`: no texture coordinates).
-    #[allow(clippy::too_many_arguments)]
-    fn push_obj(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], col: [Color32; 3], val: [f32; 3], shade: bool, raw: bool, obj: Option<[[f32; 3]; 3]>) {
+    fn push_obj(
+        &mut self,
+        v: [[f64; 3]; 3],
+        n: [[f64; 3]; 3],
+        col: [Color32; 3],
+        val: [f32; 3],
+        shade: bool,
+        raw: bool,
+        obj: Option<[[f32; 3]; 3]>,
+    ) {
         let tex = match obj {
             Some(obj) if self.look_textured => {
                 self.tex_corners.push(super::pt_scene::TexCorners { obj, uv: None });
@@ -566,14 +588,34 @@ impl RenderScene {
             }
             _ => u32::MAX,
         };
-        self.tris.push(WorldTri { v, n, col, val, mat: self.mat, comp: self.comp, shade, raw, blend: self.blend, look: self.look, tex, no_shadow: self.no_shadow });
+        self.tris.push(WorldTri {
+            v,
+            n,
+            col,
+            val,
+            mat: self.mat,
+            comp: self.comp,
+            shade,
+            raw,
+            blend: self.blend,
+            look: self.look,
+            tex,
+            no_shadow: self.no_shadow,
+        });
     }
     fn clear_look(&mut self) {
         self.set_look(None, None);
     }
     /// smooth-shaded triangle of a colormapped field (`vals`: the normalized field values `cols` came from) with its corners in
     /// the object frame (textured looks of deforming meshes; `None`: none)
-    fn tri_smooth_val_obj(&mut self, v: [[f64; 3]; 3], n: [[f64; 3]; 3], cols: [Color32; 3], vals: [f32; 3], obj: Option<[[f32; 3]; 3]>) {
+    fn tri_smooth_val_obj(
+        &mut self,
+        v: [[f64; 3]; 3],
+        n: [[f64; 3]; 3],
+        cols: [Color32; 3],
+        vals: [f32; 3],
+        obj: Option<[[f32; 3]; 3]>,
+    ) {
         self.push_obj(v, n, cols, vals, true, false, obj);
     }
     /// Sets the look of the primitives added next (`None`: none), and their object frame (`None`: world space, or corners given
@@ -699,8 +741,17 @@ impl RenderScene {
 /// A smooth-shaded tube of radius `r` between `a` and `b` with per-endpoint colors and optional
 /// normalized field values (`val_a`, `val_b`; `NaN` when not colormapped). Outward radial normals
 /// match the counter-clockwise triangle winding.
-#[allow(clippy::too_many_arguments)]
-fn tube_val(sc: &mut RenderScene, a: [f64; 3], b: [f64; 3], r: f64, col_a: Color32, col_b: Color32, val_a: f32, val_b: f32, ns: usize) {
+fn tube_val(
+    sc: &mut RenderScene,
+    a: [f64; 3],
+    b: [f64; 3],
+    r: f64,
+    col_a: Color32,
+    col_b: Color32,
+    val_a: f32,
+    val_b: f32,
+    ns: usize,
+) {
     if !(r > 0.0) || !r.is_finite() || !a.iter().chain(&b).all(|v| v.is_finite()) || ns < 3 {
         return;
     }
@@ -746,7 +797,9 @@ pub fn mesh_node(snap: &Snapshot, src: NodeSrc, nodes: &[i32], k: u32) -> [f64; 
     let id = nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize;
     match src {
         NodeSrc::Global => snap.nodes.get(id).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
-        NodeSrc::Mp(m) => snap.mp.get(m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
+        NodeSrc::Mp(m) => {
+            snap.mp.get(m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3])
+        }
     }
 }
 
@@ -780,18 +833,28 @@ pub fn bbox_iter_opt<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snaps
                             addp(add(pos, qrot(q, [p[0] as f64, p[1] as f64, p[2] as f64])), 0.0);
                         }
                     } else {
-                        let r = if *shape == 0 || *shape == 3 { dims[0].max(dims[1]).max(dims[2]) * 0.6 } else { dims[0].max(dims[1]) * 0.6 };
+                        let r = if *shape == 0 || *shape == 3 {
+                            dims[0].max(dims[1]).max(dims[2]) * 0.6
+                        } else {
+                            dims[0].max(dims[1]) * 0.6
+                        };
                         addp(pos, r);
                     }
                 }
             }
             Visual::Mesh { src, nodes, tris, line_radius, .. } => {
-                let r = if tris.is_empty() && line_radius.is_finite() && *line_radius > 0.0 { *line_radius as f64 } else { 0.0 };
+                let r = if tris.is_empty() && line_radius.is_finite() && *line_radius > 0.0 {
+                    *line_radius as f64
+                } else {
+                    0.0
+                };
                 for &raw_id in nodes.iter() {
                     let id = raw_id.max(0) as usize;
                     let pt = match src {
                         NodeSrc::Global => snap.nodes.get(id).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
-                        NodeSrc::Mp(m) => snap.mp.get(*m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+                        NodeSrc::Mp(m) => {
+                            snap.mp.get(*m).and_then(|v| v.get(id)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                        }
                     };
                     if let Some(p) = pt {
                         addp(p, r);
@@ -935,7 +998,7 @@ impl Default for LiquidSurfaceSet {
 
 /// Per-mesh optical parameters shared by all projected triangles of one [`LiquidSurfaceSet`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LiquidMat {
     /// deep bulk sRGB (0..1) and base alpha * opacity (0..1)
     pub deep_alpha: [f32; 4],
@@ -1020,8 +1083,16 @@ pub struct BodyPaint {
 
 /// Triangles (world corners and normals) of a body visual for [`BodyPaint`]: the primitives tessellated, faces cut
 /// into pieces no longer than `step` where that matters (flat box faces, cylinder sides).
-#[allow(clippy::too_many_arguments)]
-fn body_tris(shape: u8, dims: [f64; 3], surf: Option<&TriSurf>, info: Option<&SurfInfo>, q: [f64; 4], w: &dyn Fn([f64; 3]) -> [f64; 3], px: f64, step: f64) -> Vec<([[f64; 3]; 3], [[f64; 3]; 3])> {
+fn body_tris(
+    shape: u8,
+    dims: [f64; 3],
+    surf: Option<&TriSurf>,
+    info: Option<&SurfInfo>,
+    q: [f64; 4],
+    w: &dyn Fn([f64; 3]) -> [f64; 3],
+    px: f64,
+    step: f64,
+) -> Vec<([[f64; 3]; 3], [[f64; 3]; 3])> {
     let mut out = vec![];
     let cuts = |len: f64| ((len / step.max(1e-12)).ceil() as usize).clamp(1, 24);
     let mut quad = |v: [[f64; 3]; 4], n: [[f64; 3]; 4]| {
@@ -1056,7 +1127,8 @@ fn body_tris(shape: u8, dims: [f64; 3], surf: Option<&TriSurf>, info: Option<&Su
         }
         1 | 3 | 5 => {
             let s = if shape == 3 { dims } else { [dims[0].max(1e-9); 3] };
-            let nu = facets(px, 4, 12, 40).max(cuts(std::f64::consts::TAU * s[0].max(s[1])).next_multiple_of(4)).min(64);
+            let nu =
+                facets(px, 4, 12, 40).max(cuts(std::f64::consts::TAU * s[0].max(s[1])).next_multiple_of(4)).min(64);
             let nv = nu / 2;
             let loc = |i: usize, j: usize| {
                 let th = std::f64::consts::TAU * i as f64 / nu as f64;
@@ -1073,7 +1145,10 @@ fn body_tris(shape: u8, dims: [f64; 3], surf: Option<&TriSurf>, info: Option<&Su
             };
             for i in 0..nu {
                 for j in 0..nv {
-                    quad([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)]);
+                    quad(
+                        [pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)],
+                        [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)],
+                    );
                 }
             }
         }
@@ -1093,8 +1168,12 @@ fn body_tris(shape: u8, dims: [f64; 3], surf: Option<&TriSurf>, info: Option<&Su
             let nrm = |i: usize| qrot(q, map([th(i).cos(), th(i).sin(), 0.0]));
             for i in 0..ns {
                 for k in 0..nh {
-                    let (z0, z1) = (-0.5 * len + len * k as f64 / nh as f64, -0.5 * len + len * (k + 1) as f64 / nh as f64);
-                    quad([pt(i, rr, z0), pt(i + 1, rr, z0), pt(i + 1, rr, z1), pt(i, rr, z1)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)]);
+                    let (z0, z1) =
+                        (-0.5 * len + len * k as f64 / nh as f64, -0.5 * len + len * (k + 1) as f64 / nh as f64);
+                    quad(
+                        [pt(i, rr, z0), pt(i + 1, rr, z0), pt(i + 1, rr, z1), pt(i, rr, z1)],
+                        [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)],
+                    );
                 }
                 // end caps in rings
                 for sg in [-1.0, 1.0] {
@@ -1154,7 +1233,13 @@ fn paint_tris(sc: &mut RenderScene, tris: &[([[f64; 3]; 3], [[f64; 3]; 3])], pai
 }
 
 /// Bounding box of everything drawable: the visuals and the extra extents (`bounds`, CAD preview, magnetics domains).
-pub fn bbox_with(visuals: &[Visual], snap: &Snapshot, bounds: Option<([f64; 3], [f64; 3])>, cad_preview: Option<&CadPreview>, mag_3d: Option<&omp_core::mag::viz::Mag3dViz>) -> Option<([f64; 3], [f64; 3])> {
+pub fn bbox_with(
+    visuals: &[Visual],
+    snap: &Snapshot,
+    bounds: Option<([f64; 3], [f64; 3])>,
+    cad_preview: Option<&CadPreview>,
+    mag_3d: Option<&omp_core::mag::viz::Mag3dViz>,
+) -> Option<([f64; 3], [f64; 3])> {
     let mut b = bounds;
     if let Some(cad) = cad_preview {
         let mut lo = [f64::INFINITY; 3];
@@ -1170,7 +1255,10 @@ pub fn bbox_with(visuals: &[Visual], snap: &Snapshot, bounds: Option<([f64; 3], 
         }
         if lo[0].is_finite() {
             b = Some(match b {
-                Some((a, c)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])]),
+                Some((a, c)) => (
+                    [a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])],
+                    [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])],
+                ),
                 None => (lo, hi),
             });
         }
@@ -1191,7 +1279,10 @@ pub fn bbox_with(visuals: &[Visual], snap: &Snapshot, bounds: Option<([f64; 3], 
         }
         if lo[0].is_finite() {
             b = Some(match b {
-                Some((a, c)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])]),
+                Some((a, c)) => (
+                    [a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])],
+                    [c[0].max(hi[0]), c[1].max(hi[1]), c[2].max(hi[2])],
+                ),
                 None => (lo, hi),
             });
         }
@@ -1268,7 +1359,9 @@ impl SceneCache {
     /// Node -> triangle adjacency of a mesh, computed once per triangle list.
     fn adjacency(&self, tris: &Arc<Vec<[u32; 3]>>, n: usize) -> Arc<Adjacency> {
         let key = Arc::as_ptr(tris) as usize;
-        if let Some((_, _, a)) = self.adj.lock().unwrap().get(&key).filter(|(w, nn, _)| *nn == n && w.strong_count() > 0) {
+        if let Some((_, _, a)) =
+            self.adj.lock().unwrap().get(&key).filter(|(w, nn, _)| *nn == n && w.strong_count() > 0)
+        {
             return a.clone();
         }
         let a = Arc::new(adjacency(n, tris));
@@ -1413,7 +1506,9 @@ impl<'a> Ctx<'a> {
 
     /// Characteristic size [m] of the body/bodies attached to a joint (frame-invariant).
     fn attached_body_size(&self, a: &Anchor, b: Option<&Anchor>) -> f64 {
-        let lookup = |an: &Anchor| (an.body >= 0).then(|| self.body_sizes.get(&an.body).copied()).flatten().filter(|s| *s > 1e-9);
+        let lookup = |an: &Anchor| {
+            (an.body >= 0).then(|| self.body_sizes.get(&an.body).copied()).flatten().filter(|s| *s > 1e-9)
+        };
         let sa = lookup(a);
         let sb = b.and_then(lookup);
         match (sa, sb) {
@@ -1424,7 +1519,15 @@ impl<'a> Ctx<'a> {
     }
 
     /// Joint dot with optional axis arrow and name.
-    fn joint_dot(&self, sc: &mut RenderScene, at: &Anchor, first: Option<&Anchor>, axis: &[f64; 3], comp: u32, name: &str) {
+    fn joint_dot(
+        &self,
+        sc: &mut RenderScene,
+        at: &Anchor,
+        first: Option<&Anchor>,
+        axis: &[f64; 3],
+        comp: u32,
+        name: &str,
+    ) {
         let (snap, reference, o) = (self.snap, self.reference, self.o);
         let tc = self.tc;
         let (comp, axis) = (&comp, axis);
@@ -1434,7 +1537,11 @@ impl<'a> Ctx<'a> {
             sc.anchors.push((*comp, p));
             let sz: f32 = if hc { 13.0 } else { 9.0 };
             sc.overlay.push(OverlayDot { p, size: sz, color: Color32::from_rgb(230, 230, 230) });
-            sc.overlay.push(OverlayDot { p, size: sz - 4.0, color: if hc { HL_COL } else { Color32::from_rgb(220, 60, 60) } });
+            sc.overlay.push(OverlayDot {
+                p,
+                size: sz - 4.0,
+                color: if hc { HL_COL } else { Color32::from_rgb(220, 60, 60) },
+            });
             if o.show_axes || hc {
                 // axis arrow (body rotation applied for body anchors)
                 let ax = if at.body >= 0 {
@@ -1450,7 +1557,10 @@ impl<'a> Ctx<'a> {
                     *axis
                 };
                 let len = (self.attached_body_size(at, first) * 0.35).max(1e-6);
-                sc.line(&[p, add(p, scale(norm(ax), len))], Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { HL_COL } else { Color32::from_rgb(240, 120, 120) }));
+                sc.line(
+                    &[p, add(p, scale(norm(ax), len))],
+                    Stroke::new(if hc { 3.0 } else { 2.0 }, if hc { HL_COL } else { Color32::from_rgb(240, 120, 120) }),
+                );
             }
             if o.show_names || hc {
                 sc.labels.push((p, name.to_string(), if hc { HL_COL } else { tc }));
@@ -1546,7 +1656,8 @@ impl<'a> Ctx<'a> {
                             sc.quad(fa[0], fa[1], fa[2], fa[3], col);
                         }
                     }
-                    1 | 5 if col.a() == 255 && sc.sphere(center, dims[0].max(1e-9), q, [col, shade_rgb(col, 0.82)]) => {}
+                    1 | 5 if col.a() == 255 && sc.sphere(center, dims[0].max(1e-9), q, [col, shade_rgb(col, 0.82)]) => {
+                    }
                     1 | 3 | 5 => {
                         let s = if *shape == 3 { *dims } else { [dims[0].max(1e-9); 3] };
                         let nu = facets(px, 4, 12, 40);
@@ -1569,7 +1680,11 @@ impl<'a> Ctx<'a> {
                             for j in 0..nv {
                                 // soft octant bands show the rotation without faceting
                                 let c2 = if (i * 4 / nu + j * 2 / nv) % 2 == 0 { col } else { shade_rgb(col, 0.82) };
-                                sc.quad_smooth([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)], c2);
+                                sc.quad_smooth(
+                                    [pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)],
+                                    [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)],
+                                    c2,
+                                );
                             }
                         }
                     }
@@ -1593,18 +1708,27 @@ impl<'a> Ctx<'a> {
                         };
                         for i in 0..ns {
                             let c2 = if (i * 8 / ns) % 2 == 0 { col } else { shade_rgb(col, 0.85) };
-                            sc.quad_smooth([pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)], c2);
+                            sc.quad_smooth(
+                                [pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)],
+                                [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)],
+                                c2,
+                            );
                             sc.tri(w(map([0.0, 0.0, h])), pt(i, h), pt(i + 1, h), c2, true);
                             sc.tri(w(map([0.0, 0.0, -h])), pt(i + 1, -h), pt(i, -h), c2, true);
                         }
                     }
                     _ => {
                         if let (Some(s), Some(info)) = (surf, info) {
-                            let pos: Vec<[f64; 3]> = s.verts.iter().map(|p| w([p[0] as f64, p[1] as f64, p[2] as f64])).collect();
+                            let pos: Vec<[f64; 3]> =
+                                s.verts.iter().map(|p| w([p[0] as f64, p[1] as f64, p[2] as f64])).collect();
                             // normals of the local frame, turned with the body
                             par_build(sc, s.tris.len().min(info.normals.len()), 4096, |sc, k| {
                                 let t = s.tris[k];
-                                sc.tri_smooth(t.map(|k| pos[k as usize]), info.normals[k].map(|n| qrot(q, n)), [col; 3]);
+                                sc.tri_smooth(
+                                    t.map(|k| pos[k as usize]),
+                                    info.normals[k].map(|n| qrot(q, n)),
+                                    [col; 3],
+                                );
                             });
                         }
                     }
@@ -1678,12 +1802,21 @@ impl<'a> Ctx<'a> {
                     let z = |i: usize, j: usize| t.h[j * (n + 1) + i] as f64;
                     let all_flat = (j_lo..=j_hi).all(|j| (i_lo..=i_hi).all(|i| (z(i, j) - base).abs() < 5e-4));
                     if all_flat {
-                        let (xa, xb, ya, yb) = (ox + i_lo as f64 * dx, ox + i_hi as f64 * dx, oy + j_lo as f64 * dx, oy + j_hi as f64 * dx);
+                        let (xa, xb, ya, yb) = (
+                            ox + i_lo as f64 * dx,
+                            ox + i_hi as f64 * dx,
+                            oy + j_lo as f64 * dx,
+                            oy + j_hi as f64 * dx,
+                        );
                         sc.quad([xa, ya, base], [xb, ya, base], [xb, yb, base], [xa, yb, base], flat_col);
                         return;
                     }
                     let p = |i: usize, j: usize| [ox + i as f64 * dx, oy + j as f64 * dx, z(i, j)];
-                    let flat = |i: usize, j: usize| [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| (z(a, b) - base).abs() < 5e-4);
+                    let flat = |i: usize, j: usize| {
+                        [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
+                            .iter()
+                            .all(|&(a, b)| (z(a, b) - base).abs() < 5e-4)
+                    };
                     for j in j_lo..j_hi {
                         let mut i = i_lo;
                         while i < i_hi {
@@ -1692,7 +1825,12 @@ impl<'a> Ctx<'a> {
                                 while i < i_hi && flat(i, j) {
                                     i += 1;
                                 }
-                                let (xa, xb, ya, yb) = (ox + s0 as f64 * dx, ox + i as f64 * dx, oy + j as f64 * dx, oy + (j + 1) as f64 * dx);
+                                let (xa, xb, ya, yb) = (
+                                    ox + s0 as f64 * dx,
+                                    ox + i as f64 * dx,
+                                    oy + j as f64 * dx,
+                                    oy + (j + 1) as f64 * dx,
+                                );
                                 sc.quad([xa, ya, base], [xb, ya, base], [xb, yb, base], [xa, yb, base], flat_col);
                                 continue;
                             }
@@ -1773,16 +1911,27 @@ impl<'a> Ctx<'a> {
                 let c = if self.dark { Color32::from_rgb(60, 64, 72) } else { Color32::from_rgb(190, 194, 200) };
                 sc.quad([-s, -s, *height], [s, -s, *height], [s, s, *height], [-s, s, *height], c);
             }
-            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar, efield, line_radius } => {
+            Visual::Mesh {
+                comp,
+                src,
+                nodes,
+                tris,
+                tri_elem,
+                lines,
+                color,
+                name,
+                stress,
+                scalar,
+                efield,
+                line_radius,
+            } => {
                 sc.comp = *comp;
                 let field = o.field;
-                let (dmax, smax, emax, pmax, flo, fhi) = (self.dmax, self.smax, self.emax, self.pmax, self.flo, self.fhi);
+                let (dmax, smax, emax, pmax, flo, fhi) =
+                    (self.dmax, self.smax, self.emax, self.pmax, self.flo, self.fhi);
                 let fc = self.fixed.get(comp).copied();
-                let mesh_app = if fc.is_some() || self.hl(*comp) {
-                    None
-                } else {
-                    o.appearances.and_then(|m| m.get(comp))
-                };
+                let mesh_app =
+                    if fc.is_some() || self.hl(*comp) { None } else { o.appearances.and_then(|m| m.get(comp)) };
                 let base = if self.hl(*comp) {
                     HL_COL
                 } else if let Some(c) = fc {
@@ -1846,13 +1995,19 @@ impl<'a> Ctx<'a> {
                     }
                     match field {
                         Field::Displacement => ct(disp(k) / dmax),
-                        Field::Temperature if has_t => ct((temp(k).unwrap_or(o.t_range.0) - o.t_range.0) / (o.t_range.1 - o.t_range.0).max(1e-9)),
+                        Field::Temperature if has_t => {
+                            ct((temp(k).unwrap_or(o.t_range.0) - o.t_range.0) / (o.t_range.1 - o.t_range.0).max(1e-9))
+                        }
                         Field::Scalar if *scalar && fhi > flo => ct((temp(k).unwrap_or(flo) - flo) / (fhi - flo)),
                         _ => (base, f32::NAN),
                     }
                 };
                 let node = |k: usize| mesh_node(snap, *src, nodes, k as u32);
-                let pos: Vec<[f64; 3]> = if nodes.len() > 20_000 { (0..nodes.len()).into_par_iter().map(node).collect() } else { (0..nodes.len()).map(node).collect() };
+                let pos: Vec<[f64; 3]> = if nodes.len() > 20_000 {
+                    (0..nodes.len()).into_par_iter().map(node).collect()
+                } else {
+                    (0..nodes.len()).map(node).collect()
+                };
                 let cn = corner_normals_with(&pos, tris, &self.cache.adjacency(tris, pos.len()));
                 // element stresses averaged to the nodes for smooth contours
                 let ext_elem = o.values.and_then(|nv| stress.and_then(|si| nv.elem.get(si)));
@@ -1871,17 +2026,35 @@ impl<'a> Ctx<'a> {
                     acc.iter().map(|(s, n)| if *n > 0 { s / *n as f32 } else { 0.0 }).collect()
                 };
                 // |E| of an electrostatics part (per element), scaled by the largest |E| of the model
-                let efield_vals = if field == Field::EField && fc.is_none() && o.values.is_none() { efield.and_then(|ei| snap.efield.get(ei)) } else { None };
-                let plastic_vals = if field == Field::Plastic && fc.is_none() && o.values.is_none() { stress.and_then(|si| snap.plastic.get(si)).filter(|v| !v.is_empty()) } else { None };
-                let node_scale = if plastic_vals.is_some() { pmax } else if efield_vals.is_some() { emax } else { smax };
+                let efield_vals = if field == Field::EField && fc.is_none() && o.values.is_none() {
+                    efield.and_then(|ei| snap.efield.get(ei))
+                } else {
+                    None
+                };
+                let plastic_vals = if field == Field::Plastic && fc.is_none() && o.values.is_none() {
+                    stress.and_then(|si| snap.plastic.get(si)).filter(|v| !v.is_empty())
+                } else {
+                    None
+                };
+                let node_scale = if plastic_vals.is_some() {
+                    pmax
+                } else if efield_vals.is_some() {
+                    emax
+                } else {
+                    smax
+                };
                 let node_stress: Option<Vec<f32>> = match (field, stress) {
                     _ if o.values.is_some() && ext_elem.is_none() => None,
                     _ if plastic_vals.is_some() => plastic_vals.map(|es| avg(es)),
                     _ if efield_vals.is_some() => efield_vals.map(|es| avg(es)),
-                    (_, Some(si)) if fc.is_none() && (field == Field::Stress || ext_elem.is_some()) => ext_elem.or(snap.stress.get(*si)).map(|es| avg(es)),
+                    (_, Some(si)) if fc.is_none() && (field == Field::Stress || ext_elem.is_some()) => {
+                        ext_elem.or(snap.stress.get(*si)).map(|es| avg(es))
+                    }
                     _ => None,
                 };
-                let ref_pos: Option<Vec<[f32; 3]>> = sc.look_textured.then(|| (0..nodes.len()).map(|k| mesh_node(reference, *src, nodes, k as u32).map(|c| c as f32)).collect());
+                let ref_pos: Option<Vec<[f32; 3]>> = sc.look_textured.then(|| {
+                    (0..nodes.len()).map(|k| mesh_node(reference, *src, nodes, k as u32).map(|c| c as f32)).collect()
+                });
                 par_build(sc, tris.len(), 4096, |sc, ti| {
                     let t = tris[ti];
                     if t.iter().any(|&k| (k as usize) >= pos.len()) {
@@ -1890,7 +2063,14 @@ impl<'a> Ctx<'a> {
                     let vw = t.map(|k| pos[k as usize]);
                     let obj = ref_pos.as_ref().map(|r| t.map(|k| r.get(k as usize).copied().unwrap_or([0.0; 3])));
                     let cv: [(Color32, f32); 3] = match &node_stress {
-                        Some(ns) if ext_elem.is_some() => t.map(|k| ns.get(k as usize).copied().filter(|v| v.is_finite()).map(|v| ext_t(v)).map(|x| (self.cm(x), x)).unwrap_or((base, f32::NAN))),
+                        Some(ns) if ext_elem.is_some() => t.map(|k| {
+                            ns.get(k as usize)
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .map(|v| ext_t(v))
+                                .map(|x| (self.cm(x), x))
+                                .unwrap_or((base, f32::NAN))
+                        }),
                         Some(ns) => t.map(|k| {
                             let x = ns.get(k as usize).copied().unwrap_or(0.0) / node_scale;
                             (self.cm(x), x)
@@ -1950,7 +2130,15 @@ impl<'a> Ctx<'a> {
                         let zc = cam.depth(mid);
                         let rw = *line_radius as f64;
                         // switch where the tube is as wide as the thin line (so a beam does not thicken zooming out)
-                        let px = if !sc.lod { f64::INFINITY } else if cam.ortho { rw * cam.ortho_scale } else if zc > rw { rw / zc * cam.focal } else { f64::INFINITY };
+                        let px = if !sc.lod {
+                            f64::INFINITY
+                        } else if cam.ortho {
+                            rw * cam.ortho_scale
+                        } else if zc > rw {
+                            rw / zc * cam.focal
+                        } else {
+                            f64::INFINITY
+                        };
                         if px > lw as f64 * 0.5 {
                             tube_val(sc, a, bb, rw, c0, c1, v0, v1, 10);
                             return;
@@ -1977,7 +2165,9 @@ impl<'a> Ctx<'a> {
                 }
                 let hc = self.hl(*comp);
                 match style {
-                    LinkStyle::Rod => sc.line(&[pa, pb], Stroke::new(3.0, if hc { HL_COL } else { Color32::from_rgb(200, 200, 200) })),
+                    LinkStyle::Rod => {
+                        sc.line(&[pa, pb], Stroke::new(3.0, if hc { HL_COL } else { Color32::from_rgb(200, 200, 200) }))
+                    }
                     LinkStyle::Actuator => {
                         // the housing keeps its length (a share of the length in the reference frame); the rod
                         // slides out of it as the actuator extends
@@ -1986,7 +2176,13 @@ impl<'a> Ctx<'a> {
                             let d0 = sub(anchor_world(b, reference), anchor_world(a, reference));
                             dot(d0, d0).sqrt()
                         };
-                        let hl = if *l0 > 0.0 { l0.min(0.9 * l) } else if l_ref > 1e-9 { (0.55 * l_ref).min(0.9 * l) } else { 0.55 * l };
+                        let hl = if *l0 > 0.0 {
+                            l0.min(0.9 * l)
+                        } else if l_ref > 1e-9 {
+                            (0.55 * l_ref).min(0.9 * l)
+                        } else {
+                            0.55 * l
+                        };
                         let m = if l > 1e-12 { add(pa, scale(sub(pb, pa), hl / l)) } else { pa };
                         sc.line(&[pa, m], Stroke::new(8.0, if hc { HL_COL } else { Color32::from_rgb(90, 110, 160) }));
                         sc.line(&[m, pb], Stroke::new(3.0, Color32::from_rgb(210, 210, 215)));
@@ -2005,7 +2201,13 @@ impl<'a> Ctx<'a> {
                         let h = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
                         let p1 = norm(cross(e, h));
                         let p2 = cross(e, p1);
-                        let l_base = if *l0 > 0.0 { *l0 } else if l_ref > 1e-9 { l_ref } else { l };
+                        let l_base = if *l0 > 0.0 {
+                            *l0
+                        } else if l_ref > 1e-9 {
+                            l_ref
+                        } else {
+                            l
+                        };
                         let amp = if *r > 0.0 { *r } else { (l_base * 0.06).clamp(0.005, 0.05) };
                         let (turns, per_turn) = (8usize, 8usize);
                         let (lead, nz) = (0.1, turns * per_turn);
@@ -2023,9 +2225,11 @@ impl<'a> Ctx<'a> {
                 }
             }
             Visual::Joint { at, axis, comp, name } => self.joint_dot(sc, at, None, axis, *comp, name),
-            Visual::Glyph { at, first, glyph, comp, name } if !o.show_glyphs => self.joint_dot(sc, at, Some(first), &glyph.axis, *comp, name),
+            Visual::Glyph { at, first, glyph, comp, name } if !o.show_glyphs => {
+                self.joint_dot(sc, at, Some(first), &glyph.axis, *comp, name)
+            }
             Visual::Glyph { at, first, glyph, comp, name } => {
-                use omp_core::mechviz::glyph::{bushing_strain, polys, twist_about, GlyphKind, Side, Tone};
+                use omp_core::mechviz::glyph::{GlyphKind, Side, Tone, bushing_strain, polys, twist_about};
                 let hc = self.hl(*comp);
                 let (pa, pb) = (anchor_world(first, snap), anchor_world(at, snap));
                 if sc.front(pb) {
@@ -2037,7 +2241,9 @@ impl<'a> Ctx<'a> {
                 // rotation of a body since the reference pose
                 let rel = |a: &Anchor| -> [f64; 4] {
                     match (snap.bodies.get(a.body.max(0) as usize), reference.bodies.get(a.body.max(0) as usize)) {
-                        (Some(b), Some(b0)) if a.body >= 0 => omp_core::assemble::qmul([b[3], b[4], b[5], b[6]], [b0[3], -b0[4], -b0[5], -b0[6]]),
+                        (Some(b), Some(b0)) if a.body >= 0 => {
+                            omp_core::assemble::qmul([b[3], b[4], b[5], b[6]], [b0[3], -b0[4], -b0[5], -b0[6]])
+                        }
                         _ => [1.0, 0.0, 0.0, 0.0],
                     }
                 };
@@ -2118,11 +2324,7 @@ impl<'a> Ctx<'a> {
             Visual::Particles { comp, cloud, radius, color, name } => {
                 sc.comp = *comp;
                 let fc = self.fixed.get(comp).copied();
-                let app = if fc.is_some() || self.hl(*comp) {
-                    None
-                } else {
-                    o.appearances.and_then(|m| m.get(comp))
-                };
+                let app = if fc.is_some() || self.hl(*comp) { None } else { o.appearances.and_then(|m| m.get(comp)) };
                 let col = if self.hl(*comp) {
                     HL_COL
                 } else if let Some(c) = fc {
@@ -2190,11 +2392,7 @@ impl<'a> Ctx<'a> {
                     // Legacy boundary condition / probe glyphs: sky-blue label
                     _ => Color32::from_rgb(120, 200, 255),
                 };
-                let col = if hc {
-                    HL_COL
-                } else {
-                    self.fixed.get(comp).copied().unwrap_or(base_col)
-                };
+                let col = if hc { HL_COL } else { self.fixed.get(comp).copied().unwrap_or(base_col) };
                 let r = (self.attached_body_size(at, None) * 0.045).max(1e-4);
                 let emit_octa = |sc: &mut RenderScene, c: [f64; 3], rad: f64, col: Color32| {
                     let px = [c[0] + rad, c[1], c[2]];
@@ -2244,7 +2442,14 @@ impl RenderScene {
     /// Extracts the scene of `visuals` at `snap`. `cam` is the camera of the frame: the light follows it and, with
     /// `lod`, tessellation and culling are decided for it (see the module documentation). The geometry that a field
     /// colors keeps the field value (`WorldTri::val`) next to the color.
-    pub fn extract(visuals: &[Visual], snap: &Snapshot, o: &SceneOpts, cam: &Cam, lod: bool, cache: &SceneCache) -> RenderScene {
+    pub fn extract(
+        visuals: &[Visual],
+        snap: &Snapshot,
+        o: &SceneOpts,
+        cam: &Cam,
+        lod: bool,
+        cache: &SceneCache,
+    ) -> RenderScene {
         let (reference, dark) = (o.reference, o.dark);
         let mut sc = RenderScene::new(cam, lod, o.cmap);
         let tc = if dark { Color32::WHITE } else { Color32::BLACK };
@@ -2255,7 +2460,11 @@ impl RenderScene {
         let step = 10f64.powf((ext / 4.0).log10().floor());
         let zg = lo[2].min(0.0);
         let n = ((ext * 1.5) / step).ceil().min(60.0) as i32;
-        let gc = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 16) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 22) };
+        let gc = if dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+        };
         let cx = (o.target[0] / step).round() * step;
         let cy = (o.target[1] / step).round() * step;
         for i in -n..=n {
@@ -2407,7 +2616,11 @@ impl RenderScene {
                     return;
                 }
                 let v = t.map(|k| verts[k as usize]);
-                let n = if nrm.len() == verts.len() { t.map(|k| nrm[k as usize]) } else { [cross(sub(v[1], v[0]), sub(v[2], v[0])); 3] };
+                let n = if nrm.len() == verts.len() {
+                    t.map(|k| nrm[k as usize])
+                } else {
+                    [cross(sub(v[1], v[0]), sub(v[2], v[0])); 3]
+                };
                 sc.tri_smooth(v, n, c);
             });
         }
@@ -2461,7 +2674,16 @@ impl RenderScene {
             let face_cols: HashMap<u32, Color32> = cad.face_colors.iter().copied().collect();
             if !m.tris.is_empty() && !m.verts.is_empty() {
                 let adj = adjacency(m.verts.len(), &m.tris);
-                let fnorm: Vec<[f64; 3]> = m.tris.iter().map(|t| cross(sub(m.verts[t[1] as usize], m.verts[t[0] as usize]), sub(m.verts[t[2] as usize], m.verts[t[0] as usize]))).collect();
+                let fnorm: Vec<[f64; 3]> = m
+                    .tris
+                    .iter()
+                    .map(|t| {
+                        cross(
+                            sub(m.verts[t[1] as usize], m.verts[t[0] as usize]),
+                            sub(m.verts[t[2] as usize], m.verts[t[0] as usize]),
+                        )
+                    })
+                    .collect();
                 let funit: Vec<[f64; 3]> = fnorm.iter().map(|n| norm(*n)).collect();
                 for (ti, t) in m.tris.iter().enumerate() {
                     let fid = m.face_ids.get(ti).copied().unwrap_or(0);
@@ -2492,10 +2714,19 @@ impl RenderScene {
                 let edge_col = if dark { Color32::from_rgb(220, 226, 236) } else { Color32::from_rgb(35, 40, 50) };
                 let base_w = if m.tris.is_empty() { 2.6 } else { 1.6 };
                 for (si, seg) in m.edge_segs.iter().enumerate() {
-                    let (Some(&a), Some(&b)) = (m.edge_pts.get(seg[0] as usize), m.edge_pts.get(seg[1] as usize)) else { continue };
+                    let (Some(&a), Some(&b)) = (m.edge_pts.get(seg[0] as usize), m.edge_pts.get(seg[1] as usize))
+                    else {
+                        continue;
+                    };
                     let eid = m.edge_ids.get(si).copied().unwrap_or(0);
                     let hl = hl_edges.contains(&eid);
-                    let c = if hl { HL_COL } else if m.tris.is_empty() { cad.base_color } else { edge_col };
+                    let c = if hl {
+                        HL_COL
+                    } else if m.tris.is_empty() {
+                        cad.base_color
+                    } else {
+                        edge_col
+                    };
                     let w = if hl { base_w + 1.4 } else { base_w };
                     let pid = if pick_edges { PickSubId::new(PickEntityKind::Edge, eid).pack() } else { u32::MAX };
                     sc.line_id(&[a, b], Stroke::new(w, c), pid);
@@ -2511,7 +2742,9 @@ impl RenderScene {
                 }
             }
         }
-        if let Some(m3d) = o.mag_3d && !m3d.domains.is_empty() {
+        if let Some(m3d) = o.mag_3d
+            && !m3d.domains.is_empty()
+        {
             let show_mag_surf = o.mag3d.show_surface && (o.field == Field::MagB || visuals.is_empty());
             if show_mag_surf
                 || o.mag3d.show_slice
@@ -2557,21 +2790,14 @@ fn append_mag3d(
             Mag3dField::Phi => &fr.phi,
         }
     }
-    let harm_sc = if mag.animate_harmonic {
-        phase_rad.map(|th| th.sin_cos())
-    } else {
-        None
-    };
+    let harm_sc = if mag.animate_harmonic { phase_rad.map(|th| th.sin_cos()) } else { None };
     let decode_harm_comp = |re_q: &omp_core::cfd::viz::QField, im_q: &omp_core::cfd::viz::QField| -> Vec<f32> {
         let re = re_q.decode();
         if let Some((sin_t, cos_t)) = harm_sc
             && !im_q.is_empty()
         {
             let im = im_q.decode();
-            re.iter()
-                .enumerate()
-                .map(|(i, &r)| r * cos_t - im.get(i).copied().unwrap_or(0.0) * sin_t)
-                .collect()
+            re.iter().enumerate().map(|(i, &r)| r * cos_t - im.get(i).copied().unwrap_or(0.0) * sin_t).collect()
         } else {
             re
         }
@@ -2624,7 +2850,8 @@ fn append_mag3d(
         let c = match opts.cmap {
             Some(cmap) => apply_cmap(Some(cmap), t),
             None if field.signed() => {
-                let [r, g, b] = omp_core::colormap::eval_rgb(omp_core::colormap::Colormap::Diverging, 0.08 + 0.84 * t as f64);
+                let [r, g, b] =
+                    omp_core::colormap::eval_rgb(omp_core::colormap::Colormap::Diverging, 0.08 + 0.84 * t as f64);
                 Color32::from_rgb(r, g, b)
             }
             None => colormap(t),
@@ -2813,11 +3040,8 @@ fn append_mag3d(
                     }
                 }
             }
-            let b_node: Vec<f32> = b_sum
-                .iter()
-                .zip(&b_cnt)
-                .map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 })
-                .collect();
+            let b_node: Vec<f32> =
+                b_sum.iter().zip(&b_cnt).map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 }).collect();
             let iso_frac = mag.iso_frac.clamp(0.02, 0.98);
             let iso_val = iso_frac * bmax;
             let alpha = (mag.iso_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
@@ -2912,11 +3136,7 @@ fn append_mag3d(
         } else {
             None
         };
-        let h_vecs = if mag.show_vectors
-            && mag.vector_h
-            && !fr.hx.is_empty()
-            && !fr.hy.is_empty()
-            && !fr.hz.is_empty()
+        let h_vecs = if mag.show_vectors && mag.vector_h && !fr.hx.is_empty() && !fr.hy.is_empty() && !fr.hz.is_empty()
         {
             let hx = fr.hx.decode();
             let hy = fr.hy.decode();
@@ -2974,11 +3194,8 @@ fn append_mag3d(
                 }
             } else if let Some((ref bx, ref by, ref bz)) = b_vecs {
                 for (ti, t) in dom.tets.iter().enumerate().step_by(step) {
-                    let bm = if has_im_b {
-                        (bx[ti] * bx[ti] + by[ti] * by[ti] + bz[ti] * bz[ti]).sqrt()
-                    } else {
-                        b_tet[ti]
-                    };
+                    let bm =
+                        if has_im_b { (bx[ti] * bx[ti] + by[ti] * by[ti] + bz[ti] * bz[ti]).sqrt() } else { b_tet[ti] };
                     if bm < 0.02 * bmax {
                         continue;
                     }
@@ -3035,11 +3252,7 @@ fn append_mag3d(
 
             // Uniform 12×12×12 spatial hash over domain AABB for fast point-in-tet lookup
             const GN: usize = 12;
-            let span = [
-                (dhi[0] - dlo[0]).max(1e-9),
-                (dhi[1] - dlo[1]).max(1e-9),
-                (dhi[2] - dlo[2]).max(1e-9),
-            ];
+            let span = [(dhi[0] - dlo[0]).max(1e-9), (dhi[1] - dlo[1]).max(1e-9), (dhi[2] - dlo[2]).max(1e-9)];
             let cell_idx = |x: f64, lo: f64, sp: f64| -> usize {
                 (((x - lo) / sp) * (GN as f64)).floor().clamp(0.0, (GN - 1) as f64) as usize
             };
@@ -3193,10 +3406,7 @@ fn append_mag3d(
                     let Some((k2, _)) = rk4_dir(add(p, scale(k1, 0.5 * ds)), sgn, &mut hint) else { break };
                     let Some((k3, _)) = rk4_dir(add(p, scale(k2, 0.5 * ds)), sgn, &mut hint) else { break };
                     let Some((k4, bm4)) = rk4_dir(add(p, scale(k3, ds)), sgn, &mut hint) else { break };
-                    let dp = scale(
-                        add(add(k1, scale(add(k2, k3), 2.0)), k4),
-                        ds / 6.0,
-                    );
+                    let dp = scale(add(add(k1, scale(add(k2, k3), 2.0)), k4), ds / 6.0);
                     let pn = add(p, dp);
                     pts.push((pn, bm4 as f32));
                     p = pn;
@@ -3354,9 +3564,15 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> ProjectedLiqu
 
             let proj_pt = |p: [f64; 3]| -> Pos2 {
                 if cam.ortho {
-                    Pos2::new((cam.c.x as f64 + p[0] * cam.ortho_scale) as f32, (cam.c.y as f64 - p[1] * cam.ortho_scale) as f32)
+                    Pos2::new(
+                        (cam.c.x as f64 + p[0] * cam.ortho_scale) as f32,
+                        (cam.c.y as f64 - p[1] * cam.ortho_scale) as f32,
+                    )
                 } else {
-                    Pos2::new((cam.c.x as f64 + p[0] / p[2] * cam.focal) as f32, (cam.c.y as f64 - p[1] / p[2] * cam.focal) as f32)
+                    Pos2::new(
+                        (cam.c.x as f64 + p[0] / p[2] * cam.focal) as f32,
+                        (cam.c.y as f64 - p[1] / p[2] * cam.focal) as f32,
+                    )
                 }
             };
             let mut emit = |tp: [[f64; 3]; 3], tn: [[f64; 3]; 3], tsf: [[f32; 4]; 3], tdc: [f32; 3]| {
@@ -3368,7 +3584,8 @@ pub fn project_liquids(liquids: &[LiquidSurfaceSet], cam: &Cam) -> ProjectedLiqu
                 let max_x = sp[0].x.max(sp[1].x).max(sp[2].x);
                 let min_y = sp[0].y.min(sp[1].y).min(sp[2].y);
                 let max_y = sp[0].y.max(sp[1].y).max(sp[2].y);
-                if max_x < cam.view.min.x || min_x > cam.view.max.x || max_y < cam.view.min.y || min_y > cam.view.max.y {
+                if max_x < cam.view.min.x || min_x > cam.view.max.x || max_y < cam.view.min.y || min_y > cam.view.max.y
+                {
                     return;
                 }
                 dst.push(LiquidTri {
@@ -3470,10 +3687,26 @@ fn liq_mat3_mul(cols: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 }
 
 fn liq_agx_tonemap(lin: [f32; 3], expo: f32) -> [f32; 3] {
-    const SRGB_TO_2020: [[f32; 3]; 3] = [[0.6274039, 0.06909729, 0.01639144], [0.32928304, 0.9195404, 0.08801331], [0.04331307, 0.011362316, 0.89559525]];
-    const TO_SRGB: [[f32; 3]; 3] = [[1.660491, -0.12455047, -0.018150763], [-0.5876411, 1.1328999, -0.1005789], [-0.07284986, -0.008349423, 1.1187297]];
-    const INSET: [[f32; 3]; 3] = [[0.85662715, 0.13731897, 0.11189821], [0.09512124, 0.76124197, 0.07679942], [0.048251606, 0.10143904, 0.8113024]];
-    const OUTSET: [[f32; 3]; 3] = [[1.1271006, -0.14132977, -0.14132977], [-0.11060664, 1.1578237, -0.11060664], [-0.01649394, -0.01649394, 1.2519364]];
+    const SRGB_TO_2020: [[f32; 3]; 3] = [
+        [0.6274039, 0.06909729, 0.01639144],
+        [0.32928304, 0.9195404, 0.08801331],
+        [0.04331307, 0.011362316, 0.89559525],
+    ];
+    const TO_SRGB: [[f32; 3]; 3] = [
+        [1.660491, -0.12455047, -0.018150763],
+        [-0.5876411, 1.1328999, -0.1005789],
+        [-0.07284986, -0.008349423, 1.1187297],
+    ];
+    const INSET: [[f32; 3]; 3] = [
+        [0.85662715, 0.13731897, 0.11189821],
+        [0.09512124, 0.76124197, 0.07679942],
+        [0.048251606, 0.10143904, 0.8113024],
+    ];
+    const OUTSET: [[f32; 3]; 3] = [
+        [1.1271006, -0.14132977, -0.14132977],
+        [-0.11060664, 1.1578237, -0.11060664],
+        [-0.01649394, -0.01649394, 1.2519364],
+    ];
     let scaled = lin.map(|x| (x * expo).max(0.0));
     let mut c = liq_mat3_mul(INSET, liq_mat3_mul(SRGB_TO_2020, scaled));
     for x in &mut c {
@@ -3497,7 +3730,15 @@ fn norm3f(a: [f32; 3]) -> [f32; 3] {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
-fn eval_ggx_spec_cpu(n: [f32; 3], v: [f32; 3], l: [f32; 3], ndotv: f32, f0: [f32; 3], a2: f32, rad: [f32; 3]) -> [f32; 3] {
+fn eval_ggx_spec_cpu(
+    n: [f32; 3],
+    v: [f32; 3],
+    l: [f32; 3],
+    ndotv: f32,
+    f0: [f32; 3],
+    a2: f32,
+    rad: [f32; 3],
+) -> [f32; 3] {
     let ndotl = dot3f(n, l).max(0.0);
     if ndotl <= 0.0 {
         return [0.0; 3];
@@ -3524,8 +3765,15 @@ fn eval_ggx_spec_cpu(n: [f32; 3], v: [f32; 3], l: [f32; 3], ndotv: f32, f0: [f32
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf_u8: [u8; 4], depth_cue: f32, mat: &LiquidMat, l_key: [f32; 3], ortho: bool) -> Color32 {
+fn shade_liquid_vertex_cpu(
+    cam_p: [f32; 3],
+    cam_n: [f32; 3],
+    sf_u8: [u8; 4],
+    depth_cue: f32,
+    mat: &LiquidMat,
+    l_key: [f32; 3],
+    ortho: bool,
+) -> Color32 {
     let sf = sf_u8.map(|u| u as f32 / 255.0);
     let deep_alpha = mat.deep_alpha;
     let foam_col = mat.foam_col;
@@ -3571,7 +3819,10 @@ fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf_u8: [u8; 4], dep
     let l_fill = norm3f([0.72, -0.12, -0.68]);
     let l_rim = norm3f([0.42, 0.68, 0.60]);
     let wrap_key = ((dot3f(n, l_key) + 0.45) / 1.45).clamp(0.0, 1.0);
-    let sss_back = dot3f([-l_key[0], -l_key[1], -l_key[2]], v).clamp(0.0, 1.0).powi(3) * (1.0 - ndotv) * (1.0 - metallic) * (1.0 - foam);
+    let sss_back = dot3f([-l_key[0], -l_key[1], -l_key[2]], v).clamp(0.0, 1.0).powi(3)
+        * (1.0 - ndotv)
+        * (1.0 - metallic)
+        * (1.0 - foam);
     let hemi_t = 0.5 * n[1] + 0.5;
     let amb_lo = [0.24f32, 0.28, 0.34];
     let amb_hi = [0.58f32, 0.66, 0.78];
@@ -3579,7 +3830,8 @@ fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf_u8: [u8; 4], dep
     let mut lin = [0, 1, 2].map(|c| {
         let amb = amb_lo[c] * (1.0 - hemi_t) + amb_hi[c] * hemi_t;
         let kd = 1.0 - fresnel_vec[c] * (1.0 - foam);
-        kd * (diff_albedo[c] * (amb + key_diff[c] * wrap_key * std::f32::consts::FRAC_1_PI) + shallow_lin[c] * (0.42 * sss_back + 0.16 * (1.0 - depth_t) * (1.0 - metallic)))
+        kd * (diff_albedo[c] * (amb + key_diff[c] * wrap_key * std::f32::consts::FRAC_1_PI)
+            + shallow_lin[c] * (0.42 * sss_back + 0.16 * (1.0 - depth_t) * (1.0 - metallic)))
     });
 
     // Suppress specular and sky-dome reflections on interior back faces so tank bottoms never get double glare.
@@ -3615,7 +3867,12 @@ fn shade_liquid_vertex_cpu(cam_p: [f32; 3], cam_n: [f32; 3], sf_u8: [u8; 4], dep
         let b3_c = [0.45f32, 0.52, 0.64];
         let refl_scale = 1.0 - 0.78 * foam;
         for c in 0..3 {
-            let env = sky_lo[c] * (1.0 - sky_t) + sky_hi[c] * sky_t + hor_c[c] * horizon * (1.0 - 0.5 * r_eff) + b1_c[c] * lobe1 + b2_c[c] * lobe2 + b3_c[c] * lobe3;
+            let env = sky_lo[c] * (1.0 - sky_t)
+                + sky_hi[c] * sky_t
+                + hor_c[c] * horizon * (1.0 - 0.5 * r_eff)
+                + b1_c[c] * lobe1
+                + b2_c[c] * lobe2
+                + b3_c[c] * lobe3;
             lin[c] += env * fresnel_vec[c] * refl_scale;
         }
     }
@@ -3664,7 +3921,17 @@ pub fn append_liquid_cpu_tris(sc: &mut Scene<'_>, liquids: &[LiquidSurfaceSet], 
         .par_iter()
         .map(|lt| {
             let mat = &mats[(lt.mat_idx as usize).min(mats.len().saturating_sub(1))];
-            let colors = [0, 1, 2].map(|k| shade_liquid_vertex_cpu(lt.cam_p[k], lt.cam_n[k], lt.shallow_foam[k], lt.depth_cue[k], mat, l_key, ortho));
+            let colors = [0, 1, 2].map(|k| {
+                shade_liquid_vertex_cpu(
+                    lt.cam_p[k],
+                    lt.cam_n[k],
+                    lt.shallow_foam[k],
+                    lt.depth_cue[k],
+                    mat,
+                    l_key,
+                    ortho,
+                )
+            });
             Tri { p: lt.p, d: lt.d, colors, comp: u32::MAX, blend: true }
         })
         .collect();
@@ -3674,9 +3941,9 @@ pub fn append_liquid_cpu_tris(sc: &mut Scene<'_>, liquids: &[LiquidSurfaceSet], 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omp_core::model::Project;
     use crate::baseline::{fit_box, orbit_cam};
     use crate::pt_scene::PtGeometry;
+    use omp_core::model::Project;
     use omp_core::run::{CaseResult, empty_result};
 
     fn synthetic_parity_case() -> CaseResult {
@@ -3766,44 +4033,20 @@ mod tests {
         let snap0 = Snapshot {
             t: 0.0,
             mp: vec![
-                vec![
-                    [0.0, 0.0, 0.5, 0.0],
-                    [0.5, 0.0, 0.5, 0.0],
-                    [0.5, 0.5, 0.5, 0.0],
-                    [0.0, 0.5, 0.5, 0.0],
-                ],
-                vec![
-                    [0.0, 0.0, 0.0, 10.0],
-                    [0.5, 0.0, 0.2, 10.0],
-                    [1.0, 0.0, 0.0, 10.0],
-                ],
+                vec![[0.0, 0.0, 0.5, 0.0], [0.5, 0.0, 0.5, 0.0], [0.5, 0.5, 0.5, 0.0], [0.0, 0.5, 0.5, 0.0]],
+                vec![[0.0, 0.0, 0.0, 10.0], [0.5, 0.0, 0.2, 10.0], [1.0, 0.0, 0.0, 10.0]],
             ],
-            particles: vec![
-                vec![[-0.4, -0.2, 0.1], [-0.3, -0.2, 0.1], [-0.35, -0.1, 0.15]],
-                vec![],
-            ],
+            particles: vec![vec![[-0.4, -0.2, 0.1], [-0.3, -0.2, 0.1], [-0.35, -0.1, 0.15]], vec![]],
             contacts: vec![[0.5, 0.2, 0.3, 0.0, 0.0, 42.0]],
             ..Default::default()
         };
         let snap1 = Snapshot {
             t: 0.1,
             mp: vec![
-                vec![
-                    [0.0, 0.0, 0.5, 0.0],
-                    [0.5, 0.0, 0.45, 0.05],
-                    [0.5, 0.5, 0.4, 0.10],
-                    [0.0, 0.5, 0.48, 0.02],
-                ],
-                vec![
-                    [0.0, 0.0, 0.0, 15.0],
-                    [0.5, 0.0, 0.25, 45.0],
-                    [1.0, 0.0, 0.0, 80.0],
-                ],
+                vec![[0.0, 0.0, 0.5, 0.0], [0.5, 0.0, 0.45, 0.05], [0.5, 0.5, 0.4, 0.10], [0.0, 0.5, 0.48, 0.02]],
+                vec![[0.0, 0.0, 0.0, 15.0], [0.5, 0.0, 0.25, 45.0], [1.0, 0.0, 0.0, 80.0]],
             ],
-            particles: vec![
-                vec![[-0.4, -0.2, 0.08], [-0.3, -0.2, 0.08], [-0.35, -0.1, 0.12]],
-                vec![],
-            ],
+            particles: vec![vec![[-0.4, -0.2, 0.08], [-0.3, -0.2, 0.08], [-0.35, -0.1, 0.12]], vec![]],
             contacts: vec![[0.5, 0.2, 0.3, 12.0, -4.0, 85.0]],
             ..Default::default()
         };
@@ -3906,24 +4149,14 @@ mod tests {
                 efield: None,
                 line_radius: 0.0,
             },
-            Visual::Particles {
-                comp: 2,
-                cloud: 0,
-                radius: 0.005,
-                color: [85, 165, 215],
-                name: "mpm_large".into(),
-            },
+            Visual::Particles { comp: 2, cloud: 0, radius: 0.005, color: [85, 165, 215], name: "mpm_large".into() },
         ];
         let large_pts: Vec<[f32; 3]> = (0..12_000)
             .map(|i| [(i % 100) as f32 * 0.01, ((i / 100) % 100) as f32 * 0.01, (i / 10_000) as f32 * 0.01])
             .collect();
         let snap = Snapshot {
             t: 0.0,
-            mp: vec![vec![
-                [0.0, 0.0, 0.0, 300.0],
-                [1.0, 0.0, 0.0, 350.0],
-                [0.0, 1.0, 0.0, 400.0],
-            ]],
+            mp: vec![vec![[0.0, 0.0, 0.0, 300.0], [1.0, 0.0, 0.0, 350.0], [0.0, 1.0, 0.0, 400.0]]],
             particles: vec![large_pts],
             ..Default::default()
         };
@@ -3951,5 +4184,3 @@ mod tests {
         assert_eq!(sc2.spheres.iter().filter(|s| s.comp == 3).count(), 0);
     }
 }
-
-

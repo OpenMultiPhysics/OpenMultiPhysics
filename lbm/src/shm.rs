@@ -49,14 +49,7 @@ mod os_map {
     const MAP_SHARED: c_int = 0x1;
 
     unsafe extern "C" {
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: c_int,
-            flags: c_int,
-            fd: c_int,
-            offset: i64,
-        ) -> *mut c_void;
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
     }
 
@@ -69,23 +62,11 @@ mod os_map {
         let fd = file.as_raw_fd();
         let map_failed = (!0usize) as *mut c_void;
         // SAFETY: `fd` is a valid open read/write file descriptor of size >= `len`, `len > 0`.
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                len,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                fd,
-                0,
-            )
-        };
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
         if ptr.is_null() || ptr == map_failed {
             return Err(io::Error::last_os_error());
         }
-        Ok(RawMap {
-            ptr: ptr.cast::<u8>(),
-            len,
-        })
+        Ok(RawMap { ptr: ptr.cast::<u8>(), len })
     }
 
     impl Drop for RawMap {
@@ -143,16 +124,8 @@ mod os_map {
         let hi = (len_u64 >> 32) as u32;
         let lo = (len_u64 & 0xFFFF_FFFF) as u32;
         // SAFETY: `h_file` is a valid open read/write file handle of size >= `len`.
-        let handle = unsafe {
-            CreateFileMappingW(
-                h_file,
-                std::ptr::null_mut(),
-                PAGE_READWRITE,
-                hi,
-                lo,
-                std::ptr::null(),
-            )
-        };
+        let handle =
+            unsafe { CreateFileMappingW(h_file, std::ptr::null_mut(), PAGE_READWRITE, hi, lo, std::ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -166,11 +139,7 @@ mod os_map {
             }
             return Err(err);
         }
-        Ok(RawMap {
-            ptr: ptr.cast::<u8>(),
-            len,
-            handle,
-        })
+        Ok(RawMap { ptr: ptr.cast::<u8>(), len, handle })
     }
 
     impl Drop for RawMap {
@@ -202,10 +171,7 @@ mod os_map {
     }
 
     pub fn map_file(_file: &File, _len: usize) -> io::Result<RawMap> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "shared-memory mmap transport is not supported on this target",
-        ))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "shared-memory mmap transport is not supported on this target"))
     }
 }
 
@@ -230,30 +196,15 @@ impl ShmChannel {
     /// `omp` creates the backing file and `omp-lbm` opens it via [`ShmChannel::open`].
     pub fn create(total_bytes: usize) -> io::Result<(Self, PathBuf)> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let half = align_up((total_bytes / 2).max(MIN_SHM_TOTAL_BYTES / 2), PAGE_ALIGN)
-            .min(MAX_SHM_TOTAL_BYTES / 2);
+        let half = align_up((total_bytes / 2).max(MIN_SHM_TOTAL_BYTES / 2), PAGE_ALIGN).min(MAX_SHM_TOTAL_BYTES / 2);
         let total = half * 2;
         let pid = std::process::id();
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("omp_lbm_shm_{pid}_{id}.bin"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
         file.set_len(total as u64)?;
         let map = os_map::map_file(&file, total)?;
-        Ok((
-            Self {
-                map,
-                _file: file,
-                half_bytes: half,
-                tx_cursor: 0,
-                unlink_path: Some(path.clone()),
-            },
-            path,
-        ))
+        Ok((Self { map, _file: file, half_bytes: half, tx_cursor: 0, unlink_path: Some(path.clone()) }, path))
     }
 
     /// Opens an existing backing file created by the parent `omp` process and maps `total_bytes`.
@@ -261,30 +212,18 @@ impl ShmChannel {
         if !(MIN_SHM_TOTAL_BYTES..=MAX_SHM_TOTAL_BYTES).contains(&total_bytes)
             || !total_bytes.is_multiple_of(2 * PAGE_ALIGN)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("SHM_ATTACH: invalid size {total_bytes}"),
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("SHM_ATTACH: invalid size {total_bytes}")));
         }
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let meta = file.metadata()?;
         if meta.len() < total_bytes as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "SHM_ATTACH: backing file too small ({} < {total_bytes})",
-                    meta.len()
-                ),
+                format!("SHM_ATTACH: backing file too small ({} < {total_bytes})", meta.len()),
             ));
         }
         let map = os_map::map_file(&file, total_bytes)?;
-        Ok(Self {
-            map,
-            _file: file,
-            half_bytes: total_bytes / 2,
-            tx_cursor: 0,
-            unlink_path: None,
-        })
+        Ok(Self { map, _file: file, half_bytes: total_bytes / 2, tx_cursor: 0, unlink_path: None })
     }
 
     /// Capacity in bytes of each directional ring (Host->Helper and Helper->Host).
@@ -309,22 +248,15 @@ impl ShmChannel {
 
     /// Reads `count` little-endian `f32` values from Region A (`[offset .. offset + count * 4)`).
     pub fn read_rx_f32(&self, offset: usize, byte_len: usize, count: usize) -> Result<Vec<f32>, String> {
-        let expected_bytes = count
-            .checked_mul(4)
-            .ok_or_else(|| "SHM: float count overflow".to_string())?;
+        let expected_bytes = count.checked_mul(4).ok_or_else(|| "SHM: float count overflow".to_string())?;
         if byte_len != expected_bytes {
             return Err(format!(
                 "SHM: payload byte length mismatch (descriptor={byte_len}, expected={expected_bytes})"
             ));
         }
-        let end = offset
-            .checked_add(byte_len)
-            .ok_or_else(|| "SHM: offset overflow".to_string())?;
+        let end = offset.checked_add(byte_len).ok_or_else(|| "SHM: offset overflow".to_string())?;
         if end > self.half_bytes {
-            return Err(format!(
-                "SHM: Region A read out of bounds ({offset}..{end} > {})",
-                self.half_bytes
-            ));
+            return Err(format!("SHM: Region A read out of bounds ({offset}..{end} > {})", self.half_bytes));
         }
         if count == 0 {
             return Ok(Vec::new());
@@ -341,10 +273,7 @@ impl ShmChannel {
         }
         #[cfg(not(target_endian = "little"))]
         {
-            let floats = src
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            let floats = src.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             Ok(floats)
         }
     }
@@ -404,12 +333,8 @@ impl ShmChannel {
         assert!(offset + byte_len <= self.half_bytes);
         fence(Ordering::Acquire);
         // SAFETY: test-only read from valid Region B bounds.
-        let src = unsafe {
-            std::slice::from_raw_parts(self.map.ptr.add(self.half_bytes + offset), byte_len)
-        };
-        src.chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+        let src = unsafe { std::slice::from_raw_parts(self.map.ptr.add(self.half_bytes + offset), byte_len) };
+        src.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
     }
 }
 
@@ -439,11 +364,7 @@ mod tests {
 
         // Out-of-bounds and length-mismatch checks
         assert!(helper_side.read_rx_f32(0, bytes + 4, in_data.len()).is_err());
-        assert!(
-            helper_side
-                .read_rx_f32(helper_side.half_bytes() - 4, 8, 2)
-                .is_err()
-        );
+        assert!(helper_side.read_rx_f32(helper_side.half_bytes() - 4, 8, 2).is_err());
 
         // Helper -> Host (Region B): below threshold returns None (pipe fallback)
         assert!(helper_side.write_tx_f32(&[1.0_f32; 16]).is_none());

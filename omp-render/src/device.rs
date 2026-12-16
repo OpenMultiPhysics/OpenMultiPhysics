@@ -7,8 +7,10 @@
 //! no GPU renderer is created). Only the optional features and limits that the adapter reports are requested (see
 //! [`super::gpu_caps::device_descriptor`]).
 
-use super::gpu_caps::{DeviceRequest, DeviceWant, GpuCaps, device_descriptor};
+use super::gpu_caps::{DeviceRequest, DeviceWant, GpuCaps, TracingTier, device_descriptor, is_dx12_fxc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Why no device could be created.
 #[derive(Debug, Clone)]
@@ -27,7 +29,9 @@ pub enum RenderDeviceError {
 impl std::fmt::Display for RenderDeviceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoComputeRenderer => write!(f, "OMP_RENDERER=glow selects the OpenGL renderer, which has no compute shaders"),
+            Self::NoComputeRenderer => {
+                write!(f, "OMP_RENDERER=glow selects the OpenGL renderer, which has no compute shaders")
+            }
             Self::NoAdapter(e) => write!(f, "no graphics adapter: {e}"),
             Self::Unsuitable(e) => write!(f, "adapter cannot run the renderer: {e}"),
             Self::Device(e) => write!(f, "cannot create the graphics device: {e}"),
@@ -39,7 +43,11 @@ impl std::error::Error for RenderDeviceError {}
 
 /// The renderer name the user asked for through the environment, lower case.
 pub fn requested_renderer() -> Option<String> {
-    ["OMP_RENDERER", "WBM_RENDERER"].iter().find_map(|k| std::env::var(k).ok()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+    ["OMP_RENDERER", "WBM_RENDERER"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
 /// The backends selected by `OMP_RENDERER`, or `None` when the instance should decide (default, `WGPU_BACKEND`).
@@ -101,18 +109,99 @@ impl Default for DeviceOptions {
     }
 }
 
-/// Raises compute-relevant limits to the adapter's reported ceilings (without exceeding them) so a single shared
-/// device serves both rendering and GPU linear-algebra compute pipelines.
+/// Raises compute-relevant limits to the adapter's reported ceilings (clamped strictly within
+/// `adapter.limits()`) so a single shared device serves both rendering and GPU linear-algebra
+/// compute pipelines without ever exceeding what the adapter supports.
 fn apply_compute_limit_union(adapter: &wgpu::Adapter, required: &mut wgpu::Limits) {
     let limits = adapter.limits();
-    required.max_buffer_size = limits.max_buffer_size.max(required.max_buffer_size);
-    required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(required.max_storage_buffer_binding_size);
-    required.max_compute_workgroup_storage_size = limits.max_compute_workgroup_storage_size.max(required.max_compute_workgroup_storage_size);
-    required.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup.max(required.max_compute_invocations_per_workgroup);
-    required.max_compute_workgroup_size_x = limits.max_compute_workgroup_size_x.max(required.max_compute_workgroup_size_x);
-    required.max_compute_workgroup_size_y = limits.max_compute_workgroup_size_y.max(required.max_compute_workgroup_size_y);
-    required.max_compute_workgroup_size_z = limits.max_compute_workgroup_size_z.max(required.max_compute_workgroup_size_z);
-    required.max_compute_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension.max(required.max_compute_workgroups_per_dimension);
+    required.max_buffer_size = limits.max_buffer_size;
+    required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
+    required.max_compute_workgroup_storage_size = limits.max_compute_workgroup_storage_size;
+    required.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup;
+    required.max_compute_workgroup_size_x = limits.max_compute_workgroup_size_x;
+    required.max_compute_workgroup_size_y = limits.max_compute_workgroup_size_y;
+    required.max_compute_workgroup_size_z = limits.max_compute_workgroup_size_z;
+    required.max_compute_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension;
+    *required = required.clone().or_worse_values_from(&limits);
+}
+
+/// Builds a [`wgpu::DeviceDescriptor`] for the desktop GUI (`eframe` / `egui-wgpu`) using a safe
+/// fallback ladder so strict drivers never fail GUI initialization on optional or experimental
+/// features.
+///
+/// Requests ray queries, timestamps, and `SHADER_F64` (plus the compute/storage limit union clamped
+/// strictly within `adapter.limits()`) when the adapter accepts them, falling back cleanly down to
+/// minimal clamped limits if `request_device` rejects an optional tier. Experimental mesh shaders
+/// are omitted on the GUI device because the interactive viewport does not use them.
+pub fn gui_device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let caps = GpuCaps::from_adapter(adapter);
+    let label = "omp device";
+    let want_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
+
+    let mut candidates: Vec<(&'static str, wgpu::DeviceDescriptor<'static>)> = Vec::with_capacity(5);
+
+    let full_want = DeviceWant { mesh_shaders: false, ray_queries: true, timestamps: true };
+    let (mut d_full, req_full) = device_descriptor(adapter, &caps, full_want, label);
+    if want_f64 {
+        d_full.required_features |= wgpu::Features::SHADER_F64;
+    }
+    apply_compute_limit_union(adapter, &mut d_full.required_limits);
+    candidates.push(("full (ray_queries + timestamps + f64)", d_full));
+
+    if req_full.experimental {
+        let plain_want = DeviceWant { mesh_shaders: false, ray_queries: false, timestamps: true };
+        let (mut d_no_exp, _) = device_descriptor(adapter, &caps, plain_want, label);
+        if want_f64 {
+            d_no_exp.required_features |= wgpu::Features::SHADER_F64;
+        }
+        apply_compute_limit_union(adapter, &mut d_no_exp.required_limits);
+        candidates.push(("no experimental features", d_no_exp));
+    }
+
+    if want_f64 {
+        let no_f64_want = DeviceWant { mesh_shaders: false, ray_queries: false, timestamps: true };
+        let (mut d_no_f64, _) = device_descriptor(adapter, &caps, no_f64_want, label);
+        apply_compute_limit_union(adapter, &mut d_no_f64.required_limits);
+        candidates.push(("no experimental/f64", d_no_f64));
+    }
+
+    let min_want = DeviceWant { mesh_shaders: false, ray_queries: false, timestamps: false };
+    let (mut d_no_ts, _) = device_descriptor(adapter, &caps, min_want, label);
+    apply_compute_limit_union(adapter, &mut d_no_ts.required_limits);
+    candidates.push(("no optional features", d_no_ts));
+
+    let limits = adapter.limits();
+    let base = if adapter.get_info().backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::default()
+    };
+    let d_min = wgpu::DeviceDescriptor {
+        label: Some(label),
+        required_features: wgpu::Features::empty(),
+        required_limits: base.or_worse_values_from(&limits),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        ..Default::default()
+    };
+    candidates.push(("minimal clamped limits", d_min));
+
+    let last_idx = candidates.len() - 1;
+    for (idx, (tier, desc)) in candidates.into_iter().enumerate() {
+        if idx == last_idx {
+            return desc;
+        }
+        match pollster::block_on(adapter.request_device(&desc)) {
+            Ok((probe_dev, probe_queue)) => {
+                drop(probe_queue);
+                drop(probe_dev);
+                return desc;
+            }
+            Err(e) => {
+                eprintln!("wgpu GUI device probe failed for '{tier}' ({e}); trying fallback");
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// A headless device with its capabilities.
@@ -137,17 +226,47 @@ pub struct RenderDevice {
 impl RenderDevice {
     /// Creates a device on the best adapter of the selected backends (`power_preference`), or fails with the reason.
     pub fn create(opts: &DeviceOptions) -> Result<Self, RenderDeviceError> {
-        let (instance, _) = new_instance()?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: opts.power_preference,
-            ..Default::default()
-        }))
-        .map_err(|e| RenderDeviceError::NoAdapter(e.to_string()))?;
+        let (instance, backends) = new_instance()?;
+        // On Windows auto selection, prefer hardware DX12 with DXC > hardware Vulkan > hardware DX12-FXC
+        // so legacy FXC SM 5.1 does not win over a working hardware Vulkan driver.
+        let adapter = if cfg!(windows) && requested_renderer().is_none() && std::env::var_os("WGPU_BACKEND").is_none() {
+            let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+            adapters
+                .into_iter()
+                .max_by_key(|a| {
+                    let i = a.get_info();
+                    let api = match i.backend {
+                        wgpu::Backend::Dx12 if !is_dx12_fxc(a) => 4,
+                        wgpu::Backend::Vulkan => 3,
+                        wgpu::Backend::Dx12 => 2,
+                        _ => 1,
+                    };
+                    let kind = match i.device_type {
+                        wgpu::DeviceType::DiscreteGpu => 4,
+                        wgpu::DeviceType::IntegratedGpu => 3,
+                        wgpu::DeviceType::VirtualGpu => 2,
+                        wgpu::DeviceType::Other => 1,
+                        wgpu::DeviceType::Cpu => 0,
+                    };
+                    (kind > 0, api, kind)
+                })
+                .ok_or_else(|| RenderDeviceError::NoAdapter("no graphics adapter found".to_string()))?
+        } else {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: opts.power_preference,
+                ..Default::default()
+            }))
+            .map_err(|e| RenderDeviceError::NoAdapter(e.to_string()))?
+        };
         Self::from_adapter(instance, adapter, opts)
     }
 
     /// Creates a device on a given adapter (from [`enumerate`]).
-    pub fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter, opts: &DeviceOptions) -> Result<Self, RenderDeviceError> {
+    pub fn from_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        opts: &DeviceOptions,
+    ) -> Result<Self, RenderDeviceError> {
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu && !opts.allow_software {
             return Err(RenderDeviceError::Unsuitable(format!(
@@ -178,22 +297,48 @@ impl RenderDevice {
                 }
                 apply_compute_limit_union(&adapter, &mut desc2.required_limits);
                 match pollster::block_on(adapter.request_device(&desc2)) {
-                    Ok((d, q)) => (d, q, request2, Some(format!("the device request with experimental features failed ({e}); created without them"))),
+                    Ok((d, q)) => (
+                        d,
+                        q,
+                        request2,
+                        Some(format!(
+                            "the device request with experimental features failed ({e}); created without them"
+                        )),
+                    ),
                     Err(e2) if want_f64 => {
                         desc2.required_features.remove(wgpu::Features::SHADER_F64);
                         match pollster::block_on(adapter.request_device(&desc2)) {
-                            Ok((d, q)) => (d, q, request2, Some(format!("the device request with experimental features/f64 failed ({e}; {e2}); created without them"))),
-                            Err(e3) => return Err(RenderDeviceError::Device(format!("{e3} (earlier requests failed: {e}; {e2})"))),
+                            Ok((d, q)) => (
+                                d,
+                                q,
+                                request2,
+                                Some(format!(
+                                    "the device request with experimental features/f64 failed ({e}; {e2}); created without them"
+                                )),
+                            ),
+                            Err(e3) => {
+                                return Err(RenderDeviceError::Device(format!(
+                                    "{e3} (earlier requests failed: {e}; {e2})"
+                                )));
+                            }
                         }
                     }
-                    Err(e2) => return Err(RenderDeviceError::Device(format!("{e2} (the request with experimental features failed first: {e})"))),
+                    Err(e2) => {
+                        return Err(RenderDeviceError::Device(format!(
+                            "{e2} (the request with experimental features failed first: {e})"
+                        )));
+                    }
                 }
             }
             Err(e) if want_f64 => {
                 desc.required_features.remove(wgpu::Features::SHADER_F64);
                 match pollster::block_on(adapter.request_device(&desc)) {
                     Ok((d, q)) => (d, q, request, None),
-                    Err(e2) => return Err(RenderDeviceError::Device(format!("{e2} (the request with SHADER_F64 failed first: {e})"))),
+                    Err(e2) => {
+                        return Err(RenderDeviceError::Device(format!(
+                            "{e2} (the request with SHADER_F64 failed first: {e})"
+                        )));
+                    }
                 }
             }
             Err(e) => return Err(RenderDeviceError::Device(e.to_string())),
@@ -233,7 +378,17 @@ impl RenderDevice {
             max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
             experimental: features.intersects(wgpu::Features::all_experimental_mask()),
         };
-        Self { instance: None, adapter: adapter.clone(), device: device.clone(), queue: queue.clone(), caps, request, experimental_error: None, errors: Arc::default(), lost: Arc::default() }
+        Self {
+            instance: None,
+            adapter: adapter.clone(),
+            device: device.clone(),
+            queue: queue.clone(),
+            caps,
+            request,
+            experimental_error: None,
+            errors: Arc::default(),
+            lost: Arc::default(),
+        }
     }
 
     /// Errors reported by the device since the last call.
@@ -253,6 +408,47 @@ impl RenderDevice {
             && let Ok(mut v) = self.errors.lock()
         {
             v.push(format!("poll: {e}"));
+        }
+    }
+
+    /// Waits up to `timeout` for all queue work submitted before this call to finish, polling
+    /// non-blockingly so a wedged GPU driver cleanly errors out instead of hanging indefinitely.
+    pub fn wait_timeout(&self, timeout: Duration) -> Result<(), String> {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        self.queue.on_submitted_work_done(move || {
+            flag.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        loop {
+            match self.device.poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = format!("poll: {e}");
+                    if let Ok(mut v) = self.errors.lock() {
+                        v.push(msg.clone());
+                    }
+                    return Err(msg);
+                }
+            }
+            if done.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(why) = self.lost() {
+                return Err(format!("graphics device lost: {why}"));
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                let msg = format!("GPU timed out after {:.1} s", timeout.as_secs_f64());
+                if let Ok(mut v) = self.errors.lock() {
+                    v.push(msg.clone());
+                }
+                return Err(msg);
+            }
+            let step =
+                if elapsed < Duration::from_millis(5) { Duration::from_micros(250) } else { Duration::from_millis(2) };
+            std::thread::sleep(step.min(timeout - elapsed));
         }
     }
 
@@ -282,6 +478,29 @@ impl RenderDevice {
     }
 }
 
+static SHARED: Mutex<Option<Arc<RenderDevice>>> = Mutex::new(None);
+
+/// Seeds the process-wide shared GPU device with the desktop GUI's `wgpu` adapter, device, and
+/// queue (`eframe`'s `RenderState`).
+///
+/// Subsequent callers of [`shared_device`] / [`shared_device_with_software`] (`pde_gpu`, `sph_gpu`,
+/// `PathTracer::shared`, `GpuRasterBackend::shared`, render export, material preview) reuse the
+/// single GUI `wgpu::Device` instead of creating a conflicting second instance and device.
+///
+/// If a live shared device is already stored, this is a no-op.
+pub fn seed_shared_device(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut slot = SHARED.lock().unwrap_or_else(|p| {
+        SHARED.clear_poison();
+        let mut g = p.into_inner();
+        *g = None;
+        g
+    });
+    if slot.as_ref().is_some_and(|rd| rd.lost().is_none()) {
+        return;
+    }
+    *slot = Some(Arc::new(RenderDevice::from_shared(adapter, device, queue)));
+}
+
 /// Returns the process-wide shared compute + render GPU device, creating it lazily on first use.
 ///
 /// Requests the union of optional features supported by the adapter (`SHADER_F64`, `TIMESTAMP_QUERY`,
@@ -299,7 +518,6 @@ pub fn shared_device() -> Result<Arc<RenderDevice>, RenderDeviceError> {
 /// Same as [`shared_device`], with an explicit software-adapter allowance (used by `pde::gpu::native` when
 /// `OMP_PDE_GPU_ALLOW_CPU_ADAPTER=1` is set independently of `OMP_RENDER_ALLOW_CPU_ADAPTER`).
 pub fn shared_device_with_software(allow_software: bool) -> Result<Arc<RenderDevice>, RenderDeviceError> {
-    static SHARED: Mutex<Option<Arc<RenderDevice>>> = Mutex::new(None);
     let mut slot = SHARED.lock().unwrap_or_else(|p| {
         SHARED.clear_poison();
         let mut g = p.into_inner();
@@ -315,6 +533,9 @@ pub fn shared_device_with_software(allow_software: bool) -> Result<Arc<RenderDev
                 "only the software adapter '{}' is available (set OMP_RENDER_ALLOW_CPU_ADAPTER=1 to use it)",
                 info.name
             )));
+        }
+        if rd.caps.hardware_tracing_tier == TracingTier::None {
+            return Err(RenderDeviceError::Unsuitable(rd.caps.notes.join("; ")));
         }
         return Ok(rd.clone());
     }

@@ -30,12 +30,12 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, MASK_BOUNDARY, CELL_SOLID, CELL_TEMP_FIXED};
+use crate::flags::{CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, enqueue_max_speed_sq_sub, esoteric_slot, launch_seed_equilibrium,
-    launch_collide_and_stream_ext, launch_collide_and_stream_ext_sub, launch_macroscopic_update_ext,
-    launch_macroscopic_update_ext_sub,
+    CoreLaunchCfg, InteriorBox, enqueue_max_speed_sq_sub, esoteric_slot, launch_collide_and_stream_ext,
+    launch_collide_and_stream_ext_sub, launch_macroscopic_update_ext, launch_macroscopic_update_ext_sub,
+    launch_seed_equilibrium,
 };
 use crate::kernels::thermal::{
     ThermalLaunchCfg, launch_collide_and_stream_thermal, launch_collide_and_stream_thermal_sub,
@@ -75,12 +75,7 @@ impl DdfCrossingPlan {
     }
 }
 
-const fn build_crossing_plan(
-    vels: &[[i32; 3]],
-    axis: usize,
-    d_pos: bool,
-    next_parity: bool,
-) -> DdfCrossingPlan {
+const fn build_crossing_plan(vels: &[[i32; 3]], axis: usize, d_pos: bool, next_parity: bool) -> DdfCrossingPlan {
     let d = if d_pos { 1_i32 } else { -1_i32 };
     let q = vels.len();
     let mut n_cross = 0_usize;
@@ -93,11 +88,8 @@ const fn build_crossing_plan(
         let ca = vels[k][axis];
         if ca == -d || ca == d {
             let to_halo = ca == d;
-            let slot = if to_halo {
-                esoteric_slot(k + 1, next_parity) as u32
-            } else {
-                esoteric_slot(k, next_parity) as u32
-            };
+            let slot =
+                if to_halo { esoteric_slot(k + 1, next_parity) as u32 } else { esoteric_slot(k, next_parity) as u32 };
             if n_cross < 6 {
                 slots_lo |= slot << ((n_cross * 5) as u32);
             } else {
@@ -111,22 +103,12 @@ const fn build_crossing_plan(
         k += 2;
     }
 
-    DdfCrossingPlan {
-        n_cross,
-        slots_lo,
-        slots_hi,
-        in_to_halo_mask: mask,
-    }
+    DdfCrossingPlan { n_cross, slots_lo, slots_hi, in_to_halo_mask: mask }
 }
 
 /// Computes the exact crossing DDF slot schedule for a hydrodynamic lattice along `axis in 0..3`.
 #[inline]
-pub const fn hydro_crossing_plan(
-    kind: LatticeKind,
-    axis: usize,
-    d_pos: bool,
-    next_parity: bool,
-) -> DdfCrossingPlan {
+pub const fn hydro_crossing_plan(kind: LatticeKind, axis: usize, d_pos: bool, next_parity: bool) -> DdfCrossingPlan {
     build_crossing_plan(kind.velocities(), axis, d_pos, next_parity)
 }
 
@@ -173,40 +155,17 @@ pub const fn face_stride(dims: [u32; 3], axis: usize) -> FaceStride {
     let ny = dims[1];
     let nz = dims[2];
     match axis {
-        0 => FaceStride {
-            dim_u: ny,
-            dim_v: nz,
-            stride_u: nx,
-            stride_v: nx * ny,
-            stride_plane: 1,
-        },
-        1 => FaceStride {
-            dim_u: nx,
-            dim_v: nz,
-            stride_u: 1,
-            stride_v: nx * ny,
-            stride_plane: nx,
-        },
-        2 => FaceStride {
-            dim_u: nx,
-            dim_v: ny,
-            stride_u: 1,
-            stride_v: nx,
-            stride_plane: nx * ny,
-        },
+        0 => FaceStride { dim_u: ny, dim_v: nz, stride_u: nx, stride_v: nx * ny, stride_plane: 1 },
+        1 => FaceStride { dim_u: nx, dim_v: nz, stride_u: 1, stride_v: nx * ny, stride_plane: nx },
+        2 => FaceStride { dim_u: nx, dim_v: ny, stride_u: 1, stride_v: nx, stride_plane: nx * ny },
         _ => panic!("invalid Cartesian axis for halo stride"),
     }
 }
 
 #[inline]
 fn halo_dispatch_1d(n_face: usize) -> (CubeCount, CubeDim) {
-    let n_groups = (n_face as u32)
-        .div_ceil(HALO_WORKGROUP)
-        .clamp(1, HALO_MAX_GROUPS);
-    (
-        CubeCount::Static(n_groups, 1, 1),
-        CubeDim::new_1d(HALO_WORKGROUP),
-    )
+    let n_groups = (n_face as u32).div_ceil(HALO_WORKGROUP).clamp(1, HALO_MAX_GROUPS);
+    (CubeCount::Static(n_groups, 1, 1), CubeDim::new_1d(HALO_WORKGROUP))
 }
 
 #[cube]
@@ -705,7 +664,6 @@ pub fn copy_f32_slab_direct_kernel(
 // ============================================================================
 
 /// Packs `plan.n_cross` Esoteric Pull crossing DDF face slots from `fi_src` into `slab_out`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pack_ddf_face(
     client: &Client,
     fp16s: bool,
@@ -774,7 +732,6 @@ pub fn launch_pack_ddf_face(
 }
 
 /// Unpacks `plan.n_cross` Esoteric Pull crossing DDF face slots from `slab_in` into `fi_dst`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_unpack_ddf_face(
     client: &Client,
     fp16s: bool,
@@ -844,7 +801,6 @@ pub fn launch_unpack_ddf_face(
 
 /// Directly copies `plan.n_cross` Esoteric Pull crossing DDF face slots from `fi_src` into `fi_dst`
 /// on the same `Client` (`fi_src != fi_dst`).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_copy_ddf_face_direct(
     client: &Client,
     fp16s: bool,
@@ -929,7 +885,6 @@ pub fn launch_copy_ddf_face_direct(
 }
 
 /// Packs `n_comp` SoA components over `width` consecutive planes starting at `plane0` from `u32` buffer `src`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pack_u32_slab(
     client: &Client,
     src: &Handle,
@@ -969,7 +924,6 @@ pub fn launch_pack_u32_slab(
 }
 
 /// Unpacks `n_comp` SoA components over `width` consecutive planes starting at `plane0` into `u32` buffer `dst`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_unpack_u32_slab(
     client: &Client,
     slab_in: &Handle,
@@ -1009,7 +963,6 @@ pub fn launch_unpack_u32_slab(
 }
 
 /// Directly copies `n_comp` SoA components over `width` consecutive planes between `u32` buffers on one `Client`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_copy_u32_slab_direct(
     client: &Client,
     src: &Handle,
@@ -1059,7 +1012,6 @@ pub fn launch_copy_u32_slab_direct(
 }
 
 /// Packs `n_comp` SoA components over `width` planes from `f32` buffer `src` into `slab_out`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pack_f32_slab(
     client: &Client,
     src: &Handle,
@@ -1075,7 +1027,6 @@ pub fn launch_pack_f32_slab(
 
 /// Packs `n_comp` SoA components over `width` planes from `f32` buffer `src` into `slab_out` and
 /// zeroes those packed elements in `src` (for cross-device `f_field` halo merges).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pack_zero_f32_slab(
     client: &Client,
     src: &Handle,
@@ -1089,7 +1040,6 @@ pub fn launch_pack_zero_f32_slab(
     launch_pack_f32_slab_impl(client, src, dims_src, axis, plane0, width, n_comp, slab_out, true);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn launch_pack_f32_slab_impl(
     client: &Client,
     src: &Handle,
@@ -1131,7 +1081,6 @@ fn launch_pack_f32_slab_impl(
 }
 
 /// Unpacks `n_comp` SoA components over `width` planes from `slab_in` into `f32` buffer `dst`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_unpack_f32_slab(
     client: &Client,
     slab_in: &Handle,
@@ -1146,7 +1095,6 @@ pub fn launch_unpack_f32_slab(
 }
 
 /// Additively unpacks (`dst += slab_in`) `n_comp` SoA components over `width` planes into `f32` buffer `dst`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_unpack_add_f32_slab(
     client: &Client,
     slab_in: &Handle,
@@ -1160,7 +1108,6 @@ pub fn launch_unpack_add_f32_slab(
     launch_unpack_f32_slab_impl(client, slab_in, dst, dims_dst, axis, plane0, width, n_comp, true);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn launch_unpack_f32_slab_impl(
     client: &Client,
     slab_in: &Handle,
@@ -1202,7 +1149,6 @@ fn launch_unpack_f32_slab_impl(
 }
 
 /// Directly copies `n_comp` SoA components over `width` planes between `f32` buffers on one `Client`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_copy_f32_slab_direct(
     client: &Client,
     src: &Handle,
@@ -1222,7 +1168,6 @@ pub fn launch_copy_f32_slab_direct(
 
 /// Directly adds (`dst += src`) `n_comp` SoA components over `width` planes and zeroes `src`
 /// (for intra-GPU `f_field` halo merges).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_copy_add_f32_slab_direct(
     client: &Client,
     src: &Handle,
@@ -1240,7 +1185,6 @@ pub fn launch_copy_add_f32_slab_direct(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn launch_copy_f32_slab_direct_impl(
     client: &Client,
     src: &Handle,
@@ -1314,7 +1258,6 @@ struct SubTestDom {
 /// Runs sequential `X -> Y -> Z` crossing DDF halo exchange between padded sub-domains (`Da` split
 /// periodic grid) for step `next_t` parity, using either direct GPU copies or host pack/unpack
 /// staging to exercise both kernel paths.
-#[allow(clippy::too_many_arguments)]
 fn sweep_ddf_halos_test(
     client: &Client,
     doms: &[SubTestDom],
@@ -1344,21 +1287,9 @@ fn sweep_ddf_halos_test(
                     let r = &doms[r_sid];
                     for &d_pos in &[false, true] {
                         let s_coords = match axis {
-                            0 => [
-                                if d_pos { (x + 1) % dx } else { (x + dx - 1) % dx },
-                                y,
-                                z,
-                            ],
-                            1 => [
-                                x,
-                                if d_pos { (y + 1) % dy } else { (y + dy - 1) % dy },
-                                z,
-                            ],
-                            _ => [
-                                x,
-                                y,
-                                if d_pos { (z + 1) % dz } else { (z + dz - 1) % dz },
-                            ],
+                            0 => [if d_pos { (x + 1) % dx } else { (x + dx - 1) % dx }, y, z],
+                            1 => [x, if d_pos { (y + 1) % dy } else { (y + dy - 1) % dy }, z],
+                            _ => [x, y, if d_pos { (z + 1) % dz } else { (z + dz - 1) % dz }],
                         };
                         let s_sid = sid_of(s_coords[0], s_coords[1], s_coords[2]);
                         let s = &doms[s_sid];
@@ -1381,8 +1312,7 @@ fn sweep_ddf_halos_test(
                             )
                         };
 
-                        let plan =
-                            hydro_crossing_plan(s.ccfg.lattice, axis, d_pos, next_parity);
+                        let plan = hydro_crossing_plan(s.ccfg.lattice, axis, d_pos, next_parity);
                         if use_staging {
                             let n_face = face_stride(s.dims, axis).face_cells();
                             let elem_bytes = if s.ccfg.fp16s { 2 } else { 4 };
@@ -1429,12 +1359,7 @@ fn sweep_ddf_halos_test(
                         }
 
                         if thermal {
-                            let tplan = thermal_crossing_plan(
-                                s.tcfg.lattice,
-                                axis,
-                                d_pos,
-                                next_parity,
-                            );
+                            let tplan = thermal_crossing_plan(s.tcfg.lattice, axis, d_pos, next_parity);
                             let s_gi = s.gi.as_ref().unwrap();
                             let r_gi = r.gi.as_ref().unwrap();
                             if use_staging {
@@ -1482,18 +1407,7 @@ fn sweep_ddf_halos_test(
 
         for (r_sid, r_in, r_halo, plan, slab_r) in staged_hydro {
             let r = &doms[r_sid];
-            launch_unpack_ddf_face(
-                client,
-                r.ccfg.fp16s,
-                plan,
-                &slab_r,
-                &r.fi,
-                r.ccfg.q(),
-                r.dims,
-                axis,
-                r_in,
-                r_halo,
-            );
+            launch_unpack_ddf_face(client, r.ccfg.fp16s, plan, &slab_r, &r.fi, r.ccfg.q(), r.dims, axis, r_in, r_halo);
         }
         for (r_sid, r_in, r_halo, tplan, slab_r) in staged_therm {
             let r = &doms[r_sid];
@@ -1593,16 +1507,7 @@ fn verify_split_bitwise(
     }
 
     // 1. Single-domain reference (`split = 1,1,1`).
-    let ref_cfg = CoreLaunchCfg {
-        lattice,
-        fp16s,
-        les,
-        nx: gx_n,
-        ny: gy_n,
-        nz: gz_n,
-        tau0,
-        f_vol,
-    };
+    let ref_cfg = CoreLaunchCfg { lattice, fp16s, les, nx: gx_n, ny: gy_n, nz: gz_n, tau0, f_vol };
     let ref_tcfg = ThermalLaunchCfg::from_core(ref_cfg, alpha_arg);
     let elem_bytes = if fp16s { 2 } else { 4 };
     let fi_ref = client.empty(ref_cfg.q() * n_glob * elem_bytes);
@@ -1610,24 +1515,15 @@ fn verify_split_bitwise(
     let rho_ref = HostStaging::upload_slice(client, &rho_g);
     let u_ref = HostStaging::upload_slice(client, &u_g);
     let f_ref = HostStaging::upload_slice(client, &f_g);
-    let gi_ref = if thermal {
-        Some(client.empty(ref_tcfg.q() * n_glob * 4))
-    } else {
-        None
-    };
-    let t_ref = if thermal {
-        Some(HostStaging::upload_slice(client, &t_g))
-    } else {
-        None
-    };
+    let gi_ref = if thermal { Some(client.empty(ref_tcfg.q() * n_glob * 4)) } else { None };
+    let t_ref = if thermal { Some(HostStaging::upload_slice(client, &t_g)) } else { None };
 
     launch_seed_equilibrium(client, ref_cfg, &fi_ref, &flags_ref, &rho_ref, &u_ref);
     if let (Some(gi), Some(tb)) = (&gi_ref, &t_ref) {
         launch_thermal_init_equil(client, ref_tcfg, gi, tb, &u_ref);
         for step in 0..steps {
             launch_collide_and_stream_thermal(
-                client, ref_cfg, ref_tcfg, step, &fi_ref, gi, &flags_ref, &rho_ref, tb, None,
-                &u_ref, &f_ref, beta,
+                client, ref_cfg, ref_tcfg, step, &fi_ref, gi, &flags_ref, &rho_ref, tb, None, &u_ref, &f_ref, beta,
             );
         }
         launch_thermal_update_t(client, ref_tcfg, steps, gi, &flags_ref, tb, None, &u_ref);
@@ -1644,13 +1540,9 @@ fn verify_split_bitwise(
         );
     } else {
         for step in 0..steps {
-            launch_collide_and_stream_ext(
-                client, ref_cfg, step, &fi_ref, &flags_ref, &rho_ref, &u_ref, &f_ref, None,
-            );
+            launch_collide_and_stream_ext(client, ref_cfg, step, &fi_ref, &flags_ref, &rho_ref, &u_ref, &f_ref, None);
         }
-        launch_macroscopic_update_ext(
-            client, ref_cfg, steps, &fi_ref, &flags_ref, &rho_ref, &u_ref, &f_ref, None,
-        );
+        launch_macroscopic_update_ext(client, ref_cfg, steps, &fi_ref, &flags_ref, &rho_ref, &u_ref, &f_ref, None);
     }
 
     // 2. Decomposed multi-subdomain run.
@@ -1662,16 +1554,8 @@ fn verify_split_bitwise(
     assert_eq!(sub_w[1] * dy, gy_n);
     assert_eq!(sub_w[2] * dz, gz_n);
 
-    let halo = [
-        if dx > 1 { halo_w } else { 0 },
-        if dy > 1 { halo_w } else { 0 },
-        if dz > 1 { halo_w } else { 0 },
-    ];
-    let dims = [
-        sub_w[0] + 2 * halo[0],
-        sub_w[1] + 2 * halo[1],
-        sub_w[2] + 2 * halo[2],
-    ];
+    let halo = [if dx > 1 { halo_w } else { 0 }, if dy > 1 { halo_w } else { 0 }, if dz > 1 { halo_w } else { 0 }];
+    let dims = [sub_w[0] + 2 * halo[0], sub_w[1] + 2 * halo[1], sub_w[2] + 2 * halo[2]];
     let n_sub = (dims[0] as usize) * (dims[1] as usize) * (dims[2] as usize);
 
     let mut doms = Vec::with_capacity((dx * dy * dz) as usize);
@@ -1684,14 +1568,11 @@ fn verify_split_bitwise(
                 let mut u_loc = vec![0.0_f32; 3 * n_sub];
                 let mut t_loc = vec![1.0_f32; n_sub];
                 for lz in 0..dims[2] {
-                    let gz_i = ((origin[2] as i32 + lz as i32 - halo[2] as i32)
-                        .rem_euclid(gz_n as i32)) as u32;
+                    let gz_i = ((origin[2] as i32 + lz as i32 - halo[2] as i32).rem_euclid(gz_n as i32)) as u32;
                     for ly in 0..dims[1] {
-                        let gy_i = ((origin[1] as i32 + ly as i32 - halo[1] as i32)
-                            .rem_euclid(gy_n as i32)) as u32;
+                        let gy_i = ((origin[1] as i32 + ly as i32 - halo[1] as i32).rem_euclid(gy_n as i32)) as u32;
                         for lx in 0..dims[0] {
-                            let gx_i = ((origin[0] as i32 + lx as i32 - halo[0] as i32)
-                                .rem_euclid(gx_n as i32)) as u32;
+                            let gx_i = ((origin[0] as i32 + lx as i32 - halo[0] as i32).rem_euclid(gx_n as i32)) as u32;
                             let nl = ((lz * dims[1] + ly) * dims[0] + lx) as usize;
                             let ng = idx_g(gx_i, gy_i, gz_i);
                             f_loc[nl] = flags_g[ng];
@@ -1703,59 +1584,22 @@ fn verify_split_bitwise(
                         }
                     }
                 }
-                let ccfg = CoreLaunchCfg {
-                    lattice,
-                    fp16s,
-                    les,
-                    nx: dims[0],
-                    ny: dims[1],
-                    nz: dims[2],
-                    tau0,
-                    f_vol,
-                };
+                let ccfg = CoreLaunchCfg { lattice, fp16s, les, nx: dims[0], ny: dims[1], nz: dims[2], tau0, f_vol };
                 let tcfg = ThermalLaunchCfg::from_core(ccfg, alpha_arg);
-                let ibox = InteriorBox {
-                    hx: halo[0],
-                    hy: halo[1],
-                    hz: halo[2],
-                    inx: sub_w[0],
-                    iny: sub_w[1],
-                    inz: sub_w[2],
-                };
+                let ibox =
+                    InteriorBox { hx: halo[0], hy: halo[1], hz: halo[2], inx: sub_w[0], iny: sub_w[1], inz: sub_w[2] };
                 let fi = client.empty(ccfg.q() * n_sub * elem_bytes);
-                let gi = if thermal {
-                    Some(client.empty(tcfg.q() * n_sub * 4))
-                } else {
-                    None
-                };
+                let gi = if thermal { Some(client.empty(tcfg.q() * n_sub * 4)) } else { None };
                 let flags = HostStaging::upload_slice(client, &f_loc);
                 let rho = HostStaging::upload_slice(client, &r_loc);
                 let u = HostStaging::upload_slice(client, &u_loc);
                 let f_field = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_sub]);
-                let t_buf = if thermal {
-                    Some(HostStaging::upload_slice(client, &t_loc))
-                } else {
-                    None
-                };
+                let t_buf = if thermal { Some(HostStaging::upload_slice(client, &t_loc)) } else { None };
                 launch_seed_equilibrium(client, ccfg, &fi, &flags, &rho, &u);
                 if let (Some(gh), Some(th)) = (&gi, &t_buf) {
                     launch_thermal_init_equil(client, tcfg, gh, th, &u);
                 }
-                doms.push(SubTestDom {
-                    origin,
-                    dims,
-                    halo,
-                    ibox,
-                    ccfg,
-                    tcfg,
-                    fi,
-                    gi,
-                    flags,
-                    rho,
-                    u,
-                    f_field,
-                    t_buf,
-                });
+                doms.push(SubTestDom { origin, dims, halo, ibox, ccfg, tcfg, fi, gi, flags, rho, u, f_field, t_buf });
             }
         }
     }
@@ -1824,14 +1668,7 @@ fn verify_split_bitwise(
 
     // Verify subgrid max_speed_sq matches single-domain max_speed_sq bitwise.
     let ref_max_h = HostStaging::upload_slice(client, &[0_u32]);
-    enqueue_max_speed_sq_sub(
-        client,
-        ref_cfg,
-        &flags_ref,
-        &u_ref,
-        &ref_max_h,
-        InteriorBox::full(gx_n, gy_n, gz_n),
-    );
+    enqueue_max_speed_sq_sub(client, ref_cfg, &flags_ref, &u_ref, &ref_max_h, InteriorBox::full(gx_n, gy_n, gz_n));
     let mut sub_max_hs = Vec::with_capacity(doms.len());
     for d in &doms {
         let mh = HostStaging::upload_slice(client, &[0_u32]);
@@ -1916,12 +1753,8 @@ fn verify_split_bitwise(
 /// and bitwise-exact `split=2,1,1`, `2,2,1`, `2,2,2` parity after 16 steps across `D2Q9`,
 /// `D3Q19`, `D3Q27`, `FP32`/`FP16S`, Smagorinsky LES, and coupled thermal `D2Q5`/`D3Q7`.
 pub fn check_halo_phase6(client: &Client) -> Result<String, String> {
-    let f16_usage = client
-        .properties()
-        .features
-        .type_usage(f16::elem_type_native().into());
-    let has_f16 =
-        f16_usage.contains(TypeUsage::Buffer) && f16_usage.contains(TypeUsage::Arithmetic);
+    let f16_usage = client.properties().features.type_usage(f16::elem_type_native().into());
+    let has_f16 = f16_usage.contains(TypeUsage::Buffer) && f16_usage.contains(TypeUsage::Arithmetic);
 
     // 1. Check width-2 u32 slab (`flags`/`SCALARS`), width-2 f32 multi-component slab, and
     //    additive force-halo corner merge (`X -> Y` direct & staged).
@@ -2107,11 +1940,9 @@ mod tests {
 
     #[test]
     fn crossing_counts_and_slots_match_esoteric_pull_spec() {
-        for &(kind, expected) in &[
-            (LatticeKind::D2Q9, 3_usize),
-            (LatticeKind::D3Q19, 5_usize),
-            (LatticeKind::D3Q27, 9_usize),
-        ] {
+        for &(kind, expected) in
+            &[(LatticeKind::D2Q9, 3_usize), (LatticeKind::D3Q19, 5_usize), (LatticeKind::D3Q27, 9_usize)]
+        {
             for axis in 0..kind.dim() {
                 for d_pos in [false, true] {
                     for next_parity in [false, true] {

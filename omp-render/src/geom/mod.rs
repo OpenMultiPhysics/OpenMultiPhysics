@@ -30,7 +30,7 @@ use super::scene::RenderScene;
 use super::spike::SpikeScene;
 use super::util::{buffer_empty, buffer_with};
 use bytemuck::{Pod, Zeroable};
-use meshlet::{Meshlets, MeshletCache, MeshletParams, build_meshlets};
+use meshlet::{MeshletCache, MeshletParams, Meshlets, build_meshlets};
 use std::sync::Arc;
 
 /// Column-major 4x4 matrix: `m[column][row]`, `clip = m * v`.
@@ -70,7 +70,12 @@ pub fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
     let f = norm3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
     let s = norm3(cross3(f, up));
     let u = cross3(s, f);
-    [[s[0], u[0], -f[0], 0.0], [s[1], u[1], -f[1], 0.0], [s[2], u[2], -f[2], 0.0], [-dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1.0]]
+    [
+        [s[0], u[0], -f[0], 0.0],
+        [s[1], u[1], -f[1], 0.0],
+        [s[2], u[2], -f[2], 0.0],
+        [-dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1.0],
+    ]
 }
 
 /// Right-handed perspective projection to the wgpu clip volume (z in 0..1).
@@ -158,9 +163,12 @@ pub fn default_lut() -> Vec<[f32; 4]> {
     (0..256)
         .map(|i| {
             let t = i as f32 / 255.0;
-            let r = 0.13572138 + t * (4.61539260 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))));
-            let g = 0.09140261 + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))));
-            let b = 0.10667330 + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))));
+            let r = 0.13572138
+                + t * (4.61539260 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))));
+            let g = 0.09140261
+                + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))));
+            let b = 0.10667330
+                + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))));
             [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), 1.0]
         })
         .collect()
@@ -188,7 +196,12 @@ impl FrameUniforms {
         let mut table = lut.to_vec();
         table.resize(256, [1.0; 4]);
         Self {
-            params: buffer_empty(rd, "geom params", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, std::mem::size_of::<GeoParams>() as u64),
+            params: buffer_empty(
+                rd,
+                "geom params",
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                std::mem::size_of::<GeoParams>() as u64,
+            ),
             lut: buffer_with(rd, "geom colormap", wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&table)),
         }
     }
@@ -208,14 +221,24 @@ impl FrameUniforms {
         let uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         };
-        vec![uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT), uniform(10, wgpu::ShaderStages::FRAGMENT)]
+        vec![
+            uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+            uniform(10, wgpu::ShaderStages::FRAGMENT),
+        ]
     }
 
     pub fn draw_bind_entries(&self) -> Vec<wgpu::BindGroupEntry<'_>> {
-        vec![wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 10, resource: self.lut.as_entire_binding() }]
+        vec![
+            wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: self.lut.as_entire_binding() },
+        ]
     }
 }
 
@@ -233,7 +256,8 @@ pub fn mvp_of_cam(cam: &super::project::Cam, w: f32, h: f32, near: f32, far: f32
     proj[3][2] = -near * far / (far - near);
     proj[2][3] = 1.0;
     let (r, u, fw) = (cam.r.map(|v| v as f32), cam.u.map(|v| v as f32), cam.f.map(|v| v as f32));
-    let view: Mat4 = [[r[0], u[0], fw[0], 0.0], [r[1], u[1], fw[1], 0.0], [r[2], u[2], fw[2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let view: Mat4 =
+        [[r[0], u[0], fw[0], 0.0], [r[1], u[1], fw[1], 0.0], [r[2], u[2], fw[2], 0.0], [0.0, 0.0, 0.0, 1.0]];
     mat_mul(&proj, &view)
 }
 
@@ -264,19 +288,36 @@ impl GeoMesh {
     }
 
     /// [`from_scene`](Self::from_scene) taking the meshlets from `cache` when the topology is known.
-    pub fn from_scene_cached(scene: &SpikeScene, params: MeshletParams, amplitude: f32, cache: Option<&mut MeshletCache>) -> Self {
+    pub fn from_scene_cached(
+        scene: &SpikeScene,
+        params: MeshletParams,
+        amplitude: f32,
+        cache: Option<&mut MeshletCache>,
+    ) -> Self {
         let nf = scene.floor_from.min(scene.positions.len()).max(1);
         let rs = super::accel::RenderSpace::from_points(scene.positions[..nf].iter());
         let pos: Vec<[f32; 3]> = scene.positions[..nf].iter().map(|p| rs.to_render(*p)).collect();
         let rest: Vec<[f32; 4]> = pos.iter().zip(&scene.scalar).map(|(p, s)| [p[0], p[1], p[2], *s]).collect();
         let normals: Vec<[f32; 4]> = scene.normals[..nf].iter().map(|n| [n[0], n[1], n[2], 0.0]).collect();
-        let triangles: Vec<[u32; 3]> = scene.triangles.iter().copied().filter(|t| t.iter().all(|&i| (i as usize) < nf)).collect();
+        let triangles: Vec<[u32; 3]> =
+            scene.triangles.iter().copied().filter(|t| t.iter().all(|&i| (i as usize) < nf)).collect();
         let disp = synthetic_mode(&pos, &normals, amplitude);
         let meshlets = match cache {
             Some(c) => c.get_or_build(&pos, &triangles, params).0,
             None => Arc::new(build_meshlets(&pos, &triangles, params)),
         };
-        Self { meshlets, rest, normals, disp, max_disp: amplitude.abs(), scalar_range: scene.scalar_range, triangles, lut: default_lut(), light: SPIKE_LIGHT, origin: [0.0; 3] }
+        Self {
+            meshlets,
+            rest,
+            normals,
+            disp,
+            max_disp: amplitude.abs(),
+            scalar_range: scene.scalar_range,
+            triangles,
+            lut: default_lut(),
+            light: SPIKE_LIGHT,
+            origin: [0.0; 3],
+        }
     }
 
     /// The opaque triangles of a render scene as one indexed mesh, in coordinates relative to `origin` (world position of
@@ -286,7 +327,13 @@ impl GeoMesh {
     /// triangle without normals gets a zero normal (unshaded). Translucent triangles are left out (this path does not blend)
     /// and so are the metallic-roughness parameters (the GPU raster keeps them). `amplitude` is the largest synthetic
     /// displacement along the normals (a stand-in for FE displacements; 0 for none).
-    pub fn from_render_scene(scene: &RenderScene, origin: [f64; 3], params: MeshletParams, amplitude: f32, cache: Option<&mut MeshletCache>) -> Self {
+    pub fn from_render_scene(
+        scene: &RenderScene,
+        origin: [f64; 3],
+        params: MeshletParams,
+        amplitude: f32,
+        cache: Option<&mut MeshletCache>,
+    ) -> Self {
         use std::collections::HashMap;
         let mut index: HashMap<[u32; 8], u32> = HashMap::new();
         let mut rest: Vec<[f32; 4]> = Vec::new();
@@ -306,7 +353,16 @@ impl GeoMesh {
                 let colored = !val.is_finite();
                 let color = if colored { pack_color([t.col[k].r(), t.col[k].g(), t.col[k].b()]) } else { 0.0 };
                 let scalar = if colored { 0.0 } else { val };
-                let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), n[0].to_bits(), n[1].to_bits(), n[2].to_bits(), color.to_bits(), scalar.to_bits()];
+                let key = [
+                    p[0].to_bits(),
+                    p[1].to_bits(),
+                    p[2].to_bits(),
+                    n[0].to_bits(),
+                    n[1].to_bits(),
+                    n[2].to_bits(),
+                    color.to_bits(),
+                    scalar.to_bits(),
+                ];
                 tri[k] = *index.entry(key).or_insert_with(|| {
                     rest.push([p[0], p[1], p[2], scalar]);
                     normals.push([n[0], n[1], n[2], color]);
@@ -355,7 +411,14 @@ impl GeoMesh {
     }
 
     /// The uniform block for a view-projection matrix (its frustum planes are taken from it).
-    pub fn params_for(&self, view_proj: Mat4, eye: [f32; 3], planes: [[f32; 4]; 6], disp_scale: f32, flags: u32) -> GeoParams {
+    pub fn params_for(
+        &self,
+        view_proj: Mat4,
+        eye: [f32; 3],
+        planes: [[f32; 4]; 6],
+        disp_scale: f32,
+        flags: u32,
+    ) -> GeoParams {
         let (lo, hi) = self.scalar_range;
         GeoParams {
             mvp: view_proj,
@@ -452,7 +515,11 @@ impl GeoGpu {
                 binding: b,
                 visibility: vis,
                 ty: wgpu::BindingType::Buffer {
-                    ty: if b == 0 { wgpu::BufferBindingType::Uniform } else { wgpu::BufferBindingType::Storage { read_only: true } },
+                    ty: if b == 0 {
+                        wgpu::BufferBindingType::Uniform
+                    } else {
+                        wgpu::BufferBindingType::Storage { read_only: true }
+                    },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
@@ -464,7 +531,10 @@ impl GeoGpu {
     /// Bind group entries 0..6 (extra entries can be appended by the caller).
     pub fn common_bind_entries(&self) -> Vec<wgpu::BindGroupEntry<'_>> {
         let bufs = [&self.params, &self.rest, &self.normals, &self.disp, &self.meshlets, &self.mverts, &self.mtris];
-        bufs.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect()
+        bufs.iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
+            .collect()
     }
 }
 

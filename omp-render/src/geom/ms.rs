@@ -25,10 +25,19 @@ impl FragGroup {
         let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         };
-        Self { layout: rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("mesh fragment bgl"), entries: &[uniform(0), uniform(1)] }) }
+        Self {
+            layout: rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mesh fragment bgl"),
+                entries: &[uniform(0), uniform(1)],
+            }),
+        }
     }
 
     /// The group for the buffers of `frame`.
@@ -36,7 +45,10 @@ impl FragGroup {
         rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh fragment bind"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame.params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: frame.lut.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: frame.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: frame.lut.as_entire_binding() },
+            ],
         })
     }
 }
@@ -73,20 +85,37 @@ pub fn mesh_pipeline(
 ) -> Result<wgpu::RenderPipeline, String> {
     with_error_scopes(rd, || {
         // SAFETY of the mesh shader features: see `gpu_caps::device_descriptor`.
-        let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)) });
+        let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)),
+        });
         rd.device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
-            task: task.map(|entry| wgpu::TaskState { module: &module, entry_point: Some(entry), compilation_options: Default::default() }),
+            task: task.map(|entry| wgpu::TaskState {
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+            }),
             mesh: wgpu::MeshState { module: &module, entry_point: Some(mesh), compilation_options: Default::default() },
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: depth, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
             multisample: wgpu::MultisampleState { count: samples.max(1), ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             multiview: None,
             cache: None,
@@ -115,12 +144,23 @@ pub struct Ms {
 
 impl Ms {
     /// Builds the pipeline from the WGSL mesh shaders (translated by naga to the backend's language).
-    pub fn new(rd: &RenderDevice, geo: &GeoGpu, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Result<Self, String> {
+    pub fn new(
+        rd: &RenderDevice,
+        geo: &GeoGpu,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+    ) -> Result<Self, String> {
         Self::new_msaa(rd, geo, color, depth, 1)
     }
 
     /// As [`new`](Self::new) for multisampled targets.
-    pub fn new_msaa(rd: &RenderDevice, geo: &GeoGpu, color: wgpu::TextureFormat, depth: wgpu::TextureFormat, samples: u32) -> Result<Self, String> {
+    pub fn new_msaa(
+        rd: &RenderDevice,
+        geo: &GeoGpu,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Result<Self, String> {
         if !rd.request.mesh_shaders {
             return Err("the device was created without mesh shaders".into());
         }
@@ -128,16 +168,35 @@ impl Ms {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 9,
             visibility: wgpu::ShaderStages::TASK,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         });
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ms bgl"), entries: &entries });
+        let bgl = rd
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ms bgl"), entries: &entries });
         let frag = FragGroup::new(rd);
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ms layout"), bind_group_layouts: &[Some(&bgl), Some(&frag.layout)], immediate_size: 0 });
-        let stats = buffer_empty(rd, "ms stats", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, 16);
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ms layout"),
+            bind_group_layouts: &[Some(&bgl), Some(&frag.layout)],
+            immediate_size: 0,
+        });
+        let stats = buffer_empty(
+            rd,
+            "ms stats",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            16,
+        );
         let mut bind_entries = geo.common_bind_entries();
         bind_entries.push(wgpu::BindGroupEntry { binding: 9, resource: stats.as_entire_binding() });
-        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ms bind"), layout: &bgl, entries: &bind_entries });
+        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ms bind"),
+            layout: &bgl,
+            entries: &bind_entries,
+        });
         let frag_bind = frag.bind(rd, &geo.frame());
         let src = format!("enable wgpu_mesh_shader;\n{}", source(&[DRAW_WGSL, COMMON_WGSL, MS_WGSL, &frag_wgsl()]));
         let pipeline = mesh_pipeline(rd, "geom_ms", src, &layout, Some("ts_main"), "ms_main", color, depth, samples)?;
@@ -145,12 +204,27 @@ impl Ms {
     }
 
     /// Records one frame into `color` / `depth`.
-    pub fn record(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, clear: wgpu::Color) {
+    pub fn record(
+        &self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        clear: wgpu::Color,
+    ) {
         self.record_resolve(rd, enc, color, None, depth, clear);
     }
 
     /// As [`record`](Self::record) for a multisampled `color` resolved into `resolve`.
-    pub fn record_resolve(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView, clear: wgpu::Color) {
+    pub fn record_resolve(
+        &self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        resolve: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        clear: wgpu::Color,
+    ) {
         rd.queue.write_buffer(&self.stats, 0, bytemuck::cast_slice(&[0u32; 4]));
         let mut p = begin_draw_pass(enc, "ms draw", color, resolve, depth, clear);
         p.set_pipeline(&self.pipeline);
@@ -212,13 +286,20 @@ pub fn passthrough_probe(rd: &RenderDevice) -> Result<[u8; 4], String> {
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("probe layout"), bind_group_layouts: &[], immediate_size: 0 });
+    let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("probe layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
     let pipeline = with_error_scopes(rd, || {
         // SAFETY: the MSL above is a fixed, valid program; the module is used by one pipeline only.
         let module = unsafe {
             rd.device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some("probe msl"),
-                entry_points: Cow::Owned(vec![EntryPoint { name: Cow::Borrowed("ms_pass"), workgroup_size: (3, 1, 1) }, EntryPoint { name: Cow::Borrowed("fs_pass"), workgroup_size: (1, 1, 1) }]),
+                entry_points: Cow::Owned(vec![
+                    EntryPoint { name: Cow::Borrowed("ms_pass"), workgroup_size: (3, 1, 1) },
+                    EntryPoint { name: Cow::Borrowed("fs_pass"), workgroup_size: (1, 1, 1) },
+                ]),
                 msl: Some(Cow::Borrowed(PROBE_MSL)),
                 ..Default::default()
             })
@@ -227,7 +308,11 @@ pub fn passthrough_probe(rd: &RenderDevice) -> Result<[u8; 4], String> {
             label: Some("probe pipeline"),
             layout: Some(&layout),
             task: None,
-            mesh: wgpu::MeshState { module: &module, entry_point: Some("ms_pass"), compilation_options: Default::default() },
+            mesh: wgpu::MeshState {
+                module: &module,
+                entry_point: Some("ms_pass"),
+                compilation_options: Default::default(),
+            },
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
@@ -235,7 +320,11 @@ pub fn passthrough_probe(rd: &RenderDevice) -> Result<[u8; 4], String> {
                 module: &module,
                 entry_point: Some("fs_pass"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: fmt,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             multiview: None,
             cache: None,
@@ -245,7 +334,12 @@ pub fn passthrough_probe(rd: &RenderDevice) -> Result<[u8; 4], String> {
     {
         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("probe"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -254,10 +348,18 @@ pub fn passthrough_probe(rd: &RenderDevice) -> Result<[u8; 4], String> {
         p.set_pipeline(&pipeline);
         p.draw_mesh_tasks(1, 1, 1);
     }
-    let staging = buffer_empty(rd, "probe readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, 256 * size as u64);
+    let staging = buffer_empty(
+        rd,
+        "probe readback",
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        256 * size as u64,
+    );
     enc.copy_texture_to_buffer(
         tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo { buffer: &staging, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(size) } },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(size) },
+        },
         wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
     );
     rd.queue.submit([enc.finish()]);

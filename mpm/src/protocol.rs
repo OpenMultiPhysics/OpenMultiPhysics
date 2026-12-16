@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::cpu::MpmCpuEngine;
 use crate::gpu::MpmGpuEngine;
 use crate::gpu_rt::{BackendKind, DeviceInfo, RuntimeKind, available_runtimes, enumerate_devices};
-use crate::materials::{
-    BackendChoice, MeshSdfGrid, MpmParams, RigidBodyState, RigidWrench, StepStats,
-};
+use crate::materials::{BackendChoice, MeshSdfGrid, MpmParams, RigidBodyState, RigidWrench, StepStats};
 
 /// Maximum particle count returned by `"get_particles"` snapshots (deterministically downsampled
 /// when a domain exceeds this limit so live 3D streaming stays compact).
@@ -36,11 +34,7 @@ impl MpmSolver {
         }
     }
 
-    pub fn step_macro(
-        &mut self,
-        dt: f64,
-        bodies: &[RigidBodyState],
-    ) -> Result<(StepStats, Vec<RigidWrench>), String> {
+    pub fn step_macro(&mut self, dt: f64, bodies: &[RigidBodyState]) -> Result<(StepStats, Vec<RigidWrench>), String> {
         match self {
             Self::Gpu(g) => g.step_macro(dt, bodies),
             Self::Cpu(c) => c.step_macro(dt, bodies),
@@ -289,11 +283,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
             }
             Request::Hello => {
                 let runtimes = available_runtimes();
-                let devices = enumerate_devices()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(DeviceEntry::from)
-                    .collect();
+                let devices = enumerate_devices().unwrap_or_default().iter().map(DeviceEntry::from).collect();
                 write_json(
                     &mut writer,
                     &HelloReply {
@@ -407,19 +397,12 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                     write_json(&mut writer, &ErrorReply { ok: false, error: "get_particles requires init first" })?;
                     continue;
                 };
-                let cap = max_particles
-                    .filter(|&v| v > 0)
-                    .unwrap_or(MAX_SNAPSHOT_PARTICLES)
-                    .min(MAX_SNAPSHOT_PARTICLES);
+                let cap =
+                    max_particles.filter(|&v| v > 0).unwrap_or(MAX_SNAPSHOT_PARTICLES).min(MAX_SNAPSHOT_PARTICLES);
                 match s.export_positions(cap) {
                     Ok((pts, total_count)) => {
                         let reply = if encoding.as_deref() == Some("json") {
-                            GetParticlesReply {
-                                ok: true,
-                                positions_b64: None,
-                                particles: Some(pts),
-                                total_count,
-                            }
+                            GetParticlesReply { ok: true, positions_b64: None, particles: Some(pts), total_count }
                         } else {
                             let mut bytes = Vec::with_capacity(pts.len() * 12);
                             for p in &pts {
@@ -455,9 +438,8 @@ pub fn base64_encode(data: &[u8]) -> String {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
+        let n =
+            (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
         for k in 0..4 {
             if k <= c.len() {
                 out.push(B64[((n >> (18 - 6 * k)) & 63) as usize] as char);

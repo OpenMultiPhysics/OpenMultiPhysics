@@ -25,7 +25,7 @@ use ecolor::Color32;
 use emath::Pos2;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SHADER: &str = include_str!("shaders/geom_raster.wgsl");
 /// Color target: gamma-encoded 8-bit (blending in gamma space, as the software renderer).
@@ -118,7 +118,12 @@ impl Buf {
         let n = data.len() as u64;
         if self.buf.is_none() || self.cap < n {
             let cap = n.next_power_of_two().max(4096);
-            self.buf = Some(rd.device.create_buffer(&wgpu::BufferDescriptor { label: Some("raster"), size: cap, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+            self.buf = Some(rd.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raster"),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
             self.cap = cap;
         }
         if let Some(b) = &self.buf {
@@ -144,12 +149,23 @@ impl Targets {
     fn new(rd: &RenderDevice, w: u32, h: u32, samples: u32) -> Self {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let tex = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
-            rd.device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+            rd.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
         };
         let att = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let color = tex("raster color", COLOR, 1, att | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
+        let color =
+            tex("raster color", COLOR, 1, att | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);
         let color_view = color.create_view(&Default::default());
-        let color_ms = (samples > 1).then(|| tex("raster color ms", COLOR, samples, att).create_view(&Default::default()));
+        let color_ms =
+            (samples > 1).then(|| tex("raster color ms", COLOR, samples, att).create_view(&Default::default()));
         let depth = tex("raster depth", DEPTH, samples, att).create_view(&Default::default());
         let id = tex("raster pick", ID, 1, att | wgpu::TextureUsages::COPY_SRC);
         let id_view = id.create_view(&Default::default());
@@ -248,14 +264,37 @@ impl GpuRaster {
             (pipes, bgl)
         })
         .map_err(|e| format!("geom_raster.wgsl: {e}"))?;
-        let ubuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("raster uniforms"), size: std::mem::size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let lut = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("raster colormap"), size: 256 * 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let ubuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lut = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster colormap"),
+            size: 256 * 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raster"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: lut.as_entire_binding() },
+            ],
         });
-        Ok(Self { samples, bind, ubuf, lut, pipes, tri: Buf::default(), sph: Buf::default(), seg: Buf::default(), targets: None })
+        Ok(Self {
+            samples,
+            bind,
+            ubuf,
+            lut,
+            pipes,
+            tri: Buf::default(),
+            sph: Buf::default(),
+            seg: Buf::default(),
+            targets: None,
+        })
     }
 
     /// Samples per pixel of the color target.
@@ -264,7 +303,14 @@ impl GpuRaster {
     }
 
     /// Builds the vertex data of `scene` for `cam`, uploads it, writes the uniforms and (re)creates the targets for `w` x `h` pixels.
-    fn prepare_frame(&mut self, rd: &RenderDevice, scene: &RenderScene, cam: &Cam, w: usize, h: usize) -> Result<Prep, String> {
+    fn prepare_frame(
+        &mut self,
+        rd: &RenderDevice,
+        scene: &RenderScene,
+        cam: &Cam,
+        w: usize,
+        h: usize,
+    ) -> Result<Prep, String> {
         let lim = rd.device.limits().max_texture_dimension_2d as usize;
         if w == 0 || h == 0 || w > lim || h > lim {
             return Err(format!("image size {w}x{h} outside 1..{lim}"));
@@ -272,11 +318,19 @@ impl GpuRaster {
         let t0 = Instant::now();
         let eye = cam.eye;
         // triangles: opaque first, then the translucent ones far to near so that overlapping slices blend in order
-        let vertices = |blend: bool| -> Vec<TriV> { scene.tris.par_iter().filter(|t| t.blend == blend).flat_map_iter(|t| (0..3).map(move |k| tri_vertex(t, k, eye, blend))).collect() };
+        let vertices = |blend: bool| -> Vec<TriV> {
+            scene
+                .tris
+                .par_iter()
+                .filter(|t| t.blend == blend)
+                .flat_map_iter(|t| (0..3).map(move |k| tri_vertex(t, k, eye, blend)))
+                .collect()
+        };
         let mut tris = vertices(false);
         let n_opaque = tris.len();
         let fwd = cam.f.map(|v| v as f32);
-        let depth_sum = |t: &[TriV; 3]| -> f32 { t.iter().map(|v| v.p[0] * fwd[0] + v.p[1] * fwd[1] + v.p[2] * fwd[2]).sum() };
+        let depth_sum =
+            |t: &[TriV; 3]| -> f32 { t.iter().map(|v| v.p[0] * fwd[0] + v.p[1] * fwd[1] + v.p[2] * fwd[2]).sum() };
         let mut blended: Vec<[TriV; 3]> = vertices(true).chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         blended.sort_by(|a, b| depth_sum(b).total_cmp(&depth_sum(a)));
         tris.extend(blended.iter().flatten().copied());
@@ -286,7 +340,9 @@ impl GpuRaster {
         prim.spheres = scene.spheres.clone();
         prim.segs = scene.segs.clone();
         let proj = project(&prim, cam);
-        let rgb = |c: [f32; 3]| [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255];
+        let rgb = |c: [f32; 3]| {
+            [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255]
+        };
         let sph: Vec<SphI> = proj
             .spheres
             .par_iter()
@@ -301,11 +357,22 @@ impl GpuRaster {
                 id: s.comp,
             })
             .collect();
-        let seg: Vec<SegI> = proj.segs.par_iter().map(|s| SegI { ab: [s.a.x, s.a.y, s.b.x, s.b.y], z: [s.za.max(1e-6), s.zb.max(1e-6)], r: s.r.max(0.5), c: s.rgba, id: s.id }).collect();
+        let seg: Vec<SegI> = proj
+            .segs
+            .par_iter()
+            .map(|s| SegI {
+                ab: [s.a.x, s.a.y, s.b.x, s.b.y],
+                z: [s.za.max(1e-6), s.zb.max(1e-6)],
+                r: s.r.max(0.5),
+                c: s.rgba,
+                id: s.id,
+            })
+            .collect();
         self.tri.upload(rd, bytemuck::cast_slice(&tris));
         self.sph.upload(rd, bytemuck::cast_slice(&sph));
         self.seg.upload(rd, bytemuck::cast_slice(&seg));
-        let light = [cam.r, cam.u, cam.f].map(|a| (a[0] * scene.light[0] + a[1] * scene.light[1] + a[2] * scene.light[2]) as f32);
+        let light = [cam.r, cam.u, cam.f]
+            .map(|a| (a[0] * scene.light[0] + a[1] * scene.light[1] + a[2] * scene.light[2]) as f32);
         let axis = |a: [f64; 3]| [a[0] as f32, a[1] as f32, a[2] as f32, 0.0];
         let un = Uniforms {
             size: [w as f32, h as f32],
@@ -327,18 +394,34 @@ impl GpuRaster {
             self.targets = Some(Targets::new(rd, w as u32, h as u32, self.samples));
         }
         let prepare_ms = t0.elapsed().as_secs_f64() * 1e3;
-        Ok(Prep { n_opaque: n_opaque as u32, n_blend: n_blend as u32, n_sph: sph.len() as u32, n_seg: seg.len() as u32, prepare_ms })
+        Ok(Prep {
+            n_opaque: n_opaque as u32,
+            n_blend: n_blend as u32,
+            n_sph: sph.len() as u32,
+            n_seg: seg.len() as u32,
+            prepare_ms,
+        })
     }
 
     /// Renders `scene` as seen by `cam` into an image of `w` x `h` pixels (the viewport of `cam` is in pixels, origin at the
     /// top left of the image); with `pick` also the component and inverse depth of the surface at each pixel.
-    pub fn render(&mut self, rd: &RenderDevice, scene: &RenderScene, cam: &Cam, bg: Color32, w: usize, h: usize, pick: bool) -> Result<GpuRasterOut, String> {
+    pub fn render(
+        &mut self,
+        rd: &RenderDevice,
+        scene: &RenderScene,
+        cam: &Cam,
+        bg: Color32,
+        w: usize,
+        h: usize,
+        pick: bool,
+    ) -> Result<GpuRasterOut, String> {
         let prep = self.prepare_frame(rd, scene, cam, w, h)?;
         let prepare_ms = prep.prepare_ms;
         let t1 = Instant::now();
         let t = self.targets.as_ref().ok_or("no render target")?;
         let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raster") });
-        let clear = wgpu::Color { r: bg.r() as f64 / 255.0, g: bg.g() as f64 / 255.0, b: bg.b() as f64 / 255.0, a: 1.0 };
+        let clear =
+            wgpu::Color { r: bg.r() as f64 / 255.0, g: bg.g() as f64 / 255.0, b: bg.b() as f64 / 255.0, a: 1.0 };
         self.encode_color(&mut enc, t, &prep, clear);
         if pick {
             self.encode_id(&mut enc, t, &prep);
@@ -353,7 +436,7 @@ impl GpuRaster {
         rd.queue.submit([enc.finish()]);
         let color_map = color_rb.map();
         let id_map = id_rb.as_ref().map(Readback::map);
-        rd.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
+        rd.wait_timeout(Duration::from_secs(15))?;
         let gpu_ms = t1.elapsed().as_secs_f64() * 1e3;
 
         let t2 = Instant::now();
@@ -364,7 +447,10 @@ impl GpuRaster {
                 let bytes = rb.finish(m)?;
                 let words: Vec<u32> = bytemuck::pod_collect_to_vec(&bytes);
                 let ids: Vec<u32> = words.chunks_exact(2).map(|p| p[0]).collect();
-                let inv_z: Vec<f32> = words.chunks_exact(2).map(|p| if p[0] == BG_ID { 0.0 } else { 1.0 / f32::from_bits(p[1]).max(1e-9) }).collect();
+                let inv_z: Vec<f32> = words
+                    .chunks_exact(2)
+                    .map(|p| if p[0] == BG_ID { 0.0 } else { 1.0 / f32::from_bits(p[1]).max(1e-9) })
+                    .collect();
                 Some(PickBuffer { w, h, scale: 1.0, origin: Pos2::ZERO, ids, inv_z })
             }
             _ => None,
@@ -393,8 +479,17 @@ impl GpuRaster {
         };
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("raster"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: resolve, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: resolve,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -416,9 +511,16 @@ impl GpuRaster {
                 view: &t.id_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: BG_ID as f64, g: 0.0, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: BG_ID as f64, g: 0.0, b: 0.0, a: 0.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth1, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth1,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -432,7 +534,15 @@ impl GpuRaster {
     /// Records a frame for the live view without submitting, waiting or reading anything back: the scene is drawn over a transparent
     /// background into [`color_view`](Self::color_view) (premultiplied alpha, gamma-encoded `Rgba8Unorm`, the covered pixels have alpha 1).
     /// Returns the CPU time of the vertex data [ms].
-    pub fn record_live(&mut self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, scene: &RenderScene, cam: &Cam, w: usize, h: usize) -> Result<f64, String> {
+    pub fn record_live(
+        &mut self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &RenderScene,
+        cam: &Cam,
+        w: usize,
+        h: usize,
+    ) -> Result<f64, String> {
         let prep = self.prepare_frame(rd, scene, cam, w, h)?;
         let t = self.targets.as_ref().ok_or("no render target")?;
         self.encode_color(enc, t, &prep, wgpu::Color::TRANSPARENT);
@@ -446,19 +556,42 @@ impl GpuRaster {
 
     /// The component id at pixel (`x`, `y`) of the view of `cam` (`w` x `h` pixels) by an ID pass of its own; `None` on the background
     /// or outside the image. Blocks until the GPU is done: for a click, not for every frame.
-    pub fn pick_pixel(&mut self, rd: &RenderDevice, scene: &RenderScene, cam: &Cam, w: usize, h: usize, x: u32, y: u32) -> Result<Option<u32>, String> {
+    pub fn pick_pixel(
+        &mut self,
+        rd: &RenderDevice,
+        scene: &RenderScene,
+        cam: &Cam,
+        w: usize,
+        h: usize,
+        x: u32,
+        y: u32,
+    ) -> Result<Option<u32>, String> {
         if x as usize >= w || y as usize >= h {
             return Ok(None);
         }
         let prep = self.prepare_frame(rd, scene, cam, w, h)?;
         let t = self.targets.as_ref().ok_or("no render target")?;
-        let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raster pick pixel") });
+        let mut enc =
+            rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raster pick pixel") });
         self.encode_id(&mut enc, t, &prep);
         // one texel (8 bytes) into a buffer: the row pitch of a copy is padded to 256 bytes
-        let staging = rd.device.create_buffer(&wgpu::BufferDescriptor { label: Some("raster pick texel"), size: 256, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let staging = rd.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster pick texel"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &t.id, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &staging, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) } },
+            wgpu::TexelCopyTextureInfo {
+                texture: &t.id,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) },
+            },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         rd.queue.submit([enc.finish()]);
@@ -466,8 +599,18 @@ impl GpuRaster {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        rd.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("poll: {e}"))?;
-        rx.recv().map_err(|e| format!("map callback lost: {e}"))?.map_err(|e| format!("map_async: {e}"))?;
+        rd.wait_timeout(Duration::from_secs(2))?;
+        let mapped = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let _ = rd.device.poll(wgpu::PollType::Poll);
+                rx.recv_timeout(Duration::from_secs(2)).map_err(|e| format!("map callback timed out: {e}"))?
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("map callback lost: channel disconnected".to_string());
+            }
+        };
+        mapped.map_err(|e| format!("map_async: {e}"))?;
         let id = {
             let view = staging.slice(..).get_mapped_range().map_err(|e| format!("get_mapped_range: {e}"))?;
             u32::from_le_bytes([view[0], view[1], view[2], view[3]])
@@ -491,10 +634,24 @@ fn tri_vertex(t: &WorldTri, k: usize, eye: [f64; 3], blend: bool) -> TriV {
     let n = if t.shade { t.n[k].map(|c| c as f32) } else { [0.0; 3] };
     let [r, g, b, a] = t.col[k].to_srgba_unmultiplied();
     let (m, ro) = t.mat.unwrap_or((-1.0, 0.0));
-    TriV { p, n, c: [r, g, b, if blend { a } else { 255 }], val: t.val[k], id: t.comp, mat: [m, ro], flags: u32::from(t.shade) }
+    TriV {
+        p,
+        n,
+        c: [r, g, b, if blend { a } else { 255 }],
+        val: t.val[k],
+        id: t.comp,
+        mat: [m, ro],
+        flags: u32::from(t.shade),
+    }
 }
 
-fn draw(pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline, buf: &Buf, range: std::ops::Range<u32>, instanced: bool) {
+fn draw(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipe: &wgpu::RenderPipeline,
+    buf: &Buf,
+    range: std::ops::Range<u32>,
+    instanced: bool,
+) {
     let Some(b) = &buf.buf else { return };
     if range.is_empty() {
         return;
@@ -520,14 +677,26 @@ struct Readback {
 impl Readback {
     fn new(rd: &RenderDevice, bpp: u32, w: u32, h: u32) -> Self {
         let row = (w * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buf = rd.device.create_buffer(&wgpu::BufferDescriptor { label: Some("raster readback"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let buf = rd.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster readback"),
+            size: row as u64 * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self { buf, row, w, h, bpp }
     }
 
     fn copy(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, w: u32, h: u32) {
         enc.copy_texture_to_buffer(
             tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: &self.buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.row), rows_per_image: Some(h) } },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.row),
+                    rows_per_image: Some(h),
+                },
+            },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
     }
@@ -543,7 +712,9 @@ impl Readback {
 
     /// The tightly packed bytes of the image.
     fn finish(&self, rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>) -> Result<Vec<u8>, String> {
-        rx.recv().map_err(|e| format!("map callback lost: {e}"))?.map_err(|e| format!("map_async: {e}"))?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|e| format!("map callback timed out: {e}"))?
+            .map_err(|e| format!("map_async: {e}"))?;
         let slice = self.buf.slice(..);
         let view = slice.get_mapped_range().map_err(|e| format!("get_mapped_range: {e}"))?;
         let mut out = Vec::with_capacity((self.w * self.h * self.bpp) as usize);
@@ -559,7 +730,15 @@ impl Readback {
 // ------------------------------------------------------------------------------------------------ headless entries
 
 /// Renders `scene` once on `rd` (pipelines are built for this call; keep a [`GpuRaster`] for several frames).
-pub fn raster_scene(rd: &RenderDevice, scene: &RenderScene, cam: &Cam, bg: Color32, w: usize, h: usize, pick: bool) -> Result<Raster, String> {
+pub fn raster_scene(
+    rd: &RenderDevice,
+    scene: &RenderScene,
+    cam: &Cam,
+    bg: Color32,
+    w: usize,
+    h: usize,
+    pick: bool,
+) -> Result<Raster, String> {
     Ok(GpuRaster::new(rd)?.render(rd, scene, cam, bg, w, h, pick)?.raster)
 }
 
@@ -616,8 +795,23 @@ impl StillBackend for GpuRasterBackend {
         Some(self.inner.rd.caps.summary_line())
     }
 
-    fn render_with(&self, scene: &RenderScene, cam: &Cam, bg: Color32, req: &StillRequest, want: &super::export::StillOutputs) -> Result<BackendImage, String> {
-        let out = self.inner.raster.lock().map_err(|_| "the GPU raster is poisoned".to_string())?.render(&self.inner.rd, scene, cam, bg, req.width, req.height, false)?;
+    fn render_with(
+        &self,
+        scene: &RenderScene,
+        cam: &Cam,
+        bg: Color32,
+        req: &StillRequest,
+        want: &super::export::StillOutputs,
+    ) -> Result<BackendImage, String> {
+        let out = self.inner.raster.lock().map_err(|_| "the GPU raster is poisoned".to_string())?.render(
+            &self.inner.rd,
+            scene,
+            cam,
+            bg,
+            req.width,
+            req.height,
+            false,
+        )?;
         let info = serde_json::json!({
             "samples": out.samples,
             "prepare_ms": out.prepare_ms,
@@ -628,15 +822,28 @@ impl StillBackend for GpuRasterBackend {
             "segments": out.segments,
         });
         let rgba = out.raster.rgba_bytes();
-        let extra = super::export::StillExtra { linear: want.linear.then(|| super::export::decode_rgba8(&rgba)), scene_referred: false, ..Default::default() };
-        Ok(BackendImage { rgba, project_ms: out.prepare_ms, raster_ms: out.gpu_ms + out.readback_ms, spp: 1, info: Some(info), extra })
+        let extra = super::export::StillExtra {
+            linear: want.linear.then(|| super::export::decode_rgba8(&rgba)),
+            scene_referred: false,
+            ..Default::default()
+        };
+        Ok(BackendImage {
+            rgba,
+            project_ms: out.prepare_ms,
+            raster_ms: out.gpu_ms + out.readback_ms,
+            spp: 1,
+            info: Some(info),
+            extra,
+        })
     }
 }
 
 /// The backend of the `raster` preset: the GPU raster when a device with compute shaders exists, `OMP_SOFTWARE_3D` is unset and
 /// `OMP_RASTER=cpu` is not given, else the software rasterizer. The second value says why.
 pub fn raster_backend() -> (Box<dyn StillBackend>, String) {
-    if std::env::var_os("OMP_SOFTWARE_3D").is_some() || std::env::var("OMP_RASTER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cpu")) {
+    if std::env::var_os("OMP_SOFTWARE_3D").is_some()
+        || std::env::var("OMP_RASTER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cpu"))
+    {
         return (Box::new(CpuRaster), "software rasterizer requested (OMP_SOFTWARE_3D or OMP_RASTER=cpu)".to_string());
     }
     match GpuRasterBackend::shared() {

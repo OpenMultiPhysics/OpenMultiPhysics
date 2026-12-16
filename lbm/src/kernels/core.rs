@@ -31,15 +31,14 @@ use cubecl::server::Handle;
 use half::f16;
 
 use crate::flags::{
-    CELL_FLUID, POROUS_MASK, POROUS_SHIFT, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID, is_fluid_or_moving,
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, MASK_BOUNDARY, POROUS_MASK, POROUS_SHIFT, is_fluid_or_moving,
     is_solid,
 };
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s};
 use crate::gpu::staging::HostStaging;
 use crate::kernels::les;
 use crate::lattice::{
-    D2Q9_C, D2Q9_Q, D2Q9_W, D3Q19_C, D3Q19_Q, D3Q19_W, D3Q27_C, D3Q27_Q, D3Q27_W, LatticeKind,
-    opposite,
+    D2Q9_C, D2Q9_Q, D2Q9_W, D3Q19_C, D3Q19_Q, D3Q19_W, D3Q27_C, D3Q27_Q, D3Q27_W, LatticeKind, opposite,
 };
 
 pub const LATTICE_D2Q9: u32 = 0;
@@ -68,14 +67,7 @@ pub struct RheologyCfg {
 
 impl Default for RheologyCfg {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            nu0: 0.0,
-            nu_inf: 0.0,
-            lambda: 0.0,
-            n: 1.0,
-            a: 2.0,
-        }
+        Self { enabled: false, nu0: 0.0, nu_inf: 0.0, lambda: 0.0, n: 1.0, a: 2.0 }
     }
 }
 
@@ -103,14 +95,7 @@ pub struct MhdCfg {
 
 impl Default for MhdCfg {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            b: [0.0; 3],
-            sigma: 0.0,
-            e_field: [0.0; 3],
-            e_ind: [0.0; 3],
-            wall_c: -1.0,
-        }
+        Self { enabled: false, b: [0.0; 3], sigma: 0.0, e_field: [0.0; 3], e_ind: [0.0; 3], wall_c: -1.0 }
     }
 }
 
@@ -121,11 +106,7 @@ impl MhdCfg {
         if !self.enabled {
             [0.0; 3]
         } else if self.wall_c >= 0.0 {
-            [
-                self.e_field[0] + self.e_ind[0],
-                self.e_field[1] + self.e_ind[1],
-                self.e_field[2] + self.e_ind[2],
-            ]
+            [self.e_field[0] + self.e_ind[0], self.e_field[1] + self.e_ind[1], self.e_field[2] + self.e_ind[2]]
         } else {
             self.e_field
         }
@@ -138,9 +119,7 @@ pub const MHD_MEAN_MAX_GROUPS: u32 = 256;
 /// Number of `4`-float reduction groups used by [`enqueue_mhd_mean_u_sub`].
 #[inline]
 pub fn mhd_mean_u_groups(ibox: InteriorBox) -> u32 {
-    (ibox.cells() as u32)
-        .div_ceil(MHD_MEAN_WORKGROUP)
-        .clamp(1, MHD_MEAN_MAX_GROUPS)
+    (ibox.cells() as u32).div_ceil(MHD_MEAN_WORKGROUP).clamp(1, MHD_MEAN_MAX_GROUPS)
 }
 
 /// Semi-implicit Darcy–Forchheimer + axial fan curve solver coupled cleanly with Guo forcing:
@@ -330,10 +309,7 @@ pub fn solve_porous_mhd_guo(
     } else {
         let pid = (flag & comptime!(POROUS_MASK)) >> comptime!(POROUS_SHIFT);
         if pid == 0u32 {
-            solve_mhd_guo(
-                rho, jx_star, jy_star, jz_star, fx0, fy0, fz0, bx, by, bz, sigma_mhd, ex, ey, ez,
-                is_2d,
-            )
+            solve_mhd_guo(rho, jx_star, jy_star, jz_star, fx0, fy0, fz0, bx, by, bz, sigma_mhd, ex, ey, ez, is_2d)
         } else {
             let base = ((pid - 1u32) as usize) * comptime!(POROUS_STRIDE);
             let c1 = porous_tab[base];
@@ -359,11 +335,7 @@ pub fn solve_porous_mhd_guo(
 
             let alpha = 0.5_f32 * sigma_mhd;
             let b2 = bx * bx + by * by + bz * bz;
-            let b2_in = if comptime!(is_2d) {
-                bx * bx + by * by
-            } else {
-                b2
-            };
+            let b2_in = if comptime!(is_2d) { bx * bx + by * by } else { b2 };
             let b_base = rho + 0.5_f32 * c1 + alpha * b2;
             let a = 0.5_f32 * c2;
             let m_norm = (mx * mx + my * my + mz * mz).sqrt();
@@ -417,7 +389,6 @@ pub fn solve_porous_mhd_guo(
 
 /// Host reference solver mirroring [`solve_porous_guo`] for verification tests.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn solve_porous_guo_host(
     rho: f64,
     j_star: [f64; 3],
@@ -436,11 +407,7 @@ pub fn solve_porous_guo_host(
     let m_norm = f64::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     let b = rho + 0.5 * c1;
     let a = 0.5 * c2;
-    let mut u_mag = if m_norm > 0.0 {
-        (2.0 * m_norm) / (b + f64::sqrt(b * b + 4.0 * a * m_norm))
-    } else {
-        0.0
-    };
+    let mut u_mag = if m_norm > 0.0 { (2.0 * m_norm) / (b + f64::sqrt(b * b + 4.0 * a * m_norm)) } else { 0.0 };
     let mut u = [0.0; 3];
     if kf > 0.0 {
         let m_par = m[0] * f_hat[0] + m[1] * f_hat[1] + m[2] * f_hat[2];
@@ -466,17 +433,12 @@ pub fn solve_porous_guo_host(
             u[k] = m[k] / s_iso;
         }
     }
-    let f_tot = [
-        2.0 * (rho * u[0] - j_star[0]),
-        2.0 * (rho * u[1] - j_star[1]),
-        2.0 * (rho * u[2] - j_star[2]),
-    ];
+    let f_tot = [2.0 * (rho * u[0] - j_star[0]), 2.0 * (rho * u[1] - j_star[1]), 2.0 * (rho * u[2] - j_star[2])];
     (u, f_tot)
 }
 
 /// Host reference solver mirroring [`solve_mhd_guo`] for verification tests.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn solve_mhd_guo_host(
     rho: f64,
     j_star: [f64; 3],
@@ -494,28 +456,16 @@ pub fn solve_mhd_guo_host(
     let m = [
         j_star[0] + 0.5 * (f0[0] + f_e[0]),
         j_star[1] + 0.5 * (f0[1] + f_e[1]),
-        if is_2d {
-            0.0
-        } else {
-            j_star[2] + 0.5 * (f0[2] + f_e[2])
-        },
+        if is_2d { 0.0 } else { j_star[2] + 0.5 * (f0[2] + f_e[2]) },
     ];
     let alpha = 0.5 * sigma_mhd;
     let b2 = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
     let s = rho + alpha * b2;
-    let b2_in = if is_2d {
-        b[0] * b[0] + b[1] * b[1]
-    } else {
-        b2
-    };
+    let b2_in = if is_2d { b[0] * b[0] + b[1] * b[1] } else { b2 };
     let b_dot_m = b[0] * m[0] + b[1] * m[1] + b[2] * m[2];
     let denom = (s - alpha * b2_in).max(1.0e-18);
     let coeff = alpha * b_dot_m / denom;
-    let u = [
-        (m[0] + coeff * b[0]) / s,
-        (m[1] + coeff * b[1]) / s,
-        if is_2d { 0.0 } else { (m[2] + coeff * b[2]) / s },
-    ];
+    let u = [(m[0] + coeff * b[0]) / s, (m[1] + coeff * b[1]) / s, if is_2d { 0.0 } else { (m[2] + coeff * b[2]) / s }];
     let f_tot = [
         2.0 * (rho * u[0] - j_star[0]),
         2.0 * (rho * u[1] - j_star[1]),
@@ -526,7 +476,6 @@ pub fn solve_mhd_guo_host(
 
 /// Host reference solver mirroring [`solve_porous_mhd_guo`] for verification tests.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn solve_porous_mhd_guo_host(
     rho: f64,
     j_star: [f64; 3],
@@ -547,11 +496,7 @@ pub fn solve_porous_mhd_guo_host(
     let m = [
         j_star[0] + 0.5 * (f0[0] + f_fan[0] + f_e[0]),
         j_star[1] + 0.5 * (f0[1] + f_fan[1] + f_e[1]),
-        if is_2d {
-            0.0
-        } else {
-            j_star[2] + 0.5 * (f0[2] + f_fan[2] + f_e[2])
-        },
+        if is_2d { 0.0 } else { j_star[2] + 0.5 * (f0[2] + f_fan[2] + f_e[2]) },
     ];
     let alpha = 0.5 * sigma_mhd;
     let b2 = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
@@ -559,11 +504,8 @@ pub fn solve_porous_mhd_guo_host(
     let b_base = rho + 0.5 * c1 + alpha * b2;
     let a = 0.5 * c2;
     let m_norm = f64::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
-    let mut u_mag = if m_norm > 0.0 {
-        (2.0 * m_norm) / (b_base + f64::sqrt(b_base * b_base + 4.0 * a * m_norm))
-    } else {
-        0.0
-    };
+    let mut u_mag =
+        if m_norm > 0.0 { (2.0 * m_norm) / (b_base + f64::sqrt(b_base * b_base + 4.0 * a * m_norm)) } else { 0.0 };
     let mut u = [0.0; 3];
     for _ in 0..8 {
         let s_iso = b_base + a * u_mag;
@@ -638,14 +580,7 @@ impl InteriorBox {
     /// Full-domain unsplit box covering `[0..nx) x [0..ny) x [0..nz)`.
     #[inline]
     pub const fn full(nx: u32, ny: u32, nz: u32) -> Self {
-        Self {
-            hx: 0,
-            hy: 0,
-            hz: 0,
-            inx: nx,
-            iny: ny,
-            inz: nz,
-        }
+        Self { hx: 0, hy: 0, hz: 0, inx: nx, iny: ny, inz: nz }
     }
 
     /// Number of interior cells `inx * iny * inz`.
@@ -755,19 +690,12 @@ pub const fn store_neighbor_idx(i: usize) -> usize {
 pub(crate) fn box_dispatch(ibox: InteriorBox) -> (CubeCount, CubeDim) {
     if ibox.inz <= 1 {
         let dim = CubeDim::new_3d(32, 4, 1);
-        let count = CubeCount::Static(
-            ibox.inx.div_ceil(32).max(1),
-            ibox.iny.div_ceil(4).max(1),
-            1,
-        );
+        let count = CubeCount::Static(ibox.inx.div_ceil(32).max(1), ibox.iny.div_ceil(4).max(1), 1);
         (count, dim)
     } else {
         let dim = CubeDim::new_3d(32, 4, 2);
-        let count = CubeCount::Static(
-            ibox.inx.div_ceil(32).max(1),
-            ibox.iny.div_ceil(4).max(1),
-            ibox.inz.div_ceil(2).max(1),
-        );
+        let count =
+            CubeCount::Static(ibox.inx.div_ceil(32).max(1), ibox.iny.div_ceil(4).max(1), ibox.inz.div_ceil(2).max(1));
         (count, dim)
     }
 }
@@ -787,20 +715,12 @@ fn clamp_fp16s_scaled(scaled: f32) -> f32 {
 #[cube]
 pub(crate) fn decode_ddf_elem<F: Float>(val: F, #[comptime] fp16s: bool) -> f32 {
     let raw = f32::cast_from(val);
-    if comptime!(fp16s) {
-        raw * comptime!(FP16S_INV_SCALE)
-    } else {
-        raw
-    }
+    if comptime!(fp16s) { raw * comptime!(FP16S_INV_SCALE) } else { raw }
 }
 
 #[cube]
 pub(crate) fn encode_ddf_elem<F: Float>(val: f32, #[comptime] fp16s: bool) -> F {
-    if comptime!(fp16s) {
-        F::cast_from(clamp_fp16s_scaled(val * comptime!(FP16S_SCALE)))
-    } else {
-        F::cast_from(val)
-    }
+    if comptime!(fp16s) { F::cast_from(clamp_fp16s_scaled(val * comptime!(FP16S_SCALE))) } else { F::cast_from(val) }
 }
 
 #[cube]
@@ -1233,15 +1153,7 @@ pub fn collide_and_stream_kernel<F: Float>(
                 + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
                 .sqrt();
             let tau_mol = if comptime!(non_newtonian) {
-                les::tau_carreau_yasuda(
-                    rheo_nu0,
-                    rheo_nu_inf,
-                    rheo_lambda,
-                    rheo_n,
-                    rheo_a,
-                    rho,
-                    pi_norm,
-                )
+                les::tau_carreau_yasuda(rheo_nu0, rheo_nu_inf, rheo_lambda, rheo_n, rheo_a, rho, pi_norm)
             } else {
                 tau0
             };
@@ -1497,9 +1409,8 @@ pub fn max_speed_sq_kernel(
             let u_sq = ux * ux + uy * uy + uz * uz;
             let bits = u32::reinterpret(u_sq);
             let is_zero = u_sq == 0.0_f32;
-            let is_bad = !is_zero
-                && (((bits & 0x7F80_0000_u32) == 0x7F80_0000_u32)
-                    || ((bits & 0x8000_0000_u32) != 0u32));
+            let is_bad =
+                !is_zero && (((bits & 0x7F80_0000_u32) == 0x7F80_0000_u32) || ((bits & 0x8000_0000_u32) != 0u32));
             let clean_bits = if is_bad {
                 comptime!(NON_FINITE_SENTINEL_BITS)
             } else if is_zero {
@@ -1869,7 +1780,6 @@ pub fn launch_apply_boundary_equil(
 
 /// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
 /// with optional thermal Boussinesq coupling, Carreau–Yasuda rheology, porous/fan blockage, and MHD Lorentz forcing.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_collide_and_stream_mhd_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1889,11 +1799,7 @@ pub fn launch_collide_and_stream_mhd_sub(
     if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
@@ -2007,7 +1913,6 @@ pub fn launch_collide_and_stream_mhd_sub(
 }
 
 /// Full-grid version of [`launch_collide_and_stream_mhd_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_collide_and_stream_mhd(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2041,7 +1946,6 @@ pub fn launch_collide_and_stream_mhd(
 
 /// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
 /// with optional thermal Boussinesq coupling, Carreau–Yasuda rheology, and porous/fan blockage.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_collide_and_stream_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2074,7 +1978,6 @@ pub fn launch_collide_and_stream_opts_sub(
 }
 
 /// Full-grid version of [`launch_collide_and_stream_opts_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_collide_and_stream_opts(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2107,7 +2010,6 @@ pub fn launch_collide_and_stream_opts(
 /// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
 /// (`Esoteric Pull` parity `t & 1`), optionally replacing constant volume force `f_vol` with
 /// Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_collide_and_stream_ext_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2139,7 +2041,6 @@ pub fn launch_collide_and_stream_ext_sub(
 /// Dispatches one LBM stream-and-collide step at step `t` (`Esoteric Pull` parity `t & 1`),
 /// optionally replacing constant volume force `f_vol` with Boussinesq thermal buoyancy
 /// `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))` (Boussinesq buoyancy, Krüger et al. 2017, ch. 8).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_collide_and_stream_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2180,7 +2081,6 @@ pub fn launch_collide_and_stream(
 }
 
 /// Recomputes macroscopic `rho` and Guo/porous/MHD-corrected `u` for fluid cells inside `ibox`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_macroscopic_update_mhd_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2199,11 +2099,7 @@ pub fn launch_macroscopic_update_mhd_sub(
     if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
@@ -2301,7 +2197,6 @@ pub fn launch_macroscopic_update_mhd_sub(
 }
 
 /// Full-grid version of [`launch_macroscopic_update_mhd_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_macroscopic_update_mhd(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2332,7 +2227,6 @@ pub fn launch_macroscopic_update_mhd(
 }
 
 /// Recomputes macroscopic `rho` and Guo/porous-corrected `u` for fluid cells inside `ibox`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_macroscopic_update_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2363,7 +2257,6 @@ pub fn launch_macroscopic_update_opts_sub(
 }
 
 /// Full-grid version of [`launch_macroscopic_update_opts_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_macroscopic_update_opts(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2393,7 +2286,6 @@ pub fn launch_macroscopic_update_opts(
 
 /// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells inside `ibox` at step `t`,
 /// optionally applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_macroscopic_update_ext_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2406,24 +2298,11 @@ pub fn launch_macroscopic_update_ext_sub(
     thermal: Option<(&Handle, f32)>,
     ibox: InteriorBox,
 ) {
-    launch_macroscopic_update_opts_sub(
-        client,
-        cfg,
-        t,
-        fi,
-        flags,
-        rho,
-        u,
-        f_field,
-        thermal,
-        None,
-        ibox,
-    );
+    launch_macroscopic_update_opts_sub(client, cfg, t, fi, flags, rho, u, f_field, thermal, None, ibox);
 }
 
 /// Recomputes macroscopic `rho` and Guo-corrected `u` for fluid cells at step `t`, optionally
 /// applying Boussinesq thermal buoyancy `-f_vol * beta * (T - 1)` when `thermal` is `Some((t_buf, beta))`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_macroscopic_update_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2511,20 +2390,14 @@ pub fn enqueue_max_speed_sq_sub(
     if n_cells == 0 || n_sub == 0 {
         return;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let subgrid = !(ibox.hx == 0
         && ibox.hy == 0
         && ibox.hz == 0
         && ibox.inx == cfg.nx
         && ibox.iny == cfg.ny
         && ibox.inz == cfg.nz);
-    let n_groups = (n_sub as u32)
-        .div_ceil(MAX_SPEED_WORKGROUP)
-        .clamp(1, MAX_SPEED_MAX_GROUPS);
+    let n_groups = (n_sub as u32).div_ceil(MAX_SPEED_WORKGROUP).clamp(1, MAX_SPEED_MAX_GROUPS);
     let cube_dim = CubeDim::new_1d(MAX_SPEED_WORKGROUP);
     let cube_count = CubeCount::Static(n_groups, 1, 1);
 
@@ -2551,21 +2424,8 @@ pub fn enqueue_max_speed_sq_sub(
 
 /// Enqueues `max_speed_sq_kernel` into a caller-provided zeroed `[0_u32]` 1-element device buffer
 /// without syncing or reading back.
-pub fn enqueue_max_speed_sq(
-    client: &Client,
-    cfg: CoreLaunchCfg,
-    flags: &Handle,
-    u: &Handle,
-    out_handle: &Handle,
-) {
-    enqueue_max_speed_sq_sub(
-        client,
-        cfg,
-        flags,
-        u,
-        out_handle,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+pub fn enqueue_max_speed_sq(client: &Client, cfg: CoreLaunchCfg, flags: &Handle, u: &Handle, out_handle: &Handle) {
+    enqueue_max_speed_sq_sub(client, cfg, flags, u, out_handle, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Launches an asynchronous device-to-device copy of `elem_count` 4-byte (`u32`) words.
@@ -2573,9 +2433,7 @@ pub fn launch_copy_u32(client: &Client, src: &Handle, dst: &Handle, elem_count: 
     if elem_count == 0 {
         return;
     }
-    let n_groups = ((elem_count.min(u32::MAX as usize)) as u32)
-        .div_ceil(COPY_WORKGROUP)
-        .clamp(1, COPY_MAX_GROUPS);
+    let n_groups = ((elem_count.min(u32::MAX as usize)) as u32).div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
     unsafe {
         copy_u32_kernel::launch_unchecked(
             client,
@@ -2592,9 +2450,7 @@ pub fn launch_copy_f16(client: &Client, src: &Handle, dst: &Handle, elem_count: 
     if elem_count == 0 {
         return;
     }
-    let n_groups = ((elem_count.min(u32::MAX as usize)) as u32)
-        .div_ceil(COPY_WORKGROUP)
-        .clamp(1, COPY_MAX_GROUPS);
+    let n_groups = ((elem_count.min(u32::MAX as usize)) as u32).div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
     unsafe {
         copy_float_kernel::launch_unchecked::<f16>(
             client,
@@ -2608,13 +2464,7 @@ pub fn launch_copy_f16(client: &Client, src: &Handle, dst: &Handle, elem_count: 
 
 /// Launches an asynchronous device-to-device byte copy for buffers whose size is a multiple of
 /// 4 bytes (`u32` words) or 2 bytes (`half::f16` when `fp16s` has an odd element count).
-pub fn launch_copy_device_bytes(
-    client: &Client,
-    src: &Handle,
-    dst: &Handle,
-    byte_len: usize,
-    allow_f16: bool,
-) {
+pub fn launch_copy_device_bytes(client: &Client, src: &Handle, dst: &Handle, byte_len: usize, allow_f16: bool) {
     if byte_len == 0 {
         return;
     }
@@ -2641,20 +2491,14 @@ pub fn enqueue_temp_minmax_sub(
     if n_cells == 0 || n_sub == 0 {
         return;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let subgrid = !(ibox.hx == 0
         && ibox.hy == 0
         && ibox.hz == 0
         && ibox.inx == cfg.nx
         && ibox.iny == cfg.ny
         && ibox.inz == cfg.nz);
-    let n_groups = (n_sub as u32)
-        .div_ceil(MAX_SPEED_WORKGROUP)
-        .clamp(1, MAX_SPEED_MAX_GROUPS);
+    let n_groups = (n_sub as u32).div_ceil(MAX_SPEED_WORKGROUP).clamp(1, MAX_SPEED_MAX_GROUPS);
     let cube_dim = CubeDim::new_1d(MAX_SPEED_WORKGROUP);
     let cube_count = CubeCount::Static(n_groups, 1, 1);
 
@@ -2681,21 +2525,8 @@ pub fn enqueue_temp_minmax_sub(
 
 /// Enqueues `temp_minmax_kernel` over the full grid into a caller-provided zeroed `[0_u32, 0_u32]`
 /// 2-element device buffer without syncing or reading back.
-pub fn enqueue_temp_minmax(
-    client: &Client,
-    cfg: CoreLaunchCfg,
-    flags: &Handle,
-    temp: &Handle,
-    out_handle: &Handle,
-) {
-    enqueue_temp_minmax_sub(
-        client,
-        cfg,
-        flags,
-        temp,
-        out_handle,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+pub fn enqueue_temp_minmax(client: &Client, cfg: CoreLaunchCfg, flags: &Handle, temp: &Handle, out_handle: &Handle) {
+    enqueue_temp_minmax_sub(client, cfg, flags, temp, out_handle, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Encodes one `f32` temperature into `(inv_min_key, max_key)` ordered `u32` keys matching
@@ -2717,11 +2548,7 @@ pub fn encode_temp_minmax_keys(t_val: f32) -> (u32, u32) {
 
 #[inline]
 fn decode_ordered_temp_u32(ordered: u32) -> f64 {
-    let bits = if (ordered & 0x8000_0000) != 0 {
-        ordered & 0x7FFF_FFFF
-    } else {
-        0xFFFF_FFFF_u32 - ordered
-    };
+    let bits = if (ordered & 0x8000_0000) != 0 { ordered & 0x7FFF_FFFF } else { 0xFFFF_FFFF_u32 - ordered };
     f32::from_bits(bits) as f64
 }
 
@@ -2737,10 +2564,7 @@ pub fn decode_temp_minmax_bits(min_inv_bits: u32, max_bits: u32) -> Option<(f64,
         return Some((f64::NAN, f64::NAN));
     }
     let min_ordered = 0xFFFF_FFFF_u32 - min_inv_bits;
-    Some((
-        decode_ordered_temp_u32(min_ordered),
-        decode_ordered_temp_u32(max_bits),
-    ))
+    Some((decode_ordered_temp_u32(min_ordered), decode_ordered_temp_u32(max_bits)))
 }
 
 /// Enqueues `mhd_mean_u_kernel` over interior box `ibox` into a `4 * mhd_mean_u_groups(ibox)`
@@ -2758,11 +2582,7 @@ pub fn enqueue_mhd_mean_u_sub(
     if n_cells == 0 || n_sub == 0 {
         return 0;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let subgrid = !(ibox.hx == 0
         && ibox.hy == 0
         && ibox.hz == 0
@@ -2798,21 +2618,12 @@ pub fn enqueue_mhd_mean_u_sub(
 /// Decodes raw `u32` ordered bit-max output produced by `max_speed_sq_kernel` into `max |u|^2`.
 #[inline]
 pub fn decode_max_speed_sq_bits(bits: u32) -> f32 {
-    if (bits & 0x7F80_0000) == 0x7F80_0000 || (bits & 0x8000_0000) != 0 {
-        f32::NAN
-    } else {
-        f32::from_bits(bits)
-    }
+    if (bits & 0x7F80_0000) == 0x7F80_0000 || (bits & 0x8000_0000) != 0 { f32::NAN } else { f32::from_bits(bits) }
 }
 
 /// Runs GPU workgroup bit-max reduction for `max (ux^2 + uy^2 + uz^2)` over fluid cells
 /// (`CELL_FLUID` / `CELL_MOVING`), returning `f32::NAN` if any fluid cell's velocity is non-finite.
-pub fn launch_max_speed_sq(
-    client: &Client,
-    cfg: CoreLaunchCfg,
-    flags: &Handle,
-    u: &Handle,
-) -> f32 {
+pub fn launch_max_speed_sq(client: &Client, cfg: CoreLaunchCfg, flags: &Handle, u: &Handle) -> f32 {
     if cfg.cells() == 0 {
         return 0.0;
     }
@@ -2834,13 +2645,7 @@ pub fn launch_max_speed_sq(
 /// Applies sparse per-cell AoS force deltas `[dfx, dfy, dfz, ...]` directly into SoA `f_field`
 /// without overwriting existing force contributions (e.g. IBM) on other cells.
 #[cube(launch_unchecked)]
-pub fn vforce_delta_kernel(
-    cells: &[u32],
-    df: &[f32],
-    f_field: &mut [f32],
-    n_cells: u32,
-    m: u32,
-) {
+pub fn vforce_delta_kernel(cells: &[u32], df: &[f32], f_field: &mut [f32], n_cells: u32, m: u32) {
     let i = ABSOLUTE_POS;
     if i >= m as usize {
         terminate!();
@@ -2854,14 +2659,7 @@ pub fn vforce_delta_kernel(
 }
 
 /// Launches `vforce_delta_kernel` over `m` distinct sparse cells.
-pub fn launch_vforce_delta(
-    client: &Client,
-    n_cells: usize,
-    cells: &Handle,
-    df: &Handle,
-    m: u32,
-    f_field: &Handle,
-) {
+pub fn launch_vforce_delta(client: &Client, n_cells: usize, cells: &Handle, df: &Handle, m: u32, f_field: &Handle) {
     if n_cells == 0 || m == 0 {
         return;
     }
@@ -2906,11 +2704,7 @@ pub fn probe_sample_kernel(
     }
     let nc = n_cells as usize;
     let c = cells[p] as usize;
-    let n_sc_out = if has_sc != 0u32 {
-        sc_ns as usize
-    } else {
-        0usize
-    };
+    let n_sc_out = if has_sc != 0u32 { sc_ns as usize } else { 0usize };
     let stride = 5usize + n_sc_out;
     let base = p * stride;
 
@@ -2936,7 +2730,6 @@ pub fn probe_sample_kernel(
 }
 
 /// Launches `probe_sample_kernel` over `np` probe points.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_probe_sample(
     client: &Client,
     n_cells: usize,
@@ -2957,11 +2750,7 @@ pub fn launch_probe_sample(
     let has_sc = u32::from(sc_buf.is_some());
     let t_h = t_buf.unwrap_or(rho);
     let sc_h = sc_buf.unwrap_or(rho);
-    let sc_len = if sc_buf.is_some() {
-        ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells
-    } else {
-        n_cells
-    };
+    let sc_len = if sc_buf.is_some() { ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells } else { n_cells };
     let stride = 5usize + if has_sc != 0 { sc_ns as usize } else { 0usize };
     let cube_dim = CubeDim::new_1d(64);
     let cube_count = CubeCount::Static(np.div_ceil(64), 1, 1);
@@ -3061,14 +2850,7 @@ pub fn scatter_f32_kernel(dst: &mut [f32], cells: &[u32], vals: &[f32], nb: u32)
 }
 
 /// Launches `gather_u32_kernel` to pack `nb` indexed cells from `src` (`n_cells`) into `out`.
-pub fn launch_gather_u32(
-    client: &Client,
-    n_cells: usize,
-    src: &Handle,
-    cells: &Handle,
-    out: &Handle,
-    nb: u32,
-) {
+pub fn launch_gather_u32(client: &Client, n_cells: usize, src: &Handle, cells: &Handle, out: &Handle, nb: u32) {
     if n_cells == 0 || nb == 0 {
         return;
     }
@@ -3088,14 +2870,7 @@ pub fn launch_gather_u32(
 }
 
 /// Launches `gather_f32_kernel` to pack `nb` indexed cells from `src` (`n_cells`) into `out`.
-pub fn launch_gather_f32(
-    client: &Client,
-    n_cells: usize,
-    src: &Handle,
-    cells: &Handle,
-    out: &Handle,
-    nb: u32,
-) {
+pub fn launch_gather_f32(client: &Client, n_cells: usize, src: &Handle, cells: &Handle, out: &Handle, nb: u32) {
     if n_cells == 0 || nb == 0 {
         return;
     }
@@ -3116,14 +2891,7 @@ pub fn launch_gather_f32(
 
 /// Launches `gather_u_vec3_kernel` to pack `nb` SoA velocities from `u` (`3 * n_cells`) into
 /// AoS `[ux, uy, uz]` (`3 * nb` floats).
-pub fn launch_gather_u_vec3(
-    client: &Client,
-    n_cells: usize,
-    u: &Handle,
-    cells: &Handle,
-    out: &Handle,
-    nb: u32,
-) {
+pub fn launch_gather_u_vec3(client: &Client, n_cells: usize, u: &Handle, cells: &Handle, out: &Handle, nb: u32) {
     if n_cells == 0 || nb == 0 {
         return;
     }
@@ -3144,14 +2912,7 @@ pub fn launch_gather_u_vec3(
 }
 
 /// Launches `scatter_u32_kernel` to write `nb` distinct indexed cells from `vals` into `dst`.
-pub fn launch_scatter_u32(
-    client: &Client,
-    n_cells: usize,
-    dst: &Handle,
-    cells: &Handle,
-    vals: &Handle,
-    nb: u32,
-) {
+pub fn launch_scatter_u32(client: &Client, n_cells: usize, dst: &Handle, cells: &Handle, vals: &Handle, nb: u32) {
     if n_cells == 0 || nb == 0 {
         return;
     }
@@ -3171,14 +2932,7 @@ pub fn launch_scatter_u32(
 }
 
 /// Launches `scatter_f32_kernel` to write `nb` distinct indexed cells from `vals` into `dst`.
-pub fn launch_scatter_f32(
-    client: &Client,
-    n_cells: usize,
-    dst: &Handle,
-    cells: &Handle,
-    vals: &Handle,
-    nb: u32,
-) {
+pub fn launch_scatter_f32(client: &Client, n_cells: usize, dst: &Handle, cells: &Handle, vals: &Handle, nb: u32) {
     if n_cells == 0 || nb == 0 {
         return;
     }
@@ -3203,23 +2957,13 @@ const HEAT_SUM_MAX_GROUPS: u32 = 256;
 /// Returns the number of workgroups (and output `f32` partials) used by [`enqueue_thermal_heat_sum`].
 #[inline]
 pub fn thermal_heat_sum_groups(n_cells: usize) -> u32 {
-    if n_cells == 0 {
-        0
-    } else {
-        (n_cells as u32)
-            .div_ceil(HEAT_SUM_WORKGROUP)
-            .clamp(1, HEAT_SUM_MAX_GROUPS)
-    }
+    if n_cells == 0 { 0 } else { (n_cells as u32).div_ceil(HEAT_SUM_WORKGROUP).clamp(1, HEAT_SUM_MAX_GROUPS) }
 }
 
 /// GPU workgroup reduction of `HEAT = sum(T - 1.0)` over all non-`CELL_SOLID`, non-`CELL_EQUIL`
 /// cells, writing 1 `f32` partial per workgroup into `out_partials`.
 #[cube(launch_unchecked)]
-pub fn thermal_heat_sum_kernel(
-    flags: &[u32],
-    temp: &[f32],
-    out_partials: &mut [f32],
-) {
+pub fn thermal_heat_sum_kernel(flags: &[u32], temp: &[f32], out_partials: &mut [f32]) {
     let n_cells = flags.len();
     let total_threads = CUBE_COUNT * (comptime!(HEAT_SUM_WORKGROUP as usize));
     let mut sum = 0.0_f32;
@@ -3305,8 +3049,7 @@ pub fn slice_box_filter_kernel(
     sc_ns: u32,
     sc_nt: u32,
 ) {
-    let o_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(OUTPUT_FILTER_WORKGROUP)
-        + UNIT_POS;
+    let o_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(OUTPUT_FILTER_WORKGROUP) + UNIT_POS;
     let np_u32 = w * h;
     if o_u32 >= np_u32 {
         terminate!();
@@ -3479,11 +3222,7 @@ pub fn slice_box_filter_kernel(
             out[(6usize + ny_spec) * np + o] = 0.0_f32;
         }
     }
-    out[5usize * np + o] = if nc > 0u32 {
-        (ns as f32) / (nc as f32)
-    } else {
-        0.0_f32
-    };
+    out[5usize * np + o] = if nc > 0u32 { (ns as f32) / (nc as f32) } else { 0.0_f32 };
 }
 
 /// GPU 3D `VOLUME` box-filter kernel matching `build_volume_payload_ext` plane order:
@@ -3510,8 +3249,7 @@ pub fn volume_box_filter_kernel(
     sc_ns: u32,
     sc_nt: u32,
 ) {
-    let o_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(OUTPUT_FILTER_WORKGROUP)
-        + UNIT_POS;
+    let o_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(OUTPUT_FILTER_WORKGROUP) + UNIT_POS;
     let np_u32 = w * h * d;
     if o_u32 >= np_u32 {
         terminate!();
@@ -3664,11 +3402,7 @@ pub fn volume_box_filter_kernel(
             out[(6usize + ny_spec) * np + o] = 0.0_f32;
         }
     }
-    out[5usize * np + o] = if nc > 0u32 {
-        (ns as f32) / (nc as f32)
-    } else {
-        0.0_f32
-    };
+    out[5usize * np + o] = if nc > 0u32 { (ns as f32) / (nc as f32) } else { 0.0_f32 };
 }
 
 #[inline]
@@ -3676,14 +3410,10 @@ fn linear_grid_dispatch_128(n_elems: u32) -> (CubeCount, CubeDim) {
     let groups = n_elems.div_ceil(OUTPUT_FILTER_WORKGROUP).max(1);
     let gx = groups.min(65535);
     let gy = groups.div_ceil(gx);
-    (
-        CubeCount::Static(gx, gy, 1),
-        CubeDim::new_1d(OUTPUT_FILTER_WORKGROUP),
-    )
+    (CubeCount::Static(gx, gy, 1), CubeDim::new_1d(OUTPUT_FILTER_WORKGROUP))
 }
 
 /// Launches `slice_box_filter_kernel` into `out` (`(6 + ny_spec + has_phi) * w * h` floats).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_slice_box_filter(
     client: &Client,
     nx: u32,
@@ -3721,11 +3451,7 @@ pub fn launch_slice_box_filter(
     let t_h = t_buf.unwrap_or(rho);
     let sc_h = sc_buf.unwrap_or(rho);
     let phi_h = phi_buf.unwrap_or(rho);
-    let sc_len = if sc_buf.is_some() {
-        ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells
-    } else {
-        n_cells
-    };
+    let sc_len = if sc_buf.is_some() { ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells } else { n_cells };
     let (cube_count, cube_dim) = linear_grid_dispatch_128(np as u32);
     unsafe {
         slice_box_filter_kernel::launch_unchecked(
@@ -3756,7 +3482,6 @@ pub fn launch_slice_box_filter(
 }
 
 /// Launches `volume_box_filter_kernel` into `out` (`(6 + ny_spec + has_phi) * w * h * d` floats).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_volume_box_filter(
     client: &Client,
     nx: u32,
@@ -3788,11 +3513,7 @@ pub fn launch_volume_box_filter(
     let t_h = t_buf.unwrap_or(rho);
     let sc_h = sc_buf.unwrap_or(rho);
     let phi_h = phi_buf.unwrap_or(rho);
-    let sc_len = if sc_buf.is_some() {
-        ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells
-    } else {
-        n_cells
-    };
+    let sc_len = if sc_buf.is_some() { ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells } else { n_cells };
     let (cube_count, cube_dim) = linear_grid_dispatch_128(np as u32);
     unsafe {
         volume_box_filter_kernel::launch_unchecked(
@@ -3829,12 +3550,7 @@ fn decode_fi_host(fi_bytes: &[u8], idx: usize, fp16s: bool) -> f64 {
         decode_fp16s(f16::from_bits(bits)) as f64
     } else {
         let off = 4 * idx;
-        f32::from_le_bytes([
-            fi_bytes[off],
-            fi_bytes[off + 1],
-            fi_bytes[off + 2],
-            fi_bytes[off + 3],
-        ]) as f64
+        f32::from_le_bytes([fi_bytes[off], fi_bytes[off + 1], fi_bytes[off + 2], fi_bytes[off + 3]]) as f64
     }
 }
 
@@ -3951,9 +3667,7 @@ pub fn host_compute_pool_budget(
         }
     }
 
-    [
-        fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz,
-    ]
+    [fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]
 }
 
 #[cfg(test)]
@@ -4089,11 +3803,7 @@ mod tests {
         let umag = f64::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
         let upar = u[0] * f_hat[0] + u[1] * f_hat[1] + u[2] * f_hat[2];
         for k in 0..3 {
-            let expected_f = f0[k]
-                + f_fan[k]
-                - c1 * u[k]
-                - c2 * umag * u[k]
-                - kf * upar * f64::abs(upar) * f_hat[k];
+            let expected_f = f0[k] + f_fan[k] - c1 * u[k] - c2 * umag * u[k] - kf * upar * f64::abs(upar) * f_hat[k];
             let guo_u = (j_star[k] + 0.5 * expected_f) / rho;
             assert!(f64::abs(u[k] - guo_u) < 1e-10, "axis {k}: {} vs {guo_u}", u[k]);
             assert!(f64::abs(f_tot[k] - expected_f) < 1e-9);
@@ -4111,11 +3821,7 @@ mod tests {
 
         // 3D exact Sherman–Morrison verification
         let (u3, f3) = solve_mhd_guo_host(rho, j_star, f0, b, sigma_mhd, e, false);
-        let uxb = [
-            u3[1] * b[2] - u3[2] * b[1],
-            u3[2] * b[0] - u3[0] * b[2],
-            u3[0] * b[1] - u3[1] * b[0],
-        ];
+        let uxb = [u3[1] * b[2] - u3[2] * b[1], u3[2] * b[0] - u3[0] * b[2], u3[0] * b[1] - u3[1] * b[0]];
         let epu = [e[0] + uxb[0], e[1] + uxb[1], e[2] + uxb[2]];
         let lorentz = [
             sigma_mhd * (epu[1] * b[2] - epu[2] * b[1]),
@@ -4130,15 +3836,20 @@ mod tests {
         }
 
         // 2D projected Sherman–Morrison verification (u_z = 0, F_z = 0)
-        let (u2, f2) = solve_mhd_guo_host(rho, [j_star[0], j_star[1], 0.0], [f0[0], f0[1], 0.0], b, sigma_mhd, [0.0, 0.0, e[2]], true);
+        let (u2, f2) = solve_mhd_guo_host(
+            rho,
+            [j_star[0], j_star[1], 0.0],
+            [f0[0], f0[1], 0.0],
+            b,
+            sigma_mhd,
+            [0.0, 0.0, e[2]],
+            true,
+        );
         assert_eq!(u2[2], 0.0);
         assert_eq!(f2[2], 0.0);
         let uxb2 = [u2[1] * b[2], -u2[0] * b[2], u2[0] * b[1] - u2[1] * b[0]];
         let epu2 = [uxb2[0], uxb2[1], e[2] + uxb2[2]];
-        let lorentz2 = [
-            sigma_mhd * (epu2[1] * b[2] - epu2[2] * b[1]),
-            sigma_mhd * (epu2[2] * b[0] - epu2[0] * b[2]),
-        ];
+        let lorentz2 = [sigma_mhd * (epu2[1] * b[2] - epu2[2] * b[1]), sigma_mhd * (epu2[2] * b[0] - epu2[0] * b[2])];
         for k in 0..2 {
             let expected_f = f0[k] + lorentz2[k];
             let guo_u = (j_star[k] + 0.5 * expected_f) / rho;
@@ -4161,11 +3872,7 @@ mod tests {
 
         let (u, f_tot) = solve_porous_mhd_guo_host(rho, j_star, f0, c1, c2, f_fan, b, sigma_mhd, e, false);
         let umag = f64::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-        let uxb = [
-            u[1] * b[2] - u[2] * b[1],
-            u[2] * b[0] - u[0] * b[2],
-            u[0] * b[1] - u[1] * b[0],
-        ];
+        let uxb = [u[1] * b[2] - u[2] * b[1], u[2] * b[0] - u[0] * b[2], u[0] * b[1] - u[1] * b[0]];
         let epu = [e[0] + uxb[0], e[1] + uxb[1], e[2] + uxb[2]];
         let lorentz = [
             sigma_mhd * (epu[1] * b[2] - epu[2] * b[1]),
@@ -4186,15 +3893,7 @@ mod tests {
         assert_eq!(decode_temp_minmax_bits(0, 0), None);
 
         // Signed finite temperatures across negative, zero (-0/+0), and positive ranges
-        let flags = [
-            CELL_SOLID,
-            CELL_FLUID,
-            CELL_MOVING,
-            CELL_EQUIL,
-            CELL_FLUID,
-            CELL_FLUID,
-            CELL_SOLID,
-        ];
+        let flags = [CELL_SOLID, CELL_FLUID, CELL_MOVING, CELL_EQUIL, CELL_FLUID, CELL_FLUID, CELL_SOLID];
         let temps = [-999.0_f32, -2.5, -0.0, 0.0, 1.0, 4.25, 999.0];
         let mut min_inv = 0u32;
         let mut max_k = 0u32;
@@ -4214,21 +3913,14 @@ mod tests {
         let (mi_ninf, mk_ninf) = encode_temp_minmax_keys(f32::NEG_INFINITY);
         let (mi_pinf, mk_pinf) = encode_temp_minmax_keys(f32::INFINITY);
         let (mi_1, mk_1) = encode_temp_minmax_keys(1.0);
-        let (tmin_inf, tmax_inf) = decode_temp_minmax_bits(
-            mi_ninf.max(mi_1).max(mi_pinf),
-            mk_ninf.max(mk_1).max(mk_pinf),
-        )
-        .unwrap();
+        let (tmin_inf, tmax_inf) =
+            decode_temp_minmax_bits(mi_ninf.max(mi_1).max(mi_pinf), mk_ninf.max(mk_1).max(mk_pinf)).unwrap();
         assert_eq!(tmin_inf, f64::NEG_INFINITY);
         assert_eq!(tmax_inf, f64::INFINITY);
 
         // Any NaN outranks finite values and infinities
         let (mi_nan, mk_nan) = encode_temp_minmax_keys(f32::NAN);
-        let (tmin_nan, tmax_nan) = decode_temp_minmax_bits(
-            mi_ninf.max(mi_nan),
-            mk_pinf.max(mk_nan),
-        )
-        .unwrap();
+        let (tmin_nan, tmax_nan) = decode_temp_minmax_bits(mi_ninf.max(mi_nan), mk_pinf.max(mk_nan)).unwrap();
         assert!(tmin_nan.is_nan() && tmax_nan.is_nan());
     }
 

@@ -59,9 +59,18 @@ impl Cam {
         let x = dot(d, self.r);
         let y = dot(d, self.u);
         if self.ortho {
-            Some((Pos2::new((self.c.x as f64 + x * self.ortho_scale) as f32, (self.c.y as f64 - y * self.ortho_scale) as f32), z))
+            Some((
+                Pos2::new(
+                    (self.c.x as f64 + x * self.ortho_scale) as f32,
+                    (self.c.y as f64 - y * self.ortho_scale) as f32,
+                ),
+                z,
+            ))
         } else {
-            Some((Pos2::new((self.c.x as f64 + x / z * self.focal) as f32, (self.c.y as f64 - y / z * self.focal) as f32), z))
+            Some((
+                Pos2::new((self.c.x as f64 + x / z * self.focal) as f32, (self.c.y as f64 - y / z * self.focal) as f32),
+                z,
+            ))
         }
     }
     /// depth along the view axis
@@ -270,7 +279,13 @@ fn par_collect<T: Sync, U: Send>(items: &[T], grain: usize, f: impl Fn(&T, &mut 
 }
 
 fn push_tri(out: &mut Vec<Tri>, p: [(Pos2, f64); 3], colors: [Color32; 3], comp: u32, blend: bool) {
-    out.push(Tri { p: p.map(|x| x.0), d: p.map(|x| x.1 as f32), colors, comp, blend: blend && colors.iter().any(|c| c.a() < 255) });
+    out.push(Tri {
+        p: p.map(|x| x.0),
+        d: p.map(|x| x.1 as f32),
+        colors,
+        comp,
+        blend: blend && colors.iter().any(|c| c.a() < 255),
+    });
 }
 
 fn project_tri(cam: &Cam, light: [f64; 3], t: &WorldTri, out: &mut Vec<Tri>) {
@@ -338,7 +353,10 @@ fn project_sphere(cam: &Cam, s: &WorldSphere, out: &mut Vec<Sphere>) {
         return;
     }
     let ((x0, x1), (y0, y1)) = if cam.ortho {
-        (((c[0] - radius) * cam.ortho_scale, (c[0] + radius) * cam.ortho_scale), ((c[1] - radius) * cam.ortho_scale, (c[1] + radius) * cam.ortho_scale))
+        (
+            ((c[0] - radius) * cam.ortho_scale, (c[0] + radius) * cam.ortho_scale),
+            ((c[1] - radius) * cam.ortho_scale, (c[1] + radius) * cam.ortho_scale),
+        )
     } else {
         // exact extent of the projected sphere along one screen axis (tangent planes)
         let den = c[2] * c[2] - radius * radius;
@@ -348,11 +366,15 @@ fn project_sphere(cam: &Cam, s: &WorldSphere, out: &mut Vec<Sphere>) {
         };
         (extent(c[0]), extent(c[1]))
     };
-    let bounds = Rect::from_min_max(Pos2::new(cam.c.x + x0 as f32, cam.c.y - y1 as f32), Pos2::new(cam.c.x + x1 as f32, cam.c.y - y0 as f32));
+    let bounds = Rect::from_min_max(
+        Pos2::new(cam.c.x + x0 as f32, cam.c.y - y1 as f32),
+        Pos2::new(cam.c.x + x1 as f32, cam.c.y - y0 as f32),
+    );
     if !bounds.intersects(cam.view) {
         return;
     }
-    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| to_cam(omp_core::assemble::qrot(q, e)).map(|v| v as f32));
+    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        .map(|e| to_cam(omp_core::assemble::qrot(q, e)).map(|v| v as f32));
     let colors = s.colors.map(|k| [k.r() as f32, k.g() as f32, k.b() as f32]);
     out.push(Sphere { c: c.map(|v| v as f32), r: radius as f32, bounds, axes, colors, comp: s.comp });
 }
@@ -381,5 +403,13 @@ fn project_seg(cam: &Cam, s: &WorldSeg, out: &mut Vec<Seg>) {
     } else {
         rgba[3]
     };
-    out.push(Seg { a: pa.0, b: pb.0, za: pa.1 as f32, zb: pb.1 as f32, r: half, rgba: [rgba[0], rgba[1], rgba[2], alpha], id });
+    out.push(Seg {
+        a: pa.0,
+        b: pb.0,
+        za: pa.1 as f32,
+        zb: pb.1 as f32,
+        r: half,
+        rgba: [rgba[0], rgba[1], rgba[2], alpha],
+        id,
+    });
 }

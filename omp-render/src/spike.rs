@@ -192,7 +192,16 @@ fn average_to_vertices(nv: usize, tris: &[[u32; 3]], tri_elem: &[u32], per_elem:
 }
 
 impl SpikeScene {
-    fn add_part(&mut self, name: &str, kind: &'static str, pos: Vec<[f32; 3]>, nrm: Vec<[f32; 3]>, tris: &[[u32; 3]], color: [u8; 3], scalar: Option<Vec<f32>>) {
+    fn add_part(
+        &mut self,
+        name: &str,
+        kind: &'static str,
+        pos: Vec<[f32; 3]>,
+        nrm: Vec<[f32; 3]>,
+        tris: &[[u32; 3]],
+        color: [u8; 3],
+        scalar: Option<Vec<f32>>,
+    ) {
         if pos.is_empty() || tris.is_empty() {
             return;
         }
@@ -242,7 +251,8 @@ impl SpikeScene {
                         && let Some(mp) = snap.mp.get(m)
                         && !mp.is_empty()
                     {
-                        let v = (0..nv).map(|l| mp.get(nodes[l].max(0) as usize).map(|p| p[3]).unwrap_or(0.0)).collect();
+                        let v =
+                            (0..nv).map(|l| mp.get(nodes[l].max(0) as usize).map(|p| p[3]).unwrap_or(0.0)).collect();
                         field = Some(("temperature [K]", v));
                     } else if let Some(ei) = *efield
                         && let Some(ef) = snap.efield.get(ei)
@@ -250,7 +260,8 @@ impl SpikeScene {
                     {
                         field = Some(("electric field |E| [V/m]", average_to_vertices(nv, tris, tri_elem, ef)));
                     } else if *scalar && matches!(*src, NodeSrc::Global) && !snap.field.is_empty() {
-                        let v = (0..nv).map(|l| snap.field.get(nodes[l].max(0) as usize).copied().unwrap_or(0.0)).collect();
+                        let v =
+                            (0..nv).map(|l| snap.field.get(nodes[l].max(0) as usize).copied().unwrap_or(0.0)).collect();
                         field = Some((if field_name.is_empty() { "scalar field" } else { field_name }, v));
                     }
                     let pos: Vec<[f32; 3]> = (0..nv).map(|l| fe_node_pos(snap, *src, nodes, l)).collect();
@@ -285,7 +296,8 @@ impl SpikeScene {
                         .pos
                         .iter()
                         .map(|p| {
-                            let r = rotate(q, [p[0] as f64 + offset[0], p[1] as f64 + offset[1], p[2] as f64 + offset[2]]);
+                            let r =
+                                rotate(q, [p[0] as f64 + offset[0], p[1] as f64 + offset[1], p[2] as f64 + offset[2]]);
                             [(pose[0] + r[0]) as f32, (pose[1] + r[1]) as f32, (pose[2] + r[2]) as f32]
                         })
                         .collect();
@@ -340,8 +352,21 @@ impl SpikeScene {
                 let half = (0.5 * size).min(4.0 * rs.radius).max(1e-6) as f32;
                 let (cx, cy) = (rs.center[0] as f32, rs.center[1] as f32);
                 let z = h as f32;
-                let quad = vec![[cx - half, cy - half, z], [cx + half, cy - half, z], [cx + half, cy + half, z], [cx - half, cy + half, z]];
-                s.add_part("floor", "floor", quad, vec![[0.0, 0.0, 1.0]; 4], &[[0, 1, 2], [0, 2, 3]], [150, 150, 150], None);
+                let quad = vec![
+                    [cx - half, cy - half, z],
+                    [cx + half, cy - half, z],
+                    [cx + half, cy + half, z],
+                    [cx - half, cy + half, z],
+                ];
+                s.add_part(
+                    "floor",
+                    "floor",
+                    quad,
+                    vec![[0.0, 0.0, 1.0]; 4],
+                    &[[0, 1, 2], [0, 2, 3]],
+                    [150, 150, 150],
+                    None,
+                );
             }
         }
         s
@@ -363,7 +388,8 @@ impl SpikeScene {
         let mut sca = self.scalar[..nf].to_vec();
         let mut has = self.has_scalar[..nf].to_vec();
         let mut col = self.colors[..nf].to_vec();
-        let (mut tris, floor_tris): (Vec<[u32; 3]>, Vec<[u32; 3]>) = self.triangles.iter().partition(|t| t.iter().all(|&i| (i as usize) < nf));
+        let (mut tris, floor_tris): (Vec<[u32; 3]>, Vec<[u32; 3]>) =
+            self.triangles.iter().partition(|t| t.iter().all(|&i| (i as usize) < nf));
         for _ in 0..levels {
             let mut mid: HashMap<(u32, u32), u32> = HashMap::with_capacity(tris.len() * 2);
             let mut next = Vec::with_capacity(tris.len() * 4);
@@ -396,6 +422,21 @@ impl SpikeScene {
         has.extend_from_slice(&self.has_scalar[nf..]);
         col.extend_from_slice(&self.colors[nf..]);
         tris.extend(floor_tris.iter().map(|t| t.map(|i| i - nf as u32 + floor_from as u32)));
-        SpikeScene { positions: pos, normals: nrm, scalar: sca, has_scalar: has, colors: col, triangles: tris, floor_from, skipped: self.skipped.iter().cloned().chain([format!("synthetic: {levels} midpoint subdivision level(s)")]).collect(), ..self.clone() }
+        SpikeScene {
+            positions: pos,
+            normals: nrm,
+            scalar: sca,
+            has_scalar: has,
+            colors: col,
+            triangles: tris,
+            floor_from,
+            skipped: self
+                .skipped
+                .iter()
+                .cloned()
+                .chain([format!("synthetic: {levels} midpoint subdivision level(s)")])
+                .collect(),
+            ..self.clone()
+        }
     }
 }

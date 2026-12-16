@@ -6,7 +6,9 @@
 //! [`RenderSpace`]). The conversion keeps the world-space `f64` data of the extraction; only [`PtCpu::build`] turns it into
 //! `f32`.
 
-use super::accel::{BuildQuality, BvhNode, FlatBvh, GpuCapsule, GpuSphere, GpuTriangle, Primitive, RenderSpace, build_flat_bvh, reorder};
+use super::accel::{
+    BuildQuality, BvhNode, FlatBvh, GpuCapsule, GpuSphere, GpuTriangle, Primitive, RenderSpace, build_flat_bvh, reorder,
+};
 use super::project::{Cam, NEAR};
 use super::scene::{RenderScene, apply_cmap};
 use super::volume::{PtVolume, WATER_ABSORPTION, WATER_IOR};
@@ -99,10 +101,29 @@ pub struct PtMaterial {
 pub const SMOOTH_ALPHA: f64 = 2.5e-3;
 
 impl PtMaterial {
-    pub const LAMBERT: PtMaterial = PtMaterial { kind: MaterialKind::Standard, metallic: 0.0, roughness: 1.0, specular: false, ior: 1.5, emission: [0.0; 3], absorption: [0.0; 3], transmission: 0.0, tex: [NONE; 4], uv_mode: 0, uv_scale: 0.0, diffuse_roughness: 0.0, edge_tint: [1.0; 3] };
+    pub const LAMBERT: PtMaterial = PtMaterial {
+        kind: MaterialKind::Standard,
+        metallic: 0.0,
+        roughness: 1.0,
+        specular: false,
+        ior: 1.5,
+        emission: [0.0; 3],
+        absorption: [0.0; 3],
+        transmission: 0.0,
+        tex: [NONE; 4],
+        uv_mode: 0,
+        uv_scale: 0.0,
+        diffuse_roughness: 0.0,
+        edge_tint: [1.0; 3],
+    };
     /// Metallic-roughness material with the GGX lobe.
     pub fn pbr(metallic: f32, roughness: f32) -> Self {
-        PtMaterial { metallic: metallic.clamp(0.0, 1.0), roughness: roughness.clamp(0.0, 1.0), specular: true, ..Self::LAMBERT }
+        PtMaterial {
+            metallic: metallic.clamp(0.0, 1.0),
+            roughness: roughness.clamp(0.0, 1.0),
+            specular: true,
+            ..Self::LAMBERT
+        }
     }
     /// Sets EON diffuse roughness in `[0, 1]`.
     pub fn with_diffuse_roughness(mut self, r: f32) -> Self {
@@ -146,7 +167,11 @@ impl PtMaterial {
     /// A metallic-roughness material with transmission `t` (0..1) through a dielectric of index `ior` (a rough dielectric
     /// interface for `roughness > 0.05`, else smooth).
     pub fn transmissive(metallic: f32, roughness: f32, t: f32, ior: f32) -> Self {
-        PtMaterial { transmission: t.clamp(0.0, 1.0), ior: if ior.is_finite() && ior > 0.0 { ior } else { 1.5 }, ..Self::pbr(metallic, roughness) }
+        PtMaterial {
+            transmission: t.clamp(0.0, 1.0),
+            ior: if ior.is_finite() && ior > 0.0 { ior } else { 1.5 },
+            ..Self::pbr(metallic, roughness)
+        }
     }
     /// Whether the material reads any texture.
     pub fn textured(&self) -> bool {
@@ -236,7 +261,17 @@ pub struct PtGeometry {
 
 impl Default for PtGeometry {
     fn default() -> Self {
-        PtGeometry { tris: vec![], spheres: vec![], capsules: vec![], materials: vec![PtMaterial::LAMBERT], cmap: None, volume: None, textures: vec![], tri_tex: vec![], warnings: vec![] }
+        PtGeometry {
+            tris: vec![],
+            spheres: vec![],
+            capsules: vec![],
+            materials: vec![PtMaterial::LAMBERT],
+            cmap: None,
+            volume: None,
+            textures: vec![],
+            tri_tex: vec![],
+            warnings: vec![],
+        }
     }
 }
 
@@ -256,7 +291,10 @@ pub const IMAGE_MAX_PIXELS: u64 = 64 << 20;
 /// Err (with `what` and the limits) when an image of `w` x `h` pixels is larger than [`IMAGE_MAX_EDGE`] or [`IMAGE_MAX_PIXELS`].
 pub fn check_image_size(w: u64, h: u64, what: &str) -> Result<(), String> {
     if w > IMAGE_MAX_EDGE || h > IMAGE_MAX_EDGE || w.saturating_mul(h) > IMAGE_MAX_PIXELS {
-        return Err(format!("{what}: {w} x {h} pixels is larger than this renderer reads ({IMAGE_MAX_EDGE} per side, {} Mpx); scale it down", IMAGE_MAX_PIXELS >> 20));
+        return Err(format!(
+            "{what}: {w} x {h} pixels is larger than this renderer reads ({IMAGE_MAX_EDGE} per side, {} Mpx); scale it down",
+            IMAGE_MAX_PIXELS >> 20
+        ));
     }
     Ok(())
 }
@@ -275,7 +313,9 @@ impl TexImage {
     /// A texture from RGBA8 pixels of `size` x `size` (a power of two, at most [`TEX_MAX`]).
     pub fn from_rgba(key: &str, size: u32, rgba: Vec<u8>) -> Result<Self, String> {
         if !size.is_power_of_two() || size > TEX_MAX || rgba.len() != (size * size * 4) as usize {
-            return Err(format!("texture {key}: {size} x {size} is not a power of two up to {TEX_MAX}, or the pixels do not match"));
+            return Err(format!(
+                "texture {key}: {size} x {size} is not a power of two up to {TEX_MAX}, or the pixels do not match"
+            ));
         }
         Ok(TexImage { key: key.to_string(), size, rgba })
     }
@@ -284,7 +324,11 @@ impl TexImage {
     /// of two (the next one above its larger edge, at most [`TEX_MAX`]). Cached by path and modification time.
     pub fn load(path: &std::path::Path) -> Result<Arc<TexImage>, String> {
         static CACHE: Mutex<Vec<(String, Arc<TexImage>)>> = Mutex::new(Vec::new());
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let mtime = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
         let key = format!("{}|{mtime}", path.display());
         if let Ok(c) = CACHE.lock()
             && let Some((_, t)) = c.iter().find(|(k, _)| *k == key)
@@ -293,12 +337,20 @@ impl TexImage {
         }
         // the size from the header first: a huge image is refused before it is decoded
         let what = format!("texture {}", path.display());
-        let (w, h) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| format!("{what}: {e}"))?.into_dimensions().map_err(|e| format!("{what}: {e}"))?;
+        let (w, h) = image::ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|e| format!("{what}: {e}"))?
+            .into_dimensions()
+            .map_err(|e| format!("{what}: {e}"))?;
         check_image_size(w as u64, h as u64, &what)?;
         let img = image::open(path).map_err(|e| format!("{what}: {e}"))?.to_rgba8();
         let edge = img.width().max(img.height()).max(1);
         let size = edge.next_power_of_two().min(TEX_MAX);
-        let img = if img.width() == size && img.height() == size { img } else { image::imageops::resize(&img, size, size, image::imageops::FilterType::Triangle) };
+        let img = if img.width() == size && img.height() == size {
+            img
+        } else {
+            image::imageops::resize(&img, size, size, image::imageops::FilterType::Triangle)
+        };
         let t = Arc::new(TexImage { key: path.display().to_string(), size, rgba: img.into_raw() });
         if let Ok(mut c) = CACHE.lock() {
             if c.len() >= 64 {
@@ -359,7 +411,10 @@ impl PtGeometry {
     /// warning) when it cannot be read or the scene has [`TEX_MAX_LAYERS`] already.
     pub fn texture_layer(&mut self, path: &str, base_dir: Option<&std::path::Path>) -> Option<u32> {
         let Some(resolved) = omp_core::materials::resolve_texture(path, base_dir) else {
-            let w = format!("texture '{path}' not found{}", base_dir.map_or(String::new(), |d| format!(" (relative paths are read from {})", d.display())));
+            let w = format!(
+                "texture '{path}' not found{}",
+                base_dir.map_or(String::new(), |d| format!(" (relative paths are read from {})", d.display()))
+            );
             if !self.warnings.contains(&w) {
                 self.warnings.push(w);
             }
@@ -391,10 +446,15 @@ impl PtGeometry {
     }
 
     /// The material of an appearance (textures loaded into this geometry).
-    pub fn appearance_material(&mut self, a: &omp_core::materials::MaterialAppearance, base_dir: Option<&std::path::Path>) -> PtMaterial {
+    pub fn appearance_material(
+        &mut self,
+        a: &omp_core::materials::MaterialAppearance,
+        base_dir: Option<&std::path::Path>,
+    ) -> PtMaterial {
         let maps = &a.maps;
         let mut tex = [NONE; 4];
-        for (k, p) in [&maps.base_color, &maps.normal, &maps.roughness_metallic, &maps.opacity].into_iter().enumerate() {
+        for (k, p) in [&maps.base_color, &maps.normal, &maps.roughness_metallic, &maps.opacity].into_iter().enumerate()
+        {
             if let Some(p) = p.as_deref().filter(|p| !p.trim().is_empty()) {
                 tex[k] = self.texture_layer(p, base_dir).unwrap_or(NONE);
             }
@@ -440,7 +500,9 @@ impl PtGeometry {
                     m
                 }
                 (None, None) => 0,
-                (None, Some((m, r))) => *ids.entry((m.to_bits(), r.to_bits())).or_insert_with(|| g.add_material(PtMaterial::pbr(m, r))),
+                (None, Some((m, r))) => {
+                    *ids.entry((m.to_bits(), r.to_bits())).or_insert_with(|| g.add_material(PtMaterial::pbr(m, r)))
+                }
             };
             let fnorm = cross3(sub3(t.v[1], t.v[0]), sub3(t.v[2], t.v[0]));
             let fl = len3(fnorm);
@@ -461,18 +523,36 @@ impl PtGeometry {
             }
             if textured {
                 // corners in the object frame (the world corners when the scene gave none: a projection fixed in space)
-                let tc = sc.tex_corners.get(t.tex as usize).copied().unwrap_or_else(|| TexCorners { obj: t.v.map(|p| p.map(|x| x as f32)), uv: None });
+                let tc = sc
+                    .tex_corners
+                    .get(t.tex as usize)
+                    .copied()
+                    .unwrap_or_else(|| TexCorners { obj: t.v.map(|p| p.map(|x| x as f32)), uv: None });
                 g.tri_tex.resize(g.tris.len(), None);
                 g.tri_tex.push(Some(tc));
             }
-            g.tris.push(PtTri { v: t.v, n, rgba, val: if mapped { t.val } else { [f32::NAN; 3] }, mat, unlit: !t.shade, no_shadow: t.no_shadow });
+            g.tris.push(PtTri {
+                v: t.v,
+                n,
+                rgba,
+                val: if mapped { t.val } else { [f32::NAN; 3] },
+                mat,
+                unlit: !t.shade,
+                no_shadow: t.no_shadow,
+            });
         }
         for s in &sc.spheres {
             if !(s.radius > 0.0) || !s.center.iter().all(|x| x.is_finite()) {
                 continue;
             }
             let mat = if s.look == u32::MAX { 0 } else { look(&mut g, s.look).map_or(0, |v| v.0) };
-            g.spheres.push(PtSphere { c: s.center, r: s.radius, q: s.q, rgba: s.colors.map(|c| c.to_srgba_unmultiplied()), mat });
+            g.spheres.push(PtSphere {
+                c: s.center,
+                r: s.radius,
+                q: s.q,
+                rgba: s.colors.map(|c| c.to_srgba_unmultiplied()),
+                mat,
+            });
         }
         const AXES: [[u8; 4]; 3] = [[220, 70, 70, 255], [70, 190, 70, 255], [80, 120, 230, 255]];
         for s in &sc.segs {
@@ -480,7 +560,11 @@ impl PtGeometry {
                 continue;
             }
             let mid = [(s.a[0] + s.b[0]) * 0.5, (s.a[1] + s.b[1]) * 0.5, (s.a[2] + s.b[2]) * 0.5];
-            let r = if cam.ortho { s.half as f64 / cam.ortho_scale } else { s.half as f64 * cam.depth(mid).max(NEAR) / cam.focal };
+            let r = if cam.ortho {
+                s.half as f64 / cam.ortho_scale
+            } else {
+                s.half as f64 * cam.depth(mid).max(NEAR) / cam.focal
+            };
             if !(r > 0.0) || !r.is_finite() || !s.a.iter().chain(&s.b).all(|x| x.is_finite()) {
                 continue;
             }
@@ -499,7 +583,8 @@ impl PtGeometry {
         let mut rec: Vec<f32> = vec![];
         for (i, t) in self.tris.iter().enumerate() {
             let Some(Some(tc)) = self.tri_tex.get(i) else { continue };
-            if !self.materials.get(t.mat as usize).is_some_and(|m| m.textured()) || t.val.iter().all(|v| v.is_finite()) {
+            if !self.materials.get(t.mat as usize).is_some_and(|m| m.textured()) || t.val.iter().all(|v| v.is_finite())
+            {
                 continue;
             }
             idx[i] = (rec.len() / TEX_REC) as u32;
@@ -565,7 +650,11 @@ impl PtGeometry {
                 let is_metal = l.style == LiquidAppearance::LiquidMetal;
                 let (mat_def, base_rgba, liq_ior) = if is_metal {
                     let c = l.style.shallow_rgb().map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    (PtMaterial::pbr(l.style.metallic(), l.style.roughness()), [[c[0], c[1], c[2], 255]; 3], l.style.ior())
+                    (
+                        PtMaterial::pbr(l.style.metallic(), l.style.roughness()),
+                        [[c[0], c[1], c[2], 255]; 3],
+                        l.style.ior(),
+                    )
                 } else if l.style == LiquidAppearance::Water && all_water {
                     let ior = if m.liquid_ior > 1.0 { m.liquid_ior } else { WATER_IOR };
                     let absorption = if m.liquid_ior <= 1.0 && m.liquid_absorption == [0.0; 3] {
@@ -606,7 +695,13 @@ impl PtGeometry {
                         });
                         let f_avg = (f[0] + f[1] + f[2]) * (1.0 / 3.0);
                         if f_avg >= 0.22 {
-                            let tier = if f_avg >= 0.72 { 2 } else if f_avg >= 0.45 { 1 } else { 0 };
+                            let tier = if f_avg >= 0.72 {
+                                2
+                            } else if f_avg >= 0.45 {
+                                1
+                            } else {
+                                0
+                            };
                             let fmat = *foam_mats[tier].get_or_insert_with(|| {
                                 let fm = if is_metal {
                                     match tier {
@@ -616,8 +711,10 @@ impl PtGeometry {
                                     }
                                 } else {
                                     match tier {
-                                        0 => PtMaterial::transmissive(0.0, 0.05, 0.65, liq_ior).with_diffuse_roughness(0.55),
-                                        1 => PtMaterial::transmissive(0.0, 0.05, 0.30, liq_ior).with_diffuse_roughness(0.65),
+                                        0 => PtMaterial::transmissive(0.0, 0.05, 0.65, liq_ior)
+                                            .with_diffuse_roughness(0.55),
+                                        1 => PtMaterial::transmissive(0.0, 0.05, 0.30, liq_ior)
+                                            .with_diffuse_roughness(0.65),
                                         _ => PtMaterial::pbr(0.0, 0.75).with_diffuse_roughness(0.70),
                                     }
                                 };
@@ -630,7 +727,15 @@ impl PtGeometry {
                     } else {
                         (mat_liquid, base_rgba)
                     };
-                    self.tris.push(PtTri { v: idx.map(|i| l.verts[i]), n: idx.map(|i| l.normals[i]), rgba, val: [f32::NAN; 3], mat, unlit: false, no_shadow: false });
+                    self.tris.push(PtTri {
+                        v: idx.map(|i| l.verts[i]),
+                        n: idx.map(|i| l.normals[i]),
+                        rgba,
+                        val: [f32::NAN; 3],
+                        mat,
+                        unlit: false,
+                        no_shadow: false,
+                    });
                 }
             }
         }
@@ -829,7 +934,9 @@ impl HdriMap {
                 c[0] += 1.0 * spot;
                 c[1] += 0.85 * spot;
                 c[2] += 0.6 * spot;
-                if (200f64.to_radians()..230f64.to_radians()).contains(&phi) && (60f64.to_radians()..80f64.to_radians()).contains(&theta) {
+                if (200f64.to_radians()..230f64.to_radians()).contains(&phi)
+                    && (60f64.to_radians()..80f64.to_radians()).contains(&theta)
+                {
                     c = [5.0, 5.0, 5.5];
                 }
                 let k = 3 * (i * w + j);
@@ -1095,7 +1202,14 @@ pub struct Stage {
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { ground: Default::default(), env_visible: false, e_ref: None, e_ground: None, env_scale: 1.0, env_rot: 0.0 }
+        Stage {
+            ground: Default::default(),
+            env_visible: false,
+            e_ref: None,
+            e_ground: None,
+            env_scale: 1.0,
+            env_rot: 0.0,
+        }
     }
 }
 
@@ -1129,7 +1243,11 @@ impl PtLighting {
     /// The default key light of the viewer for a light direction: a sun of irradiance `0.7 pi` and a uniform white environment
     /// of radiance 0.3 (so that `E_ref = pi` and the exposure is 1).
     pub fn key_light(dir: [f64; 3]) -> Self {
-        PtLighting { sun: Some(SunLight { dir, irradiance: 0.7 * PI, radius: SUN_RADIUS, color: [1.0; 3] }), env: Environment::Uniform([0.3; 3]), stage: Stage::default() }
+        PtLighting {
+            sun: Some(SunLight { dir, irradiance: 0.7 * PI, radius: SUN_RADIUS, color: [1.0; 3] }),
+            env: Environment::Uniform([0.3; 3]),
+            stage: Stage::default(),
+        }
     }
 
     /// A uniform environment only.
@@ -1170,7 +1288,9 @@ impl PtLighting {
         let (env_lum, env_e_max) = match &self.env {
             Environment::Uniform(c) => (lum(*c) as f64, PI * lum(*c) as f64),
             // the exposure reference is given: only whether the map has light matters
-            Environment::Hdri(m) if self.stage.e_ref.is_some() => (if self.stage.env_scale > 0.0 && m.rgb.iter().any(|c| *c > 0.0) { 1.0 } else { 0.0 }, 0.0),
+            Environment::Hdri(m) if self.stage.e_ref.is_some() => {
+                (if self.stage.env_scale > 0.0 && m.rgb.iter().any(|c| *c > 0.0) { 1.0 } else { 0.0 }, 0.0)
+            }
             Environment::Hdri(m) => {
                 let (si, sj) = ((m.h / 32).max(1), (m.w / 64).max(1));
                 // brightest orientation of the environment alone over a Fibonacci set of normals
@@ -1202,7 +1322,15 @@ impl PtLighting {
             super::env::GroundMode::ShadowCatcher => self.stage.e_ground.unwrap_or_else(|| self.ground_irradiance()),
             _ => 0.0,
         };
-        LightDerived { p_sun, p_env, k_exp: if e_ref > 1e-12 { (PI / e_ref) as f32 } else { 1.0 }, e_ref, sun_h, sun_radiance, e_ground }
+        LightDerived {
+            p_sun,
+            p_env,
+            k_exp: if e_ref > 1e-12 { (PI / e_ref) as f32 } else { 1.0 },
+            e_ref,
+            sun_h,
+            sun_radiance,
+            e_ground,
+        }
     }
 }
 
@@ -1260,7 +1388,11 @@ fn pack_rgba(c: [u8; 4]) -> u32 {
 }
 
 fn to_r(space: &RenderSpace, p: [f64; 3]) -> [f32; 3] {
-    [((p[0] - space.center[0]) / space.radius) as f32, ((p[1] - space.center[1]) / space.radius) as f32, ((p[2] - space.center[2]) / space.radius) as f32]
+    [
+        ((p[0] - space.center[0]) / space.radius) as f32,
+        ((p[1] - space.center[1]) / space.radius) as f32,
+        ((p[2] - space.center[2]) / space.radius) as f32,
+    ]
 }
 
 impl PtCpu {
@@ -1271,13 +1403,36 @@ impl PtCpu {
             .tris
             .par_iter()
             .enumerate()
-            .map(|(i, t)| GpuTriangle { v0: to_r(&space, t.v[0]), i0: i as u32, v1: to_r(&space, t.v[1]), i1: 0, v2: to_r(&space, t.v[2]), i2: 0 })
+            .map(|(i, t)| GpuTriangle {
+                v0: to_r(&space, t.v[0]),
+                i0: i as u32,
+                v1: to_r(&space, t.v[1]),
+                i1: 0,
+                v2: to_r(&space, t.v[2]),
+                i2: 0,
+            })
             .collect();
-        let sph: Vec<GpuSphere> = geom.spheres.iter().map(|s| GpuSphere { center: to_r(&space, s.c), radius: (s.r / space.radius) as f32 }).collect();
-        let cap: Vec<GpuCapsule> = geom.capsules.iter().map(|c| GpuCapsule { pa: to_r(&space, c.a), radius: (c.r / space.radius) as f32, pb: to_r(&space, c.b), material: c.mat }).collect();
+        let sph: Vec<GpuSphere> = geom
+            .spheres
+            .iter()
+            .map(|s| GpuSphere { center: to_r(&space, s.c), radius: (s.r / space.radius) as f32 })
+            .collect();
+        let cap: Vec<GpuCapsule> = geom
+            .capsules
+            .iter()
+            .map(|c| GpuCapsule {
+                pa: to_r(&space, c.a),
+                radius: (c.r / space.radius) as f32,
+                pb: to_r(&space, c.b),
+                material: c.mat,
+            })
+            .collect();
 
         let (t_b, s_b, c_b) = {
-            let (a, (b, c)) = rayon::join(|| build_flat_bvh(&recs, quality), || rayon::join(|| build_flat_bvh(&sph, quality), || build_flat_bvh(&cap, quality)));
+            let (a, (b, c)) = rayon::join(
+                || build_flat_bvh(&recs, quality),
+                || rayon::join(|| build_flat_bvh(&sph, quality), || build_flat_bvh(&cap, quality)),
+            );
             (a, b, c)
         };
         let bvh_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1301,7 +1456,11 @@ impl PtCpu {
         let mut has_transparent = false;
         let mut vattr: Vec<[u32; 4]> = vec![[0; 4]; 4 * geom.tris.len()];
         let (rec, _) = geom.tex_records();
-        vattr.par_chunks_mut(4).zip(geom.tris.par_iter()).zip(rec.par_iter()).for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
+        vattr
+            .par_chunks_mut(4)
+            .zip(geom.tris.par_iter())
+            .zip(rec.par_iter())
+            .for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
         has_transparent |= geom.tris.iter().any(|t| t.no_shadow || t.rgba.iter().any(|c| c[3] < 255));
 
         // sphere and capsule records
@@ -1332,7 +1491,10 @@ impl PtCpu {
             vattr.push([pack_rgba(src.rgba), 0, src.mat & 0xffff, 0]);
         }
 
-        let has_transmissive = geom.materials.iter().any(|m| m.kind == MaterialKind::Glass || (m.kind == MaterialKind::Standard && m.transmission > 0.0));
+        let has_transmissive = geom
+            .materials
+            .iter()
+            .any(|m| m.kind == MaterialKind::Glass || (m.kind == MaterialKind::Standard && m.transmission > 0.0));
         let max_depth = t_b.stats.max_depth.max(s_b.stats.max_depth).max(c_b.stats.max_depth);
         let sah = t_b.stats.sah_cost + s_b.stats.sah_cost + c_b.stats.sah_cost;
         let stats = PtBuildStats {
@@ -1373,7 +1535,10 @@ impl PtCpu {
     /// of the build in the same order (an animation frame of the same model); with other counts nothing changes and `None` comes
     /// back. The result tells how much the trees degraded, [`RefitStats::degraded`] asks for a new build.
     pub fn refit(&mut self, geom: &PtGeometry) -> Option<RefitStats> {
-        if geom.tris.len() != self.tris.len() || geom.spheres.len() != self.spheres.len() || geom.capsules.len() != self.capsules.len() {
+        if geom.tris.len() != self.tris.len()
+            || geom.spheres.len() != self.spheres.len()
+            || geom.capsules.len() != self.capsules.len()
+        {
             return None;
         }
         let t0 = Instant::now();
@@ -1383,7 +1548,14 @@ impl PtCpu {
             self.tris.par_iter_mut().enumerate().for_each(|(slot, rec)| {
                 let i = order[slot] as usize;
                 let t = &geom.tris[i];
-                *rec = GpuTriangle { v0: to_r(&space, t.v[0]), i0: i as u32, v1: to_r(&space, t.v[1]), i1: 0, v2: to_r(&space, t.v[2]), i2: 0 };
+                *rec = GpuTriangle {
+                    v0: to_r(&space, t.v[0]),
+                    i0: i as u32,
+                    v1: to_r(&space, t.v[1]),
+                    i1: 0,
+                    v2: to_r(&space, t.v[2]),
+                    i2: 0,
+                };
             });
         }
         for (slot, s) in self.spheres.iter_mut().enumerate() {
@@ -1392,7 +1564,12 @@ impl PtCpu {
         }
         for (slot, c) in self.capsules.iter_mut().enumerate() {
             let src = &geom.capsules[self.capsule_order[slot] as usize];
-            *c = GpuCapsule { pa: to_r(&space, src.a), radius: (src.r / space.radius) as f32, pb: to_r(&space, src.b), material: src.mat };
+            *c = GpuCapsule {
+                pa: to_r(&space, src.a),
+                radius: (src.r / space.radius) as f32,
+                pb: to_r(&space, src.b),
+                material: src.mat,
+            };
         }
         {
             let (tris, spheres, capsules) = (&self.tris, &self.spheres, &self.capsules);
@@ -1419,7 +1596,11 @@ impl PtCpu {
         }
         // attributes of the triangles (original order)
         let (rec, _) = geom.tex_records();
-        self.vattr[..4 * geom.tris.len()].par_chunks_mut(4).zip(geom.tris.par_iter()).zip(rec.par_iter()).for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
+        self.vattr[..4 * geom.tris.len()]
+            .par_chunks_mut(4)
+            .zip(geom.tris.par_iter())
+            .zip(rec.par_iter())
+            .for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
         let mut transparent = geom.tris.iter().any(|t| t.no_shadow || t.rgba.iter().any(|c| c[3] < 255));
         // sphere and capsule records
         let mut at = 0usize;
@@ -1428,7 +1609,8 @@ impl PtCpu {
             self.prims[at..at + 3].copy_from_slice(&sphere_records(s, src));
             at += 3;
             transparent |= src.rgba.iter().any(|c| c[3] < 255);
-            self.vattr[self.prim_words as usize + slot] = [pack_rgba(src.rgba[0]), pack_rgba(src.rgba[1]), src.mat & 0xffff, 0];
+            self.vattr[self.prim_words as usize + slot] =
+                [pack_rgba(src.rgba[0]), pack_rgba(src.rgba[1]), src.mat & 0xffff, 0];
         }
         let n_s = self.spheres.len();
         for (slot, c) in self.capsules.iter().enumerate() {
@@ -1439,7 +1621,10 @@ impl PtCpu {
             self.vattr[self.prim_words as usize + n_s + slot] = [pack_rgba(src.rgba), 0, src.mat & 0xffff, 0];
         }
         self.has_transparent = transparent;
-        self.has_transmissive = geom.materials.iter().any(|m| m.kind == MaterialKind::Glass || (m.kind == MaterialKind::Standard && m.transmission > 0.0));
+        self.has_transmissive = geom
+            .materials
+            .iter()
+            .any(|m| m.kind == MaterialKind::Glass || (m.kind == MaterialKind::Standard && m.transmission > 0.0));
         let sah: f32 = self.bvh.iter().map(|b| b.stats.sah_cost).sum();
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         self.stats.sah_cost = sah;
@@ -1471,13 +1656,24 @@ fn fill_tri_attr(out: &mut [[u32; 4]], t: &PtTri, rec: u32) {
     let mapped = t.val.iter().all(|v| v.is_finite());
     let textured = !mapped && rec != NONE;
     for k in 0..3 {
-        out[k] = [t.n[k][0].to_bits(), t.n[k][1].to_bits(), t.n[k][2].to_bits(), if mapped { t.val[k].to_bits() } else { 0 }];
+        out[k] = [
+            t.n[k][0].to_bits(),
+            t.n[k][1].to_bits(),
+            t.n[k][2].to_bits(),
+            if mapped { t.val[k].to_bits() } else { 0 },
+        ];
     }
     if textured {
         out[0][3] = rec;
     }
     let transparent = t.rgba.iter().any(|c| c[3] < 255);
-    let meta = (t.mat & 0xffff) | (mapped as u32) << 16 | (t.unlit as u32) << 17 | (transparent as u32) << 18 | (transparent as u32) << 19 | (textured as u32) << 20 | (t.no_shadow as u32) << 21;
+    let meta = (t.mat & 0xffff)
+        | (mapped as u32) << 16
+        | (t.unlit as u32) << 17
+        | (transparent as u32) << 18
+        | (transparent as u32) << 19
+        | (textured as u32) << 20
+        | (t.no_shadow as u32) << 21;
     out[3] = [pack_rgba(t.rgba[0]), pack_rgba(t.rgba[1]), pack_rgba(t.rgba[2]), meta];
 }
 
@@ -1486,13 +1682,22 @@ fn sphere_records(s: &GpuSphere, src: &PtSphere) -> [[f32; 4]; 3] {
     [
         [s.center[0], s.center[1], s.center[2], s.radius],
         [src.q[0] as f32, src.q[1] as f32, src.q[2] as f32, src.q[3] as f32],
-        [f32::from_bits(pack_rgba(src.rgba[0])), f32::from_bits(pack_rgba(src.rgba[1])), f32::from_bits(src.mat & 0xffff), 0.0],
+        [
+            f32::from_bits(pack_rgba(src.rgba[0])),
+            f32::from_bits(pack_rgba(src.rgba[1])),
+            f32::from_bits(src.mat & 0xffff),
+            0.0,
+        ],
     ]
 }
 
 /// The three `vec4<f32>` of a capsule in the primitive buffer.
 fn capsule_records(c: &GpuCapsule, src: &PtCapsule) -> [[f32; 4]; 3] {
-    [[c.pa[0], c.pa[1], c.pa[2], c.radius], [c.pb[0], c.pb[1], c.pb[2], 0.0], [f32::from_bits(pack_rgba(src.rgba)), 0.0, f32::from_bits(src.mat & 0xffff), 0.0]]
+    [
+        [c.pa[0], c.pa[1], c.pa[2], c.radius],
+        [c.pb[0], c.pb[1], c.pb[2], 0.0],
+        [f32::from_bits(pack_rgba(src.rgba)), 0.0, f32::from_bits(src.mat & 0xffff), 0.0],
+    ]
 }
 
 // ------------------------------------------------------------------------------------------------ data buffer
@@ -1590,7 +1795,12 @@ pub fn dielectric_tables(roughness: f32, ior: f32) -> Arc<Vec<f32>> {
     let a = alpha_of(roughness as f64);
     let t: Vec<f32> = [ior as f64, 1.0 / ior as f64]
         .into_iter()
-        .flat_map(|eta| (0..DIEL_N).into_par_iter().map(move |i| dielectric_albedo(i as f64 / (DIEL_N - 1) as f64, a, eta, 64).max(1e-3) as f32).collect::<Vec<f32>>())
+        .flat_map(|eta| {
+            (0..DIEL_N)
+                .into_par_iter()
+                .map(move |i| dielectric_albedo(i as f64 / (DIEL_N - 1) as f64, a, eta, 64).max(1e-3) as f32)
+                .collect::<Vec<f32>>()
+        })
         .collect();
     let t = Arc::new(t);
     if let Ok(mut c) = CACHE.lock() {
@@ -1609,7 +1819,13 @@ pub fn dielectric_tables(roughness: f32, ior: f32) -> Arc<Vec<f32>> {
 /// Material record: 0 kind, 1 metallic, 2 roughness, 3 specular, 4 ior, 5..7 absorption, 8..10 emission, 11 transmission,
 /// 12..15 texture layers (base color, normal, roughness / metallic, opacity; -1 none), 16 uv mode, 17 uv scale [m], 18 offset of
 /// the dielectric tables (-1: smooth or none), 19 diffuse roughness (EON), 20..22 edge tint (F82); indices are stored as exact floats.
-pub fn assemble_data(materials: &[PtMaterial], lut: &[[f32; 3]], tables: &CompTables, env: Option<(&HdriMap, &HdriCdf)>, tex_rec: &[f32]) -> (Vec<f32>, DataLayout) {
+pub fn assemble_data(
+    materials: &[PtMaterial],
+    lut: &[[f32; 3]],
+    tables: &CompTables,
+    env: Option<(&HdriMap, &HdriCdf)>,
+    tex_rec: &[f32],
+) -> (Vec<f32>, DataLayout) {
     let mut d: Vec<f32> = Vec::new();
     let mut l = DataLayout { mat: 0, ..Default::default() };
     let mut diel: Vec<(usize, Arc<Vec<f32>>)> = vec![];

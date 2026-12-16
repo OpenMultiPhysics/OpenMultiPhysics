@@ -98,10 +98,6 @@ pub struct DeviceCapabilities {
 impl DeviceCapabilities {
     /// Selects native `f16` storage when `SHADER_F16` is supported, or `FP32` fallback otherwise.
     pub const fn fp16s_path(&self) -> Fp16sPath {
-        if self.shader_f16 {
-            Fp16sPath::NativeF16
-        } else {
-            Fp16sPath::Fp32Fallback
-        }
+        if self.shader_f16 { Fp16sPath::NativeF16 } else { Fp16sPath::Fp32Fallback }
     }
 }

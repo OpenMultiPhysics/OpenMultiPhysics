@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 
 use crate::materials::{
-    DerivedConfig, MaterialKind, MeshSdfGrid, MpmParams, RigidBodyState, RigidWrench, SolverMode,
-    StepStats, advance_quat_f64, cross_f64, eval_body_sdf_with_registry_f64, mat3_det_f64,
-    mat3_mul_f64, svd3_f64, u_diag_vt_f64,
+    DerivedConfig, MaterialKind, MeshSdfGrid, MpmParams, RigidBodyState, RigidWrench, SolverMode, StepStats,
+    advance_quat_f64, cross_f64, eval_body_sdf_with_registry_f64, mat3_det_f64, mat3_mul_f64, svd3_f64, u_diag_vt_f64,
 };
 
 const PARALLEL_THRESHOLD: usize = 1024;
@@ -158,24 +157,13 @@ impl MpmCpuEngine {
     }
 
     /// Advances over macro interval `dt` [s] in CFL-stable substeps and returns `(stats, wrenches)`.
-    pub fn step_macro(
-        &mut self,
-        dt: f64,
-        bodies: &[RigidBodyState],
-    ) -> Result<(StepStats, Vec<RigidWrench>), String> {
+    pub fn step_macro(&mut self, dt: f64, bodies: &[RigidBodyState]) -> Result<(StepStats, Vec<RigidWrench>), String> {
         if !(dt.is_finite() && dt >= 0.0) {
             return Err("step dt must be finite and >= 0".into());
         }
         if dt == 0.0 {
             let stats = self.stats(0);
-            let wrenches = bodies
-                .iter()
-                .map(|b| RigidWrench {
-                    id: b.id,
-                    force: [0.0; 3],
-                    torque: [0.0; 3],
-                })
-                .collect();
+            let wrenches = bodies.iter().map(|b| RigidWrench { id: b.id, force: [0.0; 3], torque: [0.0; 3] }).collect();
             return Ok((stats, wrenches));
         }
 
@@ -183,9 +171,7 @@ impl MpmCpuEngine {
             .iter()
             .map(|b| (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]).sqrt())
             .fold(0.0_f64, f64::max);
-        let (n_sub, dt_sub) = self
-            .params
-            .substeps_for(&self.cfg, dt, self.last_max_speed.max(body_max_v));
+        let (n_sub, dt_sub) = self.params.substeps_for(&self.cfg, dt, self.last_max_speed.max(body_max_v));
         let mut impulse_acc = vec![([0.0_f64; 3], [0.0_f64; 3]); bodies.len()];
         let mut body_step = bodies.to_vec();
 
@@ -222,12 +208,7 @@ impl MpmCpuEngine {
     }
 
     /// Executes one explicit MLS-MPM substep `dt` and returns P2G grid mass sum for diagnostics.
-    pub fn step_sub(
-        &mut self,
-        dt: f64,
-        bodies: &[RigidBodyState],
-        impulse_acc: &mut [([f64; 3], [f64; 3])],
-    ) -> f64 {
+    pub fn step_sub(&mut self, dt: f64, bodies: &[RigidBodyState], impulse_acc: &mut [([f64; 3], [f64; 3])]) -> f64 {
         let n_p = self.x.len();
         let dx = self.params.dx;
         let inv_dx = 1.0 / dx;
@@ -288,35 +269,15 @@ impl MpmCpuEngine {
             }
             let mv = [mp * vp[0], mp * vp[1], mp * vp[2]];
 
-            let up = [
-                (xp[0] - origin[0]) * inv_dx,
-                (xp[1] - origin[1]) * inv_dx,
-                (xp[2] - origin[2]) * inv_dx,
-            ];
+            let up = [(xp[0] - origin[0]) * inv_dx, (xp[1] - origin[1]) * inv_dx, (xp[2] - origin[2]) * inv_dx];
             let bx = (up[0] - 0.5).floor() as isize;
             let by = (up[1] - 0.5).floor() as isize;
             let bz = (up[2] - 0.5).floor() as isize;
             let fx = [up[0] - bx as f64, up[1] - by as f64, up[2] - bz as f64];
-            let wx = [
-                0.5 * (1.5 - fx[0]).powi(2),
-                0.75 - (fx[0] - 1.0).powi(2),
-                0.5 * (fx[0] - 0.5).powi(2),
-            ];
-            let wy = [
-                0.5 * (1.5 - fx[1]).powi(2),
-                0.75 - (fx[1] - 1.0).powi(2),
-                0.5 * (fx[1] - 0.5).powi(2),
-            ];
-            let wz = [
-                0.5 * (1.5 - fx[2]).powi(2),
-                0.75 - (fx[2] - 1.0).powi(2),
-                0.5 * (fx[2] - 0.5).powi(2),
-            ];
-            let dpz_arr = [
-                (bz as f64 - up[2]) * dx,
-                ((bz + 1) as f64 - up[2]) * dx,
-                ((bz + 2) as f64 - up[2]) * dx,
-            ];
+            let wx = [0.5 * (1.5 - fx[0]).powi(2), 0.75 - (fx[0] - 1.0).powi(2), 0.5 * (fx[0] - 0.5).powi(2)];
+            let wy = [0.5 * (1.5 - fx[1]).powi(2), 0.75 - (fx[1] - 1.0).powi(2), 0.5 * (fx[1] - 0.5).powi(2)];
+            let wz = [0.5 * (1.5 - fx[2]).powi(2), 0.75 - (fx[2] - 1.0).powi(2), 0.5 * (fx[2] - 0.5).powi(2)];
+            let dpz_arr = [(bz as f64 - up[2]) * dx, ((bz + 1) as f64 - up[2]) * dx, ((bz + 2) as f64 - up[2]) * dx];
 
             for i in 0..3isize {
                 let ix = bx + i;
@@ -398,12 +359,9 @@ impl MpmCpuEngine {
                     *vz_o = 0.0;
                 } else {
                     let inv_m = 1.0 / mi;
-                    *vx_o = f64::from_bits(grid_px_bits[nidx].load(Ordering::Relaxed)) * inv_m
-                        + dt * gravity[0];
-                    *vy_o = f64::from_bits(grid_py_bits[nidx].load(Ordering::Relaxed)) * inv_m
-                        + dt * gravity[1];
-                    *vz_o = f64::from_bits(grid_pz_bits[nidx].load(Ordering::Relaxed)) * inv_m
-                        + dt * gravity[2];
+                    *vx_o = f64::from_bits(grid_px_bits[nidx].load(Ordering::Relaxed)) * inv_m + dt * gravity[0];
+                    *vy_o = f64::from_bits(grid_py_bits[nidx].load(Ordering::Relaxed)) * inv_m + dt * gravity[1];
+                    *vz_o = f64::from_bits(grid_pz_bits[nidx].load(Ordering::Relaxed)) * inv_m + dt * gravity[2];
                 }
                 mi
             })
@@ -464,30 +422,18 @@ impl MpmCpuEngine {
                     let tmp = nidx / nz;
                     let iy = tmp % ny;
                     let ix = tmp / ny;
-                    let xi = [
-                        origin[0] + (ix as f64) * dx,
-                        origin[1] + (iy as f64) * dx,
-                        origin[2] + (iz as f64) * dx,
-                    ];
+                    let xi = [origin[0] + (ix as f64) * dx, origin[1] + (iy as f64) * dx, origin[2] + (iz as f64) * dx];
 
                     for (bi, b) in bodies.iter().enumerate() {
                         let (phi, n_out) = eval_body_sdf_with_registry_f64(b, xi, mesh_sdfs);
                         if phi <= 0.0 {
                             let r_arm = [xi[0] - b.pos[0], xi[1] - b.pos[1], xi[2] - b.pos[2]];
                             let w_cross_r = cross_f64(b.angvel, r_arm);
-                            let vb = [
-                                b.vel[0] + w_cross_r[0],
-                                b.vel[1] + w_cross_r[1],
-                                b.vel[2] + w_cross_r[2],
-                            ];
+                            let vb = [b.vel[0] + w_cross_r[0], b.vel[1] + w_cross_r[1], b.vel[2] + w_cross_r[2]];
                             let vrel = [vi[0] - vb[0], vi[1] - vb[1], vi[2] - vb[2]];
                             let vn = vrel[0] * n_out[0] + vrel[1] * n_out[1] + vrel[2] * n_out[2];
                             if vn < 0.0 {
-                                let vt = [
-                                    vrel[0] - vn * n_out[0],
-                                    vrel[1] - vn * n_out[1],
-                                    vrel[2] - vn * n_out[2],
-                                ];
+                                let vt = [vrel[0] - vn * n_out[0], vrel[1] - vn * n_out[1], vrel[2] - vn * n_out[2]];
                                 let vt_n = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
                                 let mu_b = b.mu.max(0.0);
                                 let vrel_new = if vt_n <= -mu_b * vn || vt_n < 1e-12 {
@@ -496,16 +442,8 @@ impl MpmCpuEngine {
                                     let s = mu_b * vn / vt_n;
                                     [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
                                 };
-                                let vi_new = [
-                                    vb[0] + vrel_new[0],
-                                    vb[1] + vrel_new[1],
-                                    vb[2] + vrel_new[2],
-                                ];
-                                let dp = [
-                                    mi * (vi_new[0] - vi[0]),
-                                    mi * (vi_new[1] - vi[1]),
-                                    mi * (vi_new[2] - vi[2]),
-                                ];
+                                let vi_new = [vb[0] + vrel_new[0], vb[1] + vrel_new[1], vb[2] + vrel_new[2]];
+                                let dp = [mi * (vi_new[0] - vi[0]), mi * (vi_new[1] - vi[1]), mi * (vi_new[2] - vi[2])];
                                 vi = vi_new;
                                 let tq = cross_f64(r_arm, dp);
                                 imp_loc[bi].0[0] -= dp[0];
@@ -600,30 +538,14 @@ impl MpmCpuEngine {
             (((&mut [f64; 3], &mut [f64; 3]), &mut [[f64; 3]; 3]), &mut [[f64; 3]; 3]),
             (&mut f64, &mut [f64; 6]),
         )| {
-            let up = [
-                (xp[0] - origin[0]) * inv_dx,
-                (xp[1] - origin[1]) * inv_dx,
-                (xp[2] - origin[2]) * inv_dx,
-            ];
+            let up = [(xp[0] - origin[0]) * inv_dx, (xp[1] - origin[1]) * inv_dx, (xp[2] - origin[2]) * inv_dx];
             let bx = (up[0] - 0.5).floor() as isize;
             let by = (up[1] - 0.5).floor() as isize;
             let bz = (up[2] - 0.5).floor() as isize;
             let fx = [up[0] - bx as f64, up[1] - by as f64, up[2] - bz as f64];
-            let wx = [
-                0.5 * (1.5 - fx[0]).powi(2),
-                0.75 - (fx[0] - 1.0).powi(2),
-                0.5 * (fx[0] - 0.5).powi(2),
-            ];
-            let wy = [
-                0.5 * (1.5 - fx[1]).powi(2),
-                0.75 - (fx[1] - 1.0).powi(2),
-                0.5 * (fx[1] - 0.5).powi(2),
-            ];
-            let wz = [
-                0.5 * (1.5 - fx[2]).powi(2),
-                0.75 - (fx[2] - 1.0).powi(2),
-                0.5 * (fx[2] - 0.5).powi(2),
-            ];
+            let wx = [0.5 * (1.5 - fx[0]).powi(2), 0.75 - (fx[0] - 1.0).powi(2), 0.5 * (fx[0] - 0.5).powi(2)];
+            let wy = [0.5 * (1.5 - fx[1]).powi(2), 0.75 - (fx[1] - 1.0).powi(2), 0.5 * (fx[1] - 0.5).powi(2)];
+            let wz = [0.5 * (1.5 - fx[2]).powi(2), 0.75 - (fx[2] - 1.0).powi(2), 0.5 * (fx[2] - 0.5).powi(2)];
             let wz_dz = [
                 wz[0] * (bz as f64 - up[2]) * dx,
                 wz[1] * ((bz + 1) as f64 - up[2]) * dx,
@@ -747,11 +669,7 @@ impl MpmCpuEngine {
                 }
                 MaterialKind::Sand => {
                     let (u, sig, v_mat) = svd3_f64(f_tr);
-                    let eps = [
-                        sig[0].max(1e-4).ln(),
-                        sig[1].max(1e-4).ln(),
-                        sig[2].max(1e-4).ln(),
-                    ];
+                    let eps = [sig[0].max(1e-4).ln(), sig[1].max(1e-4).ln(), sig[2].max(1e-4).ln()];
                     let tr_e = eps[0] + eps[1] + eps[2];
                     let eps_new = if tr_e > 0.0 {
                         [0.0; 3]
@@ -819,76 +737,75 @@ impl MpmCpuEngine {
                 b.quat = advance_quat_f64(b.quat, b.angvel, dt);
             }
             let eps_surf = 1e-4 * dx;
-            let project_particle = |loc: &mut Vec<([f64; 3], [f64; 3])>, ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
-                let mut xn = *xp;
-                let mut vn = *vp;
-                let xo = [xn[0] - dt * vn[0], xn[1] - dt * vn[1], xn[2] - dt * vn[2]];
-                let mut hit_any = false;
-                for (bi, (b_old, b_next)) in bodies.iter().zip(bodies_next.iter()).enumerate() {
-                    let (phi_new, n_new) = eval_body_sdf_with_registry_f64(b_next, xn, mesh_sdfs);
-                    if phi_new < 0.0 {
-                        hit_any = true;
-                        let (phi_old, n_old) = eval_body_sdf_with_registry_f64(b_old, xo, mesh_sdfs);
-                        let dot_n = n_new[0] * n_old[0] + n_new[1] * n_old[1] + n_new[2] * n_old[2];
-                        let n_push = if phi_old >= -eps_surf && dot_n < 0.0 {
-                            let r_old = [xo[0] - b_old.pos[0], xo[1] - b_old.pos[1], xo[2] - b_old.pos[2]];
-                            let wcr_old = cross_f64(b_old.angvel, r_old);
-                            let vb_old = [
-                                b_old.vel[0] + wcr_old[0],
-                                b_old.vel[1] + wcr_old[1],
-                                b_old.vel[2] + wcr_old[2],
-                            ];
-                            xn = [
-                                xo[0] + dt * vb_old[0] + eps_surf * n_old[0],
-                                xo[1] + dt * vb_old[1] + eps_surf * n_old[1],
-                                xo[2] + dt * vb_old[2] + eps_surf * n_old[2],
-                            ];
-                            n_old
-                        } else {
-                            let push = -phi_new + eps_surf;
-                            xn[0] += push * n_new[0];
-                            xn[1] += push * n_new[1];
-                            xn[2] += push * n_new[2];
-                            n_new
-                        };
-                        let r_arm = [xn[0] - b_next.pos[0], xn[1] - b_next.pos[1], xn[2] - b_next.pos[2]];
-                        let wcr = cross_f64(b_next.angvel, r_arm);
-                        let vb = [b_next.vel[0] + wcr[0], b_next.vel[1] + wcr[1], b_next.vel[2] + wcr[2]];
-                        let vrel = [vn[0] - vb[0], vn[1] - vb[1], vn[2] - vb[2]];
-                        let vn_n = vrel[0] * n_push[0] + vrel[1] * n_push[1] + vrel[2] * n_push[2];
-                        if vn_n < 0.0 {
-                            let vt = [
-                                vrel[0] - vn_n * n_push[0],
-                                vrel[1] - vn_n * n_push[1],
-                                vrel[2] - vn_n * n_push[2],
-                            ];
-                            let vt_n = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
-                            let mu_b = b_next.mu.max(0.0);
-                            let vrn = if vt_n <= -mu_b * vn_n || vt_n < 1e-12 {
-                                [0.0; 3]
+            let project_particle =
+                |loc: &mut Vec<([f64; 3], [f64; 3])>, ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
+                    let mut xn = *xp;
+                    let mut vn = *vp;
+                    let xo = [xn[0] - dt * vn[0], xn[1] - dt * vn[1], xn[2] - dt * vn[2]];
+                    let mut hit_any = false;
+                    for (bi, (b_old, b_next)) in bodies.iter().zip(bodies_next.iter()).enumerate() {
+                        let (phi_new, n_new) = eval_body_sdf_with_registry_f64(b_next, xn, mesh_sdfs);
+                        if phi_new < 0.0 {
+                            hit_any = true;
+                            let (phi_old, n_old) = eval_body_sdf_with_registry_f64(b_old, xo, mesh_sdfs);
+                            let dot_n = n_new[0] * n_old[0] + n_new[1] * n_old[1] + n_new[2] * n_old[2];
+                            let n_push = if phi_old >= -eps_surf && dot_n < 0.0 {
+                                let r_old = [xo[0] - b_old.pos[0], xo[1] - b_old.pos[1], xo[2] - b_old.pos[2]];
+                                let wcr_old = cross_f64(b_old.angvel, r_old);
+                                let vb_old =
+                                    [b_old.vel[0] + wcr_old[0], b_old.vel[1] + wcr_old[1], b_old.vel[2] + wcr_old[2]];
+                                xn = [
+                                    xo[0] + dt * vb_old[0] + eps_surf * n_old[0],
+                                    xo[1] + dt * vb_old[1] + eps_surf * n_old[1],
+                                    xo[2] + dt * vb_old[2] + eps_surf * n_old[2],
+                                ];
+                                n_old
                             } else {
-                                let s = mu_b * vn_n / vt_n;
-                                [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
+                                let push = -phi_new + eps_surf;
+                                xn[0] += push * n_new[0];
+                                xn[1] += push * n_new[1];
+                                xn[2] += push * n_new[2];
+                                n_new
                             };
-                            let v_after = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
-                            let dp = [mp * (v_after[0] - vn[0]), mp * (v_after[1] - vn[1]), mp * (v_after[2] - vn[2])];
-                            vn = v_after;
-                            let tq = cross_f64(r_arm, dp);
-                            for a in 0..3 {
-                                loc[bi].0[a] -= dp[a];
-                                loc[bi].1[a] -= tq[a];
+                            let r_arm = [xn[0] - b_next.pos[0], xn[1] - b_next.pos[1], xn[2] - b_next.pos[2]];
+                            let wcr = cross_f64(b_next.angvel, r_arm);
+                            let vb = [b_next.vel[0] + wcr[0], b_next.vel[1] + wcr[1], b_next.vel[2] + wcr[2]];
+                            let vrel = [vn[0] - vb[0], vn[1] - vb[1], vn[2] - vb[2]];
+                            let vn_n = vrel[0] * n_push[0] + vrel[1] * n_push[1] + vrel[2] * n_push[2];
+                            if vn_n < 0.0 {
+                                let vt = [
+                                    vrel[0] - vn_n * n_push[0],
+                                    vrel[1] - vn_n * n_push[1],
+                                    vrel[2] - vn_n * n_push[2],
+                                ];
+                                let vt_n = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
+                                let mu_b = b_next.mu.max(0.0);
+                                let vrn = if vt_n <= -mu_b * vn_n || vt_n < 1e-12 {
+                                    [0.0; 3]
+                                } else {
+                                    let s = mu_b * vn_n / vt_n;
+                                    [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
+                                };
+                                let v_after = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
+                                let dp =
+                                    [mp * (v_after[0] - vn[0]), mp * (v_after[1] - vn[1]), mp * (v_after[2] - vn[2])];
+                                vn = v_after;
+                                let tq = cross_f64(r_arm, dp);
+                                for a in 0..3 {
+                                    loc[bi].0[a] -= dp[a];
+                                    loc[bi].1[a] -= tq[a];
+                                }
                             }
                         }
                     }
-                }
-                if hit_any {
-                    for a in 0..3 {
-                        xn[a] = xn[a].clamp(box_min[a] + pad, box_max[a] - pad);
+                    if hit_any {
+                        for a in 0..3 {
+                            xn[a] = xn[a].clamp(box_min[a] + pad, box_max[a] - pad);
+                        }
+                        *xp = xn;
+                        *vp = vn;
                     }
-                    *xp = xn;
-                    *vp = vn;
-                }
-            };
+                };
             let part_imp = if n_p >= PARALLEL_THRESHOLD {
                 self.x
                     .par_iter_mut()
@@ -939,20 +856,8 @@ impl MpmCpuEngine {
             .zip(self.v.par_iter())
             .zip(self.m.par_iter())
             .fold(
-                || {
-                    (
-                        0.0_f64,
-                        0.0_f64,
-                        0.0_f64,
-                        0.0_f64,
-                        0.0_f64,
-                        0.0_f64,
-                        [f64::INFINITY; 3],
-                        [f64::NEG_INFINITY; 3],
-                    )
-                },
-                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi),
-                 ((xp, vp), &mp)| {
+                || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi), ((xp, vp), &mp)| {
                     let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
                     tm += mp;
                     ke += 0.5 * mp * v2;
@@ -974,18 +879,7 @@ impl MpmCpuEngine {
                 },
             )
             .reduce(
-                || {
-                    (
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        [f64::INFINITY; 3],
-                        [f64::NEG_INFINITY; 3],
-                    )
-                },
+                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
                 |a, b| {
                     (
                         a.0 + b.0,
@@ -1001,11 +895,7 @@ impl MpmCpuEngine {
             );
 
         let inv_m = if mass > 0.0 { 1.0 / mass } else { 0.0 };
-        let (bbox_min, bbox_max) = if self.x.is_empty() {
-            ([0.0; 3], [0.0; 3])
-        } else {
-            (bmin, bmax)
-        };
+        let (bbox_min, bbox_max) = if self.x.is_empty() { ([0.0; 3], [0.0; 3]) } else { (bmin, bmax) };
         StepStats {
             t: self.t,
             substeps,
@@ -1132,10 +1022,7 @@ impl MpmCpuEngine {
             if ok {
                 let c_dense = self.pcg_active_cells.len();
                 self.pcg_cell_to_active[nidx] = c_dense as i32;
-                self.pcg_active_cells.push(ActiveCell {
-                    mass: 0.125 * m_sum,
-                    corners,
-                });
+                self.pcg_active_cells.push(ActiveCell { mass: 0.125 * m_sum, corners });
             }
         }
         let n_ac = self.pcg_active_cells.len();
@@ -1190,12 +1077,7 @@ impl MpmCpuEngine {
             &mut self.pcg_cell_stress,
             &mut self.pcg_cell_hg,
         );
-        eval_nodes_kv_f64(
-            &self.pcg_inc_cells,
-            &self.pcg_cell_stress,
-            &self.pcg_cell_hg,
-            &mut self.pcg_q,
-        );
+        eval_nodes_kv_f64(&self.pcg_inc_cells, &self.pcg_cell_stress, &self.pcg_cell_hg, &mut self.pcg_q);
 
         let (rhs_norm2, r_norm2, mut rz) = if n_act >= PARALLEL_THRESHOLD {
             let active_cells = &self.pcg_active_cells;
@@ -1228,11 +1110,7 @@ impl MpmCpuEngine {
                     *r_o = ri;
                     *z_o = zi;
                     *p_o = zi;
-                    (
-                        rhs2,
-                        ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2],
-                        ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2],
-                    )
+                    (rhs2, ri[0] * ri[0] + ri[1] * ri[1] + ri[2] * ri[2], ri[0] * zi[0] + ri[1] * zi[1] + ri[2] * zi[2])
                 })
                 .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
         } else {
@@ -1297,11 +1175,8 @@ impl MpmCpuEngine {
                 } else {
                     let mut pq_s = 0.0_f64;
                     for aidx in 0..n_act {
-                        let kv = gather_node_kv_f64(
-                            &self.pcg_inc_cells[aidx],
-                            &self.pcg_cell_stress,
-                            &self.pcg_cell_hg,
-                        );
+                        let kv =
+                            gather_node_kv_f64(&self.pcg_inc_cells[aidx], &self.pcg_cell_stress, &self.pcg_cell_hg);
                         let mi = self.pcg_m_act[aidx];
                         let pi = self.pcg_p[aidx];
                         let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
@@ -1331,11 +1206,7 @@ impl MpmCpuEngine {
                             v_o[1] += alpha_cg * pi[1];
                             v_o[2] += alpha_cg * pi[2];
                             let qi = q_vec[aidx];
-                            let ri = [
-                                r_o[0] - alpha_cg * qi[0],
-                                r_o[1] - alpha_cg * qi[1],
-                                r_o[2] - alpha_cg * qi[2],
-                            ];
+                            let ri = [r_o[0] - alpha_cg * qi[0], r_o[1] - alpha_cg * qi[1], r_o[2] - alpha_cg * qi[2]];
                             *r_o = ri;
                             let inv_d = 1.0 / diag_vec[aidx];
                             let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
@@ -1375,15 +1246,12 @@ impl MpmCpuEngine {
                 let beta_cg = rz_new / rz;
                 if n_act >= PARALLEL_THRESHOLD {
                     let z_vec = &self.pcg_z;
-                    self.pcg_p
-                        .par_iter_mut()
-                        .enumerate()
-                        .for_each(|(aidx, p_o)| {
-                            let zi = z_vec[aidx];
-                            p_o[0] = zi[0] + beta_cg * p_o[0];
-                            p_o[1] = zi[1] + beta_cg * p_o[1];
-                            p_o[2] = zi[2] + beta_cg * p_o[2];
-                        });
+                    self.pcg_p.par_iter_mut().enumerate().for_each(|(aidx, p_o)| {
+                        let zi = z_vec[aidx];
+                        p_o[0] = zi[0] + beta_cg * p_o[0];
+                        p_o[1] = zi[1] + beta_cg * p_o[1];
+                        p_o[2] = zi[2] + beta_cg * p_o[2];
+                    });
                 } else {
                     for aidx in 0..n_act {
                         let zi = self.pcg_z[aidx];
@@ -1410,11 +1278,7 @@ impl MpmCpuEngine {
 
     /// Exports particle positions and velocities `[x, y, z, vx, vy, vz]`.
     pub fn export_particles(&self) -> Vec<[f64; 6]> {
-        self.x
-            .iter()
-            .zip(self.v.iter())
-            .map(|(p, v)| [p[0], p[1], p[2], v[0], v[1], v[2]])
-            .collect()
+        self.x.iter().zip(self.v.iter()).map(|(p, v)| [p[0], p[1], p[2], v[0], v[1], v[2]]).collect()
     }
 
     /// Exports deterministically downsampled particle positions `[[x, y, z], ...]` (capped at
@@ -1423,11 +1287,7 @@ impl MpmCpuEngine {
         let total = self.x.len();
         let cap = max_particles.max(1);
         if total <= cap {
-            let pts = self
-                .x
-                .iter()
-                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-                .collect();
+            let pts = self.x.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
             (pts, total)
         } else {
             let mut pts = Vec::with_capacity(cap);
@@ -1534,21 +1394,15 @@ fn eval_cells_f64(
     cell_hg: &mut [[[f64; 3]; 4]],
 ) {
     if active_cells.len() >= PARALLEL_THRESHOLD {
-        active_cells
-            .par_iter()
-            .zip(cell_stress.par_iter_mut())
-            .zip(cell_hg.par_iter_mut())
-            .for_each(|((cell, s_o), hg_o)| {
+        active_cells.par_iter().zip(cell_stress.par_iter_mut()).zip(cell_hg.par_iter_mut()).for_each(
+            |((cell, s_o), hg_o)| {
                 let (s, hg) = eval_one_cell_f64(cell, p_vec, alpha_mu, alpha_lam, alpha_hg);
                 *s_o = s;
                 *hg_o = hg;
-            });
+            },
+        );
     } else {
-        for ((cell, s_o), hg_o) in active_cells
-            .iter()
-            .zip(cell_stress.iter_mut())
-            .zip(cell_hg.iter_mut())
-        {
+        for ((cell, s_o), hg_o) in active_cells.iter().zip(cell_stress.iter_mut()).zip(cell_hg.iter_mut()) {
             let (s, hg) = eval_one_cell_f64(cell, p_vec, alpha_mu, alpha_lam, alpha_hg);
             *s_o = s;
             *hg_o = hg;
@@ -1557,11 +1411,7 @@ fn eval_cells_f64(
 }
 
 #[inline]
-fn gather_node_kv_f64(
-    inc: &[(usize, u8); 8],
-    cell_stress: &[[f64; 6]],
-    cell_hg: &[[[f64; 3]; 4]],
-) -> [f64; 3] {
+fn gather_node_kv_f64(inc: &[(usize, u8); 8], cell_stress: &[[f64; 6]], cell_hg: &[[[f64; 3]; 4]]) -> [f64; 3] {
     let mut kv = [0.0_f64; 3];
     for &(cd, corner_m) in inc {
         if cd == usize::MAX {
@@ -1587,12 +1437,9 @@ fn eval_nodes_kv_f64(
     q_vec: &mut [[f64; 3]],
 ) {
     if inc_cells.len() >= PARALLEL_THRESHOLD {
-        inc_cells
-            .par_iter()
-            .zip(q_vec.par_iter_mut())
-            .for_each(|(inc, q_o)| {
-                *q_o = gather_node_kv_f64(inc, cell_stress, cell_hg);
-            });
+        inc_cells.par_iter().zip(q_vec.par_iter_mut()).for_each(|(inc, q_o)| {
+            *q_o = gather_node_kv_f64(inc, cell_stress, cell_hg);
+        });
     } else {
         for (inc, q_o) in inc_cells.iter().zip(q_vec.iter_mut()) {
             *q_o = gather_node_kv_f64(inc, cell_stress, cell_hg);
@@ -1601,7 +1448,6 @@ fn eval_nodes_kv_f64(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn compute_tau_f64(
     material: MaterialKind,
     fp: [[f64; 3]; 3],

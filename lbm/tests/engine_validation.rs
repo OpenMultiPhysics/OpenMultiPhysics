@@ -54,10 +54,7 @@ impl ReplyBlock {
     }
 
     fn find_all_prefix(&self, prefix: &str) -> Vec<&ReplyLine> {
-        self.lines
-            .iter()
-            .filter(|l| l.body.starts_with(prefix))
-            .collect()
+        self.lines.iter().filter(|l| l.body.starts_with(prefix)).collect()
     }
 }
 
@@ -72,9 +69,7 @@ struct LbmClient {
 impl LbmClient {
     fn spawn(envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(LBM_EXE);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for &(k, v) in envs {
             cmd.env(k, v);
         }
@@ -88,39 +83,22 @@ impl LbmClient {
             let _ = r.read_to_string(&mut buf);
             buf
         });
-        Self {
-            child,
-            stdin,
-            stdout,
-            stderr_handle: Some(stderr_handle),
-            finished: false,
-        }
+        Self { child, stdin, stdout, stderr_handle: Some(stderr_handle), finished: false }
     }
 
     fn send_line(&mut self, line: &str) -> ReplyBlock {
         self.send_with_f32_payload(line, None, &[])
     }
 
-    fn send_with_f32_payload(
-        &mut self,
-        line: &str,
-        header_line: Option<&str>,
-        payload: &[f32],
-    ) -> ReplyBlock {
-        self.stdin
-            .write_all(line.as_bytes())
-            .expect("write command line");
+    fn send_with_f32_payload(&mut self, line: &str, header_line: Option<&str>, payload: &[f32]) -> ReplyBlock {
+        self.stdin.write_all(line.as_bytes()).expect("write command line");
         self.stdin.write_all(b"\n").expect("write newline");
         if let Some(hdr) = header_line {
-            self.stdin
-                .write_all(hdr.as_bytes())
-                .expect("write payload header");
+            self.stdin.write_all(hdr.as_bytes()).expect("write payload header");
             self.stdin.write_all(b"\n").expect("write header newline");
         }
         for &v in payload {
-            self.stdin
-                .write_all(&v.to_le_bytes())
-                .expect("write f32 payload");
+            self.stdin.write_all(&v.to_le_bytes()).expect("write f32 payload");
         }
         self.stdin.flush().expect("flush stdin");
         self.read_reply_block()
@@ -128,21 +106,13 @@ impl LbmClient {
 
     fn send_ok(&mut self, line: &str) -> ReplyBlock {
         let b = self.send_line(line);
-        assert!(
-            !b.is_err,
-            "expected OK reply for `{line}`, got `{}`",
-            b.first_line()
-        );
+        assert!(!b.is_err, "expected OK reply for `{line}`, got `{}`", b.first_line());
         b
     }
 
     fn send_err(&mut self, line: &str) -> String {
         let b = self.send_line(line);
-        assert!(
-            b.is_err,
-            "expected ERR reply for `{line}`, got `{}`",
-            b.first_line()
-        );
+        assert!(b.is_err, "expected ERR reply for `{line}`, got `{}`", b.first_line());
         b.first_line().to_string()
     }
 
@@ -151,17 +121,12 @@ impl LbmClient {
         let mut raw = Vec::new();
         loop {
             raw.clear();
-            let n = self
-                .stdout
-                .read_until(b'\n', &mut raw)
-                .expect("read stdout line");
+            let n = self.stdout.read_until(b'\n', &mut raw).expect("read stdout line");
             if n == 0 {
                 let err_txt = self.drain_stderr();
                 panic!("omp-lbm closed stdout unexpectedly inside reply block; stderr:\n{err_txt}");
             }
-            let text = String::from_utf8_lossy(&raw)
-                .trim_end_matches(['\r', '\n'])
-                .to_string();
+            let text = String::from_utf8_lossy(&raw).trim_end_matches(['\r', '\n']).to_string();
             let Some(body) = text.strip_prefix("@@OMP ") else {
                 continue;
             };
@@ -171,31 +136,17 @@ impl LbmClient {
             let mut payload = Vec::new();
             if payload_bytes > 0 {
                 payload.resize(payload_bytes, 0_u8);
-                self.stdout
-                    .read_exact(&mut payload)
-                    .expect("read binary protocol payload");
+                self.stdout.read_exact(&mut payload).expect("read binary protocol payload");
             }
 
             if body_str.starts_with("ERR ") {
-                lines.push(ReplyLine {
-                    body: body_str,
-                    payload,
-                });
-                return ReplyBlock {
-                    lines,
-                    is_err: true,
-                };
+                lines.push(ReplyLine { body: body_str, payload });
+                return ReplyBlock { lines, is_err: true };
             }
             let done = body_str == "END";
-            lines.push(ReplyLine {
-                body: body_str,
-                payload,
-            });
+            lines.push(ReplyLine { body: body_str, payload });
             if done {
-                return ReplyBlock {
-                    lines,
-                    is_err: false,
-                };
+                return ReplyBlock { lines, is_err: false };
             }
         }
     }
@@ -225,22 +176,13 @@ impl LbmClient {
                         name_parts.push(tok);
                     }
                 }
-                DeviceEntry {
-                    id,
-                    is_gpu,
-                    runtime,
-                    name: name_parts.join(" "),
-                }
+                DeviceEntry { id, is_gpu, runtime, name: name_parts.join(" ") }
             })
             .collect()
     }
 
     fn drain_stderr(&mut self) -> String {
-        if let Some(h) = self.stderr_handle.take() {
-            h.join().unwrap_or_default()
-        } else {
-            String::new()
-        }
+        if let Some(h) = self.stderr_handle.take() { h.join().unwrap_or_default() } else { String::new() }
     }
 
     fn quit(mut self) {
@@ -249,10 +191,7 @@ impl LbmClient {
         self.finished = true;
         let status = self.child.wait().expect("wait omp-lbm");
         let stderr = self.drain_stderr();
-        assert!(
-            status.success(),
-            "omp-lbm exited with {status}; stderr:\n{stderr}"
-        );
+        assert!(status.success(), "omp-lbm exited with {status}; stderr:\n{stderr}");
     }
 }
 
@@ -271,9 +210,7 @@ impl Drop for LbmClient {
 fn parse_payload_bytes(body: &str) -> usize {
     let toks: Vec<&str> = body.split_whitespace().collect();
     match toks.first().copied() {
-        Some("IBMF") | Some("PART") | Some("FIELD") => {
-            toks.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0)
-        }
+        Some("IBMF") | Some("PART") | Some("FIELD") => toks.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0),
         Some("VOLUME") => toks.get(4).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0),
         _ => 0,
     }
@@ -281,29 +218,20 @@ fn parse_payload_bytes(body: &str) -> usize {
 
 fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     assert_eq!(bytes.len() % 4, 0, "payload byte count not multiple of 4");
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 fn discover_devices() -> Vec<DeviceEntry> {
     let mut cli = LbmClient::spawn(&[]);
     let hello = cli.send_ok("HELLO");
-    assert!(
-        hello.first_line().starts_with("HELLO proto=3"),
-        "expected proto=3 HELLO, got {}",
-        hello.first_line()
-    );
+    assert!(hello.first_line().starts_with("HELLO proto=3"), "expected proto=3 HELLO, got {}", hello.first_line());
     let devs = cli.enumerate_devices();
     cli.quit();
     devs
 }
 
 fn parse_step_line(b: &ReplyBlock) -> (u64, f64) {
-    let l = b
-        .find_prefix("STEP ")
-        .expect("missing @@OMP STEP line in STEP reply");
+    let l = b.find_prefix("STEP ").expect("missing @@OMP STEP line in STEP reply");
     let toks: Vec<&str> = l.body.split_whitespace().collect();
     let t: u64 = toks[1].parse().expect("step t");
     let max_u: f64 = toks[2].parse().expect("step max_u");
@@ -312,26 +240,18 @@ fn parse_step_line(b: &ReplyBlock) -> (u64, f64) {
 }
 
 fn parse_fs_line(b: &ReplyBlock) -> (f64, f64, f64) {
-    let l = b
-        .find_prefix("FS ")
-        .expect("missing @@OMP FS line in STEP reply");
+    let l = b.find_prefix("FS ").expect("missing @@OMP FS line in STEP reply");
     let toks: Vec<&str> = l.body.split_whitespace().collect();
     let vol: f64 = toks[1].parse().expect("FS vol");
     let mass: f64 = toks[2].parse().expect("FS mass");
     let area: f64 = toks[3].parse().expect("FS area");
-    assert!(
-        vol.is_finite() && mass.is_finite() && area.is_finite(),
-        "non-finite FS metrics: {}",
-        l.body
-    );
+    assert!(vol.is_finite() && mass.is_finite() && area.is_finite(), "non-finite FS metrics: {}", l.body);
     (vol, mass, area)
 }
 
 fn parse_probe_line(b: &ReplyBlock, idx: usize) -> [f64; 5] {
     let prefix = format!("P {idx} ");
-    let l = b
-        .find_prefix(&prefix)
-        .unwrap_or_else(|| panic!("missing probe {idx} in reply"));
+    let l = b.find_prefix(&prefix).unwrap_or_else(|| panic!("missing probe {idx} in reply"));
     let toks: Vec<&str> = l.body.split_whitespace().collect();
     let mut vals = [0.0_f64; 5];
     for i in 0..5 {
@@ -343,9 +263,7 @@ fn parse_probe_line(b: &ReplyBlock, idx: usize) -> [f64; 5] {
 
 fn parse_part_line(b: &ReplyBlock, id: u16) -> Vec<[f32; 6]> {
     let prefix = format!("PART {id} ");
-    let l = b
-        .find_prefix(&prefix)
-        .unwrap_or_else(|| panic!("missing PART {id} in reply"));
+    let l = b.find_prefix(&prefix).unwrap_or_else(|| panic!("missing PART {id} in reply"));
     let toks: Vec<&str> = l.body.split_whitespace().collect();
     let n_out: usize = toks[2].parse().expect("PART n_out");
     let floats = bytes_to_f32(&l.payload);
@@ -363,9 +281,7 @@ fn parse_part_line(b: &ReplyBlock, id: u16) -> Vec<[f32; 6]> {
 
 fn parse_force_line(b: &ReplyBlock, id: u16) -> [f64; 3] {
     let prefix = format!("F {id} ");
-    let l = b
-        .find_prefix(&prefix)
-        .unwrap_or_else(|| panic!("missing F {id} in reply"));
+    let l = b.find_prefix(&prefix).unwrap_or_else(|| panic!("missing F {id} in reply"));
     let toks: Vec<&str> = l.body.split_whitespace().collect();
     let fx: f64 = toks[2].parse().expect("Fx");
     let fy: f64 = toks[3].parse().expect("Fy");
@@ -375,9 +291,7 @@ fn parse_force_line(b: &ReplyBlock, id: u16) -> [f64; 3] {
 }
 
 fn parse_budget_vals(b: &ReplyBlock) -> [f64; 8] {
-    let l = b
-        .find_prefix("BUDGET ")
-        .expect("missing @@OMP BUDGET line");
+    let l = b.find_prefix("BUDGET ").expect("missing @@OMP BUDGET line");
     let toks: Vec<&str> = l.body.split_whitespace().collect();
     let mut out = [0.0_f64; 8];
     for i in 0..8 {
@@ -398,16 +312,7 @@ fn circle_poly(cx: f32, cy: f32, r: f32, n: usize) -> Vec<f32> {
 }
 
 fn square_poly(cx: f32, cy: f32, half: f32) -> Vec<f32> {
-    vec![
-        cx - half,
-        cy - half,
-        cx + half,
-        cy - half,
-        cx + half,
-        cy + half,
-        cx - half,
-        cy + half,
-    ]
+    vec![cx - half, cy - half, cx + half, cy - half, cx + half, cy + half, cx - half, cy + half]
 }
 
 fn cube_mesh(cx: f32, cy: f32, cz: f32, half: f32) -> Vec<f32> {
@@ -499,11 +404,7 @@ fn icosphere_mesh(cx: f32, cy: f32, cz: f32, radius: f32, subdiv: u32) -> Vec<f3
             if let Some(&idx) = mid_cache.get(&key) {
                 return idx;
             }
-            let p = norm([
-                0.5 * (vs[a][0] + vs[b][0]),
-                0.5 * (vs[a][1] + vs[b][1]),
-                0.5 * (vs[a][2] + vs[b][2]),
-            ]);
+            let p = norm([0.5 * (vs[a][0] + vs[b][0]), 0.5 * (vs[a][1] + vs[b][1]), 0.5 * (vs[a][2] + vs[b][2])]);
             let idx = vs.len();
             vs.push(p);
             mid_cache.insert(key, idx);
@@ -530,16 +431,8 @@ fn icosphere_mesh(cx: f32, cy: f32, cz: f32, radius: f32, subdiv: u32) -> Vec<f3
         let mut c = verts[ic];
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let n = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        let cent = [
-            (a[0] + b[0] + c[0]) / 3.0,
-            (a[1] + b[1] + c[1]) / 3.0,
-            (a[2] + b[2] + c[2]) / 3.0,
-        ];
+        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let cent = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
         if n[0] * cent[0] + n[1] * cent[1] + n[2] * cent[2] < 0.0 {
             std::mem::swap(&mut b, &mut c);
         }
@@ -577,11 +470,7 @@ fn fs_hydrostatic_rest() {
     cli.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
     cli.send_ok("SURFTENS 0");
     cli.send_ok("FILL box 0 0 0 24 17 1");
-    cli.send_with_f32_payload(
-        "PROBES 2",
-        None,
-        &[12.5_f32, 2.5, 0.5, 12.5, 13.5, 0.5],
-    );
+    cli.send_with_f32_payload("PROBES 2", None, &[12.5_f32, 2.5, 0.5, 12.5, 13.5, 0.5]);
     cli.send_ok("START");
 
     let s0 = cli.send_ok("STEP 0 1 0");
@@ -600,14 +489,8 @@ fn fs_hydrostatic_rest() {
     let dp_exact = -gy * (13.5 - 2.5);
     let dp_rel_err = (dp_meas - dp_exact).abs() / dp_exact;
 
-    assert!(
-        max_u < 1.0e-4,
-        "fs_hydrostatic_rest residual max|u| = {max_u:.3e} >= 1e-4"
-    );
-    assert!(
-        mass_err < 1.0e-5,
-        "fs_hydrostatic_rest mass error = {mass_err:.3e} >= 1e-5"
-    );
+    assert!(max_u < 1.0e-4, "fs_hydrostatic_rest residual max|u| = {max_u:.3e} >= 1e-4");
+    assert!(mass_err < 1.0e-5, "fs_hydrostatic_rest mass error = {mass_err:.3e} >= 1e-5");
     assert!(
         dp_rel_err < 0.05,
         "fs_hydrostatic_rest dp_meas = {dp_meas:.6e} vs exact = {dp_exact:.6e} (rel err {dp_rel_err:.4})"
@@ -637,11 +520,7 @@ fn fs_laplace_droplet() {
     cli2.send_ok("INIT 56 56 1 0.1 0 0 0 0 0 0 fs=1");
     cli2.send_ok(&format!("SURFTENS {sigma2}"));
     let poly = circle_poly(28.0, 28.0, r2, 64);
-    let b_poly = cli2.send_with_f32_payload(
-        "FILL poly",
-        Some(&format!("POLY {}", poly.len() / 2)),
-        &poly,
-    );
+    let b_poly = cli2.send_with_f32_payload("FILL poly", Some(&format!("POLY {}", poly.len() / 2)), &poly);
     assert!(!b_poly.is_err, "FILL poly failed: {}", b_poly.first_line());
     cli2.send_with_f32_payload("PROBES 1", None, &[28.5_f32, 28.5, 0.5]);
     cli2.send_ok("START");
@@ -658,14 +537,8 @@ fn fs_laplace_droplet() {
     let dp2_exact = sigma2 / (r2 as f64);
     let dp2_err = (dp2_meas - dp2_exact).abs() / dp2_exact;
     assert!(max_u2 < 5.0e-4, "2D droplet max|u| = {max_u2:.3e} >= 5e-4");
-    assert!(
-        mass2_err < 1.0e-5,
-        "2D droplet mass_err = {mass2_err:.3e} >= 1e-5"
-    );
-    assert!(
-        dp2_err < 0.05,
-        "2D Laplace dp={dp2_meas:.6e} vs sigma/R={dp2_exact:.6e} (err={dp2_err:.4})"
-    );
+    assert!(mass2_err < 1.0e-5, "2D droplet mass_err = {mass2_err:.3e} >= 1e-5");
+    assert!(dp2_err < 0.05, "2D Laplace dp={dp2_meas:.6e} vs sigma/R={dp2_exact:.6e} (err={dp2_err:.4})");
 
     // --- 3D spherical droplet ---
     let mut cli3 = LbmClient::spawn(&[]);
@@ -674,11 +547,7 @@ fn fs_laplace_droplet() {
     cli3.send_ok("INIT 32 32 32 0.1 0 0 0 0 0 0 lattice=D3Q19 fp=FP32 les=0 fs=1");
     cli3.send_ok(&format!("SURFTENS {sigma3}"));
     let sphere = icosphere_mesh(16.0, 16.0, 16.0, r3, 2);
-    let b_mesh = cli3.send_with_f32_payload(
-        "FILL mesh",
-        Some(&format!("MESH {}", sphere.len() / 9)),
-        &sphere,
-    );
+    let b_mesh = cli3.send_with_f32_payload("FILL mesh", Some(&format!("MESH {}", sphere.len() / 9)), &sphere);
     assert!(!b_mesh.is_err, "FILL mesh failed: {}", b_mesh.first_line());
     cli3.send_with_f32_payload("PROBES 1", None, &[16.5_f32, 16.5, 16.5]);
     cli3.send_ok("START");
@@ -695,14 +564,8 @@ fn fs_laplace_droplet() {
     let dp3_exact = 2.0 * sigma3 / (r3 as f64);
     let dp3_err = (dp3_meas - dp3_exact).abs() / dp3_exact;
     assert!(max_u3 < 1.0e-3, "3D droplet max|u| = {max_u3:.3e} >= 1e-3");
-    assert!(
-        mass3_err < 1.0e-5,
-        "3D droplet mass_err = {mass3_err:.3e} >= 1e-5"
-    );
-    assert!(
-        dp3_err < 0.08,
-        "3D Laplace dp={dp3_meas:.6e} vs 2*sigma/R={dp3_exact:.6e} (err={dp3_err:.4})"
-    );
+    assert!(mass3_err < 1.0e-5, "3D droplet mass_err = {mass3_err:.3e} >= 1e-5");
+    assert!(dp3_err < 0.08, "3D Laplace dp={dp3_meas:.6e} vs 2*sigma/R={dp3_exact:.6e} (err={dp3_err:.4})");
 }
 
 // ============================================================================
@@ -757,10 +620,7 @@ fn fs_dam_break_front() {
     let s0 = cli.send_ok("STEP 0 1 1");
     let (_, mass0, _) = parse_fs_line(&s0);
     let x0_over_a = measure_front(&s0);
-    assert!(
-        (x0_over_a - 1.0).abs() < 1e-6,
-        "initial front X(0)/a = {x0_over_a}, expected 1.0"
-    );
+    assert!((x0_over_a - 1.0).abs() < 1e-6, "initial front X(0)/a = {x0_over_a}, expected 1.0");
 
     // tau = t * sqrt(2*g/a) = [1.0, 2.0, 2.5] -> t = [632, 1265, 1581]
     let targets: [(u64, f64); 3] = [(632, 1.45), (1265, 2.65), (1581, 3.28)];
@@ -777,10 +637,7 @@ fn fs_dam_break_front() {
         last_mass = mass_now;
         let x_over_a = measure_front(&sb);
         let rel_err = (x_over_a - ref_x_over_a).abs() / ref_x_over_a;
-        assert!(
-            x_over_a > prev_x,
-            "dam break front must advance monotonically: {x_over_a} <= {prev_x} at t={t_now}"
-        );
+        assert!(x_over_a > prev_x, "dam break front must advance monotonically: {x_over_a} <= {prev_x} at t={t_now}");
         assert!(
             rel_err < 0.20,
             "dam break t={t_now}: X/a = {x_over_a:.3} vs Martin & Moyce {ref_x_over_a:.3} (rel_err={rel_err:.3})"
@@ -791,10 +648,7 @@ fn fs_dam_break_front() {
     cli.quit();
 
     let mass_err = (last_mass - mass0).abs() / mass0;
-    assert!(
-        mass_err < 1.0e-4,
-        "fs_dam_break_front mass error = {mass_err:.3e} >= 1e-4"
-    );
+    assert!(mass_err < 1.0e-4, "fs_dam_break_front mass error = {mass_err:.3e} >= 1e-4");
 }
 
 // ============================================================================
@@ -936,11 +790,7 @@ fn fs_capillary_wave() {
     cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
     cli.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
     cli.send_ok(&format!("SURFTENS {sigma}"));
-    let bp = cli.send_with_f32_payload(
-        "FILL poly",
-        Some(&format!("POLY {}", poly.len() / 2)),
-        &poly,
-    );
+    let bp = cli.send_with_f32_payload("FILL poly", Some(&format!("POLY {}", poly.len() / 2)), &poly);
     assert!(!bp.is_err, "FILL poly failed: {}", bp.first_line());
     cli.send_ok(&format!("SLICE z 0 {nx} {ny}"));
     cli.send_ok("START");
@@ -1074,11 +924,7 @@ fn particles_passive_follow_poiseuille() {
         let vx_err = (vx_meas - u_exact).abs() / u_exact;
         let dx_err = (dx_rate - u_exact).abs() / u_exact;
 
-        assert!(
-            (p[1] - y).abs() < 1e-5,
-            "particle {idx} drifted vertically: {} vs {y}",
-            p[1]
-        );
+        assert!((p[1] - y).abs() < 1e-5, "particle {idx} drifted vertically: {} vs {y}", p[1]);
         assert!(
             vx_err < 0.02 && dx_err < 0.02,
             "particle {idx} at y={y}: vx={vx_meas:.6e}, dx/dt={dx_rate:.6e}, exact={u_exact:.6e}"
@@ -1086,10 +932,7 @@ fn particles_passive_follow_poiseuille() {
     }
 
     let mom_diff = (part_b[1] - ctrl_b[1]).abs() / ctrl_b[1].abs().max(1e-12);
-    assert!(
-        mom_diff < 1.0e-6,
-        "passive tracers perturbed fluid momentum by rel_diff={mom_diff:.3e}"
-    );
+    assert!(mom_diff < 1.0e-6, "passive tracers perturbed fluid momentum by rel_diff={mom_diff:.3e}");
 }
 
 // ============================================================================
@@ -1117,9 +960,7 @@ fn particles_stokes_settling() {
     let d = 0.4_f64;
 
     let mut cli = LbmClient::spawn(&[]);
-    cli.send_ok(&format!(
-        "INIT {nx} {ny} {nz} {nu} 0 {gy} 0 0 0 0 lattice=D3Q19 fp=FP32 les=0"
-    ));
+    cli.send_ok(&format!("INIT {nx} {ny} {nz} {nu} 0 {gy} 0 0 0 0 lattice=D3Q19 fp=FP32 les=0"));
     cli.send_ok("BOUNDARY x0 periodic 0 0 0 1 1");
     cli.send_ok("BOUNDARY x1 periodic 0 0 0 1 1");
     cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
@@ -1234,11 +1075,7 @@ fn particles_momentum_balance() {
         let p60 = parse_part_line(&s60, 0)[0];
         let b60 = parse_budget_vals(&cli.send_ok("BUDGET"));
 
-        assert!(
-            p60[3] > 0.0 && (p60[3] as f64) < vx0,
-            "particle failed to decelerate by drag: vx(60) = {}",
-            p60[3]
-        );
+        assert!(p60[3] > 0.0 && (p60[3] as f64) < vx0, "particle failed to decelerate by drag: vx(60) = {}", p60[3]);
         assert!(b60[5] > 0.0, "fluid failed to gain +x momentum: {}", b60[5]);
         let p_tot = b60[5] + mp * (p60[3] as f64);
         let p_init = mp * vx0;
@@ -1286,12 +1123,7 @@ fn particles_momentum_balance() {
         );
     }
     for i in 0..8 {
-        assert!(
-            (b_s2[i] - b_s1[i]).abs() < 1.0e-5,
-            "2,1,1 vs 1,1,1 budget[{i}] mismatch: {} vs {}",
-            b_s2[i],
-            b_s1[i]
-        );
+        assert!((b_s2[i] - b_s1[i]).abs() < 1.0e-5, "2,1,1 vs 1,1,1 budget[{i}] mismatch: {} vs {}", b_s2[i], b_s1[i]);
     }
 
     // --- Part B: Nonzero-gravity exact total impulse balance ---
@@ -1323,9 +1155,7 @@ fn particles_momentum_balance() {
 
     // Regression (Finding 1): thermal=1 natural convection updates T during part_step_all and agrees 1,1,1 vs 2,1,1.
     let run_thermal_part = |split: Option<&str>| -> [f32; 6] {
-        let envs = split
-            .map(|s| vec![("OMP_LBM_SPLIT", s)])
-            .unwrap_or_default();
+        let envs = split.map(|s| vec![("OMP_LBM_SPLIT", s)]).unwrap_or_default();
         let mut cli = LbmClient::spawn(&envs);
         cli.send_ok("INIT 32 32 1 0.05 0 -1e-3 0 0.1 0.05 0 thermal=1");
         cli.send_ok("BOUNDARY x0 twall 0 0 0 1 1.5");
@@ -1361,20 +1191,14 @@ fn particles_momentum_balance() {
 
     // Regression (Finding 2): fast coupled particle crossing split seam preserves halo_w=2 parity.
     let run_seam_cross = |split: Option<&str>| -> ([f32; 6], f64) {
-        let envs = split
-            .map(|s| vec![("OMP_LBM_SPLIT", s)])
-            .unwrap_or_default();
+        let envs = split.map(|s| vec![("OMP_LBM_SPLIT", s)]).unwrap_or_default();
         let mut cli = LbmClient::spawn(&envs);
         cli.send_ok("INIT 32 32 1 0.1 0 0 0 0 0 0");
         cli.send_ok("BOUNDARY x0 periodic 0 0 0 1 1");
         cli.send_ok("BOUNDARY x1 periodic 0 0 0 1 1");
         cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
         cli.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
-        let b = cli.send_with_f32_payload(
-            "PSEED 0 1 coupled 100.0 d=1.0 vx=0.6",
-            None,
-            &[15.7_f32, 16.0, 0.5],
-        );
+        let b = cli.send_with_f32_payload("PSEED 0 1 coupled 100.0 d=1.0 vx=0.6", None, &[15.7_f32, 16.0, 0.5]);
         assert!(!b.is_err, "seam coupled PSEED failed: {}", b.first_line());
         cli.send_ok("START");
         let step = cli.send_ok("STEP 10 1 0");
@@ -1396,10 +1220,7 @@ fn particles_momentum_balance() {
             sc_split[k]
         );
     }
-    assert!(
-        (px_single - px_split).abs() < 1.0e-4,
-        "fast coupled seam fluid Px mismatch: {px_single} vs {px_split}"
-    );
+    assert!((px_single - px_split).abs() < 1.0e-4, "fast coupled seam fluid Px mismatch: {px_single} vs {px_split}");
 
     // Regression (Finding 3): split closed-outer boundary exits farfield -X without wrapping to +X wall.
     let mut cli_exit = LbmClient::spawn(&[("OMP_LBM_SPLIT", "2,1,1")]);
@@ -1408,11 +1229,7 @@ fn particles_momentum_balance() {
     cli_exit.send_ok("BOUNDARY x1 wall 0 0 0 1 1");
     cli_exit.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
     cli_exit.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
-    let b_ex = cli_exit.send_with_f32_payload(
-        "PSEED 0 1 passive 1.0 vx=-0.6",
-        None,
-        &[0.35_f32, 8.0, 0.5],
-    );
+    let b_ex = cli_exit.send_with_f32_payload("PSEED 0 1 passive 1.0 vx=-0.6", None, &[0.35_f32, 8.0, 0.5]);
     assert!(!b_ex.is_err, "split exit PSEED failed: {}", b_ex.first_line());
     cli_exit.send_ok("START");
     let st_ex = cli_exit.send_ok("STEP 3 1 0");
@@ -1443,11 +1260,7 @@ fn lbm_split_bitwise_fp32() {
         budgets: Vec<[f64; 8]>,
     }
 
-    let run_case = |init_cmd: &str,
-                    is_3d: bool,
-                    split_env: &str,
-                    with_save_restore: bool|
-     -> CanonicalOut {
+    let run_case = |init_cmd: &str, is_3d: bool, split_env: &str, with_save_restore: bool| -> CanonicalOut {
         let mut cli = LbmClient::spawn(&[("OMP_LBM_SPLIT", split_env)]);
         cli.send_ok(init_cmd);
         cli.send_ok("BOUNDARY x0 farfield 0.04 0 0 1 1");
@@ -1459,33 +1272,17 @@ fn lbm_split_bitwise_fp32() {
             cli.send_ok("BOUNDARY z1 wall 0 0 0 1 1");
             cli.send_ok("INITFLOW 0.04 0 0 1");
             let m = cube_mesh(0.0, 0.0, 0.0, 2.5);
-            cli.send_with_f32_payload(
-                "OBJECT 0 mesh 0",
-                Some(&format!("MESH {}", m.len() / 9)),
-                &m,
-            );
+            cli.send_with_f32_payload("OBJECT 0 mesh 0", Some(&format!("MESH {}", m.len() / 9)), &m);
             cli.send_ok("POSE 0 8 8 8 1 0 0 0 0 0 0 0 0 0");
-            cli.send_with_f32_payload(
-                "PROBES 2",
-                None,
-                &[4.5_f32, 8.5, 8.5, 12.5, 8.5, 8.5],
-            );
+            cli.send_with_f32_payload("PROBES 2", None, &[4.5_f32, 8.5, 8.5, 12.5, 8.5, 8.5]);
             cli.send_ok("SLICE y 8 16 16");
             cli.send_ok("VOLUME 16 16 16");
         } else {
             cli.send_ok("INITFLOW 0.04 0 0 1");
             let sq = square_poly(0.0, 0.0, 3.0);
-            cli.send_with_f32_payload(
-                "OBJECT 0 poly 0",
-                Some(&format!("POLY {}", sq.len() / 2)),
-                &sq,
-            );
+            cli.send_with_f32_payload("OBJECT 0 poly 0", Some(&format!("POLY {}", sq.len() / 2)), &sq);
             cli.send_ok("POSE 0 12 12 0.5 1 0 0 0 0 0 0 0 0 0");
-            cli.send_with_f32_payload(
-                "PROBES 2",
-                None,
-                &[6.5_f32, 12.5, 0.5, 18.5, 12.5, 0.5],
-            );
+            cli.send_with_f32_payload("PROBES 2", None, &[6.5_f32, 12.5, 0.5, 18.5, 12.5, 0.5]);
             cli.send_ok("SLICE z 0 24 24");
         }
         cli.send_ok("START");
@@ -1518,25 +1315,13 @@ fn lbm_split_bitwise_fp32() {
                 }
             }
         }
-        CanonicalOut {
-            proto_lines,
-            payloads,
-            budgets: vec![budget],
-        }
+        CanonicalOut { proto_lines, payloads, budgets: vec![budget] }
     };
 
     let assert_bitwise_eq = |label: &str, ref_out: &CanonicalOut, split_out: &CanonicalOut| {
-        assert_eq!(
-            ref_out.proto_lines, split_out.proto_lines,
-            "{label}: canonicalized protocol lines differ"
-        );
+        assert_eq!(ref_out.proto_lines, split_out.proto_lines, "{label}: canonicalized protocol lines differ");
         assert_eq!(ref_out.payloads.len(), split_out.payloads.len());
-        for (idx, (a, b)) in ref_out
-            .payloads
-            .iter()
-            .zip(split_out.payloads.iter())
-            .enumerate()
-        {
+        for (idx, (a, b)) in ref_out.payloads.iter().zip(split_out.payloads.iter()).enumerate() {
             assert_eq!(a.len(), b.len());
             let mut max_diff = 0.0_f32;
             let mut bit_mismatches = 0_usize;
@@ -1556,61 +1341,28 @@ fn lbm_split_bitwise_fp32() {
         }
         for i in 0..8 {
             let d = (ref_out.budgets[0][i] - split_out.budgets[0][i]).abs();
-            assert!(
-                d < 1.0e-11,
-                "{label} budget[{i}] diff = {d:.3e}"
-            );
+            assert!(d < 1.0e-11, "{label} budget[{i}] diff = {d:.3e}");
         }
     };
 
     // D2Q9 with SAVE/RESTORE
-    let d2_ref = run_case(
-        "INIT 24 24 1 0.05 0 0 0 0 0 0 lattice=D2Q9 fp=FP32 les=0",
-        false,
-        "1,1,1",
-        true,
-    );
+    let d2_ref = run_case("INIT 24 24 1 0.05 0 0 0 0 0 0 lattice=D2Q9 fp=FP32 les=0", false, "1,1,1", true);
     for split in ["2,1,1", "2,2,1"] {
-        let d2_s = run_case(
-            "INIT 24 24 1 0.05 0 0 0 0 0 0 lattice=D2Q9 fp=FP32 les=0",
-            false,
-            split,
-            true,
-        );
+        let d2_s = run_case("INIT 24 24 1 0.05 0 0 0 0 0 0 lattice=D2Q9 fp=FP32 les=0", false, split, true);
         assert_bitwise_eq(&format!("D2Q9 {split}"), &d2_ref, &d2_s);
     }
 
     // D3Q19
-    let d3_19_ref = run_case(
-        "INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q19 fp=FP32 les=1",
-        true,
-        "1,1,1",
-        false,
-    );
+    let d3_19_ref = run_case("INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q19 fp=FP32 les=1", true, "1,1,1", false);
     for split in ["2,1,1", "2,2,1", "2,2,2"] {
-        let d3_19_s = run_case(
-            "INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q19 fp=FP32 les=1",
-            true,
-            split,
-            false,
-        );
+        let d3_19_s = run_case("INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q19 fp=FP32 les=1", true, split, false);
         assert_bitwise_eq(&format!("D3Q19 {split}"), &d3_19_ref, &d3_19_s);
     }
 
     // D3Q27
-    let d3_27_ref = run_case(
-        "INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q27 fp=FP32 les=1",
-        true,
-        "1,1,1",
-        false,
-    );
+    let d3_27_ref = run_case("INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q27 fp=FP32 les=1", true, "1,1,1", false);
     for split in ["2,1,1", "2,2,2"] {
-        let d3_27_s = run_case(
-            "INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q27 fp=FP32 les=1",
-            true,
-            split,
-            false,
-        );
+        let d3_27_s = run_case("INIT 16 16 16 0.05 0 0 0 0 0 0 lattice=D3Q27 fp=FP32 les=1", true, split, false);
         assert_bitwise_eq(&format!("D3Q27 {split}"), &d3_27_ref, &d3_27_s);
     }
 }
@@ -1632,9 +1384,7 @@ fn lbm_fp16s_vs_fp32_cylinder() {
     let sphere = icosphere_mesh(0.0, 0.0, 0.0, 4.0, 2);
     let run_fp = |fp: &str| -> (f64, f64) {
         let mut cli = LbmClient::spawn(&[]);
-        cli.send_ok(&format!(
-            "INIT 40 24 24 0.02 0 0 0 0 0 0 lattice=D3Q19 fp={fp} les=1"
-        ));
+        cli.send_ok(&format!("INIT 40 24 24 0.02 0 0 0 0 0 0 lattice=D3Q19 fp={fp} les=1"));
         cli.send_ok("BOUNDARY x0 farfield 0.05 0 0 1 1");
         cli.send_ok("BOUNDARY x1 farfield 0.05 0 0 1 1");
         cli.send_ok("BOUNDARY y0 periodic 0 0 0 1 1");
@@ -1642,11 +1392,7 @@ fn lbm_fp16s_vs_fp32_cylinder() {
         cli.send_ok("BOUNDARY z0 periodic 0 0 0 1 1");
         cli.send_ok("BOUNDARY z1 periodic 0 0 0 1 1");
         cli.send_ok("INITFLOW 0.05 0 0 1");
-        cli.send_with_f32_payload(
-            "OBJECT 0 mesh 0",
-            Some(&format!("MESH {}", sphere.len() / 9)),
-            &sphere,
-        );
+        cli.send_with_f32_payload("OBJECT 0 mesh 0", Some(&format!("MESH {}", sphere.len() / 9)), &sphere);
         cli.send_ok("POSE 0 14 12 12 1 0 0 0 0 0 0 0 0 0");
         cli.send_ok("START");
         let s = cli.send_ok("STEP 300 1 0");
@@ -1677,18 +1423,14 @@ fn lbm_fp16s_vs_fp32_cylinder() {
 #[test]
 fn lbm_runtime_agreement() {
     let devs = discover_devices();
-    let wgpu_dev = devs
-        .iter()
-        .find(|d| d.runtime == "wgpu" && d.is_gpu)
-        .or_else(|| devs.iter().find(|d| d.runtime == "wgpu"));
+    let wgpu_dev =
+        devs.iter().find(|d| d.runtime == "wgpu" && d.is_gpu).or_else(|| devs.iter().find(|d| d.runtime == "wgpu"));
     let cuda_dev = devs.iter().find(|d| d.runtime == "cuda");
 
     let (Some(wdev), Some(cdev)) = (wgpu_dev, cuda_dev) else {
         eprintln!(
             "skipping lbm_runtime_agreement: requires both wgpu and cuda runtimes (found: {:?})",
-            devs.iter()
-                .map(|d| format!("{}:{}({})", d.id, d.runtime, d.name))
-                .collect::<Vec<_>>()
+            devs.iter().map(|d| format!("{}:{}({})", d.id, d.runtime, d.name)).collect::<Vec<_>>()
         );
         return;
     };
@@ -1696,9 +1438,7 @@ fn lbm_runtime_agreement() {
     let sphere = icosphere_mesh(0.0, 0.0, 0.0, 4.0, 2);
     let run_dev = |dev_id: usize| -> (f64, f64) {
         let mut cli = LbmClient::spawn(&[]);
-        cli.send_ok(&format!(
-            "INIT 32 24 24 0.04 0 0 0 0 0 {dev_id} lattice=D3Q19 fp=FP32 les=1"
-        ));
+        cli.send_ok(&format!("INIT 32 24 24 0.04 0 0 0 0 0 {dev_id} lattice=D3Q19 fp=FP32 les=1"));
         cli.send_ok("BOUNDARY x0 farfield 0.05 0 0 1 1");
         cli.send_ok("BOUNDARY x1 farfield 0.05 0 0 1 1");
         cli.send_ok("BOUNDARY y0 periodic 0 0 0 1 1");
@@ -1706,11 +1446,7 @@ fn lbm_runtime_agreement() {
         cli.send_ok("BOUNDARY z0 periodic 0 0 0 1 1");
         cli.send_ok("BOUNDARY z1 periodic 0 0 0 1 1");
         cli.send_ok("INITFLOW 0.05 0 0 1");
-        cli.send_with_f32_payload(
-            "OBJECT 0 mesh 0",
-            Some(&format!("MESH {}", sphere.len() / 9)),
-            &sphere,
-        );
+        cli.send_with_f32_payload("OBJECT 0 mesh 0", Some(&format!("MESH {}", sphere.len() / 9)), &sphere);
         cli.send_ok("POSE 0 12 12 12 1 0 0 0 0 0 0 0 0 0");
         cli.send_ok("START");
         let s = cli.send_ok("STEP 200 1 0");
@@ -1746,20 +1482,13 @@ fn protocol_v3_compatibility_matrix() {
 
     let check_alive = |cli: &mut LbmClient| {
         let h = cli.send_ok("HELLO");
-        assert!(
-            h.first_line().starts_with("HELLO proto=3"),
-            "unexpected HELLO after ERR: {}",
-            h.first_line()
-        );
+        assert!(h.first_line().starts_with("HELLO proto=3"), "unexpected HELLO after ERR: {}", h.first_line());
     };
 
     // --- Session 1: fs=1 + thermal=1 rejected, then valid fs=1 session tests all §12 ERR rules ---
     let mut cli = LbmClient::spawn(&[]);
     let e_init = cli.send_err("INIT 16 16 1 0.05 0 0 0 0 0 0 fs=1 thermal=1");
-    assert_eq!(
-        e_init,
-        "ERR INIT: free surface (fs=1) cannot be combined with the thermal lattice (thermal=1)"
-    );
+    assert_eq!(e_init, "ERR INIT: free surface (fs=1) cannot be combined with the thermal lattice (thermal=1)");
     check_alive(&mut cli);
 
     cli.send_ok("INIT 16 16 1 0.05 0 0 0 0 0 0 fs=1");
@@ -1772,20 +1501,14 @@ fn protocol_v3_compatibility_matrix() {
 
     let b_src = cli.send_with_f32_payload("SOURCE 0 1 0.1 0 1", None, &[8.0_f32, 8.0, 0.5]);
     assert!(b_src.is_err);
-    assert_eq!(
-        b_src.first_line(),
-        "ERR SOURCE: sources are not supported with free surface (fs=1)"
-    );
+    assert_eq!(b_src.first_line(), "ERR SOURCE: sources are not supported with free surface (fs=1)");
     check_alive(&mut cli);
 
     let sq = square_poly(0.0, 0.0, 2.0);
     let b_obj = cli.send_with_f32_payload("OBJECT 0 poly 0", Some("POLY 4"), &sq);
     assert!(!b_obj.is_err, "valid OBJECT failed: {}", b_obj.first_line());
 
-    assert_eq!(
-        cli.send_err("QWALL 0 0.1"),
-        "ERR QWALL: wall heat sources are not supported with free surface (fs=1)"
-    );
+    assert_eq!(cli.send_err("QWALL 0 0.1"), "ERR QWALL: wall heat sources are not supported with free surface (fs=1)");
     check_alive(&mut cli);
 
     assert_eq!(
@@ -1805,10 +1528,7 @@ fn protocol_v3_compatibility_matrix() {
         &[8.0_f32, 8.0, 0.5, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
     );
     assert!(b_ibm.is_err);
-    assert_eq!(
-        b_ibm.first_line(),
-        "ERR IBM: immersed boundary markers are not supported with free surface (fs=1)"
-    );
+    assert_eq!(b_ibm.first_line(), "ERR IBM: immersed boundary markers are not supported with free surface (fs=1)");
     check_alive(&mut cli);
 
     let b_pcpl = cli.send_with_f32_payload("PSEED 0 1 coupled 2.0", None, &[4.0_f32, 4.0, 0.5]);
@@ -1819,16 +1539,10 @@ fn protocol_v3_compatibility_matrix() {
     );
     check_alive(&mut cli);
 
-    assert!(
-        cli.send_err("SURFTENS -0.01").contains("SURFTENS"),
-        "expected negative SURFTENS error"
-    );
+    assert!(cli.send_err("SURFTENS -0.01").contains("SURFTENS"), "expected negative SURFTENS error");
     check_alive(&mut cli);
 
-    assert_eq!(
-        cli.send_err("PREMOVE 99"),
-        "ERR PREMOVE: unknown particle set 99"
-    );
+    assert_eq!(cli.send_err("PREMOVE 99"), "ERR PREMOVE: unknown particle set 99");
     check_alive(&mut cli);
 
     // Valid passive particles + FILL + static POSE + START
@@ -1842,15 +1556,9 @@ fn protocol_v3_compatibility_matrix() {
     cli.send_ok("POSE 0 13 13 0.5 1 0 0 0 0.005 0 0 0 0 0");
     cli.send_ok("POSE 0 12 13 0.5 1 0 0 0 0 0 0 0 0 0");
     let step_mv = cli.send_ok("STEP 2 1 0");
-    let force_line = step_mv
-        .find_prefix("F 0 ")
-        .expect("F 0 report after fs=1 POSE move");
+    let force_line = step_mv.find_prefix("F 0 ").expect("F 0 report after fs=1 POSE move");
     assert!(
-        force_line
-            .body
-            .split_whitespace()
-            .skip(2)
-            .all(|s| s.parse::<f64>().is_ok_and(|v| v.is_finite())),
+        force_line.body.split_whitespace().skip(2).all(|s| s.parse::<f64>().is_ok_and(|v| v.is_finite())),
         "non-finite fs=1 moving F 0: {}",
         force_line.body
     );
@@ -1868,10 +1576,7 @@ fn protocol_v3_compatibility_matrix() {
     cli.send_ok("POSE 0 13 13 0.5 1 0 0 0 0 0 0 0 0 0");
 
     let e_save = cli.send_err("SAVE");
-    assert!(
-        e_save.starts_with("ERR SAVE: free surface (fs=1)"),
-        "unexpected SAVE err: {e_save}"
-    );
+    assert!(e_save.starts_with("ERR SAVE: free surface (fs=1)"), "unexpected SAVE err: {e_save}");
     check_alive(&mut cli);
 
     let s = cli.send_ok("STEP 2 1 0");
@@ -1887,16 +1592,10 @@ fn protocol_v3_compatibility_matrix() {
     );
     check_alive(&mut cli_th);
 
-    assert_eq!(
-        cli_th.send_err("FILL box 0 0 0 4 4 1"),
-        "ERR FILL: free surface is not enabled (fs=1 required)"
-    );
+    assert_eq!(cli_th.send_err("FILL box 0 0 0 4 4 1"), "ERR FILL: free surface is not enabled (fs=1 required)");
     check_alive(&mut cli_th);
 
-    assert_eq!(
-        cli_th.send_err("SURFTENS 0.01"),
-        "ERR SURFTENS: free surface is not enabled (fs=1 required)"
-    );
+    assert_eq!(cli_th.send_err("SURFTENS 0.01"), "ERR SURFTENS: free surface is not enabled (fs=1 required)");
     check_alive(&mut cli_th);
 
     // PSEED is supported with fs=0 & thermal=1
@@ -1935,11 +1634,7 @@ fn startup_ramp_removes_impulsive_pressure_wave() {
         if ramp > 0 {
             cli.send_ok(&format!("STARTUP ramp={ramp}"));
         }
-        cli.send_with_f32_payload(
-            "OBJECT 0 poly 0",
-            Some(&format!("POLY {}", poly.len() / 2)),
-            &poly,
-        );
+        cli.send_with_f32_payload("OBJECT 0 poly 0", Some(&format!("POLY {}", poly.len() / 2)), &poly);
         cli.send_ok("POSE 0 80 60 0.5 1 0 0 0 0 0 0 0 0 0");
         cli.send_with_f32_payload("PROBES 1", None, &[40.5_f32, 60.5, 0.5]);
         cli.send_ok("START");
@@ -2024,10 +1719,7 @@ fn startup_hydrostatic_free_surface_starts_at_rest() {
         (dp1_h - dp_exact).abs() < 0.05 * dp_exact,
         "hydrostatic start: dp after 300 steps {dp1_h:.4e} vs exact {dp_exact:.4e}"
     );
-    assert!(
-        mass_err_h < 1.0e-5,
-        "hydrostatic start: mass error {mass_err_h:.3e}"
-    );
+    assert!(mass_err_h < 1.0e-5, "hydrostatic start: mass error {mass_err_h:.3e}");
     assert!(
         umax_h < 0.2 * umax_u,
         "hydrostatic start: max|u| {umax_h:.3e} not well below the uniform start's {umax_u:.3e}"
@@ -2140,10 +1832,7 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
         ur_l < 0.2 * ur_u,
         "Laplace start: mean radial velocity {ur_l:.3e} not well below the uniform start's {ur_u:.3e}"
     );
-    assert!(
-        umax_l < umax_u,
-        "Laplace start: max|u| {umax_l:.3e} above the uniform start's {umax_u:.3e}"
-    );
+    assert!(umax_l < umax_u, "Laplace start: max|u| {umax_l:.3e} above the uniform start's {umax_u:.3e}");
     assert!(mass_err_l < 1.0e-5, "Laplace start: mass error {mass_err_l:.3e}");
 
     // 3D sphere: the initial jump only

@@ -35,7 +35,10 @@ use super::env::{self, EnvSettings, GroundMode};
 use super::export::write_png;
 use super::live;
 use super::pt::{ColorMode, PathTracer, PtCamera, PtOptions, PtRender, SceneUpdate};
-use super::pt_scene::{self, Environment, HdriMap, NONE, PtCapsule, PtGeometry, PtLighting, PtMaterial, PtSphere, PtTri, Stage, SunLight, TexCorners, TexImage, srgb_to_linear};
+use super::pt_scene::{
+    self, Environment, HdriMap, NONE, PtCapsule, PtGeometry, PtLighting, PtMaterial, PtSphere, PtTri, Stage, SunLight,
+    TexCorners, TexImage, srgb_to_linear,
+};
 use super::scene::apply_cmap;
 use super::volume::{PtVolume, TF_LUT, VolumeGrid};
 use rayon::prelude::*;
@@ -88,7 +91,17 @@ fn white() -> [u8; 4] {
 /// An orthographic camera in render space looking along `f` (unit) at the render-space origin from distance 3, with `half`
 /// render units from the axis to the left / right image edge.
 fn ortho_cam(f: [f32; 3], r: [f32; 3], u: [f32; 3], half: f32, w: u32, h: u32) -> PtCamera {
-    PtCamera { o: [-3.0 * f[0], -3.0 * f[1], -3.0 * f[2]], f, r, u, c: [w as f32 * 0.5, h as f32 * 0.5], scale: w as f32 * 0.5 / half, ortho: true, width: w, height: h }
+    PtCamera {
+        o: [-3.0 * f[0], -3.0 * f[1], -3.0 * f[2]],
+        f,
+        r,
+        u,
+        c: [w as f32 * 0.5, h as f32 * 0.5],
+        scale: w as f32 * 0.5 / half,
+        ortho: true,
+        width: w,
+        height: h,
+    }
 }
 
 /// Opts for the analytic tests: no jitter noise is not needed, so the default jitter stays; only the tone curve is neutral.
@@ -174,7 +187,10 @@ pub fn delta_e2000(c1: [u8; 3], c2: [u8; 3]) -> f64 {
     } else {
         0.5 * (hp1 + hp2 - 360.0)
     };
-    let t = 1.0 - 0.17 * (hp - 30.0).to_radians().cos() + 0.24 * (2.0 * hp).to_radians().cos() + 0.32 * (3.0 * hp + 6.0).to_radians().cos() - 0.20 * (4.0 * hp - 63.0).to_radians().cos();
+    let t = 1.0 - 0.17 * (hp - 30.0).to_radians().cos()
+        + 0.24 * (2.0 * hp).to_radians().cos()
+        + 0.32 * (3.0 * hp + 6.0).to_radians().cos()
+        - 0.20 * (4.0 * hp - 63.0).to_radians().cos();
     let sl = 1.0 + 0.015 * (lp - 50.0).powi(2) / (20.0 + (lp - 50.0).powi(2)).sqrt();
     let sc = 1.0 + 0.045 * cp;
     let sh = 1.0 + 0.015 * cp * t;
@@ -200,7 +216,15 @@ fn plane_geom(h: f64, white_rgba: [u8; 4], val: Option<&dyn Fn(f64) -> f32>) -> 
     let c = [[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]];
     let vv = |p: [f64; 3]| val.map_or(f32::NAN, |f| f(p[0]));
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| c[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [white_rgba; 3], val: idx.map(|i| vv(c[i])), mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v: idx.map(|i| c[i]),
+            n: [[0.0, 0.0, 1.0]; 3],
+            rgba: [white_rgba; 3],
+            val: idx.map(|i| vv(c[i])),
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     g
 }
@@ -211,7 +235,11 @@ fn octasphere(level: u32, q: [f64; 4]) -> PtGeometry {
     let rot = |v: [f64; 3]| {
         let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
         let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])];
-        [v[0] + w * t[0] + (y * t[2] - z * t[1]), v[1] + w * t[1] + (z * t[0] - x * t[2]), v[2] + w * t[2] + (x * t[1] - y * t[0])]
+        [
+            v[0] + w * t[0] + (y * t[2] - z * t[1]),
+            v[1] + w * t[1] + (z * t[0] - x * t[2]),
+            v[2] + w * t[2] + (x * t[1] - y * t[0]),
+        ]
     };
     let ax = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
     let faces = [[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
@@ -228,7 +256,15 @@ fn octasphere(level: u32, q: [f64; 4]) -> PtGeometry {
     let mut g = PtGeometry::default();
     for t in tris {
         let v = t.map(rot);
-        g.tris.push(PtTri { v, n: v.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v,
+            n: v.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+            rgba: [white(); 3],
+            val: [f32::NAN; 3],
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     g
 }
@@ -243,7 +279,14 @@ fn furnace(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     let table = [(0.1f64, 0.9718f64), (0.5, 0.7002), (1.0, 0.4096)];
     let mut rows = vec![];
     let mut pass = true;
-    let mut run = |label: &str, mat: PtMaterial, depth: u32, comp: bool, expect: f64, tol: f64, extra: Value| -> Result<(), String> {
+    let mut run = |label: &str,
+                   mat: PtMaterial,
+                   depth: u32,
+                   comp: bool,
+                   expect: f64,
+                   tol: f64,
+                   extra: Value|
+     -> Result<(), String> {
         let geom = sphere_geom(1.0, mat);
         let sc = pt.prepare(&geom, &light, BuildQuality::Fast)?;
         let rs = sc.space().radius as f32;
@@ -276,7 +319,15 @@ fn furnace(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         run(&format!("dielectric base alpha {alpha}"), PtMaterial::pbr(0.0, r), 6, true, 1.0, 0.01, json!({}))?;
         // the uncompensated lobe: the mean over the disc of the directional albedo, which is E-bar (the disc seen along the
         // axis weights mu by 2 mu dmu)
-        run(&format!("metal alpha {alpha} uncompensated"), PtMaterial::pbr(1.0, r), 6, false, ebar_cpu, 0.01, json!({"ebar_cpu_quadrature": ebar_cpu, "ebar_table": ebar_table, "cpu_vs_table": rel(ebar_cpu, ebar_table)}))?;
+        run(
+            &format!("metal alpha {alpha} uncompensated"),
+            PtMaterial::pbr(1.0, r),
+            6,
+            false,
+            ebar_cpu,
+            0.01,
+            json!({"ebar_cpu_quadrature": ebar_cpu, "ebar_table": ebar_table, "cpu_vs_table": rel(ebar_cpu, ebar_table)}),
+        )?;
     }
     run("glass ior 1.5", PtMaterial::glass(1.5), 64, true, 1.0, 0.01, json!({}))?;
     // a colored, compensated metal: per channel the disc mean 2 int E_c(mu) mu dmu with E_c = E_F(mu; f0) (1 + f0 (1 - E_1) / E_1)
@@ -331,7 +382,11 @@ fn lambert(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     for (kind, radius) in [("delta sun", 0.0), ("sun cone", pt_scene::SUN_RADIUS)] {
         for theta_deg in [0.0f64, 30.0, 60.0, 80.0] {
             let th = theta_deg.to_radians();
-            let light = PtLighting { sun: Some(SunLight { dir: [th.sin(), 0.0, th.cos()], irradiance: e, radius, color: [1.0; 3] }), env: Environment::Uniform([0.0; 3]), stage: Stage::default() };
+            let light = PtLighting {
+                sun: Some(SunLight { dir: [th.sin(), 0.0, th.cos()], irradiance: e, radius, color: [1.0; 3] }),
+                env: Environment::Uniform([0.0; 3]),
+                stage: Stage::default(),
+            };
             let sc = pt.prepare(&geom, &light, BuildQuality::Fast)?;
             let rs = sc.space().radius as f32;
             let cam = ortho_cam([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5 / rs, w, h);
@@ -353,7 +408,16 @@ fn lambert(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     // Uniform environment has zero variance on a flat Lambert plane; 0.27 deg sun cone at 30 deg has 6-sigma SE < 4e-5 -> 2e-3.
     {
         let (th, l_env) = (30f64.to_radians(), 0.4f32);
-        let light = PtLighting { sun: Some(SunLight { dir: [th.sin(), 0.0, th.cos()], irradiance: e, radius: pt_scene::SUN_RADIUS, color: [1.0; 3] }), env: Environment::Uniform([l_env; 3]), stage: Stage::default() };
+        let light = PtLighting {
+            sun: Some(SunLight {
+                dir: [th.sin(), 0.0, th.cos()],
+                irradiance: e,
+                radius: pt_scene::SUN_RADIUS,
+                color: [1.0; 3],
+            }),
+            env: Environment::Uniform([l_env; 3]),
+            stage: Stage::default(),
+        };
         let sc = pt.prepare(&geom, &light, BuildQuality::Fast)?;
         let rs = sc.space().radius as f32;
         let cam = ortho_cam([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5 / rs, w, h);
@@ -382,7 +446,15 @@ fn random_geom(rng: &mut Rng, nt: usize, ns: usize, nc: usize) -> PtGeometry {
             let o = rng.unit();
             *p = [c[0] + s * o[0], c[1] + s * o[1], c[2] + s * o[2]];
         }
-        g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v,
+            n: [[0.0, 0.0, 1.0]; 3],
+            rgba: [white(); 3],
+            val: [f32::NAN; 3],
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     for _ in 0..ns {
         let c = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
@@ -392,7 +464,13 @@ fn random_geom(rng: &mut Rng, nt: usize, ns: usize, nc: usize) -> PtGeometry {
         let a = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
         let d = rng.unit();
         let l = rng.range(0.05, 0.5);
-        g.capsules.push(PtCapsule { a, b: [a[0] + l * d[0], a[1] + l * d[1], a[2] + l * d[2]], r: rng.range(0.01, 0.06), rgba: white(), mat: 0 });
+        g.capsules.push(PtCapsule {
+            a,
+            b: [a[0] + l * d[0], a[1] + l * d[1], a[2] + l * d[2]],
+            r: rng.range(0.01, 0.06),
+            rgba: white(),
+            mat: 0,
+        });
     }
     g
 }
@@ -538,7 +616,15 @@ fn incidence_cos(cpu: &super::pt_scene::PtCpu, kind: u32, slot: u32, o: [f32; 3]
     dot64(n, d).abs().max(1e-6)
 }
 
-fn bvh_case(pt: &PathTracer, name: &'static str, nt: usize, ns: usize, nc: usize, nrays: usize, seed: u64) -> Result<BvhCase, String> {
+fn bvh_case(
+    pt: &PathTracer,
+    name: &'static str,
+    nt: usize,
+    ns: usize,
+    nc: usize,
+    nrays: usize,
+    seed: u64,
+) -> Result<BvhCase, String> {
     use super::accel::reference::{brute_force_capsules, brute_force_spheres, brute_force_triangles};
     let mut rng = Rng(seed);
     let geom = random_geom(&mut rng, nt, ns, nc);
@@ -649,7 +735,8 @@ fn bvh_case(pt: &PathTracer, name: &'static str, nt: usize, ns: usize, nc: usize
     // shadow rays: the any-hit traversal agrees with the closest hit of the same rays (occluded just beyond the hit, free just
     // before it and along a ray that hits nothing)
     let margin = |t: f32| 1e-4 * t.max(1e-3);
-    let before: Vec<f32> = gpu.iter().map(|g| if g.kind != pt_scene::NONE { (g.t - margin(g.t)).max(1e-30) } else { 1e30 }).collect();
+    let before: Vec<f32> =
+        gpu.iter().map(|g| if g.kind != pt_scene::NONE { (g.t - margin(g.t)).max(1e-30) } else { 1e30 }).collect();
     let after: Vec<f32> = gpu.iter().map(|g| if g.kind != pt_scene::NONE { g.t + margin(g.t) } else { 1e30 }).collect();
     let occ_before = pt.occluded_rays(&sc, &rays, &before)?;
     let occ_after = pt.occluded_rays(&sc, &rays, &after)?;
@@ -675,7 +762,9 @@ fn bvh(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     ];
     // ids identical (ties of two primitives at one f64 distance aside), no hit / miss disagreement, and the GPU t as close to the
     // f64 truth as the CPU f32 reference formula (or within 1e-5 relative)
-    let pass = cases.iter().all(|c| c.hit_miss_mismatch == 0 && c.id_mismatch_not_tie == 0 && c.gpu_worse == 0 && c.occluded_mismatch == 0);
+    let pass = cases.iter().all(|c| {
+        c.hit_miss_mismatch == 0 && c.id_mismatch_not_tie == 0 && c.gpu_worse == 0 && c.occluded_mismatch == 0
+    });
     let rows: Vec<Value> = cases
         .iter()
         .map(|c| {
@@ -683,7 +772,9 @@ fn bvh(pt: &PathTracer, quick: bool) -> Result<Value, String> {
                    "t_over_1e-5_vs_cpu_f32": c.t_over_tol, "max_rel_t_vs_cpu_f32": c.max_rel_t, "max_rel_err_gpu_vs_f64": c.max_err_gpu_vs_f64, "max_rel_err_cpu_f32_vs_f64": c.max_err_cpu_vs_f64, "max_cond_err_gpu": c.max_cond_err_gpu, "max_cond_err_cpu_f32": c.max_cond_err_cpu, "gpu_beyond_cond_tol": c.gpu_worse, "occluded_vs_closest_hit_mismatch": c.occluded_mismatch, "bvh_nodes": c.nodes, "bvh_build_and_upload_ms": c.build_ms, "gpu_trace_ms": c.gpu_ms})
         })
         .collect();
-    Ok(json!({"pass": pass, "tolerance_rel_t": 1e-5, "criterion": "same ids (f64 ties aside), same hit / miss, GPU t within 1e-5 relative of the f64 truth plus the rounding of the hit point (1e-6 render units) divided by the cosine of the incidence, or no worse than twice the error of the CPU f32 reference (the root of a sphere or cylinder at a near-grazing hit is ill-conditioned in f32)", "cases": rows}))
+    Ok(
+        json!({"pass": pass, "tolerance_rel_t": 1e-5, "criterion": "same ids (f64 ties aside), same hit / miss, GPU t within 1e-5 relative of the f64 truth plus the rounding of the hit point (1e-6 render units) divided by the cosine of the incidence, or no worse than twice the error of the CPU f32 reference (the root of a sphere or cylinder at a near-grazing hit is ill-conditioned in f32)", "cases": rows}),
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ cracks
@@ -693,11 +784,14 @@ fn crack(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     let mut rows = vec![];
     let mut pass = true;
     let mut rng = Rng(77);
-    for (label, q) in [("axis aligned", [1.0, 0.0, 0.0, 0.0]), ("rotated", {
-        let a = [0.31, -0.52, 0.79, 0.27];
-        let l = (a.iter().map(|x| x * x).sum::<f64>()).sqrt();
-        [a[0] / l, a[1] / l, a[2] / l, a[3] / l]
-    })] {
+    for (label, q) in [
+        ("axis aligned", [1.0, 0.0, 0.0, 0.0]),
+        ("rotated", {
+            let a = [0.31, -0.52, 0.79, 0.27];
+            let l = (a.iter().map(|x| x * x).sum::<f64>()).sqrt();
+            [a[0] / l, a[1] / l, a[2] / l, a[3] / l]
+        }),
+    ] {
         let geom = octasphere(level, q);
         let sc = pt.prepare(&geom, &PtLighting::uniform([1.0; 3]), BuildQuality::High)?;
         let tris = &sc.cpu.tris;
@@ -714,7 +808,11 @@ fn crack(pt: &PathTracer, quick: bool) -> Result<Value, String> {
             for i in 0..3 {
                 let (a, b) = (v[i], v[(i + 1) % 3]);
                 push([0.0; 3], a, 0, &mut rays);
-                let o = [rng.range(-0.3, 0.3) as f32 * rs, rng.range(-0.3, 0.3) as f32 * rs, rng.range(-0.3, 0.3) as f32 * rs];
+                let o = [
+                    rng.range(-0.3, 0.3) as f32 * rs,
+                    rng.range(-0.3, 0.3) as f32 * rs,
+                    rng.range(-0.3, 0.3) as f32 * rs,
+                ];
                 push(o, a, 1, &mut rays);
                 push(o, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5], 2, &mut rays);
                 let s = rng.f() as f32;
@@ -755,7 +853,15 @@ fn demo_scene(w: u32, h: u32, diffuse: bool) -> (PtGeometry, PtLighting, PtCamer
     let gs = 6.0;
     let gc = [[-gs, -gs, 0.0], [gs, -gs, 0.0], [gs, gs, 0.0], [-gs, gs, 0.0]];
     for idx in [[0, 1, 2], [0, 2, 3]] {
-        g.tris.push(PtTri { v: idx.map(|i| gc[i]), n: [[0.0, 0.0, 1.0]; 3], rgba: [rgba([170, 170, 165]); 3], val: [f32::NAN; 3], mat: 0, unlit: false, no_shadow: false });
+        g.tris.push(PtTri {
+            v: idx.map(|i| gc[i]),
+            n: [[0.0, 0.0, 1.0]; 3],
+            rgba: [rgba([170, 170, 165]); 3],
+            val: [f32::NAN; 3],
+            mat: 0,
+            unlit: false,
+            no_shadow: false,
+        });
     }
     let sph = |g: &mut PtGeometry, c: [f64; 3], r: f64, col: [u8; 3], m: PtMaterial| {
         let mat = g.add_material(if diffuse { PtMaterial::LAMBERT } else { m });
@@ -767,14 +873,31 @@ fn demo_scene(w: u32, h: u32, diffuse: bool) -> (PtGeometry, PtLighting, PtCamer
     sph(&mut g, [2.6, -0.5, 0.5], 0.5, [90, 150, 230], PtMaterial::pbr(0.0, 0.35));
     // the small light of the scene (in the diffuse variant the only direct light besides the sky: indirect-dominated, noisy at 4 spp)
     let lamp = g.add_material(PtMaterial::emissive([14.0, 11.0, 7.0]));
-    g.spheres.push(PtSphere { c: [0.2, 1.8, 2.4], r: 0.3, q: [1.0, 0.0, 0.0, 0.0], rgba: [rgba([255, 255, 255]); 2], mat: lamp });
+    g.spheres.push(PtSphere {
+        c: [0.2, 1.8, 2.4],
+        r: 0.3,
+        q: [1.0, 0.0, 0.0, 0.0],
+        rgba: [rgba([255, 255, 255]); 2],
+        mat: lamp,
+    });
     let m = g.add_material(if diffuse { PtMaterial::LAMBERT } else { PtMaterial::pbr(0.0, 0.6) });
-    g.capsules.push(PtCapsule { a: [-2.8, -1.6, 0.15], b: [2.8, -1.6, 0.15], r: 0.15, rgba: rgba([90, 200, 120]), mat: m });
+    g.capsules.push(PtCapsule {
+        a: [-2.8, -1.6, 0.15],
+        b: [2.8, -1.6, 0.15],
+        r: 0.15,
+        rgba: rgba([90, 200, 120]),
+        mat: m,
+    });
     let hdri = Arc::new(HdriMap::procedural(256, 128));
     let th = 40f64.to_radians();
     let ph = 120f64.to_radians();
     let env = if diffuse { Environment::Uniform([0.4; 3]) } else { Environment::Hdri(hdri) };
-    let sun = SunLight { dir: [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()], irradiance: 2.0, radius: pt_scene::SUN_RADIUS, color: [1.0, 0.96, 0.9] };
+    let sun = SunLight {
+        dir: [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()],
+        irradiance: 2.0,
+        radius: pt_scene::SUN_RADIUS,
+        color: [1.0, 0.96, 0.9],
+    };
     let light = PtLighting { sun: if diffuse { None } else { Some(sun) }, env, stage: Stage::default() };
     // camera in render space
     let space = g.render_space();
@@ -784,10 +907,26 @@ fn demo_scene(w: u32, h: u32, diffuse: bool) -> (PtGeometry, PtLighting, PtCamer
     let r = norm3([f[1], -f[0], 0.0]);
     // up = r x f (z-up for a horizontal r)
     let up = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-    let to_r = |p: [f64; 3]| [((p[0] - space.center[0]) / space.radius) as f32, ((p[1] - space.center[1]) / space.radius) as f32, ((p[2] - space.center[2]) / space.radius) as f32];
+    let to_r = |p: [f64; 3]| {
+        [
+            ((p[0] - space.center[0]) / space.radius) as f32,
+            ((p[1] - space.center[1]) / space.radius) as f32,
+            ((p[2] - space.center[2]) / space.radius) as f32,
+        ]
+    };
     let v = |a: [f64; 3]| [a[0] as f32, a[1] as f32, a[2] as f32];
     let focal = (h as f64 * 0.5) / (24f64.to_radians()).tan();
-    let cam = PtCamera { o: to_r(eye), f: v(f), r: v(r), u: v(up), c: [w as f32 * 0.5, h as f32 * 0.5], scale: focal as f32, ortho: false, width: w, height: h };
+    let cam = PtCamera {
+        o: to_r(eye),
+        f: v(f),
+        r: v(r),
+        u: v(up),
+        c: [w as f32 * 0.5, h as f32 * 0.5],
+        scale: focal as f32,
+        ortho: false,
+        width: w,
+        height: h,
+    };
     (g, light, cam)
 }
 
@@ -811,9 +950,11 @@ fn determinism(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String
     let rgba = a.to_rgba8([236, 239, 245], ColorMode::Cinematic, 0.0);
     let png = out.join("render_check_demo.png");
     write_png(&png, w, h, &rgba)?;
-    Ok(json!({"pass": same_ab && same_ac && same_ad && other_seed_differs, "run_vs_run_bit_identical": same_ab, "tile_256_vs_32_bit_identical": same_ac, "rebuilt_scene_bit_identical": same_ad,
+    Ok(
+        json!({"pass": same_ab && same_ac && same_ad && other_seed_differs, "run_vs_run_bit_identical": same_ab, "tile_256_vs_32_bit_identical": same_ac, "rebuilt_scene_bit_identical": same_ad,
               "other_seed_differs": other_seed_differs, "spp": o.spp, "image": [w, h], "png": png.display().to_string(), "tile_changes": [a.stats.tile_changes, c.stats.tile_changes],
-              "bad_samples": a.stats.bad_samples}))
+              "bad_samples": a.stats.bad_samples}),
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ colormap fidelity
@@ -824,7 +965,11 @@ fn colormap(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     let val = |x: f64| x as f32;
     let geom = plane_geom(2.0, white(), Some(&val));
     // the plane is a square of half width 2; the ramp is v = x, shown over x in [0, 1]
-    let cases: [(&str, ColorMode, f64); 3] = [("flat", ColorMode::DataFlat, 0.0), ("data, Sun on the normal (S = 1)", ColorMode::DataFaithful, 0.0), ("data, Sun at 15 deg (S = 0.976)", ColorMode::DataFaithful, 15.0)];
+    let cases: [(&str, ColorMode, f64); 3] = [
+        ("flat", ColorMode::DataFlat, 0.0),
+        ("data, Sun on the normal (S = 1)", ColorMode::DataFaithful, 0.0),
+        ("data, Sun at 15 deg (S = 0.976)", ColorMode::DataFaithful, 15.0),
+    ];
     let mut rows = vec![];
     let mut pass = true;
     for (label, mode, theta) in cases {
@@ -933,7 +1078,11 @@ fn denoise(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     // a low-noise input must not get worse: the same frame at many samples through the filter
     let calm_spp = 256;
     let reference = pt.render(&sc, &cam, &PtOptions { spp: ref_spp, ..base.clone() })?;
-    let (img_noisy, img_clean, img_ref) = (noisy.to_rgba8([0, 0, 0]), clean.to_rgba8([0, 0, 0]), reference.to_rgba8([0, 0, 0], ColorMode::Cinematic, 0.0));
+    let (img_noisy, img_clean, img_ref) = (
+        noisy.to_rgba8([0, 0, 0]),
+        clean.to_rgba8([0, 0, 0]),
+        reference.to_rgba8([0, 0, 0], ColorMode::Cinematic, 0.0),
+    );
     let keep = interior(&img_ref, w, h, 0.1, 2);
     let all = vec![true; keep.len()];
     let (mse_noisy, power) = mse8(&img_noisy, &img_ref, &keep);
@@ -957,7 +1106,8 @@ fn denoise(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let (rw, rh) = (256u32, 8u32);
     let val = |x: f64| x as f32;
     let ramp = plane_geom(2.0, white(), Some(&val));
-    let cases: [(&str, ColorMode, f64); 2] = [("flat", ColorMode::DataFlat, 0.0), ("data, Sun on the normal (S = 1)", ColorMode::DataFaithful, 0.0)];
+    let cases: [(&str, ColorMode, f64); 2] =
+        [("flat", ColorMode::DataFlat, 0.0), ("data, Sun on the normal (S = 1)", ColorMode::DataFaithful, 0.0)];
     let mut rows = vec![];
     let mut colors_ok = true;
     for (label, mode, theta) in cases {
@@ -969,7 +1119,14 @@ fn denoise(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         let x_axis = ((0.5 - space.center[0]) / space.radius) as f32;
         let mut rcam = ortho_cam([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5 / rs, rw, rh);
         rcam.o[0] += x_axis;
-        let f = live::render_denoised(pt, &denoiser, &rsc, &rcam, &PtOptions { spp: 16, max_depth: 4, mode, ..Default::default() }, true)?;
+        let f = live::render_denoised(
+            pt,
+            &denoiser,
+            &rsc,
+            &rcam,
+            &PtOptions { spp: 16, max_depth: 4, mode, ..Default::default() },
+            true,
+        )?;
         let img = f.to_rgba8([0, 0, 0]);
         let (mut max, mut sum, mut n, mut worst_x) = (0f64, 0f64, 0usize, 0u32);
         for y in 0..rh {
@@ -989,15 +1146,19 @@ fn denoise(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         }
         let ok = max < 2.0;
         colors_ok &= ok;
-        rows.push(json!({"case": label, "de2000_max": max, "de2000_mean": sum / n as f64, "worst_x": worst_x, "pass": ok}));
+        rows.push(
+            json!({"case": label, "de2000_max": max, "de2000_mean": sum / n as f64, "worst_x": worst_x, "pass": ok}),
+        );
     }
-    Ok(json!({"pass": mse_ok && colors_ok && calm_ok, "tier": clean.tier.label(), "image": [w, h], "spp": 4, "reference_spp": ref_spp,
+    Ok(
+        json!({"pass": mse_ok && colors_ok && calm_ok, "tier": clean.tier.label(), "image": [w, h], "spp": 4, "reference_spp": ref_spp,
               "low_noise_input": {"spp": calm_spp, "mse_in": calm_mse_in, "mse_out": calm_mse_out, "ratio": calm_ratio, "ratio_required": 0.95, "pass": calm_ok},
               "mse_noisy": mse_noisy, "mse_denoised": mse_clean, "mse_ratio": ratio, "interior_fraction": keep.iter().filter(|k| **k).count() as f64 / keep.len() as f64,
               "mse_ratio_whole_image": mse_noisy_all / mse_clean_all.max(1e-12), "mse_ratio_required": 4.0,
               "relative_mse_noisy": mse_noisy / power.max(1e-12), "relative_mse_denoised": mse_clean / power.max(1e-12),
               "denoise_ms": clean.ms, "colors": {"pass": colors_ok, "tolerance_de2000": 2.0, "cases": rows},
-              "png": [out.join("render_check_denoise_noisy.png").display().to_string(), out.join("render_check_denoise_denoised.png").display().to_string(), out.join("render_check_denoise_reference.png").display().to_string()]}))
+              "png": [out.join("render_check_denoise_noisy.png").display().to_string(), out.join("render_check_denoise_denoised.png").display().to_string(), out.join("render_check_denoise_reference.png").display().to_string()]}),
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ BVH refit
@@ -1042,8 +1203,24 @@ fn refit(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     let u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
     let v = |a: [f64; 3]| [a[0] as f32, a[1] as f32, a[2] as f32];
     let cam_in = |space: super::accel::RenderSpace| {
-        let to_r = |p: [f64; 3]| [((p[0] - space.center[0]) / space.radius) as f32, ((p[1] - space.center[1]) / space.radius) as f32, ((p[2] - space.center[2]) / space.radius) as f32];
-        PtCamera { o: to_r(eye), f: v(f), r: v(r), u: v(u), c: [w as f32 * 0.5, h as f32 * 0.5], scale: (h as f64 * 0.5 / 22f64.to_radians().tan()) as f32, ortho: false, width: w, height: h }
+        let to_r = |p: [f64; 3]| {
+            [
+                ((p[0] - space.center[0]) / space.radius) as f32,
+                ((p[1] - space.center[1]) / space.radius) as f32,
+                ((p[2] - space.center[2]) / space.radius) as f32,
+            ]
+        };
+        PtCamera {
+            o: to_r(eye),
+            f: v(f),
+            r: v(r),
+            u: v(u),
+            c: [w as f32 * 0.5, h as f32 * 0.5],
+            scale: (h as f64 * 0.5 / 22f64.to_radians().tan()) as f32,
+            ortho: false,
+            width: w,
+            height: h,
+        }
     };
     let o = PtOptions { spp: 8, max_depth: 3, ..Default::default() };
     let mut sc = pt.prepare(&a, &lighting, BuildQuality::Fast)?;
@@ -1055,16 +1232,18 @@ fn refit(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     let sc_new = pt.prepare(&b, &lighting, BuildQuality::Fast)?;
     let img_new = pt.render(&sc_new, &cam_in(sc_new.space()), &o)?;
     let n = img_refit.accum.len().max(1);
-    let differing = img_refit.accum.iter().zip(&img_new.accum).filter(|(x, y)| (**x - **y).abs() > 1e-3 * (1.0 + y.abs())).count();
+    let differing =
+        img_refit.accum.iter().zip(&img_new.accum).filter(|(x, y)| (**x - **y).abs() > 1e-3 * (1.0 + y.abs())).count();
     let frac = differing as f64 / n as f64;
     let sah_ratio = st.sah_cost as f64 / (rebuilt.sah_built.max(1e-6)) as f64;
     // the two scenes have different render spaces, so a few rays (about one pixel in 10 000) round differently at a shared edge
     let ok = was_refit && frac < 5e-4 && !st.degraded() && st.ms < rebuild_ms;
-    Ok(json!({"pass": ok, "triangles": a.tris.len(), "build_ms": build_ms, "rebuild_ms": rebuild_ms, "refit_ms": st.ms, "refit_speedup": rebuild_ms / st.ms.max(1e-9),
+    Ok(
+        json!({"pass": ok, "triangles": a.tris.len(), "build_ms": build_ms, "rebuild_ms": rebuild_ms, "refit_ms": st.ms, "refit_speedup": rebuild_ms / st.ms.max(1e-9),
               "sah_cost_refit": st.sah_cost, "sah_cost_built": st.sah_cost_built, "sah_cost_rebuilt": rebuilt.sah_built, "sah_refit_vs_rebuilt": sah_ratio, "degraded": st.degraded(),
-              "update_scene_ms": update_ms, "update_was_refit": was_refit, "tier": img_refit.stats.tier, "rq_build_ms": sc.rq_build_ms(), "pixels_differing_fraction": frac, "image": [w, h]}))
+              "update_scene_ms": update_ms, "update_was_refit": was_refit, "tier": img_refit.stats.tier, "rq_build_ms": sc.rq_build_ms(), "pixels_differing_fraction": frac, "image": [w, h]}),
+    )
 }
-
 
 // ------------------------------------------------------------------------------------------------ environment map
 
@@ -1094,7 +1273,9 @@ fn hdri(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     let e_exact = map.irradiance_z();
     let est = est.map(|v| v / n as f64);
     let tol = if quick { 0.02 } else { 0.01 };
-    let cpu_ok = rel(inv_pdf, 4.0 * PI).abs() < tol && (0..3).all(|k| rel(est[k], e_exact[k]).abs() < tol) && (pdf_mismatch as f64) < 1e-3 * n as f64;
+    let cpu_ok = rel(inv_pdf, 4.0 * PI).abs() < tol
+        && (0..3).all(|k| rel(est[k], e_exact[k]).abs() < tol)
+        && (pdf_mismatch as f64) < 1e-3 * n as f64;
 
     // GPU: a white Lambert plane lit by the map only returns k / pi * E_z
     let spp = if quick { 64 } else { 512 };
@@ -1130,7 +1311,18 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
 
 /// A geometry with only the volume `grid` (table `lut` in 1/m over `range`).
 fn vol_geom(grid: VolumeGrid, lut: Vec<[f32; 4]>, range: [f32; 2], albedo: f32, majorant_scale: f32) -> PtGeometry {
-    PtGeometry { volume: Some(PtVolume { grid: Arc::new(grid), lut, range, albedo, anisotropy: 0.0, majorant_scale, shadows: false }), ..PtGeometry::default() }
+    PtGeometry {
+        volume: Some(PtVolume {
+            grid: Arc::new(grid),
+            lut,
+            range,
+            albedo,
+            anisotropy: 0.0,
+            majorant_scale,
+            shadows: false,
+        }),
+        ..PtGeometry::default()
+    }
 }
 
 /// World origin and direction of the center of pixel (x, y) of an orthographic render-space camera (as `pt_main` makes it).
@@ -1161,7 +1353,10 @@ fn chord(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> (f64, f64) {
 /// Mean transmittance (1 - coverage) and mean display radiance of every pixel of a render of a scene without surfaces.
 fn vol_pixels(r: &PtRender) -> Vec<(f64, [f64; 3])> {
     let spp = r.spp.max(1) as f64;
-    r.accum.chunks(4).map(|p| (1.0 - p[3] as f64 / spp, [p[0] as f64 / spp, p[1] as f64 / spp, p[2] as f64 / spp])).collect()
+    r.accum
+        .chunks(4)
+        .map(|p| (1.0 - p[3] as f64 / spp, [p[0] as f64 / spp, p[1] as f64 / spp, p[2] as f64 / spp]))
+        .collect()
 }
 
 /// Tolerance of a mean over `spp` binary delta-tracking samples per pixel: each sample of the transmittance of a pixel of
@@ -1175,7 +1370,14 @@ fn mc_tol(var_sum: f64, mean_sum: f64, spp: u32, floor: f64) -> f64 {
 
 fn volume(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let dark = PtLighting::uniform([0.0; 3]);
-    let vopts = |spp: u32, seed: u32| PtOptions { spp, max_depth: 2, seed, mode: ColorMode::DataFaithful, jitter: false, ..Default::default() };
+    let vopts = |spp: u32, seed: u32| PtOptions {
+        spp,
+        max_depth: 2,
+        seed,
+        mode: ColorMode::DataFaithful,
+        jitter: false,
+        ..Default::default()
+    };
     let mut pass = true;
     let mut res = serde_json::Map::new();
 
@@ -1185,9 +1387,18 @@ fn volume(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let s0 = 1.0 / (s * (2.0 * PI).sqrt());
     let h = 1.0 / n as f64;
     let grid = geom_blob_grid(n, s, s0);
-    let lin_lut: Vec<[f32; 4]> = (0..TF_LUT).map(|i| [1.0, 1.0, 1.0, (s0 * i as f64 / (TF_LUT - 1) as f64) as f32]).collect();
+    let lin_lut: Vec<[f32; 4]> =
+        (0..TF_LUT).map(|i| [1.0, 1.0, 1.0, (s0 * i as f64 / (TF_LUT - 1) as f64) as f32]).collect();
     // the majorant bounds sigma everywhere (CPU, same interpolation as the shader)
-    let probe = PtVolume { grid: Arc::new(grid.clone()), lut: lin_lut.clone(), range: [0.0, s0 as f32], albedo: 0.0, anisotropy: 0.0, majorant_scale: 1.0, shadows: false };
+    let probe = PtVolume {
+        grid: Arc::new(grid.clone()),
+        lut: lin_lut.clone(),
+        range: [0.0, s0 as f32],
+        albedo: 0.0,
+        anisotropy: 0.0,
+        majorant_scale: 1.0,
+        shadows: false,
+    };
     let maj = probe.majorants(1.0);
     let mut rng = Rng(7);
     let mut violations = 0usize;
@@ -1243,7 +1454,10 @@ fn volume(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let ring_err: Vec<f64> = rings.iter().filter(|r| r[1] > 0.0).map(|r| r[0] / r[1] - 1.0).collect();
     let ring_tol: Vec<f64> = rings.iter().filter(|r| r[1] > 0.0).map(|r| mc_tol(r[2], r[1], spp, 0.02)).collect();
     let (tol_t, tol_l) = (mc_tol(var_sum, se, spp, 0.01), mc_tol(var_sum, sle, spp, 0.01));
-    let ok = et.abs() <= tol_t && el.abs() <= tol_l && ring_err.iter().zip(&ring_tol).all(|(e, t)| e.abs() <= *t) && r.stats.bad_samples == 0;
+    let ok = et.abs() <= tol_t
+        && el.abs() <= tol_l
+        && ring_err.iter().zip(&ring_tol).all(|(e, t)| e.abs() <= *t)
+        && r.stats.bad_samples == 0;
     pass &= ok;
     res.insert(
         "gaussian_blob".into(),
@@ -1257,7 +1471,13 @@ fn volume(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let (lo, hi) = ([-0.5, -0.3, -0.3], [0.5, 0.3, 0.3]);
     let sig = 2.0f32;
     let col = [0.2f32, 0.5, 1.0];
-    let slab = VolumeGrid::new("slab", [nx, ny, nz], lo, [1.0 / nx as f64, 0.6 / ny as f64, 0.6 / nz as f64], vec![1.0; (nx * ny * nz) as usize]);
+    let slab = VolumeGrid::new(
+        "slab",
+        [nx, ny, nz],
+        lo,
+        [1.0 / nx as f64, 0.6 / ny as f64, 0.6 / nz as f64],
+        vec![1.0; (nx * ny * nz) as usize],
+    );
     let lut: Vec<[f32; 4]> = vec![[col[0], col[1], col[2], sig]; TF_LUT];
     let geom = vol_geom(slab, lut, [0.0, 1.0], 0.0, 2.0);
     let sc = pt.prepare(&geom, &dark, BuildQuality::Fast)?;
@@ -1306,7 +1526,12 @@ fn volume(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let lut: Vec<[f32; 4]> = (0..TF_LUT)
         .map(|i| {
             let u = i as f64 / (TF_LUT - 1) as f64;
-            [(0.05 + 0.95 * u) as f32, (u * PI).sin() as f32, (1.0 - 0.95 * u) as f32, (s0 * 1.5 * u * (0.2 + 0.8 * u)) as f32]
+            [
+                (0.05 + 0.95 * u) as f32,
+                (u * PI).sin() as f32,
+                (1.0 - 0.95 * u) as f32,
+                (s0 * 1.5 * u * (0.2 + 0.8 * u)) as f32,
+            ]
         })
         .collect();
     let lut_at = |u: f64| -> [f64; 4] {
@@ -1375,7 +1600,11 @@ fn volume(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     let ss = VolumeGrid::new("ss slab", [8, 8, 8], [0.0, -2.0, -2.0], [d / 8.0, 0.5, 0.5], vec![1.0; 512]);
     let lut: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, sig as f32]; TF_LUT];
     let geom = vol_geom(ss, lut, [0.0, 1.0], alb, 1.0);
-    let light = PtLighting { sun: Some(SunLight { dir: [-mu, (1.0 - mu * mu).sqrt(), 0.0], irradiance: 1.0, radius: 0.0, color: [1.0; 3] }), env: Environment::Uniform([0.0; 3]), stage: Stage::default() };
+    let light = PtLighting {
+        sun: Some(SunLight { dir: [-mu, (1.0 - mu * mu).sqrt(), 0.0], irradiance: 1.0, radius: 0.0, color: [1.0; 3] }),
+        env: Environment::Uniform([0.0; 3]),
+        stage: Stage::default(),
+    };
     let sc = pt.prepare(&geom, &light, BuildQuality::Fast)?;
     let rs = sc.space().radius;
     let k = sig * (1.0 + 1.0 / mu);
@@ -1430,14 +1659,20 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         pass &= ok;
         rows.push(json!({"check": name, "pass": ok, "detail": detail}));
     };
-    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
+    let same = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+    };
     let find = |chans: &[(String, Vec<f32>)], n: &str| chans.iter().find(|c| c.0 == n).map(|c| c.1.clone());
 
     // ---- OpenEXR round trip of a synthetic image: every channel bit for bit, and only the layers asked for
     {
         let (w, h) = (13usize, 7usize);
         let n = w * h;
-        let rgba: Vec<f32> = (0..4 * n).map(|i| if i % 4 == 3 { (i / 4 % 5) as f32 / 4.0 } else { ((i as f32) * 0.37).sin().abs() * 1000.0 + 1e-4 }).collect();
+        let rgba: Vec<f32> = (0..4 * n)
+            .map(
+                |i| if i % 4 == 3 { (i / 4 % 5) as f32 / 4.0 } else { ((i as f32) * 0.37).sin().abs() * 1000.0 + 1e-4 },
+            )
+            .collect();
         let aux = PtAux {
             width: w as u32,
             height: h as u32,
@@ -1477,14 +1712,19 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         let mut names: Vec<&str> = ch2.iter().map(|c| c.0.as_str()).collect();
         names.sort();
         push("exr_only_requested_layers", names == ["A", "B", "G", "R", "depth.Z"], json!({"channels": names}));
-        push("exr_layers_need_aux", write_exr(&dir.join("nope.exr"), w, h, &rgba, None, only_depth).is_err(), json!({}));
+        push(
+            "exr_layers_need_aux",
+            write_exr(&dir.join("nope.exr"), w, h, &rgba, None, only_depth).is_err(),
+            json!({}),
+        );
     }
 
     // ---- 16-bit PNG: more than 256 levels survive the file
     {
         let (w, h) = (64u32, 4u32);
         let n = (w * h) as usize;
-        let rgb: Vec<f32> = (0..3 * n).map(|i| ((i / 3) % w as usize) as f32 / (w - 1) as f32 * 0.9 + (i % 3) as f32 * 0.003).collect();
+        let rgb: Vec<f32> =
+            (0..3 * n).map(|i| ((i / 3) % w as usize) as f32 / (w - 1) as f32 * 0.9 + (i % 3) as f32 * 0.003).collect();
         let file = dir.join("ramp16.png");
         write_png16(&file, w, h, &rgb)?;
         let img = image::open(&file).map_err(|e| e.to_string())?;
@@ -1497,7 +1737,11 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
             max_err = max_err.max((*g as i64 - want).abs());
             non_byte += (*g % 257 != 0) as usize;
         }
-        push("png16_round_trip", deep && max_err == 0 && non_byte > n, json!({"is_16_bit": deep, "max_error_levels": max_err, "samples_off_the_8_bit_grid": non_byte}));
+        push(
+            "png16_round_trip",
+            deep && max_err == 0 && non_byte > n,
+            json!({"is_16_bit": deep, "max_error_levels": max_err, "samples_off_the_8_bit_grid": non_byte}),
+        );
     }
 
     // ---- a render through the file: linear RGBA, depth, normal and value of a colormapped ramp at known pixels
@@ -1521,10 +1765,19 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         write_exr(&file, w as usize, h as usize, &lin, Some(&aux), Aovs::ALL)?;
         let (_, ch) = read_exr(&file)?;
         let n = (w * h) as usize;
-        let rgb_ok = ["R", "G", "B", "A"].iter().enumerate().all(|(c, name)| find(&ch, name).is_some_and(|g| same(&g, &(0..n).map(|i| lin[4 * i + c]).collect::<Vec<_>>())));
+        let rgb_ok = ["R", "G", "B", "A"].iter().enumerate().all(|(c, name)| {
+            find(&ch, name).is_some_and(|g| same(&g, &(0..n).map(|i| lin[4 * i + c]).collect::<Vec<_>>()))
+        });
         // the accumulator: the sum of the samples over spp, and the straight color equals the mean of the hits
-        let accum_ok = (0..n).all(|i| (lin[4 * i] - r.accum[4 * i] / r.spp as f32).abs() <= 1e-6 * (1.0 + lin[4 * i].abs()) && (lin[4 * i + 3] - r.accum[4 * i + 3] / r.spp as f32).abs() <= 1e-6);
-        push("exr_linear_is_the_accumulator", rgb_ok && accum_ok, json!({"spp": r.spp, "background_alpha_max": (0..n).map(|i| lin[4 * i + 3]).fold(0f32, f32::max)}));
+        let accum_ok = (0..n).all(|i| {
+            (lin[4 * i] - r.accum[4 * i] / r.spp as f32).abs() <= 1e-6 * (1.0 + lin[4 * i].abs())
+                && (lin[4 * i + 3] - r.accum[4 * i + 3] / r.spp as f32).abs() <= 1e-6
+        });
+        push(
+            "exr_linear_is_the_accumulator",
+            rgb_ok && accum_ok,
+            json!({"spp": r.spp, "background_alpha_max": (0..n).map(|i| lin[4 * i + 3]).fold(0f32, f32::max)}),
+        );
         let value = find(&ch, "value.V").unwrap_or_default();
         let depth = find(&ch, "depth.Z").unwrap_or_default();
         let nz = find(&ch, "normal.Z").unwrap_or_default();
@@ -1541,11 +1794,18 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
             }
         }
         let ok = vmax < 2e-4 && dmax < 1e-4 && nmin > 0.9999;
-        push("exr_aovs_at_known_pixels", ok, json!({"value_max_error": vmax, "depth_expected_m": expect_depth, "depth_max_rel_error": dmax, "normal_z_min": nmin}));
+        push(
+            "exr_aovs_at_known_pixels",
+            ok,
+            json!({"value_max_error": vmax, "depth_expected_m": expect_depth, "depth_max_rel_error": dmax, "normal_z_min": nmin}),
+        );
         // the display image in float against the 8-bit image: the same pipeline before the rounding
         let rgba8 = r.to_rgba8([200, 200, 200], ColorMode::DataFaithful, 0.0);
         let disp = display_from_linear(&lin, [200, 200, 200], ColorMode::DataFaithful, 0.0);
-        let dmax8 = (0..n).flat_map(|i| (0..3).map(move |c| (i, c))).map(|(i, c)| (disp[4 * i + c] as f64 * 255.0 + 0.5).floor() - rgba8[4 * i + c] as f64).fold(0f64, |a, d| a.max(d.abs()));
+        let dmax8 = (0..n)
+            .flat_map(|i| (0..3).map(move |c| (i, c)))
+            .map(|(i, c)| (disp[4 * i + c] as f64 * 255.0 + 0.5).floor() - rgba8[4 * i + c] as f64)
+            .fold(0f64, |a, d| a.max(d.abs()));
         push("display_float_matches_8_bit", dmax8 <= 1.0, json!({"max_difference_levels": dmax8}));
     }
 
@@ -1553,7 +1813,8 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
     {
         let ctx = PathCtx::from_bounds([-1.0, -2.0, 0.0], [3.0, 2.0, 2.0]);
         let eye_of = |p: &CameraParams| pose_of(p, &ctx).eye;
-        let dist = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let dist =
+            |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
         let e0 = eye_of(&orbit_params(1.0, None, &ctx, 0.0));
         let e1 = eye_of(&orbit_params(1.0, None, &ctx, 1.0));
         let eh = eye_of(&orbit_params(1.0, None, &ctx, 0.5));
@@ -1562,14 +1823,28 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         let closes = dist(e0, e1) < 1e-9 * ctx.dist;
         let fixed_radius = [0.0, 0.1, 0.37, 0.8].iter().all(|s| {
             let e = eye_of(&orbit_params(1.0, Some(20.0), &ctx, *s));
-            (((e[0] - ctx.center[0]).powi(2) + (e[1] - ctx.center[1]).powi(2) + (e[2] - ctx.center[2]).powi(2)).sqrt() - ctx.dist).abs() < 1e-9 * ctx.dist
+            (((e[0] - ctx.center[0]).powi(2) + (e[1] - ctx.center[1]).powi(2) + (e[2] - ctx.center[2]).powi(2)).sqrt()
+                - ctx.dist)
+                .abs()
+                < 1e-9 * ctx.dist
         });
         let orbit = CameraPath::Orbit { turns: 1.0, elevation_deg: None };
         let loop_spacing = (orbit.param(0, 8), orbit.param(7, 8));
-        push("orbit_closes_after_one_turn", closes && mirror < 1e-9 * ctx.dist && fixed_radius && (loop_spacing.1 - 7.0 / 8.0).abs() < 1e-15, json!({"first_last_distance_m": dist(e0, e1), "half_turn_mirror_error_m": mirror, "constant_radius": fixed_radius, "frame_params": [loop_spacing.0, loop_spacing.1]}));
+        push(
+            "orbit_closes_after_one_turn",
+            closes && mirror < 1e-9 * ctx.dist && fixed_radius && (loop_spacing.1 - 7.0 / 8.0).abs() < 1e-15,
+            json!({"first_last_distance_m": dist(e0, e1), "half_turn_mirror_error_m": mirror, "constant_radius": fixed_radius, "frame_params": [loop_spacing.0, loop_spacing.1]}),
+        );
 
-        let key = |t: f64, eye: [f64; 3], tgt: [f64; 3], fov: f64| CameraKey { t, cam: CameraParams { eye: Some(eye), target: Some(tgt), fov: Some(fov), ..Default::default() } };
-        let keys = vec![key(2.5, [4.0, 1.0, 3.0], [1.0, 0.0, 0.5], 30.0), key(0.0, [0.0, -5.0, 1.0], [0.0, 0.0, 0.0], 45.0), key(1.0, [3.0, -3.0, 2.0], [0.5, 0.0, 0.2], 40.0)];
+        let key = |t: f64, eye: [f64; 3], tgt: [f64; 3], fov: f64| CameraKey {
+            t,
+            cam: CameraParams { eye: Some(eye), target: Some(tgt), fov: Some(fov), ..Default::default() },
+        };
+        let keys = vec![
+            key(2.5, [4.0, 1.0, 3.0], [1.0, 0.0, 0.5], 30.0),
+            key(0.0, [0.0, -5.0, 1.0], [0.0, 0.0, 0.0], 45.0),
+            key(1.0, [3.0, -3.0, 2.0], [0.5, 0.0, 0.2], 40.0),
+        ];
         let mut worst = 0f64;
         for k in &keys {
             let p = pose_of(&keyframe_params(&keys, &ctx, k.t), &ctx);
@@ -1580,14 +1855,22 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
         // the velocity through an interior key is continuous
         let eps = 1e-5;
         let (a, b, c) = (at(1.0 - eps), at(1.0), at(1.0 + eps));
-        let jump = dist([(b[0] - a[0]) / eps, (b[1] - a[1]) / eps, (b[2] - a[2]) / eps], [(c[0] - b[0]) / eps, (c[1] - b[1]) / eps, (c[2] - b[2]) / eps]);
+        let jump = dist(
+            [(b[0] - a[0]) / eps, (b[1] - a[1]) / eps, (b[2] - a[2]) / eps],
+            [(c[0] - b[0]) / eps, (c[1] - b[1]) / eps, (c[2] - b[2]) / eps],
+        );
         let rest = dist(at(-3.0), at(0.0)) + dist(at(9.0), at(2.5));
         let mid = at(0.5);
-        push("keyframes_hit_the_keys", worst < 1e-12 && jump < 1e-3 && rest == 0.0 && mid.iter().all(|v| v.is_finite()), json!({"max_error_at_keys": worst, "velocity_jump_at_t1": jump, "rests_outside_the_keys": rest == 0.0}));
+        push(
+            "keyframes_hit_the_keys",
+            worst < 1e-12 && jump < 1e-3 && rest == 0.0 && mid.iter().all(|v| v.is_finite()),
+            json!({"max_error_at_keys": worst, "velocity_jump_at_t1": jump, "rests_outside_the_keys": rest == 0.0}),
+        );
 
         let follow = CameraPath::Follow { body: "car".to_string(), offset: [0.0, -4.0, 1.5] };
         let spec = follow.spec_at(&ctx, 0.3, 0.0, Some([2.0, 3.0, 0.5]))?;
-        let follow_ok = matches!(&spec, CameraSpec::Custom(p) if p.target == Some([2.0, 3.0, 0.5]) && p.eye == Some([2.0, -1.0, 2.0])) && follow.spec_at(&ctx, 0.0, 0.0, None).is_err();
+        let follow_ok = matches!(&spec, CameraSpec::Custom(p) if p.target == Some([2.0, 3.0, 0.5]) && p.eye == Some([2.0, -1.0, 2.0]))
+            && follow.spec_at(&ctx, 0.0, 0.0, None).is_err();
         push("follow_camera_tracks_the_body", follow_ok, json!({}));
 
         let parsed = [
@@ -1597,9 +1880,14 @@ fn export(pt: &PathTracer, quick: bool, out: &Path) -> Result<Value, String> {
             matches!(CameraPath::parse("follow:arm"), Ok(CameraPath::Follow { body, offset }) if body == "arm" && offset == [0.0; 3]),
             matches!(CameraPath::parse(r#"[{"t":0,"cam":{"yaw":10}},{"t":1,"cam":{"yaw":20,"dist":3}}]"#), Ok(CameraPath::Keyframes(k)) if k.len() == 2),
             CameraPath::parse(r#"[{"t":1,"cam":{}},{"t":1,"cam":{}}]"#).is_err(),
-            FrameSel::parse("2:10:4") == Ok(FrameSel::Range { first: 2, last: 10, step: 4 }) && FrameSel::parse("all") == Ok(FrameSel::All) && FrameSel::parse("3") == Ok(FrameSel::One(3)),
-            FrameSel::Range { first: 1, last: 99, step: 3 }.resolve(8) == Ok(vec![1, 4, 7]) && FrameSel::One(8).resolve(8).is_err(),
-            ImageFormat::parse("PNG16") == Ok(ImageFormat::Png16) && Aovs::parse("depth, value") == Ok(Aovs { depth: true, value: true, ..Default::default() }) && Aovs::parse("depht").is_err(),
+            FrameSel::parse("2:10:4") == Ok(FrameSel::Range { first: 2, last: 10, step: 4 })
+                && FrameSel::parse("all") == Ok(FrameSel::All)
+                && FrameSel::parse("3") == Ok(FrameSel::One(3)),
+            FrameSel::Range { first: 1, last: 99, step: 3 }.resolve(8) == Ok(vec![1, 4, 7])
+                && FrameSel::One(8).resolve(8).is_err(),
+            ImageFormat::parse("PNG16") == Ok(ImageFormat::Png16)
+                && Aovs::parse("depth, value") == Ok(Aovs { depth: true, value: true, ..Default::default() })
+                && Aovs::parse("depht").is_err(),
         ];
         push("option_parsers", parsed.iter().all(|b| *b), json!({"cases": parsed}));
     }
@@ -1620,7 +1908,17 @@ fn persp_cam(space: &RenderSpace, eye: [f64; 3], target: [f64; 3], fov: f64, w: 
     let v = |a: [f64; 3]| a.map(|x| x as f32);
     let o = [0, 1, 2].map(|k| ((eye[k] - space.center[k]) / space.radius) as f32);
     let focal = (h as f64 * 0.5) / (0.5 * fov).to_radians().tan();
-    PtCamera { o, f: v(f), r: v(r), u: v(up), c: [w as f32 * 0.5, h as f32 * 0.5], scale: focal as f32, ortho: false, width: w, height: h }
+    PtCamera {
+        o,
+        f: v(f),
+        r: v(r),
+        u: v(up),
+        c: [w as f32 * 0.5, h as f32 * 0.5],
+        scale: focal as f32,
+        ortho: false,
+        width: w,
+        height: h,
+    }
 }
 
 /// World direction of the center of pixel (x, y) of a perspective camera (as `pt_main` makes it).
@@ -1710,7 +2008,11 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         let spp = if quick { 4 } else { 16 };
         let (w, h) = (64u32, 64u32);
         let map = Arc::new(HdriMap::procedural(256, 128));
-        let light = PtLighting { sun: None, env: Environment::Hdri(map), stage: Stage { env_visible: true, ..Stage::default() } };
+        let light = PtLighting {
+            sun: None,
+            env: Environment::Hdri(map),
+            stage: Stage { env_visible: true, ..Stage::default() },
+        };
         let eye = [0.0, -4.0, 0.3];
         // a marker behind the camera keeps the scene non-empty without the sphere
         let scene = |mat: Option<PtMaterial>| {
@@ -1719,7 +2021,13 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
                 let id = g.add_material(m);
                 g.spheres.push(PtSphere { c: [0.0; 3], r: 1.0, q: [1.0, 0.0, 0.0, 0.0], rgba: [white(); 2], mat: id });
             }
-            g.spheres.push(PtSphere { c: [0.0, -9.0, 0.0], r: 0.05, q: [1.0, 0.0, 0.0, 0.0], rgba: [white(); 2], mat: 0 });
+            g.spheres.push(PtSphere {
+                c: [0.0, -9.0, 0.0],
+                r: 0.05,
+                q: [1.0, 0.0, 0.0, 0.0],
+                rgba: [white(); 2],
+                mat: 0,
+            });
             g
         };
         let render = |g: &PtGeometry| -> Result<PtRender, String> {
@@ -1761,7 +2069,9 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         };
         let (max1, mean1) = diff(&ior1, &empty, &inside);
         let (_, mean15) = diff(&ior15, &empty, &inside);
-        let outside_bits = outside.iter().all(|&i| (0..4).all(|k| ior1.accum[4 * i + k].to_bits() == empty.accum[4 * i + k].to_bits()));
+        let outside_bits = outside
+            .iter()
+            .all(|&i| (0..4).all(|k| ior1.accum[4 * i + k].to_bits() == empty.accum[4 * i + k].to_bits()));
         let ok = !inside.is_empty() && max1 < 2e-3 && mean15 > 2e-2 && outside_bits;
         pass &= ok;
         out.insert(
@@ -1795,12 +2105,45 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         type TexelOf = Box<dyn Fn(f64, f64) -> Option<[f64; 2]>>;
         let nf = n as f64;
         let cases: Vec<(&str, u32, f32, bool, TexelOf)> = vec![
-            ("uv", 2, 1.0, true, Box::new(move |x: f64, y: f64| Some([(x + hq) / (2.0 * hq) * nf, (hq - y) / (2.0 * hq) * nf])) as TexelOf),
-            ("auto with uvs", 0, 1.0, true, Box::new(move |x: f64, y: f64| Some([(x + hq) / (2.0 * hq) * nf, (hq - y) / (2.0 * hq) * nf])) as TexelOf),
+            (
+                "uv",
+                2,
+                1.0,
+                true,
+                Box::new(move |x: f64, y: f64| Some([(x + hq) / (2.0 * hq) * nf, (hq - y) / (2.0 * hq) * nf]))
+                    as TexelOf,
+            ),
+            (
+                "auto with uvs",
+                0,
+                1.0,
+                true,
+                Box::new(move |x: f64, y: f64| Some([(x + hq) / (2.0 * hq) * nf, (hq - y) / (2.0 * hq) * nf]))
+                    as TexelOf,
+            ),
             // triplanar, +z face: (u, v) = (-x, y) / uv_scale, repeated
-            ("triplanar, uv_scale 2 m", 1, 2.0, true, Box::new(move |x: f64, y: f64| Some([(-x / 2.0).rem_euclid(1.0) * nf, (y / 2.0).rem_euclid(1.0) * nf])) as TexelOf),
-            ("auto without uvs (triplanar), uv_scale 1 m", 0, 1.0, false, Box::new(move |x: f64, y: f64| Some([(-x).rem_euclid(1.0) * nf, y.rem_euclid(1.0) * nf])) as TexelOf),
-            ("uv only without uvs (no texture)", 2, 1.0, false, Box::new(|_: f64, _: f64| -> Option<[f64; 2]> { None }) as TexelOf),
+            (
+                "triplanar, uv_scale 2 m",
+                1,
+                2.0,
+                true,
+                Box::new(move |x: f64, y: f64| Some([(-x / 2.0).rem_euclid(1.0) * nf, (y / 2.0).rem_euclid(1.0) * nf]))
+                    as TexelOf,
+            ),
+            (
+                "auto without uvs (triplanar), uv_scale 1 m",
+                0,
+                1.0,
+                false,
+                Box::new(move |x: f64, y: f64| Some([(-x).rem_euclid(1.0) * nf, y.rem_euclid(1.0) * nf])) as TexelOf,
+            ),
+            (
+                "uv only without uvs (no texture)",
+                2,
+                1.0,
+                false,
+                Box::new(|_: f64, _: f64| -> Option<[f64; 2]> { None }) as TexelOf,
+            ),
         ];
         let mut rows = vec![];
         let mut ok_all = true;
@@ -1810,8 +2153,17 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
             let m = g.add_material(PtMaterial { tex: [0, NONE, NONE, NONE], uv_mode, uv_scale, ..PtMaterial::LAMBERT });
             for idx in [[0usize, 1, 2], [0, 2, 3]] {
                 let v = idx.map(|i| corners[i]);
-                g.tris.push(PtTri { v, n: [[0.0, 0.0, 1.0]; 3], rgba: [white(); 3], val: [f32::NAN; 3], mat: m, unlit: false, no_shadow: false });
-                g.tri_tex.push(Some(TexCorners { obj: v.map(|p| p.map(|c| c as f32)), uv: has_uv.then(|| v.map(uv_of)) }));
+                g.tris.push(PtTri {
+                    v,
+                    n: [[0.0, 0.0, 1.0]; 3],
+                    rgba: [white(); 3],
+                    val: [f32::NAN; 3],
+                    mat: m,
+                    unlit: false,
+                    no_shadow: false,
+                });
+                g.tri_tex
+                    .push(Some(TexCorners { obj: v.map(|p| p.map(|c| c as f32)), uv: has_uv.then(|| v.map(uv_of)) }));
             }
             let sc = pt.prepare(&g, &light, BuildQuality::Fast)?;
             let space = sc.space();
@@ -1829,7 +2181,13 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
                             let fu = t[0].rem_euclid(tile as f64);
                             let fv = t[1].rem_euclid(tile as f64);
                             let inner = fu >= 2.0 && fu <= tile as f64 - 2.0 && fv >= 2.0 && fv <= tile as f64 - 2.0;
-                            (Some([((t[0] / tile as f64).floor() as i64).rem_euclid(4) as usize, ((t[1] / tile as f64).floor() as i64).rem_euclid(4) as usize]), inner)
+                            (
+                                Some([
+                                    ((t[0] / tile as f64).floor() as i64).rem_euclid(4) as usize,
+                                    ((t[1] / tile as f64).floor() as i64).rem_euclid(4) as usize,
+                                ]),
+                                inner,
+                            )
                         }
                         None => (None, true),
                     };
@@ -1867,7 +2225,9 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
             let need = if label.contains("no texture") { 1 } else { 16 };
             let ok = tiles >= need && worst <= 2e-3;
             ok_all &= ok;
-            rows.push(json!({"case": label, "tiles_checked": tiles, "max_rel_error": worst, "tolerance": 2e-3, "pass": ok}));
+            rows.push(
+                json!({"case": label, "tiles_checked": tiles, "max_rel_error": worst, "tolerance": 2e-3, "pass": ok}),
+            );
         }
         pass &= ok_all;
         out.insert("texture_lookup".into(), json!({"pass": ok_all, "spp": spp, "texture": [n, n], "cases": rows}));
@@ -1878,20 +2238,27 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         let e = [1.6f32, 0.8, 0.4];
         let mut g = plane_geom(1.0, white(), None);
         g.materials[0] = PtMaterial { emission: e, ..PtMaterial::pbr(0.0, 0.5) };
-        let light = PtLighting { sun: None, env: Environment::Uniform([0.0; 3]), stage: Stage { e_ref: Some(PI), ..Stage::default() } };
+        let light = PtLighting {
+            sun: None,
+            env: Environment::Uniform([0.0; 3]),
+            stage: Stage { e_ref: Some(PI), ..Stage::default() },
+        };
         let sc = pt.prepare(&g, &light, BuildQuality::Fast)?;
         let rs = sc.space().radius as f32;
         let k = sc.light.k_exp as f64;
         let mut rows = vec![];
         let mut ok_all = true;
-        for (side, f, u) in [("front", [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]), ("back", [0.0, 0.0, 1.0], [0.0, -1.0, 0.0])] {
+        for (side, f, u) in [("front", [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]), ("back", [0.0, 0.0, 1.0], [0.0, -1.0, 0.0])]
+        {
             let cam = ortho_cam(f, [1.0, 0.0, 0.0], u, 0.5 / rs, 16, 16);
             let r = pt.render(&sc, &cam, &opts(4, 4, 1))?;
             let m = mean_hit(&r);
             let errs: Vec<f64> = (0..3).map(|c| rel(m[c], k * e[c] as f64)).collect();
             let ok = errs.iter().all(|x| x.abs() < 1e-4);
             ok_all &= ok;
-            rows.push(json!({"side": side, "mean": m, "expected": e.map(|v| k * v as f64), "rel_error": errs, "pass": ok}));
+            rows.push(
+                json!({"side": side, "mean": m, "expected": e.map(|v| k * v as f64), "rel_error": errs, "pass": ok}),
+            );
         }
         pass &= ok_all;
         out.insert("emission".into(), json!({"pass": ok_all, "k_exp": k, "cases": rows}));
@@ -1912,7 +2279,10 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         let plain = PtMaterial::from_appearance(&app, [NONE; 4]) == PtMaterial::pbr(app.metallic, app.roughness);
         let ok = same && plain;
         pass &= ok;
-        out.insert("default_env_identical".into(), json!({"pass": ok, "render_bits_equal": same, "plain_appearance_is_pbr": plain}));
+        out.insert(
+            "default_env_identical".into(),
+            json!({"pass": ok, "render_bits_equal": same, "plain_appearance_is_pbr": plain}),
+        );
     }
 
     // ---- (f) shadow catcher
@@ -1936,8 +2306,12 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
             }
         }
         let map = Arc::new(HdriMap { w: mw, h: mh, rgb });
-        let render = |env: Environment, env_visible: bool, ground: GroundMode| -> Result<(PtRender, PtCamera, f64, f64), String> {
-            let light = PtLighting { sun: Some(sun.clone()), env, stage: Stage { ground, env_visible, ..Stage::default() } };
+        let render = |env: Environment,
+                      env_visible: bool,
+                      ground: GroundMode|
+         -> Result<(PtRender, PtCamera, f64, f64), String> {
+            let light =
+                PtLighting { sun: Some(sun.clone()), env, stage: Stage { ground, env_visible, ..Stage::default() } };
             let sc = pt.prepare(&geom, &light, BuildQuality::Fast)?;
             let space = sc.space();
             let cam = persp_cam(&space, eye, target, 50.0, w, h);
@@ -1971,8 +2345,11 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
         }
         let bg = [200u8, 180, 160];
         let img = catcher.to_rgba8(bg, ColorMode::Cinematic, 0.0);
-        let free_bg = free.iter().all(|&i| img[4 * i..4 * i + 3] == bg && (0..4).all(|k| catcher.accum[4 * i + k] == 0.0));
-        let free_env = free.iter().all(|&i| (0..4).all(|k| catcher_env.accum[4 * i + k].to_bits() == env_only.accum[4 * i + k].to_bits()));
+        let free_bg =
+            free.iter().all(|&i| img[4 * i..4 * i + 3] == bg && (0..4).all(|k| catcher.accum[4 * i + k] == 0.0));
+        let free_env = free
+            .iter()
+            .all(|&i| (0..4).all(|k| catcher_env.accum[4 * i + k].to_bits() == env_only.accum[4 * i + k].to_bits()));
         let spp_f = catcher.spp.max(1) as f32;
         let core_alpha = core.iter().map(|&i| catcher.accum[4 * i + 3] / spp_f).fold(f32::INFINITY, f32::min);
         let ok = free.len() > (w * h / 4) as usize && free_bg && free_env && (core.is_empty() || core_alpha > 0.9);
@@ -1986,14 +2363,22 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
 
     // ---- (g) the material preview renders
     {
-        let app = omp_core::materials::MaterialAppearance { transmission: 0.6, ior: 1.5, roughness: 0.2, ..Default::default() };
+        let app = omp_core::materials::MaterialAppearance {
+            transmission: 0.6,
+            ior: 1.5,
+            roughness: 0.2,
+            ..Default::default()
+        };
         let t0 = Instant::now();
         let ok = match super::preview::material_preview(&app, None, 64, if quick { 4 } else { 16 }) {
             Ok(img) => {
                 let first = &img[0..4];
                 let varied = img.chunks(4).any(|p| p != first);
                 let ok = img.len() == 64 * 64 * 4 && varied;
-                out.insert("preview".into(), json!({"pass": ok, "bytes": img.len(), "varied": varied, "ms": t0.elapsed().as_secs_f64() * 1e3}));
+                out.insert(
+                    "preview".into(),
+                    json!({"pass": ok, "bytes": img.len(), "varied": varied, "ms": t0.elapsed().as_secs_f64() * 1e3}),
+                );
                 ok
             }
             Err(e) => {
@@ -2012,7 +2397,20 @@ pub fn run(only: &str, quick: bool, out: &Path) -> Result<Value, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let pt = super::pt::shared()?;
     let want = |n: &str| only == "all" || only == n;
-    let known = ["furnace", "lambert", "bvh", "crack", "determinism", "colormap", "hdri", "volume", "denoise", "refit", "export", "materials"];
+    let known = [
+        "furnace",
+        "lambert",
+        "bvh",
+        "crack",
+        "determinism",
+        "colormap",
+        "hdri",
+        "volume",
+        "denoise",
+        "refit",
+        "export",
+        "materials",
+    ];
     if only != "all" && !known.contains(&only) {
         return Err(format!("unknown check '{only}' (one of {} or all)", known.join(", ")));
     }
@@ -2044,6 +2442,7 @@ pub fn run(only: &str, quick: bool, out: &Path) -> Result<Value, String> {
         checks.insert(name.to_string(), v);
     }
     let report = json!({"adapter": pt.adapter(), "quick": quick, "pass": all, "checks": checks});
-    std::fs::write(out.join("render_check.json"), serde_json::to_string_pretty(&report).unwrap_or_default()).map_err(|e| format!("render_check.json: {e}"))?;
+    std::fs::write(out.join("render_check.json"), serde_json::to_string_pretty(&report).unwrap_or_default())
+        .map_err(|e| format!("render_check.json: {e}"))?;
     Ok(report)
 }

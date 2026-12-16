@@ -21,16 +21,19 @@ use super::denoise::{self, DenoiseFrame, DenoiseInput, DenoiseTargets, Denoiser}
 use super::device::RenderDevice;
 use super::env::{self, EnvSettings};
 use super::export::VolumeSetting;
+use super::gpu_caps::{MIN_STORAGE_BUFFERS_T1, is_dx12_fxc};
 use super::project::Cam;
-use super::pt::{ColorMode, PathTracer, PtCamera, PtLiveFrame, PtLiveTargets, PtOptions, PtScene, SceneUpdate, Tier, TierChoice};
+use super::pt::{
+    ColorMode, PathTracer, PtCamera, PtLiveFrame, PtLiveTargets, PtOptions, PtScene, RefitAttempt, Tier, TierChoice,
+};
 use super::pt_scene::{PtGeometry, PtLighting};
 use super::raster::GpuRaster;
 use super::scene::RenderScene;
 use super::util::{buffer_empty, with_error_scopes};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BLIT_COMMON: &str = include_str!("shaders/enh_blit.wgsl");
 const BLIT_BUF: &str = include_str!("shaders/enh_blit_buf.wgsl");
@@ -128,8 +131,10 @@ pub struct LiveStatus {
     pub denoised: bool,
     /// CPU time of the last scene conversion and BVH refit or build [ms] (0: the revision was the same)
     pub scene_ms: f32,
-    /// what the renderer could not do (a volume the denoiser does not filter, the T2 fallback)
+    /// what the renderer could not do (a volume the denoiser does not filter, the T2 fallback) or preparation message
     pub note: String,
+    /// true while shaders, pipelines, BVH, or self-test are being prepared on a background worker thread
+    pub preparing: bool,
 }
 
 // ------------------------------------------------------------------------------------------------ small helpers
@@ -141,7 +146,10 @@ fn pixel_cam(cam: &Cam, w: u32, h: u32) -> Cam {
     Cam {
         focal: cam.focal * k,
         ortho_scale: cam.ortho_scale * k,
-        c: emath::Pos2::new(((cam.c.x - cam.view.min.x) as f64 * k) as f32, ((cam.c.y - cam.view.min.y) as f64 * k) as f32),
+        c: emath::Pos2::new(
+            ((cam.c.x - cam.view.min.x) as f64 * k) as f32,
+            ((cam.c.y - cam.view.min.y) as f64 * k) as f32,
+        ),
         view: emath::Rect::from_min_size(emath::Pos2::ZERO, emath::Vec2::new(w as f32, h as f32)),
         ..*cam
     }
@@ -208,7 +216,14 @@ struct BlitPipe {
 }
 
 impl BlitPipe {
-    fn new(rd: &RenderDevice, label: &str, variant: &str, fs_entry: &str, source: wgpu::BindingType, format: wgpu::TextureFormat) -> Result<Self, String> {
+    fn new(
+        rd: &RenderDevice,
+        label: &str,
+        variant: &str,
+        fs_entry: &str,
+        source: wgpu::BindingType,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, String> {
         let src = format!("{BLIT_COMMON}\n{variant}");
         with_error_scopes(rd, || {
             let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -217,18 +232,39 @@ impl BlitPipe {
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(32) },
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(32),
+                        },
                         count: None,
                     },
-                    wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: source, count: None },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: source,
+                        count: None,
+                    },
                 ],
             });
-            let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
             let pipe = rd.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
@@ -236,7 +272,11 @@ impl BlitPipe {
                     module: &module,
                     entry_point: Some(fs_entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -275,9 +315,25 @@ struct Timestamps {
 impl Timestamps {
     fn new(rd: &RenderDevice) -> Result<Self, String> {
         with_error_scopes(rd, || {
-            let qs = rd.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("live timestamps"), ty: wgpu::QueryType::Timestamp, count: 2 });
-            let resolve = buffer_empty(rd, "live ts resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, 16);
-            let mk = |i: usize| buffer_empty(rd, &format!("live ts read {i}"), wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, 16);
+            let qs = rd.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("live timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            });
+            let resolve = buffer_empty(
+                rd,
+                "live ts resolve",
+                wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                16,
+            );
+            let mk = |i: usize| {
+                buffer_empty(
+                    rd,
+                    &format!("live ts read {i}"),
+                    wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    16,
+                )
+            };
             Timestamps {
                 qs,
                 resolve,
@@ -333,11 +389,19 @@ impl Timestamps {
     }
 
     fn begin(&self) -> wgpu::ComputePassTimestampWrites<'_> {
-        wgpu::ComputePassTimestampWrites { query_set: &self.qs, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: None }
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.qs,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: None,
+        }
     }
 
     fn end(&self) -> wgpu::ComputePassTimestampWrites<'_> {
-        wgpu::ComputePassTimestampWrites { query_set: &self.qs, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(1) }
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.qs,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(1),
+        }
     }
 
     /// Records the copy of the two timestamps to the slot of this frame (when it is free).
@@ -381,7 +445,13 @@ impl Controller {
         let cap = if interacting { cap_move } else { cap_rest };
         if !s.adaptive {
             self.step = 0;
-            self.spp = if interacting { 1 } else if pt { 8 } else { 4 };
+            self.spp = if interacting {
+                1
+            } else if pt {
+                8
+            } else {
+                4
+            };
             return Plan { scale: 1.0, spp: self.spp };
         }
         self.spp = self.spp.max(1);
@@ -397,7 +467,8 @@ impl Controller {
             } else {
                 let target = s.target_frame_ms.max(1.0);
                 let over = e > target * 1.15;
-                let room = if gpu { e < target * 0.7 } else { self.block == 0 && e <= target * 1.15 && e < self.best * 1.06 };
+                let room =
+                    if gpu { e < target * 0.7 } else { self.block == 0 && e <= target * 1.15 && e < self.best * 1.06 };
                 if over {
                     if self.spp > 1 {
                         self.spp = (self.spp / 2).max(1);
@@ -463,7 +534,7 @@ enum SceneSync {
 
 struct Traced {
     tracer: Arc<PathTracer>,
-    denoiser: Denoiser,
+    denoiser: Arc<Denoiser>,
     scene: Option<PtScene>,
     scene_rev: Option<u64>,
     /// the scene of the revision has no geometry
@@ -471,6 +542,7 @@ struct Traced {
     tier: Tier,
     force_t1: bool,
     tested: bool,
+    tested_t2: bool,
     live: Option<PtLiveTargets>,
     dn: Option<DenoiseTargets>,
     /// pixels the buffers were created for
@@ -491,6 +563,51 @@ struct Traced {
     env: Option<EnvSettings>,
     /// why the environment could not be used (empty: it is used)
     env_note: String,
+}
+
+struct InitReady {
+    traced: Traced,
+    blit_buf: BlitPipe,
+}
+
+struct SceneBuildReady {
+    revision: u64,
+    env: EnvSettings,
+    scene: Option<PtScene>,
+    empty: bool,
+    tier: Tier,
+    force_t1: bool,
+    tested: bool,
+    tested_t2: bool,
+    path: String,
+    scene_ms: f32,
+    note: String,
+    env_note: String,
+}
+
+struct AsyncJob<T> {
+    result: Arc<Mutex<Option<Result<T, String>>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<T> AsyncJob<T> {
+    fn poll(&self) -> Option<Result<T, String>> {
+        self.result.try_lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic".to_string()
+    }
 }
 
 /// The state shared with the picking of a hover or click.
@@ -522,6 +639,8 @@ pub struct LiveRenderer {
     out: Option<OutTex>,
     texture_gen: u64,
     traced: Option<Traced>,
+    init_job: Option<AsyncJob<InitReady>>,
+    scene_job: Option<(u64, EnvSettings, AsyncJob<SceneBuildReady>)>,
     ts: Option<Timestamps>,
     ctl: Controller,
     status: LiveStatus,
@@ -534,11 +653,17 @@ impl LiveRenderer {
     /// A renderer on the device of the application. `target_format` is the format of the surface the output is drawn to (an sRGB
     /// surface encodes on write, so the output texture is sRGB too and holds the same bytes). The traced presets compile their
     /// pipelines on first use.
-    pub fn new(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat) -> Result<Self, String> {
+    pub fn new(
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<Self, String> {
         let rd = Arc::new(RenderDevice::from_shared(adapter, device, queue));
         let out_srgb = target_format.is_srgb();
         let out_format = if out_srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-        let blit_uniform = buffer_empty(&rd, "live blit", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, 32);
+        let blit_uniform =
+            buffer_empty(&rd, "live blit", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, 32);
         let ts = if rd.request.timestamps { Timestamps::new(&rd).ok() } else { None };
         Ok(LiveRenderer {
             rd,
@@ -553,6 +678,8 @@ impl LiveRenderer {
             out: None,
             texture_gen: 0,
             traced: None,
+            init_job: None,
+            scene_job: None,
             ts,
             ctl: Controller::default(),
             status: LiveStatus::default(),
@@ -599,6 +726,11 @@ impl LiveRenderer {
         self.texture_gen
     }
 
+    /// View of the current output texture (valid after [`render`](Self::render) succeeds).
+    pub fn output_view(&self) -> Option<&wgpu::TextureView> {
+        self.out.as_ref().map(|o| &o.view)
+    }
+
     /// The adapter in use.
     pub fn adapter(&self) -> String {
         self.rd.caps.adapter.name.clone()
@@ -633,7 +765,15 @@ impl LiveRenderer {
     /// Records one frame into `enc` (the encoder of the application's paint callback) and returns the texture to draw: premultiplied
     /// alpha, gamma-encoded, `w` x `h` pixels, filterable. `cam` is the viewer's camera in points over the rectangle `cam.view`
     /// that the image covers. `interacting` is true while the camera or the data moves.
-    pub fn render(&mut self, enc: &mut wgpu::CommandEncoder, cam: &Cam, w: u32, h: u32, settings: &LiveSettings, interacting: bool) -> Result<&wgpu::TextureView, String> {
+    pub fn render(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        cam: &Cam,
+        w: u32,
+        h: u32,
+        settings: &LiveSettings,
+        interacting: bool,
+    ) -> Result<&wgpu::TextureView, String> {
         let t0 = Instant::now();
         let (w, h) = (w.max(1), h.max(1));
         let lim = self.rd.device.limits().max_texture_dimension_2d;
@@ -659,12 +799,18 @@ impl LiveRenderer {
         let dt_ms = self.last_render.map(|t| t.elapsed().as_secs_f32() * 1e3);
         self.last_render = Some(t0);
         if settings.preset == LivePreset::Raster {
+            if let Some(j) = self.init_job.take() {
+                j.cancel();
+            }
+            if let Some((_, _, j)) = self.scene_job.take() {
+                j.cancel();
+            }
             self.render_raster(enc, &scene, cam, w, h)?;
             self.status.frame_ms = t0.elapsed().as_secs_f32() * 1e3;
         } else {
             let cpu_ms = dt_ms.filter(|d| *d < 250.0);
             self.render_traced(enc, &scene, cam, w, h, settings, interacting, cpu_ms)?;
-            if self.status.converged {
+            if self.status.converged && !self.status.preparing {
                 self.rest = Some(key);
             }
         }
@@ -697,18 +843,44 @@ impl LiveRenderer {
     }
 
     /// Records the draw of `resource` (`src_w` x `src_h`) into the output texture.
-    fn encode_blit(&self, enc: &mut wgpu::CommandEncoder, pipe: &BlitPipe, resource: wgpu::BindingResource<'_>, src: [u32; 2]) -> Result<(), String> {
+    fn encode_blit(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        pipe: &BlitPipe,
+        resource: wgpu::BindingResource<'_>,
+        src: [u32; 2],
+    ) -> Result<(), String> {
         let out = self.out.as_ref().ok_or("live render: no output texture")?;
-        let u: [f32; 8] = [src[0] as f32, src[1] as f32, out.w as f32, out.h as f32, if self.out_srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        let u: [f32; 8] = [
+            src[0] as f32,
+            src[1] as f32,
+            out.w as f32,
+            out.h as f32,
+            if self.out_srgb { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+            0.0,
+        ];
         self.rd.queue.write_buffer(&self.blit_uniform, 0, bytemuck::cast_slice(&u));
         let bind = self.rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("live blit"),
             layout: &pipe.bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.blit_uniform.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.blit_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource },
+            ],
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("live blit"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &out.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -720,13 +892,25 @@ impl LiveRenderer {
         Ok(())
     }
 
-    fn render_raster(&mut self, enc: &mut wgpu::CommandEncoder, scene: &Arc<RenderScene>, cam: &Cam, w: u32, h: u32) -> Result<(), String> {
+    fn render_raster(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &Arc<RenderScene>,
+        cam: &Cam,
+        w: u32,
+        h: u32,
+    ) -> Result<(), String> {
         if self.raster.is_none() {
             self.raster = Some(GpuRaster::new(&self.rd)?);
         }
         if self.blit_tex.is_none() {
-            let src = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
-            self.blit_tex = Some(BlitPipe::new(&self.rd, "live blit texture", BLIT_TEX, "fs_tex", src, self.out_format)?);
+            let src = wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            };
+            self.blit_tex =
+                Some(BlitPipe::new(&self.rd, "live blit texture", BLIT_TEX, "fs_tex", src, self.out_format)?);
         }
         let px = pixel_cam(cam, w, h);
         let rd = self.rd.clone();
@@ -749,63 +933,259 @@ impl LiveRenderer {
             denoised: false,
             scene_ms: ms as f32,
             note: String::new(),
+            preparing: false,
         };
         Ok(())
     }
 
-    /// The tracer, the denoiser and the blit of the traced presets.
-    fn ensure_traced(&mut self) -> Result<(), String> {
-        if self.traced.is_some() {
-            return Ok(());
+    /// Validates device capability and starts off-thread initialization of the tracer, denoiser,
+    /// initial scene BVH, and self-test so the UI thread never blocks on shader compilation or GPU polls.
+    fn start_init_job(&mut self, scene: &Arc<RenderScene>, cam: &Cam, s: &LiveSettings) -> Result<(), String> {
+        if is_dx12_fxc(&self.rd.adapter) {
+            return Err("DirectX 12 DXC shader compiler unavailable; staying in Raster mode".to_string());
         }
-        if self.rd.request.max_storage_buffers_per_shader_stage < 10 {
-            return Err(format!("the path tracer needs 10 storage buffers per shader stage, the device allows {}", self.rd.request.max_storage_buffers_per_shader_stage));
+        if self.rd.request.max_storage_buffers_per_shader_stage < MIN_STORAGE_BUFFERS_T1 {
+            return Err(format!(
+                "the path tracer needs {} storage buffers per shader stage, the device allows {}",
+                MIN_STORAGE_BUFFERS_T1, self.rd.request.max_storage_buffers_per_shader_stage
+            ));
         }
-        let tracer = Arc::new(PathTracer::new(self.rd.clone())?);
-        let denoiser = Denoiser::new(&self.rd)?;
-        if self.blit_buf.is_none() {
-            let src = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None };
-            self.blit_buf = Some(BlitPipe::new(&self.rd, "live blit buffer", BLIT_BUF, "fs_buf", src, self.out_format)?);
+        if let Some(why) = self.rd.lost() {
+            return Err(format!("graphics device lost: {why}"));
         }
-        self.traced = Some(Traced {
-            tracer,
-            denoiser,
-            scene: None,
-            scene_rev: None,
-            empty: false,
-            tier: Tier::T1,
-            force_t1: false,
-            tested: false,
-            live: None,
-            dn: None,
-            cap: [0, 0],
-            parity: 0,
-            prev_cam: None,
-            prev_cfg: None,
-            sample0: 0,
-            acc_spp: 0,
-            refine: 0,
-            need_reset: true,
-            path: String::new(),
-            scene_ms: 0.0,
-            note: String::new(),
-            env: None,
-            env_note: String::new(),
-        });
+        let result: Arc<Mutex<Option<Result<InitReady, String>>>> = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res_slot = result.clone();
+        let cancel_flag = cancel.clone();
+        let rd = self.rd.clone();
+        let out_format = self.out_format;
+        let scene = scene.clone();
+        let revision = self.revision;
+        let cam = *cam;
+        let env_cfg = s.env.clone();
+        std::thread::Builder::new()
+            .name("omp-live-gpu-prep".to_string())
+            .spawn(move || {
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<InitReady, String> {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err("cancelled".to_string());
+                        }
+                        let tracer = Arc::new(PathTracer::new(rd.clone())?);
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err("cancelled".to_string());
+                        }
+                        let denoiser = Arc::new(Denoiser::new(&rd)?);
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err("cancelled".to_string());
+                        }
+                        let src = wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        };
+                        let blit_buf = BlitPipe::new(&rd, "live blit buffer", BLIT_BUF, "fs_buf", src, out_format)?;
+                        let built = build_scene_for_worker(
+                            &rd,
+                            &tracer,
+                            &denoiser,
+                            &scene,
+                            revision,
+                            &cam,
+                            &env_cfg,
+                            false,
+                            false,
+                            false,
+                            false,
+                            &cancel_flag,
+                        )?;
+                        Ok(InitReady {
+                            blit_buf,
+                            traced: Traced {
+                                tracer,
+                                denoiser,
+                                scene: built.scene,
+                                scene_rev: Some(built.revision),
+                                empty: built.empty,
+                                tier: built.tier,
+                                force_t1: built.force_t1,
+                                tested: built.tested,
+                                tested_t2: built.tested_t2,
+                                live: None,
+                                dn: None,
+                                cap: [0, 0],
+                                parity: 0,
+                                prev_cam: None,
+                                prev_cfg: None,
+                                sample0: 0,
+                                acc_spp: 0,
+                                refine: 0,
+                                need_reset: true,
+                                path: built.path,
+                                scene_ms: built.scene_ms,
+                                note: built.note,
+                                env: Some(built.env),
+                                env_note: built.env_note,
+                            },
+                        })
+                    }));
+                let final_res = match outcome {
+                    Ok(r) => r,
+                    Err(p) => Err(format!("GPU renderer initialization panicked: {}", panic_message(p))),
+                };
+                if let Ok(mut g) = res_slot.lock() {
+                    *g = Some(final_res);
+                }
+            })
+            .map_err(|e| format!("cannot start GPU renderer worker thread: {e}"))?;
+        self.init_job = Some(AsyncJob { result, cancel });
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_traced(&mut self, enc: &mut wgpu::CommandEncoder, scene: &Arc<RenderScene>, cam: &Cam, w: u32, h: u32, s: &LiveSettings, interacting: bool, cpu_ms: Option<f32>) -> Result<(), String> {
-        self.ensure_traced()?;
+    /// Starts an off-thread scene BVH build, GPU upload, and self-test (when needed) for `revision` + `env`.
+    fn start_scene_job(
+        &mut self,
+        tr: &Traced,
+        scene: &Arc<RenderScene>,
+        cam: &Cam,
+        env_cfg: &EnvSettings,
+        degraded_refit: bool,
+    ) -> Result<(), String> {
+        let result: Arc<Mutex<Option<Result<SceneBuildReady, String>>>> = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res_slot = result.clone();
+        let cancel_flag = cancel.clone();
+        let rd = self.rd.clone();
+        let tracer = tr.tracer.clone();
+        let denoiser = tr.denoiser.clone();
+        let scene = scene.clone();
+        let revision = self.revision;
+        let cam = *cam;
+        let env_cloned = env_cfg.clone();
+        let force_t1 = tr.force_t1;
+        let tested = tr.tested;
+        let tested_t2 = tr.tested_t2;
+        std::thread::Builder::new()
+            .name("omp-live-scene-build".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build_scene_for_worker(
+                        &rd,
+                        &tracer,
+                        &denoiser,
+                        &scene,
+                        revision,
+                        &cam,
+                        &env_cloned,
+                        force_t1,
+                        tested,
+                        tested_t2,
+                        degraded_refit,
+                        &cancel_flag,
+                    )
+                }));
+                let final_res = match outcome {
+                    Ok(r) => r,
+                    Err(p) => Err(format!("GPU scene build panicked: {}", panic_message(p))),
+                };
+                if let Ok(mut g) = res_slot.lock() {
+                    *g = Some(final_res);
+                }
+            })
+            .map_err(|e| format!("cannot start GPU scene worker thread: {e}"))?;
+        self.scene_job = Some((revision, env_cfg.clone(), AsyncJob { result, cancel }));
+        Ok(())
+    }
+
+    fn render_preparing(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &Arc<RenderScene>,
+        cam: &Cam,
+        w: u32,
+        h: u32,
+        msg: &str,
+    ) -> Result<(), String> {
+        self.render_raster(enc, scene, cam, w, h)?;
+        self.status.preparing = true;
+        self.status.note = msg.to_string();
+        self.status.converged = false;
+        Ok(())
+    }
+
+    fn render_traced(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &Arc<RenderScene>,
+        cam: &Cam,
+        w: u32,
+        h: u32,
+        s: &LiveSettings,
+        interacting: bool,
+        cpu_ms: Option<f32>,
+    ) -> Result<(), String> {
+        if self.traced.is_none() {
+            if let Some(job) = &self.init_job {
+                if let Some(res) = job.poll() {
+                    self.init_job = None;
+                    let ready = res?;
+                    self.blit_buf = Some(ready.blit_buf);
+                    self.traced = Some(ready.traced);
+                } else {
+                    return self.render_preparing(enc, scene, cam, w, h, "Preparing GPU renderer…");
+                }
+            } else {
+                self.start_init_job(scene, cam, s)?;
+                return self.render_preparing(enc, scene, cam, w, h, "Preparing GPU renderer…");
+            }
+        }
+        // Poll any in-flight background scene rebuild before touching `self.traced`.
+        if let Some((job_rev, job_env, job)) = &self.scene_job {
+            if let Some(res) = job.poll() {
+                self.scene_job = None;
+                let built = res?;
+                if let Some(tr) = self.traced.as_mut() {
+                    tr.scene = built.scene;
+                    tr.scene_rev = Some(built.revision);
+                    tr.empty = built.empty;
+                    tr.tier = built.tier;
+                    tr.force_t1 = built.force_t1;
+                    tr.tested = built.tested;
+                    tr.tested_t2 = built.tested_t2;
+                    tr.path = built.path;
+                    tr.scene_ms = built.scene_ms;
+                    tr.note = built.note;
+                    tr.env = Some(built.env);
+                    tr.env_note = built.env_note;
+                    tr.need_reset = true;
+                }
+            } else if *job_rev == self.revision && *job_env == s.env {
+                return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
+            } else {
+                // Newer revision or environment arrived: cancel the superseded build and let traced_frame start a fresh one.
+                if let Some((_, _, old)) = self.scene_job.take() {
+                    old.cancel();
+                }
+            }
+        }
         let mut tr = self.traced.take().ok_or("live render: no tracer")?;
         let res = self.traced_frame(&mut tr, enc, scene, cam, w, h, s, interacting, cpu_ms);
         self.traced = Some(tr);
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn traced_frame(&mut self, tr: &mut Traced, enc: &mut wgpu::CommandEncoder, scene: &Arc<RenderScene>, cam: &Cam, w: u32, h: u32, s: &LiveSettings, interacting: bool, cpu_ms: Option<f32>) -> Result<(), String> {
+    fn traced_frame(
+        &mut self,
+        tr: &mut Traced,
+        enc: &mut wgpu::CommandEncoder,
+        scene: &Arc<RenderScene>,
+        cam: &Cam,
+        w: u32,
+        h: u32,
+        s: &LiveSettings,
+        interacting: bool,
+        cpu_ms: Option<f32>,
+    ) -> Result<(), String> {
         let rd = self.rd.clone();
         let pt = s.preset == LivePreset::Pt;
 
@@ -829,51 +1209,63 @@ impl LiveRenderer {
         }
         let sync = if tr.scene_rev != Some(self.revision) || env_changed {
             let t0 = Instant::now();
-            let geom = PtGeometry::from_render_scene(scene, cam);
-            let sync = if geom.tris.is_empty() && geom.spheres.is_empty() && geom.capsules.is_empty() {
-                tr.empty = true;
-                tr.scene = None;
-                tr.path = "no geometry".to_string();
-                SceneSync::Rebuilt
-            } else {
-                tr.empty = false;
-                let lighting = match env::lighting(&s.env, scene.light, scene.base_dir.as_deref()) {
-                    Ok(l) => {
-                        tr.env_note.clear();
-                        l
-                    }
-                    Err(e) => {
-                        tr.env_note = format!("environment '{}': {e}; using the default light", s.env.label());
-                        PtLighting::key_light(scene.light)
-                    }
-                };
-                let tracer = tr.tracer.clone();
-                match tr.scene.as_mut() {
-                    Some(sc) => match tracer.update_scene(sc, &geom, &lighting, BuildQuality::Fast)? {
-                        SceneUpdate::Refit(st) => {
-                            sc.record_updates(&rd, enc);
+            if tr.tested && tr.scene.is_some() {
+                let geom = PtGeometry::from_render_scene(scene, cam);
+                if geom.tris.is_empty() && geom.spheres.is_empty() && geom.capsules.is_empty() {
+                    tr.empty = true;
+                    tr.scene = None;
+                    tr.path = "no geometry".to_string();
+                    tr.scene_rev = Some(self.revision);
+                    tr.env = Some(s.env.clone());
+                    tr.scene_ms = t0.elapsed().as_secs_f32() * 1e3;
+                    SceneSync::Rebuilt
+                } else {
+                    let lighting = match env::lighting(&s.env, scene.light, scene.base_dir.as_deref()) {
+                        Ok(l) => {
+                            tr.env_note.clear();
+                            l
+                        }
+                        Err(e) => {
+                            tr.env_note = format!("environment '{}': {e}; using the default light", s.env.label());
+                            PtLighting::key_light(scene.light)
+                        }
+                    };
+                    let attempt = match tr.scene.as_mut() {
+                        Some(sc) => {
+                            let a = tr.tracer.try_refit(sc, &geom, &lighting);
+                            if matches!(a, RefitAttempt::Refit(_)) {
+                                sc.record_updates(&rd, enc);
+                            }
+                            a
+                        }
+                        None => RefitAttempt::Incompatible,
+                    };
+                    match attempt {
+                        RefitAttempt::Refit(st) => {
                             tr.path = format!("BVH refit {:.1} ms", st.ms);
+                            tr.scene_rev = Some(self.revision);
+                            tr.env = Some(s.env.clone());
+                            tr.scene_ms = t0.elapsed().as_secs_f32() * 1e3;
+                            if let Some(sc) = tr.scene.as_ref() {
+                                tr.tier = if tr.force_t1 { Tier::T1 } else { tr.tracer.tier_for(sc, TierChoice::Auto) };
+                            }
                             SceneSync::Refit
                         }
-                        SceneUpdate::Rebuilt { degraded_refit } => {
-                            tr.path = if degraded_refit { "BVH build (the refit degraded the tree)".to_string() } else { "BVH build".to_string() };
-                            SceneSync::Rebuilt
+                        RefitAttempt::Degraded => {
+                            self.start_scene_job(tr, scene, cam, &s.env, true)?;
+                            return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
                         }
-                    },
-                    None => {
-                        tr.scene = Some(tracer.prepare(&geom, &lighting, BuildQuality::Fast)?);
-                        tr.path = "BVH build".to_string();
-                        SceneSync::Rebuilt
+                        RefitAttempt::Incompatible => {
+                            self.start_scene_job(tr, scene, cam, &s.env, false)?;
+                            return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
+                        }
                     }
                 }
-            };
-            tr.scene_rev = Some(self.revision);
-            tr.env = Some(s.env.clone());
-            tr.scene_ms = t0.elapsed().as_secs_f32() * 1e3;
-            if let Some(sc) = tr.scene.as_ref() {
-                tr.tier = if tr.force_t1 { Tier::T1 } else { tr.tracer.tier_for(sc, TierChoice::Auto) };
+            } else {
+                // No scene yet or untested: build and self-test off the main UI thread.
+                self.start_scene_job(tr, scene, cam, &s.env, false)?;
+                return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
             }
-            sync
         } else {
             tr.scene_ms = 0.0;
             SceneSync::Same
@@ -882,26 +1274,21 @@ impl LiveRenderer {
         if tr.empty || tr.scene.is_none() {
             // nothing to trace: an empty image
             self.clear_out(enc)?;
-            self.status = LiveStatus { tier: tr.tier.label().to_string(), geometry_path: tr.path.clone(), resolution_scale: 1.0, traced_size: [w, h], converged: true, scene_ms: tr.scene_ms, ..Default::default() };
+            self.status = LiveStatus {
+                tier: tr.tier.label().to_string(),
+                geometry_path: tr.path.clone(),
+                resolution_scale: 1.0,
+                traced_size: [w, h],
+                converged: true,
+                scene_ms: tr.scene_ms,
+                ..Default::default()
+            };
             return Ok(());
         }
 
-        // the first frame of a scene: a small frame of the whole chain inside error scopes
-        if !tr.tested {
-            let sc = tr.scene.as_ref().ok_or("live render: no scene")?;
-            let mut tier = tr.tier;
-            let mut note = String::new();
-            let mut result = self_test(&rd, &tr.tracer, &tr.denoiser, sc, tier);
-            if result.is_err() && tier == Tier::T2 {
-                note = format!("T2 failed ({}); using T1", result.as_ref().err().cloned().unwrap_or_default());
-                tier = Tier::T1;
-                tr.force_t1 = true;
-                result = self_test(&rd, &tr.tracer, &tr.denoiser, sc, tier);
-            }
-            result.map_err(|e| format!("live render self-test: {e}"))?;
-            tr.tier = tier;
-            tr.note = note;
-            tr.tested = true;
+        if !tr.tested || (tr.tier == Tier::T2 && !tr.tested_t2) {
+            self.start_scene_job(tr, scene, cam, &s.env, false)?;
+            return self.render_preparing(enc, scene, cam, w, h, "Preparing GPU renderer…");
         }
         let sc = tr.scene.as_ref().ok_or("live render: no scene")?;
         let has_volume = sc.has_volume();
@@ -949,7 +1336,10 @@ impl LiveRenderer {
             volume: has_volume,
         };
         let pcam = PtCamera::from_cam(&pixel_cam(cam, ws, hs), &sc.space(), ws, hs);
-        let reset = tr.need_reset || tr.prev_cfg.as_ref() != Some(&cfg) || matches!(sync, SceneSync::Rebuilt) || tr.prev_cam.is_none();
+        let reset = tr.need_reset
+            || tr.prev_cfg.as_ref() != Some(&cfg)
+            || matches!(sync, SceneSync::Rebuilt)
+            || tr.prev_cam.is_none();
         let scene_changed = !matches!(sync, SceneSync::Same);
         let static_ = !reset && !scene_changed && tr.prev_cam.as_ref() == Some(&pcam);
         let spp = plan.spp;
@@ -1003,14 +1393,39 @@ impl LiveRenderer {
         let parity = tr.parity;
         let ts_begin = self.ts.as_ref().filter(|t| t.use_slot.is_some()).map(|t| t.begin());
         let ts_end = self.ts.as_ref().filter(|t| t.use_slot.is_some()).map(|t| t.end());
-        tr.tracer.encode_live(enc, live, &PtLiveFrame { scene: sc, camera: &pcam, opts: &opts, tier: tr.tier, sample0: tr.sample0, spp, gbuf_index: parity }, ts_begin)?;
+        tr.tracer.encode_live(
+            enc,
+            live,
+            &PtLiveFrame {
+                scene: sc,
+                camera: &pcam,
+                opts: &opts,
+                tier: tr.tier,
+                sample0: tr.sample0,
+                spp,
+                gbuf_index: parity,
+            },
+            ts_begin,
+        )?;
         let prev = tr.prev_cam.unwrap_or(pcam);
         tr.denoiser.encode(
             &rd,
             enc,
             dn,
             &DenoiseInput { accum: &live.accum, gbuf: [&live.gbuf[parity], &live.gbuf[1 - parity]] },
-            &DenoiseFrame { w: ws, h: hs, spp, flags, alpha_min, history_cap, exposure_ev: s.exposure_ev, refine_count, cur: &pcam, prev: &prev, parity },
+            &DenoiseFrame {
+                w: ws,
+                h: hs,
+                spp,
+                flags,
+                alpha_min,
+                history_cap,
+                exposure_ev: s.exposure_ev,
+                refine_count,
+                cur: &pcam,
+                prev: &prev,
+                parity,
+            },
             ts_end,
         )?;
         if let Some(ts) = self.ts.as_mut() {
@@ -1046,6 +1461,7 @@ impl LiveRenderer {
             denoised: flags & denoise::FL_DENOISE != 0,
             scene_ms: tr.scene_ms,
             note,
+            preparing: false,
         };
         Ok(())
     }
@@ -1055,7 +1471,15 @@ impl LiveRenderer {
         let out = self.out.as_ref().ok_or("live render: no output texture")?;
         let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("live clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &out.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -1065,25 +1489,161 @@ impl LiveRenderer {
     }
 }
 
-/// One 16 x 16 frame of the tracer and the denoiser of `sc`, submitted and waited for inside error scopes.
-fn self_test(rd: &RenderDevice, tracer: &PathTracer, denoiser: &Denoiser, sc: &PtScene, tier: Tier) -> Result<(), String> {
+impl Drop for LiveRenderer {
+    fn drop(&mut self) {
+        if let Some(j) = self.init_job.take() {
+            j.cancel();
+        }
+        if let Some((_, _, j)) = self.scene_job.take() {
+            j.cancel();
+        }
+    }
+}
+
+/// Converts `scene` to `PtGeometry`, builds the BVH + GPU buffers (and optional T2 acceleration
+/// structures) and runs the 16 x 16 self-test on a background worker thread.
+fn build_scene_for_worker(
+    rd: &RenderDevice,
+    tracer: &PathTracer,
+    denoiser: &Denoiser,
+    scene: &RenderScene,
+    revision: u64,
+    cam: &Cam,
+    env_cfg: &EnvSettings,
+    mut force_t1: bool,
+    mut tested: bool,
+    mut tested_t2: bool,
+    degraded_refit: bool,
+    cancel: &AtomicBool,
+) -> Result<SceneBuildReady, String> {
+    let t0 = Instant::now();
+    let geom = PtGeometry::from_render_scene(scene, cam);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    if geom.tris.is_empty() && geom.spheres.is_empty() && geom.capsules.is_empty() {
+        return Ok(SceneBuildReady {
+            revision,
+            env: env_cfg.clone(),
+            scene: None,
+            empty: true,
+            tier: Tier::T1,
+            force_t1,
+            tested,
+            tested_t2,
+            path: "no geometry".to_string(),
+            scene_ms: t0.elapsed().as_secs_f32() * 1e3,
+            note: String::new(),
+            env_note: String::new(),
+        });
+    }
+    let mut env_note = String::new();
+    let lighting = match env::lighting(env_cfg, scene.light, scene.base_dir.as_deref()) {
+        Ok(l) => l,
+        Err(e) => {
+            env_note = format!("environment '{}': {e}; using the default light", env_cfg.label());
+            PtLighting::key_light(scene.light)
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    let sc = tracer.prepare(&geom, &lighting, BuildQuality::Fast)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    let mut tier = if force_t1 { Tier::T1 } else { tracer.tier_for(&sc, TierChoice::Auto) };
+    let mut note = String::new();
+    let need_test = !tested || (tier == Tier::T2 && !tested_t2);
+    if need_test {
+        let mut result = self_test(rd, tracer, denoiser, &sc, tier);
+        if result.is_err() && tier == Tier::T2 {
+            note = format!("T2 failed ({}); using T1", result.as_ref().err().cloned().unwrap_or_default());
+            tier = Tier::T1;
+            force_t1 = true;
+            if !tested {
+                result = self_test(rd, tracer, denoiser, &sc, tier);
+            } else {
+                result = Ok(());
+            }
+        }
+        result.map_err(|e| format!("live render self-test: {e}"))?;
+        tested = true;
+        if tier == Tier::T2 {
+            tested_t2 = true;
+        }
+    }
+    let path =
+        if degraded_refit { "BVH build (the refit degraded the tree)".to_string() } else { "BVH build".to_string() };
+    Ok(SceneBuildReady {
+        revision,
+        env: env_cfg.clone(),
+        scene: Some(sc),
+        empty: false,
+        tier,
+        force_t1,
+        tested,
+        tested_t2,
+        path,
+        scene_ms: t0.elapsed().as_secs_f32() * 1e3,
+        note,
+        env_note,
+    })
+}
+
+/// One 16 x 16 frame of the tracer and the denoiser of `sc`, submitted and waited for inside error scopes with a bounded timeout.
+fn self_test(
+    rd: &RenderDevice,
+    tracer: &PathTracer,
+    denoiser: &Denoiser,
+    sc: &PtScene,
+    tier: Tier,
+) -> Result<(), String> {
     with_error_scopes(rd, || -> Result<(), String> {
-        let cam = PtCamera { o: [0.0, 0.0, -3.0], f: [0.0, 0.0, 1.0], r: [1.0, 0.0, 0.0], u: [0.0, 1.0, 0.0], c: [8.0, 8.0], scale: 16.0, ortho: false, width: 16, height: 16 };
+        let cam = PtCamera {
+            o: [0.0, 0.0, -3.0],
+            f: [0.0, 0.0, 1.0],
+            r: [1.0, 0.0, 0.0],
+            u: [0.0, 1.0, 0.0],
+            c: [8.0, 8.0],
+            scale: 16.0,
+            ortho: false,
+            width: 16,
+            height: 16,
+        };
         let mut t = PtLiveTargets::new(rd, 16, 16)?;
         let dt = DenoiseTargets::new(rd, 16, 16)?;
-        let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("live self-test") });
+        let mut enc =
+            rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("live self-test") });
         let opts = PtOptions { spp: 1, live: true, tile: TILE, ..Default::default() };
-        tracer.encode_live(&mut enc, &mut t, &PtLiveFrame { scene: sc, camera: &cam, opts: &opts, tier, sample0: 0, spp: 1, gbuf_index: 0 }, None)?;
+        tracer.encode_live(
+            &mut enc,
+            &mut t,
+            &PtLiveFrame { scene: sc, camera: &cam, opts: &opts, tier, sample0: 0, spp: 1, gbuf_index: 0 },
+            None,
+        )?;
         denoiser.encode(
             rd,
             &mut enc,
             &dt,
             &DenoiseInput { accum: &t.accum, gbuf: [&t.gbuf[0], &t.gbuf[1]] },
-            &DenoiseFrame { w: 16, h: 16, spp: 1, flags: denoise::FL_RESET | denoise::FL_DENOISE | denoise::FL_EDGE_BYPASS, alpha_min: 1.0, history_cap: 1.0, exposure_ev: 0.0, refine_count: 0, cur: &cam, prev: &cam, parity: 0 },
+            &DenoiseFrame {
+                w: 16,
+                h: 16,
+                spp: 1,
+                flags: denoise::FL_RESET | denoise::FL_DENOISE | denoise::FL_EDGE_BYPASS,
+                alpha_min: 1.0,
+                history_cap: 1.0,
+                exposure_ev: 0.0,
+                refine_count: 0,
+                cur: &cam,
+                prev: &cam,
+                parity: 0,
+            },
             None,
         )?;
         rd.queue.submit([enc.finish()]);
-        rd.wait();
+        rd.wait_timeout(Duration::from_secs(15))?;
         Ok(())
     })
     .and_then(|r| r)
@@ -1121,7 +1681,14 @@ impl DenoisedFrame {
 /// One frame of `opts.spp` samples per pixel with the a-trous filter of the live renderer (no history: the spatial filter only),
 /// headless: submitted, read back and waited for. This is the `enhanced` still preset and the denoiser checks.
 /// With `denoise` off the frame is the plain mean of the samples (the unfiltered tracer output), so the two are comparable.
-pub fn render_denoised(tracer: &PathTracer, denoiser: &Denoiser, sc: &PtScene, cam: &PtCamera, opts: &PtOptions, denoise: bool) -> Result<DenoisedFrame, String> {
+pub fn render_denoised(
+    tracer: &PathTracer,
+    denoiser: &Denoiser,
+    sc: &PtScene,
+    cam: &PtCamera,
+    opts: &PtOptions,
+    denoise: bool,
+) -> Result<DenoisedFrame, String> {
     let t0 = Instant::now();
     let rd = &tracer.rd;
     let (w, h) = (cam.width, cam.height);
@@ -1139,13 +1706,30 @@ pub fn render_denoised(tracer: &PathTracer, denoiser: &Denoiser, sc: &PtScene, c
         flags |= denoise::FL_DENOISE;
     }
     let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoised still") });
-    tracer.encode_live(&mut enc, &mut t, &PtLiveFrame { scene: sc, camera: cam, opts, tier, sample0: 0, spp, gbuf_index: 0 }, None)?;
+    tracer.encode_live(
+        &mut enc,
+        &mut t,
+        &PtLiveFrame { scene: sc, camera: cam, opts, tier, sample0: 0, spp, gbuf_index: 0 },
+        None,
+    )?;
     denoiser.encode(
         rd,
         &mut enc,
         &dt,
         &DenoiseInput { accum: &t.accum, gbuf: [&t.gbuf[0], &t.gbuf[1]] },
-        &DenoiseFrame { w, h, spp, flags, alpha_min: 1.0, history_cap: 1.0, exposure_ev: opts.exposure_ev, refine_count: 0, cur: cam, prev: cam, parity: 0 },
+        &DenoiseFrame {
+            w,
+            h,
+            spp,
+            flags,
+            alpha_min: 1.0,
+            history_cap: 1.0,
+            exposure_ev: opts.exposure_ev,
+            refine_count: 0,
+            cur: cam,
+            prev: cam,
+            parity: 0,
+        },
         None,
     )?;
     rd.queue.submit([enc.finish()]);

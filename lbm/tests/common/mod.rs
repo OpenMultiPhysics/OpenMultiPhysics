@@ -80,11 +80,7 @@ pub fn device_count() -> usize {
     let mut cli = Lbm::spawn();
     let reply = cli.send("DEVICES");
     cli.quit();
-    reply
-        .first()
-        .and_then(|l| l.strip_prefix("DEVICES "))
-        .and_then(|n| n.trim().parse().ok())
-        .expect("DEVICES reply")
+    reply.first().and_then(|l| l.strip_prefix("DEVICES ")).and_then(|n| n.trim().parse().ok()).expect("DEVICES reply")
 }
 
 /// Returns `true` when a compute device exists, else logs the skip and returns `false`.
@@ -99,7 +95,8 @@ pub fn require_device(test: &str) -> bool {
 /// Flow probes of a `STEP` reply: `(rho, ux, uy, uz)` of probe `i`.
 pub fn probe(reply: &[String], i: usize) -> [f64; 4] {
     let prefix = format!("P {i} ");
-    let line = reply.iter().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("probe {i} missing in the reply"));
+    let line =
+        reply.iter().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("probe {i} missing in the reply"));
     let v: Vec<f64> = line.split_whitespace().skip(2).map(|t| t.parse().expect("probe value")).collect();
     assert!(v.len() >= 4 && v.iter().all(|x| x.is_finite()), "bad probe line `{line}`");
     [v[0], v[1], v[2], v[3]]

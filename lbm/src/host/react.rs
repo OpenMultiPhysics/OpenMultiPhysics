@@ -32,11 +32,7 @@ impl ReactState {
     /// Expected float count for the binary payload of `REACT`.
     #[inline]
     pub const fn expected_payload_len(nr: u32, ns: u32) -> usize {
-        if nr == 0 {
-            0
-        } else {
-            CH_NT + (ns as usize) + (nr as usize) * (10 + (ns as usize))
-        }
+        if nr == 0 { 0 } else { CH_NT + (ns as usize) + (nr as usize) * (10 + (ns as usize)) }
     }
 
     pub fn clear_for_scalars_reset(&mut self) {
@@ -55,7 +51,6 @@ impl ReactState {
     }
 
     /// Validates and installs a `REACT` command + float32 payload (`lbm/PROTOCOL.md`).
-    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
         nr: i64,
@@ -74,17 +69,12 @@ impl ReactState {
             return Err("REACT: reactions are not supported with free surface (fs=1)".to_string());
         }
         if !(0..=CH_MAX_REACTIONS as i64).contains(&nr) {
-            return Err(format!(
-                "REACT: the number of reactions must be 0 ... {CH_MAX_REACTIONS}"
-            ));
+            return Err(format!("REACT: the number of reactions must be 0 ... {CH_MAX_REACTIONS}"));
         }
         let nr_u = nr as u32;
         let expected = Self::expected_payload_len(nr_u, sc_ns);
         if payload.len() != expected {
-            return Err(format!(
-                "REACT: expected {expected} floats in payload, got {}",
-                payload.len()
-            ));
+            return Err(format!("REACT: expected {expected} floats in payload, got {}", payload.len()));
         }
         if nr_u > 0 && sc_ns < 2 {
             return Err("REACT needs SCALARS with at least the fuel and O2 as species".to_string());
@@ -106,10 +96,7 @@ impl ReactState {
                 || !(th_hi > th_lo)
                 || winv_rest < 0.0
             {
-                return Err(
-                    "REACT: needs p > 0, dt > 0, cap > 0, th_hi > th_lo, winv_rest >= 0"
-                        .to_string(),
-                );
+                return Err("REACT: needs p > 0, dt > 0, cap > 0, th_hi > th_lo, winv_rest >= 0".to_string());
             }
             if !(1..=CH_MAX_SUBSTEPS).contains(&smax) {
                 return Err(format!("REACT: smax must be 1 ... {CH_MAX_SUBSTEPS}"));
@@ -141,9 +128,7 @@ impl ReactState {
                     return Err(format!("REACT: reaction {q}: bad species indices"));
                 }
                 if r[1] < 0.0 || r[6] <= 0.0 || r[7] <= 0.0 || r[8] <= 0.0 {
-                    return Err(format!(
-                        "REACT: reaction {q}: needs Ta >= 0, W_F > 0, W_O > 0, s_O > 0"
-                    ));
+                    return Err(format!("REACT: reaction {q}: needs Ta >= 0, W_F > 0, W_O > 0, s_O > 0"));
                 }
             }
         }
@@ -233,15 +218,7 @@ fn limiting_fuel(y: &[f32], r: &[f32]) -> f32 {
     y[r[4] as usize].min(y[r[5] as usize] / r[8]).max(0.0)
 }
 
-fn apply_burns(
-    y: &mut [f32],
-    theta: &mut f32,
-    dz: &mut [f32],
-    ns: usize,
-    nr: usize,
-    rows: &[f32],
-    rl: usize,
-) {
+fn apply_burns(y: &mut [f32], theta: &mut f32, dz: &mut [f32], ns: usize, nr: usize, rows: &[f32], rl: usize) {
     let mut scale = [1.0_f32; CH_MAX_REACTIONS as usize];
     for k in 0..ns {
         let mut demand = 0.0_f32;
@@ -277,14 +254,7 @@ fn apply_burns(
 /// CPU reference implementation of single-cell Westbrook-Dryer + midpoint exponential substepping.
 /// Adds burned fuel mass fractions per reaction into `burned_out` and returns the number of
 /// substeps taken.
-pub fn cpu_react_cell(
-    y: &mut [f32],
-    theta: &mut f32,
-    ns: usize,
-    dts: f32,
-    tab: &[f32],
-    burned_out: &mut [f32],
-) -> u32 {
+pub fn cpu_react_cell(y: &mut [f32], theta: &mut f32, ns: usize, dts: f32, tab: &[f32], burned_out: &mut [f32]) -> u32 {
     let nr = tab[0] as usize;
     let rl = 10 + ns;
     let smax = tab[7] as u32;
@@ -354,16 +324,11 @@ mod tests {
         payload.push(0.0625); // 1/W_F
         payload.push(0.03125); // 1/W_O2
         // Row: ln_A, Ta, m, n, iF, iO, W_F, W_O, s_O, dtheta, s_0, s_1
-        payload.extend_from_slice(&[
-            12.0, 2000.0, 1.0, 1.0, 0.0, 1.0, 16.0, 32.0, 4.0, 10.0, -1.0, -4.0,
-        ]);
+        payload.extend_from_slice(&[12.0, 2000.0, 1.0, 1.0, 0.0, 1.0, 16.0, 32.0, 4.0, 10.0, -1.0, -4.0]);
 
         let mut rs = ReactState::default();
-        assert!(rs
-            .configure(1, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64, &payload, 2, true)
-            .is_err());
-        rs.configure(1, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64, &payload, 2, false)
-            .unwrap();
+        assert!(rs.configure(1, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64, &payload, 2, true).is_err());
+        rs.configure(1, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64, &payload, 2, false).unwrap();
         assert_eq!(rs.packed_table.len(), 8 + 64 + 2 + 12);
 
         let mut y = [0.05_f32, 0.25_f32];

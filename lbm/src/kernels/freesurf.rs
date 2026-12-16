@@ -20,13 +20,13 @@ use cubecl::server::Handle;
 use half::f16;
 
 use crate::flags::{
-    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID,
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
 };
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, LATTICE_D3Q19, RheologyCfg, box_dispatch, calc_feq_shifted,
-    lattice_neighbor_indices, decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy,
-    lattice_cz, lattice_q, lattice_w, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
+    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_neighbor_indices,
+    lattice_q, lattice_w, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
 };
 use crate::kernels::les::{tau_carreau_yasuda, tau_smagorinsky};
 use crate::lattice::opposite;
@@ -201,9 +201,7 @@ fn fs_eff_phi(
                 } else {
                     0_i32
                 };
-                let (sd, cd) = fs_mirror_axis_probe(
-                    mx, my, mz, ox, oy, oz, flags, phi, nx, ny, nz, sx, sy, sz, dim2,
-                );
+                let (sd, cd) = fs_mirror_axis_probe(mx, my, mz, ox, oy, oz, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
                 sum += sd;
                 cnt += cd;
                 d += 1u32;
@@ -322,9 +320,7 @@ fn fs_parker_youngs_normal(
                     let ox = (kox as i32) - 1_i32;
                     if ox != 0_i32 || oy != 0_i32 || oz != 0_i32 {
                         let wx = if kox == 1u32 { 2.0_f32 } else { 1.0_f32 };
-                        let p = fs_eff_phi(
-                            x + ox, y + oy, z + oz, flags, phi, nx, ny, nz, sx, sy, sz, false,
-                        );
+                        let p = fs_eff_phi(x + ox, y + oy, z + oz, flags, phi, nx, ny, nz, sx, sy, sz, false);
                         if ox != 0_i32 {
                             gx += (ox as f32) * (wy * wz) * p;
                         }
@@ -393,7 +389,7 @@ fn fs_wall_inward_normal(
                         let idx = fs_lin_idx(vx, vy, vz, nx, ny);
                         if (flags[idx] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                             has_s = true;
-                            let r = (((ox * ox + oy * oy) as f32)).sqrt();
+                            let r = ((ox * ox + oy * oy) as f32).sqrt();
                             wx -= (ox as f32) / r;
                             wy -= (oy as f32) / r;
                         }
@@ -419,7 +415,7 @@ fn fs_wall_inward_normal(
                             let idx = fs_lin_idx(vx, vy, vz, nx, ny);
                             if (flags[idx] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                                 has_s = true;
-                                let r = (((ox * ox + oy * oy + oz * oz) as f32)).sqrt();
+                                let r = ((ox * ox + oy * oy + oz * oz) as f32).sqrt();
                                 wx -= (ox as f32) / r;
                                 wy -= (oy as f32) / r;
                                 wz -= (oz as f32) / r;
@@ -490,18 +486,15 @@ fn fs_contact_adjusted_normal(
     sz: bool,
     #[comptime] dim2: bool,
 ) -> (f32, f32, f32, f32) {
-    let (nx_f, ny_f, nz_f, mag) =
-        fs_parker_youngs_normal(x, y, z, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
+    let (nx_f, ny_f, nz_f, mag) = fs_parker_youngs_normal(x, y, z, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
     let mut rx = 0.0_f32;
     let mut ry = 0.0_f32;
     let mut rz = 0.0_f32;
     let mut rmag = 0.0_f32;
     if mag >= 1.0e-6_f32 {
-        let (wx, wy, wz, has_w) =
-            fs_wall_inward_normal(x, y, z, flags, nx, ny, nz, sx, sy, sz, dim2);
+        let (wx, wy, wz, has_w) = fs_wall_inward_normal(x, y, z, flags, nx, ny, nz, sx, sy, sz, dim2);
         if has_w {
-            let (ax, ay, az) =
-                fs_rotate_normal_contact(nx_f, ny_f, nz_f, wx, wy, wz, cos_theta, sin_theta);
+            let (ax, ay, az) = fs_rotate_normal_contact(nx_f, ny_f, nz_f, wx, wy, wz, cos_theta, sin_theta);
             rx = ax;
             ry = ay;
             rz = az;
@@ -552,13 +545,11 @@ fn fs_face_normal_component(
             let wx = -sel_x;
             let wy = -sel_y;
             let wz = -sel_z;
-            let (nx_f, ny_f, nz_f) =
-                fs_rotate_normal_contact(np_x, np_y, np_z, wx, wy, wz, cos_theta, sin_theta);
+            let (nx_f, ny_f, nz_f) = fs_rotate_normal_contact(np_x, np_y, np_z, wx, wy, wz, cos_theta, sin_theta);
             comp = nx_f * sel_x + ny_f * sel_y + nz_f * sel_z;
         } else {
             let (nb_x, nb_y, nb_z, nb_mag) = fs_contact_adjusted_normal(
-                vx as i32, vy as i32, vz as i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx,
-                sy, sz, dim2,
+                vx as i32, vy as i32, vz as i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy, sz, dim2,
             );
             if nb_mag >= 1.0e-6_f32 {
                 let nfx = 0.5_f32 * (np_x + nb_x);
@@ -590,9 +581,8 @@ fn fs_contact_curvature_cell(
     sz: bool,
     #[comptime] dim2: bool,
 ) -> f32 {
-    let (np_x, np_y, np_z, mag) = fs_contact_adjusted_normal(
-        x, y, z, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy, sz, dim2,
-    );
+    let (np_x, np_y, np_z, mag) =
+        fs_contact_adjusted_normal(x, y, z, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy, sz, dim2);
     let mut kap = 0.0_f32;
     if mag >= 1.0e-6_f32 {
         // `fs_face_normal_component` multiplies by `(dx, dy, dz)`, so negative face gives `-n_face`.
@@ -622,16 +612,11 @@ fn fs_contact_curvature_cell(
                 0_i32
             };
             div_n += fs_face_normal_component(
-                x, y, z, fx, fy, fz, np_x, np_y, np_z, cos_theta, sin_theta, flags, phi, nx, ny,
-                nz, sx, sy, sz, dim2,
+                x, y, z, fx, fy, fz, np_x, np_y, np_z, cos_theta, sin_theta, flags, phi, nx, ny, nz, sx, sy, sz, dim2,
             );
             f += 1u32;
         }
-        kap = if comptime!(dim2) {
-            div_n.clamp(-1.0_f32, 1.0_f32)
-        } else {
-            div_n.clamp(-2.0_f32, 2.0_f32)
-        };
+        kap = if comptime!(dim2) { div_n.clamp(-1.0_f32, 1.0_f32) } else { div_n.clamp(-2.0_f32, 2.0_f32) };
     }
     kap
 }
@@ -677,8 +662,7 @@ fn fs_hf_column(
             let mut val = prev;
             if !blocked {
                 if dist == 1_i32 {
-                    let (ok1, vx1, vy1, vz1) =
-                        fs_cell_coords(sx_i, sy_i, sz_i, nx, ny, nz, sx, sy, sz, dim2);
+                    let (ok1, vx1, vy1, vz1) = fs_cell_coords(sx_i, sy_i, sz_i, nx, ny, nz, sx, sy, sz, dim2);
                     if !ok1 {
                         blocked = true;
                     } else {
@@ -710,10 +694,7 @@ fn fs_hf_column(
     }
 
     let eps = 1.0e-4_f32;
-    let mono = (v1 <= v0 + eps)
-        && (v2 <= v1 + eps)
-        && (v3 <= v2 + eps)
-        && (v4 <= v3 + eps);
+    let mono = (v1 <= v0 + eps) && (v2 <= v1 + eps) && (v3 <= v2 + eps) && (v4 <= v3 + eps);
     let bracketed = (v0 >= 0.99_f32) && (v4 <= 0.01_f32);
     (v0 + v1 + v2 + v3 + v4, mono, bracketed)
 }
@@ -760,14 +741,7 @@ fn fs_plic_center_2d(nx_f: f32, ny_f: f32, phi_val: f32) -> (f32, f32) {
 }
 
 #[cube]
-fn fs_solve_cubic_monotone(
-    a3: f32,
-    a2: f32,
-    a1: f32,
-    a0: f32,
-    lo_in: f32,
-    hi_in: f32,
-) -> f32 {
+fn fs_solve_cubic_monotone(a3: f32, a2: f32, a1: f32, a0: f32, lo_in: f32, hi_in: f32) -> f32 {
     let mut lo = lo_in;
     let mut hi = hi_in;
     let mut x = 0.5_f32 * (lo + hi);
@@ -874,17 +848,12 @@ fn fs_plic_center_3d(nx_f: f32, ny_f: f32, nz_f: f32, phi_val: f32) -> (f32, f32
             let m12 = m1 + m2;
             if v <= v1 {
                 let prod = 6.0_f32 * m1 * m2 * m3 * v;
-                let alpha = if prod > 0.0_f32 {
-                    prod.powf(1.0_f32 / 3.0_f32)
-                } else {
-                    0.0_f32
-                };
+                let alpha = if prod > 0.0_f32 { prod.powf(1.0_f32 / 3.0_f32) } else { 0.0_f32 };
                 c1 = alpha / (3.0_f32 * m1);
                 c2 = alpha / (3.0_f32 * m2);
                 c3 = alpha / (3.0_f32 * m3);
             } else if v <= v2 {
-                let disc =
-                    (9.0_f32 * m1 * m1 - 12.0_f32 * (m1 * m1 - 6.0_f32 * m2 * m3 * v)).max(0.0_f32);
+                let disc = (9.0_f32 * m1 * m1 - 12.0_f32 * (m1 * m1 - 6.0_f32 * m2 * m3 * v)).max(0.0_f32);
                 let alpha = (3.0_f32 * m1 + disc.sqrt()) / 6.0_f32;
                 let denom = (3.0_f32 * (2.0_f32 * alpha - m1)).max(1.0e-12_f32);
                 let num_o = 3.0_f32 * alpha * alpha - 3.0_f32 * m1 * alpha + m1 * m1;
@@ -915,8 +884,7 @@ fn fs_plic_center_3d(nx_f: f32, ny_f: f32, nz_f: f32, phi_val: f32) -> (f32, f32
                     }
                 } else {
                     let m3_3 = m3 * m3 * m3;
-                    let rhs3 =
-                        -(m3_3) + 3.0_f32 * m12 * m3 * m3 - 3.0_f32 * s2_12 * m3 + (m1_3 + m2_3);
+                    let rhs3 = -(m3_3) + 3.0_f32 * m12 * m3 * m3 - 3.0_f32 * s2_12 * m3 + (m1_3 + m2_3);
                     let v3 = rhs3 / (6.0_f32 * m1 * m2 * m3);
                     need_cubic = true;
                     if v <= v3 {
@@ -940,16 +908,13 @@ fn fs_plic_center_3d(nx_f: f32, ny_f: f32, nz_f: f32, phi_val: f32) -> (f32, f32
                     let am1 = alpha - m1;
                     let am2 = alpha - m2;
                     if !is_tri {
-                        let denom =
-                            (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2)).max(1.0e-12_f32);
+                        let denom = (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2)).max(1.0e-12_f32);
                         c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
                         c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
                         c3 = g / (m3 * denom);
                     } else {
                         let am3 = alpha - m3;
-                        let denom = (3.0_f32
-                            * (alpha * alpha - am1 * am1 - am2 * am2 - am3 * am3))
-                            .max(1.0e-12_f32);
+                        let denom = (3.0_f32 * (alpha * alpha - am1 * am1 - am2 * am2 - am3 * am3)).max(1.0e-12_f32);
                         c1 = (g - 3.0_f32 * m1 * am1 * am1) / (m1 * denom);
                         c2 = (g - 3.0_f32 * m2 * am2 * am2) / (m2 * denom);
                         c3 = (g - 3.0_f32 * m3 * am3 * am3) / (m3 * denom);
@@ -1096,18 +1061,8 @@ fn fs_plic_quad_curvature_2d(
     while cy0 < 3u32 {
         let mut cx0 = 0u32;
         while cx0 < 3u32 {
-            let (ok0, vx0, vy0, vz0) = fs_cell_coords(
-                x + (cx0 as i32) - 1_i32,
-                y + (cy0 as i32) - 1_i32,
-                0_i32,
-                nx,
-                ny,
-                nz,
-                sx,
-                sy,
-                sz,
-                true,
-            );
+            let (ok0, vx0, vy0, vz0) =
+                fs_cell_coords(x + (cx0 as i32) - 1_i32, y + (cy0 as i32) - 1_i32, 0_i32, nx, ny, nz, sx, sy, sz, true);
             if ok0 {
                 let nb0 = fs_lin_idx(vx0, vy0, vz0, nx, ny);
                 if fs_is_non_solid_active(flags[nb0]) {
@@ -1318,16 +1273,14 @@ fn fs_plic_quad_curvature_3d(
                 let mut kox = 0u32;
                 while kox < span {
                     let ox = (kox as i32) - hw;
-                    let (ok, vx, vy, vz) =
-                        fs_cell_coords(x + ox, y + oy, z + oz, nx, ny, nz, sx, sy, sz, false);
+                    let (ok, vx, vy, vz) = fs_cell_coords(x + ox, y + oy, z + oz, nx, ny, nz, sx, sy, sz, false);
                     if ok {
                         let nb = fs_lin_idx(vx, vy, vz, nx, ny);
                         if fs_is_non_solid_active(flags[nb]) {
                             let pv = phi[nb];
                             if pv > 1.0e-4_f32 && pv < 1.0_f32 - 1.0e-4_f32 {
                                 let (njx, njy, njz, mj) = fs_parker_youngs_normal(
-                                    vx as i32, vy as i32, vz as i32, flags, phi, nx, ny, nz, sx, sy,
-                                    sz, false,
+                                    vx as i32, vy as i32, vz as i32, flags, phi, nx, ny, nz, sx, sy, sz, false,
                                 );
                                 let mut ux_n = nx_f;
                                 let mut uy_n = ny_f;
@@ -1385,8 +1338,7 @@ fn fs_plic_quad_curvature_3d(
                 let wuu = 2.0_f32 * atb[3usize];
                 let wuv = atb[4usize];
                 let wvv = 2.0_f32 * atb[5usize];
-                let num = wuu * (1.0_f32 + wv * wv) + wvv * (1.0_f32 + wu * wu)
-                    - 2.0_f32 * wu * wv * wuv;
+                let num = wuu * (1.0_f32 + wv * wv) + wvv * (1.0_f32 + wu * wu) - 2.0_f32 * wu * wv * wuv;
                 let den2 = 1.0_f32 + wu * wu + wv * wv;
                 kap = (-num / (den2 * den2.sqrt())).clamp(-2.0_f32, 2.0_f32);
             }
@@ -1409,8 +1361,7 @@ fn fs_curvature_2d_cell(
     sy: bool,
     sz: bool,
 ) -> f32 {
-    let (nx_f, ny_f, _, mag) =
-        fs_parker_youngs_normal(x, y, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
+    let (nx_f, ny_f, _, mag) = fs_parker_youngs_normal(x, y, 0_i32, flags, phi, nx, ny, nz, sx, sy, sz, true);
     let mut kap = 0.0_f32;
     if mag >= 1.0e-6_f32 {
         let dom_x = nx_f.abs() >= ny_f.abs();
@@ -1467,9 +1418,7 @@ fn fs_curvature_2d_cell(
             let den2 = 1.0_f32 + hx_d * hx_d;
             kap = (-hxx_d / (den2 * den2.sqrt())).clamp(-1.0_f32, 1.0_f32);
         } else {
-            kap = fs_plic_quad_curvature_2d(
-                x, y, nx_f, ny_f, phi_c, flags, phi, nx, ny, nz, sx, sy, sz,
-            );
+            kap = fs_plic_quad_curvature_2d(x, y, nx_f, ny_f, phi_c, flags, phi, nx, ny, nz, sx, sy, sz);
         }
     }
     kap
@@ -1493,8 +1442,7 @@ fn fs_curvature_3d_cell(
     atb: &mut Array<f32>,
     basis: &mut Array<f32>,
 ) -> f32 {
-    let (nx_f, ny_f, nz_f, mag) =
-        fs_parker_youngs_normal(x, y, z, flags, phi, nx, ny, nz, sx, sy, sz, false);
+    let (nx_f, ny_f, nz_f, mag) = fs_parker_youngs_normal(x, y, z, flags, phi, nx, ny, nz, sx, sy, sz, false);
     let mut kap = 0.0_f32;
     if mag >= 1.0e-6_f32 {
         let ax = nx_f.abs();
@@ -1569,14 +1517,12 @@ fn fs_curvature_3d_cell(
             let huu = hp0 - 2.0_f32 * h00 + hm0;
             let hvv = h0p - 2.0_f32 * h00 + h0m;
             let huv = 0.25_f32 * (hpp - hmp - hpm + hmm);
-            let num = huu * (1.0_f32 + hv * hv) + hvv * (1.0_f32 + hu * hu)
-                - 2.0_f32 * hu * hv * huv;
+            let num = huu * (1.0_f32 + hv * hv) + hvv * (1.0_f32 + hu * hu) - 2.0_f32 * hu * hv * huv;
             let den2 = 1.0_f32 + hu * hu + hv * hv;
             kap = (-num / (den2 * den2.sqrt())).clamp(-2.0_f32, 2.0_f32);
         } else {
             kap = fs_plic_quad_curvature_3d(
-                x, y, z, nx_f, ny_f, nz_f, phi_c, flags, phi, nx, ny, nz, sx, sy, sz,
-                ata, atb, basis,
+                x, y, z, nx_f, ny_f, nz_f, phi_c, flags, phi, nx, ny, nz, sx, sy, sz, ata, atb, basis,
             );
         }
     }
@@ -1634,18 +1580,13 @@ pub fn fs_curvature_kernel(
                 fs_wall_inward_normal(x as i32, y as i32, 0_i32, flags, nx, ny, nz, sx, sy, sz, true);
             if has_w {
                 kap = fs_contact_curvature_cell(
-                    x as i32, y as i32, 0_i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy,
-                    sz, true,
+                    x as i32, y as i32, 0_i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy, sz, true,
                 );
             } else {
-                kap = fs_curvature_2d_cell(
-                    x as i32, y as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
-                );
+                kap = fs_curvature_2d_cell(x as i32, y as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz);
             }
         } else {
-            kap = fs_curvature_2d_cell(
-                x as i32, y as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
-            );
+            kap = fs_curvature_2d_cell(x as i32, y as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz);
         }
         kappa[n] = kap;
     } else {
@@ -1674,24 +1615,22 @@ pub fn fs_curvature_kernel(
         let sz = hz > 0u32;
         let mut kap = 0.0_f32;
         if comptime!(has_contact) {
-            let (_, _, _, has_w) = fs_wall_inward_normal(
-                x as i32, y as i32, z as i32, flags, nx, ny, nz, sx, sy, sz, false,
-            );
+            let (_, _, _, has_w) =
+                fs_wall_inward_normal(x as i32, y as i32, z as i32, flags, nx, ny, nz, sx, sy, sz, false);
             if has_w {
                 kap = fs_contact_curvature_cell(
-                    x as i32, y as i32, z as i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx,
-                    sy, sz, false,
+                    x as i32, y as i32, z as i32, flags, phi, cos_theta, sin_theta, nx, ny, nz, sx, sy, sz, false,
                 );
             } else {
                 kap = fs_curvature_3d_cell(
-                    x as i32, y as i32, z as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
-                    &mut ata, &mut atb, &mut basis,
+                    x as i32, y as i32, z as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz, &mut ata, &mut atb,
+                    &mut basis,
                 );
             }
         } else {
             kap = fs_curvature_3d_cell(
-                x as i32, y as i32, z as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz,
-                &mut ata, &mut atb, &mut basis,
+                x as i32, y as i32, z as i32, phi[n], flags, phi, nx, ny, nz, sx, sy, sz, &mut ata, &mut atb,
+                &mut basis,
             );
         }
         kappa[n] = kap;
@@ -1755,11 +1694,7 @@ pub fn fs_mass_flux_kernel<F: Float>(
         if fs_is_non_solid_active(f_nb) {
             let nb_phase = f_nb & comptime!(FS_MASK);
             if nb_phase != comptime!(FS_GAS) {
-                let s_i = if nb_phase == comptime!(FS_FLUID) {
-                    1.0_f32
-                } else {
-                    0.5_f32 * (phi_n + phi[nb])
-                };
+                let s_i = if nb_phase == comptime!(FS_FLUID) { 1.0_f32 } else { 0.5_f32 * (phi_n + phi[nb]) };
                 let opp = comptime!(opposite(i));
                 let in_bar_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(opp)));
                 let in_bar_slot = comptime!(esoteric_slot(opp, parity));
@@ -1899,11 +1834,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     let upy = u[n_cells + n];
     let upz = u[2usize * n_cells + n];
     let up2 = upx * upx + upy * upy + upz * upz;
-    let rho_b = if is_iface {
-        (1.0_f32 + 3.0_f32 * sigma * kappa[n]).max(1.0e-3_f32)
-    } else {
-        1.0_f32
-    };
+    let rho_b = if is_iface { (1.0_f32 + 3.0_f32 * sigma * kappa[n]).max(1.0e-3_f32) } else { 1.0_f32 };
     let rb_m1 = rho_b - 1.0_f32;
 
     let mut f_in = Sequence::<f32>::new();
@@ -1946,10 +1877,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
                     fi_val += comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
                 }
                 reconstructed = true;
-            } else if is_iface
-                && fs_is_non_solid_active(fg)
-                && (fg & comptime!(FS_MASK)) == comptime!(FS_GAS)
-            {
+            } else if is_iface && fs_is_non_solid_active(fg) && (fg & comptime!(FS_MASK)) == comptime!(FS_GAS) {
                 let opp = comptime!(opposite(i));
                 let g_out_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(opp)));
                 let g_out_slot = comptime!(esoteric_slot(opp, parity));
@@ -2029,29 +1957,16 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
         pi_xy += 0.5_f32 * (ux * fy_tot + uy * fx_tot);
         pi_xz += 0.5_f32 * (ux * fz_tot + uz * fx_tot);
         pi_yz += 0.5_f32 * (uy * fz_tot + uz * fy_tot);
-        let pi_norm = (pi_xx * pi_xx
-            + pi_yy * pi_yy
-            + pi_zz * pi_zz
-            + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
-            .sqrt();
+        let pi_norm =
+            (pi_xx * pi_xx + pi_yy * pi_yy + pi_zz * pi_zz + 2.0_f32 * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz))
+                .sqrt();
         let tau_mol = if comptime!(non_newtonian) {
-            tau_carreau_yasuda(
-                rheo_nu0,
-                rheo_nu_inf,
-                rheo_lambda,
-                rheo_n,
-                rheo_a,
-                r_new,
-                pi_norm,
-            )
+            tau_carreau_yasuda(rheo_nu0, rheo_nu_inf, rheo_lambda, rheo_n, rheo_a, r_new, pi_norm)
         } else {
             tau0
         };
-        let tau_eff = if comptime!(les_on) {
-            tau_smagorinsky(tau_mol, r_new, pi_norm).clamp(0.51_f32, 5.0_f32)
-        } else {
-            tau_mol
-        };
+        let tau_eff =
+            if comptime!(les_on) { tau_smagorinsky(tau_mol, r_new, pi_norm).clamp(0.51_f32, 5.0_f32) } else { tau_mol };
         1.0_f32 / tau_eff
     } else {
         1.0_f32 / tau0
@@ -2352,9 +2267,7 @@ pub fn fs_repair_demote_and_init_kernel<F: Float>(
                 let fg = flags[g];
                 let gbo = fg & comptime!(MASK_BOUNDARY);
                 let gph = fg & comptime!(FS_MASK);
-                if gbo == comptime!(CELL_SOLID)
-                    || (fs_is_non_solid_active(fg) && gph == comptime!(FS_GAS))
-                {
+                if gbo == comptime!(CELL_SOLID) || (fs_is_non_solid_active(fg) && gph == comptime!(FS_GAS)) {
                     let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                     fi[dst_in + slot * n_cells] = enc;
                 }
@@ -2382,9 +2295,8 @@ fn fs_redist_dir_and_sum(
     #[comptime] lattice: u32,
     #[comptime] dim2: bool,
 ) -> (f32, f32, f32, f32, u32) {
-    let (nx_f, ny_f, nz_f, _) = fs_parker_youngs_normal(
-        x as i32, y as i32, z as i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2,
-    );
+    let (nx_f, ny_f, nz_f, _) =
+        fs_parker_youngs_normal(x as i32, y as i32, z as i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
     let q = comptime!(lattice_q(lattice));
     let mut sum_w = 0.0_f32;
     let mut cnt_surv = 0u32;
@@ -2422,8 +2334,7 @@ fn fs_is_surviving_interface(f_nb: u32, nmk: u32) -> bool {
 #[cube]
 fn fs_is_tier3_fluid(f_nb: u32, nmk: u32) -> bool {
     fs_is_non_solid_active(f_nb)
-        && ((f_nb & comptime!(FS_MASK)) == comptime!(FS_FLUID)
-            || nmk == comptime!(FS_MARK_TO_FLUID))
+        && ((f_nb & comptime!(FS_MASK)) == comptime!(FS_FLUID) || nmk == comptime!(FS_MARK_TO_FLUID))
 }
 
 #[cube]
@@ -2460,8 +2371,7 @@ fn fs_redist_tier2_sum(
                 let ox = (kx as i32) - 2_i32;
                 let r2 = ox * ox + oy * oy + oz * oz;
                 if r2 > 0i32 {
-                    let (ok, vx, vy, vz) =
-                        fs_cell_coords(mx + ox, my + oy, mz + oz, nx, ny, nz, sx, sy, sz, dim2);
+                    let (ok, vx, vy, vz) = fs_cell_coords(mx + ox, my + oy, mz + oz, nx, ny, nz, sx, sy, sz, dim2);
                     if ok {
                         let nb = fs_lin_idx(vx, vy, vz, nx, ny);
                         if fs_is_surviving_interface(flags[nb], fs_mark[nb]) {
@@ -2480,12 +2390,7 @@ fn fs_redist_tier2_sum(
 }
 
 #[cube]
-fn fs_redist_tier3_count(
-    flags: &[u32],
-    fs_mark: &[u32],
-    j: &Sequence<usize>,
-    #[comptime] lattice: u32,
-) -> u32 {
+fn fs_redist_tier3_count(flags: &[u32], fs_mark: &[u32], j: &Sequence<usize>, #[comptime] lattice: u32) -> u32 {
     let q = comptime!(lattice_q(lattice));
     let mut cnt_t3 = 0u32;
     #[unroll]
@@ -2570,36 +2475,16 @@ pub fn fs_mass_redist_gather_kernel(
             let ox = comptime!(lattice_cx(lattice, i));
             let oy = comptime!(lattice_cy(lattice, i));
             let oz = comptime!(lattice_cz(lattice, i));
-            let (_, mx, my, mz) = fs_cell_coords(
-                xi + ox,
-                yi + oy,
-                zi + oz,
-                nx,
-                ny,
-                nz,
-                false,
-                false,
-                false,
-                dim2,
-            );
+            let (_, mx, my, mz) = fs_cell_coords(xi + ox, yi + oy, zi + oz, nx, ny, nz, false, false, false, dim2);
             let m = fs_lin_idx(mx, my, mz, nx, ny);
             let mk_m = fs_mark[m];
             if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS) {
-                let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) {
-                    mass[m] - rho[m]
-                } else {
-                    mass[m]
-                };
+                let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) { mass[m] - rho[m] } else { mass[m] };
                 if dex != 0.0_f32 {
-                    let sgn = if mk_m == comptime!(FS_MARK_TO_FLUID) {
-                        1.0_f32
-                    } else {
-                        -1.0_f32
-                    };
+                    let sgn = if mk_m == comptime!(FS_MARK_TO_FLUID) { 1.0_f32 } else { -1.0_f32 };
                     let j_m = lattice_neighbor_indices(mx, my, mz, nx, ny, nz, lattice);
                     let (nx_f, ny_f, nz_f, sum_w, cnt_surv) = fs_redist_dir_and_sum(
-                        mx, my, mz, sgn, flags, phi, fs_mark, &j_m, nx, ny, nz, false, false,
-                        false, lattice, dim2,
+                        mx, my, mz, sgn, flags, phi, fs_mark, &j_m, nx, ny, nz, false, false, false, lattice, dim2,
                     );
                     if sum_w > 1.0e-7_f32 {
                         let cx_f = comptime!(lattice_cx(lattice, i) as f32);
@@ -2640,43 +2525,20 @@ pub fn fs_mass_redist_gather_kernel(
                             && oz <= 1i32
                             && r2 <= 2i32
                     } else {
-                        ox >= -1i32
-                            && ox <= 1i32
-                            && oy >= -1i32
-                            && oy <= 1i32
-                            && oz >= -1i32
-                            && oz <= 1i32
+                        ox >= -1i32 && ox <= 1i32 && oy >= -1i32 && oy <= 1i32 && oz >= -1i32 && oz <= 1i32
                     };
                     if r2 > 0i32 && !is_1ring_link {
-                        let (_, mx, my, mz) = fs_cell_coords(
-                            xi + ox,
-                            yi + oy,
-                            zi + oz,
-                            nx,
-                            ny,
-                            nz,
-                            false,
-                            false,
-                            false,
-                            dim2,
-                        );
+                        let (_, mx, my, mz) =
+                            fs_cell_coords(xi + ox, yi + oy, zi + oz, nx, ny, nz, false, false, false, dim2);
                         let m = fs_lin_idx(mx, my, mz, nx, ny);
                         let mk_m = fs_mark[m];
-                        if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS)
-                        {
-                            let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) {
-                                mass[m] - rho[m]
-                            } else {
-                                mass[m]
-                            };
+                        if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS) {
+                            let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) { mass[m] - rho[m] } else { mass[m] };
                             if dex != 0.0_f32
-                                && !fs_redist_has_surv_tier1(
-                                    mx, my, mz, flags, fs_mark, nx, ny, nz, lattice,
-                                )
+                                && !fs_redist_has_surv_tier1(mx, my, mz, flags, fs_mark, nx, ny, nz, lattice)
                             {
                                 let (sum_t2, cnt_t2) = fs_redist_tier2_sum(
-                                    mx, my, mz, flags, fs_mark, nx, ny, nz, false, false, false,
-                                    dim2,
+                                    mx, my, mz, flags, fs_mark, nx, ny, nz, false, false, false, dim2,
                                 );
                                 if cnt_t2 > 0u32 && sum_t2 > 0.0_f32 {
                                     dm += (dex / sum_t2) / (r2 as f32);
@@ -2698,32 +2560,14 @@ pub fn fs_mass_redist_gather_kernel(
             let ox = comptime!(lattice_cx(lattice, i));
             let oy = comptime!(lattice_cy(lattice, i));
             let oz = comptime!(lattice_cz(lattice, i));
-            let (_, mx, my, mz) = fs_cell_coords(
-                xi + ox,
-                yi + oy,
-                zi + oz,
-                nx,
-                ny,
-                nz,
-                false,
-                false,
-                false,
-                dim2,
-            );
+            let (_, mx, my, mz) = fs_cell_coords(xi + ox, yi + oy, zi + oz, nx, ny, nz, false, false, false, dim2);
             let m = fs_lin_idx(mx, my, mz, nx, ny);
             let mk_m = fs_mark[m];
             if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS) {
-                let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) {
-                    mass[m] - rho[m]
-                } else {
-                    mass[m]
-                };
-                if dex != 0.0_f32
-                    && !fs_redist_has_surv_tier1(mx, my, mz, flags, fs_mark, nx, ny, nz, lattice)
-                {
-                    let (_, cnt_t2) = fs_redist_tier2_sum(
-                        mx, my, mz, flags, fs_mark, nx, ny, nz, false, false, false, dim2,
-                    );
+                let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) { mass[m] - rho[m] } else { mass[m] };
+                if dex != 0.0_f32 && !fs_redist_has_surv_tier1(mx, my, mz, flags, fs_mark, nx, ny, nz, lattice) {
+                    let (_, cnt_t2) =
+                        fs_redist_tier2_sum(mx, my, mz, flags, fs_mark, nx, ny, nz, false, false, false, dim2);
                     if cnt_t2 == 0u32 {
                         let j_m = lattice_neighbor_indices(mx, my, mz, nx, ny, nz, lattice);
                         let cnt_t3 = fs_redist_tier3_count(flags, fs_mark, &j_m, lattice);
@@ -2776,11 +2620,7 @@ pub fn fs_mass_redist_native_kernel(
         terminate!();
     }
 
-    let dex = if mk == comptime!(FS_MARK_TO_FLUID) {
-        mass[n] - rho[n]
-    } else {
-        mass[n]
-    };
+    let dex = if mk == comptime!(FS_MARK_TO_FLUID) { mass[n] - rho[n] } else { mass[n] };
     if dex == 0.0_f32 {
         terminate!();
     }
@@ -2789,24 +2629,15 @@ pub fn fs_mass_redist_native_kernel(
     let sx = hx > 0u32;
     let sy = hy > 0u32;
     let sz = hz > 0u32;
-    let sgn = if mk == comptime!(FS_MARK_TO_FLUID) {
-        1.0_f32
-    } else {
-        -1.0_f32
-    };
+    let sgn = if mk == comptime!(FS_MARK_TO_FLUID) { 1.0_f32 } else { -1.0_f32 };
 
-    let (nx_f, ny_f, nz_f, sum_w, cnt_surv) = fs_redist_dir_and_sum(
-        x, y, z, sgn, flags, phi, fs_mark, &j, nx, ny, nz, sx, sy, sz, lattice, dim2,
-    );
+    let (nx_f, ny_f, nz_f, sum_w, cnt_surv) =
+        fs_redist_dir_and_sum(x, y, z, sgn, flags, phi, fs_mark, &j, nx, ny, nz, sx, sy, sz, lattice, dim2);
 
     if cnt_surv > 0u32 {
         let q = comptime!(lattice_q(lattice));
         let use_dir = sum_w > 1.0e-7_f32;
-        let inv_w = if use_dir {
-            dex / sum_w
-        } else {
-            dex / (cnt_surv as f32)
-        };
+        let inv_w = if use_dir { dex / sum_w } else { dex / (cnt_surv as f32) };
         #[unroll]
         for i in 1usize..q {
             let nb = *Sequence::<usize>::index(&j, i);
@@ -2829,8 +2660,7 @@ pub fn fs_mass_redist_native_kernel(
             }
         }
     } else {
-        let (sum_t2, cnt_t2) =
-            fs_redist_tier2_sum(x, y, z, flags, fs_mark, nx, ny, nz, sx, sy, sz, dim2);
+        let (sum_t2, cnt_t2) = fs_redist_tier2_sum(x, y, z, flags, fs_mark, nx, ny, nz, sx, sy, sz, dim2);
         if cnt_t2 > 0u32 {
             let inv_t2 = dex / sum_t2;
             let mx = x as i32;
@@ -2849,18 +2679,8 @@ pub fn fs_mass_redist_native_kernel(
                         let ox = (kx as i32) - 2_i32;
                         let r2 = ox * ox + oy * oy + oz * oz;
                         if r2 > 0i32 {
-                            let (ok, vx, vy, vz) = fs_cell_coords(
-                                mx + ox,
-                                my + oy,
-                                mz + oz,
-                                nx,
-                                ny,
-                                nz,
-                                sx,
-                                sy,
-                                sz,
-                                dim2,
-                            );
+                            let (ok, vx, vy, vz) =
+                                fs_cell_coords(mx + ox, my + oy, mz + oz, nx, ny, nz, sx, sy, sz, dim2);
                             if ok {
                                 let nb = fs_lin_idx(vx, vy, vz, nx, ny);
                                 if fs_is_surviving_interface(flags[nb], fs_mark[nb]) {
@@ -2933,11 +2753,7 @@ pub fn fs_mass_redist_cas_kernel(
         terminate!();
     }
 
-    let dex = if mk == comptime!(FS_MARK_TO_FLUID) {
-        mass[n] - rho[n]
-    } else {
-        mass[n]
-    };
+    let dex = if mk == comptime!(FS_MARK_TO_FLUID) { mass[n] - rho[n] } else { mass[n] };
     if dex == 0.0_f32 {
         terminate!();
     }
@@ -2946,24 +2762,15 @@ pub fn fs_mass_redist_cas_kernel(
     let sx = hx > 0u32;
     let sy = hy > 0u32;
     let sz = hz > 0u32;
-    let sgn = if mk == comptime!(FS_MARK_TO_FLUID) {
-        1.0_f32
-    } else {
-        -1.0_f32
-    };
+    let sgn = if mk == comptime!(FS_MARK_TO_FLUID) { 1.0_f32 } else { -1.0_f32 };
 
-    let (nx_f, ny_f, nz_f, sum_w, cnt_surv) = fs_redist_dir_and_sum(
-        x, y, z, sgn, flags, phi, fs_mark, &j, nx, ny, nz, sx, sy, sz, lattice, dim2,
-    );
+    let (nx_f, ny_f, nz_f, sum_w, cnt_surv) =
+        fs_redist_dir_and_sum(x, y, z, sgn, flags, phi, fs_mark, &j, nx, ny, nz, sx, sy, sz, lattice, dim2);
 
     if cnt_surv > 0u32 {
         let q = comptime!(lattice_q(lattice));
         let use_dir = sum_w > 1.0e-7_f32;
-        let inv_w = if use_dir {
-            dex / sum_w
-        } else {
-            dex / (cnt_surv as f32)
-        };
+        let inv_w = if use_dir { dex / sum_w } else { dex / (cnt_surv as f32) };
         #[unroll]
         for i in 1usize..q {
             let nb = *Sequence::<usize>::index(&j, i);
@@ -2986,8 +2793,7 @@ pub fn fs_mass_redist_cas_kernel(
             }
         }
     } else {
-        let (sum_t2, cnt_t2) =
-            fs_redist_tier2_sum(x, y, z, flags, fs_mark, nx, ny, nz, sx, sy, sz, dim2);
+        let (sum_t2, cnt_t2) = fs_redist_tier2_sum(x, y, z, flags, fs_mark, nx, ny, nz, sx, sy, sz, dim2);
         if cnt_t2 > 0u32 {
             let inv_t2 = dex / sum_t2;
             let mx = x as i32;
@@ -3006,18 +2812,8 @@ pub fn fs_mass_redist_cas_kernel(
                         let ox = (kx as i32) - 2_i32;
                         let r2 = ox * ox + oy * oy + oz * oz;
                         if r2 > 0i32 {
-                            let (ok, vx, vy, vz) = fs_cell_coords(
-                                mx + ox,
-                                my + oy,
-                                mz + oz,
-                                nx,
-                                ny,
-                                nz,
-                                sx,
-                                sy,
-                                sz,
-                                dim2,
-                            );
+                            let (ok, vx, vy, vz) =
+                                fs_cell_coords(mx + ox, my + oy, mz + oz, nx, ny, nz, sx, sy, sz, dim2);
                             if ok {
                                 let nb = fs_lin_idx(vx, vy, vz, nx, ny);
                                 if fs_is_surviving_interface(flags[nb], fs_mark[nb]) {
@@ -3202,9 +2998,8 @@ pub fn fs_metrics_kernel(
             } else if ph == comptime!(FS_INTERFACE) {
                 l_mass += mass[n];
             }
-            let (_, _, _, mag) = fs_parker_youngs_normal(
-                x as i32, y as i32, z as i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2,
-            );
+            let (_, _, _, mag) =
+                fs_parker_youngs_normal(x as i32, y as i32, z as i32, flags, phi, nx, ny, nz, sx, sy, sz, dim2);
             l_area += mag;
         }
         tid += total_threads;
@@ -3295,7 +3090,13 @@ pub fn fs_wave_bc_kernel<F: Float>(
 
     let ax = face / 2u32;
     let hi_side = (face & 1u32) == 1u32;
-    let g_a = if ax == 0u32 { gx } else if ax == 1u32 { gy } else { gz };
+    let g_a = if ax == 0u32 {
+        gx
+    } else if ax == 1u32 {
+        gy
+    } else {
+        gz
+    };
     let n_a = if ax == 0u32 {
         nx_glob as i32
     } else if ax == 1u32 {
@@ -3323,7 +3124,13 @@ pub fn fs_wave_bc_kernel<F: Float>(
         terminate!();
     }
 
-    let gv = if v_ax == 0u32 { gx } else if v_ax == 1u32 { gy } else { gz };
+    let gv = if v_ax == 0u32 {
+        gx
+    } else if v_ax == 1u32 {
+        gy
+    } else {
+        gz
+    };
     let kv = gv.clamp(0_i32, (n_prof as i32) - 1_i32) as usize;
     let np_u = n_prof as usize;
 
@@ -3444,16 +3251,11 @@ pub fn fs_wave_bc_kernel<F: Float>(
 
 #[inline]
 fn validate_ibox(cfg: CoreLaunchCfg, ibox: InteriorBox) {
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
 }
 
 /// Sub-step 1: Computes Height-Function / PLIC interface curvature over `ibox` with optional wall
 /// contact-angle adjustment (`theta_deg` != 90.0 deg).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_curvature_contact_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3532,25 +3334,11 @@ pub fn launch_fs_curvature_sub(
 }
 
 /// Sub-step 1 (full grid): Computes Height-Function / PLIC interface curvature.
-pub fn launch_fs_curvature(
-    client: &Client,
-    cfg: CoreLaunchCfg,
-    flags: &Handle,
-    phi: &Handle,
-    kappa: &Handle,
-) {
-    launch_fs_curvature_sub(
-        client,
-        cfg,
-        flags,
-        phi,
-        kappa,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+pub fn launch_fs_curvature(client: &Client, cfg: CoreLaunchCfg, flags: &Handle, phi: &Handle, kappa: &Handle) {
+    launch_fs_curvature_sub(client, cfg, flags, phi, kappa, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Sub-step 2: Accumulates read-only Körner Eq. 7–9 mass exchange over `ibox` at step `t`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_mass_flux_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3566,7 +3354,6 @@ pub fn launch_fs_mass_flux_sub(
 
 /// Like [`launch_fs_mass_flux_sub`]; with `u` set, interface cells next to moving `CELL_SOLID`
 /// walls also take the mass flux of the moving-wall bounce-back term.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_mass_flux_wall_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3646,7 +3433,6 @@ pub fn launch_fs_mass_flux_wall_sub(
 }
 
 /// Sub-step 2 (full grid) with moving-wall mass flux; see [`launch_fs_mass_flux_wall_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_mass_flux_wall(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3680,21 +3466,11 @@ pub fn launch_fs_mass_flux(
     phi: &Handle,
     mass: &Handle,
 ) {
-    launch_fs_mass_flux_sub(
-        client,
-        cfg,
-        t,
-        fi,
-        flags,
-        phi,
-        mass,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+    launch_fs_mass_flux_sub(client, cfg, t, fi, flags, phi, mass, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Sub-step 3: Dispatches one free-surface stream-and-collide step over `ibox` at step `t` with
 /// optional Carreau–Yasuda rheology and porous/fan blockage.
-#[allow(clippy::too_many_arguments)]
 fn launch_fs_collide_and_stream_inner(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3723,9 +3499,7 @@ fn launch_fs_collide_and_stream_inner(
         Some((h, len)) if len > 0 => (h, len, true),
         _ => (kappa, 1usize, false),
     };
-    let dummy_mark: Option<Handle> = mark_fusion
-        .is_none()
-        .then(|| client.empty(std::mem::size_of::<u32>()));
+    let dummy_mark: Option<Handle> = mark_fusion.is_none().then(|| client.empty(std::mem::size_of::<u32>()));
     let (mass_handle, fs_mark_handle, fs_mark_len, fuse_convert_mark) = match mark_fusion {
         Some((m, mk)) => (m, mk, n_cells, true),
         None => (kappa, dummy_mark.as_ref().unwrap(), 1usize, false),
@@ -3818,7 +3592,6 @@ fn launch_fs_collide_and_stream_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_collide_and_stream_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3840,7 +3613,6 @@ pub fn launch_fs_collide_and_stream_opts_sub(
 }
 
 /// Fused Sub-steps 3 + 4 (`fs_collide_and_stream` + `fs_convert_mark`) over `ibox`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_collide_stream_and_mark_opts_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3877,7 +3649,6 @@ pub fn launch_fs_collide_stream_and_mark_opts_sub(
 }
 
 /// Full-grid version of [`launch_fs_collide_stream_and_mark_opts_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_collide_stream_and_mark_opts(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3914,7 +3685,6 @@ pub fn launch_fs_collide_stream_and_mark_opts(
 }
 
 /// Full-grid version of [`launch_fs_collide_and_stream_opts_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_collide_and_stream_opts(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -3947,7 +3717,6 @@ pub fn launch_fs_collide_and_stream_opts(
 }
 
 /// Dispatches wave-maker boundary updates over `ibox` at step `t` in two race-free passes.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_wave_bc_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4063,7 +3832,6 @@ pub fn launch_fs_wave_bc_sub(
 }
 
 /// Full-grid version of [`launch_fs_wave_bc_sub`].
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_wave_bc(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4106,7 +3874,6 @@ pub fn launch_fs_wave_bc(
 }
 
 /// Sub-step 3: Dispatches one free-surface stream-and-collide step over `ibox` at step `t`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_collide_and_stream_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4138,7 +3905,6 @@ pub fn launch_fs_collide_and_stream_sub(
 }
 
 /// Sub-step 3 (full grid): Dispatches one free-surface stream-and-collide step at step `t`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_collide_and_stream(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4167,7 +3933,6 @@ pub fn launch_fs_collide_and_stream(
 }
 
 /// Sub-step 4: Marks converting `FS_INTERFACE` cells (`fs_mark`) over `ibox`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_convert_mark_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4216,20 +3981,11 @@ pub fn launch_fs_convert_mark(
     rho: &Handle,
     fs_mark: &Handle,
 ) {
-    launch_fs_convert_mark_sub(
-        client,
-        cfg,
-        flags,
-        mass,
-        rho,
-        fs_mark,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+    launch_fs_convert_mark_sub(client, cfg, flags, mass, rho, fs_mark, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Sub-step 5 (Pass 1): Promotes `FS_GAS` neighbors of `to_fluid` and cancels conflicting `to_gas`
 /// marks over `ibox` to preserve the 1-cell `FS_INTERFACE` barrier.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_repair_flags_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4278,20 +4034,11 @@ pub fn launch_fs_repair_flags(
     phi: &Handle,
     fs_mark: &Handle,
 ) {
-    launch_fs_repair_flags_sub(
-        client,
-        cfg,
-        flags,
-        mass,
-        phi,
-        fs_mark,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+    launch_fs_repair_flags_sub(client, cfg, flags, mass, phi, fs_mark, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Sub-step 6 (Pass 2): Demotes `FS_FLUID` neighbors of `to_gas` (`fs_mark = 4`) and initializes
 /// promoted `fs_mark = 3` cells over `ibox` for upcoming step `t + 1`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_repair_demote_and_init_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4370,7 +4117,6 @@ pub fn launch_fs_repair_demote_and_init_sub(
 }
 
 /// Sub-step 6 (Pass 2, full grid): Demotes `FS_FLUID` neighbors of `to_gas` and initializes promoted cells.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_repair_demote_and_init(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4402,7 +4148,6 @@ pub fn launch_fs_repair_demote_and_init(
 /// neighbors into `dm_redist` over `ibox`. Uses the zero-atomic gather kernel for full-grid
 /// single-GPU domains (`nx, ny >= 5`, and `nz >= 5` in 3D), falling back to atomic scatter for
 /// sub-domain halo runs or tiny grids.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_mass_redist_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4422,12 +4167,8 @@ pub fn launch_fs_mass_redist_sub(
     validate_ibox(cfg, ibox);
     let lattice = cfg.lattice_code();
     let dim2 = lattice == LATTICE_D2Q9;
-    let is_full_grid = ibox.hx == 0
-        && ibox.hy == 0
-        && ibox.hz == 0
-        && ibox.inx == cfg.nx
-        && ibox.iny == cfg.ny
-        && ibox.inz == cfg.nz;
+    let is_full_grid =
+        ibox.hx == 0 && ibox.hy == 0 && ibox.hz == 0 && ibox.inx == cfg.nx && ibox.iny == cfg.ny && ibox.inz == cfg.nz;
     let can_gather = !native_f32_atomic && is_full_grid && cfg.nx >= 5 && cfg.ny >= 5 && (dim2 || cfg.nz >= 5);
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
@@ -4499,7 +4240,6 @@ pub fn launch_fs_mass_redist_sub(
 }
 
 /// Sub-step 7 (full grid): Scatters conversion excess/deficit mass across surviving `FS_INTERFACE` neighbors.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_mass_redist(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4527,7 +4267,6 @@ pub fn launch_fs_mass_redist(
 
 /// Sub-step 8: Finalizes cell flags, updates `mass`/`phi`, zeroes cleared gas cells and scratch
 /// buffers (`fs_mark`, `dm_redist`) over `ibox`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_finalize_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4602,7 +4341,6 @@ pub fn launch_fs_finalize_sub(
 }
 
 /// Sub-step 8 (full grid): Finalizes cell flags, updates `mass`/`phi`, and resets scratch buffers.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_finalize(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4634,18 +4372,11 @@ pub fn launch_fs_finalize(
 #[inline]
 pub fn fs_metrics_groups(ibox: InteriorBox) -> u32 {
     let n_sub = ibox.cells();
-    if n_sub == 0 {
-        0
-    } else {
-        (n_sub as u32)
-            .div_ceil(FS_METRICS_WORKGROUP)
-            .clamp(1, FS_METRICS_MAX_GROUPS)
-    }
+    if n_sub == 0 { 0 } else { (n_sub as u32).div_ceil(FS_METRICS_WORKGROUP).clamp(1, FS_METRICS_MAX_GROUPS) }
 }
 
 /// Enqueues GPU partial-sum reduction `fs_metrics_kernel` over `ibox` into `out_red`
 /// (`3 * n_groups` `f32` elements: `[vol, mass, area]`), returning `n_groups`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_fs_metrics_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4705,7 +4436,6 @@ pub fn sum_fs_metrics_partials(partials: &[f32], n_groups: u32) -> (f64, f64, f6
 
 /// Computes `(liquid_volume, liquid_mass, interface_area)` for one sub-domain `ibox` on GPU and
 /// sums workgroup partials cleanly on host in `f64`.
-#[allow(clippy::too_many_arguments)]
 pub fn eval_fs_metrics_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -4719,9 +4449,7 @@ pub fn eval_fs_metrics_sub(
     if cfg.cells() == 0 || n_sub == 0 {
         return Ok((0.0, 0.0, 0.0));
     }
-    let n_groups = (n_sub as u32)
-        .div_ceil(FS_METRICS_WORKGROUP)
-        .clamp(1, FS_METRICS_MAX_GROUPS);
+    let n_groups = (n_sub as u32).div_ceil(FS_METRICS_WORKGROUP).clamp(1, FS_METRICS_MAX_GROUPS);
     let zeros = vec![0.0_f32; 3 * (n_groups as usize)];
     let out_red = HostStaging::upload_slice(client, &zeros);
     let launched = launch_fs_metrics_sub(client, cfg, flags, phi, rho, mass, &out_red, ibox);
@@ -4740,15 +4468,7 @@ pub fn eval_fs_metrics(
     rho: &Handle,
     mass: &Handle,
 ) -> Result<(f64, f64, f64), String> {
-    eval_fs_metrics_sub(
-        client,
-        cfg,
-        flags,
-        phi,
-        rho,
-        mass,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    )
+    eval_fs_metrics_sub(client, cfg, flags, phi, rho, mass, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz))
 }
 
 // ============================================================================
@@ -4764,11 +4484,7 @@ fn host_is_active(f: u32) -> bool {
 #[inline]
 fn host_axis_coord(c: i32, n: u32, split: bool) -> Option<u32> {
     if split {
-        if c < 0 || c >= (n as i32) {
-            None
-        } else {
-            Some(c as u32)
-        }
+        if c < 0 || c >= (n as i32) { None } else { Some(c as u32) }
     } else {
         Some(c.rem_euclid(n as i32) as u32)
     }
@@ -4809,14 +4525,7 @@ fn host_eff_phi(
     let axis_dirs: &[[i32; 3]] = if dim2 {
         &[[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]]
     } else {
-        &[
-            [1, 0, 0],
-            [-1, 0, 0],
-            [0, 1, 0],
-            [0, -1, 0],
-            [0, 0, 1],
-            [0, 0, -1],
-        ]
+        &[[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
     };
 
     let mut sum = 0.0_f64;
@@ -4969,17 +4678,7 @@ pub fn compute_fs_metrics_host_sub(
                 } else if ph == FS_INTERFACE {
                     m_tot += mass[n] as f64;
                 }
-                let g = host_parker_youngs_grad(
-                    x as i32,
-                    y as i32,
-                    z as i32,
-                    nx,
-                    ny,
-                    nz,
-                    split,
-                    flags,
-                    phi,
-                );
+                let g = host_parker_youngs_grad(x as i32, y as i32, z as i32, nx, ny, nz, split, flags, phi);
                 area += (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
             }
         }
@@ -4997,16 +4696,7 @@ pub fn compute_fs_metrics_host(
     rho: &[f32],
     mass: &[f32],
 ) -> (f64, f64, f64) {
-    compute_fs_metrics_host_sub(
-        nx,
-        ny,
-        nz,
-        flags,
-        phi,
-        rho,
-        mass,
-        InteriorBox::full(nx, ny, nz),
-    )
+    compute_fs_metrics_host_sub(nx, ny, nz, flags, phi, rho, mass, InteriorBox::full(nx, ny, nz))
 }
 
 /// Host `f64` Scardovelli & Zaleski (2000) 2D cell-cut inverse & segment midpoint in `[-0.5, 0.5]^2`.
@@ -5044,10 +4734,7 @@ pub fn plic_center_2d_host(nx_f: f64, ny_f: f64, phi_val: f64) -> [f64; 2] {
     if swapped {
         std::mem::swap(&mut c1, &mut c2);
     }
-    [
-        (if sx < 0.0 { 1.0 - c1 } else { c1 }) - 0.5,
-        (if sy < 0.0 { 1.0 - c2 } else { c2 }) - 0.5,
-    ]
+    [(if sx < 0.0 { 1.0 - c1 } else { c1 }) - 0.5, (if sy < 0.0 { 1.0 - c2 } else { c2 }) - 0.5]
 }
 
 fn host_solve_cubic(a3: f64, a2: f64, a1: f64, a0: f64, mut lo: f64, mut hi: f64) -> f64 {
@@ -5068,11 +4755,7 @@ fn host_solve_cubic(a3: f64, a2: f64, a1: f64, a0: f64, mut lo: f64, mut hi: f64
         let df = (3.0 * a3 * x + 2.0 * a2) * x + a1;
         x = if df.abs() > 1.0e-12 {
             let cand = x - f / df;
-            if cand > lo && cand < hi {
-                cand
-            } else {
-                0.5 * (lo + hi)
-            }
+            if cand > lo && cand < hi { cand } else { 0.5 * (lo + hi) }
         } else {
             0.5 * (lo + hi)
         };
@@ -5085,11 +4768,8 @@ pub fn plic_center_3d_host(nx_f: f64, ny_f: f64, nz_f: f64, phi_val: f64) -> [f6
     if phi_val <= 1.0e-6 || phi_val >= 1.0 - 1.0e-6 {
         return [0.0; 3];
     }
-    let signs = [
-        if nx_f < 0.0 { -1.0 } else { 1.0 },
-        if ny_f < 0.0 { -1.0 } else { 1.0 },
-        if nz_f < 0.0 { -1.0 } else { 1.0 },
-    ];
+    let signs =
+        [if nx_f < 0.0 { -1.0 } else { 1.0 }, if ny_f < 0.0 { -1.0 } else { 1.0 }, if nz_f < 0.0 { -1.0 } else { 1.0 }];
     let ax = nx_f.abs();
     let ay = ny_f.abs();
     let az = nz_f.abs();
@@ -5164,19 +4844,11 @@ pub fn plic_center_3d_host(nx_f: f64, ny_f: f64, nz_f: f64, phi_val: f64) -> [f6
             }
         } else {
             let s2_12 = m1 * m1 + m2 * m2;
-            let rhs3 = -(m3.powi(3)) + 3.0 * m12 * m3 * m3 - 3.0 * s2_12 * m3
-                + (m1.powi(3) + m2.powi(3));
+            let rhs3 = -(m3.powi(3)) + 3.0 * m12 * m3 * m3 - 3.0 * s2_12 * m3 + (m1.powi(3) + m2.powi(3));
             let v3 = rhs3 / (6.0 * m1 * m2 * m3);
             let g = 6.0 * m1 * m2 * m3 * v;
             if v <= v3 {
-                let alpha = host_solve_cubic(
-                    -1.0,
-                    3.0 * m12,
-                    -3.0 * s2_12,
-                    (m1.powi(3) + m2.powi(3)) - g,
-                    m2,
-                    m3,
-                );
+                let alpha = host_solve_cubic(-1.0, 3.0 * m12, -3.0 * s2_12, (m1.powi(3) + m2.powi(3)) - g, m2, m3);
                 let am1 = alpha - m1;
                 let am2 = alpha - m2;
                 let denom = (3.0 * (alpha * alpha - am1 * am1 - am2 * am2)).max(1.0e-18);
@@ -5191,8 +4863,7 @@ pub fn plic_center_3d_host(nx_f: f64, ny_f: f64, nz_f: f64, phi_val: f64) -> [f6
                 let am1 = alpha - m1;
                 let am2 = alpha - m2;
                 let am3 = alpha - m3;
-                let denom =
-                    (3.0 * (alpha * alpha - am1 * am1 - am2 * am2 - am3 * am3)).max(1.0e-18);
+                let denom = (3.0 * (alpha * alpha - am1 * am1 - am2 * am2 - am3 * am3)).max(1.0e-18);
                 c1 = (g - 3.0 * m1 * am1 * am1) / (m1 * denom);
                 c2 = (g - 3.0 * m2 * am2 * am2) / (m2 * denom);
                 c3 = (g - 3.0 * m3 * am3 * am3) / (m3 * denom);
@@ -5268,15 +4939,8 @@ fn host_hf_column(
 
     let mut v3 = host_eff_phi(bx + d[0], by + d[1], bz + d[2], nx, ny, nz, split, flags, phi);
     let mut p1_wall = true;
-    if let (Some(px), Some(py)) = (
-        host_axis_coord(bx + d[0], nx, split[0]),
-        host_axis_coord(by + d[1], ny, split[1]),
-    ) {
-        let pz = if dim2 {
-            Some(0)
-        } else {
-            host_axis_coord(bz + d[2], nz, split[2])
-        };
+    if let (Some(px), Some(py)) = (host_axis_coord(bx + d[0], nx, split[0]), host_axis_coord(by + d[1], ny, split[1])) {
+        let pz = if dim2 { Some(0) } else { host_axis_coord(bz + d[2], nz, split[2]) };
         if let Some(pz) = pz {
             let idx = ((pz as usize * ny as usize) + py as usize) * nx as usize + px as usize;
             p1_wall = (flags[idx] & MASK_BOUNDARY) == CELL_SOLID;
@@ -5289,30 +4953,13 @@ fn host_hf_column(
     let v4 = if p1_wall {
         v3
     } else {
-        host_eff_phi(
-            bx + 2 * d[0],
-            by + 2 * d[1],
-            bz + 2 * d[2],
-            nx,
-            ny,
-            nz,
-            split,
-            flags,
-            phi,
-        )
+        host_eff_phi(bx + 2 * d[0], by + 2 * d[1], bz + 2 * d[2], nx, ny, nz, split, flags, phi)
     };
 
     let mut v1 = host_eff_phi(bx - d[0], by - d[1], bz - d[2], nx, ny, nz, split, flags, phi);
     let mut m1_wall = true;
-    if let (Some(px), Some(py)) = (
-        host_axis_coord(bx - d[0], nx, split[0]),
-        host_axis_coord(by - d[1], ny, split[1]),
-    ) {
-        let pz = if dim2 {
-            Some(0)
-        } else {
-            host_axis_coord(bz - d[2], nz, split[2])
-        };
+    if let (Some(px), Some(py)) = (host_axis_coord(bx - d[0], nx, split[0]), host_axis_coord(by - d[1], ny, split[1])) {
+        let pz = if dim2 { Some(0) } else { host_axis_coord(bz - d[2], nz, split[2]) };
         if let Some(pz) = pz {
             let idx = ((pz as usize * ny as usize) + py as usize) * nx as usize + px as usize;
             m1_wall = (flags[idx] & MASK_BOUNDARY) == CELL_SOLID;
@@ -5325,17 +4972,7 @@ fn host_hf_column(
     let v0 = if m1_wall {
         v1
     } else {
-        host_eff_phi(
-            bx - 2 * d[0],
-            by - 2 * d[1],
-            bz - 2 * d[2],
-            nx,
-            ny,
-            nz,
-            split,
-            flags,
-            phi,
-        )
+        host_eff_phi(bx - 2 * d[0], by - 2 * d[1], bz - 2 * d[2], nx, ny, nz, split, flags, phi)
     };
 
     let eps = 1.0e-4;
@@ -5345,14 +4982,7 @@ fn host_hf_column(
 }
 
 /// Host reference 2D curvature (`Height Function` `3x5` + Scardovelli–Zaleski PLIC `3x3` fallback, widened to `5x5` when under-determined).
-pub fn curvature_2d_host(
-    nx: u32,
-    ny: u32,
-    x: u32,
-    y: u32,
-    flags: &[u32],
-    phi: &[f32],
-) -> f32 {
+pub fn curvature_2d_host(nx: u32, ny: u32, x: u32, y: u32, flags: &[u32], phi: &[f32]) -> f32 {
     let split = [false; 3];
     let n = (y as usize) * (nx as usize) + (x as usize);
     let g = host_parker_youngs_grad(x as i32, y as i32, 0, nx, ny, 1, split, flags, phi);
@@ -5372,31 +5002,9 @@ pub fn curvature_2d_host(
     let d_d = if dom_x { [sd, 0, 0] } else { [0, sd, 0] };
     let d_t = if dom_x { [0, 1, 0] } else { [1, 0, 0] };
 
-    let (hm, mm, bm) = host_hf_column(
-        x as i32 - d_t[0],
-        y as i32 - d_t[1],
-        0,
-        d_d,
-        nx,
-        ny,
-        1,
-        split,
-        flags,
-        phi,
-    );
+    let (hm, mm, bm) = host_hf_column(x as i32 - d_t[0], y as i32 - d_t[1], 0, d_d, nx, ny, 1, split, flags, phi);
     let (h0, m0, b0) = host_hf_column(x as i32, y as i32, 0, d_d, nx, ny, 1, split, flags, phi);
-    let (hp, mp, bp) = host_hf_column(
-        x as i32 + d_t[0],
-        y as i32 + d_t[1],
-        0,
-        d_d,
-        nx,
-        ny,
-        1,
-        split,
-        flags,
-        phi,
-    );
+    let (hp, mp, bp) = host_hf_column(x as i32 + d_t[0], y as i32 + d_t[1], 0, d_d, nx, ny, 1, split, flags, phi);
 
     if bm && b0 && bp && mm && m0 && mp {
         let hx = 0.5 * (hp - hm);
@@ -5439,11 +5047,7 @@ pub fn curvature_2d_host(
             if pv > 1.0e-4 && pv < 1.0 - 1.0e-4 {
                 let gj = host_parker_youngs_grad(xx, yy, 0, nx, ny, 1, split, flags, phi);
                 let mj = (gj[0] * gj[0] + gj[1] * gj[1]).sqrt();
-                let nj = if mj >= 1.0e-6 {
-                    [-gj[0] / mj, -gj[1] / mj]
-                } else {
-                    n_hat
-                };
+                let nj = if mj >= 1.0e-6 { [-gj[0] / mj, -gj[1] / mj] } else { n_hat };
                 let pj = plic_center_2d_host(nj[0], nj[1], pv);
                 let rx = ox as f64 + (pj[0] - p0[0]);
                 let ry = oy as f64 + (pj[1] - p0[1]);
@@ -5473,16 +5077,7 @@ pub fn curvature_2d_host(
 }
 
 /// Host reference 3D curvature (`Height Function` `3x3x5` + Scardovelli–Zaleski PLIC `3x3x3` fallback).
-pub fn curvature_3d_host(
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    x: u32,
-    y: u32,
-    z: u32,
-    flags: &[u32],
-    phi: &[f32],
-) -> f32 {
+pub fn curvature_3d_host(nx: u32, ny: u32, nz: u32, x: u32, y: u32, z: u32, flags: &[u32], phi: &[f32]) -> f32 {
     let split = [false; 3];
     let n = ((z as usize * ny as usize) + y as usize) * nx as usize + x as usize;
     let g = host_parker_youngs_grad(x as i32, y as i32, z as i32, nx, ny, nz, split, flags, phi);
@@ -5560,11 +5155,8 @@ pub fn curvature_3d_host(
     for a in &mut t1 {
         *a /= t1_mag;
     }
-    let t2 = [
-        n_hat[1] * t1[2] - n_hat[2] * t1[1],
-        n_hat[2] * t1[0] - n_hat[0] * t1[2],
-        n_hat[0] * t1[1] - n_hat[1] * t1[0],
-    ];
+    let t2 =
+        [n_hat[1] * t1[2] - n_hat[2] * t1[1], n_hat[2] * t1[0] - n_hat[0] * t1[2], n_hat[0] * t1[1] - n_hat[1] * t1[0]];
     let p0 = plic_center_3d_host(n_hat[0], n_hat[1], n_hat[2], phi[n] as f64);
 
     let mut ata = [0.0_f64; 36];
@@ -5604,17 +5196,9 @@ pub fn curvature_3d_host(
                 if pv > 1.0e-4 && pv < 1.0 - 1.0e-4 {
                     let gj = host_parker_youngs_grad(xx, yy, zz, nx, ny, nz, split, flags, phi);
                     let mj = (gj[0] * gj[0] + gj[1] * gj[1] + gj[2] * gj[2]).sqrt();
-                    let nj = if mj >= 1.0e-6 {
-                        [-gj[0] / mj, -gj[1] / mj, -gj[2] / mj]
-                    } else {
-                        n_hat
-                    };
+                    let nj = if mj >= 1.0e-6 { [-gj[0] / mj, -gj[1] / mj, -gj[2] / mj] } else { n_hat };
                     let pj = plic_center_3d_host(nj[0], nj[1], nj[2], pv);
-                    let r = [
-                        ox as f64 + (pj[0] - p0[0]),
-                        oy as f64 + (pj[1] - p0[1]),
-                        oz as f64 + (pj[2] - p0[2]),
-                    ];
+                    let r = [ox as f64 + (pj[0] - p0[0]), oy as f64 + (pj[1] - p0[1]), oz as f64 + (pj[2] - p0[2])];
                     let u_i = r[0] * t1[0] + r[1] * t1[1] + r[2] * t1[2];
                     let v_i = r[0] * t2[0] + r[1] * t2[1] + r[2] * t2[2];
                     let w_i = r[0] * n_hat[0] + r[1] * n_hat[1] + r[2] * n_hat[2];
@@ -5865,17 +5449,11 @@ mod tests {
         let mean_k = ks.iter().sum::<f64>() / (ks.len() as f64);
         let exact = 2.0 / r;
         assert!(mean_k > 0.0);
-        assert!(
-            (mean_k - exact).abs() / exact < 0.05,
-            "3D sphere curvature mean={mean_k} exact={exact}"
-        );
+        assert!((mean_k - exact).abs() / exact < 0.05, "3D sphere curvature mean={mean_k} exact={exact}");
 
         let (_, _, area) = compute_fs_metrics_host(n, n, n, &flags, &phi, &rho, &mass);
         let exact_area = 4.0 * std::f64::consts::PI * r * r;
-        assert!(
-            (area - exact_area).abs() / exact_area < 0.02,
-            "3D area={area} exact={exact_area}"
-        );
+        assert!((area - exact_area).abs() / exact_area < 0.02, "3D area={area} exact={exact_area}");
     }
 
     #[test]
@@ -5931,11 +5509,7 @@ mod tests {
         // and that antisymmetric mass exchange preserves sum(FLUID rho) + sum(INTERFACE m).
         let (nx, ny) = (8_u32, 8_u32);
         let n_cells = (nx * ny) as usize;
-        let flags = vec![
-            CELL_FLUID | FS_FLUID,
-            CELL_FLUID | FS_INTERFACE,
-            CELL_FLUID | FS_GAS,
-        ];
+        let flags = vec![CELL_FLUID | FS_FLUID, CELL_FLUID | FS_INTERFACE, CELL_FLUID | FS_GAS];
         let _ = (n_cells, flags);
 
         let kind = LatticeKind::D2Q9;

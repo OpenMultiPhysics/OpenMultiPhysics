@@ -62,7 +62,9 @@ fn profile_offset(tau: f64) -> (f64, f64, f64) {
     assert!(uy_max < 1e-6, "tau = {tau}: transverse velocity {uy_max:.3e} in a unidirectional channel flow");
 
     let scale = g / (2.0 * nu);
-    let c = u.iter().enumerate().map(|(j, uj)| uj / scale - (j as f64 + 0.5) * (H as f64 - j as f64 - 0.5)).sum::<f64>() / H as f64;
+    let c =
+        u.iter().enumerate().map(|(j, uj)| uj / scale - (j as f64 + 0.5) * (H as f64 - j as f64 - 0.5)).sum::<f64>()
+            / H as f64;
     // u'' = -g / nu: the mean second difference over the interior rows
     let d2 = (1..H - 1).map(|j| (u[j + 1] - 2.0 * u[j] + u[j - 1]) / (-g / nu)).sum::<f64>() / (H - 2) as f64;
     let umax = u.iter().cloned().fold(0.0, f64::max);
@@ -92,5 +94,8 @@ fn poiseuille_halfway_bounce_back_slip_depends_on_relaxation_time() {
     // the slip changes with tau: the two walls are not at a fixed place for every relaxation time
     let dc = offsets[1] - offsets[0];
     let dc_exact = 4.0 / 3.0 * (0.81 - 0.01);
-    assert!((dc - dc_exact).abs() < 0.03, "offset change between tau = 0.6 and 1.4 is {dc:.4} vs {dc_exact:.4} cells^2");
+    assert!(
+        (dc - dc_exact).abs() < 0.03,
+        "offset change between tau = 0.6 and 1.4 is {dc:.4} vs {dc_exact:.4} cells^2"
+    );
 }

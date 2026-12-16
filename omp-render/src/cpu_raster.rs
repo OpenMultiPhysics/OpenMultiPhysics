@@ -147,7 +147,8 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
         .map(|s| {
             let (a, b) = (px(s.a), px(s.b));
             let c = [s.rgba[0] as f32, s.rgba[1] as f32, s.rgba[2] as f32, s.rgba[3] as f32 / 255.0];
-            let (iza, izb) = if ortho { (s.za.max(1e-9), s.zb.max(1e-9)) } else { (1.0 / s.za.max(1e-9), 1.0 / s.zb.max(1e-9)) };
+            let (iza, izb) =
+                if ortho { (s.za.max(1e-9), s.zb.max(1e-9)) } else { (1.0 / s.za.max(1e-9), 1.0 / s.zb.max(1e-9)) };
             SegPx { ax: a.0, ay: a.1, bx: b.0, by: b.1, r: (s.r * scale).max(0.5), iza, izb, c, id: s.id }
         })
         .collect();
@@ -160,8 +161,10 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
     let mut ids = vec![BG_ID; if pick { w * h } else { 0 }];
     let mut inv_z = vec![0f32; if pick { w * h } else { 0 }];
     // with picking off, the pick buffers are empty: one empty chunk per band keeps the zip aligned
-    let id_chunks: Vec<&mut [u32]> = if pick { ids.chunks_mut(w * BAND).collect() } else { (0..nb).map(|_| Default::default()).collect() };
-    let iz_chunks: Vec<&mut [f32]> = if pick { inv_z.chunks_mut(w * BAND).collect() } else { (0..nb).map(|_| Default::default()).collect() };
+    let id_chunks: Vec<&mut [u32]> =
+        if pick { ids.chunks_mut(w * BAND).collect() } else { (0..nb).map(|_| Default::default()).collect() };
+    let iz_chunks: Vec<&mut [f32]> =
+        if pick { inv_z.chunks_mut(w * BAND).collect() } else { (0..nb).map(|_| Default::default()).collect() };
     pixels
         .par_chunks_mut(w * BAND)
         .zip(id_chunks)
@@ -200,7 +203,9 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                     }
                     // barycentric weights as linear functions w = a·x + b·y + c
                     let inv = 1.0 / area;
-                    let edge = |pa: (f32, f32), pb: (f32, f32)| ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv);
+                    let edge = |pa: (f32, f32), pb: (f32, f32)| {
+                        ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv)
+                    };
                     let e0 = edge(p[1], p[2]);
                     let e1 = edge(p[2], p[0]);
                     let e2 = (-e0.0 - e1.0, -e0.1 - e1.1, 1.0 - e0.2 - e1.2);
@@ -286,7 +291,10 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                     for x in x0..=x1 {
                         let rx = ((x as f32 + 0.5) / scale + origin.x - center.x) * ifocal;
                         let hit = if ortho {
-                            s.hit_ortho(((x as f32 + 0.5) / scale + origin.x - center.x) / ortho_scale, (center.y - origin.y - (y as f32 + 0.5) / scale) / ortho_scale)
+                            s.hit_ortho(
+                                ((x as f32 + 0.5) / scale + origin.x - center.x) / ortho_scale,
+                                (center.y - origin.y - (y as f32 + 0.5) / scale) / ortho_scale,
+                            )
                         } else {
                             s.hit(rx, ry)
                         };
@@ -325,7 +333,10 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                 for y in 0..nrows {
                     for x in 0..w {
                         let k = y * w + x;
-                        let edge = (x + 1 < w && differs(k, k + 1)) || (x > 0 && differs(k, k - 1)) || (y + 1 < nrows && differs(k, k + w)) || (y > 0 && differs(k, k - w));
+                        let edge = (x + 1 < w && differs(k, k + 1))
+                            || (x > 0 && differs(k, k - 1))
+                            || (y + 1 < nrows && differs(k, k + w))
+                            || (y > 0 && differs(k, k - w));
                         if edge {
                             slot[k] = n_edge;
                             n_edge += 1;
@@ -355,7 +366,9 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             continue;
                         }
                         let inv = 1.0 / area;
-                        let edge = |pa: (f32, f32), pb: (f32, f32)| ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv);
+                        let edge = |pa: (f32, f32), pb: (f32, f32)| {
+                            ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv)
+                        };
                         let e0 = edge(p[1], p[2]);
                         let e1 = edge(p[2], p[0]);
                         let e2 = (-e0.0 - e1.0, -e0.1 - e1.1, 1.0 - e0.2 - e1.2);
@@ -385,7 +398,8 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                                     };
                                     if z > sz[sl as usize][si] {
                                         sz[sl as usize][si] = z;
-                                        scol[sl as usize][si] = [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
+                                        scol[sl as usize][si] =
+                                            [0, 1, 2].map(|j| w0 * cs[0][j] + w1 * cs[1][j] + w2 * cs[2][j]);
                                     }
                                 }
                             }
@@ -409,7 +423,10 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                                 }
                                 for (sj, (ox, oy)) in OFF.iter().enumerate() {
                                     let hit = if ortho {
-                                        s.hit_ortho(((x as f32 + ox) / scale + origin.x - center.x) / ortho_scale, (center.y - origin.y - (y as f32 + oy) / scale) / ortho_scale)
+                                        s.hit_ortho(
+                                            ((x as f32 + ox) / scale + origin.x - center.x) / ortho_scale,
+                                            (center.y - origin.y - (y as f32 + oy) / scale) / ortho_scale,
+                                        )
                                     } else {
                                         let ry = (center.y - origin.y - (y as f32 + oy) / scale) * ifocal;
                                         let rx = ((x as f32 + ox) / scale + origin.x - center.x) * ifocal;
@@ -463,7 +480,8 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                     }
                     for x in xa..=xb {
                         let pxx = x as f32 + 0.5;
-                        let t = if l2 > 1e-6 { (((pxx - s.ax) * dx + (py - s.ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                        let t =
+                            if l2 > 1e-6 { (((pxx - s.ax) * dx + (py - s.ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
                         let (qx, qy) = (pxx - (s.ax + t * dx), py - (s.ay + t * dy));
                         let cov = (s.r + 0.5 - (qx * qx + qy * qy).sqrt()).clamp(0.0, 1.0);
                         if cov <= 0.0 {
@@ -492,7 +510,11 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                 }
             }
             for (o, c) in rows.iter_mut().zip(col) {
-                *o = Color32::from_rgb(c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8);
+                *o = Color32::from_rgb(
+                    c[0].clamp(0.0, 255.0) as u8,
+                    c[1].clamp(0.0, 255.0) as u8,
+                    c[2].clamp(0.0, 255.0) as u8,
+                );
             }
         });
     Raster { w, h, pixels, pick: pick.then_some(PickBuffer { w, h, scale, origin, ids, inv_z }) }

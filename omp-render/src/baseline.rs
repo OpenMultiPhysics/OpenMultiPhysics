@@ -17,13 +17,16 @@
 //! cached as a results file).
 
 use super::project::Cam;
-use super::scene::{BodyPaint, CadPreview, Field, Mag3dField, Mag3dOpts, PickEntityKind, RenderScene, SceneCache, SceneOpts, bbox, bbox_opts, bbox_with, colormap, dot, scale, sub};
+use super::scene::{
+    BodyPaint, CadPreview, Field, Mag3dField, Mag3dOpts, PickEntityKind, RenderScene, SceneCache, SceneOpts, bbox,
+    bbox_opts, bbox_with, colormap, dot, scale, sub,
+};
+use ecolor::Color32;
+use emath::{Pos2, Rect, Vec2};
 use omp_core::assemble::Visual;
 use omp_core::cfd::viz::QField;
 use omp_core::mag::viz::Mag3dViz;
 use omp_core::run::{CaseResult, Snapshot};
-use ecolor::Color32;
-use emath::{Pos2, Rect, Vec2};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -50,7 +53,18 @@ pub fn fit_box(lo: [f64; 3], hi: [f64; 3]) -> ([f64; 3], f64) {
 pub fn orbit_cam(yaw: f64, pitch: f64, dist: f64, target: [f64; 3], w: usize, h: usize) -> Cam {
     let rect = viewport(w, h);
     let (r, u, f, eye) = Cam::basis(yaw, pitch, dist, target);
-    Cam { eye, r, u, f, focal: Cam::default_focal(rect), ortho: false, ortho_scale: 0.0, ortho_inv_far: 0.0, c: rect.center(), view: rect }
+    Cam {
+        eye,
+        r,
+        u,
+        f,
+        focal: Cam::default_focal(rect),
+        ortho: false,
+        ortho_scale: 0.0,
+        ortho_inv_far: 0.0,
+        c: rect.center(),
+        view: rect,
+    }
 }
 
 /// The camera of the example thumbnails for the model at `snap`: where the viewer's "fit" looks at it from the
@@ -72,7 +86,14 @@ pub struct BaselineScene {
 /// Extracts camera `variant` (0 or 1) of the baseline for `visuals` at `snap`, for an image of `w` x `h` pixels. `lod`
 /// is the view-dependent extraction of the viewer (facet counts from the size on screen, culling); the baseline is taken
 /// with it on.
-pub fn baseline_scene(visuals: &[Visual], snap: &Snapshot, variant: u8, w: usize, h: usize, lod: bool) -> BaselineScene {
+pub fn baseline_scene(
+    visuals: &[Visual],
+    snap: &Snapshot,
+    variant: u8,
+    w: usize,
+    h: usize,
+    lod: bool,
+) -> BaselineScene {
     baseline_scene_mag(visuals, snap, variant, w, h, lod, None)
 }
 
@@ -99,7 +120,15 @@ fn apply_mag<'a, 'v: 'a>(o: &mut SceneOpts<'a>, mag: Option<&MagView<'v>>) {
 }
 
 /// [`baseline_scene`] with the 3D magnetics display `mag` (also in the extent that the cameras fit to).
-pub fn baseline_scene_mag(visuals: &[Visual], snap: &Snapshot, variant: u8, w: usize, h: usize, lod: bool, mag: Option<&MagView>) -> BaselineScene {
+pub fn baseline_scene_mag(
+    visuals: &[Visual],
+    snap: &Snapshot,
+    variant: u8,
+    w: usize,
+    h: usize,
+    lod: bool,
+    mag: Option<&MagView>,
+) -> BaselineScene {
     let cache = SceneCache::default();
     let appearances: HashMap<u32, omp_core::materials::MaterialAppearance> = HashMap::new();
     let mag_viz = mag.map(|m| m.viz);
@@ -167,10 +196,28 @@ pub fn baseline_scene_mag(visuals: &[Visual], snap: &Snapshot, variant: u8, w: u
     }
     let mut appearances = appearances;
     if let Some(c) = comps.first() {
-        appearances.insert(*c, omp_core::materials::MaterialAppearance { color: [200, 120, 60, 255], metallic: 0.8, roughness: 0.3, opacity: 0.6, ..Default::default() });
+        appearances.insert(
+            *c,
+            omp_core::materials::MaterialAppearance {
+                color: [200, 120, 60, 255],
+                metallic: 0.8,
+                roughness: 0.3,
+                opacity: 0.6,
+                ..Default::default()
+            },
+        );
     }
     if let Some(c) = comps.get(1) {
-        appearances.insert(*c, omp_core::materials::MaterialAppearance { color: [90, 140, 200, 255], metallic: 0.3, roughness: 0.7, opacity: 1.0, ..Default::default() });
+        appearances.insert(
+            *c,
+            omp_core::materials::MaterialAppearance {
+                color: [90, 140, 200, 255],
+                metallic: 0.3,
+                roughness: 0.7,
+                opacity: 1.0,
+                ..Default::default()
+            },
+        );
     }
     let (lo, hi) = {
         let mut o = SceneOpts::new(&reference);
@@ -191,24 +238,72 @@ pub fn baseline_scene_mag(visuals: &[Visual], snap: &Snapshot, variant: u8, w: u
         ..Default::default()
     };
     let faces = [(1u32, Color32::from_rgb(40, 180, 90))];
-    let cad = CadPreview { mesh: &preview, base_color: Color32::from_rgb(150, 160, 190), face_colors: &faces, highlight_faces: &[2], highlight_edges: &[1], highlight_vertices: &[1], pick_mode: Some(PickEntityKind::Face), show_edges: true, show_vertices: true };
+    let cad = CadPreview {
+        mesh: &preview,
+        base_color: Color32::from_rgb(150, 160, 190),
+        face_colors: &faces,
+        highlight_faces: &[2],
+        highlight_edges: &[1],
+        highlight_vertices: &[1],
+        pick_mode: Some(PickEntityKind::Face),
+        show_edges: true,
+        show_vertices: true,
+    };
     let paint = body_id.map(|id| BodyPaint {
         bodies: [id].into_iter().collect(),
         step: e * 0.5,
-        color: Box::new(|p: [f64; 3], _n: [f64; 3]| ((p[0] + p[1]).sin() > 0.0).then(|| colormap(((p[2] * 10.0).sin() * 0.5 + 0.5) as f32))),
+        color: Box::new(|p: [f64; 3], _n: [f64; 3]| {
+            ((p[0] + p[1]).sin() > 0.0).then(|| colormap(((p[2] * 10.0).sin() * 0.5 + 0.5) as f32))
+        }),
         key: 7,
     });
     let highlight: Vec<u32> = comps.get(2).copied().into_iter().collect();
-    let comp_colors: Vec<(u32, Color32)> = comps.get(3).map(|c| (*c, Color32::from_rgb(210, 60, 160))).into_iter().collect();
+    let comp_colors: Vec<(u32, Color32)> =
+        comps.get(3).map(|c| (*c, Color32::from_rgb(210, 60, 160))).into_iter().collect();
     let surfaces = vec![
-        (vec![p(0.0, 0.0, 2.0), p(1.0, 0.0, 2.0), p(1.0, 1.0, 2.0), p(0.0, 1.0, 2.0)], vec![[0, 1, 2], [0, 2, 3]], vec![Color32::from_rgba_unmultiplied(200, 50, 50, 140), Color32::from_rgba_unmultiplied(50, 200, 50, 140), Color32::from_rgba_unmultiplied(50, 50, 200, 140), Color32::from_rgba_unmultiplied(220, 220, 50, 140)], true),
-        (vec![p(0.0, 0.0, 2.5), p(1.0, 0.0, 2.5), p(1.0, 1.0, 2.5)], vec![[0, 1, 2]], vec![Color32::from_rgba_unmultiplied(200, 50, 50, 255), Color32::from_rgba_unmultiplied(50, 200, 50, 255), Color32::from_rgba_unmultiplied(50, 50, 200, 255)], false),
+        (
+            vec![p(0.0, 0.0, 2.0), p(1.0, 0.0, 2.0), p(1.0, 1.0, 2.0), p(0.0, 1.0, 2.0)],
+            vec![[0, 1, 2], [0, 2, 3]],
+            vec![
+                Color32::from_rgba_unmultiplied(200, 50, 50, 140),
+                Color32::from_rgba_unmultiplied(50, 200, 50, 140),
+                Color32::from_rgba_unmultiplied(50, 50, 200, 140),
+                Color32::from_rgba_unmultiplied(220, 220, 50, 140),
+            ],
+            true,
+        ),
+        (
+            vec![p(0.0, 0.0, 2.5), p(1.0, 0.0, 2.5), p(1.0, 1.0, 2.5)],
+            vec![[0, 1, 2]],
+            vec![
+                Color32::from_rgba_unmultiplied(200, 50, 50, 255),
+                Color32::from_rgba_unmultiplied(50, 200, 50, 255),
+                Color32::from_rgba_unmultiplied(50, 50, 200, 255),
+            ],
+            false,
+        ),
     ];
-    let lines3d: Vec<([f64; 3], [f64; 3], Color32)> = (0..40).map(|i| (p(i as f64 * 0.05, 0.0, -1.0), p(i as f64 * 0.05, 1.0, -1.0 + 0.01 * i as f64), colormap(i as f32 / 40.0))).collect();
-    let meshes = vec![(vec![p(2.0, 0.0, 0.0), p(3.0, 0.0, 0.0), p(2.5, 1.0, 0.5), p(2.5, 0.5, 1.0)], vec![[0, 1, 2], [0, 2, 3], [1, 3, 2]], vec![colormap(0.1), colormap(0.5), colormap(0.9), colormap(0.7)], vec![[0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])];
-    let dots: Vec<([f64; 3], Color32, f32)> = (0..30).map(|i| (p(-1.0, i as f64 * 0.04, 0.2), Color32::from_rgba_unmultiplied(255, 120, 0, 180), 6.0)).collect();
-    let spheres: Vec<([f64; 3], f32, Color32)> = (0..20).map(|i| (p(-2.0, i as f64 * 0.05, 0.1 * (i % 3) as f64), 0.02 * e as f32 + 0.01, Color32::from_rgb(60, 160, 220))).collect();
-    let polylines = vec![(vec![p(0.0, -1.0, 0.0), p(0.5, -1.0, 0.5), p(1.0, -1.2, 0.2)], Color32::from_rgb(20, 20, 20), 3.0)];
+    let lines3d: Vec<([f64; 3], [f64; 3], Color32)> = (0..40)
+        .map(|i| {
+            (p(i as f64 * 0.05, 0.0, -1.0), p(i as f64 * 0.05, 1.0, -1.0 + 0.01 * i as f64), colormap(i as f32 / 40.0))
+        })
+        .collect();
+    let meshes = vec![(
+        vec![p(2.0, 0.0, 0.0), p(3.0, 0.0, 0.0), p(2.5, 1.0, 0.5), p(2.5, 0.5, 1.0)],
+        vec![[0, 1, 2], [0, 2, 3], [1, 3, 2]],
+        vec![colormap(0.1), colormap(0.5), colormap(0.9), colormap(0.7)],
+        vec![[0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+    )];
+    let dots: Vec<([f64; 3], Color32, f32)> = (0..30)
+        .map(|i| (p(-1.0, i as f64 * 0.04, 0.2), Color32::from_rgba_unmultiplied(255, 120, 0, 180), 6.0))
+        .collect();
+    let spheres: Vec<([f64; 3], f32, Color32)> = (0..20)
+        .map(|i| {
+            (p(-2.0, i as f64 * 0.05, 0.1 * (i % 3) as f64), 0.02 * e as f32 + 0.01, Color32::from_rgb(60, 160, 220))
+        })
+        .collect();
+    let polylines =
+        vec![(vec![p(0.0, -1.0, 0.0), p(0.5, -1.0, 0.5), p(1.0, -1.2, 0.2)], Color32::from_rgb(20, 20, 20), 3.0)];
     let mut o = SceneOpts {
         field,
         show_names: true,
@@ -236,7 +331,18 @@ pub fn baseline_scene_mag(visuals: &[Visual], snap: &Snapshot, variant: u8, w: u
     let rad = 0.5 * dot(sub(bhi, blo), sub(bhi, blo)).sqrt().max(1e-4);
     let eye_dist = dist.max(rad * 4.0 + rad.max(1e-3));
     let eye = sub(target, scale(f, eye_dist));
-    let cam = Cam { eye, r, u, f, focal, ortho: true, ortho_scale: focal / dist.max(1e-9), ortho_inv_far: 0.5 / eye_dist, c: rect.center(), view: rect };
+    let cam = Cam {
+        eye,
+        r,
+        u,
+        f,
+        focal,
+        ortho: true,
+        ortho_scale: focal / dist.max(1e-9),
+        ortho_inv_far: 0.5 / eye_dist,
+        c: rect.center(),
+        view: rect,
+    };
     let scene = RenderScene::extract(visuals, &snap2, &o, &cam, lod, &cache);
     BaselineScene { cam, scene, bg: BG_DARK }
 }
@@ -303,7 +409,14 @@ pub fn field_tag(f: Mag3dField) -> &'static str {
 
 /// The display options with every layer off.
 fn mag_off() -> Mag3dOpts {
-    Mag3dOpts { show_surface: false, show_slice: false, show_vectors: false, show_streamlines: false, show_isosurface: false, ..Default::default() }
+    Mag3dOpts {
+        show_surface: false,
+        show_slice: false,
+        show_vectors: false,
+        show_streamlines: false,
+        show_isosurface: false,
+        ..Default::default()
+    }
 }
 
 /// The display variants of the 3D magnetics baseline for the result `viz` of `kind`. Common to all: the surface of every field
@@ -318,18 +431,38 @@ fn mag_off() -> Mag3dOpts {
 pub fn mag_cases(kind: MagKind, viz: &Mag3dViz) -> Vec<MagCase> {
     let avail = |f: Mag3dField| viz.domains.iter().any(|d| d.frames.first().is_some_and(|fr| f.available(fr)));
     // the last frame is the highest frequency of a sweep
-    let frame = if kind == MagKind::AcEddy { viz.domains.iter().map(|d| d.frames.len()).max().unwrap_or(1).saturating_sub(1) } else { 0 };
-    let case = |name: &str, opts: Mag3dOpts| MagCase { name: name.to_string(), opts, field: Field::MagB, with_visuals: true, phase: None, frame };
+    let frame = if kind == MagKind::AcEddy {
+        viz.domains.iter().map(|d| d.frames.len()).max().unwrap_or(1).saturating_sub(1)
+    } else {
+        0
+    };
+    let case = |name: &str, opts: Mag3dOpts| MagCase {
+        name: name.to_string(),
+        opts,
+        field: Field::MagB,
+        with_visuals: true,
+        phase: None,
+        frame,
+    };
     let mut v = vec![];
     for f in Mag3dField::ALL.into_iter().filter(|f| avail(*f)) {
-        v.push(case(&format!("surface_{}", field_tag(f)), Mag3dOpts { show_surface: true, skip_air_surface: false, field: f, ..mag_off() }));
+        v.push(case(
+            &format!("surface_{}", field_tag(f)),
+            Mag3dOpts { show_surface: true, skip_air_surface: false, field: f, ..mag_off() },
+        ));
     }
     v.push(case("default", Mag3dOpts::default()));
-    for f in [Mag3dField::BMag, Mag3dField::Bz, Mag3dField::Phi, Mag3dField::JMag, Mag3dField::LossDensity].into_iter().filter(|f| avail(*f)) {
+    for f in [Mag3dField::BMag, Mag3dField::Bz, Mag3dField::Phi, Mag3dField::JMag, Mag3dField::LossDensity]
+        .into_iter()
+        .filter(|f| avail(*f))
+    {
         v.push(case(&format!("slice_{}", field_tag(f)), Mag3dOpts { show_slice: true, field: f, ..mag_off() }));
     }
     v.push(case("slice_x", Mag3dOpts { show_slice: true, slice_axis: 0, slice_pos: 0.45, ..mag_off() }));
-    v.push(case("slice_y_opaque", Mag3dOpts { show_slice: true, slice_axis: 1, slice_pos: 0.5, slice_alpha: 1.0, ..mag_off() }));
+    v.push(case(
+        "slice_y_opaque",
+        Mag3dOpts { show_slice: true, slice_axis: 1, slice_pos: 0.5, slice_alpha: 1.0, ..mag_off() },
+    ));
     v.push(case("vectors_b", Mag3dOpts { show_vectors: true, ..mag_off() }));
     v.push(case("vectors_b_few", Mag3dOpts { show_vectors: true, max_vectors: 40, ..mag_off() }));
     if avail(Mag3dField::HMag) {
@@ -348,41 +481,162 @@ pub fn mag_cases(kind: MagKind, viz: &Mag3dViz) -> Vec<MagCase> {
     v.push(case("iso", Mag3dOpts { show_isosurface: true, iso_frac: levels[0], ..mag_off() }));
     v.push(case("iso_mid", Mag3dOpts { show_isosurface: true, iso_frac: levels[1], iso_alpha: 0.3, ..mag_off() }));
     v.push(case("iso_opaque", Mag3dOpts { show_isosurface: true, iso_frac: levels[2], iso_alpha: 1.0, ..mag_off() }));
-    v.push(case("all", Mag3dOpts { show_surface: true, show_slice: true, show_vectors: true, show_streamlines: true, show_isosurface: true, skip_air_surface: false, global_range: false, active_domain: Some(0), ..Default::default() }));
+    v.push(case(
+        "all",
+        Mag3dOpts {
+            show_surface: true,
+            show_slice: true,
+            show_vectors: true,
+            show_streamlines: true,
+            show_isosurface: true,
+            skip_air_surface: false,
+            global_range: false,
+            active_domain: Some(0),
+            ..Default::default()
+        },
+    ));
     v.push(MagCase { name: "novis_default".to_string(), with_visuals: false, ..case("", Mag3dOpts::default()) });
-    v.push(MagCase { name: "novis_surface_bz".to_string(), with_visuals: false, ..case("", Mag3dOpts { show_surface: true, field: Mag3dField::Bz, ..mag_off() }) });
+    v.push(MagCase {
+        name: "novis_surface_bz".to_string(),
+        with_visuals: false,
+        ..case("", Mag3dOpts { show_surface: true, field: Mag3dField::Bz, ..mag_off() })
+    });
     v.push(MagCase { name: "field_none".to_string(), field: Field::None, ..case("", Mag3dOpts::default()) });
     match kind {
         MagKind::Helmholtz => {
-            v.push(MagCase { name: "harmonic_bz".to_string(), phase: Some(0.7), ..case("", Mag3dOpts { show_surface: true, show_slice: true, field: Mag3dField::Bz, animate_harmonic: true, ..mag_off() }) });
-            v.push(MagCase { name: "harmonic_vectors".to_string(), phase: Some(0.7), ..case("", Mag3dOpts { show_vectors: true, show_streamlines: true, animate_harmonic: true, ..mag_off() }) });
+            v.push(MagCase {
+                name: "harmonic_bz".to_string(),
+                phase: Some(0.7),
+                ..case(
+                    "",
+                    Mag3dOpts {
+                        show_surface: true,
+                        show_slice: true,
+                        field: Mag3dField::Bz,
+                        animate_harmonic: true,
+                        ..mag_off()
+                    },
+                )
+            });
+            v.push(MagCase {
+                name: "harmonic_vectors".to_string(),
+                phase: Some(0.7),
+                ..case(
+                    "",
+                    Mag3dOpts { show_vectors: true, show_streamlines: true, animate_harmonic: true, ..mag_off() },
+                )
+            });
         }
         MagKind::CoreMagnet => {
             // the domain surface touches only air regions: skipped with `skip_air_surface`, drawn without
             v.push(case("surface_skip_air", Mag3dOpts { show_surface: true, skip_air_surface: true, ..mag_off() }));
             v.push(case("surface_keep_air", Mag3dOpts { show_surface: true, skip_air_surface: false, ..mag_off() }));
-            v.push(case("surface_skip_air_with_slice", Mag3dOpts { show_surface: true, show_slice: true, skip_air_surface: true, ..mag_off() }));
+            v.push(case(
+                "surface_skip_air_with_slice",
+                Mag3dOpts { show_surface: true, show_slice: true, skip_air_surface: true, ..mag_off() },
+            ));
             // x = 0 holds the iron sphere and the magnet block (y = 75 mm), y = 0 only the iron, y = 75 mm only the magnet
-            v.push(case("slice_x_iron_magnet", Mag3dOpts { show_slice: true, slice_axis: 0, slice_pos: 0.5, slice_alpha: 1.0, ..mag_off() }));
-            v.push(case("slice_x_hmag", Mag3dOpts { show_slice: true, slice_axis: 0, slice_pos: 0.5, slice_alpha: 1.0, field: Mag3dField::HMag, ..mag_off() }));
-            v.push(case("slice_y_iron", Mag3dOpts { show_slice: true, slice_axis: 1, slice_pos: 0.5, slice_alpha: 1.0, ..mag_off() }));
-            v.push(case("slice_y_magnet", Mag3dOpts { show_slice: true, slice_axis: 1, slice_pos: 0.8125, slice_alpha: 1.0, ..mag_off() }));
+            v.push(case(
+                "slice_x_iron_magnet",
+                Mag3dOpts { show_slice: true, slice_axis: 0, slice_pos: 0.5, slice_alpha: 1.0, ..mag_off() },
+            ));
+            v.push(case(
+                "slice_x_hmag",
+                Mag3dOpts {
+                    show_slice: true,
+                    slice_axis: 0,
+                    slice_pos: 0.5,
+                    slice_alpha: 1.0,
+                    field: Mag3dField::HMag,
+                    ..mag_off()
+                },
+            ));
+            v.push(case(
+                "slice_y_iron",
+                Mag3dOpts { show_slice: true, slice_axis: 1, slice_pos: 0.5, slice_alpha: 1.0, ..mag_off() },
+            ));
+            v.push(case(
+                "slice_y_magnet",
+                Mag3dOpts { show_slice: true, slice_axis: 1, slice_pos: 0.8125, slice_alpha: 1.0, ..mag_off() },
+            ));
             v.push(case("streamlines_regions", Mag3dOpts { show_streamlines: true, n_streamlines: 40, ..mag_off() }));
-            v.push(case("streamlines_regions_many", Mag3dOpts { show_streamlines: true, n_streamlines: 120, ..mag_off() }));
-            v.push(case("vectors_h_many", Mag3dOpts { show_vectors: true, vector_h: true, max_vectors: 900, ..mag_off() }));
+            v.push(case(
+                "streamlines_regions_many",
+                Mag3dOpts { show_streamlines: true, n_streamlines: 120, ..mag_off() },
+            ));
+            v.push(case(
+                "vectors_h_many",
+                Mag3dOpts { show_vectors: true, vector_h: true, max_vectors: 900, ..mag_off() },
+            ));
         }
         MagKind::AcEddy => {
-            for (tag, ph) in [("phase0", 0.0f32), ("phase45", std::f32::consts::FRAC_PI_4), ("phase90", std::f32::consts::FRAC_PI_2)] {
-                v.push(MagCase { name: format!("surface_bz_{tag}"), phase: Some(ph), ..case("", Mag3dOpts { show_surface: true, field: Mag3dField::Bz, skip_air_surface: false, animate_harmonic: true, ..mag_off() }) });
-                v.push(MagCase { name: format!("slice_bz_{tag}"), phase: Some(ph), ..case("", Mag3dOpts { show_slice: true, slice_axis: 1, slice_alpha: 1.0, field: Mag3dField::Bz, animate_harmonic: true, ..mag_off() }) });
-                v.push(MagCase { name: format!("vectors_{tag}"), phase: Some(ph), ..case("", Mag3dOpts { show_vectors: true, max_vectors: 600, animate_harmonic: true, ..mag_off() }) });
+            for (tag, ph) in
+                [("phase0", 0.0f32), ("phase45", std::f32::consts::FRAC_PI_4), ("phase90", std::f32::consts::FRAC_PI_2)]
+            {
+                v.push(MagCase {
+                    name: format!("surface_bz_{tag}"),
+                    phase: Some(ph),
+                    ..case(
+                        "",
+                        Mag3dOpts {
+                            show_surface: true,
+                            field: Mag3dField::Bz,
+                            skip_air_surface: false,
+                            animate_harmonic: true,
+                            ..mag_off()
+                        },
+                    )
+                });
+                v.push(MagCase {
+                    name: format!("slice_bz_{tag}"),
+                    phase: Some(ph),
+                    ..case(
+                        "",
+                        Mag3dOpts {
+                            show_slice: true,
+                            slice_axis: 1,
+                            slice_alpha: 1.0,
+                            field: Mag3dField::Bz,
+                            animate_harmonic: true,
+                            ..mag_off()
+                        },
+                    )
+                });
+                v.push(MagCase {
+                    name: format!("vectors_{tag}"),
+                    phase: Some(ph),
+                    ..case("", Mag3dOpts { show_vectors: true, max_vectors: 600, animate_harmonic: true, ..mag_off() })
+                });
             }
-            v.push(MagCase { name: "streamlines_phase45".to_string(), phase: Some(std::f32::consts::FRAC_PI_4), ..case("", Mag3dOpts { show_streamlines: true, animate_harmonic: true, ..mag_off() }) });
+            v.push(MagCase {
+                name: "streamlines_phase45".to_string(),
+                phase: Some(std::f32::consts::FRAC_PI_4),
+                ..case("", Mag3dOpts { show_streamlines: true, animate_harmonic: true, ..mag_off() })
+            });
             // the same, not animated: phase 0 is the real part of the phasor
-            v.push(case("slice_bz_static", Mag3dOpts { show_slice: true, slice_axis: 1, slice_alpha: 1.0, field: Mag3dField::Bz, ..mag_off() }));
-            v.push(case("slice_jmag_y", Mag3dOpts { show_slice: true, slice_axis: 1, slice_alpha: 1.0, field: Mag3dField::JMag, ..mag_off() }));
-            v.push(case("slice_loss_y", Mag3dOpts { show_slice: true, slice_axis: 1, slice_alpha: 1.0, field: Mag3dField::LossDensity, ..mag_off() }));
-            v.push(MagCase { name: "slice_jmag_f0".to_string(), frame: 0, ..case("", Mag3dOpts { show_slice: true, field: Mag3dField::JMag, ..mag_off() }) });
+            v.push(case(
+                "slice_bz_static",
+                Mag3dOpts { show_slice: true, slice_axis: 1, slice_alpha: 1.0, field: Mag3dField::Bz, ..mag_off() },
+            ));
+            v.push(case(
+                "slice_jmag_y",
+                Mag3dOpts { show_slice: true, slice_axis: 1, slice_alpha: 1.0, field: Mag3dField::JMag, ..mag_off() },
+            ));
+            v.push(case(
+                "slice_loss_y",
+                Mag3dOpts {
+                    show_slice: true,
+                    slice_axis: 1,
+                    slice_alpha: 1.0,
+                    field: Mag3dField::LossDensity,
+                    ..mag_off()
+                },
+            ));
+            v.push(MagCase {
+                name: "slice_jmag_f0".to_string(),
+                frame: 0,
+                ..case("", Mag3dOpts { show_slice: true, field: Mag3dField::JMag, ..mag_off() })
+            });
         }
     }
     v
@@ -433,15 +687,30 @@ fn torus_surf(big: f32, small: f32) -> std::sync::Arc<omp_core::assemble::TriSur
 /// the Helmholtz pair as tori of radius 80 mm and tube radius 4 mm at z = -40 mm and +40 mm (Helmholtz and CoreMagnet), or
 /// the ring coil of the eddy-current model (R = 40 mm, a = 12 mm).
 pub fn stand_in(kind: MagKind) -> (Vec<Visual>, Snapshot) {
-    let body = |id: i32, name: &str, surf: &std::sync::Arc<omp_core::assemble::TriSurf>| Visual::Body { id, comp: 1 + id as u32, shape: 4, dims: [1.0; 3], offset: [0.0; 3], color: [200, 120, 60], name: name.to_string(), surf: Some(surf.clone()) };
+    let body = |id: i32, name: &str, surf: &std::sync::Arc<omp_core::assemble::TriSurf>| Visual::Body {
+        id,
+        comp: 1 + id as u32,
+        shape: 4,
+        dims: [1.0; 3],
+        offset: [0.0; 3],
+        color: [200, 120, 60],
+        name: name.to_string(),
+        surf: Some(surf.clone()),
+    };
     match kind {
         MagKind::AcEddy => {
             let ring = torus_surf(0.04, 0.012);
-            (vec![body(0, "RingCoil", &ring)], Snapshot { bodies: vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], ..Default::default() })
+            (
+                vec![body(0, "RingCoil", &ring)],
+                Snapshot { bodies: vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], ..Default::default() },
+            )
         }
         _ => {
             let ring = torus_surf(0.08, 0.004);
-            let snap = Snapshot { bodies: vec![[0.0, 0.0, -0.04, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.04, 1.0, 0.0, 0.0, 0.0]], ..Default::default() };
+            let snap = Snapshot {
+                bodies: vec![[0.0, 0.0, -0.04, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.04, 1.0, 0.0, 0.0, 0.0]],
+                ..Default::default()
+            };
             (vec![body(0, "BottomCoil", &ring), body(1, "TopCoil", &ring)], snap)
         }
     }
@@ -516,11 +785,19 @@ pub fn mag_helmholtz_result(cache: &Path) -> Result<CaseResult, String> {
 }
 
 /// Extracts one magnetics case of `sc` with camera `variant`; cases with visuals draw [`stand_in`].
-pub fn mag_case_scene(sc: &MagScenario, case: &MagCase, variant: u8, w: usize, h: usize, lod: bool) -> Option<BaselineScene> {
+pub fn mag_case_scene(
+    sc: &MagScenario,
+    case: &MagCase,
+    variant: u8,
+    w: usize,
+    h: usize,
+    lod: bool,
+) -> Option<BaselineScene> {
     let viz = if case.phase.is_some() { &sc.harmonic } else { sc.result.mag_3d.as_ref()? };
     let (stand_visuals, stand_snap) = stand_in(sc.kind);
     let empty = Snapshot::default();
-    let (visuals, snap): (&[Visual], &Snapshot) = if case.with_visuals { (&stand_visuals, &stand_snap) } else { (&[], &empty) };
+    let (visuals, snap): (&[Visual], &Snapshot) =
+        if case.with_visuals { (&stand_visuals, &stand_snap) } else { (&[], &empty) };
     let mag = MagView { viz, frame: case.frame, phase: case.phase, opts: case.opts, field: case.field };
     Some(baseline_scene_mag(visuals, snap, variant, w, h, lod, Some(&mag)))
 }

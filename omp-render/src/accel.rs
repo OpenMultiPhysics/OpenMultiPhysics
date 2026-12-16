@@ -167,7 +167,11 @@ impl RenderSpace {
     }
 
     pub fn to_world(&self, p: [f32; 3]) -> [f64; 3] {
-        [p[0] as f64 * self.radius + self.center[0], p[1] as f64 * self.radius + self.center[1], p[2] as f64 * self.radius + self.center[2]]
+        [
+            p[0] as f64 * self.radius + self.center[0],
+            p[1] as f64 * self.radius + self.center[1],
+            p[2] as f64 * self.radius + self.center[2],
+        ]
     }
 }
 
@@ -384,7 +388,16 @@ pub fn build_flat_bvh<P: Primitive>(prims: &[P], quality: BuildQuality) -> FlatB
 
     let t_flat = Instant::now();
     let nn = bvh.nodes.len();
-    let mut f = Flattener { bvh: &bvh, prim_lo: &prim_lo, prim_hi: &prim_hi, height: vec![0; nn], count: vec![0; nn], out: Vec::with_capacity(nn), order: Vec::with_capacity(n), rebuilt: 0 };
+    let mut f = Flattener {
+        bvh: &bvh,
+        prim_lo: &prim_lo,
+        prim_hi: &prim_hi,
+        height: vec![0; nn],
+        count: vec![0; nn],
+        out: Vec::with_capacity(nn),
+        order: Vec::with_capacity(n),
+        rebuilt: 0,
+    };
     f.measure(0);
     stats.max_depth_before_cap = f.height[0];
     f.emit(0, 0);
@@ -478,7 +491,14 @@ pub fn build_triangle_bvh(positions: &[[f32; 3]], triangles: &[[u32; 3]], qualit
     let recs: Vec<GpuTriangle> = triangles
         .iter()
         .filter(|t| t.iter().all(|&i| i < n) && t.iter().all(|&i| positions[i as usize].iter().all(|v| v.is_finite())))
-        .map(|t| GpuTriangle { v0: positions[t[0] as usize], i0: t[0], v1: positions[t[1] as usize], i1: t[1], v2: positions[t[2] as usize], i2: t[2] })
+        .map(|t| GpuTriangle {
+            v0: positions[t[0] as usize],
+            i0: t[0],
+            v1: positions[t[1] as usize],
+            i1: t[1],
+            v2: positions[t[2] as usize],
+            i2: t[2],
+        })
         .collect();
     let bvh = build_flat_bvh(&recs, quality);
     let tris = reorder(&recs, &bvh.order);
@@ -559,7 +579,14 @@ pub mod reference {
 
     /// Watertight ray-triangle test. Returns `(t, b0, b1, b2)` in `(t_min, t_max)`; the sign test is inclusive, so an
     /// exact edge hit is reported by both neighbors.
-    pub fn hit_tri(r: &WatertightRay, v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], t_min: f32, t_max: f32) -> Option<[f32; 4]> {
+    pub fn hit_tri(
+        r: &WatertightRay,
+        v0: [f32; 3],
+        v1: [f32; 3],
+        v2: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<[f32; 4]> {
         let (a, b, c) = (sub(v0, r.o), sub(v1, r.o), sub(v2, r.o));
         let ax = a[r.kx] - r.sx * a[r.kz];
         let ay = a[r.ky] - r.sy * a[r.kz];
@@ -571,7 +598,11 @@ pub mod reference {
         let v = ax * cy - ay * cx;
         let w = bx * ay - by * ax;
         // an edge function within its rounding error of zero counts as inside on both sides (see `hit_tri` in `pt_geom.wgsl`)
-        let (eu, ev, ew) = (EDGE_TOL * ((cx * by).abs() + (cy * bx).abs()), EDGE_TOL * ((ax * cy).abs() + (ay * cx).abs()), EDGE_TOL * ((bx * ay).abs() + (by * ax).abs()));
+        let (eu, ev, ew) = (
+            EDGE_TOL * ((cx * by).abs() + (cy * bx).abs()),
+            EDGE_TOL * ((ax * cy).abs() + (ay * cx).abs()),
+            EDGE_TOL * ((bx * ay).abs() + (by * ax).abs()),
+        );
         if (u < -eu || v < -ev || w < -ew) && (u > eu || v > ev || w > ew) {
             return None;
         }
@@ -626,7 +657,15 @@ pub mod reference {
 
     /// Entering hit of a capsule (cylinder with two end spheres), `d` unit length. The cylinder is solved in the plane
     /// perpendicular to the axis with the precise discriminant `A r^2 - (n . (oa x d))^2` (see `hit_capsule` in `pt_geom.wgsl`).
-    pub fn hit_capsule(o: [f32; 3], d: [f32; 3], pa: [f32; 3], pb: [f32; 3], r: f32, t_min: f32, t_max: f32) -> Option<f32> {
+    pub fn hit_capsule(
+        o: [f32; 3],
+        d: [f32; 3],
+        pa: [f32; 3],
+        pb: [f32; 3],
+        r: f32,
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<f32> {
         let ba = sub(pb, pa);
         let len = dot(ba, ba).sqrt();
         let mut t = f32::MAX;
@@ -664,7 +703,13 @@ pub mod reference {
     }
 
     /// Closest hit over all triangles, without a BVH (`prim` = index in `tris`).
-    pub fn brute_force_triangles(tris: &[GpuTriangle], o: [f32; 3], d: [f32; 3], t_min: f32, t_max: f32) -> Option<Hit> {
+    pub fn brute_force_triangles(
+        tris: &[GpuTriangle],
+        o: [f32; 3],
+        d: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<Hit> {
         let wr = WatertightRay::new(o, d);
         let mut best: Option<Hit> = None;
         let mut tmax = t_max;
@@ -715,7 +760,14 @@ pub mod reference {
 
     /// Closest hit through the flattened BVH, mirroring the WGSL traversal (near-first, 32-entry stack): the
     /// function that the GPU result is compared with. `tris` are in leaf order. Returns `None` on a miss.
-    pub fn traverse_triangles(bvh: &FlatBvh, tris: &[GpuTriangle], o: [f32; 3], d: [f32; 3], t_min: f32, t_max: f32) -> Option<Hit> {
+    pub fn traverse_triangles(
+        bvh: &FlatBvh,
+        tris: &[GpuTriangle],
+        o: [f32; 3],
+        d: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<Hit> {
         if bvh.nodes.is_empty() {
             return None;
         }

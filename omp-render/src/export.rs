@@ -19,9 +19,9 @@
 //! [`super::baseline`]) or [`CameraSpec::Custom`] (eye / target / up / field of view, or an orbit around a point, perspective
 //! or orthographic).
 
+use super::accel::BuildQuality;
 use super::baseline::{self, BG_LIGHT, MagCase, MagView};
 pub use super::camera_path::{CameraKey, CameraPath, PathCtx};
-use super::accel::BuildQuality;
 use super::cpu_raster;
 use super::denoise::Denoiser;
 use super::env::{self, EnvSettings};
@@ -29,15 +29,20 @@ use super::live;
 use super::project::{Cam, project};
 use super::pt::{self, ColorMode, PtAux, PtCamera, PtOptions, Tier};
 use super::pt_scene::{self, PtGeometry};
-use super::scene::{Field, Mag3dField, Mag3dOpts, RenderScene, SceneCache, SceneOpts, WorldSeg, bbox_with, cross, dot, norm, scale, sub};
-use super::volume::{self, CfdQuantity, LiquidMesh, MagQuantity, MediumVolume, SceneMedia, TfShape, TransferFunction, WATER_ABSORPTION, WATER_IOR};
+use super::scene::{
+    Field, Mag3dField, Mag3dOpts, RenderScene, SceneCache, SceneOpts, WorldSeg, bbox_with, cross, dot, norm, scale, sub,
+};
+use super::volume::{
+    self, CfdQuantity, LiquidMesh, MagQuantity, MediumVolume, SceneMedia, TfShape, TransferFunction, WATER_ABSORPTION,
+    WATER_IOR,
+};
+use ecolor::Color32;
 use omp_core::assemble::{NodeSrc, TriSurf, Visual};
 use omp_core::cfd::scene::{hub_surf, obj_rgb};
 use omp_core::cfd::viz::{CfdViz, ObjKind};
 use omp_core::mag::viz::{Mag3dViz, has_mag3d_frames};
 use omp_core::model::Project;
 use omp_core::run::{CaseResult, Snapshot};
-use ecolor::Color32;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -120,7 +125,19 @@ impl StillSource {
         let pv = omp_core::run::preview(p);
         let warnings = pv.error.iter().map(|e| format!("the preview reported an error: {e}")).collect();
         let appearances = omp_core::materials::component_appearances(p);
-        StillSource { name: name.to_string(), visuals: pv.visuals, frames: vec![pv.snap], field_name: String::new(), has_results: false, mag_3d: None, cfd: None, warnings, appearances, base_dir: None, extra_surfaces: None }
+        StillSource {
+            name: name.to_string(),
+            visuals: pv.visuals,
+            frames: vec![pv.snap],
+            field_name: String::new(),
+            has_results: false,
+            mag_3d: None,
+            cfd: None,
+            warnings,
+            appearances,
+            base_dir: None,
+            extra_surfaces: None,
+        }
     }
 
     /// Initial state of `p`, optionally appending unconverted `project.assemblies` and unbound
@@ -135,13 +152,7 @@ impl StillSource {
             src.frames.push(Snapshot::default());
         }
         let snap = &mut src.frames[0];
-        let mut next_comp = p
-            .components
-            .iter()
-            .map(|c| c.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(10_000);
+        let mut next_comp = p.components.iter().map(|c| c.id).max().unwrap_or(0).saturating_add(10_000);
         const CAD_PALETTE: [[u8; 3]; 8] = [
             [110, 148, 186],
             [176, 186, 196],
@@ -161,18 +172,16 @@ impl StillSource {
                 Some((link.assembly_id.as_str(), link.instance_id.as_deref()?))
             })
             .collect();
-        let linked_asms: std::collections::HashSet<&str> = p
-            .components
-            .iter()
-            .filter_map(|c| c.cad_link.as_ref().map(|l| l.assembly_id.as_str()))
-            .collect();
+        let linked_asms: std::collections::HashSet<&str> =
+            p.components.iter().filter_map(|c| c.cad_link.as_ref().map(|l| l.assembly_id.as_str())).collect();
         let kit_palette = omp_core::geom::kit::standard_pbr_palette();
         let resolve_cad_app = |mat_id: &str| -> omp_core::materials::MaterialAppearance {
             if let Some(m) = omp_core::materials::find_material(&p.materials, mat_id) {
                 return m.effective_appearance();
             }
             if let Some(&rgba) = kit_palette.get(mat_id) {
-                let mut app = omp_core::materials::default_appearance_for(mat_id, omp_core::materials::MaterialCategory::Custom);
+                let mut app =
+                    omp_core::materials::default_appearance_for(mat_id, omp_core::materials::MaterialCategory::Custom);
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                 app.color = [to_u8(rgba[0]), to_u8(rgba[1]), to_u8(rgba[2]), to_u8(rgba[3])];
                 app.opacity = rgba[3].clamp(0.0, 1.0);
@@ -185,7 +194,8 @@ impl StillSource {
         };
 
         for asm in &p.assemblies {
-            let mut solids: std::collections::HashMap<String, omp_cad::EvaluatedSolid> = std::collections::HashMap::new();
+            let mut solids: std::collections::HashMap<String, omp_cad::EvaluatedSolid> =
+                std::collections::HashMap::new();
             for part in &asm.parts {
                 if let Ok(s) = omp_cad::evaluate_part(part, &std::collections::BTreeMap::new()) {
                     solids.insert(part.id.clone(), s);
@@ -200,7 +210,8 @@ impl StillSource {
                     if b.verts_m.is_empty() || b.tris.is_empty() {
                         continue;
                     }
-                    let verts: Vec<[f32; 3]> = b.verts_m.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+                    let verts: Vec<[f32; 3]> =
+                        b.verts_m.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
                     let surf = Arc::new(TriSurf { verts, tris: b.tris });
                     let body_id = snap.bodies.len() as i32;
                     snap.bodies.push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
@@ -259,7 +270,8 @@ impl StillSource {
                 if solid.verts.is_empty() || solid.tris.is_empty() {
                     continue;
                 }
-                let verts: Vec<[f32; 3]> = solid.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+                let verts: Vec<[f32; 3]> =
+                    solid.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
                 let surf = Arc::new(TriSurf { verts, tris: solid.tris.clone() });
                 let body_id = snap.bodies.len() as i32;
                 snap.bodies.push([
@@ -271,15 +283,9 @@ impl StillSource {
                     inst.transform.quat[2],
                     inst.transform.quat[3],
                 ]);
-                let mat_id = inst
-                    .material_override
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        asm.part(&inst.part_id)
-                            .and_then(|pt| pt.material_id.as_deref())
-                            .filter(|s| !s.trim().is_empty())
-                    });
+                let mat_id = inst.material_override.as_deref().filter(|s| !s.trim().is_empty()).or_else(|| {
+                    asm.part(&inst.part_id).and_then(|pt| pt.material_id.as_deref()).filter(|s| !s.trim().is_empty())
+                });
                 next_comp = next_comp.saturating_add(1);
                 let color = if let Some(id) = mat_id {
                     let app = resolve_cad_app(id);
@@ -305,11 +311,8 @@ impl StillSource {
         }
 
         // Unbound project.geometries (those already bound to a component are drawn by `from_preview`).
-        let bound_assets: std::collections::HashSet<u32> = p
-            .components
-            .iter()
-            .filter_map(|c| c.geom.as_ref().map(|g| g.asset_id))
-            .collect();
+        let bound_assets: std::collections::HashSet<u32> =
+            p.components.iter().filter_map(|c| c.geom.as_ref().map(|g| g.asset_id)).collect();
         let env = omp_core::geom::eval::case_env(&p.cases, 0);
         for asset in &p.geometries {
             if bound_assets.contains(&asset.id) {
@@ -331,12 +334,12 @@ impl StillSource {
                 if rname.is_empty() {
                     return None;
                 }
-                if omp_core::materials::find_material(&p.materials, rname).is_some()
-                    || kit_palette.contains_key(rname)
+                if omp_core::materials::find_material(&p.materials, rname).is_some() || kit_palette.contains_key(rname)
                 {
                     return Some(resolve_cad_app(rname));
                 }
-                let def = omp_core::materials::default_appearance_for(rname, omp_core::materials::MaterialCategory::Custom);
+                let def =
+                    omp_core::materials::default_appearance_for(rname, omp_core::materials::MaterialCategory::Custom);
                 (def != omp_core::materials::MaterialAppearance::default()).then_some(def)
             });
             let color = if let Some(app) = region_app {
@@ -344,15 +347,11 @@ impl StillSource {
                 src.appearances.insert(next_comp, app);
                 rgb
             } else {
-                asset
-                    .regions
-                    .first()
-                    .and_then(|r| r.color)
-                    .unwrap_or_else(|| {
-                        let c = CAD_PALETTE[color_idx % CAD_PALETTE.len()];
-                        color_idx += 1;
-                        c
-                    })
+                asset.regions.first().and_then(|r| r.color).unwrap_or_else(|| {
+                    let c = CAD_PALETTE[color_idx % CAD_PALETTE.len()];
+                    color_idx += 1;
+                    c
+                })
             };
             src.visuals.push(Visual::Body {
                 id: body_id,
@@ -420,7 +419,11 @@ impl StillSource {
     /// are padded (with the last snapshot, or an empty one) to one per magnetics frame; a flow-only CFD case gets one empty
     /// snapshot per CFD frame. Err when the case has none of these.
     pub fn from_result(name: &str, r: &CaseResult) -> Result<StillSource, String> {
-        let mut frames = r.frames.clone();
+        let mut frames = if !r.frames.is_empty() {
+            r.frames.clone()
+        } else {
+            (0..r.frame_count()).filter_map(|i| r.frame_at(i).map(|f| f.into_owned())).collect()
+        };
         if has_mag3d_frames(&r.mag_3d) {
             let n = r.mag_3d.as_ref().map_or(0, |m| m.domains.iter().map(|d| d.frames.len()).max().unwrap_or(0));
             let fill = frames.last().cloned().unwrap_or_default();
@@ -431,7 +434,8 @@ impl StillSource {
         // a flow-only result (no bodies or parts) stores no snapshots: one empty snapshot per frame of its longest CFD domain, at
         // that frame's time, so the frames, --frame and --all-frames follow the flow
         if frames.is_empty()
-            && let Some(d) = r.cfd.as_ref().and_then(|c| c.domains.iter().filter(|d| d.size[0] > 0.0).max_by_key(|d| d.frames.len()))
+            && let Some(d) =
+                r.cfd.as_ref().and_then(|c| c.domains.iter().filter(|d| d.size[0] > 0.0).max_by_key(|d| d.frames.len()))
         {
             frames = d.frames.iter().map(|f| Snapshot { t: f.t, ..Default::default() }).collect();
         }
@@ -494,7 +498,19 @@ impl StillSource {
                 }
             }
         }
-        Ok(StillSource { name: name.to_string(), visuals, frames, field_name: r.field_name.clone(), has_results: true, mag_3d: r.mag_3d.clone(), cfd: r.cfd.clone().filter(|c| !c.domains.is_empty()).map(Arc::new), warnings: vec![], appearances: Default::default(), base_dir: None, extra_surfaces: None })
+        Ok(StillSource {
+            name: name.to_string(),
+            visuals,
+            frames,
+            field_name: r.field_name.clone(),
+            has_results: true,
+            mag_3d: r.mag_3d.clone(),
+            cfd: r.cfd.clone().filter(|c| !c.domains.is_empty()).map(Arc::new),
+            warnings: vec![],
+            appearances: Default::default(),
+            base_dir: None,
+            extra_surfaces: None,
+        })
     }
 
     /// Whether the source has CFD domains with a 3D box and frames (drawn even without other visuals).
@@ -537,7 +553,11 @@ pub struct CameraParams {
 impl CameraParams {
     /// Parses inline JSON (text starting with `{`) or the JSON file at that path.
     pub fn parse(arg: &str) -> Result<CameraParams, String> {
-        let text = if arg.trim_start().starts_with('{') { arg.to_string() } else { std::fs::read_to_string(arg).map_err(|e| format!("cannot read camera file '{arg}': {e}"))? };
+        let text = if arg.trim_start().starts_with('{') {
+            arg.to_string()
+        } else {
+            std::fs::read_to_string(arg).map_err(|e| format!("cannot read camera file '{arg}': {e}"))?
+        };
         serde_json::from_str(&text).map_err(|e| format!("bad camera JSON: {e}"))
     }
 }
@@ -592,7 +612,10 @@ impl MagParams {
     pub fn display(&self) -> Result<MagDisplay, String> {
         let mut o = Mag3dOpts::default();
         if let Some(f) = &self.field {
-            o.field = Mag3dField::ALL.into_iter().find(|m| baseline::field_tag(*m) == f.to_ascii_lowercase()).ok_or_else(|| format!("unknown mag3d field '{f}' (one of bmag bx by bz hmag hx hy hz jmag loss energy phi)"))?;
+            o.field =
+                Mag3dField::ALL.into_iter().find(|m| baseline::field_tag(*m) == f.to_ascii_lowercase()).ok_or_else(
+                    || format!("unknown mag3d field '{f}' (one of bmag bx by bz hmag hx hy hz jmag loss energy phi)"),
+                )?;
         }
         if let Some(v) = self.active_domain {
             o.active_domain = Some(v);
@@ -600,7 +623,24 @@ impl MagParams {
         macro_rules! set {
             ($($k:ident),*) => { $(if let Some(v) = self.$k { o.$k = v; })* };
         }
-        set!(global_range, show_surface, skip_air_surface, show_slice, slice_axis, slice_pos, slice_alpha, show_vectors, vector_h, max_vectors, show_streamlines, n_streamlines, show_isosurface, iso_frac, iso_alpha, animate_harmonic);
+        set!(
+            global_range,
+            show_surface,
+            skip_air_surface,
+            show_slice,
+            slice_axis,
+            slice_pos,
+            slice_alpha,
+            show_vectors,
+            vector_h,
+            max_vectors,
+            show_streamlines,
+            n_streamlines,
+            show_isosurface,
+            iso_frac,
+            iso_alpha,
+            animate_harmonic
+        );
         let phase = self.phase.or(o.animate_harmonic.then_some(0.0));
         Ok(MagDisplay { opts: o, phase })
     }
@@ -618,11 +658,22 @@ impl MagSetting {
             return Ok(MagSetting::Default);
         }
         if a.starts_with('{') || Path::new(a).is_file() {
-            let text = if a.starts_with('{') { a.to_string() } else { std::fs::read_to_string(a).map_err(|e| format!("cannot read mag3d file '{a}': {e}"))? };
+            let text = if a.starts_with('{') {
+                a.to_string()
+            } else {
+                std::fs::read_to_string(a).map_err(|e| format!("cannot read mag3d file '{a}': {e}"))?
+            };
             let p: MagParams = serde_json::from_str(&text).map_err(|e| format!("bad mag3d JSON: {e}"))?;
             return p.display().map(MagSetting::Custom);
         }
-        let mut o = Mag3dOpts { show_surface: false, show_slice: false, show_vectors: false, show_streamlines: false, show_isosurface: false, ..Default::default() };
+        let mut o = Mag3dOpts {
+            show_surface: false,
+            show_slice: false,
+            show_vectors: false,
+            show_streamlines: false,
+            show_isosurface: false,
+            ..Default::default()
+        };
         for layer in a.split(',').map(str::trim).filter(|l| !l.is_empty()) {
             match layer {
                 "surface" => o.show_surface = true,
@@ -630,7 +681,11 @@ impl MagSetting {
                 "vectors" => o.show_vectors = true,
                 "streamlines" => o.show_streamlines = true,
                 "isosurface" => o.show_isosurface = true,
-                _ => return Err(format!("unknown mag3d layer '{layer}' (none, JSON, or a list of surface slice vectors streamlines isosurface)")),
+                _ => {
+                    return Err(format!(
+                        "unknown mag3d layer '{layer}' (none, JSON, or a list of surface slice vectors streamlines isosurface)"
+                    ));
+                }
             }
         }
         Ok(MagSetting::Custom(MagDisplay { opts: o, phase: None }))
@@ -667,7 +722,14 @@ pub struct VolumeSetting {
 
 impl Default for VolumeSetting {
     fn default() -> Self {
-        VolumeSetting { choice: VolumeChoice::Auto, opacity: 1.0, tf: None, liquid: None, liquid_absorption: 1.0, shadows: false }
+        VolumeSetting {
+            choice: VolumeChoice::Auto,
+            opacity: 1.0,
+            tf: None,
+            liquid: None,
+            liquid_absorption: 1.0,
+            shadows: false,
+        }
     }
 }
 
@@ -736,7 +798,11 @@ impl VolumeSetting {
         if !(a.starts_with('{') || (a.ends_with(".json") && Path::new(a).is_file())) {
             return Ok(VolumeSetting { choice: VolumeChoice::parse(a), ..Default::default() });
         }
-        let text = if a.starts_with('{') { a.to_string() } else { std::fs::read_to_string(a).map_err(|e| format!("cannot read volume file '{a}': {e}"))? };
+        let text = if a.starts_with('{') {
+            a.to_string()
+        } else {
+            std::fs::read_to_string(a).map_err(|e| format!("cannot read volume file '{a}': {e}"))?
+        };
         let p: VolumeParams = serde_json::from_str(&text).map_err(|e| format!("bad volume JSON: {e}"))?;
         if let Some(tf) = &p.tf {
             tf.colormap(false)?;
@@ -808,7 +874,23 @@ impl StillRequest {
 
 impl Default for StillRequest {
     fn default() -> Self {
-        StillRequest { frame: None, preset: Preset::Raster, width: 1280, height: 720, spp: 1, camera: CameraSpec::Fit, mag3d: MagSetting::Default, color_mode: None, max_depth: None, seed: 1, time_budget_ms: None, exposure_ev: 0.0, volume: VolumeSetting::default(), env: EnvSettings::default(), show_cfd_box: true }
+        StillRequest {
+            frame: None,
+            preset: Preset::Raster,
+            width: 1280,
+            height: 720,
+            spp: 1,
+            camera: CameraSpec::Fit,
+            mag3d: MagSetting::Default,
+            color_mode: None,
+            max_depth: None,
+            seed: 1,
+            time_budget_ms: None,
+            exposure_ev: 0.0,
+            volume: VolumeSetting::default(),
+            env: EnvSettings::default(),
+            show_cfd_box: true,
+        }
     }
 }
 
@@ -875,7 +957,14 @@ pub trait StillBackend {
         self.render_with(scene, cam, bg, req, &StillOutputs::default())
     }
     /// The image and the float outputs of `want`.
-    fn render_with(&self, scene: &RenderScene, cam: &Cam, bg: Color32, req: &StillRequest, want: &StillOutputs) -> Result<BackendImage, String>;
+    fn render_with(
+        &self,
+        scene: &RenderScene,
+        cam: &Cam,
+        bg: Color32,
+        req: &StillRequest,
+        want: &StillOutputs,
+    ) -> Result<BackendImage, String>;
 }
 
 /// sRGB 8-bit RGBA to premultiplied linear RGBA (alpha 1).
@@ -894,14 +983,25 @@ impl StillBackend for CpuRaster {
     fn name(&self) -> &'static str {
         "cpu_raster"
     }
-    fn render_with(&self, scene: &RenderScene, cam: &Cam, bg: Color32, req: &StillRequest, want: &StillOutputs) -> Result<BackendImage, String> {
+    fn render_with(
+        &self,
+        scene: &RenderScene,
+        cam: &Cam,
+        bg: Color32,
+        req: &StillRequest,
+        want: &StillOutputs,
+    ) -> Result<BackendImage, String> {
         let t0 = Instant::now();
         let sc = project(scene, cam);
         let project_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let r = cpu_raster::rasterize(&sc, emath::Pos2::ZERO, req.width, req.height, 1.0, bg, false);
         let rgba = r.rgba_bytes();
-        let extra = StillExtra { linear: want.linear.then(|| decode_rgba8(&rgba)), scene_referred: false, ..Default::default() };
+        let extra = StillExtra {
+            linear: want.linear.then(|| decode_rgba8(&rgba)),
+            scene_referred: false,
+            ..Default::default()
+        };
         Ok(BackendImage { rgba, project_ms, raster_ms: t1.elapsed().as_secs_f64() * 1e3, spp: 1, info: None, extra })
     }
 }
@@ -934,7 +1034,14 @@ impl StillBackend for PtBackend {
     fn adapter(&self) -> Option<String> {
         Some(self.tracer.adapter())
     }
-    fn render_with(&self, scene: &RenderScene, cam: &Cam, bg: Color32, req: &StillRequest, want: &StillOutputs) -> Result<BackendImage, String> {
+    fn render_with(
+        &self,
+        scene: &RenderScene,
+        cam: &Cam,
+        bg: Color32,
+        req: &StillRequest,
+        want: &StillOutputs,
+    ) -> Result<BackendImage, String> {
         let t0 = Instant::now();
         let geom = PtGeometry::from_render_scene(scene, cam);
         if geom.tris.is_empty() && geom.spheres.is_empty() && geom.capsules.is_empty() {
@@ -943,8 +1050,21 @@ impl StillBackend for PtBackend {
         let lighting = env::lighting(&req.env, scene.light, scene.base_dir.as_deref())?;
         let sc = self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?;
         let camera = PtCamera::from_cam(cam, &sc.space(), req.width as u32, req.height as u32);
-        let mode = req.color_mode.unwrap_or(if geom.has_colormapped() { ColorMode::DataFaithful } else { ColorMode::Cinematic });
-        let opts = PtOptions { spp: req.spp.max(1), max_depth: self.depth(req), seed: req.seed, mode, exposure_ev: req.exposure_ev, time_budget_ms: req.time_budget_ms, cancel: want.cancel.clone(), ..Default::default() };
+        let mode = req.color_mode.unwrap_or(if geom.has_colormapped() {
+            ColorMode::DataFaithful
+        } else {
+            ColorMode::Cinematic
+        });
+        let opts = PtOptions {
+            spp: req.spp.max(1),
+            max_depth: self.depth(req),
+            seed: req.seed,
+            mode,
+            exposure_ev: req.exposure_ev,
+            time_budget_ms: req.time_budget_ms,
+            cancel: want.cancel.clone(),
+            ..Default::default()
+        };
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let r = self.tracer.render(&sc, &camera, &opts)?;
@@ -961,12 +1081,20 @@ impl StillBackend for PtBackend {
         let mut lin = (want.linear || want.display || want.oidn).then(|| r.to_linear_rgba());
         let mut rgba = None;
         let mut oidn_note = serde_json::Value::Null;
-        if want.oidn && let Some(l) = lin.as_mut() {
+        if want.oidn
+            && let Some(l) = lin.as_mut()
+        {
             let n = l.len() / 4;
             let mut color: Vec<f32> = (0..n).flat_map(|i| [l[4 * i], l[4 * i + 1], l[4 * i + 2]]).collect();
             let aux = extra.aux.as_ref();
             let t_oidn = Instant::now();
-            match super::oidn::denoise(&mut color, aux.map(|a| a.albedo.as_slice()), aux.map(|a| a.normal.as_slice()), r.width, r.height) {
+            match super::oidn::denoise(
+                &mut color,
+                aux.map(|a| a.albedo.as_slice()),
+                aux.map(|a| a.normal.as_slice()),
+                r.width,
+                r.height,
+            ) {
                 Ok(()) => {
                     for i in 0..n {
                         l[4 * i..4 * i + 3].copy_from_slice(&color[3 * i..3 * i + 3]);
@@ -981,7 +1109,11 @@ impl StillBackend for PtBackend {
             let l = lin.as_ref().ok_or("internal: no linear image")?;
             let disp = pt::display_from_linear(l, bgc, mode, req.exposure_ev);
             if extra.oidn {
-                rgba = Some(disp.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 1.0].map(|c| (c * 255.0 + 0.5) as u8)).collect::<Vec<u8>>());
+                rgba = Some(
+                    disp.chunks_exact(4)
+                        .flat_map(|p| [p[0], p[1], p[2], 1.0].map(|c| (c * 255.0 + 0.5) as u8))
+                        .collect::<Vec<u8>>(),
+                );
             }
             if want.display {
                 extra.display = Some(disp.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect());
@@ -1048,7 +1180,14 @@ impl StillBackend for EnhancedBackend {
     fn adapter(&self) -> Option<String> {
         Some(self.tracer.adapter())
     }
-    fn render_with(&self, scene: &RenderScene, cam: &Cam, bg: Color32, req: &StillRequest, want: &StillOutputs) -> Result<BackendImage, String> {
+    fn render_with(
+        &self,
+        scene: &RenderScene,
+        cam: &Cam,
+        bg: Color32,
+        req: &StillRequest,
+        want: &StillOutputs,
+    ) -> Result<BackendImage, String> {
         let t0 = Instant::now();
         let geom = PtGeometry::from_render_scene(scene, cam);
         if geom.tris.is_empty() && geom.spheres.is_empty() && geom.capsules.is_empty() {
@@ -1057,9 +1196,21 @@ impl StillBackend for EnhancedBackend {
         let lighting = env::lighting(&req.env, scene.light, scene.base_dir.as_deref())?;
         let sc = self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?;
         let camera = PtCamera::from_cam(cam, &sc.space(), req.width as u32, req.height as u32);
-        let mode = req.color_mode.unwrap_or(if geom.has_colormapped() { ColorMode::DataFaithful } else { ColorMode::Cinematic });
+        let mode = req.color_mode.unwrap_or(if geom.has_colormapped() {
+            ColorMode::DataFaithful
+        } else {
+            ColorMode::Cinematic
+        });
         let max_depth = req.max_depth.unwrap_or(2);
-        let opts = PtOptions { spp: req.spp.max(1), max_depth, seed: req.seed, mode, exposure_ev: req.exposure_ev, cancel: want.cancel.clone(), ..Default::default() };
+        let opts = PtOptions {
+            spp: req.spp.max(1),
+            max_depth,
+            seed: req.seed,
+            mode,
+            exposure_ev: req.exposure_ev,
+            cancel: want.cancel.clone(),
+            ..Default::default()
+        };
         if want.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(pt::CANCELLED.to_string());
         }
@@ -1070,15 +1221,31 @@ impl StillBackend for EnhancedBackend {
         let mut extra = StillExtra::default();
         if want.display {
             let bgf = [bg.r(), bg.g(), bg.b()].map(|c| c as f32 / 255.0);
-            extra.display = Some(frame.rgba.chunks_exact(4).flat_map(|p| { let a = p[3].clamp(0.0, 1.0); [0, 1, 2].map(|k| (p[k].clamp(0.0, 1.0) + (1.0 - a) * bgf[k]).clamp(0.0, 1.0)) }).collect());
+            extra.display = Some(
+                frame
+                    .rgba
+                    .chunks_exact(4)
+                    .flat_map(|p| {
+                        let a = p[3].clamp(0.0, 1.0);
+                        [0, 1, 2].map(|k| (p[k].clamp(0.0, 1.0) + (1.0 - a) * bgf[k]).clamp(0.0, 1.0))
+                    })
+                    .collect(),
+            );
         }
         if want.linear {
             // the denoiser delivers display-encoded premultiplied colors: decode them (display-referred, not scene radiance)
-            extra.linear = Some(frame.rgba.chunks_exact(4).flat_map(|p| {
-                let a = p[3].clamp(0.0, 1.0);
-                let l = |c: f32| if a > 0.0 { pt_scene::srgb_to_linear((c / a).clamp(0.0, 1.0)) * a } else { 0.0 };
-                [l(p[0]), l(p[1]), l(p[2]), a]
-            }).collect());
+            extra.linear = Some(
+                frame
+                    .rgba
+                    .chunks_exact(4)
+                    .flat_map(|p| {
+                        let a = p[3].clamp(0.0, 1.0);
+                        let l =
+                            |c: f32| if a > 0.0 { pt_scene::srgb_to_linear((c / a).clamp(0.0, 1.0)) * a } else { 0.0 };
+                        [l(p[0]), l(p[1]), l(p[2]), a]
+                    })
+                    .collect(),
+            );
         }
         if want.aux {
             let tier = frame.tier;
@@ -1112,12 +1279,17 @@ pub fn select_backend(preset: Preset) -> Result<Box<dyn StillBackend>, String> {
     match preset {
         Preset::Raster => Ok(Box::new(CpuRaster)),
         Preset::Enhanced => {
-            let tracer = pt::shared().map_err(|e| format!("preset 'enhanced' needs a graphics adapter with compute shaders: {e}; use --preset raster"))?;
-            let denoiser = Denoiser::new(&tracer.rd).map_err(|e| format!("preset 'enhanced': the denoiser failed to compile: {e}; use --preset pt"))?;
+            let tracer = pt::shared().map_err(|e| {
+                format!("preset 'enhanced' needs a graphics adapter with compute shaders: {e}; use --preset raster")
+            })?;
+            let denoiser = Denoiser::new(&tracer.rd)
+                .map_err(|e| format!("preset 'enhanced': the denoiser failed to compile: {e}; use --preset pt"))?;
             Ok(Box::new(EnhancedBackend { tracer, denoiser }))
         }
         p => {
-            let tracer = pt::shared().map_err(|e| format!("preset '{}' needs a graphics adapter with compute shaders: {e}; use --preset raster", p.name()))?;
+            let tracer = pt::shared().map_err(|e| {
+                format!("preset '{}' needs a graphics adapter with compute shaders: {e}; use --preset raster", p.name())
+            })?;
             Ok(Box::new(PtBackend { preset: p, tracer }))
         }
     }
@@ -1254,18 +1426,41 @@ fn custom_cam(p: &CameraParams, lo: [f64; 3], hi: [f64; 3], w: usize, h: usize) 
         }
     };
     let Some(height) = ortho else {
-        return Ok(Cam { eye, r, u, f, focal, ortho: false, ortho_scale: 0.0, ortho_inv_far: 0.0, c: rect.center(), view: rect });
+        return Ok(Cam {
+            eye,
+            r,
+            u,
+            f,
+            focal,
+            ortho: false,
+            ortho_scale: 0.0,
+            ortho_inv_far: 0.0,
+            c: rect.center(),
+            view: rect,
+        });
     };
     // an orthographic eye sits far enough back that the whole model is in front of it
     let rad = 0.5 * dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-4);
     let eye_dist = dot(sub(target, eye), f).max(rad * 4.0 + rad.max(1e-3));
     eye = sub(target, scale(f, eye_dist));
-    Ok(Cam { eye, r, u, f, focal, ortho: true, ortho_scale: rect.width().min(rect.height()) as f64 / height, ortho_inv_far: 0.5 / eye_dist, c: rect.center(), view: rect })
+    Ok(Cam {
+        eye,
+        r,
+        u,
+        f,
+        focal,
+        ortho: true,
+        ortho_scale: rect.width().min(rect.height()) as f64 / height,
+        ortho_inv_far: 0.5 / eye_dist,
+        c: rect.center(),
+        view: rect,
+    })
 }
 
 fn camera_json(cam: &Cam) -> serde_json::Value {
     let size = cam.view.width().min(cam.view.height()) as f64;
-    let mut v = serde_json::json!({ "eye": cam.eye, "right": cam.r, "up": cam.u, "forward": cam.f, "ortho": cam.ortho });
+    let mut v =
+        serde_json::json!({ "eye": cam.eye, "right": cam.r, "up": cam.u, "forward": cam.f, "ortho": cam.ortho });
     if cam.ortho {
         v["ortho_height"] = serde_json::json!(size / cam.ortho_scale);
     } else {
@@ -1288,7 +1483,14 @@ struct Extracted {
 }
 
 /// Runs the backend on an extracted scene and fills the sidecar.
-fn finish(name: &str, warnings: &[String], backend: &dyn StillBackend, req: &StillRequest, want: &StillOutputs, x: Extracted) -> Result<Still, String> {
+fn finish(
+    name: &str,
+    warnings: &[String],
+    backend: &dyn StillBackend,
+    req: &StillRequest,
+    want: &StillOutputs,
+    x: Extracted,
+) -> Result<Still, String> {
     let extract_ms = x.t0.elapsed().as_secs_f64() * 1e3;
     // the path tracer presets run on the shared device: one headless job at a time (its error list is device-wide)
     let job = (req.preset != Preset::Raster).then(pt::job_lock);
@@ -1297,7 +1499,13 @@ fn finish(name: &str, warnings: &[String], backend: &dyn StillBackend, req: &Sti
     // problems of the path tracer's scene conversion (textures that could not be read, too many texture layers)
     let mut warnings = warnings.to_vec();
     if let Some(w) = img.info.as_ref().and_then(|i| i["features"]["warnings"].as_array()) {
-        warnings.extend(w.iter().filter_map(|v| v.as_str()).map(str::to_string).filter(|w| !warnings.contains(w)).collect::<Vec<_>>());
+        warnings.extend(
+            w.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|w| !warnings.contains(w))
+                .collect::<Vec<_>>(),
+        );
     }
     // the field value of the first hit: the colormap parameter (0..1) in the units of the legend
     if let (Some(aux), Some((_, lo, hi))) = (img.extra.aux.as_mut(), x.scene.legend) {
@@ -1404,7 +1612,12 @@ pub fn resolve_still_camera(src: &StillSource, req: &StillRequest) -> Result<Cam
 }
 
 /// As [`render_still`] with a backend the caller keeps (a sequence makes it once) and the outputs of `want`.
-pub fn render_still_with(backend: &dyn StillBackend, src: &StillSource, req: &StillRequest, want: &StillOutputs) -> Result<Still, String> {
+pub fn render_still_with(
+    backend: &dyn StillBackend,
+    src: &StillSource,
+    req: &StillRequest,
+    want: &StillOutputs,
+) -> Result<Still, String> {
     if req.width == 0 || req.height == 0 {
         return Err("image size must be positive".to_string());
     }
@@ -1427,7 +1640,10 @@ pub fn render_still_with(backend: &dyn StillBackend, src: &StillSource, req: &St
     let t0 = Instant::now();
     let mut warnings = src.warnings.clone();
     if req.preset == Preset::Raster && !req.env.is_default() {
-        warnings.push(format!("the raster preset ignores the environment '{}' (path tracer presets only)", req.env.label()));
+        warnings.push(format!(
+            "the raster preset ignores the environment '{}' (path tracer presets only)",
+            req.env.label()
+        ));
     }
     let field = result_field(src);
     let mag = mag_view(src, req, frame, field);
@@ -1479,8 +1695,19 @@ pub fn render_still_with(backend: &dyn StillBackend, src: &StillSource, req: &St
             (cam, scene, BG_LIGHT, lod)
         }
     };
-    let mag_info = if matches!(req.camera, CameraSpec::Baseline(_)) && !matches!(req.mag3d, MagSetting::Custom(_)) { None } else { mag_info };
-    finish(&src.name, &warnings, backend, req, want, Extracted { cam, scene, bg, lod, frame, frames: n, t: snap.t, mag: mag_info, t0 })
+    let mag_info = if matches!(req.camera, CameraSpec::Baseline(_)) && !matches!(req.mag3d, MagSetting::Custom(_)) {
+        None
+    } else {
+        mag_info
+    };
+    finish(
+        &src.name,
+        &warnings,
+        backend,
+        req,
+        want,
+        Extracted { cam, scene, bg, lod, frame, frames: n, t: snap.t, mag: mag_info, t0 },
+    )
 }
 
 /// The CFD domains of `src` with a 3D box at time `t`: (domain, frame, lower corner, upper corner).
@@ -1512,7 +1739,13 @@ fn cfd_boxes(src: &StillSource, t: f64, expand_2d_liquid: bool) -> Vec<(usize, u
 /// The twelve edges of every CFD box as dark lines (both the raster and the path tracer draw them).
 fn add_box_outlines(scene: &mut RenderScene, boxes: &[(usize, usize, [f64; 3], [f64; 3])]) {
     for (_, _, lo, hi) in boxes {
-        let c = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+        let c = |i: usize| {
+            [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ]
+        };
         for (a, b) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] {
             scene.segs.push(WorldSeg { a: c(a), b: c(b), half: 0.75, rgba: [70, 70, 70, 255], id: u32::MAX });
         }
@@ -1522,14 +1755,25 @@ fn add_box_outlines(scene: &mut RenderScene, boxes: &[(usize, usize, [f64; 3], [
 /// The volume and the liquid surfaces of a still (path tracer presets): the quantity of `req.volume` from the first CFD domain
 /// that has it (or from the 3D magnetics), its transfer function and range, and the fill-fraction isosurface of every VOF
 /// domain. Problems become warnings; None when there is nothing to draw.
-fn build_media(src: &StillSource, req: &StillRequest, frame: usize, boxes: &[(usize, usize, [f64; 3], [f64; 3])], warnings: &mut Vec<String>) -> Option<SceneMedia> {
+fn build_media(
+    src: &StillSource,
+    req: &StillRequest,
+    frame: usize,
+    boxes: &[(usize, usize, [f64; 3], [f64; 3])],
+    warnings: &mut Vec<String>,
+) -> Option<SceneMedia> {
     let set = &req.volume;
     let domains = src.cfd.as_ref().map(|c| c.domains.as_slice()).unwrap_or(&[]);
-    let with_volume = |di: usize, fi: usize| domains[di].dim3 && domains[di].frames.get(fi).is_some_and(|f| f.vol.is_some());
+    let with_volume =
+        |di: usize, fi: usize| domains[di].dim3 && domains[di].frames.get(fi).is_some_and(|f| f.vol.is_some());
     // the grid and the shape of its transfer function
     let picked: Option<(volume::VolumeGrid, TfShape)> = match &set.choice {
         VolumeChoice::None => None,
-        VolumeChoice::Auto => boxes.iter().filter(|b| with_volume(b.0, b.1) && !domains[b.0].free_surface).find_map(|b| volume::cfd_volume(&domains[b.0], b.1, &CfdQuantity::Vorticity).ok().map(|g| (g, TfShape::Magnitude))),
+        VolumeChoice::Auto => {
+            boxes.iter().filter(|b| with_volume(b.0, b.1) && !domains[b.0].free_surface).find_map(|b| {
+                volume::cfd_volume(&domains[b.0], b.1, &CfdQuantity::Vorticity).ok().map(|g| (g, TfShape::Magnitude))
+            })
+        }
         VolumeChoice::Cfd(q) => {
             let mut errors = vec![];
             let mut found = None;
@@ -1540,16 +1784,25 @@ fn build_media(src: &StillSource, req: &StillRequest, frame: usize, boxes: &[(us
                         found = Some(g);
                         found_di = b.0;
                     }
-                    Ok(_) => warnings.push(format!("volume: only the first CFD domain with '{q:?}' is drawn (also in '{}')", domains[b.0].comp)),
+                    Ok(_) => warnings.push(format!(
+                        "volume: only the first CFD domain with '{q:?}' is drawn (also in '{}')",
+                        domains[b.0].comp
+                    )),
                     Err(e) => errors.push(e),
                 }
             }
             if found.is_none() {
-                warnings.push(if errors.is_empty() { "volume: no 3D CFD domain with a volume output in this result".to_string() } else { format!("volume: {}", errors.join("; ")) });
+                warnings.push(if errors.is_empty() {
+                    "volume: no 3D CFD domain with a volume output in this result".to_string()
+                } else {
+                    format!("volume: {}", errors.join("; "))
+                });
             }
             let shape = match q {
                 // an extra field: a fill fraction, a signed field or a magnitude, from its description in the domain
-                CfdQuantity::Extra(name) if found.is_some() => match volume::cfd_extra_index(&domains[found_di], name).and_then(|k| domains[found_di].extras.get(k)) {
+                CfdQuantity::Extra(name) if found.is_some() => match volume::cfd_extra_index(&domains[found_di], name)
+                    .and_then(|k| domains[found_di].extras.get(k))
+                {
                     Some(m) if m.group == "Free surface" => TfShape::Fraction,
                     Some(m) if m.signed => TfShape::Signed,
                     _ => TfShape::Magnitude,
@@ -1597,9 +1850,7 @@ fn build_media(src: &StillSource, req: &StillRequest, frame: usize, boxes: &[(us
                     continue;
                 };
                 volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, Some(&speed), d.liquid_style)
-            } else if has_sph_parts
-                && let Some((phi, speed)) = volume::sph_color_field(d, b.1, 96)
-            {
+            } else if has_sph_parts && let Some((phi, speed)) = volume::sph_color_field(d, b.1, 96) {
                 volume::liquid_surface_with(&phi, 0.5, 2_000_000, 5, Some(&speed), d.liquid_style)
             } else if with_volume(b.0, b.1)
                 && let Some(phi) = volume::cfd_fill_fraction(d, b.1)
@@ -1641,13 +1892,36 @@ fn media_json(m: &SceneMedia) -> serde_json::Value {
 }
 
 /// Renders magnetics baseline case `case` (see [`baseline::mag_cases`]) of the scenario `sc` with baseline camera `variant`.
-pub fn render_mag_case(sc: &baseline::MagScenario, case: &MagCase, variant: u8, req: &StillRequest) -> Result<Still, String> {
+pub fn render_mag_case(
+    sc: &baseline::MagScenario,
+    case: &MagCase,
+    variant: u8,
+    req: &StillRequest,
+) -> Result<Still, String> {
     let backend = select_backend(req.preset)?;
     let t0 = Instant::now();
-    let b = baseline::mag_case_scene(sc, case, variant, req.width, req.height, true).ok_or("the result has no 3D magnetics frames")?;
+    let b = baseline::mag_case_scene(sc, case, variant, req.width, req.height, true)
+        .ok_or("the result has no 3D magnetics frames")?;
     let info = serde_json::json!({ "case": case.name, "field": format!("{:?}", case.field), "with_visuals": case.with_visuals, "phase": case.phase, "frame": case.frame, "opts": format!("{:?}", case.opts) });
     let r = &sc.result;
-    finish(sc.kind.id(), &[], backend.as_ref(), req, &StillOutputs::default(), Extracted { cam: b.cam, scene: b.scene, bg: b.bg, lod: true, frame: case.frame, frames: r.frames.len(), t: r.frames.first().map_or(0.0, |f| f.t), mag: Some(info), t0 })
+    finish(
+        sc.kind.id(),
+        &[],
+        backend.as_ref(),
+        req,
+        &StillOutputs::default(),
+        Extracted {
+            cam: b.cam,
+            scene: b.scene,
+            bg: b.bg,
+            lod: true,
+            frame: case.frame,
+            frames: r.frames.len(),
+            t: r.frames.first().map_or(0.0, |f| f.t),
+            mag: Some(info),
+            t0,
+        },
+    )
 }
 
 /// Output path of frame `i` of a sequence written with `--all-frames`: `<stem>_0000.png`.
@@ -1682,7 +1956,8 @@ pub fn partial_path(path: &Path) -> PathBuf {
 /// `path` when it succeeds and removed when it fails, so that no reader ever sees a half-written file.
 pub fn write_atomic(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let tmp = partial_path(path);
-    let res = write(&tmp).and_then(|()| std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display())));
+    let res = write(&tmp)
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display())));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1782,7 +2057,11 @@ impl Aovs {
 
     /// The names of the layers that are on.
     pub fn names(&self) -> Vec<&'static str> {
-        [("albedo", self.albedo), ("normal", self.normal), ("depth", self.depth), ("value", self.value)].into_iter().filter(|(_, on)| *on).map(|(n, _)| n).collect()
+        [("albedo", self.albedo), ("normal", self.normal), ("depth", self.depth), ("value", self.value)]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(n, _)| n)
+            .collect()
     }
 
     /// Parses a comma list of `albedo normal depth value` (or `all`, `none`).
@@ -1813,7 +2092,11 @@ pub enum FrameSel {
     Last,
     All,
     /// frames `first`, `first + step`, ... up to `last` (clamped to the last frame of the source)
-    Range { first: usize, last: usize, step: usize },
+    Range {
+        first: usize,
+        last: usize,
+        step: usize,
+    },
 }
 
 impl FrameSel {
@@ -1848,7 +2131,11 @@ impl FrameSel {
     /// Parses `--frames`: `last`, `all`, `N` or `first:last[:step]`.
     pub fn parse(s: &str) -> Result<FrameSel, String> {
         let a = s.trim();
-        let num = |t: &str| t.trim().parse::<usize>().map_err(|_| format!("--frames expects last, all, N or first:last[:step] (got '{s}')"));
+        let num = |t: &str| {
+            t.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("--frames expects last, all, N or first:last[:step] (got '{s}')"))
+        };
         match a {
             "last" => Ok(FrameSel::Last),
             "all" => Ok(FrameSel::All),
@@ -1959,14 +2246,17 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
 pub fn write_png16(path: &Path, w: u32, h: u32, rgb: &[f32]) -> Result<(), String> {
     ensure_parent(path)?;
     let data: Vec<u16> = rgb.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
-    let img = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(w, h, data).ok_or("image buffer size mismatch")?;
+    let img =
+        image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(w, h, data).ok_or("image buffer size mismatch")?;
     write_atomic(path, |tmp| img.save(tmp).map_err(|e| format!("cannot write {}: {e}", path.display())))
 }
 
 /// Writes an OpenEXR file with 32-bit float channels: `R G B A` from the premultiplied linear `rgba` (four floats per pixel) and the
 /// layers of `aovs` from `aux` ([`Aovs`] names the channels). Err when a layer is on without `aux`.
 pub fn write_exr(path: &Path, w: usize, h: usize, rgba: &[f32], aux: Option<&PtAux>, aovs: Aovs) -> Result<(), String> {
-    use exr::prelude::{AnyChannel, AnyChannels, Encoding, FlatSamples, Image, Layer, LayerAttributes, SmallVec, WritableImage};
+    use exr::prelude::{
+        AnyChannel, AnyChannels, Encoding, FlatSamples, Image, Layer, LayerAttributes, SmallVec, WritableImage,
+    };
     let px = w * h;
     if rgba.len() != 4 * px {
         return Err("image buffer size mismatch".to_string());
@@ -2003,14 +2293,23 @@ pub fn write_exr(path: &Path, w: usize, h: usize, rgba: &[f32], aux: Option<&PtA
         }
     }
     let layer = Layer::new((w, h), LayerAttributes::default(), Encoding::SMALL_LOSSLESS, AnyChannels::sort(list));
-    write_atomic(path, |tmp| Image::from_layer(layer).write().to_file(tmp).map_err(|e| format!("cannot write {}: {e}", path.display())))
+    write_atomic(path, |tmp| {
+        Image::from_layer(layer).write().to_file(tmp).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    })
 }
 
 /// The channels of the first layer of an OpenEXR file as `f32` by name (what [`write_exr`] wrote), with the image size.
 pub fn read_exr(path: &Path) -> Result<((usize, usize), Vec<(String, Vec<f32>)>), String> {
-    let img = exr::prelude::read_first_flat_layer_from_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let img = exr::prelude::read_first_flat_layer_from_file(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let size = (img.layer_data.size.0, img.layer_data.size.1);
-    let chans = img.layer_data.channel_data.list.iter().map(|c| (c.name.to_string(), c.sample_data.values_as_f32().collect::<Vec<f32>>())).collect();
+    let chans = img
+        .layer_data
+        .channel_data
+        .list
+        .iter()
+        .map(|c| (c.name.to_string(), c.sample_data.values_as_f32().collect::<Vec<f32>>()))
+        .collect();
     Ok((size, chans))
 }
 
@@ -2022,7 +2321,9 @@ fn follow_names(src: &StillSource) -> Vec<String> {
         .visuals
         .iter()
         .filter_map(|v| match v {
-            Visual::Body { name, .. } | Visual::Mesh { name, .. } | Visual::Particles { name, .. } => Some(name.clone()),
+            Visual::Body { name, .. } | Visual::Mesh { name, .. } | Visual::Particles { name, .. } => {
+                Some(name.clone())
+            }
             _ => None,
         })
         .filter(|n| !n.is_empty())
@@ -2049,18 +2350,25 @@ pub fn follow_body_pos(visuals: &[Visual], snap: &Snapshot, name: &str) -> Optio
         let hit = |n: &str| if exact { n == name } else { n.eq_ignore_ascii_case(name) };
         for v in visuals {
             let p = match v {
-                Visual::Body { id, name: n, .. } if hit(n) => usize::try_from(*id).ok().and_then(|i| snap.bodies.get(i)).map(|b| [b[0], b[1], b[2]]),
+                Visual::Body { id, name: n, .. } if hit(n) => {
+                    usize::try_from(*id).ok().and_then(|i| snap.bodies.get(i)).map(|b| [b[0], b[1], b[2]])
+                }
                 Visual::Mesh { src: ns, nodes, name: n, .. } if hit(n) => {
                     let at = |id: &i32| -> Option<[f64; 3]> {
                         let i = usize::try_from(*id).ok()?;
                         match ns {
                             NodeSrc::Global => snap.nodes.get(i).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
-                            NodeSrc::Mp(m) => snap.mp.get(*m).and_then(|v| v.get(i)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+                            NodeSrc::Mp(m) => {
+                                snap.mp.get(*m).and_then(|v| v.get(i)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                            }
                         }
                     };
                     mean(&mut nodes.iter().filter_map(at))
                 }
-                Visual::Particles { cloud, name: n, .. } if hit(n) => snap.particles.get(*cloud).and_then(|c| mean(&mut c.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]))),
+                Visual::Particles { cloud, name: n, .. } if hit(n) => snap
+                    .particles
+                    .get(*cloud)
+                    .and_then(|c| mean(&mut c.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]))),
                 _ => None,
             };
             if p.is_some() {
@@ -2114,7 +2422,12 @@ fn run_ffmpeg(ffmpeg: &Path, args: &[String], dest: &Path, alive: &mut dyn FnMut
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut c = Command::new(ffmpeg);
-    c.args(["-y", "-nostdin", "-loglevel", "error", "-nostats"]).args(args).arg(dest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    c.args(["-y", "-nostdin", "-loglevel", "error", "-nostats"])
+        .args(args)
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2266,7 +2579,11 @@ fn image_file(job: &ExportJob, k: usize) -> PathBuf {
 /// The backend is made once for all frames. Without a video the images stay where they are; with a video of an OpenEXR or 16-bit
 /// sequence the 8-bit frames for ffmpeg are made in a temporary folder next to the images and removed again. A missing ffmpeg is a
 /// warning, and the images are kept.
-pub fn run_export(src: &StillSource, job: &ExportJob, progress: &mut dyn FnMut(&ExportProgress) -> bool) -> Result<ExportReport, String> {
+pub fn run_export(
+    src: &StillSource,
+    job: &ExportJob,
+    progress: &mut dyn FnMut(&ExportProgress) -> bool,
+) -> Result<ExportReport, String> {
     run_export_cancellable(src, job, None, progress)
 }
 
@@ -2315,13 +2632,23 @@ pub fn run_export_with_options(
     let preset = req.preset;
     let tracing = preset != Preset::Raster;
     // what the format and the options ask of the backend, and what the preset cannot give
-    let mut want = StillOutputs { display: job.format == ImageFormat::Png16, linear: job.format == ImageFormat::Exr, aux: false, oidn: false, cancel: cancel.clone() };
+    let mut want = StillOutputs {
+        display: job.format == ImageFormat::Png16,
+        linear: job.format == ImageFormat::Exr,
+        aux: false,
+        oidn: false,
+        cancel: cancel.clone(),
+    };
     let mut aovs = Aovs::default();
     if job.aovs.any() {
         if job.format != ImageFormat::Exr {
             warn(&mut report, "AOV layers are written to OpenEXR files only (--format exr)".to_string());
         } else if !tracing {
-            warn(&mut report, "AOV layers need a path tracer preset (enhanced, pt or offline); the EXR holds the color only".to_string());
+            warn(
+                &mut report,
+                "AOV layers need a path tracer preset (enhanced, pt or offline); the EXR holds the color only"
+                    .to_string(),
+            );
         } else {
             aovs = job.aovs;
             want.aux = true;
@@ -2335,12 +2662,18 @@ pub fn run_export_with_options(
         }
     }
     if job.format == ImageFormat::Png16 && preset == Preset::Raster {
-        warn(&mut report, "raster: the 16-bit PNG holds the 8-bit image (use a path tracer preset for 16 bits of tone)".to_string());
+        warn(
+            &mut report,
+            "raster: the 16-bit PNG holds the 8-bit image (use a path tracer preset for 16 bits of tone)".to_string(),
+        );
     }
     if job.oidn {
         if !matches!(preset, Preset::Pt | Preset::Offline) {
             if preset == Preset::Raster {
-                warn(&mut report, "OIDN needs a path tracer preset (pt or offline); the raster image is not denoised".to_string());
+                warn(
+                    &mut report,
+                    "OIDN needs a path tracer preset (pt or offline); the raster image is not denoised".to_string(),
+                );
             } // enhanced is denoised by its own a-trous filter
         } else if super::oidn::available() {
             want.oidn = true;
@@ -2353,7 +2686,11 @@ pub fn run_export_with_options(
     let mut ffmpeg = None;
     if video != VideoFormat::None {
         if !job.frames.is_sequence() || count < 2 {
-            warn(&mut report, "a video needs a sequence of at least two frames (--frames all or first:last); no video was made".to_string());
+            warn(
+                &mut report,
+                "a video needs a sequence of at least two frames (--frames all or first:last); no video was made"
+                    .to_string(),
+            );
             video = VideoFormat::None;
         } else if matches!(video, VideoFormat::Gif { .. }) {
         } else if let Some(f) = ffmpeg_path() {
@@ -2371,7 +2708,11 @@ pub fn run_export_with_options(
         }
     }
     // the camera path: the bounds of all frames fix the target and the distance of an animated path
-    let path = if matches!(&job.camera_path, CameraPath::Fixed(CameraSpec::Fit)) { CameraPath::Fixed(req.camera.clone()) } else { job.camera_path.clone() };
+    let path = if matches!(&job.camera_path, CameraPath::Fixed(CameraSpec::Fit)) {
+        CameraPath::Fixed(req.camera.clone())
+    } else {
+        job.camera_path.clone()
+    };
     let ctx = if path.needs_bounds() {
         let mut b: Option<([f64; 3], [f64; 3])> = None;
         for &i in &frames {
@@ -2392,7 +2733,11 @@ pub fn run_export_with_options(
         if !found {
             let names = follow_names(src);
             let shown: Vec<&str> = names.iter().take(12).map(String::as_str).collect();
-            return Err(format!("camera path follow: no body, mesh or particle cloud called '{name}' in the selected frames (available: {}{})", shown.join(", "), if names.len() > shown.len() { ", ..." } else { "" }));
+            return Err(format!(
+                "camera path follow: no body, mesh or particle cloud called '{name}' in the selected frames (available: {}{})",
+                shown.join(", "),
+                if names.len() > shown.len() { ", ..." } else { "" }
+            ));
         }
     }
     let video_only = opts.video_only && video != VideoFormat::None;
@@ -2477,7 +2822,11 @@ pub fn run_export_with_options(
                     match still.extra.display.as_ref() {
                         Some(d) => write_png16(&file, w as u32, h as u32, d)?,
                         None => {
-                            let d: Vec<f32> = still.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]].map(|c| c as f32 / 255.0)).collect();
+                            let d: Vec<f32> = still
+                                .rgba
+                                .chunks_exact(4)
+                                .flat_map(|p| [p[0], p[1], p[2]].map(|c| c as f32 / 255.0))
+                                .collect();
                             write_png16(&file, w as u32, h as u32, &d)?;
                         }
                     }
@@ -2495,7 +2844,10 @@ pub fn run_export_with_options(
                 }
             };
             if want.oidn && !still.extra.oidn {
-                warn(&mut report, "OIDN failed on at least one frame; those images are not denoised (see the sidecar)".to_string());
+                warn(
+                    &mut report,
+                    "OIDN failed on at least one frame; those images are not denoised (see the sidecar)".to_string(),
+                );
             }
             still.sidecar.format = job.format.name();
             still.sidecar.aovs = layers;
@@ -2505,7 +2857,13 @@ pub fn run_export_with_options(
         };
         done = k + 1;
         let el = t_start.elapsed().as_secs_f64();
-        state = ExportProgress { done, total, eta_s: Some(el / done as f64 * (total - done) as f64), last_file: last_written, stage: format!("rendered frame {i} ({done} of {count})") };
+        state = ExportProgress {
+            done,
+            total,
+            eta_s: Some(el / done as f64 * (total - done) as f64),
+            last_file: last_written,
+            stage: format!("rendered frame {i} ({done} of {count})"),
+        };
         cancelled = !progress(&state);
     }
     if cancelled {
@@ -2519,7 +2877,10 @@ pub fn run_export_with_options(
         ensure_parent(&dest)?;
         let pattern = match &tmp_dir {
             Some(d) => d.join("f_%04d.png"),
-            None => job.out.with_file_name(format!("{}_%04d.png", job.out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "frame".into()))),
+            None => job.out.with_file_name(format!(
+                "{}_%04d.png",
+                job.out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "frame".into())
+            )),
         };
         state.stage = format!("encoding {}", dest.display());
         let mut alive = || {
@@ -2552,7 +2913,9 @@ pub fn run_export_with_options(
             (_, None) => Err("ffmpeg was not found".to_string()),
         };
         let res = match res {
-            Ok(true) => std::fs::rename(&partial, &dest).map(|()| true).map_err(|e| format!("cannot write {}: {e}", dest.display())),
+            Ok(true) => std::fs::rename(&partial, &dest)
+                .map(|()| true)
+                .map_err(|e| format!("cannot write {}: {e}", dest.display())),
             r => r,
         };
         if !matches!(res, Ok(true)) {

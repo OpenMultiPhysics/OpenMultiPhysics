@@ -43,7 +43,11 @@ pub struct IsoSpace {
 impl IsoSpace {
     /// The space of `g` with the output relative to `render_origin` (world position; `g.lo` keeps f32 coordinates small).
     pub fn of_grid(g: &VolumeGrid, render_origin: [f64; 3]) -> Self {
-        Self { origin: [0, 1, 2].map(|a| (g.lo[a] + 0.5 * g.h[a] - render_origin[a]) as f32), h: g.h.map(|v| v as f32), render_origin }
+        Self {
+            origin: [0, 1, 2].map(|a| (g.lo[a] + 0.5 * g.h[a] - render_origin[a]) as f32),
+            h: g.h.map(|v| v as f32),
+            render_origin,
+        }
     }
 
     fn params(&self, n: [u32; 3], nb: [u32; 3], max_tris: u32, level: f32) -> McParams {
@@ -75,19 +79,50 @@ pub struct IsoStats {
 
 fn volume_layout_entries(vis: wgpu::ShaderStages) -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
-        wgpu::BindGroupLayoutEntry { binding: 1, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: vis,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
         wgpu::BindGroupLayoutEntry {
             binding: 2,
             visibility: vis,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
             count: None,
         },
-        wgpu::BindGroupLayoutEntry { binding: 3, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: vis,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
     ]
 }
 
 fn rw_storage(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None }
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 fn volume_bind_entries<'a>(params: &'a wgpu::Buffer, vol: &'a VolumeGpu) -> Vec<wgpu::BindGroupEntry<'a>> {
@@ -125,45 +160,107 @@ impl IsoCx {
     pub fn new(rd: &RenderDevice, vol: &VolumeGpu, space: IsoSpace, max_tris: u32) -> Result<Self, String> {
         let max_tris = max_tris.max(1);
         let bytes = max_tris as u64 * 3 * VERTEX_STRIDE;
-        if bytes > rd.device.limits().max_storage_buffer_binding_size as u64 || bytes > rd.device.limits().max_buffer_size {
+        if bytes > rd.device.limits().max_storage_buffer_binding_size as u64
+            || bytes > rd.device.limits().max_buffer_size
+        {
             return Err(format!("{max_tris} triangles need a {bytes} byte buffer, more than the device allows"));
         }
         let vis = wgpu::ShaderStages::COMPUTE;
         let mut entries = volume_layout_entries(vis);
         entries.push(rw_storage(8, vis));
         entries.push(rw_storage(9, vis));
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("iso cx bgl"), entries: &entries });
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("iso cx layout"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let params = buffer_empty(rd, "iso params", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, std::mem::size_of::<McParams>() as u64);
-        let tris = buffer_empty(rd, "iso triangles", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC, bytes);
-        let args = buffer_empty(rd, "iso args", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, 32);
+        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iso cx bgl"),
+            entries: &entries,
+        });
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iso cx layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let params = buffer_empty(
+            rd,
+            "iso params",
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            std::mem::size_of::<McParams>() as u64,
+        );
+        let tris = buffer_empty(
+            rd,
+            "iso triangles",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            bytes,
+        );
+        let args = buffer_empty(
+            rd,
+            "iso args",
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            32,
+        );
         let mut bind_entries = volume_bind_entries(&params, vol);
         bind_entries.push(wgpu::BindGroupEntry { binding: 8, resource: tris.as_entire_binding() });
         bind_entries.push(wgpu::BindGroupEntry { binding: 9, resource: args.as_entire_binding() });
-        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("iso cx bind"), layout: &bgl, entries: &bind_entries });
+        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iso cx bind"),
+            layout: &bgl,
+            entries: &bind_entries,
+        });
         let src = source(&[DRAW_WGSL, MC_COMMON_WGSL, MC_CX_WGSL]);
         let (cell, finalize) = with_error_scopes(rd, || {
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mc_cx"), source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)) });
-            let cp = |name: &str| rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&layout), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None });
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mc_cx"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)),
+            });
+            let cp = |name: &str| {
+                rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(name),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
             (cp("mc_cx_main"), cp("mc_cx_finalize"))
         })
         .map_err(|e| format!("mc_cx.wgsl: {e}"))?;
-        Ok(Self { cell, finalize, bind, params, tris, args, space, n: vol.n, nb: vol.nb, n_bricks: n_bricks(vol), max_tris })
+        Ok(Self {
+            cell,
+            finalize,
+            bind,
+            params,
+            tris,
+            args,
+            space,
+            n: vol.n,
+            nb: vol.nb,
+            n_bricks: n_bricks(vol),
+            max_tris,
+        })
     }
 
     /// Records the extraction of the surface at `level` (the compute pass over the bricks and the one that finishes the
     /// draw arguments). The parameters are written to the queue now, so one encoder holds one extraction.
     pub fn extract(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, level: f32) {
-        rd.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&self.space.params(self.n, self.nb, self.max_tris, level)));
+        rd.queue.write_buffer(
+            &self.params,
+            0,
+            bytemuck::bytes_of(&self.space.params(self.n, self.nb, self.max_tris, level)),
+        );
         rd.queue.write_buffer(&self.args, 0, bytemuck::cast_slice(&[0u32, 1, 0, 0, 0, 0, 0, 0]));
-        let (gx, gy) = if self.n_bricks <= 65535 { (self.n_bricks.max(1), 1) } else { (65535, self.n_bricks.div_ceil(65535)) };
+        let (gx, gy) =
+            if self.n_bricks <= 65535 { (self.n_bricks.max(1), 1) } else { (65535, self.n_bricks.div_ceil(65535)) };
         {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("iso cells"), timestamp_writes: None });
+            let mut p = enc
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("iso cells"), timestamp_writes: None });
             p.set_pipeline(&self.cell);
             p.set_bind_group(0, &self.bind, &[]);
             p.dispatch_workgroups(gx, gy, 1);
         }
-        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("iso finalize"), timestamp_writes: None });
+        let mut p = enc
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("iso finalize"), timestamp_writes: None });
         p.set_pipeline(&self.finalize);
         p.set_bind_group(0, &self.bind, &[]);
         p.dispatch_workgroups(1, 1, 1);
@@ -226,38 +323,82 @@ pub struct IsoMs {
 }
 
 impl IsoMs {
-    pub fn new(rd: &RenderDevice, frame: &FrameUniforms, vol: &VolumeGpu, space: IsoSpace, color: wgpu::TextureFormat, depth: wgpu::TextureFormat, samples: u32) -> Result<Self, String> {
+    pub fn new(
+        rd: &RenderDevice,
+        frame: &FrameUniforms,
+        vol: &VolumeGpu,
+        space: IsoSpace,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Result<Self, String> {
         if !rd.request.mesh_shaders {
             return Err("the device was created without mesh shaders".into());
         }
-        let grid = mesh_grid(rd, n_bricks(vol)).ok_or_else(|| format!("{} bricks exceed the mesh-shader dispatch limits", n_bricks(vol)))?;
+        let grid = mesh_grid(rd, n_bricks(vol))
+            .ok_or_else(|| format!("{} bricks exceed the mesh-shader dispatch limits", n_bricks(vol)))?;
         let task_mesh = wgpu::ShaderStages::TASK | wgpu::ShaderStages::MESH;
         let mut entries = vec![wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: task_mesh,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         }];
         entries.extend(volume_layout_entries(task_mesh));
         entries.push(rw_storage(9, wgpu::ShaderStages::TASK));
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("iso ms bgl"), entries: &entries });
+        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iso ms bgl"),
+            entries: &entries,
+        });
         let frag = FragGroup::new(rd);
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("iso ms layout"), bind_group_layouts: &[Some(&bgl), Some(&frag.layout)], immediate_size: 0 });
-        let params = buffer_empty(rd, "iso ms params", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, std::mem::size_of::<McParams>() as u64);
-        let stats = buffer_empty(rd, "iso ms stats", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, 16);
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iso ms layout"),
+            bind_group_layouts: &[Some(&bgl), Some(&frag.layout)],
+            immediate_size: 0,
+        });
+        let params = buffer_empty(
+            rd,
+            "iso ms params",
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            std::mem::size_of::<McParams>() as u64,
+        );
+        let stats = buffer_empty(
+            rd,
+            "iso ms stats",
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            16,
+        );
         let mut bind_entries = vec![wgpu::BindGroupEntry { binding: 0, resource: frame.params.as_entire_binding() }];
         bind_entries.extend(volume_bind_entries(&params, vol));
         bind_entries.push(wgpu::BindGroupEntry { binding: 9, resource: stats.as_entire_binding() });
-        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("iso ms bind"), layout: &bgl, entries: &bind_entries });
+        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iso ms bind"),
+            layout: &bgl,
+            entries: &bind_entries,
+        });
         let frag_bind = frag.bind(rd, frame);
-        let src = format!("enable wgpu_mesh_shader;\n{}", source(&[DRAW_WGSL, MC_COMMON_WGSL, MC_MS_WGSL, &frag_wgsl()]));
+        let src =
+            format!("enable wgpu_mesh_shader;\n{}", source(&[DRAW_WGSL, MC_COMMON_WGSL, MC_MS_WGSL, &frag_wgsl()]));
         let pipeline = mesh_pipeline(rd, "mc_ms", src, &layout, Some("mc_ts"), "mc_ms", color, depth, samples)?;
         Ok(Self { pipeline, bind, frag_bind, params, stats, space, n: vol.n, nb: vol.nb, grid })
     }
 
     /// Records the render pass of the surface at `level` into `color` (resolved into `resolve` when multisampled) and
     /// `depth`. The parameters are written to the queue now.
-    pub fn record(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView, clear: wgpu::Color, level: f32) {
+    pub fn record(
+        &self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        resolve: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        clear: wgpu::Color,
+        level: f32,
+    ) {
         rd.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&self.space.params(self.n, self.nb, 0, level)));
         rd.queue.write_buffer(&self.stats, 0, bytemuck::cast_slice(&[0u32; 4]));
         let mut p = begin_draw_pass(enc, "iso ms draw", color, resolve, depth, clear);
@@ -287,7 +428,8 @@ pub fn cpu_isosurface(g: &VolumeGrid, level: f32, render_origin: [f64; 3]) -> Is
         return mesh;
     }
     let id = |q: [usize; 3]| (q[2] * n[1] + q[1]) * n[0] + q[0];
-    let node = |q: [usize; 3]| -> [f64; 3] { [0, 1, 2].map(|a| g.lo[a] + (q[a] as f64 + 0.5) * g.h[a] - render_origin[a]) };
+    let node =
+        |q: [usize; 3]| -> [f64; 3] { [0, 1, 2].map(|a| g.lo[a] + (q[a] as f64 + 0.5) * g.h[a] - render_origin[a]) };
     let grad = |q: [usize; 3]| -> [f64; 3] {
         let vc = g.values[id(q)];
         [0, 1, 2].map(|a| {
@@ -311,13 +453,17 @@ pub fn cpu_isosurface(g: &VolumeGrid, level: f32, render_origin: [f64; 3]) -> Is
         let (va, vb) = (vals[a], vals[b]);
         let t = if (vb - va).abs() > 1e-30 { ((level - va) / (vb - va)).clamp(0.0, 1.0) as f64 } else { 0.5 };
         let (pa, pb, ga, gb) = (node(q(a)), node(q(b)), grad(q(a)), grad(q(b)));
-        ([0, 1, 2].map(|k| (pa[k] + t * (pb[k] - pa[k])) as f32), [0, 1, 2].map(|k| (ga[k] + t * (gb[k] - ga[k])) as f32))
+        (
+            [0, 1, 2].map(|k| (pa[k] + t * (pb[k] - pa[k])) as f32),
+            [0, 1, 2].map(|k| (ga[k] + t * (gb[k] - ga[k])) as f32),
+        )
     };
     for k in 0..n[2] - 1 {
         for j in 0..n[1] - 1 {
             for i in 0..n[0] - 1 {
                 let cell = [i, j, k];
-                let vals: [f32; 8] = std::array::from_fn(|b| g.values[id([i + (b & 1), j + ((b >> 1) & 1), k + ((b >> 2) & 1)])]);
+                let vals: [f32; 8] =
+                    std::array::from_fn(|b| g.values[id([i + (b & 1), j + ((b >> 1) & 1), k + ((b >> 2) & 1)])]);
                 if vals.iter().any(|v| v.is_nan()) {
                     continue;
                 }
@@ -335,7 +481,11 @@ pub fn cpu_isosurface(g: &VolumeGrid, level: f32, render_origin: [f64; 3]) -> Is
                     match ins.len() {
                         1 | 3 => {
                             let (lone, rest) = if ins.len() == 1 { (ins[0], out) } else { (out[0], ins) };
-                            push([vertex(cell, lone, rest[0], &vals), vertex(cell, lone, rest[1], &vals), vertex(cell, lone, rest[2], &vals)]);
+                            push([
+                                vertex(cell, lone, rest[0], &vals),
+                                vertex(cell, lone, rest[1], &vals),
+                                vertex(cell, lone, rest[2], &vals),
+                            ]);
                         }
                         2 => {
                             let a = vertex(cell, ins[0], out[0], &vals);
@@ -386,7 +536,8 @@ pub struct IsoCompare {
 /// Matches the triangles of `cpu` to those of `gpu` (same centroid within `tol`, then compared corner by corner: both stages
 /// order the corners the same way). The order of the triangles in the lists is free.
 pub fn compare_meshes(gpu: &IsoMesh, cpu: &IsoMesh, tol: f64) -> IsoCompare {
-    let centroid = |t: &[[f32; 3]; 3]| -> [f64; 3] { [0, 1, 2].map(|k| (t[0][k] as f64 + t[1][k] as f64 + t[2][k] as f64) / 3.0) };
+    let centroid =
+        |t: &[[f32; 3]; 3]| -> [f64; 3] { [0, 1, 2].map(|k| (t[0][k] as f64 + t[1][k] as f64 + t[2][k] as f64) / 3.0) };
     let cell = (tol * 4.0).max(1e-9);
     let key = |c: [f64; 3]| -> [i64; 3] { c.map(|v| (v / cell).floor() as i64) };
     let mut buckets: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
@@ -394,7 +545,13 @@ pub fn compare_meshes(gpu: &IsoMesh, cpu: &IsoMesh, tol: f64) -> IsoCompare {
         buckets.entry(key(centroid(t))).or_default().push(i);
     }
     let mut used = vec![false; gpu.positions.len()];
-    let mut out = IsoCompare { gpu_triangles: gpu.positions.len(), cpu_triangles: cpu.positions.len(), area_gpu: area(&gpu.positions), area_cpu: area(&cpu.positions), ..Default::default() };
+    let mut out = IsoCompare {
+        gpu_triangles: gpu.positions.len(),
+        cpu_triangles: cpu.positions.len(),
+        area_gpu: area(&gpu.positions),
+        area_cpu: area(&cpu.positions),
+        ..Default::default()
+    };
     for (ci, ct) in cpu.positions.iter().enumerate() {
         let c = centroid(ct);
         let k = key(c);
@@ -419,8 +576,10 @@ pub fn compare_meshes(gpu: &IsoMesh, cpu: &IsoMesh, tol: f64) -> IsoCompare {
                 out.matched += 1;
                 for v in 0..3 {
                     for a in 0..3 {
-                        out.max_position_diff = out.max_position_diff.max((gpu.positions[gi][v][a] - ct[v][a]).abs() as f64);
-                        out.max_normal_diff = out.max_normal_diff.max((gpu.normals[gi][v][a] - cpu.normals[ci][v][a]).abs() as f64);
+                        out.max_position_diff =
+                            out.max_position_diff.max((gpu.positions[gi][v][a] - ct[v][a]).abs() as f64);
+                        out.max_normal_diff =
+                            out.max_normal_diff.max((gpu.normals[gi][v][a] - cpu.normals[ci][v][a]).abs() as f64);
                     }
                 }
             }

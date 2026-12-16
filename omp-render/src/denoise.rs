@@ -113,7 +113,10 @@ impl DenoiseTargets {
         let px = w as u64 * h as u64;
         let max = rd.caps.limits.max_storage_buffer_binding_size.min(rd.caps.limits.max_buffer_size);
         if 16 * px > max {
-            return Err(format!("denoiser: {w} x {h} pixels ({} B per buffer) exceed the storage binding limit of {max} B", 16 * px));
+            return Err(format!(
+                "denoiser: {w} x {h} pixels ({} B per buffer) exceed the storage binding limit of {max} B",
+                16 * px
+            ));
         }
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         let mk = |label: &str, bpp: u64| buffer_empty(rd, label, rw, bpp * px);
@@ -138,7 +141,11 @@ fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
         count: None,
     }
 }
@@ -147,30 +154,72 @@ fn params_entry() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding: 0,
         visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: NonZeroU64::new(PARAMS_SIZE) },
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: NonZeroU64::new(PARAMS_SIZE),
+        },
         count: None,
     }
 }
 
 impl Kernel {
-    fn new(rd: &RenderDevice, label: &str, kernel_src: &str, entry: &str, storage_ro: &[bool]) -> Result<Kernel, String> {
+    fn new(
+        rd: &RenderDevice,
+        label: &str,
+        kernel_src: &str,
+        entry: &str,
+        storage_ro: &[bool],
+    ) -> Result<Kernel, String> {
         let mut entries = vec![params_entry()];
         entries.extend(storage_ro.iter().enumerate().map(|(k, ro)| storage(k as u32 + 1, *ro)));
         let source = format!("{COMMON}\n{kernel_src}");
         with_error_scopes(rd, || {
-            let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries });
-            let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) });
-            let pipe = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(label), layout: Some(&layout), module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
+            let bgl = rd
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries });
+            let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+            });
+            let pipe = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            });
             Kernel { bgl, pipe }
         })
         .map_err(|e| format!("{label}: {e}"))
     }
 
     fn bind(&self, rd: &RenderDevice, params: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: NonZeroU64::new(PARAMS_SIZE) }) }];
-        entries.extend(buffers.iter().enumerate().map(|(k, b)| wgpu::BindGroupEntry { binding: k as u32 + 1, resource: b.as_entire_binding() }));
-        rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("denoise"), layout: &self.bgl, entries: &entries })
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: params,
+                offset: 0,
+                size: NonZeroU64::new(PARAMS_SIZE),
+            }),
+        }];
+        entries.extend(
+            buffers
+                .iter()
+                .enumerate()
+                .map(|(k, b)| wgpu::BindGroupEntry { binding: k as u32 + 1, resource: b.as_entire_binding() }),
+        );
+        rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("denoise"),
+            layout: &self.bgl,
+            entries: &entries,
+        })
     }
 }
 
@@ -215,25 +264,44 @@ impl Denoiser {
     pub fn new(rd: &RenderDevice) -> Result<Self, String> {
         let t0 = std::time::Instant::now();
         // temporal: accum, gcur, gprev, hs_prev (read), hs_out, atr_out (write)
-        let temporal = Kernel::new(rd, "denoise temporal", TEMPORAL, "dn_temporal", &[true, true, true, true, false, false])?;
+        let temporal =
+            Kernel::new(rd, "denoise temporal", TEMPORAL, "dn_temporal", &[true, true, true, true, false, false])?;
         // atrous: gb, inp (read), outp (write)
         let atrous = Kernel::new(rd, "denoise atrous", ATROUS, "dn_atrous", &[true, true, false])?;
         // final: accum, gb, atr, hs (read), refine, fin (read-write)
         let finish = Kernel::new(rd, "denoise final", FINAL, "dn_final", &[true, true, true, true, false, false])?;
-        let params = rd.device.create_buffer(&wgpu::BufferDescriptor { label: Some("denoise params"), size: SLOT * (1 + ATROUS_ITERATIONS as u64), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let params = rd.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("denoise params"),
+            size: SLOT * (1 + ATROUS_ITERATIONS as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Ok(Denoiser { temporal, atrous, finish, params, compile_ms: t0.elapsed().as_secs_f64() * 1e3 })
     }
 
     /// Records the temporal pass, the filter iterations (with `FL_DENOISE`) and the final pass into `enc`; the image is in
     /// `t.result`. `ts_end` is a timestamp write of the last pass.
-    pub fn encode(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, t: &DenoiseTargets, input: &DenoiseInput, f: &DenoiseFrame, ts_end: Option<wgpu::ComputePassTimestampWrites<'_>>) -> Result<(), String> {
+    pub fn encode(
+        &self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        t: &DenoiseTargets,
+        input: &DenoiseInput,
+        f: &DenoiseFrame,
+        ts_end: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> Result<(), String> {
         if t.w != f.w || t.h != f.h {
             return Err(format!("denoiser: the buffers are {} x {} but the frame is {} x {}", t.w, t.h, f.w, f.h));
         }
         let (cur, prev) = (f.parity.min(1), 1 - f.parity.min(1));
         let base = ParamsGpu {
             dims: [f.w, f.h, f.spp.max(1), f.flags],
-            cfg: [f.alpha_min.clamp(1e-4, 1.0), f.history_cap.max(1.0), 2f32.powf(f.exposure_ev), f.refine_count as f32],
+            cfg: [
+                f.alpha_min.clamp(1e-4, 1.0),
+                f.history_cap.max(1.0),
+                2f32.powf(f.exposure_ev),
+                f.refine_count as f32,
+            ],
             prm: [0; 4],
             cur: cam_gpu(f.cur),
             prev: cam_gpu(f.prev),
@@ -249,9 +317,16 @@ impl Denoiser {
         let (gx, gy) = (f.w.div_ceil(8), f.h.div_ceil(8));
         let denoise = f.flags & FL_DENOISE != 0 && f.flags & FL_RAW == 0;
 
-        let bind_t = self.temporal.bind(rd, &self.params, &[input.accum, input.gbuf[0], input.gbuf[1], &t.hs[prev], &t.hs[cur], &t.atr[0]]);
+        let bind_t = self.temporal.bind(
+            rd,
+            &self.params,
+            &[input.accum, input.gbuf[0], input.gbuf[1], &t.hs[prev], &t.hs[cur], &t.atr[0]],
+        );
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise temporal"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("denoise temporal"),
+                timestamp_writes: None,
+            });
             pass.set_pipeline(&self.temporal.pipe);
             pass.set_bind_group(0, &bind_t, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
@@ -260,15 +335,25 @@ impl Denoiser {
             for k in 0..ATROUS_ITERATIONS {
                 let (src, dst) = ((k % 2) as usize, ((k + 1) % 2) as usize);
                 let bind = self.atrous.bind(rd, &self.params, &[input.gbuf[0], &t.atr[src], &t.atr[dst]]);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise atrous"), timestamp_writes: None });
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("denoise atrous"),
+                    timestamp_writes: None,
+                });
                 pass.set_pipeline(&self.atrous.pipe);
                 pass.set_bind_group(0, &bind, &[(k + 1) * SLOT as u32]);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
         }
         let filtered = (ATROUS_ITERATIONS % 2) as usize;
-        let bind_f = self.finish.bind(rd, &self.params, &[input.accum, input.gbuf[0], &t.atr[filtered], &t.hs[cur], &t.refine, &t.result]);
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise final"), timestamp_writes: ts_end });
+        let bind_f = self.finish.bind(
+            rd,
+            &self.params,
+            &[input.accum, input.gbuf[0], &t.atr[filtered], &t.hs[cur], &t.refine, &t.result],
+        );
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("denoise final"),
+            timestamp_writes: ts_end,
+        });
         pass.set_pipeline(&self.finish.pipe);
         pass.set_bind_group(0, &bind_f, &[0]);
         pass.dispatch_workgroups(gx, gy, 1);

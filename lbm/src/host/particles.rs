@@ -28,9 +28,7 @@ impl ParticleMode {
         match s {
             "passive" => Ok(Self::Passive),
             "coupled" => Ok(Self::Coupled),
-            other => Err(format!(
-                "PSEED: invalid mode '{other}' (expected passive or coupled)"
-            )),
+            other => Err(format!("PSEED: invalid mode '{other}' (expected passive or coupled)")),
         }
     }
 
@@ -91,12 +89,7 @@ impl ParticleSet {
             }
         }
         let n_out = data.len() / PART_PV_STRIDE;
-        StepPartReport {
-            id: self.id,
-            n_out,
-            stride: stride as u32,
-            data,
-        }
+        StepPartReport { id: self.id, n_out, stride: stride as u32, data }
     }
 
     /// Serializes this set into `SavedParticleSet` matching `lbm/src/host/save.rs`.
@@ -127,10 +120,7 @@ impl ParticleSet {
     /// Validates parity and restores `(pv, old_fj, active)` + parameters from `SavedParticleSet`.
     pub fn restore_from_saved(&mut self, saved: &SavedParticleSet) -> Result<(), String> {
         if saved.id != self.id || saved.count != self.n {
-            return Err(format!(
-                "RESTORE: particle set {} changed since the SAVE",
-                self.id
-            ));
+            return Err(format!("RESTORE: particle set {} changed since the SAVE", self.id));
         }
         let expected_len = (saved.count as usize) * PARTICLE_SAVE_RECORD_BYTES;
         if saved.payload_bytes.len() != expected_len {
@@ -156,11 +146,7 @@ impl ParticleSet {
             active.push(u32::from_le_bytes(chunk.try_into().unwrap()));
         }
 
-        self.mode = if saved.coupled {
-            ParticleMode::Coupled
-        } else {
-            ParticleMode::Passive
-        };
+        self.mode = if saved.coupled { ParticleMode::Coupled } else { ParticleMode::Passive };
         self.rho_p = saved.rho_p;
         self.d = saved.diameter;
         self.e = saved.restitution;
@@ -212,11 +198,7 @@ impl Default for DepFieldCfg {
 
 impl DepFieldCfg {
     /// Builds a normalized/pre-multiplied GPU-ready configuration from a parsed `DEP_FIELD` command.
-    pub fn from_command(
-        cmd: &DepFieldCommand,
-        payload_grid: Option<Vec<f32>>,
-        nz: u32,
-    ) -> Result<Self, String> {
+    pub fn from_command(cmd: &DepFieldCommand, payload_grid: Option<Vec<f32>>, nz: u32) -> Result<Self, String> {
         let is_2d = nz == 1;
         match cmd.spec {
             DepFieldSpec::Off => Ok(Self::default()),
@@ -247,14 +229,10 @@ impl DepFieldCfg {
                     .checked_mul(dims[1] as usize)
                     .and_then(|v| v.checked_mul(dims[2] as usize))
                     .ok_or_else(|| "DEP_FIELD: grid dimensions overflow".to_string())?;
-                let expected = n_cells
-                    .checked_mul(3)
-                    .ok_or_else(|| "DEP_FIELD: grid float count overflow".to_string())?;
+                let expected =
+                    n_cells.checked_mul(3).ok_or_else(|| "DEP_FIELD: grid float count overflow".to_string())?;
                 if raw.len() != expected {
-                    return Err(format!(
-                        "DEP_FIELD: expected {expected} grid floats, got {}",
-                        raw.len()
-                    ));
+                    return Err(format!("DEP_FIELD: expected {expected} grid floats, got {}", raw.len()));
                 }
                 for (idx, &v) in raw.iter().enumerate() {
                     if !v.is_finite() {
@@ -347,8 +325,7 @@ impl ParticlesState {
     ) -> Result<ParticleUpdateAction, String> {
         if fs && cmd.mode.is_coupled() {
             return Err(
-                "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive"
-                    .to_string(),
+                "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive".to_string()
             );
         }
         if cmd.n == 0 {
@@ -358,11 +335,7 @@ impl ParticlesState {
         }
         let n = cmd.n as usize;
         if payload_xyz.len() != n * 3 {
-            return Err(format!(
-                "PSEED: expected {} coordinate floats, got {}",
-                n * 3,
-                payload_xyz.len()
-            ));
+            return Err(format!("PSEED: expected {} coordinate floats, got {}", n * 3, payload_xyz.len()));
         }
         for (i, &val) in payload_xyz.iter().enumerate() {
             if !val.is_finite() {
@@ -379,11 +352,7 @@ impl ParticlesState {
         let mut pv = Vec::with_capacity(n * PART_PV_STRIDE);
         let init_v = match cmd.mode {
             ParticleMode::Passive => [0.0_f32; 3],
-            ParticleMode::Coupled => [
-                cmd.v0[0],
-                cmd.v0[1],
-                if is_2d { 0.0_f32 } else { cmd.v0[2] },
-            ],
+            ParticleMode::Coupled => [cmd.v0[0], cmd.v0[1], if is_2d { 0.0_f32 } else { cmd.v0[2] }],
         };
         for p in payload_xyz.chunks_exact(3) {
             pv.push(p[0]);
@@ -415,9 +384,7 @@ impl ParticlesState {
     /// Removes particle set `id`, returning `ERR` if `id` is unknown (`PREMOVE id`).
     pub fn remove(&mut self, id: u16) -> Result<ParticleSet, String> {
         self.dep_fields.remove(&id);
-        self.sets
-            .remove(&id)
-            .ok_or_else(|| format!("PREMOVE: unknown particle set {id}"))
+        self.sets.remove(&id).ok_or_else(|| format!("PREMOVE: unknown particle set {id}"))
     }
 
     /// Sets or clears dielectrophoresis field for particle set `id` (`DEP_FIELD`).
@@ -443,25 +410,17 @@ impl ParticlesState {
 
     /// Captures snapshots for all active sets for `SAVE`.
     pub fn capture_saved_map(&self) -> BTreeMap<u16, SavedParticleSet> {
-        self.sets
-            .iter()
-            .map(|(&id, s)| (id, s.to_saved_set()))
-            .collect()
+        self.sets.iter().map(|(&id, s)| (id, s.to_saved_set())).collect()
     }
 
     /// Restores all sets from `SavedParticleSet` snapshots after `SavedState::validate_restore_parity`.
-    pub fn restore_from_saved_map(
-        &mut self,
-        saved: &BTreeMap<u16, SavedParticleSet>,
-    ) -> Result<(), String> {
+    pub fn restore_from_saved_map(&mut self, saved: &BTreeMap<u16, SavedParticleSet>) -> Result<(), String> {
         if saved.len() != self.sets.len() {
             return Err("RESTORE: particle set count changed since the SAVE".to_string());
         }
         for (&id, sp) in saved {
-            let set = self
-                .sets
-                .get_mut(&id)
-                .ok_or_else(|| format!("RESTORE: particle set {id} changed since the SAVE"))?;
+            let set =
+                self.sets.get_mut(&id).ok_or_else(|| format!("RESTORE: particle set {id} changed since the SAVE"))?;
             set.restore_from_saved(sp)?;
         }
         Ok(())
@@ -483,21 +442,15 @@ pub struct StepPartReport {
 /// and `stride >= 1`.
 pub fn parse_pseed(tokens: &[&str], fs: bool) -> Result<PseedCommand, String> {
     if tokens.len() < 3 {
-        return Err(
-            "PSEED: expected PSEED id n mode rho_p [d= vx= vy= vz= e= stride=]".to_string(),
-        );
+        return Err("PSEED: expected PSEED id n mode rho_p [d= vx= vy= vz= e= stride=]".to_string());
     }
-    let id_i64 = tokens[1]
-        .parse::<i64>()
-        .map_err(|_| format!("PSEED: bad id {}", tokens[1]))?;
+    let id_i64 = tokens[1].parse::<i64>().map_err(|_| format!("PSEED: bad id {}", tokens[1]))?;
     if !(0..=MAX_PARTICLE_ID).contains(&id_i64) {
         return Err(format!("PSEED: id must be 0 ... {MAX_PARTICLE_ID}"));
     }
     let id = id_i64 as u16;
 
-    let n_i64 = tokens[2]
-        .parse::<i64>()
-        .map_err(|_| format!("PSEED: bad count {}", tokens[2]))?;
+    let n_i64 = tokens[2].parse::<i64>().map_err(|_| format!("PSEED: bad count {}", tokens[2]))?;
     if !(0..=MAX_PARTICLE_COUNT).contains(&n_i64) {
         return Err(format!("PSEED: bad count {}", tokens[2]));
     }
@@ -517,20 +470,15 @@ pub fn parse_pseed(tokens: &[&str], fs: bool) -> Result<PseedCommand, String> {
     }
 
     if tokens.len() < 5 {
-        return Err(
-            "PSEED: expected PSEED id n mode rho_p [d= vx= vy= vz= e= stride=]".to_string(),
-        );
+        return Err("PSEED: expected PSEED id n mode rho_p [d= vx= vy= vz= e= stride=]".to_string());
     }
     let mode = ParticleMode::parse(tokens[3])?;
     if fs && mode.is_coupled() {
         return Err(
-            "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive"
-                .to_string(),
+            "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive".to_string()
         );
     }
-    let rho_p = tokens[4]
-        .parse::<f32>()
-        .map_err(|_| format!("PSEED: bad rho_p {}", tokens[4]))?;
+    let rho_p = tokens[4].parse::<f32>().map_err(|_| format!("PSEED: bad rho_p {}", tokens[4]))?;
     if !rho_p.is_finite() || rho_p <= 0.0 {
         return Err("PSEED: rho_p must be finite and > 0".to_string());
     }
@@ -546,49 +494,37 @@ pub fn parse_pseed(tokens: &[&str], fs: bool) -> Result<PseedCommand, String> {
         };
         match key {
             "d" => {
-                d = val
-                    .parse::<f32>()
-                    .map_err(|_| format!("PSEED: bad diameter '{val}'"))?;
+                d = val.parse::<f32>().map_err(|_| format!("PSEED: bad diameter '{val}'"))?;
                 if !d.is_finite() || d <= 0.0 {
                     return Err("PSEED: d must be finite and > 0".to_string());
                 }
             }
             "vx" => {
-                v0[0] = val
-                    .parse::<f32>()
-                    .map_err(|_| format!("PSEED: bad vx '{val}'"))?;
+                v0[0] = val.parse::<f32>().map_err(|_| format!("PSEED: bad vx '{val}'"))?;
                 if !v0[0].is_finite() {
                     return Err("PSEED: vx must be finite".to_string());
                 }
             }
             "vy" => {
-                v0[1] = val
-                    .parse::<f32>()
-                    .map_err(|_| format!("PSEED: bad vy '{val}'"))?;
+                v0[1] = val.parse::<f32>().map_err(|_| format!("PSEED: bad vy '{val}'"))?;
                 if !v0[1].is_finite() {
                     return Err("PSEED: vy must be finite".to_string());
                 }
             }
             "vz" => {
-                v0[2] = val
-                    .parse::<f32>()
-                    .map_err(|_| format!("PSEED: bad vz '{val}'"))?;
+                v0[2] = val.parse::<f32>().map_err(|_| format!("PSEED: bad vz '{val}'"))?;
                 if !v0[2].is_finite() {
                     return Err("PSEED: vz must be finite".to_string());
                 }
             }
             "e" => {
-                e = val
-                    .parse::<f32>()
-                    .map_err(|_| format!("PSEED: bad restitution '{val}'"))?;
+                e = val.parse::<f32>().map_err(|_| format!("PSEED: bad restitution '{val}'"))?;
                 if !e.is_finite() || !(0.0..=1.0).contains(&e) {
                     return Err("PSEED: e must be in [0, 1]".to_string());
                 }
             }
             "stride" => {
-                let s = val
-                    .parse::<i64>()
-                    .map_err(|_| format!("PSEED: bad stride '{val}'"))?;
+                let s = val.parse::<i64>().map_err(|_| format!("PSEED: bad stride '{val}'"))?;
                 if s < 1 || s > i64::from(u32::MAX) {
                     return Err("PSEED: stride must be >= 1".to_string());
                 }
@@ -598,16 +534,7 @@ pub fn parse_pseed(tokens: &[&str], fs: bool) -> Result<PseedCommand, String> {
         }
     }
 
-    Ok(PseedCommand {
-        id,
-        n,
-        mode,
-        rho_p,
-        d,
-        v0,
-        e,
-        stride,
-    })
+    Ok(PseedCommand { id, n, mode, rho_p, d, v0, e, stride })
 }
 
 /// Parses `PREMOVE id`.
@@ -615,9 +542,7 @@ pub fn parse_premove(tokens: &[&str]) -> Result<u16, String> {
     if tokens.len() != 2 {
         return Err("PREMOVE: expected PREMOVE id".to_string());
     }
-    let id_i64 = tokens[1]
-        .parse::<i64>()
-        .map_err(|_| format!("PREMOVE: bad id {}", tokens[1]))?;
+    let id_i64 = tokens[1].parse::<i64>().map_err(|_| format!("PREMOVE: bad id {}", tokens[1]))?;
     if !(0..=MAX_PARTICLE_ID).contains(&id_i64) {
         return Err(format!("PREMOVE: id must be 0 ... {MAX_PARTICLE_ID}"));
     }
@@ -628,13 +553,10 @@ pub fn parse_premove(tokens: &[&str]) -> Result<u16, String> {
 pub fn parse_dep_field(tokens: &[&str]) -> Result<DepFieldCommand, String> {
     if tokens.len() < 3 {
         return Err(
-            "DEP_FIELD: expected DEP_FIELD id <off | alpha uniform gx gy gz | alpha grid nxg nyg nzg>"
-                .to_string(),
+            "DEP_FIELD: expected DEP_FIELD id <off | alpha uniform gx gy gz | alpha grid nxg nyg nzg>".to_string()
         );
     }
-    let id_i64 = tokens[1]
-        .parse::<i64>()
-        .map_err(|_| format!("DEP_FIELD: bad id {}", tokens[1]))?;
+    let id_i64 = tokens[1].parse::<i64>().map_err(|_| format!("DEP_FIELD: bad id {}", tokens[1]))?;
     if !(0..=MAX_PARTICLE_ID).contains(&id_i64) {
         return Err(format!("DEP_FIELD: id must be 0 ... {MAX_PARTICLE_ID}"));
     }
@@ -643,15 +565,9 @@ pub fn parse_dep_field(tokens: &[&str]) -> Result<DepFieldCommand, String> {
         if tokens.len() != 3 {
             return Err("DEP_FIELD: 'off' takes no extra arguments".to_string());
         }
-        return Ok(DepFieldCommand {
-            id,
-            alpha: 0.0,
-            spec: DepFieldSpec::Off,
-        });
+        return Ok(DepFieldCommand { id, alpha: 0.0, spec: DepFieldSpec::Off });
     }
-    let alpha = tokens[2]
-        .parse::<f64>()
-        .map_err(|_| format!("DEP_FIELD: bad alpha {}", tokens[2]))?;
+    let alpha = tokens[2].parse::<f64>().map_err(|_| format!("DEP_FIELD: bad alpha {}", tokens[2]))?;
     if !alpha.is_finite() {
         return Err("DEP_FIELD: alpha must be finite".to_string());
     }
@@ -663,23 +579,13 @@ pub fn parse_dep_field(tokens: &[&str]) -> Result<DepFieldCommand, String> {
             if tokens.len() != 7 {
                 return Err("DEP_FIELD uniform expects: DEP_FIELD id alpha uniform gx gy gz".to_string());
             }
-            let gx = tokens[4]
-                .parse::<f64>()
-                .map_err(|_| format!("DEP_FIELD: bad gx {}", tokens[4]))?;
-            let gy = tokens[5]
-                .parse::<f64>()
-                .map_err(|_| format!("DEP_FIELD: bad gy {}", tokens[5]))?;
-            let gz = tokens[6]
-                .parse::<f64>()
-                .map_err(|_| format!("DEP_FIELD: bad gz {}", tokens[6]))?;
+            let gx = tokens[4].parse::<f64>().map_err(|_| format!("DEP_FIELD: bad gx {}", tokens[4]))?;
+            let gy = tokens[5].parse::<f64>().map_err(|_| format!("DEP_FIELD: bad gy {}", tokens[5]))?;
+            let gz = tokens[6].parse::<f64>().map_err(|_| format!("DEP_FIELD: bad gz {}", tokens[6]))?;
             if !(gx.is_finite() && gy.is_finite() && gz.is_finite()) {
                 return Err("DEP_FIELD: gradient components must be finite".to_string());
             }
-            Ok(DepFieldCommand {
-                id,
-                alpha,
-                spec: DepFieldSpec::Uniform([gx, gy, gz]),
-            })
+            Ok(DepFieldCommand { id, alpha, spec: DepFieldSpec::Uniform([gx, gy, gz]) })
         }
         "grid" => {
             if tokens.len() != 7 {
@@ -687,9 +593,7 @@ pub fn parse_dep_field(tokens: &[&str]) -> Result<DepFieldCommand, String> {
             }
             let mut dims = [0_u32; 3];
             for (k, tok) in tokens[4..7].iter().enumerate() {
-                let d = tok
-                    .parse::<i64>()
-                    .map_err(|_| format!("DEP_FIELD: bad grid dimension '{tok}'"))?;
+                let d = tok.parse::<i64>().map_err(|_| format!("DEP_FIELD: bad grid dimension '{tok}'"))?;
                 if d < 1 || d > 4096 {
                     return Err(format!("DEP_FIELD: grid dimension must be in 1..=4096, got {d}"));
                 }
@@ -702,15 +606,9 @@ pub fn parse_dep_field(tokens: &[&str]) -> Result<DepFieldCommand, String> {
             if n_cells > 64_000_000 {
                 return Err("DEP_FIELD: grid exceeds 64M voxels".to_string());
             }
-            Ok(DepFieldCommand {
-                id,
-                alpha,
-                spec: DepFieldSpec::Grid { dims },
-            })
+            Ok(DepFieldCommand { id, alpha, spec: DepFieldSpec::Grid { dims } })
         }
-        other => Err(format!(
-            "DEP_FIELD: unknown mode '{other}' (expected uniform, grid, or off)"
-        )),
+        other => Err(format!("DEP_FIELD: unknown mode '{other}' (expected uniform, grid, or off)")),
     }
 }
 
@@ -756,16 +654,9 @@ pub struct ParticleSubBin {
 
 /// Partitions global particle set `set` into per-subdomain local-coordinate bins while
 /// preserving each particle's deterministic original index (`orig_indices`).
-pub fn partition_particles(
-    grid: &DomainGrid,
-    faces: &[FaceConfig; 6],
-    set: &ParticleSet,
-) -> Vec<ParticleSubBin> {
-    let periodic = [
-        faces[0].kind == FaceType::Periodic,
-        faces[2].kind == FaceType::Periodic,
-        faces[4].kind == FaceType::Periodic,
-    ];
+pub fn partition_particles(grid: &DomainGrid, faces: &[FaceConfig; 6], set: &ParticleSet) -> Vec<ParticleSubBin> {
+    let periodic =
+        [faces[0].kind == FaceType::Periodic, faces[2].kind == FaceType::Periodic, faces[4].kind == FaceType::Periodic];
     let mut bins: Vec<ParticleSubBin> = grid
         .subdomains
         .iter()
@@ -786,19 +677,11 @@ pub fn partition_particles(
         let mut p_glob = [0.0_f32; 3];
         let mut wrap_delta = [0.0_f32; 3];
         for ax in 0..3 {
-            let raw_pos = if ax == 2 && grid.global[2] == 1 {
-                0.5_f32
-            } else {
-                set.pv[pvb + ax]
-            };
+            let raw_pos = if ax == 2 && grid.global[2] == 1 { 0.5_f32 } else { set.pv[pvb + ax] };
             let len_i = grid.global[ax] as i64;
             let len_f = grid.global[ax] as f32;
             let raw_cell = raw_pos.floor() as i64;
-            let wrapped_cell = if periodic[ax] {
-                raw_cell.rem_euclid(len_i)
-            } else {
-                raw_cell.clamp(0, len_i - 1)
-            };
+            let wrapped_cell = if periodic[ax] { raw_cell.rem_euclid(len_i) } else { raw_cell.clamp(0, len_i - 1) };
             if periodic[ax] {
                 let w = wrap_float_host(raw_pos, len_f);
                 wrap_delta[ax] = w - raw_pos;
@@ -822,8 +705,7 @@ pub fn partition_particles(
             bin.old_fj.push(set.old_fj[fjb + ax]);
         }
         for ax in 0..3 {
-            bin.old_fj
-                .push(set.old_fj[fjb + 3 + ax] + wrap_delta[ax] + bin.coord_offset[ax]);
+            bin.old_fj.push(set.old_fj[fjb + 3 + ax] + wrap_delta[ax] + bin.coord_offset[ax]);
         }
         bin.active.push(set.active[orig_idx]);
     }
@@ -844,11 +726,8 @@ where
     I: IntoIterator<Item = (&'a [u32], [f32; 3], &'a [f32], &'a [f32], &'a [u32])>,
 {
     let n = n_global as usize;
-    let periodic = [
-        faces[0].kind == FaceType::Periodic,
-        faces[2].kind == FaceType::Periodic,
-        faces[4].kind == FaceType::Periodic,
-    ];
+    let periodic =
+        [faces[0].kind == FaceType::Periodic, faces[2].kind == FaceType::Periodic, faces[4].kind == FaceType::Periodic];
     let mut pv = vec![0.0_f32; n * PART_PV_STRIDE];
     let mut old_fj = vec![0.0_f32; n * PART_OLD_FJ_STRIDE];
     let mut active = vec![0_u32; n];
@@ -856,18 +735,13 @@ where
 
     for (orig_indices, coord_offset, pv_loc, old_fj_loc, act_loc) in sub_slices {
         let m = orig_indices.len();
-        if pv_loc.len() != m * PART_PV_STRIDE
-            || old_fj_loc.len() != m * PART_OLD_FJ_STRIDE
-            || act_loc.len() != m
-        {
+        if pv_loc.len() != m * PART_PV_STRIDE || old_fj_loc.len() != m * PART_OLD_FJ_STRIDE || act_loc.len() != m {
             return Err("gather_particles_to_global: sub-domain slice length mismatch".to_string());
         }
         for (li, &gi_u32) in orig_indices.iter().enumerate() {
             let gi = gi_u32 as usize;
             if gi >= n || seen[gi] {
-                return Err(format!(
-                    "gather_particles_to_global: invalid or duplicate global particle index {gi}"
-                ));
+                return Err(format!("gather_particles_to_global: invalid or duplicate global particle index {gi}"));
             }
             seen[gi] = true;
             let lb = li * PART_PV_STRIDE;
@@ -877,11 +751,7 @@ where
 
             let mut wrap_delta = [0.0_f32; 3];
             for ax in 0..3 {
-                let raw_g = if ax == 2 && grid.global[2] == 1 {
-                    0.5_f32
-                } else {
-                    pv_loc[lb + ax] - coord_offset[ax]
-                };
+                let raw_g = if ax == 2 && grid.global[2] == 1 { 0.5_f32 } else { pv_loc[lb + ax] - coord_offset[ax] };
                 if periodic[ax] {
                     let w = wrap_float_host(raw_g, grid.global[ax] as f32);
                     wrap_delta[ax] = w - raw_g;
@@ -889,17 +759,9 @@ where
                 } else {
                     pv[gb + ax] = raw_g;
                 }
-                pv[gb + 3 + ax] = if ax == 2 && grid.global[2] == 1 {
-                    0.0_f32
-                } else {
-                    pv_loc[lb + 3 + ax]
-                };
+                pv[gb + 3 + ax] = if ax == 2 && grid.global[2] == 1 { 0.0_f32 } else { pv_loc[lb + 3 + ax] };
 
-                old_fj[gf + ax] = if ax == 2 && grid.global[2] == 1 {
-                    0.0_f32
-                } else {
-                    old_fj_loc[lf + ax]
-                };
+                old_fj[gf + ax] = if ax == 2 && grid.global[2] == 1 { 0.0_f32 } else { old_fj_loc[lf + ax] };
                 old_fj[gf + 3 + ax] = if ax == 2 && grid.global[2] == 1 {
                     0.5_f32
                 } else {
@@ -937,10 +799,7 @@ mod tests {
 
         // Optional key=val overrides + coupled.
         let cmd2 = parse_pseed(
-            &[
-                "PSEED", "3", "10", "coupled", "2.5", "d=0.4", "vx=0.01", "vy=-0.02", "vz=0.03",
-                "e=0.75", "stride=5",
-            ],
+            &["PSEED", "3", "10", "coupled", "2.5", "d=0.4", "vx=0.01", "vy=-0.02", "vz=0.03", "e=0.75", "stride=5"],
             false,
         )
         .unwrap();
@@ -953,10 +812,7 @@ mod tests {
 
         // Free-surface + coupled returns exact §12 ERR.
         let err = parse_pseed(&["PSEED", "0", "2", "coupled", "2.0"], true).unwrap_err();
-        assert_eq!(
-            err,
-            "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive"
-        );
+        assert_eq!(err, "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive");
         // Passive with fs=1 is allowed.
         assert!(parse_pseed(&["PSEED", "0", "2", "passive", "1.0"], true).is_ok());
 
@@ -976,26 +832,12 @@ mod tests {
 
     #[test]
     fn pseed_2d_clamping_and_stride_decimation_output() {
-        let cmd = parse_pseed(
-            &[
-                "PSEED", "1", "6", "coupled", "2.0", "vx=0.02", "vy=-0.01", "vz=0.99", "stride=2",
-            ],
-            false,
-        )
-        .unwrap();
-        let coords = vec![
-            1.0, 2.0, 9.0,
-            2.0, 3.0, 8.0,
-            3.0, 4.0, 7.0,
-            4.0, 5.0, 6.0,
-            5.0, 6.0, 5.0,
-            6.0, 7.0, 4.0,
-        ];
+        let cmd =
+            parse_pseed(&["PSEED", "1", "6", "coupled", "2.0", "vx=0.02", "vy=-0.01", "vz=0.99", "stride=2"], false)
+                .unwrap();
+        let coords = vec![1.0, 2.0, 9.0, 2.0, 3.0, 8.0, 3.0, 4.0, 7.0, 4.0, 5.0, 6.0, 5.0, 6.0, 5.0, 6.0, 7.0, 4.0];
         let mut state = ParticlesState::default();
-        assert_eq!(
-            state.upsert(&cmd, coords, 1, false).unwrap(),
-            ParticleUpdateAction::Upserted { id: 1 }
-        );
+        assert_eq!(state.upsert(&cmd, coords, 1, false).unwrap(), ParticleUpdateAction::Upserted { id: 1 });
         let set = state.sets.get_mut(&1).unwrap();
         // Verify 2D clamped z = 0.5 and vz = 0.0 on all particles.
         for i in 0..6 {
@@ -1017,8 +859,7 @@ mod tests {
     #[test]
     fn saved_particle_set_roundtrip_parity() {
         let mut state = ParticlesState::default();
-        let cmd = parse_pseed(&["PSEED", "2", "3", "coupled", "3.0", "e=0.8", "stride=2"], false)
-            .unwrap();
+        let cmd = parse_pseed(&["PSEED", "2", "3", "coupled", "3.0", "e=0.8", "stride=2"], false).unwrap();
         let coords = vec![1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5];
         state.upsert(&cmd, coords, 16, false).unwrap();
         let set = state.sets.get_mut(&2).unwrap();
@@ -1047,9 +888,7 @@ mod tests {
 
     #[test]
     fn multidomain_migration_binning_preserves_orig_idx_and_periodic_fj() {
-        let grid =
-            plan_decomposition(20, 8, 1, LatticeKind::D2Q9, false, 2, 1, Some([2, 1, 1]), 0, 0)
-                .unwrap();
+        let grid = plan_decomposition(20, 8, 1, LatticeKind::D2Q9, false, 2, 1, Some([2, 1, 1]), 0, 0).unwrap();
         let faces = [FaceConfig::default(); 6];
         let mut state = ParticlesState::default();
         let cmd = parse_pseed(&["PSEED", "0", "3", "coupled", "2.0"], false).unwrap();
@@ -1076,9 +915,9 @@ mod tests {
             &grid,
             &faces,
             set.n,
-            [b0, b1]
-                .iter()
-                .map(|b| (b.orig_indices.as_slice(), b.coord_offset, b.pv.as_slice(), b.old_fj.as_slice(), b.active.as_slice())),
+            [b0, b1].iter().map(|b| {
+                (b.orig_indices.as_slice(), b.coord_offset, b.pv.as_slice(), b.old_fj.as_slice(), b.active.as_slice())
+            }),
         )
         .unwrap();
         // Particle 1 wrapped cleanly to x = 0.3 in global coordinates, with continuous old_fj ox = 0.3!
@@ -1107,9 +946,7 @@ mod tests {
 
     #[test]
     fn dep_field_parsing_and_normalization_avoids_underflow() {
-        let cmd_u =
-            parse_dep_field(&["DEP_FIELD", "2", "1.5e-24", "uniform", "2.0e16", "-3.0e16", "0.0"])
-                .unwrap();
+        let cmd_u = parse_dep_field(&["DEP_FIELD", "2", "1.5e-24", "uniform", "2.0e16", "-3.0e16", "0.0"]).unwrap();
         let cfg_u = DepFieldCfg::from_command(&cmd_u, None, 1).unwrap();
         assert!(cfg_u.enabled);
         assert!((cfg_u.f_uniform[0] - 3.0e-8_f32).abs() < 1e-13);
@@ -1117,9 +954,7 @@ mod tests {
         assert_eq!(cfg_u.f_uniform[2], 0.0);
 
         // Negative CM prefactor (nDEP) is allowed.
-        let cmd_n =
-            parse_dep_field(&["DEP_FIELD", "2", "-1.0e-24", "uniform", "1.0e16", "0.0", "0.0"])
-                .unwrap();
+        let cmd_n = parse_dep_field(&["DEP_FIELD", "2", "-1.0e-24", "uniform", "1.0e16", "0.0", "0.0"]).unwrap();
         let cfg_n = DepFieldCfg::from_command(&cmd_n, None, 1).unwrap();
         assert!(cfg_n.f_uniform[0] < 0.0);
 

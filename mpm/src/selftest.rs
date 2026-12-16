@@ -142,16 +142,10 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
             tg.elapsed().as_secs_f64()
         );
         if mass_err_gpu > 1e-4 {
-            return Err(format!(
-                "GPU[{}] mass conservation error too large: {mass_err_gpu:.3e}",
-                dev.id
-            ));
+            return Err(format!("GPU[{}] mass conservation error too large: {mass_err_gpu:.3e}", dev.id));
         }
         if com_diff > 0.015 {
-            return Err(format!(
-                "GPU[{}] COM diverged from CPU reference by {com_diff:.3e} m",
-                dev.id
-            ));
+            return Err(format!("GPU[{}] COM diverged from CPU reference by {com_diff:.3e} m", dev.id));
         }
     }
 

@@ -27,11 +27,24 @@ pub struct MeshGeometry {
 impl MeshGeometry {
     /// Uploads `mesh` and builds the pipelines of the selected path (falling back from MS to CX to CPU when a pipeline does
     /// not build). With the CPU path no pipeline exists: [`record`](Self::record) fails and the caller projects on the CPU.
-    pub fn new(rd: &RenderDevice, mesh: &GeoMesh, color: wgpu::TextureFormat, depth: wgpu::TextureFormat, samples: u32) -> Self {
+    pub fn new(
+        rd: &RenderDevice,
+        mesh: &GeoMesh,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Self {
         Self::with_choice(rd, mesh, color, depth, samples, select_path(rd))
     }
 
-    pub fn with_choice(rd: &RenderDevice, mesh: &GeoMesh, color: wgpu::TextureFormat, depth: wgpu::TextureFormat, samples: u32, mut choice: PathChoice) -> Self {
+    pub fn with_choice(
+        rd: &RenderDevice,
+        mesh: &GeoMesh,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        samples: u32,
+        mut choice: PathChoice,
+    ) -> Self {
         let geo = GeoGpu::upload(rd, mesh);
         let mut ms = None;
         let cx = OnceLock::new();
@@ -50,7 +63,15 @@ impl MeshGeometry {
                 Err(e) => choice = choice.fallback(GeometryPath::Cpu, &e),
             }
         }
-        Self { choice, geo, ms, cx, triangles: mesh.triangles.clone(), formats: (color, depth, samples), origin: mesh.origin }
+        Self {
+            choice,
+            geo,
+            ms,
+            cx,
+            triangles: mesh.triangles.clone(),
+            formats: (color, depth, samples),
+            origin: mesh.origin,
+        }
     }
 
     /// The path in use after the fallbacks, with the reason.
@@ -84,14 +105,28 @@ impl MeshGeometry {
     fn cx(&self, rd: &RenderDevice) -> Result<&Cx, String> {
         let (color, depth, samples) = self.formats;
         let n_tris = self.triangles.len() as u32;
-        self.cx.get_or_init(|| Cx::new_msaa(rd, &self.geo, n_tris, color, depth, samples)).as_ref().map_err(|e| e.clone())
+        self.cx
+            .get_or_init(|| Cx::new_msaa(rd, &self.geo, n_tris, color, depth, samples))
+            .as_ref()
+            .map_err(|e| e.clone())
     }
 
     /// Records one frame into `color` / `depth` (multisampled `color` resolves into `resolve`). Err on the CPU path.
-    pub fn record(&self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView, clear: wgpu::Color) -> Result<(), String> {
+    pub fn record(
+        &self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        resolve: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        clear: wgpu::Color,
+    ) -> Result<(), String> {
         match self.choice.path {
             GeometryPath::Ms => {
-                self.ms.as_ref().ok_or("the MS path was not built")?.record_resolve(rd, enc, color, resolve, depth, clear);
+                self.ms
+                    .as_ref()
+                    .ok_or("the MS path was not built")?
+                    .record_resolve(rd, enc, color, resolve, depth, clear);
                 Ok(())
             }
             GeometryPath::Cx => {

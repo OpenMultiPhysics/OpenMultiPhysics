@@ -11,9 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::constraints::{Collider, VbdConfig, VbdProblem, VbdStepStats};
 use crate::cpu::CpuVbdSolver;
-use crate::gpu::{
-    DeviceSummary, GpuVbdSolver, available_runtimes, enumerate_devices, select_best_device,
-};
+use crate::gpu::{DeviceSummary, GpuVbdSolver, available_runtimes, enumerate_devices, select_best_device};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -225,20 +223,13 @@ impl SolverInstance {
 }
 
 fn write_json_line<W: Write, T: Serialize>(out: &mut W, msg: &T) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    serde_json::to_writer(&mut *out, msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     out.write_all(b"\n")?;
     out.flush()
 }
 
 fn write_err<W: Write>(out: &mut W, err: impl Into<String>) -> io::Result<()> {
-    write_json_line(
-        out,
-        &ErrReply {
-            ok: false,
-            error: err.into(),
-        },
-    )
+    write_json_line(out, &ErrReply { ok: false, error: err.into() })
 }
 
 /// Runs the JSON-line server loop over stdin and stdout until `quit` or EOF.
@@ -279,11 +270,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
         match req {
             Request::Hello => {
                 let runtimes = available_runtimes();
-                let devices = enumerate_devices()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(DeviceSummary::from)
-                    .collect();
+                let devices = enumerate_devices().unwrap_or_default().iter().map(DeviceSummary::from).collect();
                 write_json_line(
                     writer,
                     &HelloReply {
@@ -304,12 +291,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                     write_err(writer, e)?;
                 }
             },
-            Request::Init {
-                id,
-                backend,
-                device,
-                spec,
-            } => {
+            Request::Init { id, backend, device, spec } => {
                 let problem = match VbdProblem::from_config(&spec) {
                     Ok(p) => p,
                     Err(e) => {
@@ -321,11 +303,9 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                 let num_colors = problem.coloring.num_colors;
 
                 let (inst, active_backend, device_name) = match backend {
-                    BackendRequest::Cpu => (
-                        SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))),
-                        "cpu",
-                        "CPU Rayon".to_string(),
-                    ),
+                    BackendRequest::Cpu => {
+                        (SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))), "cpu", "CPU Rayon".to_string())
+                    }
                     BackendRequest::Gpu => {
                         let dev = match select_best_device(device) {
                             Ok(d) => d,
@@ -334,12 +314,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                                 continue;
                             }
                         };
-                        let dev_name = format!(
-                            "{} ({}/{})",
-                            dev.name,
-                            dev.runtime.as_str(),
-                            dev.backend.as_str()
-                        );
+                        let dev_name = format!("{} ({}/{})", dev.name, dev.runtime.as_str(), dev.backend.as_str());
                         match GpuVbdSolver::new(problem, dev) {
                             Ok(s) => (SolverInstance::Gpu(Box::new(s)), "gpu", dev_name),
                             Err(e) => {
@@ -350,18 +325,11 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                     }
                     BackendRequest::Auto => match select_best_device(device) {
                         Ok(dev) => {
-                            let dev_name = format!(
-                                "{} ({}/{})",
-                                dev.name,
-                                dev.runtime.as_str(),
-                                dev.backend.as_str()
-                            );
+                            let dev_name = format!("{} ({}/{})", dev.name, dev.runtime.as_str(), dev.backend.as_str());
                             match GpuVbdSolver::new(problem.clone(), dev) {
                                 Ok(s) => (SolverInstance::Gpu(Box::new(s)), "gpu", dev_name),
                                 Err(err) => {
-                                    eprintln!(
-                                        "omp-vbd: GPU init failed ({err}); falling back to CPU Rayon"
-                                    );
+                                    eprintln!("omp-vbd: GPU init failed ({err}); falling back to CPU Rayon");
                                     (
                                         SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))),
                                         "cpu",
@@ -370,11 +338,9 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                                 }
                             }
                         }
-                        Err(_) => (
-                            SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))),
-                            "cpu",
-                            "CPU Rayon".to_string(),
-                        ),
+                        Err(_) => {
+                            (SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))), "cpu", "CPU Rayon".to_string())
+                        }
                     },
                 };
 
@@ -382,26 +348,10 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                 instances.insert(id, inst);
                 write_json_line(
                     writer,
-                    &InitReply {
-                        ok: true,
-                        id,
-                        backend: active_backend,
-                        device_name,
-                        vertex_count,
-                        num_colors,
-                        stats,
-                    },
+                    &InitReply { ok: true, id, backend: active_backend, device_name, vertex_count, num_colors, stats },
                 )?;
             }
-            Request::Step {
-                id,
-                dt,
-                gravity,
-                colliders,
-                substeps,
-                iterations,
-                want_positions,
-            } => {
+            Request::Step { id, dt, gravity, colliders, substeps, iterations, want_positions } => {
                 let Some(inst) = instances.get_mut(&id) else {
                     write_err(writer, format!("unknown VBD instance id {id}"))?;
                     continue;
@@ -419,16 +369,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                         } else {
                             None
                         };
-                        write_json_line(
-                            writer,
-                            &StepReply {
-                                ok: true,
-                                id,
-                                stats,
-                                wrenches,
-                                positions,
-                            },
-                        )?;
+                        write_json_line(writer, &StepReply { ok: true, id, stats, wrenches, positions })?;
                     }
                     Err(e) => {
                         write_err(writer, e)?;
@@ -452,15 +393,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                 } else {
                     None
                 };
-                write_json_line(
-                    writer,
-                    &StateReply {
-                        ok: true,
-                        id,
-                        stats,
-                        positions,
-                    },
-                )?;
+                write_json_line(writer, &StateReply { ok: true, id, stats, positions })?;
             }
             Request::GetPositions { id, compact } => {
                 let Some(inst) = instances.get(&id) else {
@@ -483,22 +416,12 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                             encode_base64_into(&raw_b64_bytes, &mut b64_buf);
                             write_json_line(
                                 writer,
-                                &PositionsReply {
-                                    ok: true,
-                                    id,
-                                    positions: None,
-                                    positions_b64: Some(&b64_buf),
-                                },
+                                &PositionsReply { ok: true, id, positions: None, positions_b64: Some(&b64_buf) },
                             )?;
                         } else {
                             write_json_line(
                                 writer,
-                                &PositionsReply {
-                                    ok: true,
-                                    id,
-                                    positions: Some(positions),
-                                    positions_b64: None,
-                                },
+                                &PositionsReply { ok: true, id, positions: Some(positions), positions_b64: None },
                             )?;
                         }
                     }

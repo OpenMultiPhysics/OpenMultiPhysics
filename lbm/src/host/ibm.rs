@@ -125,7 +125,6 @@ impl IbmState {
 
     /// Parses/validates `IBM id n cx cy cz vx vy vz wx wy wz mode` + `n * 10 f32` payload
     /// (`lbm/PROTOCOL.md`).
-    #[allow(clippy::too_many_arguments)]
     pub fn upsert(
         &mut self,
         id: i64,
@@ -141,10 +140,7 @@ impl IbmState {
         fs: bool,
     ) -> Result<IbmUpdateAction, String> {
         if fs {
-            return Err(
-                "IBM: immersed boundary markers are not supported with free surface (fs=1)"
-                    .to_string(),
-            );
+            return Err("IBM: immersed boundary markers are not supported with free surface (fs=1)".to_string());
         }
         if !(0..=MAX_IBM_ID).contains(&id) {
             return Err(format!("IBM: id must be 0 ... {MAX_IBM_ID}"));
@@ -156,8 +152,7 @@ impl IbmState {
             return Err("IBM: marker payload length mismatch".to_string());
         }
 
-        const FIELD_NAMES: [&str; IBM_MK_STRIDE] =
-            ["x", "y", "z", "vx", "vy", "vz", "area", "nx", "ny", "nz"];
+        const FIELD_NAMES: [&str; IBM_MK_STRIDE] = ["x", "y", "z", "vx", "vy", "vz", "area", "nx", "ny", "nz"];
         for (i, &val) in payload.iter().enumerate() {
             if !val.is_finite() {
                 return Err(format!(
@@ -168,9 +163,7 @@ impl IbmState {
             }
         }
         if c0.iter().chain(v.iter()).chain(w.iter()).any(|val| !val.is_finite()) {
-            return Err(format!(
-                "IBM: the reference point or rigid motion of set {id} is not finite"
-            ));
+            return Err(format!("IBM: the reference point or rigid motion of set {id} is not finite"));
         }
         if !(0..=7).contains(&mode) {
             return Err("IBM: mode must be 0 ... 7".to_string());
@@ -194,10 +187,7 @@ impl IbmState {
             return Ok(IbmUpdateAction::Removed);
         }
 
-        let s = self
-            .sets
-            .entry(id_i32)
-            .or_insert_with(|| IbmSet::new(id_i32));
+        let s = self.sets.entry(id_i32).or_insert_with(|| IbmSet::new(id_i32));
         let keep = started && s.allocated && s.n == n as u32 && s.mode == mode as u32;
         s.n = n as u32;
         s.mode = mode as u32;
@@ -236,11 +226,7 @@ pub fn ibm_rotate(a: [f32; 3], v: [f32; 3]) -> [f32; 3] {
     let s = th.sin();
     let kv = cross3(k, v);
     let kd = (k[0] * v[0] + k[1] * v[1] + k[2] * v[2]) * (1.0 - c);
-    [
-        v[0] * c + kv[0] * s + k[0] * kd,
-        v[1] * c + kv[1] * s + k[1] * kd,
-        v[2] * c + kv[2] * s + k[2] * kd,
-    ]
+    [v[0] * c + kv[0] * s + k[0] * kd, v[1] * c + kv[1] * s + k[1] * kd, v[2] * c + kv[2] * s + k[2] * kd]
 }
 
 /// Evaluates marker `i` world position `X`, velocity `V`, and area-weighted outward normal `a*n`
@@ -262,11 +248,7 @@ pub fn marker_pose_and_area_normal(
 
     let r0 = [x0[0] - c0[0], x0[1] - c0[1], x0[2] - c0[2]];
     let wr = cross3(w, r0);
-    let vr = [
-        v0[0] - (v[0] + wr[0]),
-        v0[1] - (v[1] + wr[1]),
-        v0[2] - (v[2] + wr[2]),
-    ];
+    let vr = [v0[0] - (v[0] + wr[0]), v0[1] - (v[1] + wr[1]), v0[2] - (v[2] + wr[2])];
     let phi = [w[0] * k, w[1] * k, w[2] * k];
     let ck = [c0[0] + v[0] * k, c0[1] + v[1] * k, c0[2] + v[2] * k];
     let r_disp = [r0[0] + vr[0] * k, r0[1] + vr[1] * k, r0[2] + vr[2] * k];
@@ -275,11 +257,7 @@ pub fn marker_pose_and_area_normal(
 
     let wxr = cross3(w, rot_r);
     let rot_vr = ibm_rotate(phi, vr);
-    let vel = [
-        v[0] + wxr[0] + rot_vr[0],
-        v[1] + wxr[1] + rot_vr[1],
-        v[2] + wxr[2] + rot_vr[2],
-    ];
+    let vel = [v[0] + wxr[0] + rot_vr[0], v[1] + wxr[1] + rot_vr[1], v[2] + wxr[2] + rot_vr[2]];
     let rot_n = ibm_rotate(phi, n0);
     let an = [rot_n[0] * area, rot_n[1] * area, rot_n[2] * area];
     (x, vel, an)
@@ -299,17 +277,12 @@ pub fn enclosed_points_and_box(
         return None;
     }
     let k = t_now.saturating_sub(set.t0) as f32;
-    let ck = [
-        set.c0[0] + set.v[0] * k,
-        set.c0[1] + set.v[1] * k,
-        set.c0[2] + set.v[2] * k,
-    ];
+    let ck = [set.c0[0] + set.v[0] * k, set.c0[1] + set.v[1] * k, set.c0[2] + set.v[2] * k];
     let mut pts = Vec::with_capacity((set.n as usize) * 6);
     let mut lo = [1e30_f32; 3];
     let mut hi = [-1e30_f32; 3];
     for i in 0..set.n as usize {
-        let (x, _, an) =
-            marker_pose_and_area_normal(&set.markers, i, set.c0, set.v, set.w, k);
+        let (x, _, an) = marker_pose_and_area_normal(&set.markers, i, set.c0, set.v, set.w, k);
         pts.extend_from_slice(&[x[0], x[1], x[2], an[0], an[1], an[2]]);
         for c in 0..3 {
             lo[c] = lo[c].min(x[c]);
@@ -365,13 +338,7 @@ pub fn collect_set_averages(set: &mut IbmSet, dms: &[f32], dtot: &[f32]) {
 pub fn format_ibmt_line(set: &IbmSet) -> String {
     format!(
         "@@OMP IBMT {} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9}",
-        set.id,
-        set.force[0],
-        set.force[1],
-        set.force[2],
-        set.torque[0],
-        set.torque[1],
-        set.torque[2]
+        set.id, set.force[0], set.force[1], set.force[2], set.torque[0], set.torque[1], set.torque[2]
     )
 }
 
@@ -399,11 +366,7 @@ pub fn format_ibmp_line(set: &IbmSet) -> String {
 
 #[inline]
 fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[cfg(test)]
@@ -417,39 +380,14 @@ mod tests {
         assert!(st.configure(4, 9.0).is_err());
         st.configure(4, 1.5).unwrap();
 
-        let payload = vec![
-            3.0, 4.0, 9.0, 0.01, -0.02, 0.5, 1.0, 0.0, 1.0, 0.7,
-        ];
-        assert!(st
-            .upsert(
-                0,
-                1,
-                [3.0, 4.0, 5.0],
-                [0.0, 0.0, 1.0],
-                [0.1, 0.2, 0.3],
-                4,
-                payload.clone(),
-                1,
-                0,
-                false,
-                true,
-            )
-            .is_err());
+        let payload = vec![3.0, 4.0, 9.0, 0.01, -0.02, 0.5, 1.0, 0.0, 1.0, 0.7];
+        assert!(
+            st.upsert(0, 1, [3.0, 4.0, 5.0], [0.0, 0.0, 1.0], [0.1, 0.2, 0.3], 4, payload.clone(), 1, 0, false, true,)
+                .is_err()
+        );
 
         let act = st
-            .upsert(
-                0,
-                1,
-                [3.0, 4.0, 5.0],
-                [0.0, 0.0, 1.0],
-                [0.1, 0.2, 0.3],
-                4,
-                payload,
-                1,
-                10,
-                false,
-                false,
-            )
+            .upsert(0, 1, [3.0, 4.0, 5.0], [0.0, 0.0, 1.0], [0.1, 0.2, 0.3], 4, payload, 1, 10, false, false)
             .unwrap();
         assert_eq!(act, IbmUpdateAction::Reallocate { id: 0 });
         let s = &st.sets[&0];
@@ -483,8 +421,7 @@ mod tests {
         let set = st.sets.get_mut(&0).unwrap();
         set.allocated = true;
 
-        let (x, _v, an) =
-            marker_pose_and_area_normal(&set.markers, 0, set.c0, set.v, set.w, 1.0);
+        let (x, _v, an) = marker_pose_and_area_normal(&set.markers, 0, set.c0, set.v, set.w, 1.0);
         assert!((x[0] - 4.0).abs() < 1e-5);
         assert!((x[1] - 5.0).abs() < 1e-5);
         assert!((an[1] - 1.0).abs() < 1e-5);
@@ -505,27 +442,19 @@ mod tests {
         let mut st = IbmState::default();
         let mk = |n: usize| vec![1.0_f32; n * IBM_MK_STRIDE];
 
-        let act = st
-            .upsert(2, 3, [0.0; 3], [0.0; 3], [0.0; 3], 0, mk(3), 4, 0, true, false)
-            .unwrap();
+        let act = st.upsert(2, 3, [0.0; 3], [0.0; 3], [0.0; 3], 0, mk(3), 4, 0, true, false).unwrap();
         assert_eq!(act, IbmUpdateAction::Reallocate { id: 2 });
         st.sets.get_mut(&2).unwrap().allocated = true;
 
-        let act = st
-            .upsert(2, 3, [1.0, 0.0, 0.0], [0.0; 3], [0.0; 3], 0, mk(3), 4, 5, true, false)
-            .unwrap();
+        let act = st.upsert(2, 3, [1.0, 0.0, 0.0], [0.0; 3], [0.0; 3], 0, mk(3), 4, 5, true, false).unwrap();
         assert_eq!(act, IbmUpdateAction::KeepForces { id: 2 });
 
-        let act = st
-            .upsert(2, 4, [0.0; 3], [0.0; 3], [0.0; 3], 0, mk(4), 4, 6, true, false)
-            .unwrap();
+        let act = st.upsert(2, 4, [0.0; 3], [0.0; 3], [0.0; 3], 0, mk(4), 4, 6, true, false).unwrap();
         assert_eq!(act, IbmUpdateAction::Reallocate { id: 2 });
         assert!(!st.sets[&2].allocated);
         assert_eq!(st.sets[&2].n, 4);
 
-        let act = st
-            .upsert(2, 0, [0.0; 3], [0.0; 3], [0.0; 3], 0, Vec::new(), 4, 7, true, false)
-            .unwrap();
+        let act = st.upsert(2, 0, [0.0; 3], [0.0; 3], [0.0; 3], 0, Vec::new(), 4, 7, true, false).unwrap();
         assert_eq!(act, IbmUpdateAction::Removed);
         assert!(!st.sets.contains_key(&2));
     }

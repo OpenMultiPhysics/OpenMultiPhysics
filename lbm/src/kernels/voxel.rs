@@ -21,11 +21,11 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_MOVING, CELL_SOLID};
+use crate::flags::{CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, lattice_neighbor_indices,
-    lattice_neighbor_indices_linear, decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx,
-    lattice_cy, lattice_cz, lattice_q, lattice_w, load_neighbor_idx, store_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, decode_ddf_elem, encode_ddf_elem, esoteric_slot,
+    lattice_cx, lattice_cy, lattice_cz, lattice_neighbor_indices, lattice_neighbor_indices_linear, lattice_q,
+    lattice_w, load_neighbor_idx, store_neighbor_idx,
 };
 use crate::lattice::opposite;
 
@@ -37,13 +37,8 @@ const CELL_MAX_GROUPS: u32 = 32768;
 
 #[inline]
 fn cell_list_dispatch(n_cells: u32) -> (CubeCount, CubeDim) {
-    let n_groups = n_cells
-        .div_ceil(CELL_WORKGROUP)
-        .clamp(1, CELL_MAX_GROUPS);
-    (
-        CubeCount::Static(n_groups, 1, 1),
-        CubeDim::new_1d(CELL_WORKGROUP),
-    )
+    let n_groups = n_cells.div_ceil(CELL_WORKGROUP).clamp(1, CELL_MAX_GROUPS);
+    (CubeCount::Static(n_groups, 1, 1), CubeDim::new_1d(CELL_WORKGROUP))
 }
 
 /// 3D tiled column ray-parity kernel (16×16 tiles, 256-triangle shared-memory batches,
@@ -158,8 +153,7 @@ pub fn rasterize_mesh_to_cells_kernel(
                             let in20 = e20 > 0.0_f32 || (tl20 && e20 == 0.0_f32);
 
                             if in01 && in12 && in20 {
-                                let z_hit =
-                                    z0v + (e20 * (z1v - z0v) + e01 * (z2v - z0v)) / det;
+                                let z_hit = z0v + (e20 * (z1v - z0v) + e01 * (z2v - z0v)) / det;
                                 if z_hit <= slab_f - 0.5_f32 {
                                     if first_slab {
                                         parity_init ^= 1u32;
@@ -195,11 +189,8 @@ pub fn rasterize_mesh_to_cells_kernel(
             let mut p = parity_init;
             let mut bit_idx = 0u32;
             while bit_idx < slab_len {
-                let b = if bit_idx < 32u32 {
-                    (mask_lo >> bit_idx) & 1u32
-                } else {
-                    (mask_hi >> (bit_idx - 32u32)) & 1u32
-                };
+                let b =
+                    if bit_idx < 32u32 { (mask_lo >> bit_idx) & 1u32 } else { (mask_hi >> (bit_idx - 32u32)) & 1u32 };
                 p ^= b;
                 if (p & 1u32) != 0u32 {
                     let lz = slab_offset + bit_idx;
@@ -287,11 +278,7 @@ pub fn rasterize_poly_to_cells_kernel(
         let mut p = parity_init;
         let mut bit_idx = 0u32;
         while bit_idx < slab_len {
-            let b = if bit_idx < 32u32 {
-                (mask_lo >> bit_idx) & 1u32
-            } else {
-                (mask_hi >> (bit_idx - 32u32)) & 1u32
-            };
+            let b = if bit_idx < 32u32 { (mask_lo >> bit_idx) & 1u32 } else { (mask_hi >> (bit_idx - 32u32)) & 1u32 };
             p ^= b;
             if (p & 1u32) != 0u32 {
                 let ly = slab_offset + bit_idx;
@@ -362,11 +349,7 @@ pub fn classify_moving_cells_kernel(
         }
     }
 
-    let new_bo = if has_moving {
-        comptime!(CELL_MOVING)
-    } else {
-        comptime!(CELL_FLUID)
-    };
+    let new_bo = if has_moving { comptime!(CELL_MOVING) } else { comptime!(CELL_FLUID) };
     if new_bo != bo {
         flags[n] = (old_flag & comptime!(!MASK_BOUNDARY)) | new_bo;
     }
@@ -416,8 +399,7 @@ pub fn force_cells_kernel<F: Float>(
             let wetted = if comptime!(fs) {
                 let phase = f_nb & comptime!(FS_MASK);
                 (f_nb & comptime!(MASK_BOUNDARY)) != comptime!(CELL_SOLID)
-                    && (phase == comptime!(FS_FLUID)
-                        || (phase == comptime!(FS_INTERFACE) && phi[nb] > 0.0_f32))
+                    && (phase == comptime!(FS_FLUID) || (phase == comptime!(FS_INTERFACE) && phi[nb] > 0.0_f32))
             } else {
                 (f_nb & comptime!(MASK_BOUNDARY)) != comptime!(CELL_SOLID)
             };
@@ -508,13 +490,9 @@ pub fn pool_cells_kernel<F: Float>(
                     if (fs_nb & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                         if comptime!(fs) {
                             let opp = comptime!(opposite(i));
-                            let g_out_cell =
-                                *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(opp)));
+                            let g_out_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(opp)));
                             let g_out_slot = comptime!(esoteric_slot(opp, parity));
-                            f_sh = decode_ddf_elem::<F>(
-                                fi[g_out_cell + g_out_slot * n_cells_tot],
-                                fp16s,
-                            );
+                            f_sh = decode_ddf_elem::<F>(fi[g_out_cell + g_out_slot * n_cells_tot], fp16s);
                         }
                         let cx = comptime!(lattice_cx(lattice, i) as f32);
                         let cy = comptime!(lattice_cy(lattice, i) as f32);
@@ -560,8 +538,7 @@ pub fn pool_cells_kernel<F: Float>(
                 let s_bo = fs_nb & comptime!(MASK_BOUNDARY);
                 let phase = fs_nb & comptime!(FS_MASK);
                 let wetted = if comptime!(fs) {
-                    phase == comptime!(FS_FLUID)
-                        || (phase == comptime!(FS_INTERFACE) && phi[s] > 0.0_f32)
+                    phase == comptime!(FS_FLUID) || (phase == comptime!(FS_INTERFACE) && phi[s] > 0.0_f32)
                 } else {
                     s_bo != comptime!(CELL_SOLID)
                 };
@@ -775,12 +752,7 @@ pub fn add_mass_kernel<F: Float>(
 
 /// Scatter-writes SoA velocity `u` for a cell index list.
 #[cube(launch_unchecked)]
-pub fn set_u_cells_kernel(
-    u: &mut [f32],
-    cells: &[u32],
-    u_xyz: &[f32],
-    n_cells_tot: u32,
-) {
+pub fn set_u_cells_kernel(u: &mut [f32], cells: &[u32], u_xyz: &[f32], n_cells_tot: u32) {
     let n_listed = cells.len();
     let n_tot = n_cells_tot as usize;
     let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
@@ -843,7 +815,6 @@ pub fn add_uniform_force_kernel(
 
 /// Voxelizes a 3D triangle mesh over clamped box `[box_min..box_max)` into `inside_mask`,
 /// OR-accumulating `1` for inside cells across periodic image calls.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_rasterize_mesh_to_cells(
     client: &Client,
     nx: u32,
@@ -893,7 +864,6 @@ pub fn launch_rasterize_mesh_to_cells(
 
 /// Voxelizes a 2D closed polygon over clamped box `[box_min..box_max)` into `inside_mask`,
 /// OR-accumulating `1` for inside cells across periodic image calls.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_rasterize_poly_to_cells(
     client: &Client,
     nx: u32,
@@ -947,11 +917,7 @@ pub fn launch_classify_moving_cells_sub(
     if n_cells == 0 || ibox.cells() == 0 {
         return;
     }
-    debug_assert!(
-        ibox.hx + ibox.inx <= cfg.nx
-            && ibox.hy + ibox.iny <= cfg.ny
-            && ibox.hz + ibox.inz <= cfg.nz
-    );
+    debug_assert!(ibox.hx + ibox.inx <= cfg.nx && ibox.hy + ibox.iny <= cfg.ny && ibox.hz + ibox.inz <= cfg.nz);
     let lattice = cfg.lattice_code();
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
@@ -976,23 +942,11 @@ pub fn launch_classify_moving_cells_sub(
 }
 
 /// Updates `CELL_MOVING` flags across the entire grid for fluid cells adjacent to moving `CELL_SOLID` neighbors.
-pub fn launch_classify_moving_cells(
-    client: &Client,
-    cfg: CoreLaunchCfg,
-    flags: &Handle,
-    u: &Handle,
-) {
-    launch_classify_moving_cells_sub(
-        client,
-        cfg,
-        flags,
-        u,
-        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-    );
+pub fn launch_classify_moving_cells(client: &Client, cfg: CoreLaunchCfg, flags: &Handle, u: &Handle) {
+    launch_classify_moving_cells_sub(client, cfg, flags, u, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
 }
 
 /// Computes Wen et al. (2014) Galilean-invariant momentum exchange over `cells[0..n_cells]`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_force_cells_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1071,7 +1025,6 @@ pub fn launch_force_cells_ext(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn launch_force_cells(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1086,13 +1039,10 @@ pub fn launch_force_cells(
     out_fz: &Handle,
     accumulate: bool,
 ) {
-    launch_force_cells_ext(
-        client, cfg, t, fi, flags, u, None, cells, n_cells, out_fx, out_fy, out_fz, accumulate,
-    );
+    launch_force_cells_ext(client, cfg, t, fi, flags, u, None, cells, n_cells, out_fx, out_fy, out_fz, accumulate);
 }
 
 /// Computes per-cell pool `(mass, px, py, pz)` into `out_pool` (`4 * n_cells` floats).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pool_cells(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1108,7 +1058,6 @@ pub fn launch_pool_cells(
 }
 
 /// Like [`launch_pool_cells`]; with `fs_phi` set, only wetted free-surface links contribute.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pool_cells_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1179,7 +1128,6 @@ pub fn launch_pool_cells_ext(
 }
 
 /// Adjusts bounce-back DDFs in transit through persistent `CELL_SOLID` cells after velocity change `du_xyz`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_wall_dv(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1238,7 +1186,6 @@ pub fn launch_wall_dv(
 }
 
 /// Refills newly uncovered fluid cells with equilibrium at supplied `refill_rho` and `u_old`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_refill(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1306,7 +1253,6 @@ pub fn launch_refill(
 }
 
 /// Adds rest-equilibrium mass `dm[k]` to incoming DDF slots of fluid cells `cells[k]`.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_add_mass(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1392,13 +1338,7 @@ pub fn launch_set_u_cells(
 
 /// Adds the uniform force density `df` to the interior cells `ibox` of the SoA `f_field` of a lattice of padded
 /// extent `padded` (`3 × padded cells` floats). Unsplit lattice: `InteriorBox::full`.
-pub fn launch_add_uniform_force(
-    client: &Client,
-    padded: [u32; 3],
-    ibox: InteriorBox,
-    f_field: &Handle,
-    df: [f32; 3],
-) {
+pub fn launch_add_uniform_force(client: &Client, padded: [u32; 3], ibox: InteriorBox, f_field: &Handle, df: [f32; 3]) {
     let n_int = ibox.cells();
     if n_int == 0 || (df[0] == 0.0 && df[1] == 0.0 && df[2] == 0.0) {
         return;
@@ -1486,11 +1426,7 @@ pub fn force_reduce_objects_kernel(
 
         let mut rx = (cx as f32) + 0.5_f32 - c_ref_x;
         let mut ry = (cy as f32) + 0.5_f32 - c_ref_y;
-        let z_pos = if nz == 1u32 {
-            0.5_f32
-        } else {
-            (cz as f32) + 0.5_f32
-        };
+        let z_pos = if nz == 1u32 { 0.5_f32 } else { (cz as f32) + 0.5_f32 };
         let mut rz = z_pos - c_ref_z;
 
         if (periodic_mask & 1u32) != 0u32 {
@@ -1575,7 +1511,6 @@ pub fn force_reduce_objects_kernel(
 }
 
 /// Dispatches `force_reduce_objects_kernel` for `n_objs` objects into `out` (`6 * n_objs` floats).
-#[allow(clippy::too_many_arguments)]
 pub fn launch_force_reduce_objects(
     client: &Client,
     cfg: CoreLaunchCfg,

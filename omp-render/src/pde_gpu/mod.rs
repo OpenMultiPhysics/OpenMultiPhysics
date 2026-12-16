@@ -23,8 +23,5 @@ fn try_solve_f64(
 
 /// Registers the `wgpu` GPU PDE backend with `omp_core::pde::gpu`.
 pub fn register() {
-    omp_core::pde::gpu::register_backend(omp_core::pde::gpu::GpuBackend {
-        status: native::status,
-        try_solve_f64,
-    });
+    omp_core::pde::gpu::register_backend(omp_core::pde::gpu::GpuBackend { status: native::status, try_solve_f64 });
 }

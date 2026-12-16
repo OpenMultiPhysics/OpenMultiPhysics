@@ -9,11 +9,10 @@ use crate::domain::decomp::{DomainGrid, SubDomainSpec};
 use crate::domain::halo::HaloPlan;
 use crate::gpu::staging::HostStaging;
 use crate::kernels::halo::{
-    DdfCrossingPlan, face_stride, hydro_crossing_plan, launch_copy_add_f32_slab_direct,
-    launch_copy_ddf_face_direct, launch_copy_f32_slab_direct, launch_copy_u32_slab_direct,
-    launch_pack_ddf_face, launch_pack_f32_slab, launch_pack_u32_slab, launch_pack_zero_f32_slab,
-    launch_unpack_add_f32_slab, launch_unpack_ddf_face, launch_unpack_f32_slab,
-    launch_unpack_u32_slab, thermal_crossing_plan,
+    DdfCrossingPlan, face_stride, hydro_crossing_plan, launch_copy_add_f32_slab_direct, launch_copy_ddf_face_direct,
+    launch_copy_f32_slab_direct, launch_copy_u32_slab_direct, launch_pack_ddf_face, launch_pack_f32_slab,
+    launch_pack_u32_slab, launch_pack_zero_f32_slab, launch_unpack_add_f32_slab, launch_unpack_ddf_face,
+    launch_unpack_f32_slab, launch_unpack_u32_slab, thermal_crossing_plan,
 };
 use crate::lattice::{LatticeKind, ThermalLatticeKind};
 
@@ -39,10 +38,7 @@ pub struct HaloExchanger {
 impl HaloExchanger {
     /// Creates a new exchanger for `plan` with an empty staging cache.
     pub fn new(plan: HaloPlan) -> Self {
-        Self {
-            plan,
-            staging: BTreeMap::new(),
-        }
+        Self { plan, staging: BTreeMap::new() }
     }
 
     /// Returns the underlying sequential halo plan.
@@ -86,11 +82,7 @@ impl HaloExchanger {
         t_next: u64,
     ) -> Result<(), String> {
         let next_parity = (t_next & 1) != 0;
-        let tlat = if is_3d {
-            ThermalLatticeKind::D3Q7
-        } else {
-            ThermalLatticeKind::D2Q5
-        };
+        let tlat = if is_3d { ThermalLatticeKind::D3Q7 } else { ThermalLatticeKind::D2Q5 };
         self.exchange_ddf_inner(
             clients,
             grid,
@@ -112,15 +104,7 @@ impl HaloExchanger {
         handles: &[Handle],
         width: u32,
     ) -> Result<(), String> {
-        self.exchange_slab_inner(
-            clients,
-            grid,
-            handles,
-            1,
-            width,
-            SlabMode::U32Fill,
-            "exchange_u32_slab",
-        )
+        self.exchange_slab_inner(clients, grid, handles, 1, width, SlabMode::U32Fill, "exchange_u32_slab")
     }
 
     /// Exchanges `width` halo planes of `comps`-component SoA `f32` cell fields (`rho`, `t_buf`,
@@ -133,15 +117,7 @@ impl HaloExchanger {
         comps: u32,
         width: u32,
     ) -> Result<(), String> {
-        self.exchange_slab_inner(
-            clients,
-            grid,
-            handles,
-            comps,
-            width,
-            SlabMode::F32Fill,
-            "exchange_f32_slab",
-        )
+        self.exchange_slab_inner(clients, grid, handles, comps, width, SlabMode::F32Fill, "exchange_f32_slab")
     }
 
     /// Additively merges 3-component `f_field` halo contributions (`+=`) into neighbor owner
@@ -173,18 +149,9 @@ impl HaloExchanger {
         handles: &[Handle],
         width: u32,
     ) -> Result<(), String> {
-        self.exchange_slab_inner(
-            clients,
-            grid,
-            handles,
-            1,
-            width,
-            SlabMode::F32MergeAddZero,
-            "merge_and_zero_f32_halo",
-        )
+        self.exchange_slab_inner(clients, grid, handles, 1, width, SlabMode::F32MergeAddZero, "merge_and_zero_f32_halo")
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn exchange_ddf_inner<F>(
         &mut self,
         clients: &[Client],
@@ -239,13 +206,8 @@ impl HaloExchanger {
                     if needed_bytes == 0 {
                         continue;
                     }
-                    let src_stage = self.stage_handle(
-                        ROLE_SRC_STAGE,
-                        axis,
-                        t_idx,
-                        &clients[t.src_device_slot],
-                        needed_bytes,
-                    );
+                    let src_stage =
+                        self.stage_handle(ROLE_SRC_STAGE, axis, t_idx, &clients[t.src_device_slot], needed_bytes);
                     launch_pack_ddf_face(
                         &clients[t.src_device_slot],
                         fp16s,
@@ -258,10 +220,7 @@ impl HaloExchanger {
                         s_in,
                         &src_stage,
                     );
-                    by_src_dev
-                        .entry(t.src_device_slot)
-                        .or_default()
-                        .push((t_idx, src_stage));
+                    by_src_dev.entry(t.src_device_slot).or_default().push((t_idx, src_stage));
                 }
             }
 
@@ -276,8 +235,7 @@ impl HaloExchanger {
                     let (_s_halo, _s_in, r_in, r_halo) = ddf_planes(s, r, axis, d_pos);
                     let cross_plan = cross_plan_fn(axis, d_pos);
                     let dst_client = &clients[t.dst_device_slot];
-                    let dst_stage =
-                        self.stage_handle(ROLE_DST_STAGE, axis, t_idx, dst_client, raw.len());
+                    let dst_stage = self.stage_handle(ROLE_DST_STAGE, axis, t_idx, dst_client, raw.len());
                     HostStaging::write_bytes(dst_client, &dst_stage, raw);
                     launch_unpack_ddf_face(
                         dst_client,
@@ -298,7 +256,6 @@ impl HaloExchanger {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn exchange_slab_inner(
         &mut self,
         clients: &[Client],
@@ -314,10 +271,7 @@ impl HaloExchanger {
             return Ok(());
         }
         if width > grid.halo_width && self.plan.total_transfers() > 0 {
-            return Err(format!(
-                "{op}: width {width} exceeds grid halo_width {}",
-                grid.halo_width
-            ));
+            return Err(format!("{op}: width {width} exceeds grid halo_width {}", grid.halo_width));
         }
 
         for axis in 0..3_usize {
@@ -334,9 +288,7 @@ impl HaloExchanger {
                 let d_pos = t.dir_sign > 0;
                 let (s_plane0, r_plane0) = match mode {
                     SlabMode::F32MergeAddZero => slab_merge_planes(s, r, axis, d_pos, width),
-                    SlabMode::U32Fill | SlabMode::F32Fill => {
-                        slab_fill_planes(s, r, axis, d_pos, width)
-                    }
+                    SlabMode::U32Fill | SlabMode::F32Fill => slab_fill_planes(s, r, axis, d_pos, width),
                 };
 
                 if t.same_device {
@@ -386,13 +338,7 @@ impl HaloExchanger {
                         continue;
                     }
                     let src_client = &clients[t.src_device_slot];
-                    let src_stage = self.stage_handle(
-                        ROLE_SRC_STAGE,
-                        axis,
-                        t_idx,
-                        src_client,
-                        needed_bytes,
-                    );
+                    let src_stage = self.stage_handle(ROLE_SRC_STAGE, axis, t_idx, src_client, needed_bytes);
                     match mode {
                         SlabMode::U32Fill => launch_pack_u32_slab(
                             src_client,
@@ -425,10 +371,7 @@ impl HaloExchanger {
                             &src_stage,
                         ),
                     }
-                    by_src_dev
-                        .entry(t.src_device_slot)
-                        .or_default()
-                        .push((t_idx, src_stage));
+                    by_src_dev.entry(t.src_device_slot).or_default().push((t_idx, src_stage));
                 }
             }
 
@@ -442,13 +385,10 @@ impl HaloExchanger {
                     let d_pos = t.dir_sign > 0;
                     let (_s_plane0, r_plane0) = match mode {
                         SlabMode::F32MergeAddZero => slab_merge_planes(s, r, axis, d_pos, width),
-                        SlabMode::U32Fill | SlabMode::F32Fill => {
-                            slab_fill_planes(s, r, axis, d_pos, width)
-                        }
+                        SlabMode::U32Fill | SlabMode::F32Fill => slab_fill_planes(s, r, axis, d_pos, width),
                     };
                     let dst_client = &clients[t.dst_device_slot];
-                    let dst_stage =
-                        self.stage_handle(ROLE_DST_STAGE, axis, t_idx, dst_client, raw.len());
+                    let dst_stage = self.stage_handle(ROLE_DST_STAGE, axis, t_idx, dst_client, raw.len());
                     HostStaging::write_bytes(dst_client, &dst_stage, raw);
                     match mode {
                         SlabMode::U32Fill => launch_unpack_u32_slab(
@@ -497,11 +437,7 @@ impl HaloExchanger {
         op: &str,
     ) -> Result<(), String> {
         if handles.len() != grid.subdomains.len() {
-            return Err(format!(
-                "{op}: expected {} sub-domain handles, got {}",
-                grid.subdomains.len(),
-                handles.len()
-            ));
+            return Err(format!("{op}: expected {} sub-domain handles, got {}", grid.subdomains.len(), handles.len()));
         }
         for sweep in &self.plan.axes {
             for t in &sweep.transfers {
@@ -518,22 +454,14 @@ impl HaloExchanger {
         Ok(())
     }
 
-    fn stage_handle(
-        &mut self,
-        role: u8,
-        axis: usize,
-        t_idx: usize,
-        client: &Client,
-        needed_bytes: usize,
-    ) -> Handle {
+    fn stage_handle(&mut self, role: u8, axis: usize, t_idx: usize, client: &Client, needed_bytes: usize) -> Handle {
         if let Some((cap, handle)) = self.staging.get(&(role, axis, t_idx)) {
             if *cap == needed_bytes {
                 return handle.clone();
             }
         }
         let handle = client.empty(needed_bytes);
-        self.staging
-            .insert((role, axis, t_idx), (needed_bytes, handle.clone()));
+        self.staging.insert((role, axis, t_idx), (needed_bytes, handle.clone()));
         handle
     }
 }
@@ -541,30 +469,14 @@ impl HaloExchanger {
 #[inline]
 fn ddf_planes(s: &SubDomainSpec, r: &SubDomainSpec, ax: usize, d_pos: bool) -> (u32, u32, u32, u32) {
     if d_pos {
-        (
-            s.halo[ax] - 1,
-            s.halo[ax],
-            r.halo[ax] + r.interior[ax] - 1,
-            r.halo[ax] + r.interior[ax],
-        )
+        (s.halo[ax] - 1, s.halo[ax], r.halo[ax] + r.interior[ax] - 1, r.halo[ax] + r.interior[ax])
     } else {
-        (
-            s.halo[ax] + s.interior[ax],
-            s.halo[ax] + s.interior[ax] - 1,
-            r.halo[ax],
-            r.halo[ax] - 1,
-        )
+        (s.halo[ax] + s.interior[ax], s.halo[ax] + s.interior[ax] - 1, r.halo[ax], r.halo[ax] - 1)
     }
 }
 
 #[inline]
-fn slab_fill_planes(
-    s: &SubDomainSpec,
-    r: &SubDomainSpec,
-    ax: usize,
-    d_pos: bool,
-    width: u32,
-) -> (u32, u32) {
+fn slab_fill_planes(s: &SubDomainSpec, r: &SubDomainSpec, ax: usize, d_pos: bool, width: u32) -> (u32, u32) {
     if d_pos {
         (s.halo[ax], r.halo[ax] + r.interior[ax])
     } else {
@@ -573,13 +485,7 @@ fn slab_fill_planes(
 }
 
 #[inline]
-fn slab_merge_planes(
-    s: &SubDomainSpec,
-    r: &SubDomainSpec,
-    ax: usize,
-    d_pos: bool,
-    width: u32,
-) -> (u32, u32) {
+fn slab_merge_planes(s: &SubDomainSpec, r: &SubDomainSpec, ax: usize, d_pos: bool, width: u32) -> (u32, u32) {
     if d_pos {
         (s.halo[ax] - width, r.halo[ax] + r.interior[ax] - width)
     } else {

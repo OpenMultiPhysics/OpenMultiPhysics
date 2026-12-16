@@ -75,8 +75,7 @@ impl DomainGrid {
     /// Linear sub-domain id from Cartesian sub-domain coordinates `(dx, dy, dz)`.
     #[inline]
     pub fn subdomain_index(&self, dx: u32, dy: u32, dz: u32) -> usize {
-        ((dz as usize) * (self.split[1] as usize) + (dy as usize)) * (self.split[0] as usize)
-            + (dx as usize)
+        ((dz as usize) * (self.split[1] as usize) + (dy as usize)) * (self.split[0] as usize) + (dx as usize)
     }
 
     /// Maps a global interior cell `(gx, gy, gz)` to `(sid, lx, ly, lz)` in padded local
@@ -108,36 +107,18 @@ impl DomainGrid {
         max_cell: [i32; 3],
         periodic: [bool; 3],
     ) -> Vec<usize> {
-        let xs = axis_aabb_overlap(
-            min_cell[0],
-            max_cell[0],
-            self.global[0],
-            periodic[0],
-            &self.x_starts,
-            &self.x_sizes,
-        );
+        let xs =
+            axis_aabb_overlap(min_cell[0], max_cell[0], self.global[0], periodic[0], &self.x_starts, &self.x_sizes);
         if xs.is_empty() {
             return Vec::new();
         }
-        let ys = axis_aabb_overlap(
-            min_cell[1],
-            max_cell[1],
-            self.global[1],
-            periodic[1],
-            &self.y_starts,
-            &self.y_sizes,
-        );
+        let ys =
+            axis_aabb_overlap(min_cell[1], max_cell[1], self.global[1], periodic[1], &self.y_starts, &self.y_sizes);
         if ys.is_empty() {
             return Vec::new();
         }
-        let zs = axis_aabb_overlap(
-            min_cell[2],
-            max_cell[2],
-            self.global[2],
-            periodic[2],
-            &self.z_starts,
-            &self.z_sizes,
-        );
+        let zs =
+            axis_aabb_overlap(min_cell[2], max_cell[2], self.global[2], periodic[2], &self.z_starts, &self.z_sizes);
         if zs.is_empty() {
             return Vec::new();
         }
@@ -171,10 +152,7 @@ pub fn validate_device_selection(
         }
         for &id in ids {
             if id >= all_devices.len() {
-                return Err(format!(
-                    "INIT: unknown device {id} in devices= ({} available)",
-                    all_devices.len()
-                ));
+                return Err(format!("INIT: unknown device {id} in devices= ({} available)", all_devices.len()));
             }
         }
         let runtime = all_devices[ids[0]].runtime;
@@ -194,10 +172,7 @@ pub fn validate_device_selection(
     } else if dev_arg >= 0 && (dev_arg as usize) < all_devices.len() {
         dev_arg as usize
     } else {
-        return Err(format!(
-            "INIT: unknown device {dev_arg} ({} available)",
-            all_devices.len()
-        ));
+        return Err(format!("INIT: unknown device {dev_arg} ({} available)", all_devices.len()));
     };
 
     Ok(vec![all_devices[selected_idx].clone()])
@@ -269,11 +244,7 @@ pub fn estimate_device_weights(devices: &[DeviceInfo]) -> Vec<f64> {
 /// * `sum(sizes) == n` exactly and `starts` are contiguous starting at `0`.
 /// * Every slab satisfies `sizes[i] >= min_interior`.
 /// * Equal weights produce the exact same split as [`partition_axis`].
-pub fn partition_axis_weighted(
-    n: u32,
-    weights: &[f64],
-    min_interior: u32,
-) -> Result<(Vec<u32>, Vec<u32>), String> {
+pub fn partition_axis_weighted(n: u32, weights: &[f64], min_interior: u32) -> Result<(Vec<u32>, Vec<u32>), String> {
     if weights.is_empty() {
         return Err("INIT: device weights must not be empty".to_string());
     }
@@ -282,9 +253,7 @@ pub fn partition_axis_weighted(
     }
     for (i, &w) in weights.iter().enumerate() {
         if !(w.is_finite() && w > 0.0) {
-            return Err(format!(
-                "INIT: device weight at index {i} ({w}) must be finite and > 0"
-            ));
+            return Err(format!("INIT: device weight at index {i} ({w}) must be finite and > 0"));
         }
     }
     let d = weights.len() as u32;
@@ -319,10 +288,8 @@ pub fn partition_axis_weighted(
 
     // Defensive clamp in case floating-point rounding ever over-assigns by 1.
     while assigned > rem_cells as u64 {
-        if let Some((idx, _)) = fracs
-            .iter()
-            .filter(|&&(i, _)| extra[i] > 0)
-            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        if let Some((idx, _)) =
+            fracs.iter().filter(|&&(i, _)| extra[i] > 0).min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
         {
             extra[*idx] -= 1;
             assigned -= 1;
@@ -367,7 +334,6 @@ fn is_uniform_weights(weights: &[f64]) -> bool {
 /// 3. Largest single buffer bytes `<= 0.9 * min(max_binding_bytes, max_buffer_bytes)`
 /// 4. `interior[a] >= 4` on every split axis (`D_a > 1`); `Dz == 1, Hz == 0` when `gz == 1`
 /// 5. `halo[a] = halo_width` when `D_a > 1`, else `0`
-#[allow(clippy::too_many_arguments)]
 pub fn plan_decomposition(
     gx: u32,
     gy: u32,
@@ -397,7 +363,6 @@ pub fn plan_decomposition(
 
 /// Variant of [`plan_decomposition`] that also enforces buffer limits on the thermal DDF buffer
 /// (`thermal_q * 4 * padded_cells`) when `thermal_q` is `Some`.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_decomposition_ext(
     gx: u32,
     gy: u32,
@@ -444,7 +409,6 @@ pub fn plan_decomposition_ext(
 ///   axes uniform so neighbor face extents remain identical along every seam.
 /// * Every individual sub-domain is validated against `Q * padded_cells <= i32::MAX`,
 ///   `interior[a] >= MIN_SPLIT_INTERIOR`, and `max_buf_bytes <= 0.9 * cap(sub.device_slot)`.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_decomposition_weighted(
     gx: u32,
     gy: u32,
@@ -481,7 +445,6 @@ pub fn plan_decomposition_weighted(
 /// Variant of [`plan_decomposition_weighted`] that enforces a custom `min_interior` floor
 /// (`max(min_interior, MIN_SPLIT_INTERIOR)`) on every split axis — used by `finalize_grid_for_start`
 /// when widened halos (`h >= 3`, e.g. two-sided IBM) require `interior >= 2 * h`.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_decomposition_weighted_with_min_interior(
     gx: u32,
     gy: u32,
@@ -499,17 +462,13 @@ pub fn plan_decomposition_weighted_with_min_interior(
     min_interior: u32,
 ) -> Result<DomainGrid, String> {
     if gx == 0 || gy == 0 || gz == 0 {
-        return Err(format!(
-            "INIT: lattice dimensions must be non-zero, got ({gx}, {gy}, {gz})"
-        ));
+        return Err(format!("INIT: lattice dimensions must be non-zero, got ({gx}, {gy}, {gz})"));
     }
     if device_count == 0 {
         return Err("INIT: device_count must be >= 1".to_string());
     }
     if halo_width != 1 && halo_width != 2 {
-        return Err(format!(
-            "INIT: halo_width must be 1 or 2, got {halo_width}"
-        ));
+        return Err(format!("INIT: halo_width must be 1 or 2, got {halo_width}"));
     }
 
     let min_interior = min_interior.max(MIN_SPLIT_INTERIOR);
@@ -517,16 +476,11 @@ pub fn plan_decomposition_weighted_with_min_interior(
     let resolved_weights = match device_weights {
         Some(ws) => {
             if ws.len() != device_count {
-                return Err(format!(
-                    "INIT: weights count ({}) must match device count ({device_count})",
-                    ws.len()
-                ));
+                return Err(format!("INIT: weights count ({}) must match device count ({device_count})", ws.len()));
             }
             for (i, &w) in ws.iter().enumerate() {
                 if !(w.is_finite() && w > 0.0) {
-                    return Err(format!(
-                        "INIT: device weight at index {i} ({w}) must be finite and > 0"
-                    ));
+                    return Err(format!("INIT: device weight at index {i} ({w}) must be finite and > 0"));
                 }
             }
             ws.to_vec()
@@ -576,16 +530,10 @@ pub fn plan_decomposition_weighted_with_min_interior(
 }
 
 fn select_auto_device(devices: &[DeviceInfo]) -> usize {
-    if let Some(pos) = devices
-        .iter()
-        .position(|d| d.runtime == RuntimeKind::Cuda && d.is_gpu)
-    {
+    if let Some(pos) = devices.iter().position(|d| d.runtime == RuntimeKind::Cuda && d.is_gpu) {
         return pos;
     }
-    if let Some(pos) = devices
-        .iter()
-        .position(|d| d.is_gpu && d.backend != BackendKind::Cpu)
-    {
+    if let Some(pos) = devices.iter().position(|d| d.is_gpu && d.backend != BackendKind::Cpu) {
         return pos;
     }
     if let Some(pos) = devices.iter().position(|d| d.is_gpu) {
@@ -623,18 +571,12 @@ pub fn worst_case_subdomain_metrics_ext(
     let ddf_elem_bytes = if fp16s { 2_u64 } else { 4_u64 };
     let fi_bytes = q_elems.saturating_mul(ddf_elem_bytes);
     let vec3_bytes = padded_cells.saturating_mul(3 * 4);
-    let gi_bytes = thermal_q.map_or(0_u64, |tq| {
-        (tq as u64).saturating_mul(padded_cells).saturating_mul(4)
-    });
+    let gi_bytes = thermal_q.map_or(0_u64, |tq| (tq as u64).saturating_mul(padded_cells).saturating_mul(4));
     let max_buf_bytes = fi_bytes.max(vec3_bytes).max(gi_bytes);
     (padded_cells, q_elems, max_buf_bytes)
 }
 
-fn cap_for_device(
-    device_slot: usize,
-    per_device_caps: Option<&[(u64, u64)]>,
-    global_cap: Option<u64>,
-) -> Option<u64> {
+fn cap_for_device(device_slot: usize, per_device_caps: Option<&[(u64, u64)]>, global_cap: Option<u64>) -> Option<u64> {
     if let Some(caps) = per_device_caps {
         let (max_bind, max_buf) = caps[device_slot];
         effective_buffer_cap(max_bind, max_buf)
@@ -655,14 +597,11 @@ fn subdomain_metrics(
     let ddf_elem_bytes = if fp16s { 2_u64 } else { 4_u64 };
     let fi_bytes = q_elems.saturating_mul(ddf_elem_bytes);
     let vec3_bytes = padded_cells.saturating_mul(3 * 4);
-    let gi_bytes = thermal_q.map_or(0_u64, |tq| {
-        (tq as u64).saturating_mul(padded_cells).saturating_mul(4)
-    });
+    let gi_bytes = thermal_q.map_or(0_u64, |tq| (tq as u64).saturating_mul(padded_cells).saturating_mul(4));
     let max_buf_bytes = fi_bytes.max(vec3_bytes).max(gi_bytes);
     (padded_cells, q_elems, max_buf_bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_and_validate_grid(
     global: [u32; 3],
     split: [u32; 3],
@@ -677,16 +616,10 @@ fn build_and_validate_grid(
     min_interior: u32,
 ) -> Result<DomainGrid, String> {
     if split[0] == 0 || split[1] == 0 || split[2] == 0 {
-        return Err(format!(
-            "INIT: split dimensions must be >= 1, got {},{},{}",
-            split[0], split[1], split[2]
-        ));
+        return Err(format!("INIT: split dimensions must be >= 1, got {},{},{}", split[0], split[1], split[2]));
     }
     if global[2] == 1 && split[2] != 1 {
-        return Err(format!(
-            "INIT: 2D domain (Nz=1) requires split Dz=1, got Dz={}",
-            split[2]
-        ));
+        return Err(format!("INIT: 2D domain (Nz=1) requires split Dz=1, got Dz={}", split[2]));
     }
     for (axis, name) in [(0, 'X'), (1, 'Y'), (2, 'Z')] {
         if split[axis] > 1 && (global[axis] / split[axis]) < min_interior {
@@ -699,9 +632,7 @@ fn build_and_validate_grid(
         }
     }
 
-    let total_sub = (split[0] as u64)
-        .saturating_mul(split[1] as u64)
-        .saturating_mul(split[2] as u64);
+    let total_sub = (split[0] as u64).saturating_mul(split[1] as u64).saturating_mul(split[2] as u64);
     if total_sub < device_count as u64 {
         return Err(format!(
             "INIT: split={},{},{} produces {total_sub} sub-domains, fewer than {device_count} requested devices",
@@ -709,14 +640,7 @@ fn build_and_validate_grid(
         ));
     }
 
-    let grid = build_grid_weighted(
-        global,
-        split,
-        halo_width,
-        device_count,
-        device_weights,
-        min_interior,
-    )?;
+    let grid = build_grid_weighted(global, split, halo_width, device_count, device_weights, min_interior)?;
 
     for sub in &grid.subdomains {
         for (axis, name) in [(0, 'X'), (1, 'Y'), (2, 'Z')] {
@@ -727,8 +651,7 @@ fn build_and_validate_grid(
                 ));
             }
         }
-        let (padded_cells, q_elems, max_buf_bytes) =
-            subdomain_metrics(sub, lattice, fp16s, thermal_q);
+        let (padded_cells, q_elems, max_buf_bytes) = subdomain_metrics(sub, lattice, fp16s, thermal_q);
         if q_elems > i32::MAX as u64 {
             return Err(format!(
                 "INIT: sub-domain {} Q * padded_cells ({} * {padded_cells} = {q_elems}) exceeds i32::MAX ({})",
@@ -751,7 +674,6 @@ fn build_and_validate_grid(
     Ok(grid)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn auto_choose_split_weighted(
     global: [u32; 3],
     lattice: LatticeKind,
@@ -851,37 +773,34 @@ fn build_grid_weighted(
         ((dz as usize) * (split[1] as usize) + (dy as usize)) * (split[0] as usize) + (dx as usize)
     };
 
-    let weighted_axis: Option<(usize, Vec<f64>)> = if total_sub > 1
-        && device_weights.len() == device_count
-        && !is_uniform_weights(device_weights)
-    {
-        // Weight the outermost split axis matching the contiguous `device_slot` ordering.
-        // For a single split axis with `split[axis] == device_count`, each slab maps 1-to-1
-        // to its device slot so `slab_weights == device_weights`.
-        let outer_axis = (0..3).rev().find(|&a| split[a] > 1);
-        outer_axis.map(|axis| {
-            let mut subs_on_dev = vec![0_usize; device_count];
-            for sid in 0..total_sub {
-                let dev = (sid * device_count) / total_sub;
-                subs_on_dev[dev] += 1;
-            }
-            let mut slab_weights = vec![0.0_f64; split[axis] as usize];
-            for dz in 0..split[2] {
-                for dy in 0..split[1] {
-                    for dx in 0..split[0] {
-                        let sid = sid_of(dx, dy, dz);
-                        let dev = (sid * device_count) / total_sub;
-                        let coords = [dx, dy, dz];
-                        slab_weights[coords[axis] as usize] +=
-                            device_weights[dev] / (subs_on_dev[dev] as f64);
+    let weighted_axis: Option<(usize, Vec<f64>)> =
+        if total_sub > 1 && device_weights.len() == device_count && !is_uniform_weights(device_weights) {
+            // Weight the outermost split axis matching the contiguous `device_slot` ordering.
+            // For a single split axis with `split[axis] == device_count`, each slab maps 1-to-1
+            // to its device slot so `slab_weights == device_weights`.
+            let outer_axis = (0..3).rev().find(|&a| split[a] > 1);
+            outer_axis.map(|axis| {
+                let mut subs_on_dev = vec![0_usize; device_count];
+                for sid in 0..total_sub {
+                    let dev = (sid * device_count) / total_sub;
+                    subs_on_dev[dev] += 1;
+                }
+                let mut slab_weights = vec![0.0_f64; split[axis] as usize];
+                for dz in 0..split[2] {
+                    for dy in 0..split[1] {
+                        for dx in 0..split[0] {
+                            let sid = sid_of(dx, dy, dz);
+                            let dev = (sid * device_count) / total_sub;
+                            let coords = [dx, dy, dz];
+                            slab_weights[coords[axis] as usize] += device_weights[dev] / (subs_on_dev[dev] as f64);
+                        }
                     }
                 }
-            }
-            (axis, slab_weights)
-        })
-    } else {
-        None
-    };
+                (axis, slab_weights)
+            })
+        } else {
+            None
+        };
 
     let partition_for = |axis: usize| -> Result<(Vec<u32>, Vec<u32>), String> {
         if let Some((w_axis, ref w_vec)) = weighted_axis {
@@ -936,11 +855,7 @@ fn build_grid_weighted(
                 subdomains.push(SubDomainSpec {
                     sid,
                     coords: [dx, dy, dz],
-                    origin: [
-                        x_starts[dx as usize],
-                        y_starts[dy as usize],
-                        z_starts[dz as usize],
-                    ],
+                    origin: [x_starts[dx as usize], y_starts[dy as usize], z_starts[dz as usize]],
                     interior,
                     halo,
                     padded,
@@ -1052,19 +967,8 @@ mod tests {
 
     #[test]
     fn single_domain_has_zero_halo_and_self_neighbors() {
-        let grid = plan_decomposition(
-            64,
-            32,
-            16,
-            LatticeKind::D3Q19,
-            true,
-            1,
-            1,
-            None,
-            1 << 32,
-            1 << 32,
-        )
-        .expect("single domain plans");
+        let grid = plan_decomposition(64, 32, 16, LatticeKind::D3Q19, true, 1, 1, None, 1 << 32, 1 << 32)
+            .expect("single domain plans");
         assert_eq!(grid.split, [1, 1, 1]);
         assert_eq!(grid.subdomains.len(), 1);
         let s = &grid.subdomains[0];
@@ -1077,19 +981,8 @@ mod tests {
 
     #[test]
     fn remainder_distribution_and_2d_z_zero_halo() {
-        let grid = plan_decomposition(
-            17,
-            15,
-            1,
-            LatticeKind::D2Q9,
-            false,
-            2,
-            4,
-            Some([2, 2, 1]),
-            1 << 32,
-            1 << 32,
-        )
-        .expect("2D 2x2 plans");
+        let grid = plan_decomposition(17, 15, 1, LatticeKind::D2Q9, false, 2, 4, Some([2, 2, 1]), 1 << 32, 1 << 32)
+            .expect("2D 2x2 plans");
         assert_eq!(grid.x_sizes, vec![9, 8]);
         assert_eq!(grid.x_starts, vec![0, 9]);
         assert_eq!(grid.y_sizes, vec![8, 7]);
@@ -1108,19 +1001,8 @@ mod tests {
     #[test]
     fn auto_split_triggers_for_i32_max_and_buffer_cap() {
         // 512 x 512 x 512 = 134_217_728; Q=19 -> 2_550_136_832 > i32::MAX (2_147_483_647)
-        let grid_i32 = plan_decomposition(
-            512,
-            512,
-            512,
-            LatticeKind::D3Q19,
-            true,
-            1,
-            1,
-            None,
-            1 << 40,
-            1 << 40,
-        )
-        .expect("auto split resolves i32::MAX");
+        let grid_i32 = plan_decomposition(512, 512, 512, LatticeKind::D3Q19, true, 1, 1, None, 1 << 40, 1 << 40)
+            .expect("auto split resolves i32::MAX");
         assert!(grid_i32.subdomains.len() >= 2);
         for s in &grid_i32.subdomains {
             assert!(19 * s.padded_cells() <= i32::MAX as u64);
@@ -1151,51 +1033,20 @@ mod tests {
     #[test]
     fn explicit_split_rejects_invalid_cases() {
         // interior < 4
-        let err_small = plan_decomposition(
-            7,
-            16,
-            16,
-            LatticeKind::D3Q19,
-            true,
-            1,
-            2,
-            Some([2, 1, 1]),
-            1 << 32,
-            1 << 32,
-        )
-        .unwrap_err();
+        let err_small =
+            plan_decomposition(7, 16, 16, LatticeKind::D3Q19, true, 1, 2, Some([2, 1, 1]), 1 << 32, 1 << 32)
+                .unwrap_err();
         assert!(err_small.contains("< 4"));
 
         // fewer sub-domains than devices
-        let err_devs = plan_decomposition(
-            32,
-            32,
-            32,
-            LatticeKind::D3Q19,
-            true,
-            1,
-            4,
-            Some([2, 1, 1]),
-            1 << 32,
-            1 << 32,
-        )
-        .unwrap_err();
+        let err_devs =
+            plan_decomposition(32, 32, 32, LatticeKind::D3Q19, true, 1, 4, Some([2, 1, 1]), 1 << 32, 1 << 32)
+                .unwrap_err();
         assert!(err_devs.contains("fewer than"));
 
         // 2D Dz > 1
-        let err_2d = plan_decomposition(
-            32,
-            32,
-            1,
-            LatticeKind::D2Q9,
-            false,
-            1,
-            2,
-            Some([1, 1, 2]),
-            1 << 32,
-            1 << 32,
-        )
-        .unwrap_err();
+        let err_2d = plan_decomposition(32, 32, 1, LatticeKind::D2Q9, false, 1, 2, Some([1, 1, 2]), 1 << 32, 1 << 32)
+            .unwrap_err();
         assert!(err_2d.contains("Dz=1"));
     }
 
@@ -1222,35 +1073,15 @@ mod tests {
 
     #[test]
     fn periodic_aabb_overlap_wraps_across_boundary() {
-        let grid = plan_decomposition(
-            20,
-            20,
-            1,
-            LatticeKind::D2Q9,
-            false,
-            1,
-            4,
-            Some([2, 2, 1]),
-            1 << 32,
-            1 << 32,
-        )
-        .expect("2x2 grid");
+        let grid = plan_decomposition(20, 20, 1, LatticeKind::D2Q9, false, 1, 4, Some([2, 2, 1]), 1 << 32, 1 << 32)
+            .expect("2x2 grid");
         // x split: [0..10), [10..20); y split: [0..10), [10..20)
         // Box [-1..1] in X wraps [19..19] U [0..1], touching both dx=0 and dx=1, while y=[2..4] is dy=0 only.
-        assert_eq!(
-            grid.overlapping_subdomains_aabb([-1, 2, 0], [1, 4, 0], [true, true, false]),
-            vec![0, 1]
-        );
+        assert_eq!(grid.overlapping_subdomains_aabb([-1, 2, 0], [1, 4, 0], [true, true, false]), vec![0, 1]);
         // Non-periodic clamps [-1..1] to [0..1], so only dx=0 (sid 0).
-        assert_eq!(
-            grid.overlapping_subdomains_aabb([-1, 2, 0], [1, 4, 0], [false, false, false]),
-            vec![0]
-        );
+        assert_eq!(grid.overlapping_subdomains_aabb([-1, 2, 0], [1, 4, 0], [false, false, false]), vec![0]);
         // Box spanning corner in both X and Y periodically hits all 4.
-        assert_eq!(
-            grid.overlapping_subdomains_aabb([-1, -1, 0], [1, 1, 0], [true, true, false]),
-            vec![0, 1, 2, 3]
-        );
+        assert_eq!(grid.overlapping_subdomains_aabb([-1, -1, 0], [1, 1, 0], [true, true, false]), vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -1315,15 +1146,13 @@ mod tests {
 
         // 85 / 15 weighted split: allocates min_interior=4 to each, splits remaining 92 by 85/15
         // 92 * 0.85 = 78.2, 92 * 0.15 = 13.8 -> largest remainder gives +1 to slab 1 -> [82, 18]
-        let (starts, sizes) =
-            partition_axis_weighted(100, &[0.85, 0.15], MIN_SPLIT_INTERIOR).expect("85/15");
+        let (starts, sizes) = partition_axis_weighted(100, &[0.85, 0.15], MIN_SPLIT_INTERIOR).expect("85/15");
         assert_eq!(sizes, vec![82, 18]);
         assert_eq!(starts, vec![0, 82]);
         assert_eq!(sizes.iter().sum::<u32>(), 100);
 
         // Min-interior clamping on small axis with extreme 99/1 weights
-        let (starts_c, sizes_c) =
-            partition_axis_weighted(10, &[99.0, 1.0], MIN_SPLIT_INTERIOR).expect("clamped");
+        let (starts_c, sizes_c) = partition_axis_weighted(10, &[99.0, 1.0], MIN_SPLIT_INTERIOR).expect("clamped");
         assert_eq!(sizes_c, vec![6, 4]);
         assert_eq!(starts_c, vec![0, 6]);
         assert!(sizes_c.iter().all(|&s| s >= MIN_SPLIT_INTERIOR));
@@ -1356,18 +1185,10 @@ mod tests {
         assert_eq!(grid.device_weights, vec![0.85, 0.15]);
 
         // Device 0 owns dy=0 (sid 0,1) with 40*82 cells; device 1 owns dy=1 (sid 2,3) with 40*18 cells.
-        let dev0_cells: u64 = grid
-            .subdomains
-            .iter()
-            .filter(|s| s.device_slot == 0)
-            .map(SubDomainSpec::interior_cells)
-            .sum();
-        let dev1_cells: u64 = grid
-            .subdomains
-            .iter()
-            .filter(|s| s.device_slot == 1)
-            .map(SubDomainSpec::interior_cells)
-            .sum();
+        let dev0_cells: u64 =
+            grid.subdomains.iter().filter(|s| s.device_slot == 0).map(SubDomainSpec::interior_cells).sum();
+        let dev1_cells: u64 =
+            grid.subdomains.iter().filter(|s| s.device_slot == 1).map(SubDomainSpec::interior_cells).sum();
         assert_eq!(dev0_cells, 40 * 82);
         assert_eq!(dev1_cells, 40 * 18);
 
@@ -1378,18 +1199,9 @@ mod tests {
         assert_eq!(grid.global_to_owner(25, 99, 0), (3, 7, 19, 0));
 
         // overlapping_subdomains_aabb on non-uniform slabs (seam at y=82 and periodic wrap)
-        assert_eq!(
-            grid.overlapping_subdomains_aabb([2, 81, 0], [10, 83, 0], [false, false, false]),
-            vec![0, 2]
-        );
-        assert_eq!(
-            grid.overlapping_subdomains_aabb([2, -1, 0], [10, 1, 0], [false, true, false]),
-            vec![0, 2]
-        );
-        assert_eq!(
-            grid.overlapping_subdomains_aabb([2, 85, 0], [30, 95, 0], [false, false, false]),
-            vec![2, 3]
-        );
+        assert_eq!(grid.overlapping_subdomains_aabb([2, 81, 0], [10, 83, 0], [false, false, false]), vec![0, 2]);
+        assert_eq!(grid.overlapping_subdomains_aabb([2, -1, 0], [10, 1, 0], [false, true, false]), vec![0, 2]);
+        assert_eq!(grid.overlapping_subdomains_aabb([2, 85, 0], [30, 95, 0], [false, false, false]), vec![2, 3]);
     }
 
     #[test]

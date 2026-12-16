@@ -59,9 +59,24 @@ pub const SC_LEN: usize = 16;
 
 /// Kernel entry points; every one becomes a compute pipeline.
 pub const ENTRIES: &[&str] = &[
-    "spmv_x_v", "spmv_p_v_pq", "spmv_ph_v_rv", "spmv_sh_t_tt", // standalone SpMV + fused SpMV/dot kernels
-    "cg_init", "cg_init_fin", "cg_alpha", "cg_update", "cg_beta", "cg_p", //
-    "bi_init", "bi_init_fin", "bi_p", "bi_alpha", "bi_s", "bi_omega", "bi_update", "bi_fin",
+    "spmv_x_v",
+    "spmv_p_v_pq",
+    "spmv_ph_v_rv",
+    "spmv_sh_t_tt", // standalone SpMV + fused SpMV/dot kernels
+    "cg_init",
+    "cg_init_fin",
+    "cg_alpha",
+    "cg_update",
+    "cg_beta",
+    "cg_p", //
+    "bi_init",
+    "bi_init_fin",
+    "bi_p",
+    "bi_alpha",
+    "bi_s",
+    "bi_omega",
+    "bi_update",
+    "bi_fin",
 ];
 
 /// WGSL source for `f32` or `f64` arithmetic.

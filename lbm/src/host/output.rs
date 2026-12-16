@@ -131,14 +131,7 @@ pub fn build_field_payload(
 
 /// Computes the box-filtered non-solid mean fill fraction `\varphi` plane (`w * h` `f32`) for `FIELD`
 /// when `fs=1` (`0.0` in blocks that are all solid).
-pub fn build_field_phi_plane(
-    slice: &SliceConfig,
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    flags: &[u32],
-    phi: &[f32],
-) -> Vec<f32> {
+pub fn build_field_phi_plane(slice: &SliceConfig, nx: u32, ny: u32, nz: u32, flags: &[u32], phi: &[f32]) -> Vec<f32> {
     let (pa, pb, _) = plane_size(slice.axis, nx, ny, nz);
     let (k, w, h) = (slice.index, slice.w, slice.h);
     let mut out = vec![0.0_f32; (w as usize) * (h as usize)];
@@ -159,18 +152,13 @@ pub fn build_field_phi_plane(
                     }
                 }
             }
-            out[(j as usize) * (w as usize) + (i as usize)] = if nf > 0 {
-                (sum / (nf as f64)) as f32
-            } else {
-                0.0_f32
-            };
+            out[(j as usize) * (w as usize) + (i as usize)] = if nf > 0 { (sum / (nf as f64)) as f32 } else { 0.0_f32 };
         }
     }
     out
 }
 
 /// Builds `FIELD` payload (`6` standard planes, plus optional `phi` plane when `phi.is_some()`).
-#[allow(clippy::too_many_arguments)]
 pub fn build_field_payload_with_phi(
     slice: &SliceConfig,
     nx: u32,
@@ -268,14 +256,7 @@ pub fn build_volume_payload(
 
 /// Computes the box-filtered non-solid mean fill fraction `\varphi` volume (`w * h * d` `f32`) for
 /// `VOLUME` when `fs=1` (`0.0` in blocks that are all solid).
-pub fn build_volume_phi_volume(
-    vol: &VolumeConfig,
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    flags: &[u32],
-    phi: &[f32],
-) -> Vec<f32> {
+pub fn build_volume_phi_volume(vol: &VolumeConfig, nx: u32, ny: u32, nz: u32, flags: &[u32], phi: &[f32]) -> Vec<f32> {
     let (w, h, d) = (vol.w, vol.h, vol.d);
     let mut out = vec![0.0_f32; (w as usize) * (h as usize) * (d as usize)];
     for k in 0..d {
@@ -301,11 +282,7 @@ pub fn build_volume_phi_volume(
                     }
                 }
                 let o = ((k as usize) * (h as usize) + (j as usize)) * (w as usize) + (i as usize);
-                out[o] = if nf > 0 {
-                    (sum / (nf as f64)) as f32
-                } else {
-                    0.0_f32
-                };
+                out[o] = if nf > 0 { (sum / (nf as f64)) as f32 } else { 0.0_f32 };
             }
         }
     }
@@ -313,7 +290,6 @@ pub fn build_volume_phi_volume(
 }
 
 /// Builds `VOLUME` payload (`6` standard volumes, plus optional `phi` volume when `phi.is_some()`).
-#[allow(clippy::too_many_arguments)]
 pub fn build_volume_payload_with_phi(
     vol: &VolumeConfig,
     nx: u32,
@@ -350,12 +326,7 @@ mod tests {
         for i in 0..n_cells {
             u[i] = 0.1;
         }
-        let slice = SliceConfig {
-            axis: 'z',
-            index: 0,
-            w: 2,
-            h: 1,
-        };
+        let slice = SliceConfig { axis: 'z', index: 0, w: 2, h: 1 };
         let out = build_field_payload(&slice, nx, ny, nz, &flags, &rho, &u);
         assert_eq!(out.len(), 12);
         // left block: all solid -> rho=1.0, solid=1.0
@@ -381,12 +352,7 @@ mod tests {
         let u = vec![0.0_f32; 3 * n_cells];
         let phi = vec![0.9, 0.9, 0.9, 0.8, 0.9, 0.9, 0.4, 0.6];
 
-        let slice = SliceConfig {
-            axis: 'z',
-            index: 0,
-            w: 2,
-            h: 1,
-        };
+        let slice = SliceConfig { axis: 'z', index: 0, w: 2, h: 1 };
         let out = build_field_payload_with_phi(&slice, nx, ny, nz, &flags, &rho, &u, Some(&phi));
         assert_eq!(out.len(), 7 * 2);
         assert_eq!(out[6 * 2], 0.0); // all-solid block -> 0.0

@@ -14,14 +14,14 @@ use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl::wgpu::{
-    AutoGraphicsApi, MemoryConfiguration, RuntimeOptions, WgpuBackend, WgpuDevice, WgpuDeviceKind,
-    WgpuInitError, try_init_setup,
+    AutoGraphicsApi, MemoryConfiguration, RuntimeOptions, WgpuBackend, WgpuDevice, WgpuDeviceKind, WgpuInitError,
+    try_init_setup,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::constraints::{
-    Collider, SelfContactList, SelfContactScratch, VbdProblem, VbdStepStats,
-    build_self_contacts_into, vadd, vnorm, vscale,
+    Collider, SelfContactList, SelfContactScratch, VbdProblem, VbdStepStats, build_self_contacts_into, vadd, vnorm,
+    vscale,
 };
 
 const VBD_WORKGROUP: u32 = 64;
@@ -32,10 +32,7 @@ fn linear_dispatch_64(n_items: u32) -> (CubeCount, CubeDim) {
     let n_groups = n_items.div_ceil(VBD_WORKGROUP).max(1);
     let gx = n_groups.min(VBD_MAX_GRID_X);
     let gy = n_groups.div_ceil(VBD_MAX_GRID_X);
-    (
-        CubeCount::Static(gx, gy, 1),
-        CubeDim::new_1d(VBD_WORKGROUP),
-    )
+    (CubeCount::Static(gx, gy, 1), CubeDim::new_1d(VBD_WORKGROUP))
 }
 
 // ------------------------------------------------------------------ Device discovery & staging
@@ -129,9 +126,7 @@ pub fn cuda_available() -> bool {
         if cudarc::driver::result::init().is_err() {
             return false;
         }
-        cudarc::driver::result::device::get_count()
-            .map(|c| c > 0)
-            .unwrap_or(false)
+        cudarc::driver::result::device::get_count().map(|c| c > 0).unwrap_or(false)
     }));
     probe.unwrap_or(false)
 }
@@ -176,8 +171,8 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
             let Ok(cu_dev) = cudarc::driver::result::device::get(ord) else {
                 continue;
             };
-            let raw_name = cudarc::driver::result::device::get_name(cu_dev)
-                .unwrap_or_else(|_| format!("CUDA Device {ord}"));
+            let raw_name =
+                cudarc::driver::result::device::get_name(cu_dev).unwrap_or_else(|_| format!("CUDA Device {ord}"));
             let name = sanitize_device_name(&raw_name);
             let sm_count = unsafe {
                 cudarc::driver::result::device::get_attribute(
@@ -212,8 +207,7 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
 
 fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
         let mut type_counts: std::collections::HashMap<(wgpu::Backend, wgpu::DeviceType), usize> =
             std::collections::HashMap::new();
@@ -224,9 +218,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                 continue;
             };
             let type_ord = {
-                let e = type_counts
-                    .entry((info.backend, info.device_type))
-                    .or_insert(0);
+                let e = type_counts.entry((info.backend, info.device_type)).or_insert(0);
                 let cur = *e;
                 *e += 1;
                 cur
@@ -240,9 +232,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
             };
             let is_gpu = matches!(
                 info.device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::VirtualGpu
             );
             let is_discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
             let backend = if info.device_type == wgpu::DeviceType::Cpu {
@@ -258,11 +248,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
             };
             let limits = adapter.limits();
             let memory_mb = query_wgpu_vram_mb(adapter, &limits);
-            let name = sanitize_device_name(if info.name.trim().is_empty() {
-                "wgpu Adapter"
-            } else {
-                &info.name
-            });
+            let name = sanitize_device_name(if info.name.trim().is_empty() { "wgpu Adapter" } else { &info.name });
             out.push(DeviceInfo {
                 id: 0,
                 runtime: RuntimeKind::Wgpu,
@@ -326,78 +312,46 @@ pub fn init_client(dev: &DeviceInfo) -> Result<Client, String> {
 }
 
 fn init_wgpu_client(dev: &DeviceInfo) -> Result<Client, String> {
-    let (kind, backend) = dev
-        .wgpu_selector
-        .clone()
-        .ok_or_else(|| format!("device {} ({}) has no wgpu selector", dev.id, dev.name))?;
+    let (kind, backend) =
+        dev.wgpu_selector.clone().ok_or_else(|| format!("device {} ({}) has no wgpu selector", dev.id, dev.name))?;
     let wgpu_dev = WgpuDevice::new(kind).on(backend);
 
     let set = INITIALIZED_WGPU.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = set
-        .lock()
-        .map_err(|_| "wgpu init registry mutex poisoned".to_string())?;
+    let mut guard = set.lock().map_err(|_| "wgpu init registry mutex poisoned".to_string())?;
     if !guard.contains(&wgpu_dev) {
-        let opts = RuntimeOptions {
-            memory_config: MemoryConfiguration::ExclusivePages,
-            ..Default::default()
-        };
-        let setup_res = catch_unwind(AssertUnwindSafe(|| {
-            try_init_setup::<AutoGraphicsApi>(&wgpu_dev, opts)
-        }));
+        let opts = RuntimeOptions { memory_config: MemoryConfiguration::ExclusivePages, ..Default::default() };
+        let setup_res = catch_unwind(AssertUnwindSafe(|| try_init_setup::<AutoGraphicsApi>(&wgpu_dev, opts)));
         match setup_res {
             Ok(Ok(_)) | Ok(Err(WgpuInitError::Registration { .. })) => {
                 guard.insert(wgpu_dev.clone());
             }
             Ok(Err(err)) => {
-                return Err(format!(
-                    "wgpu init failed for device {} ({}): {err}",
-                    dev.id, dev.name
-                ));
+                return Err(format!("wgpu init failed for device {} ({}): {err}", dev.id, dev.name));
             }
             Err(_) => {
-                return Err(format!(
-                    "wgpu init panicked for device {} ({})",
-                    dev.id, dev.name
-                ));
+                return Err(format!("wgpu init panicked for device {} ({})", dev.id, dev.name));
             }
         }
     }
     drop(guard);
 
-    catch_unwind(AssertUnwindSafe(|| Device::Wgpu(wgpu_dev).client())).map_err(|_| {
-        format!(
-            "wgpu client creation panicked for device {} ({})",
-            dev.id, dev.name
-        )
-    })
+    catch_unwind(AssertUnwindSafe(|| Device::Wgpu(wgpu_dev).client()))
+        .map_err(|_| format!("wgpu client creation panicked for device {} ({})", dev.id, dev.name))
 }
 
 #[cfg(not(target_os = "macos"))]
 fn init_cuda_client(dev: &DeviceInfo) -> Result<Client, String> {
     if !cuda_available() {
-        return Err(format!(
-            "CUDA driver unavailable for device {} ({})",
-            dev.id, dev.name
-        ));
+        return Err(format!("CUDA driver unavailable for device {} ({})", dev.id, dev.name));
     }
     let idx = dev.runtime_index;
-    catch_unwind(AssertUnwindSafe(|| {
-        Device::Cuda(cubecl::device::CudaDevice::new(idx)).client()
-    }))
-    .map_err(|_| {
-        format!(
-            "CUDA client init failed for device {} ({})",
-            dev.id, dev.name
-        )
-    })
+    catch_unwind(AssertUnwindSafe(|| Device::Cuda(cubecl::device::CudaDevice::new(idx)).client()))
+        .map_err(|_| format!("CUDA client init failed for device {} ({})", dev.id, dev.name))
 }
 
 #[cfg(target_os = "macos")]
 fn init_cuda_client(dev: &DeviceInfo) -> Result<Client, String> {
-    Err(format!(
-        "CUDA runtime not compiled on macOS (device {} {})",
-        dev.id, dev.name
-    ))
+    Err(format!("CUDA runtime not compiled on macOS (device {} {})", dev.id, dev.name))
 }
 
 pub fn select_best_device(requested_id: i32) -> Result<DeviceInfo, String> {
@@ -445,10 +399,8 @@ impl HostStaging {
     }
 
     pub fn read_typed<T: CubeElement>(client: &Client, handle: Handle) -> Result<Vec<T>, String> {
-        let bytes = client
-            .read_one(handle)
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("device read_one failed: {e:?}"))?;
+        let bytes =
+            client.read_one(handle).map(|b| b.to_vec()).map_err(|e| format!("device read_one failed: {e:?}"))?;
         Ok(T::from_bytes(&bytes).to_vec())
     }
 
@@ -512,11 +464,7 @@ fn qrot_cube(qw: f32, qx: f32, qy: f32, qz: f32, vx: f32, vy: f32, vz: f32) -> (
     let tx = 2.0_f32 * (qy * vz - qz * vy);
     let ty = 2.0_f32 * (qz * vx - qx * vz);
     let tz = 2.0_f32 * (qx * vy - qy * vx);
-    (
-        vx + qw * tx + (qy * tz - qz * ty),
-        vy + qw * ty + (qz * tx - qx * tz),
-        vz + qw * tz + (qx * ty - qy * tx),
-    )
+    (vx + qw * tx + (qy * tz - qz * ty), vy + qw * ty + (qz * tx - qx * tz), vz + qw * tz + (qx * ty - qy * tx))
 }
 
 #[cube]
@@ -544,10 +492,8 @@ fn diff_pos_base_cube(pos: &[f32], a: usize, b: usize, nv: usize) -> (f32, f32, 
     let b3 = b * 3usize;
     let lo_off = 3usize * nv;
     let dx = (pos[a3] - pos[b3]) + (pos[lo_off + a3] - pos[lo_off + b3]);
-    let dy = (pos[a3 + 1usize] - pos[b3 + 1usize])
-        + (pos[lo_off + a3 + 1usize] - pos[lo_off + b3 + 1usize]);
-    let dz = (pos[a3 + 2usize] - pos[b3 + 2usize])
-        + (pos[lo_off + a3 + 2usize] - pos[lo_off + b3 + 2usize]);
+    let dy = (pos[a3 + 1usize] - pos[b3 + 1usize]) + (pos[lo_off + a3 + 1usize] - pos[lo_off + b3 + 1usize]);
+    let dz = (pos[a3 + 2usize] - pos[b3 + 2usize]) + (pos[lo_off + a3 + 2usize] - pos[lo_off + b3 + 2usize]);
     (dx, dy, dz)
 }
 
@@ -556,29 +502,16 @@ fn diff_pos_cube(pos: &[f32], du: &[f32], a: usize, b: usize, nv: usize) -> (f32
     let a3 = a * 3usize;
     let b3 = b * 3usize;
     let lo_off = 3usize * nv;
-    let dx = ((pos[a3] - pos[b3]) + (pos[lo_off + a3] - pos[lo_off + b3]))
-        + (du[a3] - du[b3]);
-    let dy = ((pos[a3 + 1usize] - pos[b3 + 1usize])
-        + (pos[lo_off + a3 + 1usize] - pos[lo_off + b3 + 1usize]))
+    let dx = ((pos[a3] - pos[b3]) + (pos[lo_off + a3] - pos[lo_off + b3])) + (du[a3] - du[b3]);
+    let dy = ((pos[a3 + 1usize] - pos[b3 + 1usize]) + (pos[lo_off + a3 + 1usize] - pos[lo_off + b3 + 1usize]))
         + (du[a3 + 1usize] - du[b3 + 1usize]);
-    let dz = ((pos[a3 + 2usize] - pos[b3 + 2usize])
-        + (pos[lo_off + a3 + 2usize] - pos[lo_off + b3 + 2usize]))
+    let dz = ((pos[a3 + 2usize] - pos[b3 + 2usize]) + (pos[lo_off + a3 + 2usize] - pos[lo_off + b3 + 2usize]))
         + (du[a3 + 2usize] - du[b3 + 2usize]);
     (dx, dy, dz)
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
-fn tet_barrier_step_cube(
-    j_cur: f32,
-    wx: f32,
-    wy: f32,
-    wz: f32,
-    dx: f32,
-    dy: f32,
-    dz: f32,
-    alpha: f32,
-) -> f32 {
+fn tet_barrier_step_cube(j_cur: f32, wx: f32, wy: f32, wz: f32, dx: f32, dy: f32, dz: f32, alpha: f32) -> f32 {
     let mut out = alpha;
     let dj = wx * dx + wy * dy + wz * dz;
     if dj < -1.0e-18_f32 {
@@ -606,13 +539,7 @@ fn tet_barrier_step_cube(
 /// Evaluates collider SDF `(phi, nx, ny, nz)` from collider-relative coordinates `(rx, ry, rz)`
 /// computed in shifted origin coordinates (`(pos_hi - c_hi) + (pos_lo - c_lo) + du`).
 #[cube]
-fn collider_sdf_rel_cube(
-    colliders: &[f32],
-    cid: usize,
-    rx: f32,
-    ry: f32,
-    rz: f32,
-) -> (f32, f32, f32, f32) {
+fn collider_sdf_rel_cube(colliders: &[f32], cid: usize, rx: f32, ry: f32, rz: f32) -> (f32, f32, f32, f32) {
     let b = cid * 24usize;
     let qw = colliders[b + 3usize];
     let qx = colliders[b + 4usize];
@@ -786,7 +713,6 @@ fn collider_sdf_rel_cube(
 /// & strictly SPD symmetric Hessian `[h00,h11,h22,h01,h02,h12]` from relative displacement `du`.
 /// Returns `(fn_mag, d_pen, fcx, fcy, fcz)` where `fn_mag > 0` signals an active contact.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn eval_contact_cube(
     dux: f32,
     duy: f32,
@@ -878,7 +804,6 @@ fn eval_contact_cube(
 /// Computes exact closest-point parameters `(s, t) in [0, 1]^2` between segments `(p1, q1)` and
 /// `(p2, q2)` with symmetric midpoint tie-breaking for parallel overlapping segments.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn closest_seg_seg_cube(
     p1x: f32,
     p1y: f32,
@@ -1105,7 +1030,6 @@ pub fn vbd_prep_tets_kernel(
 }
 
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn vbd_color_step_kernel(
     du: &mut [f32],
     pos: &[f32],
@@ -1312,8 +1236,7 @@ pub fn vbd_color_step_kernel(
                         let n2hy = n2y * inv_n2;
                         let n2hz = n2z * inv_n2;
 
-                        let cos_t =
-                            (n1hx * n2hx + n1hy * n2hy + n1hz * n2hz).clamp(-1.0_f32, 1.0_f32);
+                        let cos_t = (n1hx * n2hx + n1hy * n2hy + n1hz * n2hz).clamp(-1.0_f32, 1.0_f32);
                         let cx = n2hy * n1hz - n2hz * n1hy;
                         let cy = n2hz * n1hx - n2hx * n1hz;
                         let cz = n2hx * n1hy - n2hy * n1hx;
@@ -1512,16 +1435,11 @@ pub fn vbd_color_step_kernel(
             if damping > 0.0_f32 {
                 let cp_base = (off_t_cprev as usize) + tid_e * 6usize;
                 let de00 = 0.5_f32 * ((f00 * f00 + f10 * f10 + f20 * f20) - elem_f32[cp_base]);
-                let de11 =
-                    0.5_f32 * ((f01 * f01 + f11 * f11 + f21 * f21) - elem_f32[cp_base + 1usize]);
-                let de22 =
-                    0.5_f32 * ((f02 * f02 + f12 * f12 + f22 * f22) - elem_f32[cp_base + 2usize]);
-                let de01 =
-                    0.5_f32 * ((f00 * f01 + f10 * f11 + f20 * f21) - elem_f32[cp_base + 3usize]);
-                let de02 =
-                    0.5_f32 * ((f00 * f02 + f10 * f12 + f20 * f22) - elem_f32[cp_base + 4usize]);
-                let de12 =
-                    0.5_f32 * ((f01 * f02 + f11 * f12 + f21 * f22) - elem_f32[cp_base + 5usize]);
+                let de11 = 0.5_f32 * ((f01 * f01 + f11 * f11 + f21 * f21) - elem_f32[cp_base + 1usize]);
+                let de22 = 0.5_f32 * ((f02 * f02 + f12 * f12 + f22 * f22) - elem_f32[cp_base + 2usize]);
+                let de01 = 0.5_f32 * ((f00 * f01 + f10 * f11 + f20 * f21) - elem_f32[cp_base + 3usize]);
+                let de02 = 0.5_f32 * ((f00 * f02 + f10 * f12 + f20 * f22) - elem_f32[cp_base + 4usize]);
+                let de12 = 0.5_f32 * ((f01 * f02 + f11 * f12 + f21 * f22) - elem_f32[cp_base + 5usize]);
                 let tr_de = de00 + de11 + de22;
                 let s00 = 2.0_f32 * mu * de00 + lam_nh * tr_de;
                 let s11 = 2.0_f32 * mu * de11 + lam_nh * tr_de;
@@ -1691,23 +1609,8 @@ pub fn vbd_color_step_kernel(
         let fk = vert_state[off_floor_k + i];
         let flam = vert_state[off_floor_lam + i];
         let _ = eval_contact_cube(
-            dux,
-            duy,
-            duz,
-            phi_floor,
-            0.0_f32,
-            0.0_f32,
-            1.0_f32,
-            0.0_f32,
-            0.0_f32,
-            0.0_f32,
-            margin,
-            fk,
-            flam,
-            friction,
-            h,
-            &mut f_acc,
-            &mut h_acc,
+            dux, duy, duz, phi_floor, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, margin, fk, flam, friction,
+            h, &mut f_acc, &mut h_acc,
         );
     }
 
@@ -1735,23 +1638,7 @@ pub fn vbd_color_step_kernel(
             let vsz = vz + (wx * ry - wy * rx);
             let mu_eff = 0.5_f32 * (friction + mu_c.max(0.0_f32));
             let _ = eval_contact_cube(
-                dux,
-                duy,
-                duz,
-                phi,
-                cnx,
-                cny,
-                cnz,
-                vsx,
-                vsy,
-                vsz,
-                margin,
-                kc,
-                lam,
-                mu_eff,
-                h,
-                &mut f_acc,
-                &mut h_acc,
+                dux, duy, duz, phi, cnx, cny, cnz, vsx, vsy, vsz, margin, kc, lam, mu_eff, h, &mut f_acc, &mut h_acc,
             );
         }
         cid += 1usize;
@@ -1844,9 +1731,8 @@ pub fn vbd_color_step_kernel(
                 let (e1x, e1y, e1z) = diff_pos_cube(pos, du_ro, v1, v0, nv_u);
                 let (e20x, e20y, e20z) = diff_pos_cube(pos, du_ro, v2, v0, nv_u);
                 let (e30x, e30y, e30z) = diff_pos_cube(pos, du_ro, v3, v0, nv_u);
-                let (s_p, t_p) = closest_seg_seg_cube(
-                    0.0_f32, 0.0_f32, 0.0_f32, e1x, e1y, e1z, e20x, e20y, e20z, e30x, e30y, e30z,
-                );
+                let (s_p, t_p) =
+                    closest_seg_seg_cube(0.0_f32, 0.0_f32, 0.0_f32, e1x, e1y, e1z, e20x, e20y, e20z, e30x, e30y, e30z);
                 let om_s = 1.0_f32 - s_p;
                 let om_t = 1.0_f32 - t_p;
                 let rx = s_p * e1x - (om_t * e20x + t_p * e30x);
@@ -1897,16 +1783,13 @@ pub fn vbd_color_step_kernel(
                         h_acc[5usize] += kh * ny * nz;
 
                         if friction > 0.0_f32 {
-                            let sdux = om_s * du[v0 * 3usize]
-                                + s_p * du[v1 * 3usize]
+                            let sdux = om_s * du[v0 * 3usize] + s_p * du[v1 * 3usize]
                                 - om_t * du[v2 * 3usize]
                                 - t_p * du[v3 * 3usize];
-                            let sduy = om_s * du[v0 * 3usize + 1usize]
-                                + s_p * du[v1 * 3usize + 1usize]
+                            let sduy = om_s * du[v0 * 3usize + 1usize] + s_p * du[v1 * 3usize + 1usize]
                                 - om_t * du[v2 * 3usize + 1usize]
                                 - t_p * du[v3 * 3usize + 1usize];
-                            let sduz = om_s * du[v0 * 3usize + 2usize]
-                                + s_p * du[v1 * 3usize + 2usize]
+                            let sduz = om_s * du[v0 * 3usize + 2usize] + s_p * du[v1 * 3usize + 2usize]
                                 - om_t * du[v2 * 3usize + 2usize]
                                 - t_p * du[v3 * 3usize + 2usize];
                             let du_n = sdux * nx + sduy * ny + sduz * nz;
@@ -2044,7 +1927,6 @@ pub fn vbd_color_step_kernel(
 }
 
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn vbd_post_substep_kernel(
     pos_in: &[f32],
     pos_out: &mut [f32],
@@ -2151,8 +2033,7 @@ pub fn vbd_post_substep_kernel(
                 let phi_floor = ((phiz - fz_hi) + (ploz - fz_lo)) + duz;
                 let dp_f = margin - phi_floor;
                 if flam + fk * dp_f > 0.0_f32 {
-                    vert_state[off_floor_lam + i] =
-                        (flam + beta_al * fk * dp_f).clamp(0.0_f32, lam_max);
+                    vert_state[off_floor_lam + i] = (flam + beta_al * fk * dp_f).clamp(0.0_f32, lam_max);
                     if dp_f > pen_thresh {
                         vert_state[off_floor_k + i] = (1.5_f32 * fk).min(k_max);
                     }
@@ -2172,10 +2053,8 @@ pub fn vbd_post_substep_kernel(
                     let lam = vert_state[ck_idx + nv_u];
                     let cb = cid * 24usize;
                     let rx = ((phix - colliders[cb]) + (plox - colliders[cb + 18usize])) + dux;
-                    let ry =
-                        ((phiy - colliders[cb + 1usize]) + (ploy - colliders[cb + 19usize])) + duy;
-                    let rz =
-                        ((phiz - colliders[cb + 2usize]) + (ploz - colliders[cb + 20usize])) + duz;
+                    let ry = ((phiy - colliders[cb + 1usize]) + (ploy - colliders[cb + 19usize])) + duy;
+                    let rz = ((phiz - colliders[cb + 2usize]) + (ploz - colliders[cb + 20usize])) + duz;
                     let (phi, cnx, cny, cnz) = collider_sdf_rel_cube(colliders, cid, rx, ry, rz);
                     let vx = colliders[cb + 7usize];
                     let vy = colliders[cb + 8usize];
@@ -2222,8 +2101,7 @@ pub fn vbd_post_substep_kernel(
                         atomic_add_f32_cas(readback_u32, wb + 4usize, tby);
                         atomic_add_f32_cas(readback_u32, wb + 5usize, tbz);
 
-                        vert_state[ck_idx + nv_u] =
-                            (lam + beta_al * kc * dp).clamp(0.0_f32, lam_max);
+                        vert_state[ck_idx + nv_u] = (lam + beta_al * kc * dp).clamp(0.0_f32, lam_max);
                         if dp > pen_thresh {
                             vert_state[ck_idx] = (1.5_f32 * kc).min(k_max);
                         }
@@ -2263,8 +2141,7 @@ pub fn vbd_post_substep_kernel(
                         let (e20x, e20y, e20z) = diff_pos_cube(pos_in, du, v2, v0, nv_u);
                         let (e30x, e30y, e30z) = diff_pos_cube(pos_in, du, v3, v0, nv_u);
                         let (s_p, t_p) = closest_seg_seg_cube(
-                            0.0_f32, 0.0_f32, 0.0_f32, e1x, e1y, e1z, e20x, e20y, e20z, e30x,
-                            e30y, e30z,
+                            0.0_f32, 0.0_f32, 0.0_f32, e1x, e1y, e1z, e20x, e20y, e20z, e30x, e30y, e30z,
                         );
                         let om_t = 1.0_f32 - t_p;
                         let dx = s_p * e1x - (om_t * e20x + t_p * e30x);
@@ -2295,10 +2172,8 @@ pub fn vbd_post_substep_kernel(
             let off_r_hi = 2usize * nv_u;
             let off_r_lo = 5usize * nv_u;
             let dxr = (nhx - vert_static[off_r_hi + i3]) + (nlx - vert_static[off_r_lo + i3]);
-            let dyr = (nhy - vert_static[off_r_hi + i3 + 1usize])
-                + (nly - vert_static[off_r_lo + i3 + 1usize]);
-            let dzr = (nhz - vert_static[off_r_hi + i3 + 2usize])
-                + (nlz - vert_static[off_r_lo + i3 + 2usize]);
+            let dyr = (nhy - vert_static[off_r_hi + i3 + 1usize]) + (nly - vert_static[off_r_lo + i3 + 1usize]);
+            let dzr = (nhz - vert_static[off_r_hi + i3 + 2usize]) + (nlz - vert_static[off_r_lo + i3 + 2usize]);
             disp_v = (dxr * dxr + dyr * dyr + dzr * dzr).sqrt();
         }
     }
@@ -2345,7 +2220,6 @@ pub fn vbd_post_substep_kernel(
 }
 
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn vbd_elem_metrics_kernel(
     pos: &[f32],
     topo_u32: &[u32],
@@ -2424,8 +2298,7 @@ pub fn vbd_elem_metrics_kernel(
                     let n2hx = n2x * inv2;
                     let n2hy = n2y * inv2;
                     let n2hz = n2z * inv2;
-                    let cos_t =
-                        (n1hx * n2hx + n1hy * n2hy + n1hz * n2hz).clamp(-1.0_f32, 1.0_f32);
+                    let cos_t = (n1hx * n2hx + n1hy * n2hy + n1hz * n2hz).clamp(-1.0_f32, 1.0_f32);
                     let cx = n2hy * n1hz - n2hz * n1hy;
                     let cy = n2hz * n1hx - n2hx * n1hz;
                     let cz = n2hx * n1hy - n2hy * n1hx;
@@ -2476,9 +2349,8 @@ pub fn vbd_elem_metrics_kernel(
         let c10 = f21 * f02 - f01 * f22;
         let c20 = f01 * f12 - f11 * f02;
         let j_det = f00 * c00 + f10 * c10 + f20 * c20;
-        let ic = f00 * f00 + f01 * f01 + f02 * f02 + f10 * f10 + f11 * f11 + f12 * f12 + f20 * f20
-            + f21 * f21
-            + f22 * f22;
+        let ic =
+            f00 * f00 + f01 * f01 + f02 * f02 + f10 * f10 + f11 * f11 + f12 * f12 + f20 * f20 + f21 * f21 + f22 * f22;
         let psi = 0.5_f32 * mu * (ic - 3.0_f32) - mu * (j_det - 1.0_f32)
             + 0.5_f32 * lam_nh * (j_det - 1.0_f32) * (j_det - 1.0_f32);
         pe_v += v_rest * psi;
@@ -2589,9 +2461,7 @@ pub fn vbd_advance_colliders_kernel(base: &[f32], out: &mut [f32], nc: u32, t_su
             let nqx = dqw * qx0 + dqx * qw0 + dqy * qz0 - dqz * qy0;
             let nqy = dqw * qy0 - dqx * qz0 + dqy * qw0 + dqz * qx0;
             let nqz = dqw * qz0 + dqx * qy0 - dqy * qx0 + dqz * qw0;
-            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz)
-                .sqrt()
-                .max(1.0e-12_f32);
+            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz).sqrt().max(1.0e-12_f32);
             let inv_q = 1.0_f32 / qn;
             qw = nqw * inv_q;
             qx = nqx * inv_q;
@@ -2683,11 +2553,7 @@ fn quat_advance_f64(q: [f64; 4], w: [f64; 3], dt: f64) -> [f64; 4] {
         dq[0] * q[3] + dq[1] * q[2] - dq[2] * q[1] + dq[3] * q[0],
     ];
     let n = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]).sqrt();
-    if n > 0.0 {
-        [r[0] / n, r[1] / n, r[2] / n, r[3] / n]
-    } else {
-        r
-    }
+    if n > 0.0 { [r[0] / n, r[1] / n, r[2] / n, r[3] / n] } else { r }
 }
 
 pub struct GpuVbdSolver {
@@ -2914,8 +2780,7 @@ impl GpuVbdSolver {
         let colliders_cap = 4usize;
         let wrench_cap = 4usize;
         let sc_u32_cap = (nv + 1 + 16).max(32);
-        let colliders_base_h =
-            HostStaging::upload_slice(&client, &vec![0.0_f32; 24 * colliders_cap]);
+        let colliders_base_h = HostStaging::upload_slice(&client, &vec![0.0_f32; 24 * colliders_cap]);
         let colliders_h = HostStaging::upload_slice(&client, &vec![0.0_f32; 24 * colliders_cap]);
         let sc_u32_h = HostStaging::upload_slice(&client, &vec![0u32; sc_u32_cap]);
         let readback_h = HostStaging::upload_slice(&client, &vec![0u32; 8 + 6 * wrench_cap]);
@@ -3067,9 +2932,7 @@ impl GpuVbdSolver {
         let nc = colliders.len();
 
         let substeps = substeps_override.unwrap_or(self.problem.config.substeps).max(1);
-        let iterations = iterations_override
-            .unwrap_or(self.problem.config.iterations)
-            .max(1);
+        let iterations = iterations_override.unwrap_or(self.problem.config.iterations).max(1);
         let h = (dt / (substeps as f64)) as f32;
 
         if nc > self.colliders_cap {
@@ -3080,18 +2943,12 @@ impl GpuVbdSolver {
         }
         if nc > self.wrench_cap {
             self.wrench_cap = nc.next_power_of_two();
-            self.readback_h =
-                HostStaging::upload_slice(&self.client, &vec![0u32; 8 + 6 * self.wrench_cap]);
+            self.readback_h = HostStaging::upload_slice(&self.client, &vec![0u32; 8 + 6 * self.wrench_cap]);
         }
-        let col_ids_same = self.col_ids.len() == nc
-            && self
-                .col_ids
-                .iter()
-                .zip(colliders.iter())
-                .all(|(&old_id, c)| old_id == c.id);
+        let col_ids_same =
+            self.col_ids.len() == nc && self.col_ids.iter().zip(colliders.iter()).all(|(&old_id, c)| old_id == c.id);
         if !col_ids_same || nc > self.col_state_cap {
-            let old_state: Vec<f32> =
-                HostStaging::read_typed(&self.client, self.vert_state_h.clone())?;
+            let old_state: Vec<f32> = HostStaging::read_typed(&self.client, self.vert_state_h.clone())?;
             let new_cap = self.col_state_cap.max(nc.next_power_of_two().max(4));
             let mut new_state = vec![0.0_f32; (12 + 2 * new_cap) * nv];
             new_state[..12 * nv].copy_from_slice(&old_state[..12 * nv]);
@@ -3114,11 +2971,7 @@ impl GpuVbdSolver {
         self.readback_init_buf.resize(readback_len, 0);
         self.readback_init_buf.fill(0);
         self.readback_init_buf[7] = if nt > 0 { 1.0e30_f32 } else { 1.0_f32 }.to_bits();
-        HostStaging::write_bytes(
-            &self.client,
-            &self.readback_h,
-            u32::as_bytes(&self.readback_init_buf),
-        );
+        HostStaging::write_bytes(&self.client, &self.readback_h, u32::as_bytes(&self.readback_init_buf));
 
         let has_edges = ne > 0;
         let has_bends = nb > 0;
@@ -3172,25 +3025,14 @@ impl GpuVbdSolver {
                 padded[..self.sc_pack_buf.len()].copy_from_slice(&self.sc_pack_buf);
                 self.sc_u32_h = HostStaging::upload_slice(&self.client, &padded);
             } else {
-                HostStaging::write_bytes(
-                    &self.client,
-                    &self.sc_u32_h,
-                    u32::as_bytes(&self.sc_pack_buf),
-                );
+                HostStaging::write_bytes(&self.client, &self.sc_u32_h, u32::as_bytes(&self.sc_pack_buf));
             }
         }
 
-        let any_moving_col = nc > 0
-            && colliders
-                .iter()
-                .any(|c| vnorm(c.vel) > 0.0 || vnorm(c.angvel) > 0.0);
+        let any_moving_col = nc > 0 && colliders.iter().any(|c| vnorm(c.vel) > 0.0 || vnorm(c.angvel) > 0.0);
         if nc > 0 {
             pack_colliders_base(colliders, self.origin, &mut self.col_buf);
-            let dst = if any_moving_col {
-                &self.colliders_base_h
-            } else {
-                &self.colliders_h
-            };
+            let dst = if any_moving_col { &self.colliders_base_h } else { &self.colliders_h };
             HostStaging::write_bytes(&self.client, dst, f32::as_bytes(&self.col_buf[..24 * nc]));
         }
         let (nc_count, nc_dim) = linear_dispatch_64((nc.max(1)) as u32);
@@ -3203,14 +3045,8 @@ impl GpuVbdSolver {
                         &self.client,
                         nc_count.clone(),
                         nc_dim,
-                        BufferArg::from_raw_parts(
-                            self.colliders_base_h.clone(),
-                            24 * self.colliders_cap,
-                        ),
-                        BufferArg::from_raw_parts(
-                            self.colliders_h.clone(),
-                            24 * self.colliders_cap,
-                        ),
+                        BufferArg::from_raw_parts(self.colliders_base_h.clone(), 24 * self.colliders_cap),
+                        BufferArg::from_raw_parts(self.colliders_h.clone(), 24 * self.colliders_cap),
                         nc as u32,
                         t_sub,
                     );
@@ -3273,10 +3109,7 @@ impl GpuVbdSolver {
                             BufferArg::from_raw_parts(self.vert_static_h.clone(), 8 * nv),
                             BufferArg::from_raw_parts(self.topo_u32_h.clone(), self.topo_len),
                             BufferArg::from_raw_parts(self.elem_f32_h.clone(), self.elem_len),
-                            BufferArg::from_raw_parts(
-                                self.colliders_h.clone(),
-                                24 * self.colliders_cap,
-                            ),
+                            BufferArg::from_raw_parts(self.colliders_h.clone(), 24 * self.colliders_cap),
                             BufferArg::from_raw_parts(self.sc_u32_h.clone(), self.sc_u32_cap),
                             self.off_color_verts + c0,
                             c_cnt,
@@ -3331,15 +3164,9 @@ impl GpuVbdSolver {
                     BufferArg::from_raw_parts(self.du_h.clone(), (3 * nv).max(3)),
                     BufferArg::from_raw_parts(self.vert_state_h.clone(), vert_state_len),
                     BufferArg::from_raw_parts(self.vert_static_h.clone(), 8 * nv),
-                    BufferArg::from_raw_parts(
-                        self.colliders_h.clone(),
-                        24 * self.colliders_cap,
-                    ),
+                    BufferArg::from_raw_parts(self.colliders_h.clone(), 24 * self.colliders_cap),
                     BufferArg::from_raw_parts(self.sc_u32_h.clone(), self.sc_u32_cap),
-                    BufferArg::from_raw_parts(
-                        self.readback_h.clone(),
-                        8 + 6 * self.wrench_cap,
-                    ),
+                    BufferArg::from_raw_parts(self.readback_h.clone(), 8 + 6 * self.wrench_cap),
                     nv as u32,
                     nc as u32,
                     off_sc_list,
@@ -3398,23 +3225,13 @@ impl GpuVbdSolver {
         let pe = f32::from_bits(rb_bits[6]) as f64;
         let min_det_f = f32::from_bits(rb_bits[7]) as f64;
         let com = if tm > 0.0 {
-            [
-                self.origin[0] + mx / tm,
-                self.origin[1] + my / tm,
-                self.origin[2] + mz / tm,
-            ]
+            [self.origin[0] + mx / tm, self.origin[1] + my / tm, self.origin[2] + mz / tm]
         } else {
             self.origin
         };
 
-        self.last_stats = VbdStepStats {
-            vertex_count: nv,
-            kinetic_energy: ke,
-            elastic_energy: pe,
-            com,
-            max_disp,
-            min_det_f,
-        };
+        self.last_stats =
+            VbdStepStats { vertex_count: nv, kinetic_energy: ke, elastic_energy: pe, com, max_disp, min_det_f };
 
         let mut wrenches = vec![[0.0; 6]; nc];
         if nc > 0 {
@@ -3438,12 +3255,7 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
 
     let runtimes = available_runtimes();
     let devices = enumerate_devices()?;
-    println!(
-        "omp-vbd v{} --selftest: runtimes=[{}], devices={}",
-        crate::VERSION,
-        runtimes.join(","),
-        devices.len()
-    );
+    println!("omp-vbd v{} --selftest: runtimes=[{}], devices={}", crate::VERSION, runtimes.join(","), devices.len());
 
     if devices.is_empty() {
         if require_device {
@@ -3498,16 +3310,9 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
     let mut cpu_cloth = CpuVbdSolver::new(VbdProblem::from_config(&cloth_cfg)?);
     let mut cpu_cloth_st = cpu_cloth.stats();
     for _ in 0..120 {
-        cpu_cloth_st = cpu_cloth
-            .step(0.01, [0.0, 0.0, -9.81], &[], None, None)?
-            .0;
+        cpu_cloth_st = cpu_cloth.step(0.01, [0.0, 0.0, -9.81], &[], None, None)?.0;
     }
-    let cpu_sag = 1.0
-        - cpu_cloth
-            .pos
-            .iter()
-            .map(|p| p[2])
-            .fold(f64::INFINITY, f64::min);
+    let cpu_sag = 1.0 - cpu_cloth.pos.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
     assert!(cpu_sag > 0.01 && cpu_sag < 0.6);
     println!(
         "  [PASS] CPU cloth drape: sag={cpu_sag:.4} m, KE={:.3e} J, PE={:.4} J",
@@ -3517,9 +3322,7 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
     let mut cpu_cube = CpuVbdSolver::new(VbdProblem::from_config(&cube_cfg)?);
     let mut cpu_min_det = f64::INFINITY;
     for _ in 0..60 {
-        let st = cpu_cube
-            .step(0.01, [0.0, 0.0, -9.81], &[], None, None)?
-            .0;
+        let st = cpu_cube.step(0.01, [0.0, 0.0, -9.81], &[], None, None)?.0;
         cpu_min_det = cpu_min_det.min(st.min_det_f);
     }
     assert!(cpu_min_det > 0.2);
@@ -3531,9 +3334,7 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
         let mut gpu_cloth = GpuVbdSolver::new(VbdProblem::from_config(&cloth_cfg)?, dev.clone())?;
         let mut g_st = gpu_cloth.stats();
         for _ in 0..120 {
-            g_st = gpu_cloth
-                .step(0.01, [0.0, 0.0, -9.81], &[], None, None)?
-                .0;
+            g_st = gpu_cloth.step(0.01, [0.0, 0.0, -9.81], &[], None, None)?.0;
         }
         let g_pos = gpu_cloth.read_positions()?;
         let g_sag = 1.0 - g_pos.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
@@ -3548,9 +3349,7 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
         let mut g_min_det = f64::INFINITY;
         let mut g_cube_st = gpu_cube.stats();
         for _ in 0..60 {
-            g_cube_st = gpu_cube
-                .step(0.01, [0.0, 0.0, -9.81], &[], None, None)?
-                .0;
+            g_cube_st = gpu_cube.step(0.01, [0.0, 0.0, -9.81], &[], None, None)?.0;
             g_min_det = g_min_det.min(g_cube_st.min_det_f);
         }
         if g_min_det <= 0.2 || !g_cube_st.com[2].is_finite() {
@@ -3637,12 +3436,7 @@ mod tests {
                 cpu_st.com[2] - z0
             );
             let fz_err = (gpu_w[0][2] - cpu_w[0][2]).abs() / cpu_w[0][2].abs().max(1.0);
-            assert!(
-                fz_err < 1.0e-3,
-                "z0={z0}: cloth rigid_fz mismatch gpu={} cpu={}",
-                gpu_w[0][2],
-                cpu_w[0][2]
-            );
+            assert!(fz_err < 1.0e-3, "z0={z0}: cloth rigid_fz mismatch gpu={} cpu={}", gpu_w[0][2], cpu_w[0][2]);
 
             let tet_cfg = VbdConfig {
                 kind: BodyKind::SoftTet,
@@ -3695,12 +3489,8 @@ mod tests {
                     jaw_l.vel = [0.0, 0.0, 0.2];
                     jaw_r.vel = [0.0, 0.0, 0.2];
                 }
-                (cpu_tst, cpu_tw) = cpu_tet
-                    .step(0.005, [0.0, 0.0, -9.81], &[jaw_l, jaw_r], None, None)
-                    .unwrap();
-                (gpu_tst, gpu_tw) = gpu_tet
-                    .step(0.005, [0.0, 0.0, -9.81], &[jaw_l, jaw_r], None, None)
-                    .unwrap();
+                (cpu_tst, cpu_tw) = cpu_tet.step(0.005, [0.0, 0.0, -9.81], &[jaw_l, jaw_r], None, None).unwrap();
+                (gpu_tst, gpu_tw) = gpu_tet.step(0.005, [0.0, 0.0, -9.81], &[jaw_l, jaw_r], None, None).unwrap();
                 jaw_l.pos = vadd(jaw_l.pos, vscale(jaw_l.vel, 0.005));
                 jaw_r.pos = vadd(jaw_r.pos, vscale(jaw_r.vel, 0.005));
             }
@@ -3771,10 +3561,7 @@ mod tests {
                 let nqx = dqw * qx0 + dqx * qw0 + dqy * qz0 - dqz * qy0;
                 let nqy = dqw * qy0 - dqx * qz0 + dqy * qw0 + dqz * qx0;
                 let nqz = dqw * qz0 + dqx * qy0 - dqy * qx0 + dqz * qw0;
-                let inv_q = 1.0_f32
-                    / (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz)
-                        .sqrt()
-                        .max(1.0e-12_f32);
+                let inv_q = 1.0_f32 / (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz).sqrt().max(1.0e-12_f32);
                 out[3] = nqw * inv_q;
                 out[4] = nqx * inv_q;
                 out[5] = nqy * inv_q;
@@ -3850,10 +3637,7 @@ mod tests {
                     + (adv[4] as f64) * q_ref[1]
                     + (adv[5] as f64) * q_ref[2]
                     + (adv[6] as f64) * q_ref[3];
-                assert!(
-                    (1.0 - q_dot.abs()) < 1e-6,
-                    "cid={cid} sub={sub}: quat mismatch dot={q_dot}"
-                );
+                assert!((1.0 - q_dot.abs()) < 1e-6, "cid={cid} sub={sub}: quat mismatch dot={q_dot}");
             }
         }
     }

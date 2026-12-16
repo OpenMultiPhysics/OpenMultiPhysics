@@ -16,7 +16,7 @@ use cubecl::prelude::*;
 use half::f16;
 
 use crate::flags::{
-    CELL_FLUID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, CELL_EQUIL, CELL_MOVING, CELL_SOLID,
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
     is_fluid_or_moving,
 };
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s, encode_fp16s};
@@ -27,32 +27,24 @@ use crate::gpu::staging::HostStaging;
 use crate::host::freesurf::FreeSurfState;
 use crate::host::react::{CH_NT, cpu_react_cell};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, compute_max_speed_host, decode_temp_minmax_bits,
-    enqueue_temp_minmax, enqueue_temp_minmax_sub, host_compute_pool_budget,
-    launch_collide_and_stream, launch_copy_device_bytes, launch_macroscopic_update,
-    launch_max_speed_sq, launch_seed_equilibrium,
+    CoreLaunchCfg, InteriorBox, compute_max_speed_host, decode_temp_minmax_bits, enqueue_temp_minmax,
+    enqueue_temp_minmax_sub, host_compute_pool_budget, launch_collide_and_stream, launch_copy_device_bytes,
+    launch_macroscopic_update, launch_max_speed_sq, launch_seed_equilibrium,
 };
 use crate::kernels::freesurf::{
-    eval_fs_metrics, launch_fs_convert_mark, launch_fs_curvature, launch_fs_finalize,
-    launch_fs_mass_flux, launch_fs_mass_redist, launch_fs_repair_demote_and_init,
-    launch_fs_repair_flags, launch_fs_collide_and_stream,
+    eval_fs_metrics, launch_fs_collide_and_stream, launch_fs_convert_mark, launch_fs_curvature, launch_fs_finalize,
+    launch_fs_mass_flux, launch_fs_mass_redist, launch_fs_repair_demote_and_init, launch_fs_repair_flags,
 };
 use crate::kernels::halo::check_halo_phase6;
-use crate::kernels::omp_ibm::{
-    IbmKinematicsCfg, launch_ibm_enclosed, launch_ibm_force, launch_ibm_spread,
-};
+use crate::kernels::omp_ibm::{IbmKinematicsCfg, launch_ibm_enclosed, launch_ibm_force, launch_ibm_spread};
 use crate::kernels::omp_react::launch_ch_react;
-use crate::kernels::omp_scalars::{
-    ScalarsLaunchCfg, launch_sc_bflux, launch_sc_mass, launch_sc_set, launch_sc_step,
-};
+use crate::kernels::omp_scalars::{ScalarsLaunchCfg, launch_sc_bflux, launch_sc_mass, launch_sc_set, launch_sc_step};
 use crate::kernels::omp_thermal::check_omp_thermal_phase5;
-use crate::kernels::particles::{
-    ParticlesLaunchCfg, launch_particles_advect_passive, launch_particles_couple_stokes,
-};
+use crate::kernels::particles::{ParticlesLaunchCfg, launch_particles_advect_passive, launch_particles_couple_stokes};
 use crate::kernels::thermal::{ThermalLaunchCfg, check_thermal_phase5, launch_thermal_init_equil};
 use crate::kernels::voxel::{
-    launch_add_mass, launch_force_cells, launch_pool_cells, launch_refill, launch_set_u_cells,
-    launch_classify_moving_cells, launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells, launch_wall_dv,
+    launch_add_mass, launch_classify_moving_cells, launch_force_cells, launch_pool_cells,
+    launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells, launch_refill, launch_set_u_cells, launch_wall_dv,
 };
 use crate::lattice::{LatticeKind, ThermalLatticeKind};
 
@@ -69,12 +61,7 @@ fn clamp_fp16s_scaled(scaled: f32) -> f32 {
 /// Element-wise copy-and-add kernel verifying `f32` and `FP16S` (`f16` scaled by `2^15`)
 /// global loads, `f32` arithmetic, and native stores.
 #[cube(launch_unchecked)]
-pub fn selftest_copy_add<F: Float>(
-    input: &[F],
-    output: &mut [F],
-    add_val: f32,
-    #[comptime] fp16s: bool,
-) {
+pub fn selftest_copy_add<F: Float>(input: &[F], output: &mut [F], add_val: f32, #[comptime] fp16s: bool) {
     let idx = ABSOLUTE_POS;
     if idx >= input.len() {
         terminate!();
@@ -83,18 +70,11 @@ pub fn selftest_copy_add<F: Float>(
     let scale = comptime!(FP16S_SCALE);
     let inv_scale = comptime!(FP16S_INV_SCALE);
 
-    let val = if comptime!(fp16s) {
-        f32::cast_from(input[idx]) * inv_scale
-    } else {
-        f32::cast_from(input[idx])
-    };
+    let val = if comptime!(fp16s) { f32::cast_from(input[idx]) * inv_scale } else { f32::cast_from(input[idx]) };
     let updated = val + add_val;
 
-    output[idx] = if comptime!(fp16s) {
-        F::cast_from(clamp_fp16s_scaled(updated * scale))
-    } else {
-        F::cast_from(updated)
-    };
+    output[idx] =
+        if comptime!(fp16s) { F::cast_from(clamp_fp16s_scaled(updated * scale)) } else { F::cast_from(updated) };
 }
 
 #[cube]
@@ -115,11 +95,7 @@ fn atomic_add_f32_cas(target: &[Atomic<u32>], idx: usize, delta: f32) {
 #[cube(launch_unchecked)]
 pub fn selftest_atomic_u32_cas(input: &[f32], out_u32: &[Atomic<u32>]) {
     let idx = ABSOLUTE_POS;
-    let val = if idx < input.len() {
-        input[idx]
-    } else {
-        0.0_f32
-    };
+    let val = if idx < input.len() { input[idx] } else { 0.0_f32 };
 
     let mut shared = Shared::<[f32]>::new_slice(256usize);
     let upos = UNIT_POS as usize;
@@ -169,12 +145,7 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    println!(
-        "omp-lbm v{} --selftest: runtimes=[{}], devices={}",
-        crate::VERSION,
-        runtimes.join(","),
-        devices.len()
-    );
+    println!("omp-lbm v{} --selftest: runtimes=[{}], devices={}", crate::VERSION, runtimes.join(","), devices.len());
 
     for dev in &devices {
         selftest_device(dev)?;
@@ -237,16 +208,14 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
     check_thermal_phase5(&client).map_err(|e| format!("device {} thermal_phase5: {e}", dev.id))?;
     println!("  [PASS] thermal_phase5: D2Q5 diffusion/Dirichlet + D3Q19/D3Q7 Boussinesq");
 
-    check_omp_thermal_phase5(&client)
-        .map_err(|e| format!("device {} omp_thermal_phase5: {e}", dev.id))?;
+    check_omp_thermal_phase5(&client).map_err(|e| format!("device {} omp_thermal_phase5: {e}", dev.id))?;
     println!("  [PASS] omp_thermal_phase5: shell_step + pool_thermal + moving_heat + wall_dv + trefill + add_heat");
 
     check_ibm_phase5(&client, dev, caps.shader_float32_atomic)?;
     check_scalars_phase5(&client, dev)?;
     check_react_phase5(&client, dev, caps.shader_float32_atomic)?;
 
-    let halo_summary = check_halo_phase6(&client)
-        .map_err(|e| format!("device {} halo_phase6: {e}", dev.id))?;
+    let halo_summary = check_halo_phase6(&client).map_err(|e| format!("device {} halo_phase6: {e}", dev.id))?;
     println!("  [PASS] halo_phase6: {halo_summary}");
 
     check_freesurf_phase7(&client, dev, caps.shader_float32_atomic)?;
@@ -303,9 +272,7 @@ fn check_copy_add_f32(client: &Client, dev: &DeviceInfo) -> Result<(), String> {
             ));
         }
     }
-    println!(
-        "  [PASS] selftest_copy_add<f32>: n={n}, max_err={max_err:.3e}, time={elapsed_ms:.2} ms"
-    );
+    println!("  [PASS] selftest_copy_add<f32>: n={n}, max_err={max_err:.3e}, time={elapsed_ms:.2} ms");
     Ok(())
 }
 
@@ -344,11 +311,7 @@ fn check_copy_add_fp16s(client: &Client, dev: &DeviceInfo) -> Result<(), String>
 
     let got_f16: Vec<f16> = HostStaging::read_typed(client, out_handle)?;
     if got_f16.len() != n {
-        return Err(format!(
-            "device {} fp16s length mismatch: {} != {n}",
-            dev.id,
-            got_f16.len()
-        ));
+        return Err(format!("device {} fp16s length mismatch: {} != {n}", dev.id, got_f16.len()));
     }
     let mut max_err = 0.0_f32;
     for (i, (&in_f16, &out_f16)) in host_in.iter().zip(got_f16.iter()).enumerate() {
@@ -459,7 +422,6 @@ fn check_atomic_f32_add(client: &Client, dev: &DeviceInfo) -> Result<(), String>
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_lbm_core(
     client: &Client,
     dev: &DeviceInfo,
@@ -470,16 +432,7 @@ fn check_lbm_core(
     fp16s: bool,
     les: bool,
 ) -> Result<(), String> {
-    let cfg = CoreLaunchCfg {
-        lattice,
-        fp16s,
-        les,
-        nx,
-        ny,
-        nz,
-        tau0: 0.8,
-        f_vol: [1.0e-5, 0.0, 0.0],
-    };
+    let cfg = CoreLaunchCfg { lattice, fp16s, les, nx, ny, nz, tau0: 0.8, f_vol: [1.0e-5, 0.0, 0.0] };
     let n = cfg.cells();
     let q = cfg.q();
     let n_steps = 8_u64;
@@ -525,16 +478,10 @@ fn check_lbm_core(
     match launch_res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            return Err(format!(
-                "device {} lbm_core({:?}, fp16s={fp16s}, les={les}): {e}",
-                dev.id, lattice
-            ));
+            return Err(format!("device {} lbm_core({:?}, fp16s={fp16s}, les={les}): {e}", dev.id, lattice));
         }
         Err(_) => {
-            return Err(format!(
-                "device {} lbm_core({:?}, fp16s={fp16s}, les={les}) panicked",
-                dev.id, lattice
-            ));
+            return Err(format!("device {} lbm_core({:?}, fp16s={fp16s}, les={les}) panicked", dev.id, lattice));
         }
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -697,9 +644,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
         for y in 0..ny {
             for x in 0..nx {
                 let idx = ((z * ny + y) * nx + x) as usize;
-                let expected = u32::from(
-                    (4..12).contains(&x) && (4..12).contains(&y) && (4..12).contains(&z),
-                );
+                let expected = u32::from((4..12).contains(&x) && (4..12).contains(&y) && (4..12).contains(&z));
                 if cube_mask[idx] != expected {
                     return Err(format!(
                         "device {} voxel cube mismatch at ({x},{y},{z}): got={}, expected={expected}",
@@ -736,10 +681,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
     let sphere_cnt: u32 = sphere_mask.iter().sum();
     // 2-subdivision octahedron has polyhedral volume ~0.923 * (4/3 pi R^3) ~= 352.3.
     if !(340..=400).contains(&sphere_cnt) {
-        return Err(format!(
-            "device {} voxel sphere count {sphere_cnt} outside expected [340, 400]",
-            dev.id
-        ));
+        return Err(format!("device {} voxel sphere count {sphere_cnt} outside expected [340, 400]", dev.id));
     }
 
     // 3. 2D poly circle (R=4.5 at center (8,8)) area check
@@ -752,24 +694,12 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
     }
     let poly_gpu = HostStaging::upload_slice(client, &poly_verts);
     let poly_mask_gpu = HostStaging::upload_slice(client, &vec![0_u32; (nx * ny) as usize]);
-    launch_rasterize_poly_to_cells(
-        client,
-        nx,
-        ny,
-        [0, 0],
-        [nx, ny],
-        &poly_gpu,
-        n_verts,
-        &poly_mask_gpu,
-    );
+    launch_rasterize_poly_to_cells(client, nx, ny, [0, 0], [nx, ny], &poly_gpu, n_verts, &poly_mask_gpu);
     HostStaging::sync(client)?;
     let poly_mask: Vec<u32> = HostStaging::read_typed(client, poly_mask_gpu)?;
     let poly_cnt: u32 = poly_mask.iter().sum();
     if !(55..=74).contains(&poly_cnt) {
-        return Err(format!(
-            "device {} voxel poly circle count {poly_cnt} outside expected [55, 74]",
-            dev.id
-        ));
+        return Err(format!("device {} voxel poly circle count {poly_cnt} outside expected [55, 74]", dev.id));
     }
 
     // 4. Moving flags, pool, Wen (2014) force, wall_dv invariance, refill, and add_mass
@@ -798,18 +728,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
             }
         }
     }
-    check_moving_solid_kernels(
-        client,
-        dev,
-        LatticeKind::D2Q9,
-        nx,
-        ny,
-        1,
-        false,
-        &solid_cells_2d,
-        &uncovered_2d,
-        36,
-    )?;
+    check_moving_solid_kernels(client, dev, LatticeKind::D2Q9, nx, ny, 1, false, &solid_cells_2d, &uncovered_2d, 36)?;
 
     if shader_f16 {
         check_moving_solid_kernels(
@@ -825,9 +744,7 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
             480,
         )?;
     } else {
-        println!(
-            "  [SKIP] voxel_phase3(D3Q19, FP16S): SHADER_F16 unsupported (FP32 fallback active)"
-        );
+        println!("  [SKIP] voxel_phase3(D3Q19, FP16S): SHADER_F16 unsupported (FP32 fallback active)");
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -839,7 +756,6 @@ fn check_voxel_phase3(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Re
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_moving_solid_kernels(
     client: &Client,
     dev: &DeviceInfo,
@@ -852,16 +768,7 @@ fn check_moving_solid_kernels(
     uncovered: &[u32],
     expected_ms: usize,
 ) -> Result<(), String> {
-    let cfg = CoreLaunchCfg {
-        lattice,
-        fp16s,
-        les: false,
-        nx,
-        ny,
-        nz,
-        tau0: 0.8,
-        f_vol: [0.0; 3],
-    };
+    let cfg = CoreLaunchCfg { lattice, fp16s, les: false, nx, ny, nz, tau0: 0.8, f_vol: [0.0; 3] };
     let n_tot = cfg.cells();
     let q = cfg.q();
     let mut flags_host = vec![CELL_FLUID; n_tot];
@@ -874,11 +781,7 @@ fn check_moving_solid_kernels(
         u_solid.extend_from_slice(&[0.02_f32, 0.0, 0.0]);
     }
 
-    let elem_bytes = if fp16s {
-        std::mem::size_of::<f16>()
-    } else {
-        std::mem::size_of::<f32>()
-    };
+    let elem_bytes = if fp16s { std::mem::size_of::<f16>() } else { std::mem::size_of::<f32>() };
     let fi = client.empty(q * n_tot * elem_bytes);
     let flags = HostStaging::upload_slice(client, &flags_host);
     let rho = HostStaging::upload_slice(client, &vec![1.0_f32; n_tot]);
@@ -895,32 +798,16 @@ fn check_moving_solid_kernels(
     launch_classify_moving_cells(client, cfg, &flags, &u);
     HostStaging::sync(client)?;
     let flags_ms: Vec<u32> = HostStaging::read_typed(client, flags.clone())?;
-    let ms_cnt = flags_ms
-        .iter()
-        .filter(|&&f| (f & MASK_BOUNDARY) == CELL_MOVING)
-        .count();
+    let ms_cnt = flags_ms.iter().filter(|&&f| (f & MASK_BOUNDARY) == CELL_MOVING).count();
     if ms_cnt != expected_ms {
-        return Err(format!(
-            "device {} classify_moving_cells({lattice:?}) count {ms_cnt} != {expected_ms}",
-            dev.id
-        ));
+        return Err(format!("device {} classify_moving_cells({lattice:?}) count {ms_cnt} != {expected_ms}", dev.id));
     }
 
     launch_seed_equilibrium(client, cfg, &fi, &flags, &rho, &u);
     launch_collide_and_stream(client, cfg, 0, &fi, &flags, &rho, &u, &f_field);
     launch_collide_and_stream(client, cfg, 1, &fi, &flags, &rho, &u, &f_field);
     launch_macroscopic_update(client, cfg, 2, &fi, &flags, &rho, &u, &f_field);
-    launch_pool_cells(
-        client,
-        cfg,
-        2,
-        &fi,
-        &flags,
-        &u,
-        &all_cells_gpu,
-        n_tot as u32,
-        &pool_out_gpu,
-    );
+    launch_pool_cells(client, cfg, 2, &fi, &flags, &u, &all_cells_gpu, n_tot as u32, &pool_out_gpu);
     HostStaging::sync(client)?;
 
     let pool_before_raw: Vec<f32> = HostStaging::read_typed(client, pool_out_gpu.clone())?;
@@ -952,34 +839,8 @@ fn check_moving_solid_kernels(
     let out_fx = client.empty(solid_cells.len() * std::mem::size_of::<f32>());
     let out_fy = client.empty(solid_cells.len() * std::mem::size_of::<f32>());
     let out_fz = client.empty(solid_cells.len() * std::mem::size_of::<f32>());
-    launch_force_cells(
-        client,
-        cfg,
-        2,
-        &fi,
-        &flags,
-        &u,
-        &solid_cells_gpu,
-        n_solid,
-        &out_fx,
-        &out_fy,
-        &out_fz,
-        false,
-    );
-    launch_force_cells(
-        client,
-        cfg,
-        2,
-        &fi,
-        &flags,
-        &u,
-        &solid_cells_gpu,
-        n_solid,
-        &out_fx,
-        &out_fy,
-        &out_fz,
-        true,
-    );
+    launch_force_cells(client, cfg, 2, &fi, &flags, &u, &solid_cells_gpu, n_solid, &out_fx, &out_fy, &out_fz, false);
+    launch_force_cells(client, cfg, 2, &fi, &flags, &u, &solid_cells_gpu, n_solid, &out_fx, &out_fy, &out_fz, true);
     HostStaging::sync(client)?;
     let fx_v: Vec<f32> = HostStaging::read_typed(client, out_fx)?;
     let fy_v: Vec<f32> = HostStaging::read_typed(client, out_fy)?;
@@ -1011,17 +872,7 @@ fn check_moving_solid_kernels(
     let du_gpu = HostStaging::upload_slice(client, &du_solid);
     launch_set_u_cells(client, cfg, &u, &solid_cells_gpu, &u_new_gpu, n_solid);
     launch_wall_dv(client, cfg, 2, &fi, &flags, &solid_cells_gpu, &du_gpu, n_solid);
-    launch_pool_cells(
-        client,
-        cfg,
-        2,
-        &fi,
-        &flags,
-        &u,
-        &all_cells_gpu,
-        n_tot as u32,
-        &pool_out_gpu,
-    );
+    launch_pool_cells(client, cfg, 2, &fi, &flags, &u, &all_cells_gpu, n_tot as u32, &pool_out_gpu);
     HostStaging::sync(client)?;
     let pool_after_raw: Vec<f32> = HostStaging::read_typed(client, pool_out_gpu.clone())?;
     let pa = sum_pool(&pool_after_raw);
@@ -1058,11 +909,7 @@ fn check_moving_solid_kernels(
                 r_cnt += 1.0;
             }
         }
-        refill_rhos.push(if r_cnt > 0.0 {
-            (r_sum / r_cnt) as f32
-        } else {
-            1.0_f32
-        });
+        refill_rhos.push(if r_cnt > 0.0 { (r_sum / r_cnt) as f32 } else { 1.0_f32 });
         flags_refill[cn] = CELL_FLUID;
         uncovered_u_old.extend_from_slice(&[0.02_f32, 0.0, 0.0]);
     }
@@ -1084,17 +931,7 @@ fn check_moving_solid_kernels(
         &uncov_u_gpu,
         uncovered.len() as u32,
     );
-    launch_pool_cells(
-        client,
-        cfg,
-        2,
-        &fi,
-        &flags_refill_gpu,
-        &u,
-        &all_cells_gpu,
-        n_tot as u32,
-        &pool_out_gpu,
-    );
+    launch_pool_cells(client, cfg, 2, &fi, &flags_refill_gpu, &u, &all_cells_gpu, n_tot as u32, &pool_out_gpu);
     HostStaging::sync(client)?;
     let rho_after_refill: Vec<f32> = HostStaging::read_typed(client, rho)?;
     for (&idx, &expected_r) in uncovered.iter().zip(refill_rhos.iter()) {
@@ -1112,22 +949,11 @@ fn check_moving_solid_kernels(
     let add_cells_gpu = HostStaging::upload_slice(client, &add_cells);
     let dm_gpu = HostStaging::upload_slice(client, &dm_vals);
     launch_add_mass(client, cfg, 2, &fi, &add_cells_gpu, &dm_gpu, 32);
-    launch_pool_cells(
-        client,
-        cfg,
-        2,
-        &fi,
-        &flags_refill_gpu,
-        &u,
-        &all_cells_gpu,
-        n_tot as u32,
-        &pool_out_gpu,
-    );
+    launch_pool_cells(client, cfg, 2, &fi, &flags_refill_gpu, &u, &all_cells_gpu, n_tot as u32, &pool_out_gpu);
     HostStaging::sync(client)?;
     let pool_post_add = sum_pool(&HostStaging::read_typed::<f32>(client, pool_out_gpu)?);
     let dm_measured = pool_post_add[0] - pool_pre_add[0];
-    if (dm_measured - 0.32).abs() > pool_tol || (pool_post_add[1] - pool_pre_add[1]).abs() > sym_tol
-    {
+    if (dm_measured - 0.32).abs() > pool_tol || (pool_post_add[1] - pool_pre_add[1]).abs() > sym_tol {
         return Err(format!(
             "device {} add_mass({lattice:?}, fp16s={fp16s}) pool delta mismatch: dm={dm_measured} (expected 0.32)",
             dev.id
@@ -1137,11 +963,7 @@ fn check_moving_solid_kernels(
     Ok(())
 }
 
-fn check_ibm_phase5(
-    client: &Client,
-    dev: &DeviceInfo,
-    native_f32_atomic: bool,
-) -> Result<(), String> {
+fn check_ibm_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) -> Result<(), String> {
     let (nx, ny, nz) = (16_u32, 16_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let cfg = CoreLaunchCfg {
@@ -1187,32 +1009,10 @@ fn check_ibm_phase5(
     let mf = HostStaging::upload_slice(client, &mf_host);
     let ms = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * 5]);
     let tot = HostStaging::upload_slice(client, &vec![0.0_f32; 6]);
-    let kin = IbmKinematicsCfg {
-        nm,
-        c0: [8.0, 8.0, 0.5],
-        v: [0.0; 3],
-        w: [0.0; 3],
-        k: 0.0,
-    };
+    let kin = IbmKinematicsCfg { nm, c0: [8.0, 8.0, 0.5], v: [0.0; 3], w: [0.0; 3], k: 0.0 };
 
-    launch_ibm_force(
-        client, cfg, 0, &fi, &rho, &u, &flags, &f_field, &mk, &mfn, &mf, kin, 1.0, 4, 2.0,
-    );
-    launch_ibm_spread(
-        client,
-        cfg,
-        native_f32_atomic,
-        &flags,
-        &f_field,
-        &mk,
-        &mfn,
-        &mf,
-        &ms,
-        &tot,
-        kin,
-        false,
-        true,
-    );
+    launch_ibm_force(client, cfg, 0, &fi, &rho, &u, &flags, &f_field, &mk, &mfn, &mf, kin, 1.0, 4, 2.0);
+    launch_ibm_spread(client, cfg, native_f32_atomic, &flags, &f_field, &mk, &mfn, &mf, &ms, &tot, kin, false, true);
 
     let pts = HostStaging::upload_slice(client, &pts_host);
     let b0 = [3_i32, 3_i32, 0_i32];
@@ -1247,10 +1047,7 @@ fn check_ibm_phase5(
     // Stream flow (+x = +0.05) pushes stationary markers in +x => tot[0] > 0.
     // Enclosed circle area pi * R^2 = 28.27 cells^2 (within diffuse-band discretization tolerance).
     if !(tot_host[0] > 0.0 && tot_host[0].is_finite() && tot_host[1].abs() < 1e-4) {
-        return Err(format!(
-            "device {} omp_ibm force/spread unexpected tot=({:?})",
-            dev.id, tot_host
-        ));
+        return Err(format!("device {} omp_ibm force/spread unexpected tot=({:?})", dev.id, tot_host));
     }
     let expected_area = std::f64::consts::PI * (rad as f64) * (rad as f64);
     if (enc_vol - expected_area).abs() > 4.0 {
@@ -1280,12 +1077,7 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
         tau0: 0.8_f32,
         f_vol: [0.0; 3],
     };
-    let sc_cfg = ScalarsLaunchCfg {
-        ns: 1,
-        nt: 1,
-        d_y: 0.01,
-        d_t: 0.01,
-    };
+    let sc_cfg = ScalarsLaunchCfg { ns: 1, nt: 1, d_y: 0.01, d_t: 0.01 };
 
     let mut flags_host = vec![CELL_FLUID; n_cells];
     let mut bcells_host = Vec::new();
@@ -1338,9 +1130,7 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
         4,
         &mcell,
     );
-    launch_sc_step(
-        client, cfg, sc_cfg, 0, dt_sub, &fi, &flags, &y0, &y1, &sid, &tab, 4, &mcell,
-    );
+    launch_sc_step(client, cfg, sc_cfg, 0, dt_sub, &fi, &flags, &y0, &y1, &sid, &tab, 4, &mcell);
 
     // Also compile/exercise sc_set on 1 cell
     let set_c = HostStaging::upload_slice(client, &[1_u32]);
@@ -1355,24 +1145,13 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
         return Err(format!("device {} omp_sc_step violated [0,1] positivity", dev.id));
     }
     if !(bacc_out[2] > 0.0 && y_inflow >= 0.0) {
-        return Err(format!(
-            "device {} omp_sc_bflux unexpected inflow={:?}",
-            dev.id,
-            &bacc_out[0..4]
-        ));
+        return Err(format!("device {} omp_sc_bflux unexpected inflow={:?}", dev.id, &bacc_out[0..4]));
     }
-    println!(
-        "  [PASS] omp_scalars_phase5: cmax={cmax:.4}, cell0_inflow_flux={:.5}",
-        bacc_out[2]
-    );
+    println!("  [PASS] omp_scalars_phase5: cmax={cmax:.4}, cell0_inflow_flux={:.5}", bacc_out[2]);
     Ok(())
 }
 
-fn check_react_phase5(
-    client: &Client,
-    dev: &DeviceInfo,
-    native_f32_atomic: bool,
-) -> Result<(), String> {
+fn check_react_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) -> Result<(), String> {
     let (nx, ny, nz) = (4_u32, 4_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let cfg = CoreLaunchCfg {
@@ -1387,16 +1166,12 @@ fn check_react_phase5(
     };
 
     // Pack 1-reaction Westbrook-Dryer table matching `cpu_react_cell`.
-    let mut tab_host = vec![
-        1.0_f32, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64.0,
-    ];
+    let mut tab_host = vec![1.0_f32, 101_325.0, 1e-4, 0.5, 0.0, 10.0, 0.035, 64.0];
     for i in 0..CH_NT {
         tab_host.push(300.0 + (i as f32) * 30.0);
     }
     tab_host.extend_from_slice(&[0.0625, 0.03125]);
-    tab_host.extend_from_slice(&[
-        12.0, 2000.0, 1.0, 1.0, 0.0, 1.0, 16.0, 32.0, 4.0, 10.0, -1.0, -4.0,
-    ]);
+    tab_host.extend_from_slice(&[12.0, 2000.0, 1.0, 1.0, 0.0, 1.0, 16.0, 32.0, 4.0, 10.0, -1.0, -4.0]);
     let tab_len = tab_host.len();
 
     // Non-thermal passive temperature mode (`nt = 1`)
@@ -1432,13 +1207,7 @@ fn check_react_phase5(
     );
 
     // Thermal mode (`thermal = true`, `nt = 0`, D2Q5 gi)
-    let tcfg = ThermalLaunchCfg {
-        lattice: ThermalLatticeKind::D2Q5,
-        nx,
-        ny,
-        nz,
-        alpha_arg: 0.1,
-    };
+    let tcfg = ThermalLaunchCfg { lattice: ThermalLatticeKind::D2Q5, nx, ny, nz, alpha_arg: 0.1 };
     let gi = HostStaging::upload_slice(client, &vec![0.0_f32; tcfg.q() * n_cells]);
     let t_init = HostStaging::upload_slice(client, &vec![2.0_f32; n_cells]); // theta = 1.0
     let u_zero = HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_cells]);
@@ -1479,9 +1248,7 @@ fn check_react_phase5(
     let _ = cpu_react_cell(&mut cpu_y, &mut cpu_th, 2, 10.0 * 1e-4, &tab_host, &mut cpu_burned);
     let expected_total = cpu_burned[0] * (n_cells as f32);
 
-    if (acc_nt_out[0] - expected_total).abs() > 1e-5
-        || (acc_th_out[0] - expected_total).abs() > 1e-5
-    {
+    if (acc_nt_out[0] - expected_total).abs() > 1e-5 || (acc_th_out[0] - expected_total).abs() > 1e-5 {
         return Err(format!(
             "device {} omp_react burned mismatch: nt={}, th={}, expected={expected_total}",
             dev.id, acc_nt_out[0], acc_th_out[0]
@@ -1494,11 +1261,7 @@ fn check_react_phase5(
     Ok(())
 }
 
-fn check_freesurf_phase7(
-    client: &Client,
-    dev: &DeviceInfo,
-    native_f32_atomic: bool,
-) -> Result<(), String> {
+fn check_freesurf_phase7(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) -> Result<(), String> {
     let (nx, ny, nz) = (40_u32, 40_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let r = 10.0_f32;
@@ -1528,15 +1291,8 @@ fn check_freesurf_phase7(
     let mut flags_host = vec![CELL_FLUID; n_cells];
     let mut rho_host = vec![1.0_f32; n_cells];
     let mut u_host = vec![0.0_f32; 3 * n_cells];
-    let (phi_host, mass_host) = fs_state.finalize_initial_fields(
-        nx,
-        ny,
-        nz,
-        LatticeKind::D2Q9,
-        &mut flags_host,
-        &mut rho_host,
-        &mut u_host,
-    );
+    let (phi_host, mass_host) =
+        fs_state.finalize_initial_fields(nx, ny, nz, LatticeKind::D2Q9, &mut flags_host, &mut rho_host, &mut u_host);
 
     let fi = client.empty(cfg.q() * n_cells * std::mem::size_of::<f32>());
     let flags = HostStaging::upload_slice(client, &flags_host);
@@ -1560,17 +1316,7 @@ fn check_freesurf_phase7(
         launch_fs_convert_mark(client, cfg, &flags, &mass, &rho, &fs_mark);
         launch_fs_repair_flags(client, cfg, &flags, &mass, &phi, &fs_mark);
         launch_fs_repair_demote_and_init(client, cfg, t, &fi, &flags, &rho, &u, &mass, &phi, &fs_mark);
-        launch_fs_mass_redist(
-            client,
-            cfg,
-            native_f32_atomic,
-            &flags,
-            &phi,
-            &mass,
-            &rho,
-            &fs_mark,
-            &dm_redist,
-        );
+        launch_fs_mass_redist(client, cfg, native_f32_atomic, &flags, &phi, &mass, &rho, &fs_mark, &dm_redist);
         launch_fs_finalize(client, cfg, &fi, &flags, &mass, &phi, &rho, &u, &fs_mark, &dm_redist);
     }
     HostStaging::sync(client)?;
@@ -1578,10 +1324,7 @@ fn check_freesurf_phase7(
     let (_vol1, mass1, _area1) = eval_fs_metrics(client, cfg, &flags, &phi, &rho, &mass)?;
     let mass_err = (mass1 - mass0).abs() / mass0.max(1.0);
     if mass_err >= 1.0e-5 {
-        return Err(format!(
-            "device {} freesurf_phase7 mass conservation err={mass_err:.3e} >= 1e-5",
-            dev.id
-        ));
+        return Err(format!("device {} freesurf_phase7 mass conservation err={mass_err:.3e} >= 1e-5", dev.id));
     }
 
     let fl_out: Vec<u32> = HostStaging::read_typed(client, flags)?;
@@ -1612,16 +1355,9 @@ fn check_freesurf_phase7(
             }
         }
     }
-    let delta_p = if cnt_fluid > 0 {
-        (sum_rho / (cnt_fluid as f64) - 1.0) / 3.0
-    } else {
-        0.0
-    };
+    let delta_p = if cnt_fluid > 0 { (sum_rho / (cnt_fluid as f64) - 1.0) / 3.0 } else { 0.0 };
     if !(delta_p > 0.0) {
-        return Err(format!(
-            "device {} freesurf_phase7 non-positive Laplace delta_p={delta_p:.3e}",
-            dev.id
-        ));
+        return Err(format!("device {} freesurf_phase7 non-positive Laplace delta_p={delta_p:.3e}", dev.id));
     }
     println!(
         "  [PASS] freesurf_phase7: droplet R={r}, mass_err={mass_err:.3e}, delta_p={delta_p:.6} (expected ~{:.6})",
@@ -1723,20 +1459,13 @@ fn check_freesurf_phase7(
     let (_v3_1, m3_1, _) = eval_fs_metrics(client, cfg3, &flags3, &phi3, &rho3, &mass3)?;
     let err3 = (m3_1 - m3_0).abs() / m3_0.max(1.0);
     if err3 >= 1.0e-5 {
-        return Err(format!(
-            "device {} freesurf_phase7(3D) mass conservation err={err3:.3e} >= 1e-5",
-            dev.id
-        ));
+        return Err(format!("device {} freesurf_phase7(3D) mass conservation err={err3:.3e} >= 1e-5", dev.id));
     }
     println!("  [PASS] freesurf_phase7(3D): D3Q19 droplet R={r3}, mass_err={err3:.3e}");
     Ok(())
 }
 
-fn check_particles_phase7(
-    client: &Client,
-    dev: &DeviceInfo,
-    native_f32_atomic: bool,
-) -> Result<(), String> {
+fn check_particles_phase7(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) -> Result<(), String> {
     let (nx, ny, nz) = (16_u32, 16_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let flags = HostStaging::upload_slice(client, &vec![CELL_FLUID; n_cells]);
@@ -1853,15 +1582,9 @@ fn check_particles_phase7(
     Ok(())
 }
 
-fn check_copy_and_temp_minmax(
-    client: &Client,
-    dev: &DeviceInfo,
-    shader_f16: bool,
-) -> Result<(), String> {
+fn check_copy_and_temp_minmax(client: &Client, dev: &DeviceInfo, shader_f16: bool) -> Result<(), String> {
     // 1. Device-to-device copy kernel (u32 4-byte path + odd-length f16 path when shader_f16)
-    let src_u32: Vec<u32> = (0..1027_u32)
-        .map(|i| i.wrapping_mul(2654435761_u32) ^ 0xA5A5_5A5A)
-        .collect();
+    let src_u32: Vec<u32> = (0..1027_u32).map(|i| i.wrapping_mul(2654435761_u32) ^ 0xA5A5_5A5A).collect();
     let d_src = HostStaging::upload_slice(client, &src_u32);
     let d_dst = client.empty(src_u32.len() * 4);
     launch_copy_device_bytes(client, &d_src, &d_dst, src_u32.len() * 4, false);
@@ -1872,9 +1595,7 @@ fn check_copy_and_temp_minmax(
     }
 
     if shader_f16 {
-        let src_f16: Vec<f16> = (0..81_usize)
-            .map(|i| f16::from_f32(((i as f32) - 40.0) * 0.25))
-            .collect();
+        let src_f16: Vec<f16> = (0..81_usize).map(|i| f16::from_f32(((i as f32) - 40.0) * 0.25)).collect();
         let d_src16 = HostStaging::upload_slice(client, &src_f16);
         let d_dst16 = client.empty(src_f16.len() * 2);
         launch_copy_device_bytes(client, &d_src16, &d_dst16, src_f16.len() * 2, true);
@@ -1888,16 +1609,8 @@ fn check_copy_and_temp_minmax(
     // 2. GPU thermal min/max reduction (full grid + subgrid + NaN propagation + all-solid)
     let (nx, ny, nz) = (8_u32, 6_u32, 4_u32);
     let n = (nx * ny * nz) as usize;
-    let cfg = CoreLaunchCfg {
-        lattice: LatticeKind::D3Q19,
-        fp16s: false,
-        les: false,
-        nx,
-        ny,
-        nz,
-        tau0: 1.0,
-        f_vol: [0.0; 3],
-    };
+    let cfg =
+        CoreLaunchCfg { lattice: LatticeKind::D3Q19, fp16s: false, les: false, nx, ny, nz, tau0: 1.0, f_vol: [0.0; 3] };
     let mut flags_h = vec![CELL_FLUID; n];
     let mut t_h = vec![1.0_f32; n];
     flags_h[0] = CELL_SOLID;
@@ -1916,21 +1629,11 @@ fn check_copy_and_temp_minmax(
     let raw: Vec<u32> = HostStaging::read_typed(client, d_out.clone())?;
     let got = decode_temp_minmax_bits(raw[0], raw[1]);
     if got != Some((-3.25_f64, 5.5_f64)) {
-        return Err(format!(
-            "device {} temp_minmax_kernel full-grid mismatch: got={got:?}",
-            dev.id
-        ));
+        return Err(format!("device {} temp_minmax_kernel full-grid mismatch: got={got:?}", dev.id));
     }
 
     // Subgrid interior check (excludes index 5 and 23)
-    let ibox = InteriorBox {
-        hx: 1,
-        hy: 1,
-        hz: 1,
-        inx: 6,
-        iny: 4,
-        inz: 2,
-    };
+    let ibox = InteriorBox { hx: 1, hy: 1, hz: 1, inx: 6, iny: 4, inz: 2 };
     let in_idx = ((2 * ny + 2) * nx + 3) as usize;
     t_h[in_idx] = 2.75;
     HostStaging::write_bytes(client, &d_t, bytemuck::cast_slice(&t_h));
@@ -1940,10 +1643,7 @@ fn check_copy_and_temp_minmax(
     let raw_sub: Vec<u32> = HostStaging::read_typed(client, d_out.clone())?;
     let got_sub = decode_temp_minmax_bits(raw_sub[0], raw_sub[1]);
     if got_sub != Some((1.0_f64, 2.75_f64)) {
-        return Err(format!(
-            "device {} temp_minmax_kernel subgrid mismatch: got={got_sub:?}",
-            dev.id
-        ));
+        return Err(format!("device {} temp_minmax_kernel subgrid mismatch: got={got_sub:?}", dev.id));
     }
 
     // NaN check
@@ -1956,10 +1656,7 @@ fn check_copy_and_temp_minmax(
     match decode_temp_minmax_bits(raw_nan[0], raw_nan[1]) {
         Some((lo, hi)) if lo.is_nan() && hi.is_nan() => {}
         other => {
-            return Err(format!(
-                "device {} temp_minmax_kernel NaN check failed: got={other:?}",
-                dev.id
-            ));
+            return Err(format!("device {} temp_minmax_kernel NaN check failed: got={other:?}", dev.id));
         }
     }
 

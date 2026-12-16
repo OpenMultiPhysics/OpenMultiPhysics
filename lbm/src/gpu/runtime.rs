@@ -14,9 +14,7 @@ pub fn cuda_available() -> bool {
         if cudarc::driver::result::init().is_err() {
             return false;
         }
-        cudarc::driver::result::device::get_count()
-            .map(|count| count > 0)
-            .unwrap_or(false)
+        cudarc::driver::result::device::get_count().map(|count| count > 0).unwrap_or(false)
     }));
     probe.unwrap_or(false)
 }

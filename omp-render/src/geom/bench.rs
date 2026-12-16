@@ -8,7 +8,9 @@
 use super::cx::{Cx, begin_draw_pass};
 use super::meshlet::MeshletParams;
 use super::ms::Ms;
-use super::{CULL_CONE, CULL_FRUSTUM, Camera, DRAW_WGSL, FRAG_WGSL, FrameUniforms, GeoGpu, GeoMesh, Mat4, source, transform};
+use super::{
+    CULL_CONE, CULL_FRUSTUM, Camera, DRAW_WGSL, FRAG_WGSL, FrameUniforms, GeoGpu, GeoMesh, Mat4, source, transform,
+};
 use crate::device::RenderDevice;
 use crate::spike::SpikeScene;
 use crate::util::{buffer_empty, buffer_with, with_error_scopes};
@@ -118,11 +120,19 @@ impl Target {
     /// The color image as tightly packed RGBA8.
     pub fn read(&self, rd: &RenderDevice, w: u32, h: u32) -> Result<Vec<u8>, String> {
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging = buffer_empty(rd, "geom readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, row as u64 * h as u64);
+        let staging = buffer_empty(
+            rd,
+            "geom readback",
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            row as u64 * h as u64,
+        );
         let mut enc = rd.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             self.color.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: &staging, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         rd.queue.submit([enc.finish()]);
@@ -166,16 +176,30 @@ struct CpuPath {
 impl CpuPath {
     fn new(rd: &RenderDevice, g: &GeoMesh, frame: &FrameUniforms) -> Result<Self, String> {
         let src = source(&[DRAW_WGSL, CPU_WGSL, FRAG_WGSL]);
-        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("cpu bgl"), entries: &FrameUniforms::draw_layout_entries() });
-        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("cpu layout"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cpu bind"), layout: &bgl, entries: &frame.draw_bind_entries() });
+        let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cpu bgl"),
+            entries: &FrameUniforms::draw_layout_entries(),
+        });
+        let layout = rd.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cpu layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let bind = rd.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cpu bind"),
+            layout: &bgl,
+            entries: &frame.draw_bind_entries(),
+        });
         let attrs = [
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x4, offset: 32, shader_location: 2 },
         ];
         let pipeline = with_error_scopes(rd, || {
-            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("geom_cpu"), source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)) });
+            let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("geom_cpu"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(src)),
+            });
             rd.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("cpu render"),
                 layout: Some(&layout),
@@ -183,16 +207,30 @@ impl CpuPath {
                     module: &module,
                     entry_point: Some("vs_cpu"),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<CpuVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<CpuVert>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
                 },
                 primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -203,14 +241,27 @@ impl CpuPath {
         Ok(Self {
             pipeline,
             bind,
-            verts: buffer_empty(rd, "cpu vertices", wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, g.rest.len() as u64 * std::mem::size_of::<CpuVert>() as u64),
+            verts: buffer_empty(
+                rd,
+                "cpu vertices",
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                g.rest.len() as u64 * std::mem::size_of::<CpuVert>() as u64,
+            ),
             indices: buffer_with(rd, "cpu indices", wgpu::BufferUsages::INDEX, bytemuck::cast_slice(&flat)),
             index_count: flat.len() as u32,
             scratch: vec![CpuVert::default(); g.rest.len()],
         })
     }
 
-    fn record(&mut self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder, t: &Target, g: &GeoMesh, mvp: &Mat4, scale: f32) {
+    fn record(
+        &mut self,
+        rd: &RenderDevice,
+        enc: &mut wgpu::CommandEncoder,
+        t: &Target,
+        g: &GeoMesh,
+        mvp: &Mat4,
+        scale: f32,
+    ) {
         let (lo, inv) = (g.scalar_range.0, 1.0 / (g.scalar_range.1 - g.scalar_range.0).max(1e-30));
         for (i, o) in self.scratch.iter_mut().enumerate() {
             let (r, d) = (g.rest[i], g.disp[i]);
@@ -297,9 +348,17 @@ pub fn unpack_color(w: f32) -> [u8; 4] {
 }
 
 /// Runs the three paths on the scene. Returns the report and the images (`cpu`, `cx`, `ms`, `cx_cone`, `ms_cone`).
-pub fn run_geom_bench(rd: &RenderDevice, scene: &SpikeScene, opts: &GeoBenchOptions) -> Result<(GeoReport, Vec<(String, Vec<u8>)>), String> {
+pub fn run_geom_bench(
+    rd: &RenderDevice,
+    scene: &SpikeScene,
+    opts: &GeoBenchOptions,
+) -> Result<(GeoReport, Vec<(String, Vec<u8>)>), String> {
     let lim = &rd.caps.mesh_limits;
-    let params = if rd.request.mesh_shaders { MeshletParams::for_limits(lim.max_mesh_output_vertices, lim.max_mesh_output_primitives) } else { MeshletParams::default() };
+    let params = if rd.request.mesh_shaders {
+        MeshletParams::for_limits(lim.max_mesh_output_vertices, lim.max_mesh_output_primitives)
+    } else {
+        MeshletParams::default()
+    };
     let t0 = Instant::now();
     let g = GeoMesh::from_scene(scene, params, opts.amplitude);
     let meshlet_build_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -307,7 +366,13 @@ pub fn run_geom_bench(rd: &RenderDevice, scene: &SpikeScene, opts: &GeoBenchOpti
 }
 
 /// The three paths on a prepared mesh (`params` and `meshlet_build_ms` are for the report).
-pub fn run_geom_bench_mesh(rd: &RenderDevice, g: &GeoMesh, params: MeshletParams, meshlet_build_ms: f64, opts: &GeoBenchOptions) -> Result<(GeoReport, Vec<(String, Vec<u8>)>), String> {
+pub fn run_geom_bench_mesh(
+    rd: &RenderDevice,
+    g: &GeoMesh,
+    params: MeshletParams,
+    meshlet_build_ms: f64,
+    opts: &GeoBenchOptions,
+) -> Result<(GeoReport, Vec<(String, Vec<u8>)>), String> {
     let (w, h) = (opts.width, opts.height);
     if g.meshlets.meshlets.is_empty() {
         return Err("the scene has no triangles".into());
@@ -398,14 +463,22 @@ pub fn run_geom_bench_mesh(rd: &RenderDevice, g: &GeoMesh, params: MeshletParams
 
     // ---- MS
     if !rd.request.mesh_shaders || std::env::var_os("OMP_G3M_NO_MS").is_some() {
-        report.paths.push(PathReport { path: "ms".into(), error: Some(format!("not available on this device (geometry path {:?}, see render-caps)", rd.caps.hardware_geometry_path)), ..Default::default() });
+        report.paths.push(PathReport {
+            path: "ms".into(),
+            error: Some(format!(
+                "not available on this device (geometry path {:?}, see render-caps)",
+                rd.caps.hardware_geometry_path
+            )),
+            ..Default::default()
+        });
     } else {
         let t = Instant::now();
         match Ms::new(rd, &geo, COLOR_FORMAT, DEPTH_FORMAT) {
             Ok(ms) => {
                 let setup = t.elapsed().as_secs_f64() * 1e3;
                 for (name, flags) in [("ms", CULL_FRUSTUM), ("ms_cone", CULL_FRUSTUM | CULL_CONE)] {
-                    let mut r = PathReport { path: name.into(), available: true, setup_ms: setup, ..Default::default() };
+                    let mut r =
+                        PathReport { path: name.into(), available: true, setup_ms: setup, ..Default::default() };
                     let mut frame = |k: u32| {
                         set_params(anim(k), flags);
                         let mut enc = rd.device.create_command_encoder(&Default::default());

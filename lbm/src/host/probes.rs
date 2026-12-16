@@ -23,14 +23,7 @@ pub fn nearest_cell(x: f32, y: f32, z: f32, nx: u32, ny: u32, nz: u32) -> usize 
 }
 
 /// Samples `(rho, ux, uy, uz, T)` at each probe point (with `T = 1.0` in non-thermal mode).
-pub fn sample_probes(
-    probes: &[[f32; 3]],
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    rho: &[f32],
-    u: &[f32],
-) -> Vec<[f32; 5]> {
+pub fn sample_probes(probes: &[[f32; 3]], nx: u32, ny: u32, nz: u32, rho: &[f32], u: &[f32]) -> Vec<[f32; 5]> {
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
     probes
         .iter()

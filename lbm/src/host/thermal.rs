@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::flags::{MASK_BOUNDARY, CELL_EQUIL, CELL_SOLID, CELL_TEMP_FIXED, is_fluid_or_moving};
+use crate::flags::{CELL_EQUIL, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY, is_fluid_or_moving};
 use crate::host::engine::FaceConfig;
 use crate::host::objects::{cell_at, coords};
 
@@ -28,9 +28,7 @@ impl TwallCommand {
         if !thermal {
             return Err("TWALL needs a thermal variant".to_string());
         }
-        let id_i = tokens[1]
-            .parse::<i64>()
-            .map_err(|_| format!("TWALL: bad object id {}", tokens[1]))?;
+        let id_i = tokens[1].parse::<i64>().map_err(|_| format!("TWALL: bad object id {}", tokens[1]))?;
         if !(0..=255).contains(&id_i) {
             return Err("TWALL: id must be 0 ... 255".to_string());
         }
@@ -38,23 +36,17 @@ impl TwallCommand {
         let enable = if tokens[2] == "off" {
             false
         } else {
-            let t0 = tokens[2]
-                .parse::<f32>()
-                .map_err(|_| format!("TWALL: bad temperature {}", tokens[2]))?;
+            let t0 = tokens[2].parse::<f32>().map_err(|_| format!("TWALL: bad temperature {}", tokens[2]))?;
             !(tokens.len() == 3 && t0 < 0.0)
         };
 
         let t_start = if enable {
-            tokens[2]
-                .parse::<f32>()
-                .map_err(|_| format!("TWALL: bad temperature {}", tokens[2]))?
+            tokens[2].parse::<f32>().map_err(|_| format!("TWALL: bad temperature {}", tokens[2]))?
         } else {
             1.0
         };
         let t_end = if enable && tokens.len() == 4 {
-            tokens[3]
-                .parse::<f32>()
-                .map_err(|_| format!("TWALL: bad temperature {}", tokens[3]))?
+            tokens[3].parse::<f32>().map_err(|_| format!("TWALL: bad temperature {}", tokens[3]))?
         } else {
             t_start
         };
@@ -63,12 +55,7 @@ impl TwallCommand {
             return Err("TWALL: the temperatures must be finite".to_string());
         }
 
-        Ok(Self {
-            id: id_i as u16,
-            enable,
-            t_start,
-            t_end,
-        })
+        Ok(Self { id: id_i as u16, enable, t_start, t_end })
     }
 }
 
@@ -116,16 +103,11 @@ impl ThermalState {
     }
 
     pub fn active_twall_ids(&self) -> Vec<u16> {
-        self.objects
-            .iter()
-            .filter_map(|(&id, st)| st.tw_on.then_some(id))
-            .collect()
+        self.objects.iter().filter_map(|(&id, st)| st.tw_on.then_some(id)).collect()
     }
 
     pub fn any_active_shell(&self) -> bool {
-        self.objects
-            .values()
-            .any(|st| st.tw_on && !st.shell_cells.is_empty())
+        self.objects.values().any(|st| st.tw_on && !st.shell_cells.is_empty())
     }
 
     pub fn begin_step_call(&mut self) {
@@ -136,11 +118,7 @@ impl ThermalState {
 
     pub fn finish_step_call(&mut self, n_steps: u64) {
         for st in self.objects.values_mut() {
-            st.last_q = if n_steps > 0 {
-                (st.sq / (n_steps as f64)) as f32
-            } else {
-                0.0
-            };
+            st.last_q = if n_steps > 0 { (st.sq / (n_steps as f64)) as f32 } else { 0.0 };
             if n_steps > 0 {
                 st.twall = st.twall1;
             }
@@ -187,27 +165,12 @@ pub fn find_object_shell_cells(
     flags: &[u32],
 ) -> Vec<u32> {
     let dim = if nz == 1 { 2 } else { 3 };
-    const OFFSETS: [[i64; 3]; 6] = [
-        [-1, 0, 0],
-        [1, 0, 0],
-        [0, -1, 0],
-        [0, 1, 0],
-        [0, 0, -1],
-        [0, 0, 1],
-    ];
+    const OFFSETS: [[i64; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
     let mut seen = BTreeSet::new();
     for &n in obj_cells {
         let (x, y, z) = coords(n, nx, ny);
         for &[ox, oy, oz] in &OFFSETS[..2 * dim] {
-            if let Some(nb) = cell_at(
-                faces,
-                nx,
-                ny,
-                nz,
-                x as i64 + ox,
-                y as i64 + oy,
-                z as i64 + oz,
-            ) {
+            if let Some(nb) = cell_at(faces, nx, ny, nz, x as i64 + ox, y as i64 + oy, z as i64 + oz) {
                 let f = flags[nb as usize];
                 if is_fluid_or_moving(f) && (f & CELL_TEMP_FIXED) == 0 {
                     seen.insert(nb);
@@ -280,10 +243,7 @@ pub fn compute_heat_and_trange(
         }
     }
 
-    (
-        want_heat.then_some(th),
-        (want_trange && any_t).then_some((tmin, tmax)),
-    )
+    (want_heat.then_some(th), (want_trange && any_t).then_some((tmin, tmax)))
 }
 
 /// Computes the per-cell excess thermal pool settlement targets `eh` for `move_object` in thermal

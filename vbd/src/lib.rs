@@ -28,6 +28,8 @@ pub fn run_cli(args: &[String]) -> std::process::ExitCode {
     use std::io::ErrorKind;
     use std::process::ExitCode;
 
+    crate::gpu::init_cubecl_cache();
+
     if args.is_empty() {
         return match crate::protocol::run_stdio_loop() {
             Ok(()) => ExitCode::SUCCESS,

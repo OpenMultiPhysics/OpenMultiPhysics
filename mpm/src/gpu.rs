@@ -3574,13 +3574,78 @@ fn decode_ordered_u32(ord: u32) -> f32 {
     f32::from_bits(bits)
 }
 
+#[cube]
+fn mpm_particle_thermo_metrics(
+    p_ftau: &[f32],
+    p_mjp: &[f32],
+    tid: usize,
+    np_u: usize,
+    vol0: f32,
+    mu0: f32,
+    lam0: f32,
+    bulk: f32,
+    #[comptime] mat_code: u32,
+) -> (f32, f32, f32) {
+    let mp = p_mjp[tid];
+    let jp = p_mjp[np_u + tid].max(0.05_f32);
+    let mut j_tot = jp;
+    let mut press = 0.0_f32;
+    let mut eps_p = 0.0_f32;
+    if comptime!(mat_code == MAT_SAND || mat_code == MAT_SNOW) {
+        let f0 = p_ftau[tid];
+        let f1 = p_ftau[np_u + tid];
+        let f2 = p_ftau[2usize * np_u + tid];
+        let f3 = p_ftau[3usize * np_u + tid];
+        let f4 = p_ftau[4usize * np_u + tid];
+        let f5 = p_ftau[5usize * np_u + tid];
+        let f6 = p_ftau[6usize * np_u + tid];
+        let f7 = p_ftau[7usize * np_u + tid];
+        let f8 = p_ftau[8usize * np_u + tid];
+        let det_e = (f0 * (f4 * f8 - f5 * f7) - f1 * (f3 * f8 - f5 * f6) + f2 * (f3 * f7 - f4 * f6)).max(0.05_f32);
+        j_tot = (det_e * jp).max(0.05_f32);
+        let tr_tau = p_ftau[9usize * np_u + tid] + p_ftau[10usize * np_u + tid] + p_ftau[11usize * np_u + tid];
+        press = -tr_tau / (3.0_f32 * j_tot);
+        eps_p = jp.ln().abs();
+    } else if comptime!(mat_code == MAT_SOFT_SOLID) {
+        let f0 = p_ftau[tid];
+        let f1 = p_ftau[np_u + tid];
+        let f2 = p_ftau[2usize * np_u + tid];
+        let f3 = p_ftau[3usize * np_u + tid];
+        let f4 = p_ftau[4usize * np_u + tid];
+        let f5 = p_ftau[5usize * np_u + tid];
+        let f6 = p_ftau[6usize * np_u + tid];
+        let f7 = p_ftau[7usize * np_u + tid];
+        let f8 = p_ftau[8usize * np_u + tid];
+        let det_e = (f0 * (f4 * f8 - f5 * f7) - f1 * (f3 * f8 - f5 * f6) + f2 * (f3 * f7 - f4 * f6)).max(0.05_f32);
+        j_tot = det_e;
+        let f_fro2 = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4 + f5 * f5 + f6 * f6 + f7 * f7 + f8 * f8;
+        let tr_tau = mu0 * (f_fro2 - 3.0_f32) + 3.0_f32 * lam0 * det_e.ln();
+        press = -tr_tau / (3.0_f32 * det_e);
+    } else {
+        let jv = jp.max(0.1_f32);
+        j_tot = jv;
+        let j2 = jv * jv;
+        let j4 = j2 * j2;
+        let inv_j7 = 1.0_f32 / (j4 * j2 * jv);
+        press = ((bulk / 7.0_f32) * (inv_j7 - 1.0_f32)).max(0.0_f32);
+    }
+    let rho_p = if vol0 > 0.0_f32 { mp / (vol0 * j_tot) } else { 0.0_f32 };
+    (press, rho_p, eps_p)
+}
+
 #[cube(launch_unchecked)]
 pub fn mpm_stats_native_kernel(
     p_xv: &[f32],
+    p_ftau: &[f32],
     p_mjp: &[f32],
     stats_sums: &[Atomic<f32>],
     stats_max_v2: &[Atomic<u32>],
     np: u32,
+    vol0: f32,
+    mu0: f32,
+    lam0: f32,
+    bulk: f32,
+    #[comptime] mat_code: u32,
 ) {
     let np_u = np as usize;
     let total_threads = CUBE_COUNT * (comptime!(WORKGROUP_256 as usize));
@@ -3590,6 +3655,8 @@ pub fn mpm_stats_native_kernel(
     let mut l_mx = 0.0_f32;
     let mut l_my = 0.0_f32;
     let mut l_mz = 0.0_f32;
+    let mut l_sp = 0.0_f32;
+    let mut l_srho = 0.0_f32;
     let mut l_mv2 = 0u32;
     let mut l_minx = 0u32;
     let mut l_miny = 0u32;
@@ -3597,6 +3664,7 @@ pub fn mpm_stats_native_kernel(
     let mut l_maxx = 0u32;
     let mut l_maxy = 0u32;
     let mut l_maxz = 0u32;
+    let mut l_mep = 0u32;
 
     while tid < np_u {
         let px = p_xv[tid];
@@ -3613,9 +3681,16 @@ pub fn mpm_stats_native_kernel(
         l_mx += mp * px;
         l_my += mp * py;
         l_mz += mp * pz;
+        let (press, rho_p, eps_p) = mpm_particle_thermo_metrics(p_ftau, p_mjp, tid, np_u, vol0, mu0, lam0, bulk, mat_code);
+        l_sp += press;
+        l_srho += rho_p;
         let b = clean_speed_sq_bits(v2);
         if b > l_mv2 {
             l_mv2 = b;
+        }
+        let b_ep = clean_speed_sq_bits(eps_p);
+        if b_ep > l_mep {
+            l_mep = b_ep;
         }
         let b_minx = encode_ordered_f32_bits(-px);
         if b_minx > l_minx {
@@ -3644,14 +3719,16 @@ pub fn mpm_stats_native_kernel(
         tid += total_threads;
     }
 
-    let mut sh_f = Shared::<[f32]>::new_slice(1280usize);
-    let mut sh_u = Shared::<[u32]>::new_slice(1792usize);
+    let mut sh_f = Shared::<[f32]>::new_slice(1792usize);
+    let mut sh_u = Shared::<[u32]>::new_slice(2048usize);
     let up = UNIT_POS as usize;
     sh_f[up] = l_m;
     sh_f[256usize + up] = l_ke;
     sh_f[512usize + up] = l_mx;
     sh_f[768usize + up] = l_my;
     sh_f[1024usize + up] = l_mz;
+    sh_f[1280usize + up] = l_sp;
+    sh_f[1536usize + up] = l_srho;
     sh_u[up] = l_mv2;
     sh_u[256usize + up] = l_minx;
     sh_u[512usize + up] = l_miny;
@@ -3659,6 +3736,7 @@ pub fn mpm_stats_native_kernel(
     sh_u[1024usize + up] = l_maxx;
     sh_u[1280usize + up] = l_maxy;
     sh_u[1536usize + up] = l_maxz;
+    sh_u[1792usize + up] = l_mep;
     sync_cube();
 
     let mut stride = 128usize;
@@ -3670,6 +3748,8 @@ pub fn mpm_stats_native_kernel(
             sh_f[512usize + up] += sh_f[512usize + oth];
             sh_f[768usize + up] += sh_f[768usize + oth];
             sh_f[1024usize + up] += sh_f[1024usize + oth];
+            sh_f[1280usize + up] += sh_f[1280usize + oth];
+            sh_f[1536usize + up] += sh_f[1536usize + oth];
             let ob0 = sh_u[oth];
             if ob0 > sh_u[up] {
                 sh_u[up] = ob0;
@@ -3697,6 +3777,10 @@ pub fn mpm_stats_native_kernel(
             let ob6 = sh_u[1536usize + oth];
             if ob6 > sh_u[1536usize + up] {
                 sh_u[1536usize + up] = ob6;
+            }
+            let ob7 = sh_u[1792usize + oth];
+            if ob7 > sh_u[1792usize + up] {
+                sh_u[1792usize + up] = ob7;
             }
         }
         sync_cube();
@@ -3709,6 +3793,8 @@ pub fn mpm_stats_native_kernel(
         stats_sums[2usize].fetch_add(sh_f[512usize]);
         stats_sums[3usize].fetch_add(sh_f[768usize]);
         stats_sums[4usize].fetch_add(sh_f[1024usize]);
+        stats_sums[5usize].fetch_add(sh_f[1280usize]);
+        stats_sums[6usize].fetch_add(sh_f[1536usize]);
         stats_max_v2[0usize].fetch_max(sh_u[0usize]);
         stats_max_v2[1usize].fetch_max(sh_u[256usize]);
         stats_max_v2[2usize].fetch_max(sh_u[512usize]);
@@ -3716,16 +3802,23 @@ pub fn mpm_stats_native_kernel(
         stats_max_v2[4usize].fetch_max(sh_u[1024usize]);
         stats_max_v2[5usize].fetch_max(sh_u[1280usize]);
         stats_max_v2[6usize].fetch_max(sh_u[1536usize]);
+        stats_max_v2[7usize].fetch_max(sh_u[1792usize]);
     }
 }
 
 #[cube(launch_unchecked)]
 pub fn mpm_stats_cas_kernel(
     p_xv: &[f32],
+    p_ftau: &[f32],
     p_mjp: &[f32],
     stats_sums: &[Atomic<u32>],
     stats_max_v2: &[Atomic<u32>],
     np: u32,
+    vol0: f32,
+    mu0: f32,
+    lam0: f32,
+    bulk: f32,
+    #[comptime] mat_code: u32,
 ) {
     let np_u = np as usize;
     let total_threads = CUBE_COUNT * (comptime!(WORKGROUP_256 as usize));
@@ -3735,6 +3828,8 @@ pub fn mpm_stats_cas_kernel(
     let mut l_mx = 0.0_f32;
     let mut l_my = 0.0_f32;
     let mut l_mz = 0.0_f32;
+    let mut l_sp = 0.0_f32;
+    let mut l_srho = 0.0_f32;
     let mut l_mv2 = 0u32;
     let mut l_minx = 0u32;
     let mut l_miny = 0u32;
@@ -3742,6 +3837,7 @@ pub fn mpm_stats_cas_kernel(
     let mut l_maxx = 0u32;
     let mut l_maxy = 0u32;
     let mut l_maxz = 0u32;
+    let mut l_mep = 0u32;
 
     while tid < np_u {
         let px = p_xv[tid];
@@ -3758,9 +3854,16 @@ pub fn mpm_stats_cas_kernel(
         l_mx += mp * px;
         l_my += mp * py;
         l_mz += mp * pz;
+        let (press, rho_p, eps_p) = mpm_particle_thermo_metrics(p_ftau, p_mjp, tid, np_u, vol0, mu0, lam0, bulk, mat_code);
+        l_sp += press;
+        l_srho += rho_p;
         let b = clean_speed_sq_bits(v2);
         if b > l_mv2 {
             l_mv2 = b;
+        }
+        let b_ep = clean_speed_sq_bits(eps_p);
+        if b_ep > l_mep {
+            l_mep = b_ep;
         }
         let b_minx = encode_ordered_f32_bits(-px);
         if b_minx > l_minx {
@@ -3789,14 +3892,16 @@ pub fn mpm_stats_cas_kernel(
         tid += total_threads;
     }
 
-    let mut sh_f = Shared::<[f32]>::new_slice(1280usize);
-    let mut sh_u = Shared::<[u32]>::new_slice(1792usize);
+    let mut sh_f = Shared::<[f32]>::new_slice(1792usize);
+    let mut sh_u = Shared::<[u32]>::new_slice(2048usize);
     let up = UNIT_POS as usize;
     sh_f[up] = l_m;
     sh_f[256usize + up] = l_ke;
     sh_f[512usize + up] = l_mx;
     sh_f[768usize + up] = l_my;
     sh_f[1024usize + up] = l_mz;
+    sh_f[1280usize + up] = l_sp;
+    sh_f[1536usize + up] = l_srho;
     sh_u[up] = l_mv2;
     sh_u[256usize + up] = l_minx;
     sh_u[512usize + up] = l_miny;
@@ -3804,6 +3909,7 @@ pub fn mpm_stats_cas_kernel(
     sh_u[1024usize + up] = l_maxx;
     sh_u[1280usize + up] = l_maxy;
     sh_u[1536usize + up] = l_maxz;
+    sh_u[1792usize + up] = l_mep;
     sync_cube();
 
     let mut stride = 128usize;
@@ -3815,6 +3921,8 @@ pub fn mpm_stats_cas_kernel(
             sh_f[512usize + up] += sh_f[512usize + oth];
             sh_f[768usize + up] += sh_f[768usize + oth];
             sh_f[1024usize + up] += sh_f[1024usize + oth];
+            sh_f[1280usize + up] += sh_f[1280usize + oth];
+            sh_f[1536usize + up] += sh_f[1536usize + oth];
             let ob0 = sh_u[oth];
             if ob0 > sh_u[up] {
                 sh_u[up] = ob0;
@@ -3843,6 +3951,10 @@ pub fn mpm_stats_cas_kernel(
             if ob6 > sh_u[1536usize + up] {
                 sh_u[1536usize + up] = ob6;
             }
+            let ob7 = sh_u[1792usize + oth];
+            if ob7 > sh_u[1792usize + up] {
+                sh_u[1792usize + up] = ob7;
+            }
         }
         sync_cube();
         stride /= 2usize;
@@ -3854,6 +3966,8 @@ pub fn mpm_stats_cas_kernel(
         atomic_add_f32_cas(stats_sums, 2usize, sh_f[512usize]);
         atomic_add_f32_cas(stats_sums, 3usize, sh_f[768usize]);
         atomic_add_f32_cas(stats_sums, 4usize, sh_f[1024usize]);
+        atomic_add_f32_cas(stats_sums, 5usize, sh_f[1280usize]);
+        atomic_add_f32_cas(stats_sums, 6usize, sh_f[1536usize]);
         stats_max_v2[0usize].fetch_max(sh_u[0usize]);
         stats_max_v2[1usize].fetch_max(sh_u[256usize]);
         stats_max_v2[2usize].fetch_max(sh_u[512usize]);
@@ -3861,6 +3975,7 @@ pub fn mpm_stats_cas_kernel(
         stats_max_v2[4usize].fetch_max(sh_u[1024usize]);
         stats_max_v2[5usize].fetch_max(sh_u[1280usize]);
         stats_max_v2[6usize].fetch_max(sh_u[1536usize]);
+        stats_max_v2[7usize].fetch_max(sh_u[1792usize]);
     }
 }
 
@@ -3969,8 +4084,8 @@ impl MpmGpuEngine {
         let bodies_host = vec![0.0_f32; bodies_cap * BODY_STRIDE];
         let wrenches_host = vec![0.0_f32; bodies_cap * 6];
         let sdf_dummy = vec![1.0_f32; 8];
-        let stats_sums_host = vec![0.0_f32; 5];
-        let stats_max_host = vec![0u32; 7];
+        let stats_sums_host = vec![0.0_f32; 7];
+        let stats_max_host = vec![0u32; 8];
         let pos_snap_cap = np.min(crate::protocol::MAX_SNAPSHOT_PARTICLES).max(1);
 
         let p_xv = HostStaging::upload_slice(&client, &xv);
@@ -4753,15 +4868,15 @@ impl MpmGpuEngine {
                 &self.client,
                 cc_s.clone(),
                 cd_s,
-                BufferArg::from_raw_parts(self.stats_sums.clone(), 5),
-                5,
+                BufferArg::from_raw_parts(self.stats_sums.clone(), 7),
+                7,
             );
             mpm_clear_u32_kernel::launch_unchecked(
                 &self.client,
                 cc_s,
                 cd_s,
-                BufferArg::from_raw_parts(self.stats_max_v2.clone(), 7),
-                7,
+                BufferArg::from_raw_parts(self.stats_max_v2.clone(), 8),
+                8,
             );
         }
     }
@@ -4786,6 +4901,7 @@ impl MpmGpuEngine {
         let n_groups = (self.np as u32).div_ceil(WORKGROUP_256).clamp(1, max_wg);
         let cc = CubeCount::Static(n_groups, 1, 1);
         let cd = CubeDim::new_1d(WORKGROUP_256);
+        let mat_code = material_code(self.params.material);
         unsafe {
             if self.caps.shader_float32_atomic {
                 mpm_stats_native_kernel::launch_unchecked(
@@ -4793,10 +4909,16 @@ impl MpmGpuEngine {
                     cc,
                     cd,
                     BufferArg::from_raw_parts(self.p_xv.clone(), 6 * self.np),
+                    BufferArg::from_raw_parts(self.p_ftau.clone(), self.p_ftau_len),
                     BufferArg::from_raw_parts(self.p_mjp.clone(), 2 * self.np),
-                    BufferArg::from_raw_parts(self.stats_sums.clone(), 5),
-                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 7),
+                    BufferArg::from_raw_parts(self.stats_sums.clone(), 7),
+                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 8),
                     self.np as u32,
+                    self.vol0,
+                    self.cfg.mu0 as f32,
+                    self.cfg.lam0 as f32,
+                    self.cfg.bulk as f32,
+                    mat_code,
                 );
             } else {
                 mpm_stats_cas_kernel::launch_unchecked(
@@ -4804,10 +4926,16 @@ impl MpmGpuEngine {
                     cc,
                     cd,
                     BufferArg::from_raw_parts(self.p_xv.clone(), 6 * self.np),
+                    BufferArg::from_raw_parts(self.p_ftau.clone(), self.p_ftau_len),
                     BufferArg::from_raw_parts(self.p_mjp.clone(), 2 * self.np),
-                    BufferArg::from_raw_parts(self.stats_sums.clone(), 5),
-                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 7),
+                    BufferArg::from_raw_parts(self.stats_sums.clone(), 7),
+                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 8),
                     self.np as u32,
+                    self.vol0,
+                    self.cfg.mu0 as f32,
+                    self.cfg.lam0 as f32,
+                    self.cfg.bulk as f32,
+                    mat_code,
                 );
             }
         }
@@ -4824,6 +4952,10 @@ impl MpmGpuEngine {
         let total_mass = f64::from(sums[0]);
         let ke = f64::from(sums[1]);
         let inv_m = if total_mass > 0.0 { 1.0 / total_mass } else { 0.0 };
+        let inv_n = if self.np > 0 { 1.0 / (self.np as f64) } else { 0.0 };
+        let mean_pressure = if sums.len() >= 6 { f64::from(sums[5]) * inv_n } else { 0.0 };
+        let mean_density = if sums.len() >= 7 { f64::from(sums[6]) * inv_n } else { 0.0 };
+        let max_plastic_strain = if u.len() >= 8 { f64::from(f32::from_bits(u[7]).max(0.0)) } else { 0.0 };
         let (bbox_min, bbox_max) = if self.np > 0 && u.len() >= 7 {
             let lo = [
                 if u[1] != 0 { f64::from(-decode_ordered_u32(u[1])) } else { 0.0 },
@@ -4849,6 +4981,9 @@ impl MpmGpuEngine {
             max_speed: f64::from(v2_max.max(0.0).sqrt()),
             bbox_min,
             bbox_max,
+            mean_pressure,
+            max_plastic_strain,
+            mean_density,
         })
     }
 

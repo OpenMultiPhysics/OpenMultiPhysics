@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once, OnceLock};
 
 use cubecl::Device;
 use cubecl::bytes::Bytes;
@@ -247,7 +248,7 @@ fn enumerate_wgpu_devices(out: &mut Vec<DeviceInfo>) {
                     wgpu::Backend::BrowserWebGpu | wgpu::Backend::Noop => BackendKind::Other,
                 }
             };
-            let memory_mb = query_wgpu_vram_mb(adapter, &limits);
+            let memory_mb = query_wgpu_vram_mb(adapter, &info, &limits, out);
             let name = sanitize_device_name(if info.name.trim().is_empty() { "wgpu Adapter" } else { &info.name });
             out.push(DeviceInfo {
                 id: 0,
@@ -285,7 +286,134 @@ fn map_wgpu_backend(backend: wgpu::Backend) -> Option<WgpuBackend> {
     }
 }
 
-fn query_wgpu_vram_mb(adapter: &wgpu::Adapter, limits: &wgpu::Limits) -> u64 {
+/// Unified cross-helper device ranking key (higher is better):
+/// hardware GPU > discrete GPU > native compute API tier (CUDA > Metal/Vulkan/DX12 > GL/Other)
+/// > larger VRAM > more SMs/CUs > lower device id.
+pub fn device_rank_key(d: &DeviceInfo) -> (u8, u8, u8, u64, u32, std::cmp::Reverse<usize>) {
+    let hw_gpu = u8::from(d.is_gpu && d.backend != BackendKind::Cpu);
+    let discrete = u8::from(hw_gpu != 0 && d.is_discrete);
+    let api_tier = if hw_gpu == 0 {
+        0
+    } else if d.runtime == RuntimeKind::Cuda {
+        3
+    } else {
+        match d.backend {
+            BackendKind::Cuda => 3,
+            BackendKind::Metal | BackendKind::Vulkan | BackendKind::Dx12 => 2,
+            BackendKind::Gl | BackendKind::Other => 1,
+            BackendKind::Cpu => 0,
+        }
+    };
+    (hw_gpu, discrete, api_tier, d.memory_mb, d.compute_units, std::cmp::Reverse(d.id))
+}
+
+pub fn select_vulkan_vram_bytes(heaps: &[(u64, u32)], is_discrete: bool) -> Option<u64> {
+    const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x1;
+    let mut device_local_sum = 0_u64;
+    let mut max_any = 0_u64;
+    for &(size, flags) in heaps {
+        if (flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 {
+            device_local_sum = device_local_sum.saturating_add(size);
+        }
+        max_any = max_any.max(size);
+    }
+    if device_local_sum > 0 {
+        Some(device_local_sum)
+    } else if !is_discrete && max_any > 0 {
+        Some(max_any)
+    } else {
+        None
+    }
+}
+
+pub fn select_dx12_vram_bytes(dedicated: u64, shared: u64, is_discrete: bool) -> Option<u64> {
+    if is_discrete && dedicated > 0 {
+        Some(dedicated)
+    } else {
+        let best = dedicated.max(shared);
+        (best > 0).then_some(best)
+    }
+}
+
+pub fn vram_fallback_from_limit_mb(max_buffer_size: u64) -> u64 {
+    const ONE_TIB: u64 = 1024 * 1024 * 1024 * 1024;
+    if max_buffer_size > ONE_TIB { 4096 } else { max_buffer_size / (1024 * 1024) }
+}
+
+pub fn parse_sysfs_hex_u32(text: &str) -> Option<u32> {
+    let s = text.trim();
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+pub fn parse_sysfs_u64(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_drm_sysfs_vram_bytes(vendor: u32, device: u32) -> Option<u64> {
+    if vendor == 0 || device == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let v_ok = std::fs::read_to_string(dev_dir.join("vendor"))
+            .ok()
+            .and_then(|s| parse_sysfs_hex_u32(&s))
+            .is_some_and(|v| v == vendor);
+        if !v_ok {
+            continue;
+        }
+        let d_ok = std::fs::read_to_string(dev_dir.join("device"))
+            .ok()
+            .and_then(|s| parse_sysfs_hex_u32(&s))
+            .is_some_and(|d| d == device);
+        if !d_ok {
+            continue;
+        }
+        for file in ["mem_info_vram_total", "local_mem_size"] {
+            if let Some(bytes) = std::fs::read_to_string(dev_dir.join(file))
+                .ok()
+                .and_then(|s| parse_sysfs_u64(&s))
+                .filter(|&b| b > 0)
+            {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn match_existing_cuda_vram_mb(info: &wgpu::AdapterInfo, existing: &[DeviceInfo]) -> Option<u64> {
+    if info.vendor != 0x10de {
+        return None;
+    }
+    let wname = sanitize_device_name(&info.name).to_ascii_lowercase();
+    if wname.is_empty() {
+        return None;
+    }
+    existing
+        .iter()
+        .filter(|d| d.runtime == RuntimeKind::Cuda && d.memory_mb > 0)
+        .find(|d| {
+            let cname = d.name.to_ascii_lowercase();
+            cname == wname || cname.contains(&wname) || wname.contains(&cname)
+        })
+        .map(|d| d.memory_mb)
+}
+
+fn query_wgpu_vram_mb(
+    adapter: &wgpu::Adapter,
+    info: &wgpu::AdapterInfo,
+    limits: &wgpu::Limits,
+    existing: &[DeviceInfo],
+) -> u64 {
     #[cfg(target_vendor = "apple")]
     {
         use objc2_metal::MTLDevice as _;
@@ -294,12 +422,57 @@ fn query_wgpu_vram_mb(adapter: &wgpu::Adapter, limits: &wgpu::Limits) -> u64 {
                 .as_hal::<wgpu_hal::api::Metal>()
                 .map(|hal_adapter| hal_adapter.raw_device().recommendedMaxWorkingSetSize())
         };
-        if let Some(bytes) = metal_bytes {
+        if let Some(bytes) = metal_bytes.filter(|&b| b > 0) {
             return bytes / (1024 * 1024);
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let vk_bytes = unsafe {
+            adapter.as_hal::<wgpu_hal::api::Vulkan>().and_then(|hal_adapter| {
+                let raw_inst = hal_adapter.shared_instance().raw_instance();
+                let phd = hal_adapter.raw_physical_device();
+                let props = raw_inst.get_physical_device_memory_properties(phd);
+                let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+                let mut heaps = Vec::with_capacity(count);
+                for h in &props.memory_heaps[..count] {
+                    heaps.push((h.size, h.flags.as_raw()));
+                }
+                select_vulkan_vram_bytes(&heaps, info.device_type == wgpu::DeviceType::DiscreteGpu)
+            })
+        };
+        if let Some(bytes) = vk_bytes {
+            return bytes / (1024 * 1024);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let dx12_bytes = unsafe {
+            adapter.as_hal::<wgpu_hal::api::Dx12>().and_then(|hal_adapter| {
+                hal_adapter.raw_adapter().GetDesc2().ok().and_then(|desc| {
+                    select_dx12_vram_bytes(
+                        desc.DedicatedVideoMemory as u64,
+                        desc.SharedSystemMemory as u64,
+                        info.device_type == wgpu::DeviceType::DiscreteGpu,
+                    )
+                })
+            })
+        };
+        if let Some(bytes) = dx12_bytes {
+            return bytes / (1024 * 1024);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(bytes) = query_linux_drm_sysfs_vram_bytes(info.vendor, info.device) {
+            return bytes / (1024 * 1024);
+        }
+    }
+    if let Some(mb) = match_existing_cuda_vram_mb(info, existing) {
+        return mb;
+    }
     let _ = adapter;
-    (limits.max_buffer_size / (1024 * 1024)).min(4096)
+    vram_fallback_from_limit_mb(limits.max_buffer_size)
 }
 
 fn sanitize_device_name(raw: &str) -> String {
@@ -311,9 +484,107 @@ fn sanitize_device_name(raw: &str) -> String {
         .join(" ")
 }
 
+static CACHE_INIT: Once = Once::new();
+
+pub fn resolve_cubecl_cache_dir_from(
+    explicit: Option<&str>,
+    xdg_cache: Option<&str>,
+    home: Option<&str>,
+    local_app_data: Option<&str>,
+    temp_dir: &Path,
+) -> (PathBuf, bool) {
+    if let Some(dir) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return (PathBuf::from(dir), true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (xdg_cache, local_app_data);
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return (PathBuf::from(h).join("Library").join("Caches").join("openmultiphysics").join("cubecl"), false);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = xdg_cache;
+        if let Some(la) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+            return (PathBuf::from(la).join("openmultiphysics").join("cubecl"), false);
+        }
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return (PathBuf::from(h).join("AppData").join("Local").join("openmultiphysics").join("cubecl"), false);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = local_app_data;
+        if let Some(xdg) = xdg_cache.map(str::trim).filter(|s| !s.is_empty()) {
+            return (PathBuf::from(xdg).join("openmultiphysics").join("cubecl"), false);
+        }
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return (PathBuf::from(h).join(".cache").join("openmultiphysics").join("cubecl"), false);
+        }
+    }
+    (temp_dir.join("openmultiphysics-cubecl"), false)
+}
+
+fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let probe = dir.join(format!(".omp_cubecl_probe_{}", std::process::id()));
+    std::fs::write(&probe, b"ok").map_err(|e| format!("write probe failed: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Configures CubeCL's persistent kernel/autotune cache root once per helper process.
+pub fn init_cubecl_cache() {
+    CACHE_INIT.call_once(|| {
+        use cubecl::config::RuntimeConfig as _;
+        let _ = cubecl::config::CubeClRuntimeConfig::get();
+
+        let explicit = std::env::var("CUBECL_CACHE_DIR").ok();
+        let xdg = std::env::var("XDG_CACHE_HOME").ok();
+        let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok());
+        let local_app = std::env::var("LOCALAPPDATA").ok();
+        let temp_dir = std::env::temp_dir();
+
+        let (dir, is_explicit) = resolve_cubecl_cache_dir_from(
+            explicit.as_deref(),
+            xdg.as_deref(),
+            home.as_deref(),
+            local_app.as_deref(),
+            &temp_dir,
+        );
+
+        match ensure_dir_writable(&dir) {
+            Ok(()) => {
+                cubecl::environment::set_root(dir);
+            }
+            Err(err) => {
+                if is_explicit {
+                    eprintln!(
+                        "omp-mpm: CUBECL_CACHE_DIR '{}' is not writable ({err}); continuing without persistent kernel cache",
+                        dir.display()
+                    );
+                } else {
+                    let fallback = temp_dir.join("openmultiphysics-cubecl");
+                    if fallback != dir && ensure_dir_writable(&fallback).is_ok() {
+                        cubecl::environment::set_root(fallback);
+                    } else {
+                        eprintln!(
+                            "omp-mpm: CubeCL cache directory '{}' is not writable ({err}); continuing without persistent kernel cache",
+                            dir.display()
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
 static INITIALIZED_WGPU: OnceLock<Mutex<HashSet<WgpuDevice>>> = OnceLock::new();
 
-/// Selects a device (`device_id < 0` picks the best GPU, preferring CUDA -> discrete -> integrated).
+/// Selects a device (`device_id < 0` picks the best GPU via [`device_rank_key`]:
+/// discrete GPU -> native API tier -> larger VRAM -> lower id). Logs a clear warning when only a
+/// software/CPU adapter is available.
 pub fn select_device(devices: &[DeviceInfo], device_id: i32, require_gpu: bool) -> Result<DeviceInfo, String> {
     if devices.is_empty() {
         return Err("no CubeCL compute device available".into());
@@ -323,22 +594,26 @@ pub fn select_device(devices: &[DeviceInfo], device_id: i32, require_gpu: bool) 
         let dev = devices
             .get(idx)
             .ok_or_else(|| format!("invalid compute device id {device_id} ({} available)", devices.len()))?;
-        if require_gpu && !dev.is_gpu {
-            return Err(format!("device {device_id} ({}) is not a GPU", dev.name));
+        if require_gpu && (!dev.is_gpu || dev.backend == BackendKind::Cpu) {
+            return Err(format!("device {device_id} ({}) is not a hardware GPU", dev.name));
         }
         return Ok(dev.clone());
     }
-    let mut candidates: Vec<&DeviceInfo> = devices.iter().filter(|d| !require_gpu || d.is_gpu).collect();
-    if candidates.is_empty() {
-        return Err("no GPU device available".into());
+    let best = devices.iter().max_by_key(|d| device_rank_key(d)).unwrap();
+    if !best.is_gpu || best.backend == BackendKind::Cpu {
+        eprintln!(
+            "omp-mpm: WARNING: no hardware GPU adapter detected (only software/CPU adapter '{}' available)",
+            best.name
+        );
+        if require_gpu {
+            return Err("no hardware GPU device available (only software/CPU adapter found)".into());
+        }
     }
-    candidates.sort_by_key(|d| {
-        (u8::from(d.is_gpu), u8::from(d.runtime == RuntimeKind::Cuda), u8::from(d.is_discrete), d.memory_mb)
-    });
-    Ok((*candidates.last().unwrap()).clone())
+    Ok(best.clone())
 }
 
 pub fn init_client(dev: &DeviceInfo) -> Result<Client, String> {
+    init_cubecl_cache();
     match dev.runtime {
         RuntimeKind::Wgpu => init_wgpu_client(dev),
         RuntimeKind::Cuda => init_cuda_client(dev),
@@ -430,5 +705,58 @@ impl HostStaging {
         let bytes =
             client.read_one(handle).map(|b| b.to_vec()).map_err(|e| format!("device read_one failed: {e:?}"))?;
         Ok(T::from_bytes(&bytes).to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(
+        id: usize,
+        runtime: RuntimeKind,
+        backend: BackendKind,
+        is_gpu: bool,
+        is_discrete: bool,
+        memory_mb: u64,
+    ) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            runtime,
+            backend,
+            runtime_index: id,
+            memory_mb,
+            compute_units: 0,
+            is_gpu,
+            is_discrete,
+            name: format!("Dev {id}"),
+            capabilities: DeviceCapabilities {
+                shader_float32_atomic: true,
+                max_storage_buffer_binding_size: memory_mb * 1024 * 1024,
+                max_buffer_size: memory_mb * 1024 * 1024,
+                max_workgroups_per_dim: 65535,
+            },
+            wgpu_selector: None,
+        }
+    }
+
+    #[test]
+    fn select_device_unified_ranking_and_vram_helpers() {
+        let devs = vec![
+            mk_dev(0, RuntimeKind::Wgpu, BackendKind::Cpu, false, false, 65536),
+            mk_dev(1, RuntimeKind::Wgpu, BackendKind::Vulkan, true, false, 16384),
+            mk_dev(2, RuntimeKind::Wgpu, BackendKind::Vulkan, true, true, 8192),
+            mk_dev(3, RuntimeKind::Wgpu, BackendKind::Vulkan, true, true, 24576),
+        ];
+        assert_eq!(select_device(&devs, -1, true).unwrap().id, 3);
+        let cpu_only = vec![mk_dev(0, RuntimeKind::Wgpu, BackendKind::Cpu, false, false, 4096)];
+        assert!(select_device(&cpu_only, -1, true).is_err());
+        assert_eq!(select_device(&cpu_only, -1, false).unwrap().id, 0);
+
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(select_vulkan_vram_bytes(&[(16 * gib, 0x1), (32 * gib, 0x0)], true), Some(16 * gib));
+        assert_eq!(select_dx12_vram_bytes(24 * gib, 32 * gib, true), Some(24 * gib));
+        assert_eq!(vram_fallback_from_limit_mb(24 * gib), 24 * 1024);
+        assert_eq!(vram_fallback_from_limit_mb(1_u64 << 52), 4096);
     }
 }

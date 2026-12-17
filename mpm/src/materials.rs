@@ -318,6 +318,12 @@ pub struct StepStats {
     pub bbox_min: [f64; 3],
     #[serde(default)]
     pub bbox_max: [f64; 3],
+    #[serde(default)]
+    pub mean_pressure: f64,
+    #[serde(default)]
+    pub max_plastic_strain: f64,
+    #[serde(default)]
+    pub mean_density: f64,
 }
 
 /// Identifies which of the 6 domain box faces (`0:-x, 1:+x, 2:-y, 3:+y, 4:-z, 5:+z`)

@@ -74,7 +74,9 @@ pub struct MpmCpuEngine {
     grid_vz: Vec<f64>,
     pcg_node_to_active: Vec<i32>,
     pcg_cell_to_active: Vec<i32>,
+    pcg_node_bc_mask: Vec<u8>,
     pcg_active_nodes: Vec<usize>,
+    pcg_bc_mask: Vec<u8>,
     pcg_active_cells: Vec<ActiveCell>,
     pcg_inc_cells: Vec<[(usize, u8); 8]>,
     pcg_m_act: Vec<f64>,
@@ -128,7 +130,9 @@ impl MpmCpuEngine {
             grid_vz: vec![0.0; n_nodes],
             pcg_node_to_active: vec![-1; imp_len],
             pcg_cell_to_active: vec![-1; imp_len],
+            pcg_node_bc_mask: vec![0; imp_len],
             pcg_active_nodes: Vec::new(),
+            pcg_bc_mask: Vec::new(),
             pcg_active_cells: Vec::new(),
             pcg_inc_cells: Vec::new(),
             pcg_m_act: Vec::new(),
@@ -368,32 +372,43 @@ impl MpmCpuEngine {
             .sum();
 
         if self.params.solver_mode == SolverMode::Implicit {
-            // Pre-clamp incoming domain-wall normal velocity before the implicit solve so the
-            // volumetric stiffness sees wall impacts and distributes lateral Poisson expansion
-            // instead of jamming single-step compression into boundary cells.
+            // Pre-clamp incoming domain-wall normal velocity before the implicit solve and record a
+            // per-node 3-bit Dirichlet mask so projected PCG holds wall-clamped components at 0.
+            if self.pcg_node_bc_mask.len() != n_nodes {
+                self.pcg_node_bc_mask.resize(n_nodes, 0);
+            }
             for nidx in 0..n_nodes {
                 if self.grid_m[nidx] <= 1e-18 {
+                    self.pcg_node_bc_mask[nidx] = 0;
                     continue;
                 }
                 let iz = nidx % nz;
                 let tmp = nidx / nz;
                 let iy = tmp % ny;
                 let ix = tmp / ny;
+                let mut mask = 0u8;
                 if ix <= 3 && self.grid_vx[nidx] < 0.0 {
                     self.grid_vx[nidx] = 0.0;
+                    mask |= 1;
                 } else if origin[0] + (ix as f64) * dx >= box_max[0] - 1e-9 * dx && self.grid_vx[nidx] > 0.0 {
                     self.grid_vx[nidx] = 0.0;
+                    mask |= 1;
                 }
                 if iy <= 3 && self.grid_vy[nidx] < 0.0 {
                     self.grid_vy[nidx] = 0.0;
+                    mask |= 2;
                 } else if origin[1] + (iy as f64) * dx >= box_max[1] - 1e-9 * dx && self.grid_vy[nidx] > 0.0 {
                     self.grid_vy[nidx] = 0.0;
+                    mask |= 2;
                 }
                 if iz <= 3 && self.grid_vz[nidx] < 0.0 {
                     self.grid_vz[nidx] = 0.0;
+                    mask |= 4;
                 } else if origin[2] + (iz as f64) * dx >= box_max[2] - 1e-9 * dx && self.grid_vz[nidx] > 0.0 {
                     self.grid_vz[nidx] = 0.0;
+                    mask |= 4;
                 }
+                self.pcg_node_bc_mask[nidx] = mask;
             }
             self.solve_implicit_grid_momentum(dt);
         }
@@ -848,16 +863,37 @@ impl MpmCpuEngine {
         p2g_mass_sum
     }
 
-    /// Computes summary energy, center of mass, peak speed, and particle bounding box.
+    /// Computes summary energy, center of mass, peak speed, particle bounding box, mean
+    /// hydrostatic pressure [Pa], max volumetric plastic strain [-], and mean density [kg/m³].
     pub fn stats(&self, substeps: u32) -> StepStats {
-        let (mass, ke, mx, my, mz, max_v2, bmin, bmax) = self
-            .x
-            .par_iter()
-            .zip(self.v.par_iter())
-            .zip(self.m.par_iter())
+        let mat = self.params.material;
+        let vol0 = self.vol0;
+        let mu0 = self.cfg.mu0;
+        let lam0 = self.cfg.lam0;
+        let bulk = self.cfg.bulk;
+        let n = self.x.len();
+        let (mass, ke, mx, my, mz, max_v2, bmin, bmax, sum_p, sum_rho, max_ep) = (0..n)
+            .into_par_iter()
             .fold(
-                || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi), ((xp, vp), &mp)| {
+                || {
+                    (
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        [f64::INFINITY; 3],
+                        [f64::NEG_INFINITY; 3],
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                    )
+                },
+                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi, mut sp, mut srho, mut mep), i| {
+                    let xp = self.x[i];
+                    let vp = self.v[i];
+                    let mp = self.m[i];
                     let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
                     tm += mp;
                     ke += 0.5 * mp * v2;
@@ -875,11 +911,48 @@ impl MpmCpuEngine {
                             hi[k] = xp[k];
                         }
                     }
-                    (tm, ke, mx, my, mz, mv2, lo, hi)
+                    let jp = self.jp[i].max(0.05);
+                    let (j_tot, press, ep) = match mat {
+                        MaterialKind::Sand | MaterialKind::Snow => {
+                            let je = mat3_det_f64(self.f[i]).max(0.05);
+                            let jt = (je * jp).max(0.05);
+                            let t = self.tau[i];
+                            let tr_tau = t[0] + t[1] + t[2];
+                            (jt, -tr_tau / (3.0 * jt), jp.ln().abs())
+                        }
+                        MaterialKind::SoftSolid => {
+                            let f = self.f[i];
+                            let je = mat3_det_f64(f).max(0.05);
+                            let f_fro2 = f[0][0] * f[0][0]
+                                + f[0][1] * f[0][1]
+                                + f[0][2] * f[0][2]
+                                + f[1][0] * f[1][0]
+                                + f[1][1] * f[1][1]
+                                + f[1][2] * f[1][2]
+                                + f[2][0] * f[2][0]
+                                + f[2][1] * f[2][1]
+                                + f[2][2] * f[2][2];
+                            let tr_tau = mu0 * (f_fro2 - 3.0) + 3.0 * lam0 * je.ln();
+                            (je, -tr_tau / (3.0 * je), 0.0)
+                        }
+                        MaterialKind::Viscous => {
+                            let jv = jp.max(0.1);
+                            let p = ((bulk / 7.0) * (jv.powi(-7) - 1.0)).max(0.0);
+                            (jv, p, 0.0)
+                        }
+                    };
+                    sp += press;
+                    if vol0 > 0.0 {
+                        srho += mp / (vol0 * j_tot);
+                    }
+                    if ep > mep {
+                        mep = ep;
+                    }
+                    (tm, ke, mx, my, mz, mv2, lo, hi, sp, srho, mep)
                 },
             )
             .reduce(
-                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0, 0.0, 0.0),
                 |a, b| {
                     (
                         a.0 + b.0,
@@ -890,22 +963,29 @@ impl MpmCpuEngine {
                         a.5.max(b.5),
                         [a.6[0].min(b.6[0]), a.6[1].min(b.6[1]), a.6[2].min(b.6[2])],
                         [a.7[0].max(b.7[0]), a.7[1].max(b.7[1]), a.7[2].max(b.7[2])],
+                        a.8 + b.8,
+                        a.9 + b.9,
+                        a.10.max(b.10),
                     )
                 },
             );
 
         let inv_m = if mass > 0.0 { 1.0 / mass } else { 0.0 };
+        let inv_n = if n > 0 { 1.0 / (n as f64) } else { 0.0 };
         let (bbox_min, bbox_max) = if self.x.is_empty() { ([0.0; 3], [0.0; 3]) } else { (bmin, bmax) };
         StepStats {
             t: self.t,
             substeps,
-            particle_count: self.x.len(),
+            particle_count: n,
             total_mass: mass,
             kinetic_energy: ke,
             com: [mx * inv_m, my * inv_m, mz * inv_m],
             max_speed: max_v2.sqrt(),
             bbox_min,
             bbox_max,
+            mean_pressure: sum_p * inv_n,
+            max_plastic_strain: max_ep,
+            mean_density: sum_rho * inv_n,
         }
     }
 
@@ -970,16 +1050,19 @@ impl MpmCpuEngine {
         let gm = &self.grid_m;
 
         self.pcg_active_nodes.clear();
+        self.pcg_bc_mask.clear();
         self.pcg_m_act.clear();
         self.pcg_v_act.clear();
         for nidx in 0..n_nodes {
             let mi = gm[nidx];
             if mi > 1e-18 {
                 let aidx = self.pcg_active_nodes.len();
+                let mask = self.pcg_node_bc_mask.get(nidx).copied().unwrap_or(0);
                 self.pcg_node_to_active[nidx] = aidx as i32;
                 self.pcg_active_nodes.push(nidx);
+                self.pcg_bc_mask.push(mask);
                 self.pcg_m_act.push(mi);
-                self.pcg_v_act.push([self.grid_vx[nidx], self.grid_vy[nidx], self.grid_vz[nidx]]);
+                self.pcg_v_act.push(apply_bc_mask([self.grid_vx[nidx], self.grid_vy[nidx], self.grid_vz[nidx]], mask));
             }
         }
         let n_act = self.pcg_active_nodes.len();
@@ -1082,6 +1165,7 @@ impl MpmCpuEngine {
         let (rhs_norm2, r_norm2, mut rz) = if n_act >= PARALLEL_THRESHOLD {
             let active_cells = &self.pcg_active_cells;
             let inc_cells = &self.pcg_inc_cells;
+            let bc_mask = &self.pcg_bc_mask;
             let m_act = &self.pcg_m_act;
             let v_act = &self.pcg_v_act;
             let q_vec = &self.pcg_q;
@@ -1094,6 +1178,7 @@ impl MpmCpuEngine {
                 .map(|(aidx, (((d_o, r_o), z_o), p_o))| {
                     let mi = m_act[aidx];
                     let vi = v_act[aidx];
+                    let mask = bc_mask[aidx];
                     let rhs2 = (mi * vi[0]).powi(2) + (mi * vi[1]).powi(2) + (mi * vi[2]).powi(2);
                     let mut cm_sum = 0.0_f64;
                     for &(cd, _) in &inc_cells[aidx] {
@@ -1105,7 +1190,7 @@ impl MpmCpuEngine {
                     *d_o = d;
                     let inv_d = 1.0 / d;
                     let qi = q_vec[aidx];
-                    let ri = [-qi[0], -qi[1], -qi[2]];
+                    let ri = apply_bc_mask([-qi[0], -qi[1], -qi[2]], mask);
                     let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
                     *r_o = ri;
                     *z_o = zi;
@@ -1118,6 +1203,7 @@ impl MpmCpuEngine {
             for aidx in 0..n_act {
                 let mi = self.pcg_m_act[aidx];
                 let vi = self.pcg_v_act[aidx];
+                let mask = self.pcg_bc_mask[aidx];
                 let rhs2 = (mi * vi[0]).powi(2) + (mi * vi[1]).powi(2) + (mi * vi[2]).powi(2);
                 let mut cm_sum = 0.0_f64;
                 for &(cd, _) in &self.pcg_inc_cells[aidx] {
@@ -1128,7 +1214,7 @@ impl MpmCpuEngine {
                 let d = mi + d_unit * cm_sum;
                 let inv_d = 1.0 / d;
                 let qi = self.pcg_q[aidx];
-                let ri = [-qi[0], -qi[1], -qi[2]];
+                let ri = apply_bc_mask([-qi[0], -qi[1], -qi[2]], mask);
                 let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
                 self.pcg_diag[aidx] = d;
                 self.pcg_r[aidx] = ri;
@@ -1158,6 +1244,7 @@ impl MpmCpuEngine {
                     let inc_cells = &self.pcg_inc_cells;
                     let c_stress = &self.pcg_cell_stress;
                     let c_hg = &self.pcg_cell_hg;
+                    let bc_mask = &self.pcg_bc_mask;
                     let m_act = &self.pcg_m_act;
                     let p_vec = &self.pcg_p;
                     self.pcg_q
@@ -1167,7 +1254,10 @@ impl MpmCpuEngine {
                             let kv = gather_node_kv_f64(&inc_cells[aidx], c_stress, c_hg);
                             let mi = m_act[aidx];
                             let pi = p_vec[aidx];
-                            let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
+                            let qi = apply_bc_mask(
+                                [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]],
+                                bc_mask[aidx],
+                            );
                             *q_o = qi;
                             pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2]
                         })
@@ -1179,7 +1269,10 @@ impl MpmCpuEngine {
                             gather_node_kv_f64(&self.pcg_inc_cells[aidx], &self.pcg_cell_stress, &self.pcg_cell_hg);
                         let mi = self.pcg_m_act[aidx];
                         let pi = self.pcg_p[aidx];
-                        let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
+                        let qi = apply_bc_mask(
+                            [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]],
+                            self.pcg_bc_mask[aidx],
+                        );
                         self.pcg_q[aidx] = qi;
                         pq_s += pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2];
                     }
@@ -1192,6 +1285,7 @@ impl MpmCpuEngine {
                 let alpha_cg = rz / pq;
 
                 let (r_norm2_new, rz_new) = if n_act >= PARALLEL_THRESHOLD {
+                    let bc_mask = &self.pcg_bc_mask;
                     let p_vec = &self.pcg_p;
                     let q_vec = &self.pcg_q;
                     let diag_vec = &self.pcg_diag;
@@ -1201,12 +1295,17 @@ impl MpmCpuEngine {
                         .zip(self.pcg_z.par_iter_mut())
                         .enumerate()
                         .map(|(aidx, ((v_o, r_o), z_o))| {
+                            let mask = bc_mask[aidx];
                             let pi = p_vec[aidx];
-                            v_o[0] += alpha_cg * pi[0];
-                            v_o[1] += alpha_cg * pi[1];
-                            v_o[2] += alpha_cg * pi[2];
+                            *v_o = apply_bc_mask(
+                                [v_o[0] + alpha_cg * pi[0], v_o[1] + alpha_cg * pi[1], v_o[2] + alpha_cg * pi[2]],
+                                mask,
+                            );
                             let qi = q_vec[aidx];
-                            let ri = [r_o[0] - alpha_cg * qi[0], r_o[1] - alpha_cg * qi[1], r_o[2] - alpha_cg * qi[2]];
+                            let ri = apply_bc_mask(
+                                [r_o[0] - alpha_cg * qi[0], r_o[1] - alpha_cg * qi[1], r_o[2] - alpha_cg * qi[2]],
+                                mask,
+                            );
                             *r_o = ri;
                             let inv_d = 1.0 / diag_vec[aidx];
                             let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
@@ -1220,16 +1319,22 @@ impl MpmCpuEngine {
                 } else {
                     let (mut r2_s, mut rz_s) = (0.0_f64, 0.0_f64);
                     for aidx in 0..n_act {
+                        let mask = self.pcg_bc_mask[aidx];
                         let pi = self.pcg_p[aidx];
-                        self.pcg_v_act[aidx][0] += alpha_cg * pi[0];
-                        self.pcg_v_act[aidx][1] += alpha_cg * pi[1];
-                        self.pcg_v_act[aidx][2] += alpha_cg * pi[2];
+                        let vo = self.pcg_v_act[aidx];
+                        self.pcg_v_act[aidx] = apply_bc_mask(
+                            [vo[0] + alpha_cg * pi[0], vo[1] + alpha_cg * pi[1], vo[2] + alpha_cg * pi[2]],
+                            mask,
+                        );
                         let qi = self.pcg_q[aidx];
-                        let ri = [
-                            self.pcg_r[aidx][0] - alpha_cg * qi[0],
-                            self.pcg_r[aidx][1] - alpha_cg * qi[1],
-                            self.pcg_r[aidx][2] - alpha_cg * qi[2],
-                        ];
+                        let ri = apply_bc_mask(
+                            [
+                                self.pcg_r[aidx][0] - alpha_cg * qi[0],
+                                self.pcg_r[aidx][1] - alpha_cg * qi[1],
+                                self.pcg_r[aidx][2] - alpha_cg * qi[2],
+                            ],
+                            mask,
+                        );
                         self.pcg_r[aidx] = ri;
                         let inv_d = 1.0 / self.pcg_diag[aidx];
                         let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
@@ -1245,20 +1350,23 @@ impl MpmCpuEngine {
                 }
                 let beta_cg = rz_new / rz;
                 if n_act >= PARALLEL_THRESHOLD {
+                    let bc_mask = &self.pcg_bc_mask;
                     let z_vec = &self.pcg_z;
                     self.pcg_p.par_iter_mut().enumerate().for_each(|(aidx, p_o)| {
                         let zi = z_vec[aidx];
-                        p_o[0] = zi[0] + beta_cg * p_o[0];
-                        p_o[1] = zi[1] + beta_cg * p_o[1];
-                        p_o[2] = zi[2] + beta_cg * p_o[2];
+                        *p_o = apply_bc_mask(
+                            [zi[0] + beta_cg * p_o[0], zi[1] + beta_cg * p_o[1], zi[2] + beta_cg * p_o[2]],
+                            bc_mask[aidx],
+                        );
                     });
                 } else {
                     for aidx in 0..n_act {
                         let zi = self.pcg_z[aidx];
-                        let po = &mut self.pcg_p[aidx];
-                        po[0] = zi[0] + beta_cg * po[0];
-                        po[1] = zi[1] + beta_cg * po[1];
-                        po[2] = zi[2] + beta_cg * po[2];
+                        let po = self.pcg_p[aidx];
+                        self.pcg_p[aidx] = apply_bc_mask(
+                            [zi[0] + beta_cg * po[0], zi[1] + beta_cg * po[1], zi[2] + beta_cg * po[2]],
+                            self.pcg_bc_mask[aidx],
+                        );
                     }
                 }
                 rz = rz_new;
@@ -1299,6 +1407,20 @@ impl MpmCpuEngine {
             (pts, total)
         }
     }
+}
+
+#[inline]
+fn apply_bc_mask(mut v: [f64; 3], mask: u8) -> [f64; 3] {
+    if (mask & 1) != 0 {
+        v[0] = 0.0;
+    }
+    if (mask & 2) != 0 {
+        v[1] = 0.0;
+    }
+    if (mask & 4) != 0 {
+        v[2] = 0.0;
+    }
+    v
 }
 
 #[inline]

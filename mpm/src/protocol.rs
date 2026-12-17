@@ -201,6 +201,12 @@ struct InitReply {
     bbox_min: [f64; 3],
     #[serde(default)]
     bbox_max: [f64; 3],
+    #[serde(default)]
+    mean_pressure: f64,
+    #[serde(default)]
+    max_plastic_strain: f64,
+    #[serde(default)]
+    mean_density: f64,
     grid_dims: [usize; 3],
     dt_sub: f64,
 }
@@ -219,6 +225,12 @@ struct StepReply {
     bbox_min: [f64; 3],
     #[serde(default)]
     bbox_max: [f64; 3],
+    #[serde(default)]
+    mean_pressure: f64,
+    #[serde(default)]
+    max_plastic_strain: f64,
+    #[serde(default)]
+    mean_density: f64,
     wrenches: Vec<RigidWrench>,
     #[serde(skip_serializing_if = "Option::is_none")]
     particles: Option<Vec<[f64; 6]>>,
@@ -326,6 +338,9 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                             max_speed: stats.max_speed,
                             bbox_min: stats.bbox_min,
                             bbox_max: stats.bbox_max,
+                            mean_pressure: stats.mean_pressure,
+                            max_plastic_strain: stats.max_plastic_strain,
+                            mean_density: stats.mean_density,
                             grid_dims,
                             dt_sub,
                         };
@@ -368,6 +383,9 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                                 max_speed: stats.max_speed,
                                 bbox_min: stats.bbox_min,
                                 bbox_max: stats.bbox_max,
+                                mean_pressure: stats.mean_pressure,
+                                max_plastic_strain: stats.max_plastic_strain,
+                                mean_density: stats.mean_density,
                                 wrenches,
                                 particles,
                             },

@@ -2,7 +2,19 @@ use crate::prelude::*;
 
 pub fn build() -> Project {
     let mut b = B::new("Truck with payload", "A MAN 5t truck carries a 1 t payload on a spring-damper mount wired to the vehicle chassis (the chassis is an ordinary rigid body of the model). The truck starts at 10 m/s with its wheels rolling, standing on its tires from the first step (initial height 0.6 m: no landing at the start), and so does the payload; braking from 1 s (pedal up to 0.8 by 1.5 s) excites it. Result: no jolt at the start (the truck coasts with the throttle closed at about 0.15 m/s², 9.78 m/s at 1 s; payload surge 5 mm in the first 0.1 s), then it brakes at about 5 m/s² and stands at 3.2 s after 21.8 m (it then rocks back by about 0.2 m on its suspension), with the payload surging 66 mm forward on its mount. Checks (Newton): the wheel loads add up to 104.5 kN, i.e. 10.65 t with the payload (the vehicle weight), and the braking force divided by that mass gives the measured deceleration (mean braking force about 54 to 57 kN from 1.8 to 2.9 s, with a ±20 kN ripple from the payload and suspension, / 10.65 t = 5.1 to 5.3 m/s^2, run: 5.04 m/s^2); from 8.51 m/s at 1.5 s the constant-deceleration stop takes v^2 / (2 a) = 7.2 m (run: 7.2 m, 21.8 m in total). The payload mount (k = 200 kN/m, c = 5 kN s/m, zeta = 0.18) would surge m a / k = 25 mm quasi-statically and 39 mm for a step of 5 m/s^2; the run shows 66 mm, the rest coming from the pitching of the truck.");
-    let v = b.add("vehicle_wheeled", "Truck", 360.0, 200.0, &[("model", ch("MAN 5t truck")), ("init_pos", v3(0.0, 0.0, 0.6)), ("init_speed", n(10.0))]);
+    let v = b.add(
+        "vehicle_wheeled",
+        "Truck",
+        360.0,
+        200.0,
+        &[
+            ("model", ch("MAN 5t truck")),
+            ("engine", ch("Simple map")),
+            ("transmission", ch("Automatic (simple map)")),
+            ("init_pos", v3(0.0, 0.0, 0.6)),
+            ("init_speed", n(10.0)),
+        ],
+    );
     let t = b.add("vehicle_terrain", "Road", 200.0, 380.0, &[("type", ch("Rigid box patch"))]);
     let d = b.add("vehicle_driver", "Driver", 520.0, 380.0, &[("throttle", f(FnSpec::Const { v: 0.0 })), ("braking", f(FnSpec::Step { t0: 1.0, y0: 0.0, t1: 1.5, y1: 0.8 }))]);
     let load = b.add("body", "Payload", 600.0, 80.0, &[("mass", n(1000.0)), ("pos", v3(-2.0, 0.0, 2.2)), ("vel", v3(10.0, 0.0, 0.0))]);

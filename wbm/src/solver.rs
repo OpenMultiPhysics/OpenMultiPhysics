@@ -600,6 +600,66 @@ pub struct AdjointSolver {
     pub offsets: Vec<usize>,
 }
 
+/// Threshold above which the dense FE-WB condensation RHS block `[C_FE-WB | f_FE]` is solved in
+/// bounded column batches instead of allocating all `n_fe_nodes x (n_wb + 1)` columns at once.
+pub const FE_RHS_BATCH_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Column batch width for condensing the FE-WB coupling matrix `[C_FE-WB | f_FE]`.
+/// When `nfe * ncols * 16` exceeds 64 MiB, columns are processed in bounded batches (up to 128
+/// columns and <= 32 MiB per complex batch buffer, keeping combined solver scratch <= 64 MiB).
+pub fn fe_rhs_batch_cols(nfe: usize, ncols: usize) -> usize {
+    if nfe == 0 || ncols == 0 {
+        return ncols.max(1);
+    }
+    let full_bytes = nfe.saturating_mul(ncols).saturating_mul(std::mem::size_of::<C64>());
+    if full_bytes <= FE_RHS_BATCH_THRESHOLD_BYTES {
+        ncols
+    } else {
+        const TARGET_BATCH_BYTES: usize = 32 * 1024 * 1024;
+        let row_bytes = nfe.saturating_mul(std::mem::size_of::<C64>()).max(1);
+        (TARGET_BATCH_BYTES / row_bytes).clamp(1, 128).min(ncols)
+    }
+}
+
+/// Estimated peak working-set bytes of the batched FE RHS buffers for `(nfe, ncols)`.
+pub fn fe_rhs_working_bytes(nfe: usize, ncols: usize) -> usize {
+    if nfe == 0 || ncols == 0 {
+        return 0;
+    }
+    let cols = fe_rhs_batch_cols(nfe, ncols);
+    let mult = match crate::sparse::Backend::current() {
+        crate::sparse::Backend::Faer => 1,
+        crate::sparse::Backend::Accelerate => 2,
+        crate::sparse::Backend::Pardiso => 3,
+    };
+    nfe.saturating_mul(cols).saturating_mul(std::mem::size_of::<C64>()).saturating_mul(mult)
+}
+
+fn accumulate_face(a: &mut Mat<C64>, b: &mut Mat<C64>, nq: &mut usize, offsets: &[usize], fc: FaceContrib) {
+    *nq += fc.nq;
+    for (rs, cs, blk) in &fc.blocks {
+        let (r0, c0) = (offsets[*rs], offsets[*cs]);
+        for j in 0..blk.ncols() {
+            for i in 0..blk.nrows() {
+                a[(r0 + i, c0 + j)] += blk[(i, j)];
+            }
+        }
+    }
+    for (rs, v) in &fc.loads {
+        let r0 = offsets[*rs];
+        for (i, val) in v.iter().enumerate() {
+            b[(r0 + i, 0)] += *val;
+        }
+    }
+}
+
+fn fmt_footprint() -> String {
+    match crate::sparse::process_footprint_bytes() {
+        Some(b) => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        None => "n/a".into(),
+    }
+}
+
 /// Assemble and solve the wave model at one frequency.
 pub fn solve(prep: Arc<Prepared>, s: &Settings) -> Result<Solution, String> {
     solve_impl(prep, s, false, None).map(|(sol, _)| sol)
@@ -625,6 +685,7 @@ fn solve_impl(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED.into());
     }
+    let timing = std::env::var("WBM_TIMING").is_ok();
     let t0 = Instant::now();
     let fluid = &prep.model.fluid;
     let omega = 2.0 * PI * s.freq;
@@ -642,184 +703,325 @@ fn solve_impl(
     if n == 0 {
         return Err("no degrees of freedom".into());
     }
-    let ctx = Ctx { prep: &prep, sets: &sets, k, rho, omega, zc, z_int };
-    // faces run in parallel already (below); the work inside one face stays sequential
-    let inner_par = Par::Seq;
-    let contribs: Vec<FaceContrib> = if matches!(s.par, Par::Seq) || crate::sparse::active_parallel_solves() > 1 {
-        prep.faces.iter().map(|f| face_contribution(&ctx, f, s.quad_density, inner_par)).collect()
-    } else {
-        prep.faces.par_iter().map(|f| face_contribution(&ctx, f, s.quad_density, inner_par)).collect()
-    };
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(CANCELLED.into());
-    }
-    let mut a = Mat::<C64>::zeros(n, n);
-    let mut b = Mat::<C64>::zeros(n, 1);
-    let mut nq = 0;
-    let coupling = match (&prep.fe, prep.fe_exterior) {
-        (Some(mesh), Some(e)) => Some(fe_coupling(&ctx, mesh, e, inner_par, cancel)?),
-        _ => None,
-    };
-    for fc in contribs.iter().chain(coupling.as_ref().map(|c| &c.wb)) {
-        nq += fc.nq;
-        for (rs, cs, blk) in &fc.blocks {
-            let (r0, c0) = (offsets[*rs], offsets[*cs]);
-            for j in 0..blk.ncols() {
-                for i in 0..blk.nrows() {
-                    a[(r0 + i, c0 + j)] += blk[(i, j)];
+
+    // Scope borrows of `prep` (context + FE factored handle) inside a block so every temporary
+    // matrix and sparse numeric factorization is dropped before `prep` moves into `Solution`.
+    let (coeffs, fe_values, adj, nq, fe_ndof, t_assembly, t_solve, residual) = {
+        let ctx = Ctx { prep: &prep, sets: &sets, k, rho, omega, zc, z_int };
+        // Faces run in bounded parallel batches; the work inside one face stays sequential so
+        // face contributions stream directly into `(a, b)` instead of holding all face blocks alive.
+        let inner_par = Par::Seq;
+        let mut a = Mat::<C64>::zeros(n, n);
+        let mut b = Mat::<C64>::zeros(n, 1);
+        let mut nq = 0usize;
+        if matches!(s.par, Par::Seq) || crate::sparse::active_parallel_solves() > 1 {
+            for f in &prep.faces {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(CANCELLED.into());
+                }
+                let fc = face_contribution(&ctx, f, s.quad_density, inner_par);
+                accumulate_face(&mut a, &mut b, &mut nq, &offsets, fc);
+            }
+        } else {
+            let face_batch = rayon::current_num_threads().clamp(1, 16);
+            for chunk in prep.faces.chunks(face_batch) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(CANCELLED.into());
+                }
+                let batch: Vec<FaceContrib> =
+                    chunk.par_iter().map(|f| face_contribution(&ctx, f, s.quad_density, inner_par)).collect();
+                for fc in batch {
+                    accumulate_face(&mut a, &mut b, &mut nq, &offsets, fc);
                 }
             }
         }
-        for (rs, v) in &fc.loads {
-            let r0 = offsets[*rs];
-            for (i, val) in v.iter().enumerate() {
-                b[(r0 + i, 0)] += *val;
-            }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(CANCELLED.into());
         }
-    }
-    drop(contribs);
-
-    // Hybrid FE-WB: condense the FE unknowns (Bergen 2010, eq. 7.19-7.22).
-    let mut fe_x: Option<Mat<C64>> = None;
-    let mut fe_ndof = 0;
-    if let (Some(mesh), Some(cp)) = (&prep.fe, &coupling) {
-        let tm = Instant::now();
-        let timing = std::env::var("WBM_TIMING").is_ok();
-        let sys = crate::fe::assemble_cancellable(mesh, &prep.fe_bc, &prep.fe_vel, k, rho, omega, zc, cancel)?;
+        let coupling = match (&prep.fe, prep.fe_exterior) {
+            (Some(mesh), Some(e)) => {
+                let cp = fe_coupling(&ctx, mesh, e, inner_par, cancel)?;
+                let FeCoupling { wb, nodes, c_wb_fe, c_fe_wb, f_fe } = cp;
+                // Accumulate and drop WB coupling blocks immediately before FE assembly/factorization.
+                accumulate_face(&mut a, &mut b, &mut nq, &offsets, wb);
+                Some((nodes, c_wb_fe, c_fe_wb, f_fe))
+            }
+            _ => None,
+        };
         if timing {
             eprintln!(
-                "fe assemble {:.3}s (coupling done before: {:.3}s)",
-                tm.elapsed().as_secs_f64(),
-                t0.elapsed().as_secs_f64()
+                "wbm faces+coupling {:.3}s (n_wb = {n}, nq = {nq}, rss = {})",
+                t0.elapsed().as_secs_f64(),
+                fmt_footprint()
             );
         }
-        let nfe = mesh.n_nodes();
-        fe_ndof = nfe;
-        let crate::fe::FeSystem { triplets, rhs: mut rhs_fe } = sys;
-        for (i, &node) in cp.nodes.iter().enumerate() {
-            rhs_fe[node] += cp.f_fe[i];
-        }
-        // sources inside the FE region: nodal loads jρωQ N(x_s)
-        for (si, src) in prep.model.sources.iter().enumerate() {
-            if Some(prep.source_owner[si]) != prep.fe_index {
-                continue;
-            }
-            if let Some((el, xi)) = mesh.locate(V3::from_arr(src.pos)) {
-                let load = match src.kind {
-                    SourceKind::VolumeVelocity => J * rho * omega * src.strength,
-                    SourceKind::Amplitude => src.strength * (4.0 * PI),
-                };
-                let (nsh, _) = crate::fe::shape(xi);
-                for i in 0..8 {
-                    rhs_fe[mesh.elems[el][i]] += load * nsh[i];
-                }
-            }
-        }
-        // right-hand sides [C_FE-WB | f_FE], solved in-place so `r` becomes `x` without duplicating buffers
-        let mut r = Mat::<C64>::zeros(nfe, n + 1);
-        for (c, blk) in &cp.c_fe_wb {
-            let c0 = offsets[*c];
-            for (i, &node) in cp.nodes.iter().enumerate() {
-                for j in 0..blk.ncols() {
-                    r[(node, c0 + j)] += blk[(i, j)];
-                }
-            }
-        }
-        for i in 0..nfe {
-            r[(i, n)] = rhs_fe[i];
-        }
-        drop(rhs_fe);
-        crate::sparse::solve_in_place_cancel(&prep.fe_cache, nfe, triplets, &mut r, cancel)?;
-        if timing {
-            eprintln!(
-                "fe factorisation + {} rhs ({}) {:.3}s",
-                n + 1,
-                crate::sparse::Backend::current().name(),
-                tm.elapsed().as_secs_f64()
-            );
-        }
-        // A_WB − C_WB-FE H ,  b − C_WB-FE h
-        let e = prep.fe_exterior.unwrap();
-        let r0 = offsets[e];
-        let mut xi_rows = Mat::<C64>::zeros(cp.nodes.len(), n + 1);
-        for (i, &node) in cp.nodes.iter().enumerate() {
-            for j in 0..=n {
-                xi_rows[(i, j)] = r[(node, j)];
-            }
-        }
-        let corr = &cp.c_wb_fe * &xi_rows;
-        for i in 0..corr.nrows() {
-            for j in 0..n {
-                a[(r0 + i, j)] -= corr[(i, j)];
-            }
-            b[(r0 + i, 0)] -= corr[(i, n)];
-        }
-        fe_x = Some(r);
-    }
-    drop(coupling);
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(CANCELLED.into());
-    }
-    let t_assembly = t0.elapsed().as_secs_f64();
 
-    // Equilibrate (row and column scaling) and solve with partial pivoting LU.
-    let t1 = Instant::now();
-    let mut rs = vec![0.0f64; n];
-    for i in 0..n {
-        let mut m: f64 = 0.0;
-        for j in 0..n {
-            m = m.max(a[(i, j)].norm());
-        }
-        rs[i] = if m > 0.0 { 1.0 / m } else { 1.0 };
-    }
-    let mut cs = vec![0.0f64; n];
-    for j in 0..n {
-        let mut m: f64 = 0.0;
-        for i in 0..n {
-            m = m.max(a[(i, j)].norm() * rs[i]);
-        }
-        cs[j] = if m > 0.0 { 1.0 / m } else { 1.0 };
-    }
-    let a_s = Mat::from_fn(n, n, |i, j| a[(i, j)] * (rs[i] * cs[j]));
-    let b_s = Mat::from_fn(n, 1, |i, _| b[(i, 0)] * rs[i]);
-    let lu_p = a_s.partial_piv_lu();
-    let mut y = lu_p.solve(&b_s);
-    let resid = |y: &Mat<C64>| -> f64 {
-        let r = &a_s * y - &b_s;
-        r.norm_l2() / b_s.norm_l2().max(1e-300)
-    };
-    let mut residual = resid(&y);
-    let mut lu_full: Option<FullPivLu<C64>> = None;
-    if !(residual < 1e-6) {
-        let lf = a_s.full_piv_lu();
-        let y2 = lf.solve(&b_s);
-        let r2 = resid(&y2);
-        if r2 < residual || !residual.is_finite() {
-            y = y2;
-            residual = r2;
-            lu_full = Some(lf);
-        }
-    }
-    let coeffs: Vec<C64> = (0..n).map(|i| y[(i, 0)] * cs[i]).collect();
-    if coeffs.iter().any(|c| !c.is_finite()) {
-        return Err("linear solve failed (singular wave model)".into());
-    }
-    let fe_values: Vec<C64> = match fe_x {
-        Some(x) => {
-            let nfe = x.nrows();
-            (0..nfe)
-                .map(|i| {
-                    let mut v = x[(i, n)];
-                    for j in 0..n {
-                        v -= x[(i, j)] * coeffs[j];
+        // Hybrid FE-WB: factorize K_FE once, condense Schur complement in bounded RHS column
+        // batches (avoiding a full n_fe x (n + 1) dense matrix), then recover p_FE via a single
+        // back-substitution once `coeffs` is solved (Bergen 2010, eq. 7.19-7.22).
+        let mut fe_state: Option<(crate::sparse::FactoredFe<'_>, Vec<usize>, Vec<(usize, Mat<C64>)>, Vec<C64>)> = None;
+        let mut fe_ndof = 0usize;
+        if let (Some(mesh), Some((nodes, c_wb_fe, c_fe_wb, f_fe))) = (&prep.fe, coupling) {
+            let tm = Instant::now();
+            let sys = crate::fe::assemble_cancellable(mesh, &prep.fe_bc, &prep.fe_vel, k, rho, omega, zc, cancel)?;
+            let nfe = mesh.n_nodes();
+            fe_ndof = nfe;
+            let n_trips = sys.triplets.len();
+            let crate::fe::FeSystem { triplets, rhs: mut rhs_fe } = sys;
+            for (i, &node) in nodes.iter().enumerate() {
+                rhs_fe[node] += f_fe[i];
+            }
+            drop(f_fe);
+            // sources inside the FE region: nodal loads jρωQ N(x_s)
+            for (si, src) in prep.model.sources.iter().enumerate() {
+                if Some(prep.source_owner[si]) != prep.fe_index {
+                    continue;
+                }
+                if let Some((el, xi)) = mesh.locate(V3::from_arr(src.pos)) {
+                    let load = match src.kind {
+                        SourceKind::VolumeVelocity => J * rho * omega * src.strength,
+                        SourceKind::Amplitude => src.strength * (4.0 * PI),
+                    };
+                    let (nsh, _) = crate::fe::shape(xi);
+                    for i in 0..8 {
+                        rhs_fe[mesh.elems[el][i]] += load * nsh[i];
                     }
-                    v
-                })
-                .collect()
+                }
+            }
+            if timing {
+                eprintln!(
+                    "fe assemble {:.3}s (nfe = {nfe}, triplets = {n_trips}, rss = {})",
+                    tm.elapsed().as_secs_f64(),
+                    fmt_footprint()
+                );
+            }
+            let mut factored = crate::sparse::FactoredFe::factor(&prep.fe_cache, nfe, triplets, cancel)?;
+            let ncols = n + 1;
+            let batch_cols = fe_rhs_batch_cols(nfe, ncols);
+            let n_batches = ncols.div_ceil(batch_cols);
+            if timing {
+                eprintln!(
+                    "fe factor ({}) {:.3}s (batch_cols = {batch_cols}/{ncols} in {n_batches} batches, rss = {})",
+                    crate::sparse::Backend::current().name(),
+                    tm.elapsed().as_secs_f64(),
+                    fmt_footprint()
+                );
+            }
+            let e = prep.fe_exterior.unwrap();
+            let r0 = offsets[e];
+            let ni = nodes.len();
+            let mut r_batch = Mat::<C64>::zeros(nfe, batch_cols);
+            for c0 in (0..ncols).step_by(batch_cols) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(CANCELLED.into());
+                }
+                let c1 = (c0 + batch_cols).min(ncols);
+                let w = c1 - c0;
+                if w < r_batch.ncols() {
+                    // Drop the larger buffer before allocating the smaller tail batch.
+                    r_batch = Mat::<C64>::zeros(0, 0);
+                    r_batch = Mat::<C64>::zeros(nfe, w);
+                } else if c0 > 0 {
+                    for j in 0..w {
+                        for i in 0..nfe {
+                            r_batch[(i, j)] = ZERO;
+                        }
+                    }
+                }
+                for (c, blk) in &c_fe_wb {
+                    let blk_c0 = offsets[*c];
+                    let blk_c1 = blk_c0 + blk.ncols();
+                    let ov0 = c0.max(blk_c0);
+                    let ov1 = c1.min(blk_c1);
+                    if ov0 < ov1 {
+                        for (i, &node) in nodes.iter().enumerate() {
+                            for col in ov0..ov1 {
+                                r_batch[(node, col - c0)] += blk[(i, col - blk_c0)];
+                            }
+                        }
+                    }
+                }
+                if c0 <= n && n < c1 {
+                    let j_rhs = n - c0;
+                    for i in 0..nfe {
+                        r_batch[(i, j_rhs)] = rhs_fe[i];
+                    }
+                }
+                factored.solve_in_place(&mut r_batch, cancel)?;
+                // A_WB − C_WB-FE H_batch ,  b − C_WB-FE h
+                let mut xi_batch = Mat::<C64>::zeros(ni, w);
+                for (i, &node) in nodes.iter().enumerate() {
+                    for j in 0..w {
+                        xi_batch[(i, j)] = r_batch[(node, j)];
+                    }
+                }
+                let corr = &c_wb_fe * &xi_batch;
+                drop(xi_batch);
+                for i in 0..corr.nrows() {
+                    for j in 0..w {
+                        let col = c0 + j;
+                        if col < n {
+                            a[(r0 + i, col)] -= corr[(i, j)];
+                        } else {
+                            b[(r0 + i, 0)] -= corr[(i, j)];
+                        }
+                    }
+                }
+            }
+            drop(r_batch);
+            drop(c_wb_fe);
+            if timing {
+                eprintln!(
+                    "fe condensation + {ncols} rhs ({}) {:.3}s (rss = {})",
+                    crate::sparse::Backend::current().name(),
+                    tm.elapsed().as_secs_f64(),
+                    fmt_footprint()
+                );
+            }
+            fe_state = Some((factored, nodes, c_fe_wb, rhs_fe));
         }
-        None => vec![],
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(CANCELLED.into());
+        }
+        let t_assembly = t0.elapsed().as_secs_f64();
+
+        // Equilibrate (row and column scaling) and solve with partial pivoting LU.
+        // Without adjoints, equilibrate `(a, b)` in-place to avoid duplicating an `n x n` matrix.
+        let t1 = Instant::now();
+        let mut rs = vec![0.0f64; n];
+        for i in 0..n {
+            let mut m: f64 = 0.0;
+            for j in 0..n {
+                m = m.max(a[(i, j)].norm());
+            }
+            rs[i] = if m > 0.0 { 1.0 / m } else { 1.0 };
+        }
+        let mut cs = vec![0.0f64; n];
+        for j in 0..n {
+            let mut m: f64 = 0.0;
+            for i in 0..n {
+                m = m.max(a[(i, j)].norm() * rs[i]);
+            }
+            cs[j] = if m > 0.0 { 1.0 / m } else { 1.0 };
+        }
+        let (coeffs, residual, adj) = if with_adjoint {
+            let a_s = Mat::from_fn(n, n, |i, j| a[(i, j)] * (rs[i] * cs[j]));
+            let b_s = Mat::from_fn(n, 1, |i, _| b[(i, 0)] * rs[i]);
+            let lu_p = a_s.partial_piv_lu();
+            let mut y = lu_p.solve(&b_s);
+            let resid = |y: &Mat<C64>| -> f64 {
+                let r = &a_s * y - &b_s;
+                r.norm_l2() / b_s.norm_l2().max(1e-300)
+            };
+            let mut residual = resid(&y);
+            let mut lu_full: Option<FullPivLu<C64>> = None;
+            if !(residual < 1e-6) {
+                let lf = a_s.full_piv_lu();
+                let y2 = lf.solve(&b_s);
+                let r2 = resid(&y2);
+                if r2 < residual || !residual.is_finite() {
+                    y = y2;
+                    residual = r2;
+                    lu_full = Some(lf);
+                }
+            }
+            drop(a_s);
+            drop(b_s);
+            let coeffs: Vec<C64> = (0..n).map(|i| y[(i, 0)] * cs[i]).collect();
+            drop(y);
+            if coeffs.iter().any(|c| !c.is_finite()) {
+                return Err("linear solve failed (singular wave model)".into());
+            }
+            let lu = match lu_full {
+                Some(lf) => DenseLu::Full(lf),
+                None => DenseLu::Partial(lu_p),
+            };
+            let adj = Some(AdjointSolver {
+                lu,
+                rs,
+                cs,
+                a,
+                b,
+                n,
+                prep: Arc::clone(&prep),
+                settings: s.clone(),
+                k,
+                z_int,
+                sets: sets.clone(),
+                offsets: offsets.clone(),
+            });
+            (coeffs, residual, adj)
+        } else {
+            for j in 0..n {
+                let cj = cs[j];
+                for i in 0..n {
+                    a[(i, j)] *= rs[i] * cj;
+                }
+            }
+            for i in 0..n {
+                b[(i, 0)] *= rs[i];
+            }
+            let lu_p = a.partial_piv_lu();
+            let mut y = lu_p.solve(&b);
+            let b_norm = b.norm_l2().max(1e-300);
+            let mut residual = (&a * &y - &b).norm_l2() / b_norm;
+            drop(lu_p);
+            if !(residual < 1e-6) {
+                let lf = a.full_piv_lu();
+                let y2 = lf.solve(&b);
+                let r2 = (&a * &y2 - &b).norm_l2() / b_norm;
+                if r2 < residual || !residual.is_finite() {
+                    y = y2;
+                    residual = r2;
+                }
+            }
+            drop(a);
+            drop(b);
+            drop(rs);
+            let coeffs: Vec<C64> = (0..n).map(|i| y[(i, 0)] * cs[i]).collect();
+            drop(y);
+            drop(cs);
+            if coeffs.iter().any(|c| !c.is_finite()) {
+                return Err("linear solve failed (singular wave model)".into());
+            }
+            (coeffs, residual, None)
+        };
+
+        // Recover FE nodal pressures via one single back-substitution: K_FE p_FE = f_FE - C_FE-WB w,
+        // then drop the numeric FE factorization immediately.
+        let fe_values: Vec<C64> = match fe_state {
+            Some((mut factored, nodes, c_fe_wb, rhs_fe)) => {
+                let nfe = rhs_fe.len();
+                let mut r_final = Mat::<C64>::from_fn(nfe, 1, |i, _| rhs_fe[i]);
+                drop(rhs_fe);
+                for (c, blk) in &c_fe_wb {
+                    let c0 = offsets[*c];
+                    for (i, &node) in nodes.iter().enumerate() {
+                        let mut sum = ZERO;
+                        for j in 0..blk.ncols() {
+                            sum += blk[(i, j)] * coeffs[c0 + j];
+                        }
+                        r_final[(node, 0)] -= sum;
+                    }
+                }
+                drop(c_fe_wb);
+                drop(nodes);
+                factored.solve_in_place(&mut r_final, cancel)?;
+                drop(factored);
+                (0..nfe).map(|i| r_final[(i, 0)]).collect()
+            }
+            None => vec![],
+        };
+        let t_solve = t1.elapsed().as_secs_f64();
+        if timing {
+            eprintln!(
+                "wbm solve+recover {:.3}s (residual = {residual:.1e}, rss = {})",
+                t_solve,
+                fmt_footprint()
+            );
+        }
+        (coeffs, fe_values, adj, nq, fe_ndof, t_assembly, t_solve, residual)
     };
-    let t_solve = t1.elapsed().as_secs_f64();
     let stats = Stats {
         ndof: n,
         fe_ndof,
@@ -828,28 +1030,6 @@ fn solve_impl(
         t_assembly,
         t_solve,
         residual,
-    };
-    let adj = if with_adjoint {
-        let lu = match lu_full {
-            Some(lf) => DenseLu::Full(lf),
-            None => DenseLu::Partial(lu_p),
-        };
-        Some(AdjointSolver {
-            lu,
-            rs,
-            cs,
-            a,
-            b,
-            n,
-            prep: Arc::clone(&prep),
-            settings: s.clone(),
-            k,
-            z_int,
-            sets: sets.clone(),
-            offsets: offsets.clone(),
-        })
-    } else {
-        None
     };
     let sol = Solution {
         prep,

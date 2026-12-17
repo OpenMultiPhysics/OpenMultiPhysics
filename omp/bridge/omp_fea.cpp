@@ -78,6 +78,7 @@
 #include "chrono/fea/multiphysics/ChMaterial3DStressNeoHookean.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressStVenant.h"
 #include "chrono/fea/multiphysics/ChMaterial3DThermalLinear.h"
+#include "chrono/physics/ChContactContainer.h"
 #include "chrono/physics/ChLinkMate.h"
 #include "chrono/solver/ChConstraintTwoGeneric.h"
 
@@ -840,11 +841,19 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             esec->SetRayleighDampingBeta(beta);
         } else if (code == OMP_ELEM_BEAM_TIMOSHENKO) {
             DampingCoefficients dc;
-            dc.bt = dc.bx = dc.by = dc.bz = beta;
+            // Chrono's Timoshenko damping matrix computes R = B^T K B = b^2 * K (Bauchau convention),
+            // so pass sqrt(beta) to obtain standard Rayleigh stiffness damping beta * K.
+            double b_sqrt = std::sqrt(std::max(0.0, beta));
+            dc.bt = dc.bx = dc.by = dc.bz = b_sqrt;
             dc.alpha = alpha;
             double k = circ ? 0.9 : 5.0 / 6.0;
             auto sec = chrono_types::make_shared<ChBeamSectionTimoshenkoAdvancedGeneric>(E * A, G * Jt,E * Iy, E * Iz, k * G * A, k * G * A, dc, 0, 0, 0, 0, 0,
                                                                                        rho * A, rho * Iy, rho * Iz, 0, 0, 0, 0);
+            sec->SetArtificialJyyJzzFactor(0.0);
+            if (circ)
+                sec->SetDrawCircularRadius(0.5 * wy);
+            else
+                sec->SetDrawThickness(wy, wz);
             tsec = chrono_types::make_shared<ChBeamSectionTaperedTimoshenkoAdvancedGeneric>();
             tsec->SetSectionA(sec);
             tsec->SetSectionB(sec);
@@ -861,8 +870,16 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             K(4, 4) = E * Iy;
             K(5, 5) = E * Iz;
             sec->SetStiffnessMatrixFPM(K);
-            sec->SetRayleighDampingBeta(beta);
-            sec->SetRayleighDampingAlpha(alpha);
+            DampingCoefficients dc;
+            double b_sqrt = std::sqrt(std::max(0.0, beta));
+            dc.bt = dc.bx = dc.by = dc.bz = b_sqrt;
+            dc.alpha = alpha;
+            sec->SetRayleighDamping(dc);
+            sec->SetArtificialJyyJzzFactor(0.0);
+            if (circ)
+                sec->SetDrawCircularRadius(0.5 * wy);
+            else
+                sec->SetDrawThickness(wy, wz);
             fsec = chrono_types::make_shared<ChBeamSectionTaperedTimoshenkoAdvancedGenericFPM>();
             fsec->SetSectionA(sec);
             fsec->SetSectionB(sec);
@@ -1362,6 +1379,7 @@ int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double frictio
         mt->SetLumpedMass(true);
     // contact surfaces of ChFEModel parts live in a helper ChMesh (as in demo_FEA_multiphysics_contacts)
     auto holder = chrono_types::make_shared<ChMesh>();
+    holder->SetName("omp_mp_contact_" + std::to_string(solid));
     s->sys.Add(holder);
     if (type == 0) {
         auto c = chrono_types::make_shared<ChContactSurfaceNodeCloud>(mat);
@@ -1383,19 +1401,6 @@ int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double frictio
 }  // extern "C"
 
 namespace {
-// scalar of a stress tensor: 0 von Mises, 1 max principal, 2 min principal, 3 mean hydrostatic
-double StressScalar(const ChStressTensor<>& st, int what) {
-    if (what == 0)
-        return st.GetEquivalentVonMises();
-    if (what == 3)
-        return st.GetEquivalentMeanHydrostatic();
-    ChMatrix33<> A;
-    st.ConvertToMatrix(A);
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(A, Eigen::EigenvaluesOnly);
-    auto ev = es.eigenvalues();  // ascending
-    return what == 1 ? ev(2) : ev(0);
-}
-
 // evaluates the internal forces of an element at the current state, which refreshes the stresses some
 // elements cache (BST, Reissner shells, IGA beams): after a static solve the last evaluation was before
 // the final state update
@@ -1514,148 +1519,30 @@ MpSolid& GetMp(OmpSys* s, int id) {
 
 }  // namespace omp
 
-namespace {
-// stress tensor(s) of one element (up to 8): corotational solids at their centre; BST shells (top and
-// bottom surfaces) and Reissner shells (top and bottom at each integration point) as plane stress
-// from the membrane forces n and bending moments m per unit length
-int ElementStress(const std::shared_ptr<ChElementBase>& e, ChStressTensor<> st[8]) {
-    if (auto t4 = std::dynamic_pointer_cast<ChElementTetraCorot_4>(e)) {
-        st[0] = t4->GetStress();
-        return 1;
-    }
-    if (auto t10 = std::dynamic_pointer_cast<ChElementTetraCorot_10>(e)) {
-        st[0] = t10->GetStress(0.25, 0.25, 0.25, 0.25);
-        return 1;
-    }
-    if (auto h8 = std::dynamic_pointer_cast<ChElementHexaCorot_8>(e)) {
-        st[0] = h8->GetStress(0, 0, 0);
-        return 1;
-    }
-    if (auto h20 = std::dynamic_pointer_cast<ChElementHexaCorot_20>(e)) {
-        st[0] = h20->GetStress(0, 0, 0);
-        return 1;
-    }
-    if (auto b = std::dynamic_pointer_cast<ChElementShellBST>(e)) {
-        double t = b->GetThickness();
-        if (t <= 0)
-            return 0;
-        RefreshInternalForces(e);  // n and m are cached by the internal-force evaluation
-        for (int k = 0; k < 2; k++) {
-            double sg = k == 0 ? 1.0 : -1.0;
-            st[k].setZero();
-            st[k].XX() = b->n.x() / t + sg * 6.0 * b->m.x() / (t * t);
-            st[k].YY() = b->n.y() / t + sg * 6.0 * b->m.y() / (t * t);
-            st[k].SetXY(b->n.z() / t + sg * 6.0 * b->m.z() / (t * t));
-        }
-        return 2;
-    }
-    if (auto r4 = std::dynamic_pointer_cast<ChElementShellReissner4>(e)) {
-        // resultants per unit length at the 4 integration points, local frame (u, v, normal):
-        // stress_i = [n_u | n_v | m_u | m_v]; M11 = m_u.y, M22 = −m_v.x, M12 = (m_v.y − m_u.x) / 2
-        double t = r4->GetThickness();
-        if (t <= 0)
-            return 0;
-        RefreshInternalForces(e);  // stress_i is cached by the internal-force evaluation
-        int ns = 0;
-        for (int i = 0; i < ChElementShellReissner4::NUMIP; i++) {
-            const auto& r = r4->stress_i[i];
-            double n11 = r(0), n22 = r(4), n12 = 0.5 * (r(1) + r(3));
-            double m11 = r(7), m22 = -r(9), m12 = 0.5 * (r(10) - r(6));
-            for (int k = 0; k < 2; k++) {
-                double sg = (k == 0 ? 6.0 : -6.0) / (t * t);
-                st[ns].setZero();
-                st[ns].XX() = n11 / t + sg * m11;
-                st[ns].YY() = n22 / t + sg * m22;
-                st[ns].SetXY(n12 / t + sg * m12);
-                ns++;
-            }
-        }
-        return ns;
-    }
-    return 0;
-}
-}  // namespace
-
-// Stress scalar of one multiphysics element (see StressScalar: 0 von Mises, 1 max / 2 min principal, 3 mean
-// hydrostatic), the most critical over its material points: the Cauchy stress σ = F·S·Fᵀ / det F from the
-// 2nd Piola-Kirchhoff stress S and the deformation gradient F stored at every material point by
-// the internal-force evaluation, which is repeated here so that they belong to the current state. 0 for
-// purely thermal parts.
-double MpElementStressScalar(MpSolid& ms, const std::shared_ptr<ChFieldElement>& el, int what) {
-    ChVectorDynamic<> Fi;
-    if (!MpElementLoads(ms, el, Fi))
-        return 0;
-    double v = 0;
-    bool first = true;
-    auto take = [&](const ChMatrix33d& F, const ChStressTensor<>& S_pk2) {
-        ChMatrix33d S;
-        S_pk2.ConvertToMatrix(S);
-        double J = F.determinant();
-        if (std::abs(J) < 1e-12)
-            return;
-        ChMatrix33d sig = (1.0 / J) * F * S * F.transpose();
-        ChStressTensor<> st;
-        st.ConvertFromMatrix(sig);
-        double x = StressScalar(st, what);
-        if (first || (what == 0 && x > v) || (what == 1 && x > v) || (what == 2 && x < v) || (what == 3 && std::abs(x) > std::abs(v)))
-            v = x;
-        first = false;
-    };
-    if (auto m = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model)) {
-        for (auto& a : m->ElementData(el).matpoints_data_aux)
-            take(a.F, a.S_pk2);
-    } else if (auto m = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
-        for (auto& a : m->ElementData(el).matpoints_data_aux)
-            take(a.F, a.S_pk2);
-    }
-    return v;
-}
-
 extern "C" {
 
 // part >= 0: an FE part (s->parts); part < 0: the multiphysics solid −part − 1
 int omp_fe_part_stress_kind(OmpSys* s, int part, int what, double* out, int max) {
-    if (part < 0) {
-        try {
-            auto& ms = GetMp(s, -part - 1);
-            int n = std::min((int)ms.elems.size(), max);
-            // the elements get their node states when the system is initialized: no stress before (model preview)
-            bool ready = s->sys.IsInitialized();
-            for (int i = 0; i < n; i++) {
-                double v = 0;
-                try {
-                    if (ready)
-                        v = MpElementStressScalar(ms, ms.elems[i], what);
-                } catch (...) {
-                }
-                out[i] = v;
-            }
-            return n;
-        } catch (...) {
-            return 0;
-        }
-    }
-    if (part >= (int)s->parts.size())
+    if (!out || max <= 0)
         return 0;
-    auto& p = s->parts[part];
-    int n = std::min((int)p.elems.size(), max);
-    for (int i = 0; i < n; i++) {
-        double v = 0;
-        try {
-            ChStressTensor<> st[8];
-            int ns = ElementStress(p.elems[i], st);
-            for (int k = 0; k < ns; k++) {
-                double x = StressScalar(st[k], what);
-                // the most critical surface: largest von Mises / σ1, smallest σ3, largest |σm|
-                if (k == 0 || (what == 0 && x > v) || (what == 1 && x > v) || (what == 2 && x < v) ||
-                    (what == 3 && std::abs(x) > std::abs(v)))
-                    v = x;
-            }
-        } catch (...) {
-        }
-        out[i] = v;
+    int ne = 0;
+    switch (what) {
+        case 0:
+            ne = omp_fe_part_stress_all(s, part, max, nullptr, out, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            break;
+        case 1:
+            ne = omp_fe_part_stress_all(s, part, max, nullptr, nullptr, out, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            break;
+        case 2:
+            ne = omp_fe_part_stress_all(s, part, max, nullptr, nullptr, nullptr, out, nullptr, nullptr, nullptr, nullptr, nullptr);
+            break;
+        case 3:
+            ne = omp_fe_part_stress_all(s, part, max, nullptr, nullptr, nullptr, nullptr, nullptr, out, nullptr, nullptr, nullptr);
+            break;
+        default:
+            return 0;
     }
-    return n;
+    return std::min(ne, max);
 }
 
 int omp_fe_part_stress(OmpSys* s, int part, double* out, int max) {
@@ -1677,10 +1564,10 @@ int omp_fe_part_stress(OmpSys* s, int part, double* out, int max) {
 
 }  // extern "C"
 
-static void IgaSectionCuts(OmpSys* s,
-                           const std::vector<std::shared_ptr<ChElementBeamIGA>>& igas,
-                           const std::function<void(const ChVector3d&, const ChVector3d&)>& on_cut) {
-    if (igas.empty())
+static void IgaSectionCutsPos(OmpSys* s,
+                              const std::vector<std::shared_ptr<ChElementBeamIGA>>& igas,
+                              const std::function<void(int, const ChVector3d&, const ChVector3d&, const ChVector3d&)>& on_cut) {
+    if (!s || !s->sys.IsInitialized() || igas.empty())
         return;
     std::vector<std::shared_ptr<ChNodeFEAxyzrot>> nodes;
     std::unordered_map<ChNodeFEAbase*, int> idx;
@@ -1748,8 +1635,14 @@ static void IgaSectionCuts(OmpSys* s,
             fl = R_ref[k].transpose() * (-fk);
             ml = R_ref[k].transpose() * (-tk);
         }
-        on_cut(fl, ml);
+        on_cut(k, x_ref[k], fl, ml);
     }
+}
+
+static void IgaSectionCuts(OmpSys* s,
+                           const std::vector<std::shared_ptr<ChElementBeamIGA>>& igas,
+                           const std::function<void(const ChVector3d&, const ChVector3d&)>& on_cut) {
+    IgaSectionCutsPos(s, igas, [&](int, const ChVector3d&, const ChVector3d& fl, const ChVector3d& ml) { on_cut(fl, ml); });
 }
 
 extern "C" {
@@ -2017,29 +1910,1307 @@ void omp_node_kin(OmpSys* s, int node, double out[6]) {
     });
 }
 
-// Peak stress of an IGA beam part from the cut force N (x) and the moment about the section z
-// axis over all nodal equilibrium section cuts: max |N/A ± Mz c/I|.
-double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia) {
-    if (part < 0 || part >= (int)s->parts.size())
+}  // extern "C"
+
+namespace {
+
+// Section geometry and moduli used to recover combined axial, biaxial-bending and torsional
+// von Mises stress on a beam cross-section in its local principal frame (x along beam, y & z in section).
+struct BeamSectionStressProps {
+    bool is_circular = false;
+    double area = 0.0;  // cross-sectional area A [m^2]
+    double ry = 0.0;    // half-depth along local y [m] (extreme fiber for Mz about z)
+    double rz = 0.0;    // half-depth along local z [m] (extreme fiber for My about y)
+    double iy = 0.0;    // Iyy = \int z^2 dA [m^4] (bending about local y)
+    double iz = 0.0;    // Izz = \int y^2 dA [m^4] (bending about local z)
+    double wt = 0.0;    // torsional section modulus W_t [m^3] (tau_t = |T| / W_t)
+};
+
+// Exact Saint-Venant torsional section modulus W_t = J / (t * c_tau) [m^3] for a solid rectangular
+// cross-section of side lengths wy, wz (b = max(wy, wz) >= t = min(wy, wz); Timoshenko & Goodier):
+//   J     = b * t^3 * [1/3 - (64 / pi^5) * (t / b) * sum_{n=0..5} tanh((2n+1) pi b / (2t)) / (2n+1)^5]
+//   c_tau = 1 - (8 / pi^2) * sum_{n=0..5} 1 / ((2n+1)^2 * cosh((2n+1) pi b / (2t)))
+// Maximum torsional shear stress tau_max = |T| / W_t occurs at the midpoint of the long sides.
+double RectTorsionModulus(double wy, double wz) {
+    const double b = std::max(wy, wz);
+    const double t = std::min(wy, wz);
+    if (b <= 0.0 || t <= 0.0)
+        return 0.0;
+    double sum_j = 0.0;
+    double sum_c = 0.0;
+    const double half_pi_ratio = 0.5 * CH_PI * (b / t);
+    for (int n = 0; n < 6; ++n) {
+        const double m = 2.0 * n + 1.0;
+        const double arg = m * half_pi_ratio;
+        const double m2 = m * m;
+        const double m5 = m2 * m2 * m;
+        if (arg < 40.0) {
+            sum_j += std::tanh(arg) / m5;
+            sum_c += 1.0 / (m2 * std::cosh(arg));
+        } else {
+            sum_j += 1.0 / m5;
+        }
+    }
+    const double pi2 = CH_PI * CH_PI;
+    const double pi5 = pi2 * pi2 * CH_PI;
+    const double j_sv = b * t * t * t * (1.0 / 3.0 - (64.0 / pi5) * (t / b) * sum_j);
+    const double c_tau = 1.0 - (8.0 / pi2) * sum_c;
+    return (j_sv > 0.0 && c_tau > 0.0) ? (j_sv / (t * c_tau)) : 0.0;
+}
+
+// Resolves complete section stress-recovery properties by combining stored Chrono section geometry
+// (draw shape AABB + elasticity A, Iyy, Izz, J) with optional caller overrides (c, area, inertia).
+BeamSectionStressProps ResolveBeamStressProps(const std::shared_ptr<ChBeamSection>& base_sec,
+                                              double a_sec,
+                                              double iy_sec,
+                                              double iz_sec,
+                                              double j_sec,
+                                              double c,
+                                              double area,
+                                              double inertia) {
+    BeamSectionStressProps p;
+    double ry_sec = 0.0, rz_sec = 0.0;
+    bool shape_rect = false;
+    if (base_sec) {
+        if (auto shape = base_sec->GetDrawShape()) {
+            p.is_circular = (std::dynamic_pointer_cast<ChBeamSectionShapeCircular>(shape) != nullptr);
+            shape_rect = (std::dynamic_pointer_cast<ChBeamSectionShapeRectangular>(shape) != nullptr);
+            double ymin = 0.0, ymax = 0.0, zmin = 0.0, zmax = 0.0;
+            shape->GetAABB(ymin, ymax, zmin, zmax);
+            ry_sec = 0.5 * (ymax - ymin);
+            rz_sec = 0.5 * (zmax - zmin);
+        }
+    }
+    if (ry_sec > 0.0 && rz_sec > 0.0) {
+        if (p.is_circular) {
+            const double r = 0.5 * (ry_sec + rz_sec);
+            if (a_sec <= 0.0)
+                a_sec = CH_PI * r * r;
+            if (iy_sec <= 0.0)
+                iy_sec = 0.25 * CH_PI * r * r * r * r;
+            if (iz_sec <= 0.0)
+                iz_sec = iy_sec;
+            if (j_sec <= 0.0)
+                j_sec = iy_sec + iz_sec;
+        } else if (shape_rect) {
+            const double wy = 2.0 * ry_sec;
+            const double wz = 2.0 * rz_sec;
+            if (a_sec <= 0.0)
+                a_sec = wy * wz;
+            if (iy_sec <= 0.0)
+                iy_sec = wy * wz * wz * wz / 12.0;
+            if (iz_sec <= 0.0)
+                iz_sec = wz * wy * wy * wy / 12.0;
+        }
+    }
+    p.area = (area > 0.0) ? area : a_sec;
+    p.ry = (c > 0.0) ? c : ry_sec;
+    p.iz = (inertia > 0.0) ? inertia : iz_sec;
+
+    if (p.is_circular) {
+        // Axisymmetric circular or hollow-pipe section: ry = rz = r_outer, Iy = Iz, J = 2*I, Wt = J / r_outer.
+        const bool overridden =
+            (c > 0.0 && ry_sec > 0.0 && std::abs(c - ry_sec) > 1e-12 * ry_sec) ||
+            (inertia > 0.0 && iz_sec > 0.0 && std::abs(inertia - iz_sec) > 1e-12 * iz_sec);
+        p.rz = p.ry;
+        p.iy = p.iz;
+        const double j_eff = (!overridden && j_sec > 0.0) ? j_sec : (p.iy + p.iz);
+        p.wt = (p.ry > 0.0 && j_eff > 0.0) ? (j_eff / p.ry) : 0.0;
+    } else {
+        p.rz = (rz_sec > 0.0) ? rz_sec : p.ry;
+        p.iy = (iy_sec > 0.0) ? iy_sec : p.iz;
+        if (shape_rect && p.ry > 0.0 && p.rz > 0.0) {
+            p.wt = RectTorsionModulus(2.0 * p.ry, 2.0 * p.rz);
+        } else {
+            const double r_max = std::max(p.ry, p.rz);
+            const double j_eff = (j_sec > 0.0) ? j_sec : (p.iy + p.iz);
+            p.wt = (r_max > 0.0 && j_eff > 0.0) ? (j_eff / r_max) : 0.0;
+        }
+    }
+    return p;
+}
+
+// Combined von Mises equivalent stress [Pa] and local normal/shear components on a beam section cut
+// with local force fl = (N, Vy, Vz) [N] and local moment ml = (T, My, Mz) [N*m]:
+//   sigma_n  = N / A
+//   sigma_by = My * rz / Iy     (bending about local y; Iy = \int z^2 dA)
+//   sigma_bz = Mz * ry / Iz     (bending about local z; Iz = \int y^2 dA)
+//   Circular / pipe:   sigma_b = sqrt(sigma_by^2 + sigma_bz^2),  tau_t = |T| * r / J
+//   Rectangular / box: sigma_b = |sigma_by| + |sigma_bz|,        tau_t = |T| / W_t
+//   Extreme fibers:    sigma_x_pos = sigma_n + sigma_b,  sigma_x_neg = sigma_n - sigma_b
+//   Combined von Mises: sigma_vM = sqrt(max(|sigma_x_pos|, |sigma_x_neg|)^2 + 3 * tau_t^2)
+void BeamCutFiberStresses(const ChVector3d& fl,
+                          const ChVector3d& ml,
+                          const BeamSectionStressProps& p,
+                          double& sx_pos,
+                          double& sx_neg,
+                          double& tau) {
+    const double sn = (p.area > 0.0) ? (fl.x() / p.area) : 0.0;
+    const double sby = (p.iy > 0.0 && p.rz > 0.0) ? (ml.y() * p.rz / p.iy) : 0.0;
+    const double sbz = (p.iz > 0.0 && p.ry > 0.0) ? (ml.z() * p.ry / p.iz) : 0.0;
+    const double sb = p.is_circular ? std::hypot(sby, sbz) : (std::abs(sby) + std::abs(sbz));
+    sx_pos = sn + sb;
+    sx_neg = sn - sb;
+    tau = (p.wt > 0.0) ? (std::abs(ml.x()) / p.wt) : 0.0;
+}
+
+double BeamCutVonMises(const ChVector3d& fl, const ChVector3d& ml, const BeamSectionStressProps& p) {
+    double sx_pos = 0.0, sx_neg = 0.0, tau = 0.0;
+    BeamCutFiberStresses(fl, ml, p, sx_pos, sx_neg, tau);
+    const double sx = std::max(std::abs(sx_pos), std::abs(sx_neg));
+    return std::hypot(sx, std::sqrt(3.0) * tau);
+}
+
+// Resolves BeamSectionStressProps directly from a single beam element (zero overrides).
+BeamSectionStressProps BeamPropsFromElement(const std::shared_ptr<ChElementBase>& e,
+                                            double c = 0.0,
+                                            double area = 0.0,
+                                            double inertia = 0.0) {
+    std::shared_ptr<ChBeamSection> base_sec;
+    double a_sec = 0.0, iy_sec = 0.0, iz_sec = 0.0, j_sec = 0.0;
+    if (auto eul = std::dynamic_pointer_cast<ChElementBeamEuler>(e)) {
+        if (auto sec = eul->GetSection()) {
+            base_sec = sec;
+            if (auto simp = std::dynamic_pointer_cast<ChBeamSectionEulerSimple>(sec)) {
+                a_sec = simp->GetArea();
+                iy_sec = simp->GetIyy();
+                iz_sec = simp->GetIzz();
+                j_sec = simp->GetJ();
+            }
+        }
+    } else if (auto tim = std::dynamic_pointer_cast<ChElementBeamTaperedTimoshenko>(e)) {
+        if (tim->GetTaperedSection() && tim->GetTaperedSection()->GetSectionA())
+            base_sec = tim->GetTaperedSection()->GetSectionA();
+    } else if (auto fpm = std::dynamic_pointer_cast<ChElementBeamTaperedTimoshenkoFPM>(e)) {
+        if (fpm->GetTaperedSection() && fpm->GetTaperedSection()->GetSectionA())
+            base_sec = fpm->GetTaperedSection()->GetSectionA();
+    } else if (auto iga = std::dynamic_pointer_cast<ChElementBeamIGA>(e)) {
+        if (auto sec = iga->GetSection()) {
+            base_sec = sec;
+            if (auto el = std::dynamic_pointer_cast<ChElasticityCosseratSimple>(sec->GetElasticity())) {
+                a_sec = el->GetArea();
+                iy_sec = el->GetIyy();
+                iz_sec = el->GetIzz();
+                j_sec = el->GetJ();
+            }
+        }
+    } else if (auto cab = std::dynamic_pointer_cast<ChElementCableANCF>(e)) {
+        BeamSectionStressProps p;
+        p.is_circular = true;
+        if (auto sec = cab->GetSection()) {
+            const double a = sec->GetArea();
+            if (a > 0.0) {
+                const double r = std::sqrt(a / CH_PI);
+                p.area = (area > 0.0) ? area : a;
+                p.ry = (c > 0.0) ? c : r;
+                p.rz = p.ry;
+                const double i0 = 0.25 * CH_PI * r * r * r * r;
+                p.iz = (inertia > 0.0) ? inertia : i0;
+                p.iy = p.iz;
+                p.wt = (p.ry > 0.0) ? ((p.iy + p.iz) / p.ry) : 0.0;
+            }
+        }
+        return p;
+    } else if (auto b3243 = std::dynamic_pointer_cast<ChElementBeamANCF_3243>(e)) {
+        const double ty = b3243->GetThicknessY();
+        const double tz = b3243->GetThicknessZ();
+        BeamSectionStressProps p;
+        p.is_circular = false;
+        p.area = (area > 0.0) ? area : (ty * tz);
+        p.ry = (c > 0.0) ? c : (0.5 * ty);
+        p.rz = 0.5 * tz;
+        p.iy = ty * tz * tz * tz / 12.0;
+        p.iz = (inertia > 0.0) ? inertia : (tz * ty * ty * ty / 12.0);
+        p.wt = RectTorsionModulus(2.0 * p.ry, 2.0 * p.rz);
+        return p;
+    } else if (auto b3333 = std::dynamic_pointer_cast<ChElementBeamANCF_3333>(e)) {
+        const double ty = b3333->GetThicknessY();
+        const double tz = b3333->GetThicknessZ();
+        BeamSectionStressProps p;
+        p.is_circular = false;
+        p.area = (area > 0.0) ? area : (ty * tz);
+        p.ry = (c > 0.0) ? c : (0.5 * ty);
+        p.rz = 0.5 * tz;
+        p.iy = ty * tz * tz * tz / 12.0;
+        p.iz = (inertia > 0.0) ? inertia : (tz * ty * ty * ty / 12.0);
+        p.wt = RectTorsionModulus(2.0 * p.ry, 2.0 * p.rz);
+        return p;
+    }
+    return ResolveBeamStressProps(base_sec, a_sec, iy_sec, iz_sec, j_sec, c, area, inertia);
+}
+
+// Nodal-equilibrium section cuts for ANCF continuum beams (ChElementBeamANCF_3243 / 3333),
+// invoking on_cut(cut_pos, fl, ml) at every element boundary cut.
+void AncfBeamSectionCutsPos(OmpSys* s,
+                            const std::vector<std::shared_ptr<ChElementBase>>& ancfs,
+                            const std::function<void(const ChVector3d&, const ChVector3d&, const ChVector3d&)>& on_cut) {
+    if (ancfs.empty())
+        return;
+    std::vector<std::shared_ptr<ChNodeFEAbase>> nodes;
+    std::unordered_map<ChNodeFEAbase*, int> idx;
+    for (auto& el : ancfs) {
+        for (unsigned int k = 0; k < el->GetNumNodes(); k++) {
+            auto nb = el->GetNode(k);
+            if (idx.find(nb.get()) == idx.end()) {
+                idx[nb.get()] = (int)nodes.size();
+                nodes.push_back(nb);
+            }
+        }
+    }
+    auto slopes = [](const std::shared_ptr<ChNodeFEAbase>& nb, std::vector<ChVector3d>& g) {
+        g.clear();
+        if (auto n3 = std::dynamic_pointer_cast<ChNodeFEAxyzDDD>(nb))
+            g = {n3->GetSlope1(), n3->GetSlope2(), n3->GetSlope3()};
+        else if (auto n2 = std::dynamic_pointer_cast<ChNodeFEAxyzDD>(nb))
+            g = {n2->GetSlope1(), n2->GetSlope2()};
+    };
+    auto posof = [](const std::shared_ptr<ChNodeFEAbase>& nb) { return std::static_pointer_cast<ChNodeFEAxyz>(nb)->GetPos(); };
+    auto frame = [&](const std::shared_ptr<ChNodeFEAbase>& nb) {
+        std::vector<ChVector3d> g;
+        slopes(nb, g);
+        ChVector3d x, y;
+        if (g.size() == 3) {
+            x = g[0];
+            y = g[1];
+        } else {
+            x = Vcross(g[0], g[1]);
+            y = g[0];
+        }
+        x.Normalize();
+        y = (y - x * Vdot(x, y)).GetNormalized();
+        ChMatrix33<> R;
+        R.SetFromDirectionAxes(x, y, Vcross(x, y));
+        return R;
+    };
+    int n = (int)nodes.size();
+    std::vector<ChVector3d> x_ref(n);
+    std::vector<ChMatrix33<>> R_ref(n);
+    bool have_ref = false;
+    std::vector<double> ft(6 * n, 0.0);
+    LinearEval(s, 6 * n, ft.data(), [&](double* res) {
+        if (!have_ref) {
+            for (int k = 0; k < n; k++) {
+                x_ref[k] = posof(nodes[k]);
+                R_ref[k] = frame(nodes[k]);
+            }
+            have_ref = true;
+        }
+        std::fill(res, res + 6 * n, 0.0);
+        std::vector<ChVector3d> g;
+        for (auto& el : ancfs) {
+            ChVectorDynamic<> Fi(el->GetNumCoordsPosLevel());
+            Fi.setZero();
+            el->ComputeInternalForces(Fi);
+            int off = 0;
+            for (unsigned int k = 0; k < el->GetNumNodes(); k++) {
+                auto nb = el->GetNode(k);
+                int id = idx[nb.get()];
+                ChVector3d fi(Fi.segment(off, 3));
+                ChVector3d mi(0);
+                slopes(nb, g);
+                for (size_t j = 0; j < g.size(); j++)
+                    mi += Vcross(g[j], ChVector3d(Fi.segment(off + 3 + 3 * (int)j, 3)));
+                res[6 * id + 0] += fi.x();
+                res[6 * id + 1] += fi.y();
+                res[6 * id + 2] += fi.z();
+                res[6 * id + 3] += mi.x();
+                res[6 * id + 4] += mi.y();
+                res[6 * id + 5] += mi.z();
+                off += (int)el->GetNodeNumCoordsPosLevel(k);
+            }
+        }
+    });
+    ChVector3d Fs(0), Mo(0);
+    std::set<ChNodeFEAbase*> left;
+    auto add = [&](const std::shared_ptr<ChNodeFEAbase>& nb) {
+        if (!left.insert(nb.get()).second)
+            return;
+        int id = idx[nb.get()];
+        ChVector3d fk(ft[6 * id + 0], ft[6 * id + 1], ft[6 * id + 2]);
+        ChVector3d mk(ft[6 * id + 3], ft[6 * id + 4], ft[6 * id + 5]);
+        Fs += fk;
+        Mo += Vcross(x_ref[id], fk) + mk;
+    };
+    auto cut = [&](const std::shared_ptr<ChNodeFEAbase>& nb) {
+        int id = idx[nb.get()];
+        ChVector3d Mk = Mo - Vcross(x_ref[id], Fs);
+        ChVector3d fl = R_ref[id].transpose() * Fs, ml = R_ref[id].transpose() * Mk;
+        on_cut(x_ref[id], fl, ml);
+    };
+    auto shares = [](const std::shared_ptr<ChElementBase>& a, ChNodeFEAbase* nd) {
+        for (unsigned int k = 0; k < a->GetNumNodes(); k++)
+            if (a->GetNode(k).get() == nd)
+                return true;
+        return false;
+    };
+    auto e0 = ancfs[0];
+    auto start = e0->GetNode(0);
+    if (ancfs.size() > 1 && shares(ancfs[1], start.get()))
+        start = e0->GetNode(1);
+    add(start);
+    cut(start);
+    for (size_t e = 0; e + 1 < ancfs.size(); e++) {
+        for (unsigned int k = 0; k < ancfs[e]->GetNumNodes(); k++)
+            add(ancfs[e]->GetNode(k));
+        for (unsigned int k = 0; k < 2; k++)
+            if (shares(ancfs[e + 1], ancfs[e]->GetNode(k).get()))
+                cut(ancfs[e]->GetNode(k));
+    }
+    auto elast = ancfs.back();
+    auto end = elast->GetNode(1);
+    if (ancfs.size() > 1 && shares(ancfs[ancfs.size() - 2], end.get()))
+        end = elast->GetNode(0);
+    int eid = idx[end.get()];
+    ChVector3d fend(ft[6 * eid + 0], ft[6 * eid + 1], ft[6 * eid + 2]);
+    ChVector3d mend(ft[6 * eid + 3], ft[6 * eid + 4], ft[6 * eid + 5]);
+    on_cut(x_ref[eid], R_ref[eid].transpose() * (-fend), R_ref[eid].transpose() * (-mend));
+}
+
+// Voigt-6 Cauchy stress [sxx, syy, szz, sxy, syz, sxz] [Pa] and exact invariants via Smith (1961) / Cardano:
+//   vm     = sqrt(0.5*((sxx-syy)^2 + (syy-szz)^2 + (szz-sxx)^2) + 3*(sxy^2 + syz^2 + sxz^2))
+//   hydro  = (sxx + syy + szz) / 3
+//   s1 >= s2 >= s3 (sorted principal stresses)
+//   tresca = s1 - s3
+struct VoigtInvariants {
+    double vm = 0.0;
+    double s1 = 0.0;
+    double s3 = 0.0;
+    double tresca = 0.0;
+    double hydro = 0.0;
+};
+
+VoigtInvariants ComputeVoigtInvariants(const std::array<double, 6>& s) {
+    const double sxx = s[0], syy = s[1], szz = s[2];
+    const double sxy = s[3], syz = s[4], sxz = s[5];
+    const double d1 = sxx - syy, d2 = syy - szz, d3 = szz - sxx;
+    VoigtInvariants out;
+    out.vm = std::sqrt(std::max(0.0, 0.5 * (d1 * d1 + d2 * d2 + d3 * d3) + 3.0 * (sxy * sxy + syz * syz + sxz * sxz)));
+    out.hydro = (sxx + syy + szz) / 3.0;
+
+    const double p1 = sxy * sxy + sxz * sxz + syz * syz;
+    double e0, e1, e2;
+    if (p1 <= 1e-30 * (sxx * sxx + syy * syy + szz * szz + 1.0)) {
+        e0 = sxx;
+        e1 = syy;
+        e2 = szz;
+    } else {
+        const double q = out.hydro;
+        const double dxx = sxx - q, dyy = syy - q, dzz = szz - q;
+        const double p2 = dxx * dxx + dyy * dyy + dzz * dzz + 2.0 * p1;
+        const double p = std::sqrt(std::max(0.0, p2 / 6.0));
+        if (p <= 0.0 || !std::isfinite(p)) {
+            e0 = e1 = e2 = q;
+        } else {
+            const double inv_p = 1.0 / p;
+            const double b00 = dxx * inv_p, b11 = dyy * inv_p, b22 = dzz * inv_p;
+            const double b01 = sxy * inv_p, b02 = sxz * inv_p, b12 = syz * inv_p;
+            const double det_b = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) +
+                                 b02 * (b01 * b12 - b11 * b02);
+            const double r = std::max(-1.0, std::min(1.0, 0.5 * det_b));
+            const double phi = std::acos(r) / 3.0;
+            e0 = q + 2.0 * p * std::cos(phi);
+            e2 = q + 2.0 * p * std::cos(phi + (2.0 * CH_PI / 3.0));
+            e1 = 3.0 * q - e0 - e2;
+        }
+    }
+    if (e0 < e1)
+        std::swap(e0, e1);
+    if (e1 < e2)
+        std::swap(e1, e2);
+    if (e0 < e1)
+        std::swap(e0, e1);
+    out.s1 = e0;
+    out.s3 = e2;
+    out.tresca = e0 - e2;
+    return out;
+}
+
+inline std::array<double, 6> StressTensorToVoigt(const ChStressTensor<>& st) {
+    return {st.XX(), st.YY(), st.ZZ(), st.GetXY(), st.GetYZ(), st.GetXZ()};
+}
+
+inline std::array<double, 6> Mat33ToVoigt(const ChMatrix33<>& m) {
+    return {m(0, 0), m(1, 1), m(2, 2), 0.5 * (m(0, 1) + m(1, 0)), 0.5 * (m(1, 2) + m(2, 1)), 0.5 * (m(0, 2) + m(2, 0))};
+}
+
+// Element centroid in global coordinates [m].
+ChVector3d ElementCentroid(const std::shared_ptr<ChElementBase>& e) {
+    ChVector3d sum(0, 0, 0);
+    int cnt = 0;
+    unsigned int nn = e->GetNumNodes();
+    if (std::dynamic_pointer_cast<ChElementShellBST>(e))
+        nn = std::min<unsigned int>(nn, 3);
+    for (unsigned int k = 0; k < nn; ++k) {
+        auto nb = e->GetNode(k);
+        if (!nb)
+            continue;
+        if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb)) {
+            sum += nr->GetPos();
+            ++cnt;
+        } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
+            sum += nx->GetPos();
+            ++cnt;
+        } else if (auto np = std::dynamic_pointer_cast<ChNodeFEAxyzP>(nb)) {
+            sum += np->GetPos();
+            ++cnt;
+        }
+    }
+    return cnt > 0 ? (sum / (double)cnt) : ChVector3d(0, 0, 0);
+}
+
+// Reference local orthonormal shell basis R = [e1, e2, e3] from corner nodes (0, 1, 3) of a quad ANCF shell.
+ChMatrix33<> ShellRefFrameFromNodes(const ChVector3d& p0, const ChVector3d& p1, const ChVector3d& p3) {
+    ChMatrix33<> R;
+    R.setIdentity();
+    ChVector3d a = p1 - p0;
+    ChVector3d b = p3 - p0;
+    ChVector3d n = Vcross(a, b);
+    if (a.Length2() > 1e-24 && n.Length2() > 1e-24) {
+        ChVector3d e1 = a.GetNormalized();
+        ChVector3d e3 = n.GetNormalized();
+        ChVector3d e2 = Vcross(e3, e1).GetNormalized();
+        R.SetFromDirectionAxes(e1, e2, e3);
+    }
+    return R;
+}
+
+// Accumulates a sample stress tensor (and optional 3D sample location) into per-element summary.
+struct ElemStressAccum {
+    bool has_sample = false;
+    std::array<double, 6> crit_tensor{0, 0, 0, 0, 0, 0};
+    double vm = 0.0;
+    double s1 = -std::numeric_limits<double>::infinity();
+    double s3 = std::numeric_limits<double>::infinity();
+    double tresca = 0.0;
+    double hydro = 0.0;
+    ChVector3d crit_pos{0, 0, 0};
+    bool has_crit_pos = false;
+    std::array<double, 8> shell_res{0, 0, 0, 0, 0, 0, 0, 0};
+
+    void Push(const std::array<double, 6>& t, const ChVector3d* pos = nullptr) {
+        const VoigtInvariants inv = ComputeVoigtInvariants(t);
+        if (!has_sample || inv.vm > vm) {
+            vm = inv.vm;
+            crit_tensor = t;
+            if (pos) {
+                crit_pos = *pos;
+                has_crit_pos = true;
+            }
+        }
+        if (!has_sample || inv.s1 > s1)
+            s1 = inv.s1;
+        if (!has_sample || inv.s3 < s3)
+            s3 = inv.s3;
+        if (!has_sample || inv.tresca > tresca)
+            tresca = inv.tresca;
+        if (!has_sample || std::abs(inv.hydro) > std::abs(hydro))
+            hydro = inv.hydro;
+        has_sample = true;
+    }
+
+    void Finalize() {
+        if (!has_sample) {
+            vm = s1 = s3 = tresca = hydro = 0.0;
+        }
+    }
+};
+
+// Evaluates St. Venant-Kirchhoff Cauchy stress sigma = (1/detF) * F * S * F^T from deformation gradient F.
+bool PushCauchyFromF(const ChMatrix33<>& F, double E_mod, double nu, ElemStressAccum& acc) {
+    const double detF = F.determinant();
+    if (!std::isfinite(detF) || std::abs(detF) < 1e-12)
+        return false;
+    ChMatrix33<> I;
+    I.setIdentity();
+    const ChMatrix33<> E = 0.5 * (F.transpose() * F - I);
+    const double mu = E_mod / (2.0 * (1.0 + nu));
+    const double lam = E_mod * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    const double trE = E(0, 0) + E(1, 1) + E(2, 2);
+    const ChMatrix33<> S = lam * trE * I + (2.0 * mu) * E;
+    const ChMatrix33<> sig = (1.0 / detF) * (F * S * F.transpose());
+    acc.Push(Mat33ToVoigt(sig));
+    return true;
+}
+
+// Single-element stress tensor + shell section resultant evaluation covering ALL FE element families:
+// corotational solids, ANCF solids (3813, 3813_9, 3843), shells (Reissner4, BST, ANCF 3423/3443/3833),
+// non-IGA beams (Euler, Timoshenko, Timoshenko FPM, ANCF 3243/3333), ANCF cables, and bars.
+void EvaluateSingleElementAll(const std::shared_ptr<ChElementBase>& e,
+                              bool sys_initialized,
+                              bool need_shell_res,
+                              ElemStressAccum& acc) {
+    // 1. Corotational solids
+    if (auto t4 = std::dynamic_pointer_cast<ChElementTetraCorot_4>(e)) {
+        acc.Push(StressTensorToVoigt(t4->GetStress()));
+        return;
+    }
+    if (auto t10 = std::dynamic_pointer_cast<ChElementTetraCorot_10>(e)) {
+        acc.Push(StressTensorToVoigt(t10->GetStress(0.25, 0.25, 0.25, 0.25)));
+        return;
+    }
+    if (auto h8 = std::dynamic_pointer_cast<ChElementHexaCorot_8>(e)) {
+        acc.Push(StressTensorToVoigt(h8->GetStress(0, 0, 0)));
+        return;
+    }
+    if (auto h20 = std::dynamic_pointer_cast<ChElementHexaCorot_20>(e)) {
+        acc.Push(StressTensorToVoigt(h20->GetStress(0, 0, 0)));
+        return;
+    }
+
+    // 2. ANCF hexahedral solids (G5)
+    if (auto h3843 = std::dynamic_pointer_cast<ChElementHexaANCF_3843>(e)) {
+        if (!sys_initialized)
+            return;
+        ChMatrix33<> S = h3843->GetPK2Stress(0.0, 0.0, 0.0);
+        acc.Push(Mat33ToVoigt(S));
+        return;
+    }
+    if (auto h3813 = std::dynamic_pointer_cast<ChElementHexaANCF_3813>(e)) {
+        if (!sys_initialized || !h3813->GetMaterial())
+            return;
+        const auto& d0 = h3813->GetInitialPos();
+        ChMatrixNM<double, 8, 3> d;
+        for (int k = 0; k < 8; ++k) {
+            const ChVector3d p = h3813->GetHexahedronNode(k)->GetPos();
+            d(k, 0) = p.x();
+            d(k, 1) = p.y();
+            d(k, 2) = p.z();
+        }
+        ChElementHexaANCF_3813::ShapeVector Nx, Ny, Nz;
+        h3813->ShapeFunctionsDerivativeX(Nx, 0.0, 0.0, 0.0);
+        h3813->ShapeFunctionsDerivativeY(Ny, 0.0, 0.0, 0.0);
+        h3813->ShapeFunctionsDerivativeZ(Nz, 0.0, 0.0, 0.0);
+        ChMatrix33<> J0, J;
+        J0.col(0) = (Nx * d0).transpose();
+        J0.col(1) = (Ny * d0).transpose();
+        J0.col(2) = (Nz * d0).transpose();
+        J.col(0) = (Nx * d).transpose();
+        J.col(1) = (Ny * d).transpose();
+        J.col(2) = (Nz * d).transpose();
+        if (std::abs(J0.determinant()) < 1e-18)
+            return;
+        const ChMatrix33<> F = J * J0.inverse();
+        PushCauchyFromF(F, h3813->GetMaterial()->GetYoungModulus(), h3813->GetMaterial()->GetPoissonRatio(), acc);
+        return;
+    }
+    if (auto h3813_9 = std::dynamic_pointer_cast<ChElementHexaANCF_3813_9>(e)) {
+        if (!sys_initialized || !h3813_9->GetMaterial())
+            return;
+        ChMatrixNM<double, 11, 3> d0, d;
+        d0.setZero();
+        d.setZero();
+        for (int k = 0; k < 8; ++k) {
+            auto nk = std::static_pointer_cast<ChNodeFEAxyz>(h3813_9->GetNode(k));
+            const ChVector3d p0 = nk->GetX0();
+            const ChVector3d p = nk->GetPos();
+            d0(k, 0) = p0.x();
+            d0(k, 1) = p0.y();
+            d0(k, 2) = p0.z();
+            d(k, 0) = p.x();
+            d(k, 1) = p.y();
+            d(k, 2) = p.z();
+        }
+        bool has_curv = false;
+        if (auto curv = std::dynamic_pointer_cast<ChNodeFEAcurv>(h3813_9->GetNode(8))) {
+            const ChVector3d rxx = curv->GetCurvatureXX();
+            const ChVector3d ryy = curv->GetCurvatureYY();
+            const ChVector3d rzz = curv->GetCurvatureZZ();
+            d(8, 0) = rxx.x();
+            d(8, 1) = rxx.y();
+            d(8, 2) = rxx.z();
+            d(9, 0) = ryy.x();
+            d(9, 1) = ryy.y();
+            d(9, 2) = ryy.z();
+            d(10, 0) = rzz.x();
+            d(10, 1) = rzz.y();
+            d(10, 2) = rzz.z();
+            has_curv = (rxx.Length2() + ryy.Length2() + rzz.Length2()) > 1e-24;
+        }
+        const double E_mod = h3813_9->GetMaterial()->GetYoungModulus();
+        const double nu = h3813_9->GetMaterial()->GetPoissonRatio();
+        auto eval_pt = [&](double xi, double eta, double zeta) {
+            ChElementHexaANCF_3813_9::ShapeVector Nx, Ny, Nz;
+            h3813_9->ShapeFunctionsDerivativeX(Nx, xi, eta, zeta);
+            h3813_9->ShapeFunctionsDerivativeY(Ny, xi, eta, zeta);
+            h3813_9->ShapeFunctionsDerivativeZ(Nz, xi, eta, zeta);
+            ChMatrix33<> J0, J;
+            J0.col(0) = (Nx * d0).transpose();
+            J0.col(1) = (Ny * d0).transpose();
+            J0.col(2) = (Nz * d0).transpose();
+            J.col(0) = (Nx * d).transpose();
+            J.col(1) = (Ny * d).transpose();
+            J.col(2) = (Nz * d).transpose();
+            if (std::abs(J0.determinant()) < 1e-18)
+                return;
+            PushCauchyFromF(J * J0.inverse(), E_mod, nu, acc);
+        };
+        if (has_curv) {
+            constexpr double g = 0.57735026918962576451;  // 1 / sqrt(3)
+            for (double xi : {-g, g})
+                for (double eta : {-g, g})
+                    for (double zeta : {-g, g})
+                        eval_pt(xi, eta, zeta);
+        } else {
+            eval_pt(0.0, 0.0, 0.0);
+        }
+        return;
+    }
+
+    // 3. Shells (G2 + G5): resultants [Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy] + top/bottom stresses
+    if (auto b = std::dynamic_pointer_cast<ChElementShellBST>(e)) {
+        const double t = b->GetThickness();
+        if (t <= 0.0)
+            return;
+        RefreshInternalForces(e);
+        if (need_shell_res) {
+            acc.shell_res = {b->n.x(), b->n.y(), b->n.z(), b->m.x(), b->m.y(), b->m.z(), 0.0, 0.0};
+        }
+        for (int k = 0; k < 2; ++k) {
+            const double sg = (k == 0 ? 6.0 : -6.0) / (t * t);
+            acc.Push({b->n.x() / t + sg * b->m.x(), b->n.y() / t + sg * b->m.y(), 0.0, b->n.z() / t + sg * b->m.z(),
+                      0.0, 0.0});
+        }
+        return;
+    }
+    if (auto r4 = std::dynamic_pointer_cast<ChElementShellReissner4>(e)) {
+        const double t = r4->GetThickness();
+        if (t <= 0.0)
+            return;
+        RefreshInternalForces(e);
+        constexpr int nip = ChElementShellReissner4::NUMIP;
+        std::array<double, 8> avg_res{0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < nip; ++i) {
+            const auto& r = r4->stress_i[i];
+            const double n11 = r(0), n22 = r(4), n12 = 0.5 * (r(1) + r(3));
+            const double qx = r(2), qy = r(5);
+            const double m11 = r(7), m22 = -r(9), m12 = 0.5 * (r(10) - r(6));
+            avg_res[0] += n11;
+            avg_res[1] += n22;
+            avg_res[2] += n12;
+            avg_res[3] += m11;
+            avg_res[4] += m22;
+            avg_res[5] += m12;
+            avg_res[6] += qx;
+            avg_res[7] += qy;
+            for (int k = 0; k < 2; ++k) {
+                const double sg = (k == 0 ? 6.0 : -6.0) / (t * t);
+                acc.Push({n11 / t + sg * m11, n22 / t + sg * m22, 0.0, n12 / t + sg * m12, 0.0, 0.0});
+            }
+            if (std::abs(qx) + std::abs(qy) > 0.0) {
+                acc.Push({n11 / t, n22 / t, 0.0, n12 / t, 1.5 * qy / t, 1.5 * qx / t});
+            }
+        }
+        if (need_shell_res && nip > 0) {
+            for (double& v : avg_res)
+                v /= (double)nip;
+            acc.shell_res = avg_res;
+        }
+        return;
+    }
+    if (auto s3423 = std::dynamic_pointer_cast<ChElementShellANCF_3423>(e)) {
+        const double H = s3423->GetThickness();
+        const size_t nl = s3423->GetNumLayers();
+        if (!sys_initialized || H <= 0.0 || nl == 0)
+            return;
+        RefreshInternalForces(e);
+        constexpr double g = 0.57735026918962576451;
+        double z_acc = 0.0;
+        for (size_t kl = 0; kl < nl; ++kl) {
+            const double hk = s3423->GetLayer(kl).GetThickness();
+            const double z_lo = 2.0 * z_acc / H - 1.0;
+            const double z_hi = 2.0 * (z_acc + hk) / H - 1.0;
+            const double z_phys_mid = -0.5 * H + z_acc + 0.5 * hk;
+            // EvaluateSectionStrainStress returns stress in order [sxx, syy, sxy, szz, sxz, syz].
+            for (double zn : {z_lo, z_hi}) {
+                auto ss = s3423->EvaluateSectionStrainStress(ChVector3d(0.0, 0.0, zn), (int)kl);
+                const auto& sv = ss.stress;
+                acc.Push({sv(0), sv(1), sv(3), sv(2), sv(5), sv(4)});
+            }
+            if (need_shell_res && hk > 0.0) {
+                const double w_dz = 0.5 * hk;
+                for (double zg : {-g, g}) {
+                    const double zn = 0.5 * (z_lo + z_hi) + 0.5 * (z_hi - z_lo) * zg;
+                    const double z_phys = z_phys_mid + 0.5 * hk * zg;
+                    auto ss = s3423->EvaluateSectionStrainStress(ChVector3d(0.0, 0.0, zn), (int)kl);
+                    const auto& sv = ss.stress;
+                    acc.shell_res[0] += w_dz * sv(0);
+                    acc.shell_res[1] += w_dz * sv(1);
+                    acc.shell_res[2] += w_dz * sv(2);
+                    acc.shell_res[3] += w_dz * z_phys * sv(0);
+                    acc.shell_res[4] += w_dz * z_phys * sv(1);
+                    acc.shell_res[5] += w_dz * z_phys * sv(2);
+                    acc.shell_res[6] += w_dz * sv(4);
+                    acc.shell_res[7] += w_dz * sv(5);
+                }
+            }
+            z_acc += hk;
+        }
+        return;
+    }
+    auto eval_ancf_layered_shell = [&](auto& sh) {
+        const double H = sh->GetThicknessZ();
+        const size_t nl = sh->GetNumLayers();
+        if (!sys_initialized || H <= 0.0 || nl == 0)
+            return;
+        auto n0 = std::static_pointer_cast<ChNodeFEAxyz>(sh->GetNode(0));
+        auto n1 = std::static_pointer_cast<ChNodeFEAxyz>(sh->GetNode(1));
+        auto n3 = std::static_pointer_cast<ChNodeFEAxyz>(sh->GetNode(3));
+        const ChMatrix33<> R = ShellRefFrameFromNodes(n0->GetX0(), n1->GetX0(), n3->GetX0());
+        constexpr double g = 0.57735026918962576451;
+        double z_acc = 0.0;
+        for (size_t kl = 0; kl < nl; ++kl) {
+            const double hk = sh->GetLayer(kl).GetThickness();
+            const double z_phys_mid = -0.5 * H + z_acc + 0.5 * hk;
+            for (double lzeta : {-1.0, 1.0}) {
+                const ChMatrix33<> S_loc = R.transpose() * sh->GetPK2Stress((double)kl, 0.0, 0.0, lzeta) * R;
+                acc.Push(Mat33ToVoigt(S_loc));
+            }
+            if (need_shell_res && hk > 0.0) {
+                const double w_dz = 0.5 * hk;
+                for (double zg : {-g, g}) {
+                    const double z_phys = z_phys_mid + 0.5 * hk * zg;
+                    const ChMatrix33<> S_loc = R.transpose() * sh->GetPK2Stress((double)kl, 0.0, 0.0, zg) * R;
+                    acc.shell_res[0] += w_dz * S_loc(0, 0);
+                    acc.shell_res[1] += w_dz * S_loc(1, 1);
+                    acc.shell_res[2] += w_dz * 0.5 * (S_loc(0, 1) + S_loc(1, 0));
+                    acc.shell_res[3] += w_dz * z_phys * S_loc(0, 0);
+                    acc.shell_res[4] += w_dz * z_phys * S_loc(1, 1);
+                    acc.shell_res[5] += w_dz * z_phys * 0.5 * (S_loc(0, 1) + S_loc(1, 0));
+                    acc.shell_res[6] += w_dz * 0.5 * (S_loc(0, 2) + S_loc(2, 0));
+                    acc.shell_res[7] += w_dz * 0.5 * (S_loc(1, 2) + S_loc(2, 1));
+                }
+            }
+            z_acc += hk;
+        }
+    };
+    if (auto s3443 = std::dynamic_pointer_cast<ChElementShellANCF_3443>(e)) {
+        eval_ancf_layered_shell(s3443);
+        return;
+    }
+    if (auto s3833 = std::dynamic_pointer_cast<ChElementShellANCF_3833>(e)) {
+        eval_ancf_layered_shell(s3833);
+        return;
+    }
+
+    // 4. ANCF continuum beams (3243, 3333)
+    auto eval_ancf_beam = [&](auto& bm) {
+        if (!sys_initialized)
+            return;
+        static const double pts[6][2] = {{1.0, 1.0}, {1.0, -1.0}, {-1.0, 1.0}, {-1.0, -1.0}, {1.0, 0.0}, {0.0, 1.0}};
+        for (double xi : {-1.0, 0.0, 1.0}) {
+            ChVector3d pos(0, 0, 0);
+            bm->EvaluateSectionPoint(xi, pos);
+            for (int j = 0; j < 6; ++j) {
+                const ChMatrix33<> S = bm->GetPK2Stress(xi, pts[j][0], pts[j][1]);
+                acc.Push(Mat33ToVoigt(S), &pos);
+            }
+        }
+    };
+    if (auto b3243 = std::dynamic_pointer_cast<ChElementBeamANCF_3243>(e)) {
+        eval_ancf_beam(b3243);
+        return;
+    }
+    if (auto b3333 = std::dynamic_pointer_cast<ChElementBeamANCF_3333>(e)) {
+        eval_ancf_beam(b3333);
+        return;
+    }
+
+    // 5. Bars
+    if (auto bar = std::dynamic_pointer_cast<ChElementBar>(e)) {
+        const double sg = bar->GetStress();
+        acc.Push({sg, 0.0, 0.0, 0.0, 0.0, 0.0});
+        return;
+    }
+
+    // 6. Euler / Timoshenko / Timoshenko FPM / ANCF cable beams (non-IGA)
+    if (auto bm = std::dynamic_pointer_cast<ChElementBeam>(e)) {
+        if (std::dynamic_pointer_cast<ChElementBeamIGA>(e))
+            return;  // handled at part level via nodal equilibrium cuts
+        const BeamSectionStressProps props = BeamPropsFromElement(e);
+        if (props.area <= 0.0 && props.iy <= 0.0 && props.iz <= 0.0)
+            return;
+        for (double eta : {-1.0, 0.0, 1.0}) {
+            ChVector3d fl(0), ml(0), pos(0);
+            ChQuaternion<> rot;
+            bm->EvaluateSectionForceTorque(eta, fl, ml);
+            bm->EvaluateSectionFrame(eta, pos, rot);
+            double sx_pos = 0.0, sx_neg = 0.0, tau = 0.0;
+            BeamCutFiberStresses(fl, ml, props, sx_pos, sx_neg, tau);
+            acc.Push({sx_pos, 0.0, 0.0, tau, 0.0, 0.0}, &pos);
+            acc.Push({sx_neg, 0.0, 0.0, tau, 0.0, 0.0}, &pos);
+        }
+        return;
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+// Peak combined von Mises stress [Pa] of a beam part (IGA, Euler, Timoshenko, Timoshenko FPM, ANCF 3243/3333)
+// combining axial force N, biaxial bending moments My & Mz, and torsional torque T.
+// Writes peak station global coordinates [x, y, z] [m] into loc_out when non-null.
+double omp_beam_stress_loc(OmpSys* s, int part, double c, double area, double inertia, double* loc_out) {
+    if (loc_out) {
+        loc_out[0] = loc_out[1] = loc_out[2] = 0.0;
+    }
+    if (!s || part < 0 || part >= (int)s->parts.size())
         return std::nan("");
     std::vector<std::shared_ptr<ChElementBeamIGA>> igas;
+    std::vector<std::shared_ptr<ChElementBase>> ancfs;
+    std::vector<std::shared_ptr<ChElementBeam>> beams;
+    std::shared_ptr<ChElementBase> first_el;
     for (auto& e : s->parts[part].elems) {
-        if (auto b = std::dynamic_pointer_cast<ChElementBeamIGA>(e))
+        if (auto b = std::dynamic_pointer_cast<ChElementBeamIGA>(e)) {
+            if (!first_el)
+                first_el = b;
             igas.push_back(b);
+        } else if (std::dynamic_pointer_cast<ChElementBeamANCF_3243>(e) ||
+                   std::dynamic_pointer_cast<ChElementBeamANCF_3333>(e)) {
+            if (!first_el)
+                first_el = e;
+            ancfs.push_back(e);
+        } else if (auto bm = std::dynamic_pointer_cast<ChElementBeam>(e)) {
+            if (std::dynamic_pointer_cast<ChElementBeamEuler>(e) ||
+                std::dynamic_pointer_cast<ChElementBeamTaperedTimoshenko>(e) ||
+                std::dynamic_pointer_cast<ChElementBeamTaperedTimoshenkoFPM>(e) ||
+                std::dynamic_pointer_cast<ChElementCableANCF>(e)) {
+                if (!first_el)
+                    first_el = bm;
+                beams.push_back(bm);
+            }
+        }
     }
-    if (igas.empty())
+    if (!first_el)
         return std::nan("");
-    double mx = 0;
+    const BeamSectionStressProps props = BeamPropsFromElement(first_el, c, area, inertia);
+    double mx = 0.0;
+    ChVector3d best_pos(0, 0, 0);
+    bool have_pos = false;
+    auto take = [&](double vm, const ChVector3d& pos) {
+        if (!have_pos || vm > mx) {
+            mx = vm;
+            best_pos = pos;
+            have_pos = true;
+        }
+    };
     try {
-        IgaSectionCuts(s, igas, [&](const ChVector3d& fl, const ChVector3d& ml) {
-            double sn = fl.x() / area;
-            double sb = ml.z() * c / inertia;
-            mx = std::max(mx, std::max(std::abs(sn + sb), std::abs(sn - sb)));
-        });
+        if (!igas.empty()) {
+            IgaSectionCutsPos(s, igas, [&](int, const ChVector3d& pos, const ChVector3d& fl, const ChVector3d& ml) {
+                take(BeamCutVonMises(fl, ml, props), pos);
+            });
+        } else if (!ancfs.empty()) {
+            AncfBeamSectionCutsPos(s, ancfs, [&](const ChVector3d& pos, const ChVector3d& fl, const ChVector3d& ml) {
+                take(BeamCutVonMises(fl, ml, props), pos);
+            });
+        } else if (!beams.empty()) {
+            std::vector<double> buf(18 * beams.size(), 0.0);
+            std::vector<ChVector3d> pos_buf(3 * beams.size(), VNULL);
+            bool have_frame = false;
+            LinearEval(s, (int)buf.size(), buf.data(), [&](double* res) {
+                const double etas[3] = {-1.0, 0.0, 1.0};
+                for (size_t i = 0; i < beams.size(); i++) {
+                    for (int j = 0; j < 3; j++) {
+                        ChVector3d F(0), M(0);
+                        beams[i]->EvaluateSectionForceTorque(etas[j], F, M);
+                        if (!have_frame) {
+                            ChQuaternion<> q;
+                            beams[i]->EvaluateSectionFrame(etas[j], pos_buf[3 * i + j], q);
+                        }
+                        size_t o = 18 * i + 6 * j;
+                        res[o + 0] = F.x();
+                        res[o + 1] = F.y();
+                        res[o + 2] = F.z();
+                        res[o + 3] = M.x();
+                        res[o + 4] = M.y();
+                        res[o + 5] = M.z();
+                    }
+                }
+                have_frame = true;
+            });
+            for (size_t i = 0; i < 3 * beams.size(); i++) {
+                ChVector3d fl(buf[6 * i + 0], buf[6 * i + 1], buf[6 * i + 2]);
+                ChVector3d ml(buf[6 * i + 3], buf[6 * i + 4], buf[6 * i + 5]);
+                take(BeamCutVonMises(fl, ml, props), pos_buf[i]);
+            }
+        }
     } catch (...) {
         return std::nan("");
     }
+    if (loc_out && have_pos) {
+        loc_out[0] = best_pos.x();
+        loc_out[1] = best_pos.y();
+        loc_out[2] = best_pos.z();
+    }
     return mx;
+}
+
+double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia) {
+    return omp_beam_stress_loc(s, part, c, area, inertia, nullptr);
+}
+
+// Single-pass elemental stress tensor, invariants, shell section resultants, and peak von Mises
+// location for an FE part (part_id >= 0) or deforming multiphysics solid (part_id < 0, solid = -part_id - 1).
+int omp_fe_part_stress_all(OmpSys* s,
+                           int part_id,
+                           int max_elems,
+                           double* tensor_out,
+                           double* vm_out,
+                           double* s1_out,
+                           double* s3_out,
+                           double* tresca_out,
+                           double* hydro_out,
+                           double* shell_res_out,
+                           double* max_info_out,
+                           int* max_elem_out) {
+    if (max_info_out) {
+        max_info_out[0] = max_info_out[1] = max_info_out[2] = max_info_out[3] = 0.0;
+    }
+    if (max_elem_out) {
+        *max_elem_out = -1;
+    }
+    if (!s)
+        return 0;
+
+    double best_vm = -1.0;
+    ChVector3d best_pos(0, 0, 0);
+    int best_elem = -1;
+    const bool ready = s->sys.IsInitialized();
+
+    auto write_elem = [&](int i, int n_write, const ElemStressAccum& acc, const ChVector3d& elem_pos) {
+        if (i < n_write) {
+            if (tensor_out) {
+                for (int k = 0; k < 6; ++k)
+                    tensor_out[6 * i + k] = acc.crit_tensor[k];
+            }
+            if (vm_out)
+                vm_out[i] = acc.vm;
+            if (s1_out)
+                s1_out[i] = acc.s1;
+            if (s3_out)
+                s3_out[i] = acc.s3;
+            if (tresca_out)
+                tresca_out[i] = acc.tresca;
+            if (hydro_out)
+                hydro_out[i] = acc.hydro;
+            if (shell_res_out) {
+                for (int k = 0; k < 8; ++k)
+                    shell_res_out[8 * i + k] = acc.shell_res[k];
+            }
+        }
+        if (acc.vm > best_vm || best_elem < 0) {
+            best_vm = acc.vm;
+            best_elem = i;
+            best_pos = acc.has_crit_pos ? acc.crit_pos : elem_pos;
+        }
+    };
+
+    auto finish_max = [&]() {
+        if (max_info_out && best_elem >= 0) {
+            max_info_out[0] = std::max(0.0, best_vm);
+            max_info_out[1] = best_pos.x();
+            max_info_out[2] = best_pos.y();
+            max_info_out[3] = best_pos.z();
+        }
+        if (max_elem_out) {
+            *max_elem_out = best_elem;
+        }
+    };
+
+    // Multiphysics deforming solid (part_id < 0 => solid = -part_id - 1)
+    if (part_id < 0) {
+        try {
+            auto& ms = GetMp(s, -part_id - 1);
+            const int ne = (int)ms.elems.size();
+            const int n_write = max_elems > 0 ? std::min(ne, max_elems) : 0;
+            auto m_td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+            auto m_d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model);
+            for (int i = 0; i < ne; ++i) {
+                ElemStressAccum acc;
+                ChVector3d cpos(0, 0, 0);
+                try {
+                    auto& el = ms.elems[i];
+                    if (ms.df) {
+                        const unsigned int nn = el->GetNumNodes();
+                        for (unsigned int k = 0; k < nn; ++k) {
+                            if (auto fn = std::dynamic_pointer_cast<ChNodeFEAfieldXYZ>(el->GetNode(k)))
+                                cpos += ms.df->NodeData(fn).GetPos();
+                        }
+                        if (nn > 0)
+                            cpos /= (double)nn;
+                    }
+                    if (ready && (m_td || m_d)) {
+                        ChVectorDynamic<> Fi;
+                        if (MpElementLoads(ms, el, Fi)) {
+                            auto take_mp = [&](const ChMatrix33d& F, const ChStressTensor<>& S_pk2) {
+                                ChMatrix33d S;
+                                S_pk2.ConvertToMatrix(S);
+                                const double J = F.determinant();
+                                if (std::abs(J) < 1e-12)
+                                    return;
+                                const ChMatrix33d sig = (1.0 / J) * F * S * F.transpose();
+                                acc.Push(Mat33ToVoigt(sig));
+                            };
+                            if (m_td) {
+                                for (auto& a : m_td->ElementData(el).matpoints_data_aux)
+                                    take_mp(a.F, a.S_pk2);
+                            } else if (m_d) {
+                                for (auto& a : m_d->ElementData(el).matpoints_data_aux)
+                                    take_mp(a.F, a.S_pk2);
+                            }
+                        }
+                    }
+                } catch (...) {
+                }
+                acc.Finalize();
+                write_elem(i, n_write, acc, cpos);
+            }
+            finish_max();
+            return ne;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    if (part_id >= (int)s->parts.size())
+        return 0;
+    auto& p = s->parts[part_id];
+    const int ne = (int)p.elems.size();
+    const int n_write = max_elems > 0 ? std::min(ne, max_elems) : 0;
+    if (ne == 0)
+        return 0;
+
+    // Special part-level path for IGA beams (nodal equilibrium cuts across spans)
+    if (p.code == OMP_ELEM_BEAM_IGA) {
+        try {
+            std::vector<std::shared_ptr<ChElementBeamIGA>> igas;
+            igas.reserve(p.elems.size());
+            for (auto& el : p.elems)
+                if (auto b = std::dynamic_pointer_cast<ChElementBeamIGA>(el))
+                    igas.push_back(b);
+            if (!igas.empty()) {
+                const BeamSectionStressProps props = BeamPropsFromElement(igas[0]);
+                // Map each IGA control point to the element(s) referencing it
+                std::vector<std::shared_ptr<ChNodeFEAxyzrot>> nodes;
+                std::unordered_map<ChNodeFEAbase*, int> nidx;
+                std::vector<std::vector<int>> node_to_elems;
+                for (int ei = 0; ei < (int)igas.size(); ++ei) {
+                    for (unsigned int k = 0; k < igas[ei]->GetNumNodes(); ++k) {
+                        auto nd = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(igas[ei]->GetNode(k));
+                        if (!nd)
+                            continue;
+                        auto it = nidx.find(nd.get());
+                        int id = 0;
+                        if (it == nidx.end()) {
+                            id = (int)nodes.size();
+                            nidx[nd.get()] = id;
+                            nodes.push_back(nd);
+                            node_to_elems.emplace_back();
+                        } else {
+                            id = it->second;
+                        }
+                        node_to_elems[id].push_back(ei);
+                    }
+                }
+                std::vector<ElemStressAccum> accs(igas.size());
+                IgaSectionCutsPos(s, igas, [&](int k, const ChVector3d& pos, const ChVector3d& fl, const ChVector3d& ml) {
+                    double sx_pos = 0.0, sx_neg = 0.0, tau = 0.0;
+                    BeamCutFiberStresses(fl, ml, props, sx_pos, sx_neg, tau);
+                    if (k >= 0 && k < (int)node_to_elems.size()) {
+                        for (int ei : node_to_elems[k]) {
+                            accs[ei].Push({sx_pos, 0.0, 0.0, tau, 0.0, 0.0}, &pos);
+                            accs[ei].Push({sx_neg, 0.0, 0.0, tau, 0.0, 0.0}, &pos);
+                        }
+                    }
+                });
+                for (int i = 0; i < (int)igas.size(); ++i) {
+                    accs[i].Finalize();
+                    write_elem(i, n_write, accs[i], ElementCentroid(igas[i]));
+                }
+                finish_max();
+                return (int)igas.size();
+            }
+        } catch (...) {
+        }
+    }
+
+    // Special part-level path for linearized static Euler/Timoshenko/Cable beams
+    if (s->lin.on && (p.code == OMP_ELEM_BEAM_EULER || p.code == OMP_ELEM_BEAM_TIMOSHENKO ||
+                      p.code == OMP_ELEM_BEAM_TIMOSHENKO_FPM || p.code == OMP_ELEM_CABLE_ANCF)) {
+        try {
+            std::vector<std::shared_ptr<ChElementBeam>> beams;
+            beams.reserve(p.elems.size());
+            for (auto& el : p.elems)
+                if (auto bm = std::dynamic_pointer_cast<ChElementBeam>(el))
+                    beams.push_back(bm);
+            if ((int)beams.size() == ne) {
+                std::vector<double> buf(18 * beams.size(), 0.0);
+                std::vector<ChVector3d> pos_buf(3 * beams.size(), VNULL);
+                bool have_frame = false;
+                LinearEval(s, (int)buf.size(), buf.data(), [&](double* res) {
+                    const double etas[3] = {-1.0, 0.0, 1.0};
+                    for (size_t i = 0; i < beams.size(); ++i) {
+                        for (int j = 0; j < 3; ++j) {
+                            ChVector3d F(0), M(0);
+                            beams[i]->EvaluateSectionForceTorque(etas[j], F, M);
+                            if (!have_frame) {
+                                ChQuaternion<> q;
+                                beams[i]->EvaluateSectionFrame(etas[j], pos_buf[3 * i + j], q);
+                            }
+                            size_t o = 18 * i + 6 * j;
+                            res[o + 0] = F.x();
+                            res[o + 1] = F.y();
+                            res[o + 2] = F.z();
+                            res[o + 3] = M.x();
+                            res[o + 4] = M.y();
+                            res[o + 5] = M.z();
+                        }
+                    }
+                    have_frame = true;
+                });
+                const BeamSectionStressProps props = BeamPropsFromElement(beams[0]);
+                for (int i = 0; i < ne; ++i) {
+                    ElemStressAccum acc;
+                    for (int j = 0; j < 3; ++j) {
+                        size_t o = 18 * (size_t)i + 6 * (size_t)j;
+                        ChVector3d fl(buf[o + 0], buf[o + 1], buf[o + 2]);
+                        ChVector3d ml(buf[o + 3], buf[o + 4], buf[o + 5]);
+                        double sx_pos = 0.0, sx_neg = 0.0, tau = 0.0;
+                        BeamCutFiberStresses(fl, ml, props, sx_pos, sx_neg, tau);
+                        acc.Push({sx_pos, 0.0, 0.0, tau, 0.0, 0.0}, &pos_buf[3 * (size_t)i + (size_t)j]);
+                        acc.Push({sx_neg, 0.0, 0.0, tau, 0.0, 0.0}, &pos_buf[3 * (size_t)i + (size_t)j]);
+                    }
+                    acc.Finalize();
+                    write_elem(i, n_write, acc, ElementCentroid(beams[i]));
+                }
+                finish_max();
+                return ne;
+            }
+        } catch (...) {
+        }
+    }
+
+    const bool need_shell_res = (shell_res_out != nullptr);
+    for (int i = 0; i < ne; ++i) {
+        ElemStressAccum acc;
+        ChVector3d cpos(0, 0, 0);
+        try {
+            cpos = ElementCentroid(p.elems[i]);
+            EvaluateSingleElementAll(p.elems[i], ready, need_shell_res, acc);
+        } catch (...) {
+        }
+        acc.Finalize();
+        write_elem(i, n_write, acc, cpos);
+    }
+    finish_max();
+    return ne;
+}
+
+}  // extern "C"
+
+namespace {
+// Computes contact normal force sum, tangential force sum, and peak contact pressure [Pa]
+// over all contacts involving an FE contact mesh `target_mesh`.
+struct OmpFeContactStatsCallback : public ChContactContainer::ReportContactCallback {
+    const ChPhysicsItem* target_mesh = nullptr;
+    int count = 0;
+    double normal_sum = 0.0;
+    double tang_sum = 0.0;
+    double max_pressure = 0.0;
+
+    static double ContactableArea(ChContactable* obj, double eff_radius) {
+        if (!obj)
+            return 0.0;
+        if (auto* t = dynamic_cast<ChContactTriangleXYZ*>(obj))
+            return 0.5 * Vcross(t->GetPos2() - t->GetPos1(), t->GetPos3() - t->GetPos1()).Length();
+        if (auto* t = dynamic_cast<ChContactTriangleXYZRot*>(obj))
+            return 0.5 * Vcross(t->GetPos2() - t->GetPos1(), t->GetPos3() - t->GetPos1()).Length();
+        if (auto* t = dynamic_cast<ChContactTriangleFieldXYZ*>(obj))
+            return 0.5 * Vcross(t->GetPos2() - t->GetPos1(), t->GetPos3() - t->GetPos1()).Length();
+        const double r = std::max(eff_radius, 1e-6);
+        if (auto* sg = dynamic_cast<ChContactSegmentXYZ*>(obj)) {
+            const double len = (sg->GetPos2() - sg->GetPos1()).Length();
+            return std::max(2.0 * r * len, CH_PI * r * r);
+        }
+        if (auto* sg = dynamic_cast<ChContactSegmentXYZRot*>(obj)) {
+            const double len = (sg->GetPos2() - sg->GetPos1()).Length();
+            return std::max(2.0 * r * len, CH_PI * r * r);
+        }
+        return CH_PI * r * r;
+    }
+
+    bool OnReportContact(const ChVector3d&,
+                         const ChVector3d&,
+                         const ChMatrix33<>&,
+                         double,
+                         double eff_radius,
+                         const ChVector3d& react_forces,
+                         const ChVector3d&,
+                         ChContactable* objA,
+                         ChContactable* objB,
+                         int) override {
+        const bool hitA = (objA && objA->GetPhysicsItem() == target_mesh);
+        const bool hitB = (objB && objB->GetPhysicsItem() == target_mesh);
+        if (!hitA && !hitB)
+            return true;
+        const double fn = std::abs(react_forces.x());
+        const double ft = std::hypot(react_forces.y(), react_forces.z());
+        normal_sum += fn;
+        tang_sum += ft;
+        const double area = ContactableArea(hitA ? objA : objB, eff_radius);
+        if (area > 1e-18)
+            max_pressure = std::max(max_pressure, fn / area);
+        ++count;
+        return true;
+    }
+};
+}  // namespace
+
+extern "C" {
+
+int omp_fe_contact_stats(OmpSys* s, int part_id, double* normal_sum, double* tang_sum, double* max_pressure) {
+    if (normal_sum)
+        *normal_sum = 0.0;
+    if (tang_sum)
+        *tang_sum = 0.0;
+    if (max_pressure)
+        *max_pressure = 0.0;
+    if (!s)
+        return 0;
+    return omp_guarded(s, 0, [&]() -> int {
+        auto cc = s->sys.GetContactContainer();
+        if (!cc)
+            return 0;
+        const ChPhysicsItem* target = nullptr;
+        if (part_id >= 0) {
+            if (part_id >= (int)s->parts.size())
+                return 0;
+            target = s->parts[part_id].mesh.get();
+        } else {
+            const int solid = -part_id - 1;
+            if (solid < 0 || solid >= (int)s->mp.size())
+                return 0;
+            const std::string want = "omp_mp_contact_" + std::to_string(solid);
+            for (const auto& m : s->sys.GetMeshes()) {
+                if (m && m->GetName() == want) {
+                    target = m.get();
+                    break;
+                }
+            }
+        }
+        if (!target)
+            return 0;
+        auto cb = chrono_types::make_shared<OmpFeContactStatsCallback>();
+        cb->target_mesh = target;
+        cc->ReportAllContacts(cb);
+        if (normal_sum)
+            *normal_sum = cb->normal_sum;
+        if (tang_sum)
+            *tang_sum = cb->tang_sum;
+        if (max_pressure)
+            *max_pressure = cb->max_pressure;
+        return cb->count;
+    });
 }
 
 int omp_node_count(OmpSys* s) {
@@ -2963,6 +4134,29 @@ void omp_mp_nodes_get(OmpSys* s, int solid, double* out) {
             out[4 * i + 2] = p.z();
             out[4 * i + 3] = ms.tf ? ms.tf->NodeData(nd).T() : 0.0;
         }
+    });
+}
+
+int omp_mp_nodes_temp_subset(OmpSys* s, int mp_id, const int* indices, int count, double* out_temps) {
+    if (!s || count < 0 || (count > 0 && (!indices || !out_temps)))
+        return -1;
+    if (count == 0)
+        return 0;
+    return omp_guarded(s, -1, [&]() -> int {
+        if (mp_id < 0 || mp_id >= (int)s->mp.size())
+            return -1;
+        auto& ms = s->mp[mp_id];
+        const int n_nodes = (int)ms.nodes.size();
+        if (!ms.tf) {
+            for (int i = 0; i < count; i++)
+                out_temps[i] = 0.0;
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            const int idx = indices[i];
+            out_temps[i] = (idx >= 0 && idx < n_nodes) ? ms.tf->NodeData(ms.nodes[idx]).T() : 0.0;
+        }
+        return 0;
     });
 }
 

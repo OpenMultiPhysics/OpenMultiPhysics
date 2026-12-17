@@ -2100,6 +2100,8 @@ void omp_lu_stats(OmpSys* s, uint64_t* total_steps, uint64_t* factorizations) {
 void omp_solver_stats(OmpSys* s, double out[5]) {
     for (int i = 0; i < 5; i++)
         out[i] = 0;
+    if (!s)
+        return;
     try {
         if (auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper()))
             out[0] = ti->GetNumStepIterations();
@@ -2111,6 +2113,40 @@ void omp_solver_stats(OmpSys* s, double out[5]) {
         }
         out[3] = s->sys.GetTimerStep();
         out[4] = s->sys.GetRTF();
+    } catch (...) {
+    }
+}
+
+void omp_solver_detail_timers(OmpSys* s, double timers[10], uint64_t* total_steps, uint64_t* factorizations) {
+    if (timers) {
+        for (int i = 0; i < 10; i++)
+            timers[i] = 0.0;
+    }
+    if (total_steps)
+        *total_steps = 0;
+    if (factorizations)
+        *factorizations = 0;
+    if (!s)
+        return;
+    try {
+        if (timers) {
+            timers[0] = s->sys.GetTimerStep();
+            timers[1] = s->sys.GetTimerAdvance();
+            timers[2] = s->sys.GetTimerSetup();
+            timers[3] = s->sys.GetTimerUpdate();
+            timers[4] = s->sys.GetTimerCollision();
+            timers[5] = s->sys.GetTimerCollisionBroad();
+            timers[6] = s->sys.GetTimerCollisionNarrow();
+            timers[7] = s->sys.GetTimerJacobian();
+            timers[8] = s->sys.GetTimerLSsetup();
+            timers[9] = s->sys.GetTimerLSsolve();
+        }
+        if (auto* ast = AdaptState(s)) {
+            if (total_steps)
+                *total_steps = ast->total_steps;
+            if (factorizations)
+                *factorizations = ast->total_factorizations;
+        }
     } catch (...) {
     }
 }

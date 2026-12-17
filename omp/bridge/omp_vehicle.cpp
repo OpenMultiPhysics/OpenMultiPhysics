@@ -15,6 +15,8 @@
 #include <type_traits>
 
 #include "chrono/physics/ChContactMaterialSMC.h"
+#include "chrono/physics/ChShaft.h"
+#include "chrono/physics/ChShaftsGearbox.h"
 #include "chrono_vehicle/ChVehicleDataPath.h"
 #include "chrono_vehicle/ChDriver.h"
 #include "chrono_vehicle/ChPowertrainAssembly.h"
@@ -190,6 +192,136 @@ struct JsonVehicle : VehicleBase {
     ChVehicle& Veh() override { return *v; }
     void ModelSync(double t, const DriverInputs& in, const ChTerrain& terrain) override { v->Synchronize(t, in, terrain); }
     void ModelAdvance(double h) override { v->Advance(h); }
+};
+
+// --------------------------------------------------------------- external OMP shaft powertrain adapter
+//
+// Couples an external 1D OMP ChShaft (`m_ext_shaft`) directly to a Chrono::Vehicle driveline via
+// Chrono's standard ChPowertrainAssembly interface using a ChShaftsGearbox (same coupling pattern
+// as ChAutomaticTransmissionShafts):
+//   * Kinematics:  w_driveshaft = ratio * w_ext_shaft
+//   * Kinetics:    tau_driveshaft = GetReaction2(),  tau_reaction_on_ext = GetReaction1() = -ratio * tau_driveshaft
+//   * Power:       P_ext = tau_ext * w_ext_shaft == tau_driveshaft * w_driveshaft (lossless as h -> 0)
+// The auxiliary driveshaft inertia is scaled to vehicle mass (clamp(1e-4 * m_veh, 1e-4, 0.5) kg*m^2)
+// so the coupled parallel inertia J_ext * J_d / (J_ext + ratio^2 * J_d) stays well below the
+// driveline inertia for unconditional step stability across all external shaft inertias.
+
+class OmpExternalShaftEngine : public ChEngine {
+  public:
+    OmpExternalShaftEngine(std::shared_ptr<ChShaft> ext_shaft)
+        : ChEngine("OmpExternalShaftEngine"), m_ext_shaft(std::move(ext_shaft)) {}
+
+    std::string GetTemplateName() const override { return "OmpExternalShaftEngine"; }
+    double GetMotorSpeed() const override { return m_ext_shaft ? m_ext_shaft->GetPosDt() : 0.0; }
+    double GetOutputMotorshaftTorque() const override { return m_gears ? -m_gears->GetReaction1() : 0.0; }
+    void SetGears(std::shared_ptr<ChShaftsGearbox> gears) { m_gears = std::move(gears); }
+
+  protected:
+    void Synchronize(double time, const DriverInputs& driver_inputs, double motorshaft_speed) override {}
+    void PopulateComponentList() override {}
+
+  private:
+    std::shared_ptr<ChShaft> m_ext_shaft;
+    std::shared_ptr<ChShaftsGearbox> m_gears;
+};
+
+class OmpExternalShaftTransmission : public ChAutomaticTransmission {
+  public:
+    OmpExternalShaftTransmission(std::shared_ptr<ChShaft> ext_shaft, double ratio, double driveshaft_inertia)
+        : ChAutomaticTransmission("OmpExternalShaftTransmission"),
+          m_ext_shaft(std::move(ext_shaft)),
+          m_ratio(ratio),
+          m_driveshaft_inertia(driveshaft_inertia) {}
+
+    ~OmpExternalShaftTransmission() override {
+        if (!m_gears)
+            return;
+        auto sys = m_gears->GetSystem();
+        if (!sys)
+            return;
+        if (m_driveshaft)
+            sys->Remove(m_driveshaft);
+        sys->Remove(m_gears);
+    }
+
+    std::string GetTemplateName() const override { return "OmpExternalShaftTransmission"; }
+    bool HasTorqueConverter() const override { return false; }
+    double GetTorqueConverterSlippage() const override { return 0.0; }
+    double GetTorqueConverterInputTorque() const override { return 0.0; }
+    double GetTorqueConverterOutputTorque() const override { return 0.0; }
+    double GetTorqueConverterOutputSpeed() const override { return 0.0; }
+    double GetOutputDriveshaftTorque() const override { return m_gears ? m_gears->GetReaction2() : 0.0; }
+    double GetOutputMotorshaftSpeed() const override { return m_ext_shaft ? m_ext_shaft->GetPosDt() : 0.0; }
+    double GetChassisReactionTorque() const override {
+        return m_gears ? m_gears->GetTorqueReactionOnBody().x() : 0.0;
+    }
+    std::shared_ptr<ChShaftsGearbox> GetGears() const { return m_gears; }
+
+  protected:
+    void SetGearRatios(std::vector<double>& fwd, double& rev) override {
+        rev = -std::abs(m_ratio);
+        fwd.push_back(m_ratio);
+    }
+
+    void OnGearShift() override {
+        if (m_gears)
+            m_gears->SetTransmissionRatio(m_current_gear_ratio);
+    }
+
+    void OnNeutralShift() override {
+        if (m_gears)
+            m_gears->SetTransmissionRatio(m_current_gear_ratio);
+    }
+
+    void Initialize(std::shared_ptr<ChChassis> chassis) override {
+        ChTransmission::Initialize(chassis);
+        ChSystem* sys = chassis->GetBody()->GetSystem();
+        m_driveshaft = chrono_types::make_shared<ChShaft>();
+        m_driveshaft->SetInertia(m_driveshaft_inertia);
+        sys->AddShaft(m_driveshaft);
+
+        ChVector3d dir(1, 0, 0);
+        m_gears = chrono_types::make_shared<ChShaftsGearbox>();
+        m_gears->Initialize(m_ext_shaft, m_driveshaft, chassis->GetBody(), dir);
+        m_gears->SetTransmissionRatio(m_current_gear_ratio);
+        sys->Add(m_gears);
+    }
+
+    void InitializeShaftSpeeds(double driveshaft_speed) override {
+        if (m_driveshaft) {
+            m_driveshaft->SetPosDt(driveshaft_speed);
+            m_driveshaft->SetAppliedLoad(0.0);
+        }
+        if (m_ext_shaft && std::abs(m_ratio) > 1e-12 && driveshaft_speed != 0.0 && m_ext_shaft->GetPosDt() == 0.0)
+            m_ext_shaft->SetPosDt(driveshaft_speed / m_ratio);
+    }
+
+    void Synchronize(double time,
+                     const DriverInputs& driver_inputs,
+                     double motorshaft_torque,
+                     double driveshaft_speed) override {
+        if (m_driveshaft) {
+            m_driveshaft->SetPosDt(driveshaft_speed);
+            // Balance the gearbox output reaction torque with the equal-and-opposite driveline
+            // load so m_driveshaft does not have to slip by Δω = τ·h / J_d each step to transmit
+            // steady torque (unconditionally Schur-stable for J_parallel < 4·J_v, spectral radius
+            // sqrt(J_s / (J_s + r^2·J_d)) < 1, zero steady-state velocity slip and numerical loss).
+            if (m_gears)
+                m_driveshaft->SetAppliedLoad(-m_gears->GetReaction2());
+        }
+    }
+
+    void PopulateComponentList() override {
+        if (m_driveshaft)
+            m_components.shafts.push_back(m_driveshaft);
+    }
+
+  private:
+    std::shared_ptr<ChShaft> m_ext_shaft;
+    std::shared_ptr<ChShaft> m_driveshaft;
+    std::shared_ptr<ChShaftsGearbox> m_gears;
+    double m_ratio;
+    double m_driveshaft_inertia;
 };
 
 static ChCoordsys<> InitCsys(const double init[5]) {
@@ -857,6 +989,25 @@ int omp_vehicle_set_drive_mode(OmpSys* s, int vehicle, int mode) {
     OMP_CATCH(-1)
 }
 
+int omp_vehicle_attach_shaft(OmpSys* s, int vehicle, int shaft, double ratio) {
+    OMP_TRY
+    auto& vb = GetVeh(s, vehicle);
+    if (shaft < 0 || shaft >= (int)s->shafts.size() || !s->shafts[shaft])
+        throw std::runtime_error("invalid shaft id for vehicle external driveline");
+    if (!std::isfinite(ratio) || std::abs(ratio) <= 1e-12)
+        throw std::runtime_error("vehicle external shaft ratio must be non-zero");
+    auto ext_shaft = s->shafts[shaft];
+    const double mass = std::max(vb.Veh().GetMass(), 1.0);
+    const double j_d = std::clamp(1e-4 * mass, 1e-4, 0.5);
+    auto engine = chrono_types::make_shared<OmpExternalShaftEngine>(ext_shaft);
+    auto trans = chrono_types::make_shared<OmpExternalShaftTransmission>(ext_shaft, ratio, j_d);
+    auto pt = chrono_types::make_shared<ChPowertrainAssembly>(engine, trans);
+    vb.Veh().InitializePowertrain(pt);
+    engine->SetGears(trans->GetGears());
+    return 0;
+    OMP_CATCH(-1)
+}
+
 int omp_vehicle_has_converter(OmpSys* s, int vehicle) {
     if (vehicle < 0 || vehicle >= (int)s->vehicles.size())
         return 0;
@@ -924,10 +1075,21 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
             double vx = cb->TransformDirectionParentToLocal(cb->GetPosDt()).x();
             drag = 0.5 * vb.aero_cd * vb.aero_area * vb.aero_rho * vx * vx;
         }
-        double roll_rate = 0, pitch_rate = 0;
+        double roll_rate = 0, pitch_rate = 0, yaw_rate = 0;
+        ChVector3d acc_loc(0, 0, 0);
         if (auto ch = veh.GetChassis()) {
             roll_rate = ch->GetRollRate();
             pitch_rate = ch->GetPitchRate();
+            yaw_rate = ch->GetYawRate();
+            // Direct chassis-frame kinematic acceleration (X forward, Y left, Z up) [m/s^2]
+            acc_loc = ch->GetPointAcceleration(VNULL);
+        } else if (auto cb = veh.GetChassisBody()) {
+            const auto& ref = cb->GetFrameRefToAbs();
+            const auto wl = ref.GetAngVelLocal();
+            roll_rate = wl.x();
+            pitch_rate = wl.y();
+            yaw_rate = wl.z();
+            acc_loc = ref.TransformDirectionParentToLocal(ref.GetPosDt2());
         }
         // torque converter of an automatic transmission
         double tc[4] = {0, 0, 0, 0};
@@ -940,13 +1102,19 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
             }
         v = {p.x(), p.y(), p.z(), vel.x(), vel.y(), vel.z(), veh.GetSpeed(), e.z(), e.y(), e.x(), es, et, gear,
              vb.inputs.m_throttle, vb.inputs.m_steering, vb.inputs.m_braking, dt, tq, spr[0], spr[1], sprq[0], sprq[1],
-             tension[0], tension[1], drag, roll_rate, pitch_rate, tc[0], tc[1], tc[2], tc[3]};
+             tension[0], tension[1], drag, roll_rate, pitch_rate, tc[0], tc[1], tc[2], tc[3],
+             yaw_rate, acc_loc.x(), acc_loc.y(), acc_loc.z(), 0.0, 0.0, 0.0, 0.0};
         auto scm = std::dynamic_pointer_cast<SCMTerrain>(vb.terrain);
         if (auto wv = vb.Wheeled()) {
             const auto& ref = veh.GetChassisBody()->GetFrameRefToAbs();
             auto dl = wv->GetDriveline();
             auto wheels = OutputWheels(*wv);
             bool first = vb.spindle_z0.empty();
+            double fz_front = 0.0, fz_rear = 0.0, fz_left = 0.0, fz_right = 0.0;
+            double fx_front = 0.0, fy_front = 0.0, mu_fz_front = 0.0;
+            double fx_rear = 0.0, fy_rear = 0.0, mu_fz_rear = 0.0;
+            double x_front_sum = 0.0, x_rear_sum = 0.0;
+            int n_front = 0, n_rear = 0;
             for (size_t k = 0; k < wheels.size(); k++) {
                 int a = wheels[k].first;
                 auto& wheel = wheels[k].second;
@@ -974,14 +1142,41 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                     camber = t->GetCamberAngle();
                     defl = t->GetDeflection();
                 }
+                double mu = 0.9;
+                if (vb.terrain) {
+                    const double m_val = (double)vb.terrain->GetCoefficientFriction(spindle->GetPos());
+                    if (std::isfinite(m_val) && m_val > 1e-6)
+                        mu = m_val;
+                }
+                const double fric_util = (fz > 1.0 && mu > 1e-6) ? (std::hypot(fx, fy) / (mu * fz)) : 0.0;
                 // steer angle: heading of the spin axis (spindle Y) in the chassis frame
                 auto axis = ref.TransformDirectionParentToLocal(spindle->GetRotMat().GetAxisY());
                 double steer = std::atan2(-axis.x(), axis.y());
                 // wheel travel: spindle height in the chassis frame relative to the first output (up = jounce)
-                double z = ref.TransformPointParentToLocal(spindle->GetPos()).z();
+                const ChVector3d sp_loc = ref.TransformPointParentToLocal(spindle->GetPos());
+                double z = sp_loc.z();
                 if (first)
                     vb.spindle_z0.push_back(z);
                 double travel = k < vb.spindle_z0.size() ? z - vb.spindle_z0[k] : 0;
+                if (a == 0) {
+                    fz_front += fz;
+                    fx_front += fx;
+                    fy_front += fy;
+                    mu_fz_front += mu * std::max(0.0, fz);
+                    x_front_sum += sp_loc.x();
+                    ++n_front;
+                } else {
+                    fz_rear += fz;
+                    fx_rear += fx;
+                    fy_rear += fy;
+                    mu_fz_rear += mu * std::max(0.0, fz);
+                    x_rear_sum += sp_loc.x();
+                    ++n_rear;
+                }
+                if (side == LEFT)
+                    fz_left += fz;
+                else
+                    fz_right += fz;
                 double fs = 0, fd = 0, tb = 0, td = 0;
                 if (axle->m_suspension)
                     SuspensionForces(*axle->m_suspension, side, fs, fd);
@@ -991,8 +1186,30 @@ int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max) {
                     td = dl->GetSpindleTorque(a, side);
                 // SCM terrain: sinkage of the soil node under the spindle
                 double sink = scm ? scm->GetNodeInfo(spindle->GetPos()).sinkage : 0.0;
-                v.insert(v.end(), {om, fx, fy, fz, sl, sa, mx, my, mz, steer, travel, fs, fd, tb, td, camber, defl, sink});
+                v.insert(v.end(), {om, fx, fy, fz, sl, sa, mx, my, mz, steer, travel, fs, fd, tb, td, camber, defl, fric_util, sink});
             }
+            // Longitudinal load transfer front-to-rear [N] (positive under forward acceleration)
+            // using static COM weight split between front and rear axles; lateral load transfer [N]
+            // left-to-right (positive in a left turn, a_lat > 0).
+            const double fz_tot = fz_front + fz_rear;
+            double delta_fz_long = 0.0;
+            if (n_front > 0 && n_rear > 0 && fz_tot > 1.0) {
+                const double x_f = x_front_sum / (double)n_front;
+                const double x_r = x_rear_sum / (double)n_rear;
+                const double wb = x_f - x_r;
+                if (wb > 1e-3) {
+                    const double x_com = veh.GetChassisBody()->GetFrameCOMToRef().GetPos().x();
+                    const double w_rear = ChClamp((x_f - x_com) / wb, 0.0, 1.0);
+                    delta_fz_long = fz_rear - w_rear * fz_tot;
+                }
+            }
+            const double delta_fz_lat = 0.5 * (fz_right - fz_left);
+            const double front_util = (mu_fz_front > 1.0) ? (std::hypot(fx_front, fy_front) / mu_fz_front) : 0.0;
+            const double rear_util = (mu_fz_rear > 1.0) ? (std::hypot(fx_rear, fy_rear) / mu_fz_rear) : 0.0;
+            v[35] = delta_fz_long;
+            v[36] = delta_fz_lat;
+            v[37] = front_util;
+            v[38] = rear_util;
         }
     } catch (...) {
     }

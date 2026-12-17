@@ -206,9 +206,23 @@ double omp_elastic_energy(OmpSys* s);
 // Contact statistics: out = [contacts, deepest penetration, largest normal force, summed normal force,
 // contacts of `body` (-1: none)]
 void omp_contact_stats(OmpSys* s, int body, double out[5]);
-// Time stepper / solver diagnostics of the last step: [Newton iterations of the implicit time stepper,
-// iterative solver iterations, iterative solver error, wall time of the step, real-time factor (wall time / simulated time)]
+// Tangential friction force statistics for a body (body_id >= 0) or the whole system (body_id < 0):
+// tang_sum [N], tang_max [N], and count of sliding contacts (|Ft| >= 0.99 * mu * Fn or nonzero slip).
+// Any output pointer may be NULL. Returns matched contact count (0 if none or invalid).
+int omp_contact_friction_stats(OmpSys* s, int body_id, double* tang_sum, double* tang_max, int* sliding_count);
+// FE contact force and pressure statistics for an FE part (part_id >= 0) or multiphysics solid (part_id < 0,
+// solid = -part_id - 1): normal_sum [N], tang_sum [N], max_pressure [Pa]. Any output pointer may be NULL.
+// Returns matched FE contact count (0 if none or invalid).
+int omp_fe_contact_stats(OmpSys* s, int part_id, double* normal_sum, double* tang_sum, double* max_pressure);
+// Time stepper / solver diagnostics of the last Chrono step: [Newton iterations of the implicit time stepper,
+// iterative solver iterations, iterative solver error, Chrono step wall time [s], Chrono mechanics-only
+// real-time factor (Chrono step wall time / Chrono step size)]
 void omp_solver_stats(OmpSys* s, double out[5]);
+// Detailed per-step Chrono internal timers [s] from the last Chrono step and cumulative counts:
+// timers = [step, advance, setup, update, collision, collision_broad, collision_narrow,
+//           jacobian, ls_setup, ls_solve] (10 doubles; nullable).
+// total_steps and factorizations (nullable) receive cumulative counts since system creation.
+void omp_solver_detail_timers(OmpSys* s, double timers[10], uint64_t* total_steps, uint64_t* factorizations);
 // Largest norm of the constraint residual over all links of the system
 double omp_max_violation(OmpSys* s);
 // Contact points of the system with their forces (absolute frame): up to `cap` of the strongest, as
@@ -345,9 +359,30 @@ int omp_mp_contact(OmpSys* s, int solid, int type, double radius, double frictio
 // von Mises stress per element (corotational solids; 0 for other elements). Returns count.
 int omp_fe_part_stress(OmpSys* s, int part, double* out, int max);
 double omp_beam_stress(OmpSys* s, int part, double c, double area, double inertia);
+// Peak combined von Mises stress [Pa] (axial + biaxial bending + torsion) over any beam part
+// (Euler, IGA, Timoshenko, Timoshenko FPM, ANCF 3243, ANCF 3333), writing the global position
+// [x, y, z] [m] of the peak station to loc_out (if non-null).
+double omp_beam_stress_loc(OmpSys* s, int part, double c, double area, double inertia, double* loc_out);
 // per element of a part: what 0 von Mises, 1 max principal, 2 min principal, 3 mean hydrostatic stress
 // (corotational solids; BST shells at the critical surface)
 int omp_fe_part_stress_kind(OmpSys* s, int part, int what, double* out, int max);
+// Single-pass elemental stress tensor, invariants, shell section resultants, and peak von Mises
+// location for an FE part (part_id >= 0) or deforming multiphysics solid (part_id < 0, solid = -part_id - 1).
+// Any output pointer may be NULL if not needed. Writes at most max_elems element entries (if max_elems > 0).
+//  * tensor_out[6 * ne]:  Voigt stress tensor [sxx, syy, szz, sxy, syz, sxz] [Pa] at critical point per element
+//  * vm_out[ne]:          von Mises equivalent stress [Pa]
+//  * s1_out[ne]:          maximum principal stress sigma_1 [Pa]
+//  * s3_out[ne]:          minimum principal stress sigma_3 [Pa]
+//  * tresca_out[ne]:      Tresca stress intensity sigma_1 - sigma_3 [Pa]
+//  * hydro_out[ne]:       mean hydrostatic stress (sxx + syy + szz) / 3 [Pa]
+//  * shell_res_out[8*ne]: shell section resultants [Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]
+//                         ([N/m] for N, Q; [N*m/m] for M) for shell parts (zero for non-shells)
+//  * max_info_out[4]:     [max_vm [Pa], x [m], y [m], z [m]] of the peak von Mises element/station
+//  * max_elem_out[1]:     0-based element index of peak von Mises (-1 if none)
+// Returns total number of elements evaluated (0 on invalid part).
+int omp_fe_part_stress_all(OmpSys* s, int part_id, int max_elems, double* tensor_out, double* vm_out,
+                           double* s1_out, double* s3_out, double* tresca_out, double* hydro_out,
+                           double* shell_res_out, double* max_info_out, int* max_elem_out);
 // section resultants of a line part (signed value of largest magnitude): N, Vy, Vz, T, My, Mz, bar stress
 int omp_fe_part_section(OmpSys* s, int part, double out[7]);
 int omp_part_count(OmpSys* s);
@@ -433,6 +468,9 @@ int omp_mp_set_alpha_table(OmpSys* s, int solid, const double* temps, const doub
 int omp_mp_node_count(OmpSys* s, int solid);
 // 4 values per node: x, y, z, T (T = 0 when the model has no temperature field)
 void omp_mp_nodes_get(OmpSys* s, int solid, double* out);
+// Reads only scalar temperature T [K] for `count` specified local node indices into `out_temps`
+// (0.0 for out-of-range indices or solids without a temperature field). Returns 0 on success, -1 on error.
+int omp_mp_nodes_temp_subset(OmpSys* s, int mp_id, const int* indices, int count, double* out_temps);
 
 // Total volume of the given elements of a multiphysics part (quadrature of the element Jacobian).
 double omp_mp_volume(OmpSys* s, int solid, const int* elems, int ne);
@@ -517,6 +555,12 @@ int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase);
 int omp_modal_effective_mass(OmpSys* s, double* out, int max);
 // generalized masses of the modes of the last modal solution for the shapes of omp_modal_show [kg]
 int omp_modal_generalized_mass(OmpSys* s, double* out, int max);
+// Total free mass [kg] (3: x,y,z), total rotational inertia about system COM [kg*m^2] (3: Rx,Ry,Rz),
+// signed 6-DOF modal participation factors Gamma_{k,j} (nmodes * 6: Tx,Ty,Tz,Rx,Ry,Rz; Gamma^2 = eff. mass/inertia),
+// and per-FE-part modal strain energy fractions U_{k,p}/U_k in [0, 1] (nmodes * nparts) after omp_modal_solve.
+// Any output pointer may be NULL. Returns the number of modes written (0 if unavailable).
+int omp_modal_mass_summary(OmpSys* s, int max_modes, int max_parts, double* total_mass_out,
+                           double* total_inertia_out, double* signed_pf_out, double* part_strain_energy_out);
 void omp_modal_restore(OmpSys* s);
 
 // ---- Buckling and arc-length statics ---------------------------------------------
@@ -572,11 +616,15 @@ int omp_driver_add(OmpSys* s, int vehicle, int type, int fn1, int fn2, int fn3, 
 int omp_vehicle_chassis(OmpSys* s, int vehicle);
 // out: x y z, vx vy vz, speed, yaw, roll, pitch, engine speed, engine torque, gear,
 //      throttle, steering, braking, driveshaft speed, driveshaft torque, sprocket speed L R,
-//      sprocket torque L R (tracked vehicles), then per wheel (up to 8): omega, tire longitudinal
-//      force, lateral force, vertical force, slip, slip angle, tire moments Mx My Mz (tire forces
-//      and moments in the tire frame at the contact patch), steer angle, wheel travel (spindle
-//      height in the chassis frame relative to the first output), spring force, shock force,
-//      brake torque, driveline torque on the spindle
+//      sprocket torque L R, track shoe tension L R (tracked vehicles), aero drag, roll rate,
+//      pitch rate, torque converter [slippage, input torque, output torque, output speed],
+//      direct yaw rate, chassis-frame longitudinal/lateral/vertical acceleration,
+//      longitudinal/lateral load transfer [N], front/rear axle friction utilization [-],
+//      then per wheel (up to 8): omega, tire longitudinal force, lateral force, vertical force,
+//      slip, slip angle, tire moments Mx My Mz (tire forces and moments in the tire frame at
+//      the contact patch), steer angle, wheel travel (spindle height in the chassis frame
+//      relative to the first output), spring force, shock force, brake torque, driveline
+//      torque on the spindle, camber, tire deflection, tire friction utilization [-], SCM sinkage
 // Chassis aerodynamic drag 0.5 * rho * Cd * A * v^2 along the chassis x axis (off when cd <= 0)
 int omp_vehicle_set_aero(OmpSys* s, int vehicle, double cd, double area, double rho);
 // Enables or disables live manual driver inputs (throttle 0..1, steering -1..1, braking 0..1).
@@ -584,6 +632,10 @@ int omp_vehicle_set_inputs(OmpSys* s, int vehicle, int enable, double throttle, 
 // Sets the drive mode of an automatic transmission: 0 = Forward, 1 = Neutral, 2 = Reverse.
 // Returns 0 if applied, 1 if manual / not automatic, -1 on invalid vehicle id.
 int omp_vehicle_set_drive_mode(OmpSys* s, int vehicle, int mode);
+// Replaces the vehicle's powertrain with a lossless ChShaftsGearbox coupling to an OMP ChShaft
+// (`shaft` id in OmpSys::shafts), enforcing omega_driveshaft = ratio * omega_shaft and passing
+// driveshaft torque & reaction torque two-way between the OMP shaft and the vehicle driveline.
+int omp_vehicle_attach_shaft(OmpSys* s, int vehicle, int shaft, double ratio);
 // 1 when the transmission is an automatic one with a torque converter
 int omp_vehicle_has_converter(OmpSys* s, int vehicle);
 int omp_vehicle_get(OmpSys* s, int vehicle, double* out, int max);

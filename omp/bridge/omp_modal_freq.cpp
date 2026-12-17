@@ -9,15 +9,37 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include <Eigen/OrderingMethods>
 #include <Eigen/SparseLU>
 
 #include "chrono/core/ChSparsityPatternLearner.h"
+#include "chrono/fea/ChElementGeneric.h"
 #include "chrono/fea/ChNodeFEAxyz.h"
 #include "chrono/fea/ChNodeFEAxyzrot.h"
 #include "chrono/fea/multiphysics/ChFEModelDeformation.h"
@@ -657,6 +679,230 @@ int omp_modal_generalized_mass(OmpSys* s, double* out, int max) {
     }
 }
 
+// Total free translating mass [kg], total rotational inertia about the system COM [kg*m^2],
+// signed 6-DOF modal participation factors Gamma_{k,j} = copysign(|phi^H M r_j| / sqrt(phi^H M phi), Re(phi^H M r_j))
+// (j = 0..5: Tx, Ty, Tz, Rx, Ry, Rz; Gamma_{k,j}^2 equals the effective modal mass/inertia),
+// and per-FE-part modal strain energy fractions U_{k,p} / U_k in [0, 1] after omp_modal_solve.
+int omp_modal_mass_summary(OmpSys* s,
+                           int max_modes,
+                           int max_parts,
+                           double* total_mass_out,
+                           double* total_inertia_out,
+                           double* signed_pf_out,
+                           double* part_strain_energy_out) {
+    if (total_mass_out)
+        total_mass_out[0] = total_mass_out[1] = total_mass_out[2] = 0.0;
+    if (total_inertia_out)
+        total_inertia_out[0] = total_inertia_out[1] = total_inertia_out[2] = 0.0;
+    if (!s || s->eigvects.cols() == 0 || max_modes <= 0)
+        return 0;
+    try {
+        std::set<ChNodeFEAbase*> internal;
+        for (auto& mm : s->modal)
+            if (mm.internal)
+                for (auto& n : mm.internal->GetNodes())
+                    internal.insert(n.get());
+        auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+        const int nv = (int)assembly.GetNumCoordsVelLevel();
+        s->sys.DescriptorPrepareInject();
+        auto desc = s->sys.GetSystemDescriptor();
+        const int nvar = (int)desc->CountActiveVariables();
+        if (nvar != nv || s->eigvects.rows() < nv)
+            return 0;
+
+        // Global mass matrix M
+        s->sys.LoadKRMMatrices(0, 0, 1);
+        desc->SetMassFactor(1);
+        ChSparsityPatternLearner spl_m(nvar, nvar);
+        desc->PasteMassKRMMatrixInto(spl_m);
+        ChSparseMatrix M(nvar, nvar);
+        spl_m.Apply(M);
+        M.setZeroValues();
+        desc->PasteMassKRMMatrixInto(M);
+
+        // Translational influence vectors (cols 0..2) and nodal position vectors for exact COM
+        Eigen::MatrixXd R = Eigen::MatrixXd::Zero(nv, 6);
+        Eigen::MatrixXd Xpos = Eigen::MatrixXd::Zero(nv, 3);
+        auto mark_trans = [&](ChVariables& v, const ChVector3d& p) {
+            if (!v.IsActive())
+                return;
+            const int o = (int)v.GetOffset();
+            if (o >= 0 && o + 3 <= nv) {
+                R(o + 0, 0) = 1.0;
+                R(o + 1, 1) = 1.0;
+                R(o + 2, 2) = 1.0;
+                Xpos(o + 0, 0) = p.x();
+                Xpos(o + 1, 1) = p.y();
+                Xpos(o + 2, 2) = p.z();
+            }
+        };
+        for (auto& b : s->bodies)
+            if (b && !b->IsFixed())
+                mark_trans(b->Variables(), b->GetPos());
+        for (auto& nb : s->nodes) {
+            if (!nb || nb->IsFixed() || internal.count(nb.get()))
+                continue;
+            if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb))
+                mark_trans(nr->Variables(), nr->GetPos());
+            else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb))
+                mark_trans(nx->Variables(), nx->GetPos());
+        }
+
+        // System center of mass from M * R_trans
+        Eigen::MatrixXd MR_tr = M * R.leftCols(3);
+        ChVector3d com(0, 0, 0);
+        for (int a = 0; a < 3; ++a) {
+            const double mt = R.col(a).dot(MR_tr.col(a));
+            if (total_mass_out)
+                total_mass_out[a] = mt;
+            if (mt > 1e-18)
+                com[a] = Xpos.col(a).dot(MR_tr.col(a)) / mt;
+        }
+
+        // Rotational rigid-body influence vectors about system COM (cols 3..5: Rx, Ry, Rz).
+        // Velocity coordinates are [v_abs(3), omega_local(3)] for bodies and ChNodeFEAxyzrot.
+        const ChVector3d axes[3] = {ChVector3d(1, 0, 0), ChVector3d(0, 1, 0), ChVector3d(0, 0, 1)};
+        auto mark_rot = [&](ChVariables& v, const ChVector3d& p, const ChMatrix33<>* Rmat) {
+            if (!v.IsActive())
+                return;
+            const int o = (int)v.GetOffset();
+            const int dof = (int)v.GetDOF();
+            if (o < 0 || o + 3 > nv)
+                return;
+            const ChVector3d d = p - com;
+            for (int a = 0; a < 3; ++a) {
+                const ChVector3d vel = Vcross(axes[a], d);
+                R(o + 0, 3 + a) = vel.x();
+                R(o + 1, 3 + a) = vel.y();
+                R(o + 2, 3 + a) = vel.z();
+                if (Rmat && dof >= 6 && o + 6 <= nv) {
+                    const ChVector3d wl = Rmat->transpose() * axes[a];
+                    R(o + 3, 3 + a) = wl.x();
+                    R(o + 4, 3 + a) = wl.y();
+                    R(o + 5, 3 + a) = wl.z();
+                }
+            }
+        };
+        for (auto& b : s->bodies)
+            if (b && !b->IsFixed()) {
+                const ChMatrix33<> Rmat = b->GetRotMat();
+                mark_rot(b->Variables(), b->GetPos(), &Rmat);
+            }
+        for (auto& nb : s->nodes) {
+            if (!nb || nb->IsFixed() || internal.count(nb.get()))
+                continue;
+            if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb)) {
+                const ChMatrix33<> Rmat = nr->GetRotMat();
+                mark_rot(nr->Variables(), nr->GetPos(), &Rmat);
+            } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
+                mark_rot(nx->Variables(), nx->GetPos(), nullptr);
+            }
+        }
+
+        Eigen::MatrixXd MR = M * R;
+        if (total_inertia_out) {
+            for (int a = 0; a < 3; ++a)
+                total_inertia_out[a] = R.col(3 + a).dot(MR.col(3 + a));
+        }
+
+        const int nm = (int)std::min<Eigen::Index>(s->eigvects.cols(), max_modes);
+        if (signed_pf_out) {
+            for (int k = 0; k < nm; ++k) {
+                const Eigen::VectorXcd phi = s->eigvects.col(k).head(nv);
+                const Eigen::VectorXcd Mphi = M * phi;
+                const double mk = std::abs(phi.dot(Mphi));
+                const double inv_sqrt_mk = mk > 1e-30 ? (1.0 / std::sqrt(mk)) : 0.0;
+                for (int j = 0; j < 6; ++j) {
+                    const std::complex<double> lc = phi.dot(MR.col(j).cast<std::complex<double>>());
+                    const double mag = std::abs(lc) * inv_sqrt_mk;
+                    signed_pf_out[6 * k + j] = (mag > 0.0) ? std::copysign(mag, lc.real()) : 0.0;
+                }
+            }
+        }
+
+        // Per-FE-part modal strain energy fractions U_{k,p} / U_k in [0, 1]
+        const int nparts = (part_strain_energy_out && max_parts > 0) ? std::min((int)s->parts.size(), max_parts) : 0;
+        if (part_strain_energy_out && nparts > 0) {
+            std::fill(part_strain_energy_out, part_strain_energy_out + (size_t)nm * (size_t)nparts, 0.0);
+            s->sys.LoadKRMMatrices(1, 0, 0);
+            desc->SetMassFactor(0);
+            ChSparsityPatternLearner spl_k(nvar, nvar);
+            desc->PasteMassKRMMatrixInto(spl_k);
+            ChSparseMatrix K(nvar, nvar);
+            spl_k.Apply(K);
+            K.setZeroValues();
+            desc->PasteMassKRMMatrixInto(K);
+
+            std::vector<double> u_tot(nm, 0.0);
+            for (int k = 0; k < nm; ++k) {
+                const Eigen::VectorXcd phi = s->eigvects.col(k).head(nv);
+                u_tot[k] = std::max(0.0, 0.5 * (phi.dot(K * phi)).real());
+            }
+
+            std::vector<double> u_part_sum(nm, 0.0);
+            struct VarSlice {
+                int loc;
+                int glob;
+                int dof;
+            };
+            std::vector<VarSlice> slices;
+            for (int p = 0; p < nparts; ++p) {
+                std::vector<double> u_p(nm, 0.0);
+                for (auto& el : s->parts[p].elems) {
+                    auto eg = std::dynamic_pointer_cast<ChElementGeneric>(el);
+                    if (!eg)
+                        continue;
+                    auto& kb = eg->Kstiffness();
+                    const auto& Ke = kb.GetMatrix();
+                    const int dim = (int)Ke.rows();
+                    if (dim <= 0 || (int)Ke.cols() != dim)
+                        continue;
+                    slices.clear();
+                    int loc = 0;
+                    const size_t nv_el = kb.GetNumVariables();
+                    for (size_t m = 0; m < nv_el; ++m) {
+                        ChVariables* v = kb.GetVariable((unsigned int)m);
+                        if (!v)
+                            continue;
+                        const int dof = (int)v->GetDOF();
+                        if (v->IsActive()) {
+                            const int glob = (int)v->GetOffset();
+                            if (glob >= 0 && glob + dof <= nv && loc + dof <= dim)
+                                slices.push_back({loc, glob, dof});
+                        }
+                        loc += dof;
+                    }
+                    if (slices.empty())
+                        continue;
+                    Eigen::VectorXcd phi_e(dim);
+                    for (int k = 0; k < nm; ++k) {
+                        phi_e.setZero();
+                        for (const auto& sl : slices)
+                            phi_e.segment(sl.loc, sl.dof) = s->eigvects.col(k).segment(sl.glob, sl.dof);
+                        const double ue = 0.5 * (phi_e.dot(Ke * phi_e)).real();
+                        if (ue > 0.0 && std::isfinite(ue))
+                            u_p[k] += ue;
+                    }
+                }
+                for (int k = 0; k < nm; ++k) {
+                    part_strain_energy_out[k * nparts + p] = u_p[k];
+                    u_part_sum[k] += u_p[k];
+                }
+            }
+            for (int k = 0; k < nm; ++k) {
+                const double denom = std::max(u_tot[k], u_part_sum[k]);
+                for (int p = 0; p < nparts; ++p) {
+                    part_strain_energy_out[k * nparts + p] =
+                        (denom > 1e-18) ? std::min(1.0, part_strain_energy_out[k * nparts + p] / denom) : 0.0;
+                }
+            }
+        }
+        return nm;
+    } catch (...) {
+        return 0;
+    }
+}
+
 int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase) {
     OMP_TRY
     s->lin.on = false;  // the mode shape moves the nodes away from the linear static state
@@ -688,39 +934,234 @@ int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase) {
 
 }  // extern "C"
 
+namespace {
+
+// Query available physical RAM for memory-budgeted frequency-response worker sizing.
+// Used only as an anti-oversubscription performance tuning default (overridable via
+// OMP_FREQ_MEM_BUDGET_MB).
+uint64_t QueryAvailableRamBytes() {
+#ifdef __APPLE__
+    uint64_t total = 0;
+    size_t len = sizeof(total);
+    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0)
+        total = 0;
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size > 0) {
+        vm_statistics64_data_t vm{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) ==
+            KERN_SUCCESS) {
+            uint64_t pages =
+                static_cast<uint64_t>(vm.free_count) + static_cast<uint64_t>(vm.inactive_count) +
+                static_cast<uint64_t>(vm.purgeable_count);
+            uint64_t avail = pages * static_cast<uint64_t>(page_size);
+            if (total > 0 && avail > total)
+                avail = total;
+            if (avail > 0)
+                return avail;
+        }
+    }
+    if (total > 0)
+        return total / 2;
+#elif defined(__linux__)
+    std::ifstream in("/proc/meminfo");
+    if (in) {
+        std::string key;
+        uint64_t val_kb = 0;
+        std::string unit;
+        uint64_t mem_avail = 0, mem_free = 0, buffers = 0, cached = 0;
+        bool has_avail = false;
+        while (in >> key >> val_kb) {
+            std::getline(in, unit);
+            if (key == "MemAvailable:") {
+                mem_avail = val_kb;
+                has_avail = true;
+            } else if (key == "MemFree:") {
+                mem_free = val_kb;
+            } else if (key == "Buffers:") {
+                buffers = val_kb;
+            } else if (key == "Cached:") {
+                cached = val_kb;
+            }
+        }
+        uint64_t avail_kb = has_avail ? mem_avail : (mem_free + buffers + cached);
+        if (avail_kb > 0)
+            return avail_kb * 1024ULL;
+    }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullAvailPhys > 0)
+        return static_cast<uint64_t>(st.ullAvailPhys);
+#endif
+    return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+}
+
+// Query current process resident memory / physical footprint in bytes (0 if unavailable).
+uint64_t QueryProcessFootprintBytes() {
+#ifdef __APPLE__
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+        if (vm_info.phys_footprint > 0)
+            return static_cast<uint64_t>(vm_info.phys_footprint);
+        return static_cast<uint64_t>(vm_info.resident_size);
+    }
+#elif defined(__linux__)
+    std::ifstream in("/proc/self/statm");
+    uint64_t size_pages = 0, res_pages = 0;
+    if (in >> size_pages >> res_pages) {
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size > 0)
+            return res_pages * static_cast<uint64_t>(page_size);
+    }
+#elif defined(_WIN32)
+    struct OmpProcMemCounters {
+        DWORD cb;
+        DWORD PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    };
+    using GetMemFn = BOOL(WINAPI*)(HANDLE, OmpProcMemCounters*, DWORD);
+    if (HMODULE k32 = GetModuleHandleA("kernel32.dll")) {
+        auto fn = reinterpret_cast<GetMemFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo"));
+        if (fn) {
+            OmpProcMemCounters pmc{};
+            pmc.cb = sizeof(pmc);
+            if (fn(GetCurrentProcess(), &pmc, sizeof(pmc)))
+                return static_cast<uint64_t>(pmc.WorkingSetSize);
+        }
+    }
+#endif
+    return 0ULL;
+}
+
+// Memory budget for concurrent frequency-response SparseLU workers.
+// Defaults to half of available physical RAM; override with OMP_FREQ_MEM_BUDGET_MB for tuning/testing.
+uint64_t FreqMemBudgetBytes(uint64_t avail_ram_bytes) {
+    if (const char* env = std::getenv("OMP_FREQ_MEM_BUDGET_MB")) {
+        char* end = nullptr;
+        double mb = std::strtod(env, &end);
+        if (end != env && std::isfinite(mb) && mb > 0.0) {
+            double bytes = mb * 1024.0 * 1024.0;
+            if (bytes >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                return std::numeric_limits<uint64_t>::max();
+            return std::max<uint64_t>(1024ULL * 1024ULL, static_cast<uint64_t>(bytes));
+        }
+    }
+    return std::max<uint64_t>(256ULL * 1024ULL * 1024ULL, avail_ram_bytes / 2ULL);
+}
+
+// Returns true when compressed ColMajor matrix A has a symmetric sparsity pattern:
+// every off-diagonal entry (r, c) has a matching transpose entry (c, r).
+bool HasSymmetricPattern(const Eigen::SparseMatrix<std::complex<double>, Eigen::ColMajor>& A) {
+    const int n = static_cast<int>(A.cols());
+    if (A.rows() != n)
+        return false;
+    const int* outer = A.outerIndexPtr();
+    const int* inner = A.innerIndexPtr();
+    for (int c = 0; c < n; ++c) {
+        const int begin = outer[c];
+        const int end = outer[c + 1];
+        for (int p = begin; p < end; ++p) {
+            const int r = inner[p];
+            if (r == c)
+                continue;
+            const int* r_begin = inner + outer[r];
+            const int* r_end = inner + outer[r + 1];
+            if (!std::binary_search(r_begin, r_end, c))
+                return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 struct OmpFreqJob {
     using C = std::complex<double>;
     using SpC = Eigen::SparseMatrix<C, Eigen::ColMajor>;
     int n = 0, m = 0;
     double eta = 0, kscale = 1;
-    std::vector<Eigen::Triplet<double>> tK, tM, tR, tC;
+    // Canonical compressed CSC template holding K + i*eta*K + kscale*(C + C^T) with explicit zeros
+    // at every (r, c) of M, Rd, and the diagonal so every frequency shares the exact same pattern.
+    SpC base_mat;
+    std::vector<double> val_m, val_r;
+    bool sym_pattern = false;
+    bool use_amd = false;
     std::vector<double> freqs, omega;
     Eigen::VectorXcd rhs;
-    // Per-worker SparseLU instances persisted across omp_freq_solve chunks so symbolic analysis runs once per worker.
+    // Per-frequency completion flags so all SparseLU worker buffers and linearized matrices
+    // are released immediately after the final chunk completes (independent of chunk ordering).
+    std::vector<uint8_t> solved;
+    int remaining = 0;
+    // Memory-budgeted worker cap measured from the first single-threaded probe factorization.
+    bool probed = false;
+    int worker_mem_cap = 0;
+    uint64_t bytes_per_worker = 0;
+    // Per-worker SparseLU instances persisted across omp_freq_solve chunks so symbolic analysis
+    // runs once per worker. Uses AMDOrdering on symmetric sparsity patterns (much lower fill-in on
+    // 3D FE meshes than COLAMD's A^T A ordering) and falls back to COLAMDOrdering when unsymmetric.
+    // Note: Z(w) = K - w^2 M + i(w R + eta K) is complex symmetric non-Hermitian (Z^T = Z != Z^H),
+    // so general SparseLU with partial pivoting is used rather than Hermitian SimplicialLDLT (L D L^H).
     struct WorkerLU {
-        Eigen::SparseLU<SpC, Eigen::COLAMDOrdering<int>> lu;
+        using LuAmd = Eigen::SparseLU<SpC, Eigen::AMDOrdering<int>>;
+        using LuColamd = Eigen::SparseLU<SpC, Eigen::COLAMDOrdering<int>>;
+        std::unique_ptr<LuAmd> lu_amd;
+        std::unique_ptr<LuColamd> lu_colamd;
+        bool use_amd = false;
         bool analyzed = false;
+
+        explicit WorkerLU(bool amd) : use_amd(amd) {
+            if (amd)
+                lu_amd = std::make_unique<LuAmd>();
+            else
+                lu_colamd = std::make_unique<LuColamd>();
+        }
+        Eigen::ComputationInfo factorize(const SpC& A) {
+            if (use_amd) {
+                if (!analyzed) {
+                    lu_amd->analyzePattern(A);
+                    analyzed = true;
+                }
+                lu_amd->factorize(A);
+                return lu_amd->info();
+            } else {
+                if (!analyzed) {
+                    lu_colamd->analyzePattern(A);
+                    analyzed = true;
+                }
+                lu_colamd->factorize(A);
+                return lu_colamd->info();
+            }
+        }
+        Eigen::VectorXcd solve(const Eigen::VectorXcd& b) const {
+            if (use_amd)
+                return lu_amd->solve(b);
+            return lu_colamd->solve(b);
+        }
+        Eigen::Index nnzFactors() const {
+            return use_amd ? (lu_amd->nnzL() + lu_amd->nnzU()) : (lu_colamd->nnzL() + lu_colamd->nnzU());
+        }
     };
     std::vector<std::unique_ptr<WorkerLU>> workers;
     SpC kkt(double w) const {
-        std::vector<Eigen::Triplet<C>> t;
-        t.reserve(tK.size() + tM.size() + tR.size() + 2 * tC.size() + n + m);
-        for (auto& e : tK)
-            t.emplace_back(e.row(), e.col(), C(e.value(), e.value() * eta));
-        for (auto& e : tM)
-            t.emplace_back(e.row(), e.col(), C(-w * w * e.value(), 0));
-        for (auto& e : tR)
-            t.emplace_back(e.row(), e.col(), C(0, w * e.value()));
-        for (auto& e : tC) {
-            t.emplace_back(e.row(), e.col(), C(kscale * e.value(), 0));
-            t.emplace_back(e.col(), e.row(), C(kscale * e.value(), 0));
+        SpC A = base_mat;
+        C* vals = A.valuePtr();
+        const double w2 = w * w;
+        const Eigen::Index nnz = A.nonZeros();
+        for (Eigen::Index p = 0; p < nnz; ++p) {
+            const double mv = val_m[(size_t)p];
+            const double rv = val_r[(size_t)p];
+            if (mv != 0.0 || rv != 0.0)
+                vals[p] += C(-w2 * mv, w * rv);
         }
-        // explicit zeros keep the pattern identical at every frequency (and give a diagonal entry)
-        for (int i = 0; i < n + m; i++)
-            t.emplace_back(i, i, C(0, 0));
-        SpC A(n + m, n + m);
-        A.setFromTriplets(t.begin(), t.end());
-        A.makeCompressed();
         return A;
     }
 };
@@ -729,6 +1170,9 @@ extern "C" {
 
 int omp_freq_prepare(OmpSys* s, const double* freqs, int nf, double eta) {
     OMP_TRY
+    s->freq_job.reset();
+    if (nf <= 0 || !freqs)
+        throw std::runtime_error("frequency response requires at least one frequency");
     if (s->multicore)
         throw std::runtime_error("the frequency-domain study needs the standard Chrono system (Run Setup → Multicore: Off)");
     double t_orig = s->sys.GetChTime();
@@ -814,15 +1258,65 @@ int omp_freq_prepare(OmpSys* s, const double* freqs, int nf, double eta) {
         kscale += std::abs(K.coeff(i, i)) + std::abs(M.coeff(i, i));
     kscale = n > 0 && kscale > 0 ? kscale / n : 1.0;
     auto job = std::make_shared<OmpFreqJob>();
-    auto add = [&](const ChSparseMatrix& A, int r0_, int c0_, std::vector<Eigen::Triplet<double>>& out) {
-        for (int k = 0; k < A.outerSize(); ++k)
-            for (ChSparseMatrix::InnerIterator it(A, k); it; ++it)
-                out.emplace_back(r0_ + (int)it.row(), c0_ + (int)it.col(), it.value());
-    };
-    add(K, 0, 0, job->tK);
-    add(M, 0, 0, job->tM);
-    add(Rd, 0, 0, job->tR);
-    add(Cq, n, 0, job->tC);
+    {
+        using C = OmpFreqJob::C;
+        std::vector<Eigen::Triplet<C>> t;
+        t.reserve((size_t)K.nonZeros() + (size_t)M.nonZeros() + (size_t)Rd.nonZeros() +
+                  2 * (size_t)Cq.nonZeros() + (size_t)(n + m));
+        for (int k = 0; k < K.outerSize(); ++k)
+            for (ChSparseMatrix::InnerIterator it(K, k); it; ++it)
+                t.emplace_back((int)it.row(), (int)it.col(), C(it.value(), it.value() * eta));
+        for (int k = 0; k < M.outerSize(); ++k)
+            for (ChSparseMatrix::InnerIterator it(M, k); it; ++it)
+                t.emplace_back((int)it.row(), (int)it.col(), C(0.0, 0.0));
+        for (int k = 0; k < Rd.outerSize(); ++k)
+            for (ChSparseMatrix::InnerIterator it(Rd, k); it; ++it)
+                t.emplace_back((int)it.row(), (int)it.col(), C(0.0, 0.0));
+        for (int k = 0; k < Cq.outerSize(); ++k)
+            for (ChSparseMatrix::InnerIterator it(Cq, k); it; ++it) {
+                const int r = n + (int)it.row(), c = (int)it.col();
+                const C v(kscale * it.value(), 0.0);
+                t.emplace_back(r, c, v);
+                t.emplace_back(c, r, v);
+            }
+        // explicit zeros keep the pattern identical at every frequency (and give a diagonal entry)
+        for (int i = 0; i < n + m; i++)
+            t.emplace_back(i, i, C(0.0, 0.0));
+        job->base_mat.resize(n + m, n + m);
+        job->base_mat.setFromTriplets(t.begin(), t.end());
+        job->base_mat.makeCompressed();
+    }
+    {
+        const Eigen::Index nnz = job->base_mat.nonZeros();
+        job->val_m.assign((size_t)nnz, 0.0);
+        job->val_r.assign((size_t)nnz, 0.0);
+        const int* outer = job->base_mat.outerIndexPtr();
+        const int* inner = job->base_mat.innerIndexPtr();
+        auto scatter = [&](const ChSparseMatrix& src, std::vector<double>& dst) {
+            for (int k = 0; k < src.outerSize(); ++k) {
+                for (ChSparseMatrix::InnerIterator it(src, k); it; ++it) {
+                    const int r = (int)it.row(), c = (int)it.col();
+                    const int* begin = inner + outer[c];
+                    const int* end = inner + outer[c + 1];
+                    const int* pos = std::lower_bound(begin, end, r);
+                    if (pos != end && *pos == r)
+                        dst[(size_t)(pos - inner)] += it.value();
+                }
+            }
+        };
+        scatter(M, job->val_m);
+        scatter(Rd, job->val_r);
+    }
+    job->sym_pattern = HasSymmetricPattern(job->base_mat);
+    // Eigen::SparseLU works best with COLAMDOrdering by default (AMDOrdering can degrade severely on
+    // 3D Tet4 meshes inside Eigen's supernodal LU); allow explicit opt-in via OMP_FREQ_ORDERING=amd.
+    job->use_amd = false;
+    if (const char* ord_env = std::getenv("OMP_FREQ_ORDERING")) {
+        if (std::strcmp(ord_env, "amd") == 0 || std::strcmp(ord_env, "AMD") == 0)
+            job->use_amd = true;
+        else if (std::strcmp(ord_env, "colamd") == 0 || std::strcmp(ord_env, "COLAMD") == 0)
+            job->use_amd = false;
+    }
     job->n = n;
     job->m = m;
     job->eta = eta;
@@ -833,6 +1327,8 @@ int omp_freq_prepare(OmpSys* s, const double* freqs, int nf, double eta) {
         job->omega[k] = 2.0 * CH_PI * freqs[k];
     job->rhs = Eigen::VectorXcd::Zero(n + m);
     job->rhs.head(n) = F;
+    job->solved.assign((size_t)nf, 0);
+    job->remaining = nf;
     s->eigvects.resize(n, nf);
     s->eigvects.setZero();
     s->resp_omega = job->omega;
@@ -854,54 +1350,154 @@ int omp_freq_solve(OmpSys* s, int k0, int k1) {
         return 0;
     using SpC = OmpFreqJob::SpC;
     int n = job->n;
-    // frequencies are independent: solve them in parallel within this system's thread budget,
-    // each worker reusing its SparseLU symbolic factorization across frequencies and across chunks
     const int max_threads = std::max(1, s->threads);
-    const int nthreads = std::max(1, std::min<int>(cnt, max_threads));
-    while ((int)job->workers.size() < nthreads)
-        job->workers.push_back(std::make_unique<OmpFreqJob::WorkerLU>());
-    std::vector<std::string> errors(nthreads);
-    auto run_worker = [&](int th) {
-        try {
-            auto& w = *job->workers[(size_t)th];
-            for (int k = k0 + th; k < k1; k += nthreads) {
-                if (s->Cancelled())
-                    return;
-                SpC A = job->kkt(job->omega[k]);
-                if (!w.analyzed) {
-                    w.lu.analyzePattern(A);
-                    w.analyzed = true;
-                }
-                w.lu.factorize(A);
-                if (w.lu.info() != Eigen::Success)
-                    throw std::runtime_error("the linearized system is singular at " + std::to_string(job->freqs[k]) +
-                                             " Hz (a motion that no support, spring, mass or damping resists, e.g. a "
-                                             "free rigid-body motion at 0 Hz)");
-                Eigen::VectorXcd x = w.lu.solve(job->rhs);
-                for (int i = 0; i < n; i++)
-                    s->eigvects(i, k) = x(i);
-            }
-        } catch (const std::exception& e) {
-            errors[th] = e.what();
-        } catch (...) {
-            errors[th] = "unknown error in omp_freq_solve";
-        }
+    int unsolved_in_chunk = 0;
+    for (int k = k0; k < k1; k++)
+        if (!job->solved[(size_t)k])
+            unsolved_in_chunk++;
+    const bool is_final_chunk = (unsolved_in_chunk == job->remaining);
+
+    auto singular_msg = [&](int k) {
+        return "the linearized system is singular at " + std::to_string(job->freqs[k]) +
+               " Hz (a motion that no support, spring, mass or damping resists, e.g. a "
+               "free rigid-body motion at 0 Hz)";
     };
-    if (nthreads == 1) {
-        run_worker(0);
-    } else {
-        std::vector<std::thread> pool;
-        pool.reserve((size_t)nthreads);
-        for (int th = 0; th < nthreads; th++)
-            pool.emplace_back(run_worker, th);
-        for (auto& t : pool)
-            t.join();
+
+    // On the first frequency of a sweep, factorize one frequency single-threaded first so we
+    // measure the actual SparseLU factor footprint (nnzL + nnzU + Eigen memInit floor + process
+    // RSS delta) and size concurrent workers to fit comfortably within the host memory budget
+    // (half of available RAM by default, or OMP_FREQ_MEM_BUDGET_MB).
+    int par_k0 = k0;
+    if (!job->probed) {
+        if (s->Cancelled()) {
+            s->freq_job.reset();
+            job.reset();
+            throw std::runtime_error("stopped by user");
+        }
+        const uint64_t avail_before = QueryAvailableRamBytes();
+        const uint64_t rss_before = QueryProcessFootprintBytes();
+        if (job->workers.empty())
+            job->workers.push_back(std::make_unique<OmpFreqJob::WorkerLU>(job->use_amd));
+        auto& w0 = *job->workers[0];
+        SpC A0 = job->kkt(job->omega[k0]);
+        const Eigen::Index dim = A0.rows();
+        const Eigen::Index annz = A0.nonZeros();
+        if (w0.factorize(A0) != Eigen::Success) {
+            s->freq_job.reset();
+            job.reset();
+            throw std::runtime_error(singular_msg(k0));
+        }
+        Eigen::VectorXcd x0 = w0.solve(job->rhs);
+        for (int i = 0; i < n; i++)
+            s->eigvects(i, k0) = x0(i);
+        const uint64_t rss_after = QueryProcessFootprintBytes();
+        const uint64_t rss_delta = (rss_after > rss_before) ? (rss_after - rss_before) : 0ULL;
+        const uint64_t nnz_lu = static_cast<uint64_t>(std::max<Eigen::Index>(0, w0.nnzFactors()));
+        const uint64_t factor_bytes = nnz_lu * static_cast<uint64_t>(sizeof(OmpFreqJob::C) + sizeof(int));
+        // Eigen::SparseLU::memInit pre-allocates fillfactor(=20)*annz for lusup, ucol, usub and
+        // 5*annz for lsub, plus input matrix copy and panel workspaces.
+        const uint64_t init_floor_bytes =
+            static_cast<uint64_t>(annz) * static_cast<uint64_t>(40 * sizeof(OmpFreqJob::C) + 25 * sizeof(int)) +
+            static_cast<uint64_t>(dim) * static_cast<uint64_t>(32 * sizeof(OmpFreqJob::C) + 48 * sizeof(int));
+        const uint64_t raw_worker = std::max({factor_bytes, init_floor_bytes, rss_delta, static_cast<uint64_t>(1024)});
+        // 1.5x safety multiplier accounts for 1.5x geometric expansion copies inside SparseLU::expand()
+        // and transient panel workspace across concurrent workers.
+        job->bytes_per_worker = static_cast<uint64_t>(static_cast<double>(raw_worker) * 1.5);
+        const uint64_t budget_bytes = FreqMemBudgetBytes(avail_before);
+        const uint64_t allowed =
+            std::max<uint64_t>(1ULL, budget_bytes / std::max<uint64_t>(1ULL, job->bytes_per_worker));
+        job->worker_mem_cap = static_cast<int>(
+            std::min<uint64_t>(static_cast<uint64_t>(std::numeric_limits<int>::max()), allowed));
+        job->probed = true;
+        par_k0 = k0 + 1;
+        if (std::getenv("OMP_FREQ_VERBOSE") != nullptr) {
+            std::fprintf(
+                stderr,
+                "omp_freq_solve: ordering=%s (sym=%d) dim=%lld annz=%lld nnzLU=%llu "
+                "raw=%.1f MB est/worker=%.1f MB budget=%.1f MB avail=%.1f MB -> cap=%d (req=%d)\n",
+                job->use_amd ? "AMD" : "COLAMD", job->sym_pattern ? 1 : 0, (long long)dim, (long long)annz,
+                (unsigned long long)nnz_lu, (double)raw_worker / (1024.0 * 1024.0),
+                (double)job->bytes_per_worker / (1024.0 * 1024.0), (double)budget_bytes / (1024.0 * 1024.0),
+                (double)avail_before / (1024.0 * 1024.0), std::min(max_threads, job->worker_mem_cap), max_threads);
+        }
     }
-    if (s->Cancelled())
-        throw std::runtime_error("stopped by user");
-    for (auto& e : errors)
-        if (!e.empty())
-            throw std::runtime_error(e);
+
+    const int par_cnt = k1 - par_k0;
+    if (par_cnt > 0) {
+        // frequencies are independent: solve them in parallel within both this system's thread
+        // budget and the measured memory-budgeted worker cap, each worker reusing its SparseLU
+        // symbolic factorization across frequencies and across chunks
+        const int mem_cap = job->worker_mem_cap > 0 ? job->worker_mem_cap : max_threads;
+        const int nthreads = std::max(1, std::min<int>(par_cnt, std::min(max_threads, mem_cap)));
+        // If this chunk covers all remaining unsolved frequencies and needs fewer workers than
+        // prior chunks, release the surplus SparseLU factorizations before starting the final chunk.
+        if (is_final_chunk && (int)job->workers.size() > nthreads) {
+            job->workers.resize((size_t)nthreads);
+            job->workers.shrink_to_fit();
+        }
+        while ((int)job->workers.size() < nthreads)
+            job->workers.push_back(std::make_unique<OmpFreqJob::WorkerLU>(job->use_amd));
+        std::vector<std::string> errors((size_t)nthreads);
+        auto run_worker = [&](int th) {
+            try {
+                auto& w = *job->workers[(size_t)th];
+                for (int k = par_k0 + th; k < k1; k += nthreads) {
+                    if (s->Cancelled())
+                        break;
+                    SpC A = job->kkt(job->omega[k]);
+                    if (w.factorize(A) != Eigen::Success)
+                        throw std::runtime_error(singular_msg(k));
+                    Eigen::VectorXcd x = w.solve(job->rhs);
+                    for (int i = 0; i < n; i++)
+                        s->eigvects(i, k) = x(i);
+                }
+            } catch (const std::exception& e) {
+                errors[(size_t)th] = e.what();
+            } catch (...) {
+                errors[(size_t)th] = "unknown error in omp_freq_solve";
+            }
+            // On the final chunk, release this worker's SparseLU factor immediately when its
+            // frequencies finish instead of holding it while waiting for sibling threads to join.
+            if (is_final_chunk)
+                job->workers[(size_t)th].reset();
+        };
+        if (nthreads == 1) {
+            run_worker(0);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t)nthreads);
+            for (int th = 0; th < nthreads; th++)
+                pool.emplace_back(run_worker, th);
+            for (auto& t : pool)
+                t.join();
+        }
+        if (s->Cancelled()) {
+            s->freq_job.reset();
+            job.reset();
+            throw std::runtime_error("stopped by user");
+        }
+        for (auto& e : errors)
+            if (!e.empty()) {
+                s->freq_job.reset();
+                job.reset();
+                throw std::runtime_error(e);
+            }
+    }
+    for (int k = k0; k < k1; k++) {
+        if (!job->solved[(size_t)k]) {
+            job->solved[(size_t)k] = 1;
+            job->remaining--;
+        }
+    }
+    if (job->remaining <= 0) {
+        // Every frequency in the sweep has been solved: release all per-worker SparseLU
+        // factorizations and linearized matrix buffers immediately so subsequent coupled
+        // stages (e.g. acoustic WBM) do not inherit resident LU memory. Solved complex
+        // displacements remain in s->eigvects (with s->resp_omega and s->x0) for
+        // omp_freq_maxabs / omp_freq_show / ODS / WBM velocity extraction.
+        s->freq_job.reset();
+        job.reset();
+    }
     return 0;
     OMP_CATCH(-1)
 }
@@ -953,6 +1549,11 @@ double omp_freq_maxabs(OmpSys* s, int k) {
 }
 
 void omp_modal_restore(OmpSys* s) {
+    if (!s)
+        return;
+    // Defensively drop any unfinished frequency-response solver state on restore; post-processing
+    // queries (omp_freq_show / omp_freq_maxabs) read only s->eigvects, s->resp_omega and s->x0.
+    s->freq_job.reset();
     if (!s->have_x0)
         return;
     s->lin.on = false;

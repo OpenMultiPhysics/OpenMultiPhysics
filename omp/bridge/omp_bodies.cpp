@@ -719,6 +719,83 @@ struct OmpContactStats : public ChContactContainer::ReportContactCallback {
         return true;
     }
 };
+
+// Tangential friction force statistics and sliding-contact detection (|Ft| >= 0.99 * mu * Fn or nonzero slip).
+struct OmpContactFrictionStats : public ChContactContainer::ReportContactCallback {
+    const ChContactable* target = nullptr;
+    int matched = 0;
+    int sliding = 0;
+    double tang_sum = 0.0;
+    double tang_max = 0.0;
+
+    static double ContactableFriction(ChContactable* obj) {
+        if (auto* b = dynamic_cast<ChBody*>(obj)) {
+            if (auto cm = b->GetCollisionModel()) {
+                for (const auto& inst : cm->GetShapeInstances()) {
+                    if (inst.shape && inst.shape->GetMaterial()) {
+                        const double mu = inst.shape->GetMaterial()->GetSlidingFriction();
+                        return mu >= 0.0 ? mu : inst.shape->GetMaterial()->GetStaticFriction();
+                    }
+                }
+            }
+        }
+        return -1.0;
+    }
+
+    static ChVector3d ContactableVelAt(ChContactable* obj, const ChVector3d& p, bool& ok) {
+        if (auto* b = dynamic_cast<ChBody*>(obj)) {
+            ok = true;
+            return b->GetPosDt() + Vcross(b->GetAngVelParent(), p - b->GetPos());
+        }
+        ok = false;
+        return VNULL;
+    }
+
+    bool OnReportContact(const ChVector3d& pA,
+                         const ChVector3d& pB,
+                         const ChMatrix33<>& plane_coord,
+                         double,
+                         double,
+                         const ChVector3d& react_forces,
+                         const ChVector3d&,
+                         ChContactable* objA,
+                         ChContactable* objB,
+                         int) override {
+        if (target && objA != target && objB != target)
+            return true;
+        ++matched;
+        const double fn = std::abs(react_forces.x());
+        const double ft = std::hypot(react_forces.y(), react_forces.z());
+        tang_sum += ft;
+        tang_max = std::max(tang_max, ft);
+        if (fn > 1e-12) {
+            const double muA = ContactableFriction(objA);
+            const double muB = ContactableFriction(objB);
+            double mu = -1.0;
+            if (muA >= 0.0 && muB >= 0.0)
+                mu = 0.5 * (muA + muB);
+            else if (muA >= 0.0)
+                mu = muA;
+            else if (muB >= 0.0)
+                mu = muB;
+            bool is_sliding = (mu > 1e-9 && ft >= 0.99 * mu * fn);
+            if (!is_sliding) {
+                bool okA = false, okB = false;
+                const ChVector3d vA = ContactableVelAt(objA, pA, okA);
+                const ChVector3d vB = ContactableVelAt(objB, pB, okB);
+                if (okA && okB) {
+                    const ChVector3d v_loc = plane_coord.transpose() * (vB - vA);
+                    const double v_slip = std::hypot(v_loc.y(), v_loc.z());
+                    if (v_slip > 1e-4 && (ft > 1e-12 || mu <= 1e-9))
+                        is_sliding = true;
+                }
+            }
+            if (is_sliding)
+                ++sliding;
+        }
+        return true;
+    }
+};
 }  // namespace
 
 extern "C" {
@@ -741,6 +818,36 @@ void omp_contact_stats(OmpSys* s, int body, double out[5]) {
         out[4] = cb->n_target;
     } catch (...) {
     }
+}
+
+int omp_contact_friction_stats(OmpSys* s, int body_id, double* tang_sum, double* tang_max, int* sliding_count) {
+    if (tang_sum)
+        *tang_sum = 0.0;
+    if (tang_max)
+        *tang_max = 0.0;
+    if (sliding_count)
+        *sliding_count = 0;
+    if (!s)
+        return 0;
+    return omp_guarded(s, 0, [&]() -> int {
+        auto cc = s->sys.GetContactContainer();
+        if (!cc)
+            return 0;
+        auto cb = chrono_types::make_shared<OmpContactFrictionStats>();
+        if (body_id >= 0) {
+            if (body_id >= (int)s->bodies.size())
+                return 0;
+            cb->target = s->bodies[body_id].get();
+        }
+        cc->ReportAllContacts(cb);
+        if (tang_sum)
+            *tang_sum = cb->tang_sum;
+        if (tang_max)
+            *tang_max = cb->tang_max;
+        if (sliding_count)
+            *sliding_count = cb->sliding;
+        return cb->matched;
+    });
 }
 
 double omp_elastic_energy(OmpSys* s) {

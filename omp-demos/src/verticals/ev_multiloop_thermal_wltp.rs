@@ -5,16 +5,19 @@ use crate::prelude::*;
 ///    and a liquid-to-liquid heat-recovery exchanger (`DriveToBattHX`) harvesting e-drive waste heat;
 /// 2) SiC inverter + traction motor ethylene-glycol 50 % liquid loop with heat-recovery HX & radiator;
 /// 3) Cabin R-1234yf heat-pump HVAC loop with variable-speed PID compressor, outdoor moist-air frost/
-///    condensation coil (`th_moist_coil`), and dual-zone (`FrontCabinZone` + `RearCabinZone`) cabin;
+///    condensation coil (`th_moist_coil`), drive-loop waste-heat chiller (`DriveChiller` -> `EvapChillerNode`),
+///    and dual-zone (`FrontCabinZone` + `RearCabinZone`) cabin;
 /// 4) Li-ion cycle + calendar capacity-fade monitor (`ctl_life_battery`) across the WLTP drive duty.
 ///
 /// Analytic / balance checks:
 /// - Battery pack energy balance: ∫ P_loss(t) dt + ∫ Q_recover dt + ∫ P_pump dt = C_pack ΔT + ∫ Q_rad dt.
 /// - Dual-zone cabin steady heat loss at 21 °C in 5 °C ambient:
 ///   Q_loss = (G_front + G_rear) * (21 - 5) = (20 + 15) * 16 = 560 W; at steady state the R-1234yf
-///   heat-pump condenser delivers ~560 W at COP_h ~ 3.5–4.5 (electrical draw ~140 W).
-/// - Drive loop steady-state rejection: DriveRadiator heat + DriveToBattHX heat equals mean
-///   Inverter + Motor loss + DrivePump loss.
+///   heat-pump condenser delivers ~560 W at COP_h ~ 3.5–4.5 (electrical draw ~140 W) while its
+///   evaporator harvests e-drive coolant waste heat via `DriveChiller` + `EvapChillerNode` and
+///   supplemental outdoor air via `AmbientAirCoupling`.
+/// - Drive loop steady-state rejection: DriveRadiator heat + DriveToBattHX heat + DriveChiller heat
+///   equals mean Inverter + Motor loss + DrivePump loss.
 pub fn build() -> Project {
     let mut b = B::new(
         "EV multi-loop thermal management - battery, drive unit and cabin heat pump (WLTP)",
@@ -26,12 +29,14 @@ DriveToBattHX recovering e-drive waste heat in winter, 30 °C wax thermostat Bat
 BattRadiator) with a Li-ion cycle+calendar aging monitor (PackFadeMonitor, ctl_life_battery). \
 (2) Electric drive loop: SiC Inverter and traction Motor dissipating WLTP-correlated losses into an \
 Ethylene glycol 50 % loop (DriveTank, DrivePump, InverterPlate, MotorJacket, secondary side of DriveToBattHX, \
-and DriveRadiator). \
+DriveChiller supplying waste heat to the cabin heat pump, and DriveRadiator). \
 (3) Cabin heat-pump HVAC: R-1234yf vapor-compression heat pump (CabinHPComp modulated by CabinPID to \
 hold FrontCabinZone at 21 °C = 294.15 K, CabinCondenser, CabinTXV, AmbientEvap with OutdoorFrostCoil \
-th_moist_coil at 5 °C / 80 % RH) heating a two-zone cabin (FrontCabinZone + RearCabinZone linked by \
-80 W/K air mixing). Analytic checks: steady dual-zone cabin shell loss is (20 + 15) W/K × 16 K = 560 W; \
-each hydraulic loop conserves mass and thermal energy across DriveToBattHX and both radiators.",
+th_moist_coil at 80 % RH) whose evaporator heat interface connects through EvapChillerNode to DriveChiller \
+(closing all three thermal loops) with supplemental outdoor ambient air coupling (AmbientAirCoupling), \
+heating a two-zone cabin (FrontCabinZone + RearCabinZone linked by 80 W/K air mixing). Analytic checks: \
+steady dual-zone cabin shell loss is (20 + 15) W/K × 16 K = 560 W; each hydraulic loop conserves mass \
+and thermal energy across DriveToBattHX, DriveChiller, and both radiators.",
     );
 
     let t_amb = 278.15; // 5 °C winter ambient
@@ -164,14 +169,15 @@ each hydraulic loop conserves mass and thermal energy across DriveToBattHX and b
     let d_pump = b.add("hyd_pump", "DrivePump", 360.0, 480.0, &[("speed", fc(2800.0)), ("h0", n(12.0)), ("q_max", n(50.0)), ("q_bep", n(25.0)), ("eta_peak", n(0.65))]);
     let inv_plate = b.add("hyd_cold_plate", "InverterPlate", 540.0, 480.0, &[("mode", ch("Bench (rated conductance)")), ("ua", n(450.0)), ("q_rated", n(12.0)), ("dp_rated", n(10.0))]);
     let mot_plate = b.add("hyd_cold_plate", "MotorJacket", 740.0, 480.0, &[("mode", ch("Bench (rated conductance)")), ("ua", n(600.0)), ("q_rated", n(12.0)), ("dp_rated", n(14.0))]);
+    let d_chiller = b.add("hyd_cold_plate", "DriveChiller", 920.0, 480.0, &[("mode", ch("Bench (rated conductance)")), ("ua", n(450.0)), ("q_rated", n(12.0)), ("dp_rated", n(6.0))]);
     let d_rad = b.add(
         "hyd_hx",
         "DriveRadiator",
-        1040.0,
+        1100.0,
         480.0,
         &[("secondary", ch("Air stream")), ("ua", n(1100.0)), ("share", n(0.2)), ("q_rated", n(12.0)), ("dp_rated", n(9.0)), ("T_air", fc(t_amb)), ("air_flow", fc(0.9)), ("air_rated", n(0.9))],
     );
-    let d_ret = b.add("hyd_junction", "DriveReturn", 1260.0, 480.0, &[("vol", n(0.05))]);
+    let d_ret = b.add("hyd_junction", "DriveReturn", 1280.0, 480.0, &[("vol", n(0.05))]);
 
     let inv_mass = b.add("th_mass", "InverterMass", 540.0, 620.0, &[("c", n(6.0e3)), ("T0", n(t_init_cool))]);
     let inv_loss = b.add("th_heat_source", "InverterLoss", 380.0, 620.0, &[("P", f(FnSpec::Table { pts: tile(&inv_pat) }))]);
@@ -182,7 +188,8 @@ each hydraulic loop conserves mass and thermal energy across DriveToBattHX and b
     b.con(d_pump, "out", inv_plate, "in");
     b.con(inv_plate, "out", mot_plate, "in");
     b.con(mot_plate, "out", hx_rec, "in2");
-    b.con(hx_rec, "out2", d_rad, "in");
+    b.con(hx_rec, "out2", d_chiller, "in");
+    b.con(d_chiller, "out", d_rad, "in");
     b.con(d_rad, "out", d_ret, "node");
     b.con(d_ret, "node", d_tank, "node");
     b.con(inv_plate, "heat", inv_mass, "node");
@@ -233,12 +240,14 @@ each hydraulic loop conserves mass and thermal energy across DriveToBattHX and b
     let cabin_rear = b.add("th_mass", "RearCabinZone", 740.0, 960.0, &[("c", n(2.5e4)), ("T0", n(t_amb))]);
     let shell_f = b.add("th_conduction", "FrontShellLoss", 580.0, 1080.0, &[("mode", ch("Thermal conductance")), ("g", n(20.0))]);
     let shell_r = b.add("th_conduction", "RearShellLoss", 860.0, 1080.0, &[("mode", ch("Thermal conductance")), ("g", n(15.0))]);
-    let outdoor = b.add("th_temperature", "OutdoorAmbient", 980.0, 960.0, &[("T", fc(t_amb))]);
+    let outdoor = b.add("th_temperature", "OutdoorAmbient", 1040.0, 1020.0, &[("T", fc(t_amb))]);
+    let evap_node = b.add("th_mass", "EvapChillerNode", 1040.0, 660.0, &[("c", n(1.5e4)), ("T0", n(t_init_cool))]);
+    let amb_link = b.add("th_conduction", "AmbientAirCoupling", 1180.0, 880.0, &[("mode", ch("Thermal conductance")), ("g", n(120.0))]);
     let frost = b.add(
         "th_moist_coil",
         "OutdoorFrostCoil",
-        1140.0,
-        800.0,
+        1220.0,
+        740.0,
         &[
             ("rh", fc(0.80)),
             ("area", n(8.0)),
@@ -258,8 +267,11 @@ each hydraulic loop conserves mass and thermal energy across DriveToBattHX and b
     b.con(shell_f, "b", outdoor, "node");
     b.con(shell_r, "a", cabin_rear, "node");
     b.con(shell_r, "b", outdoor, "node");
-    b.con(hp_evap, "heat", outdoor, "node");
-    b.con(frost, "air", outdoor, "node");
+    b.con(d_chiller, "heat", evap_node, "node");
+    b.con(hp_evap, "heat", evap_node, "node");
+    b.con(frost, "air", evap_node, "node");
+    b.con(amb_link, "a", evap_node, "node");
+    b.con(amb_link, "b", outdoor, "node");
 
     b.add(
         "ctl_pid",

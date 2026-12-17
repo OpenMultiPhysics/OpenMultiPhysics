@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 /// 2. X-axis ballscrew servo feed tracking (`ctl_pid` + `motor_lin`) driving the real FabKit
 ///    `Table` (28.45 kg) along its `Saddle` prismatic guideway while the real `Spindle` spins at
 ///    5172 rpm (541.6 rad/s).
-/// 3. Spindle bearing friction thermal-growth network (`th_heat_source` -> `th_mass` -> `th_convection`).
+/// 3. Live speed- and cutting-force-driven spindle bearing friction thermal-growth network
+///    (`SpindleSpeedSens` + `CutForceMag` -> `BearingPowerCalc` -> `BearingHeatAct` -> `BearingLoss`
+///    -> `SpindleHousing` -> `CoolantJacket`).
 ///
 /// Analytic checks (Tlusty & Polacek 1963; Altintas & Budak 1995; Altintas 2012 Ch. 4):
 /// - Spindle tool-tip modal parameters: m = 2.0 kg, k_x = 5.0 MN/m (f_nx = 251.6 Hz, ω_nx = 1581.1 rad/s),
@@ -26,10 +28,10 @@ use std::collections::BTreeMap;
 ///     x_ss = a·K_f·h_0 / k_x = 5.0 µm and y_ss = a·K_t·h_0 / k_y = 12.5 µm (h_0 = 0.10 mm/tooth).
 ///   * Case 1 (a_p = 3.0 mm > 1.66 mm, a·K_f = 7.5×10⁵ N/m): regenerative instability grows at
 ///     f_c ≈ 262 Hz into an out-of-cut chatter limit cycle (> 100 µm peak-to-peak).
-/// - Spindle bearing contact thermal-growth network: P_brg = 180 W into local bearing-race thermal
-///   capacitance C = 0.90 J/K cooled by jacket conductance h·A = 18 W/K gives thermal time constant
-///   τ = C/(h·A) = 0.050 s, reaching ΔT(0.15 s) = 10.0·(1 − e⁻³) = 9.50 K (95% of steady ΔT_ss = 10.0 K,
-///   corresponding to Δz_th = α·L·ΔT_ss = 30 µm over a 0.25 m steel spindle).
+/// - Spindle bearing contact thermal-growth network: live Palmgren-type friction power
+///   P_brg = |ω|·(0.28 + 0.0006·√(F_x² + F_y²)) gives ~177 W during the Case 0 stable cut (F_r ≈ 79 N,
+///   ΔT(0.15 s) ≈ 9.4 K, ΔT_ss ≈ 9.9 K for C = 0.90 J/K, h·A = 18 W/K, τ = 0.050 s) and spikes
+///   significantly higher during Case 1 chatter.
 /// - X-axis ballscrew PID servo tracks a 0 -> 12.0 mm feed ramp (0..0.07 s) and settles cleanly to
 ///   12.00 mm during the 0.07..0.15 s hold (`|err| < 0.1 mm`).
 pub fn build() -> Project {
@@ -45,14 +47,17 @@ pub fn build() -> Project {
          beneath the raised FabKit `Spindle` nose (541.6 rad/s = 5172 rpm) and engaging an Al 6061 \
          `WorkpieceBlock` clamped to `Table`. Middle lane: X-axis ballscrew PID servo (`FeedMotor` \
          + `FeedPid`) tracking a 0 -> 12.0 mm feed ramp (0..0.07 s) and settling cleanly at 12.0 mm \
-         by t = 0.15 s directly on `Table` (28.45 kg). Bottom lane: bearing friction loss (180 W) \
-         warming the local bearing-race thermal mass `SpindleHousing` (C = 0.90 J/K) against jacket \
-         coolant (h·A = 18 W/K, τ = 0.050 s). Analytic checks (Altintas & Budak 1995): critical \
-         axial depth of cut is a_lim = 2·k_x·ζ·(1+ζ)/K_f = 1.66 mm (K_f = 250 MPa, K_t = 750 MPa). \
-         Case 0 (a_p = 1.0 mm < a_lim) decays to steady deflection x_ss = 5.0 µm, y_ss = 12.5 µm; \
-         Case 1 (a_p = 3.0 mm > a_lim) erupts into self-excited regenerative chatter near f_c ≈ 262 Hz \
-         limited by tool-workpiece loss of contact. Thermal rise reaches ΔT(0.15 s) = 9.50 K \
-         (95% of ΔT_ss = 10.0 K, 30 µm steady steel spindle growth).",
+         by t = 0.15 s directly on `Table` (28.45 kg). Bottom lane: live spindle bearing friction \
+         power P_brg = |ω|·(0.28 + 0.0006·√(F_x² + F_y²)) driven from live spindle speed and \
+         resultant cutting force (`SpindleSpeedSens` + `CutForceMag` -> `BearingPowerCalc` -> \
+         `BearingHeatAct` -> `BearingLoss`) warming the local bearing-race thermal mass \
+         `SpindleHousing` (C = 0.90 J/K) against jacket coolant (h·A = 18 W/K, τ = 0.050 s). The \
+         surrounding VMC enclosure and locked column/saddle axes serve as moving kinematic scenery \
+         around the active Table servo and 2-DOF SpindleTip chatter assembly. Analytic checks \
+         (Altintas & Budak 1995): critical axial depth of cut is a_lim = 2·k_x·ζ·(1+ζ)/K_f = 1.66 mm \
+         (K_f = 250 MPa, K_t = 750 MPa). Case 0 (a_p = 1.0 mm < a_lim) decays to steady deflection \
+         x_ss = 5.0 µm, y_ss = 12.5 µm (P_brg ≈ 177 W, ΔT(0.15 s) ≈ 9.4 K); Case 1 (a_p = 3.0 mm > a_lim) \
+         erupts into self-excited regenerative chatter near f_c ≈ 262 Hz with elevated bearing heat.",
     );
 
     b.note(
@@ -430,10 +435,52 @@ pub fn build() -> Project {
         }
     }
 
-    // ------------------------------------------------------------------ 3. Spindle Bearing Thermal Growth Network
-    // Local bearing-race thermal mass C = 0.90 J/K with h*A = 18 W/K gives τ = 0.050 s -> 95% of
-    // ΔT_ss = 10.0 K (ΔT = 9.50 K) within the 0.15 s high-speed machining window.
-    let brg_loss = b.add("th_heat_source", "BearingLoss", 160.0, 600.0, &[("P", fc(180.0))]);
+    // ------------------------------------------------------------------ 3. Live Spindle Bearing Thermal Growth Network
+    // Live Palmgren-type bearing loss: P_brg = |omega_spindle| * (0.28 + 0.0006 * hypot(F_x, F_y))
+    // Local bearing-race thermal mass C = 0.90 J/K with h*A = 18 W/K gives τ = 0.050 s.
+    let speed_meas = if fabkit.as_ref().and_then(|fk| fk.body("Spindle")).is_some() {
+        "Spindle | angular velocity z"
+    } else {
+        let sp_sh = b.add("shaft", "SpindleShaft", 80.0, 560.0, &[("inertia", n(0.005)), ("speed0", n(541.6))]);
+        let sp_drv = b.add("motor_speed", "SpindleDrive", 80.0, 660.0, &[("speed", fc(541.6))]);
+        b.con(sp_drv, "out", sp_sh, "shaft");
+        "SpindleShaft | speed"
+    };
+    let sp_spd_s = b.add(
+        "ctl_sensor",
+        "SpindleSpeedSens",
+        860.0,
+        240.0,
+        &[("meas", txt(speed_meas)), ("scale", n(1.0)), ("offset", n(0.0)), ("default_val", n(541.6))],
+    );
+    let cut_mag = b.add("ctl_math", "CutForceMag", 860.0, 340.0, &[("op", ch("Hypot"))]);
+    let brg_pwr = b.add(
+        "ctl_math",
+        "BearingPowerCalc",
+        1020.0,
+        290.0,
+        &[("op", ch("CustomExpr")), ("expr", txt("abs(u1) * (0.28 + 0.0006 * u2)"))],
+    );
+    let brg_act = b.add(
+        "ctl_actuator",
+        "BearingHeatAct",
+        1020.0,
+        420.0,
+        &[
+            ("target", txt("BearingLoss | P")),
+            ("scale", n(1.0)),
+            ("offset", n(0.0)),
+            ("u_min", n(0.0)),
+            ("u_max", n(2000.0)),
+        ],
+    );
+    b.con(gain_x, "out", cut_mag, "in1");
+    b.con(gain_y, "out", cut_mag, "in2");
+    b.con(sp_spd_s, "out", brg_pwr, "in1");
+    b.con(cut_mag, "out", brg_pwr, "in2");
+    b.con(brg_pwr, "out", brg_act, "in");
+
+    let brg_loss = b.add("th_heat_source", "BearingLoss", 160.0, 600.0, &[("P", fc(0.0))]);
     let housing = b.add(
         "th_mass",
         "SpindleHousing",

@@ -61,8 +61,11 @@ pub fn build() -> Project {
         "Autonomous electric wheel-loader dig-cycle twin coupling 700 V electric traction, \
          articulated 3D boom/bucket actuation, 3D granular DEM soil contact, and onboard LiDAR / \
          Camera / IMU perception (Transient study, 2.0 s, EulerImplicitLinearized for NSC granular contact). \
-         Top lane (electric traction & battery thermal): a 700 V Li-ion pack (192S, 60 Ah, wired \
-         to PackThermalMass + PackCooling) powers an inverter-fed FOC 90 kW PMSM through a 50:1 \
+         Top lane (electric traction & battery/motor/inverter thermal): a 700 V Li-ion pack (192S, 60 Ah, wired \
+         to PackThermalMass + PackCooling) powers an inverter-fed FOC 90 kW PMSM (TractionInverter averaged \
+         conduction + switching losses and TractionMotor copper losses both wired via `heat` to \
+         MotorThermalMass + MotorCooling with temperature feedback into inverter R_on and copper α_r = +0.0039 /K, \
+         and motor stator reaction wired to LoaderChassis via `housing`) through a 50:1 \
          axle/hub reduction and Shaft–Body Translation to crowd the 12.5 t chassis forward at ~1.15 m/s. \
          Middle lane (articulated loader + 3D DEM soil pile): a 950 kg boom and a colliding 650 kg \
          bucket (1.8 m wide, friction 0.5) crowd forward into a free-standing 3D granular DEM loam pile \
@@ -201,7 +204,22 @@ pub fn build() -> Project {
         &[("h", n(40.0)), ("area", n(2.0)), ("Tf", fc(293.15))],
     );
 
-    let inv = b.add("el_inverter3", "TractionInverter", 330.0, 110.0, &[("fsw", n(10e3)), ("vdc_nom", n(700.0))]);
+    let inv = b.add(
+        "el_inverter3",
+        "TractionInverter",
+        330.0,
+        110.0,
+        &[
+            ("fsw", n(10e3)),
+            ("vdc_nom", n(700.0)),
+            ("avg_loss", yes()),
+            ("avg_r_on", n(0.015)),
+            ("avg_tc_r", n(0.004)),
+            ("avg_e_sw", n(2.5)),
+            ("avg_i_ref", n(200.0)),
+            ("avg_v_ref", n(700.0)),
+        ],
+    );
     let mot = b.add(
         "el_pmsm",
         "TractionMotor",
@@ -214,7 +232,18 @@ pub fn build() -> Project {
             ("ld", n(0.0012)),
             ("lq", n(0.0016)),
             ("psif", n(0.35)),
+            ("alpha_r", n(0.0039)),
+            ("T_ref", n(25.0)),
+            ("housing_axis", v3(0.0, 1.0, 0.0)),
         ],
+    );
+    let mot_th = b.add("th_mass", "MotorThermalMass", 510.0, 260.0, &[("c", n(2.2e4)), ("T0", n(298.15))]);
+    let mot_cool = b.add(
+        "th_convection",
+        "MotorCooling",
+        680.0,
+        260.0,
+        &[("h", n(55.0)), ("area", n(1.2)), ("Tf", fc(293.15))],
     );
     let hub_ratio = 0.02;
     let foc = b.add(
@@ -250,6 +279,9 @@ pub fn build() -> Project {
     b.con(inv, "c", mot, "c");
     b.con(foc, "meas", mot, "sense");
     b.con(foc, "cmd", inv, "cmd");
+    b.con(inv, "heat", mot_th, "node");
+    b.con(mot, "heat", mot_th, "node");
+    b.con(mot_cool, "surface", mot_th, "node");
     b.con(mot, "shaft", m_shaft, "shaft");
     b.con(gear, "in", m_shaft, "shaft");
     b.con(gear, "out", wheel_eq, "shaft");
@@ -660,6 +692,7 @@ pub fn build() -> Project {
 
     b.con(crowd_tx, "shaft", wheel_eq, "shaft");
     b.con(crowd_tx, "body", chassis, "frame");
+    b.con(mot, "housing", chassis, "frame");
     b.con(track, "A", chassis, "frame");
     b.con(track, "B", terrain, "frame");
     b.con(boom_lift, "rotor", boom, "frame");

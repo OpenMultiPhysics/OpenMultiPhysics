@@ -5,7 +5,7 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Micro gas-turbine genset - spool-up, shaft power balance and electrical output",
-        "Micro gas-turbine generator set (distributed power, ≈ 35 kW class, no recuperator): ambient air at 15 °C → centrifugal compressor → combustor (methane, equilibrium chemistry, fuel ramped to 6 g/s from 0.5 to 1.5 s) → radial turbine → exhaust duct. Compressor, turbine and a permanent-magnet DC generator (k = 0.04 V·s, R_a = 50 mΩ) share one high-speed shaft (4·10⁻⁴ kg·m²); the generator feeds an 8 Ω load bank, so its braking torque k·i grows with the speed. A 3 N·m starter turns the spool for 0.8 s. The engine lights, accelerates and settles near 128 000 rpm at a compressor pressure ratio of 3.56 (η_c ≈ 0.76, 0.49 kg/s), turbine inlet temperature ≈ 1000 K and turbine efficiency ≈ 0.80. Shaft power balance: turbine ≈ 124 kW = compressor ≈ 89 kW + generator ≈ 36 kW (within 1 %); the load receives 35.5 kW at 533 V and 67 A, an electrical efficiency of ≈ 12 % of the 300 kW fuel energy (simple-cycle microturbines without recuperator: 12–17 %). Watch the spool speed, the compressor and turbine powers, the combustor temperature and the load-bank power.",
+        "Micro gas-turbine generator set (distributed power, ≈ 35 kW class, no recuperator): ambient air at 15 °C → centrifugal compressor → combustor (methane, equilibrium chemistry, fuel ramped to 6 g/s from 0.5 to 1.5 s) → radial turbine → exhaust duct. Compressor, turbine and a permanent-magnet DC generator (k = 0.04 V·s, R_a = 50 mΩ, α_r = +0.0039 /K, stator reaction wired to GensetFrame via `housing` and copper loss wired via `heat` to GenStator cooled by GenCooling convection at 15 °C) share one high-speed shaft (4·10⁻⁴ kg·m²); the generator feeds an 8 Ω load bank, so its braking torque k·i grows with the speed. A 3 N·m starter turns the spool for 0.8 s. The engine lights, accelerates and settles near 128 000 rpm at a compressor pressure ratio of 3.56 (η_c ≈ 0.76, 0.49 kg/s), turbine inlet temperature ≈ 1000 K and turbine efficiency ≈ 0.80. Shaft power balance: turbine ≈ 124 kW = compressor ≈ 89 kW + generator ≈ 36 kW (within 1 %); the load receives 35.5 kW at 533 V and 67 A, an electrical efficiency of ≈ 12 % of the 300 kW fuel energy (simple-cycle microturbines without recuperator: 12–17 %). Watch the spool speed, the compressor and turbine powers, the combustor temperature, the generator winding temperature and the load-bank power.",
     );
     // ---------------------------------------------------------------- gas path (row 1)
     let amb = b.add("gas_ambient", "Atmosphere", 0.0, 0.0, &[("T", f(FnSpec::Const { v: 288.15 }))]);
@@ -40,11 +40,31 @@ pub fn build() -> Project {
     b.con(comp, "shaft", spool, "shaft");
     b.con(tur, "shaft", spool, "shaft");
     b.con(starter, "shaft", spool, "shaft");
-    // ---------------------------------------------------------------- generator and load (row 3)
-    let dyn_gen = b.add("el_dc_motor", "Generator", 450.0, 360.0, &[("preset", ch("Custom")), ("ra", n(0.05)), ("la", n(5e-5)), ("k", n(0.04))]);
+    // ---------------------------------------------------------------- generator, housing, thermal & load (row 3)
+    let dyn_gen = b.add(
+        "el_dc_motor",
+        "Generator",
+        450.0,
+        360.0,
+        &[
+            ("preset", ch("Custom")),
+            ("ra", n(0.05)),
+            ("la", n(5e-5)),
+            ("k", n(0.04)),
+            ("alpha_r", n(0.0039)),
+            ("T_ref", n(15.0)),
+            ("housing_axis", v3(0.0, 0.0, 1.0)),
+        ],
+    );
+    let frame = b.add("ground", "GensetFrame", 300.0, 360.0, &[]);
+    let gen_stator = b.add("th_mass", "GenStator", 300.0, 480.0, &[("c", n(8000.0)), ("T0", n(288.15))]);
+    let gen_cool = b.add("th_convection", "GenCooling", 150.0, 480.0, &[("h", n(60.0)), ("area", n(0.35)), ("Tf", fc(288.15))]);
     let load = b.add("el_resistor", "LoadBank", 600.0, 360.0, &[("r", n(8.0))]);
     let gnd = b.add("el_ground", "GND", 750.0, 360.0, &[]);
     b.con(dyn_gen, "shaft", spool, "shaft");
+    b.con(dyn_gen, "housing", frame, "frame");
+    b.con(dyn_gen, "heat", gen_stator, "node");
+    b.con(gen_cool, "surface", gen_stator, "node");
     b.con(dyn_gen, "p", load, "p");
     b.con(load, "n", gnd, "p");
     b.con(dyn_gen, "n", gnd, "p");

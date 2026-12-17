@@ -18,6 +18,7 @@ crate::demo_group! {
     ac1d_stub_chamber_viscothermal_losses: "1D", "Exhaust acoustics", "Quarter-wave stub and expansion chamber - lossless, Kirchhoff and LNS viscothermal losses", "";
     ac1d_open_flanged_side_tube_cases: "1D", "Exhaust acoustics", "Side tube on a duct - closed quarter-wave and open flanged branch (cases)", "";
     ac1d_baffled_radiation: "3D", "Vibro-acoustics", "Baffled piston and plate - Rayleigh integral radiation (analytic checks)", "";
+    acoustics_plate_fluid_loading: "3D", "Vibro-acoustics", "Baffled plate in water - wet versus dry modal frequencies (two-way fluid loading)", "", Advanced;
     rayl_fe_shell_plate_radiation: "3D", "Vibro-acoustics", "Free plate driven by a point force - Rayleigh radiation of an FE shell (Hann window, logarithmic frequencies)", "";
     vac_plate_cavity: "3D", "Vibro-acoustics", "Plate-backed air cavity - two-way vibroacoustic modes (Dowell)", "";
     vac_plate_cavity_walls_elements_cases: "3D", "Vibro-acoustics", "Plate-backed air cavity - P1 / P2 pressure elements and rigid / impedance walls (vibroacoustic cavity, cases)", "";

@@ -3,10 +3,13 @@
 //! 3x Chrono ANCF `fe_line` catenary mooring lines (120 deg spread), flexible 15 MW Euler-beam
 //! tower + nacelle RNA thrust, and 15 MW nacelle induction-generator drivetrain.
 use crate::prelude::*;
+use omp_core::aero::eval_wind_rotor;
 use omp_core::geom::{ExtrudeTarget, RegionTag};
 use omp_core::hydro::bem::{BemConfig, WettedMesh, compute_hydrostatics, solve_bem, solve_catenary_mooring};
+use omp_core::hydro::bem_h5::{BemioExportOptions, export_bem_to_bemio_h5_with_options};
 use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
     let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
@@ -62,14 +65,16 @@ pub fn build() -> Project {
     let hydro = compute_hydrostatics(&mesh, cog, rho_sea, g);
 
     // Multi-frequency 3D Panel BEM sweep across JONSWAP energy band (Hs = 6 m, Tp = 10 s, gamma = 3.3)
-    let omegas = vec![0.42, 0.52, 0.628, 0.74, 0.88, 1.04];
+    // plus omega = inf for exact Cummins RIRF / TDPF HDF5 export.
+    let omegas = vec![0.25, 0.35, 0.45, 0.55, 0.628, 0.72, 0.85, 1.00, 1.20, 1.45, 1.75, 2.10];
     let mut cfg = BemConfig::default();
     cfg.rho = rho_sea;
     cfg.g = g;
     cfg.ref_point = cog;
     cfg.omegas = omegas.clone();
+    cfg.omegas.push(f64::INFINITY);
     let bem = solve_bem(&mesh, &cfg);
-    let pt_peak = &bem.points[2]; // near Tp = 10 s (omega = 0.628 rad/s)
+    let pt_peak = &bem.points[4]; // near Tp = 10 s (omega = 0.628 rad/s)
 
     let a11 = pt_peak.added_mass[0][0].max(1e5);
     let a22 = pt_peak.added_mass[1][1].max(1e5);
@@ -80,9 +85,32 @@ pub fn build() -> Project {
     let b33_hyd = pt_peak.damping[2][2].max(5e4);
     let b55_hyd = pt_peak.damping[4][4].max(1e6);
 
-    // Synthesize irregular JONSWAP heave force & pitch moment tables from BEM Haskind excitation
+    // Export the 3D Panel BEM solution once per process to a HydroChrono / BEMIO .h5 file for `hydro_body` (TDPF).
     let (hs, tp, gamma) = (6.0, 10.0, 3.3);
-    let phases = [0.35, 1.82, 3.14, 4.61, 0.94, 5.27];
+    static TDPF_H5: OnceLock<Option<String>> = OnceLock::new();
+    let tdpf_h5_path: Option<String> = if omp_core::chrono::tdpf_available() {
+        TDPF_H5
+            .get_or_init(|| {
+                let path = std::env::temp_dir().join("omp_fowt_15mw_semisub_bemio.h5");
+                let opts = BemioExportOptions {
+                    cg: Some(cog),
+                    rirf_t_end: 25.0,
+                    rirf_dt: 0.05,
+                    exc_irf_t_end: 25.0,
+                    exc_irf_dt: 0.05,
+                    ..Default::default()
+                };
+                export_bem_to_bemio_h5_with_options(&mesh, &bem, &hydro, &path, &opts)
+                    .ok()
+                    .map(|_| path.to_string_lossy().into_owned())
+            })
+            .clone()
+    } else {
+        None
+    };
+
+    // Synthesize fallback irregular JONSWAP heave/pitch tables if Chrono::FSI-TDPF is unavailable.
+    let phases = [0.35, 1.82, 3.14, 4.61, 0.94, 5.27, 2.41, 0.68, 3.92, 5.61, 1.19, 4.28];
     let mut amps = Vec::with_capacity(omegas.len());
     for k in 0..omegas.len() {
         let dw = if k == 0 {
@@ -117,10 +145,22 @@ pub fn build() -> Project {
     let rho_tower = 440.0; // matches hollow steel tower mass ≈ 853 t
     let m_tower = rho_tower * (0.25 * PI * d_tower * d_tower) * l_tower;
     let m_rna = 1.0e6; // 1000 t IEA-15MW RNA class
-    let f_thrust = 2.2e6; // 2.2 MN rated 15 MW aerodynamic thrust at hub height
+    let r_rotor = 120.0_f64; // 240 m diameter IEA-15MW class rotor
+    let v_wind_rated = 10.5_f64; // 10.5 m/s rated hub wind speed
+    let pitch_deg = 2.0_f64;
+    let gear_ratio = 200.0_f64; // ~7.6 rpm rotor -> ~1525 rpm 4-pole 50 Hz 15 MW induction generator
+    let omega_rotor0 = 159.44_f64 / gear_ratio; // 0.7972 rad/s (~7.61 rpm rated)
+    let aero_nom = eval_wind_rotor(r_rotor, 1.225, v_wind_rated, 0.0, omega_rotor0, pitch_deg, 0.0, 0.1, None, None);
+    let f_thrust = aero_nom.thrust; // ~2.36 MN aerodynamic hub thrust at 10.5 m/s
 
-    // Exact static vertical buoyancy balancing floater + tower + RNA + 3 catenary fairlead vertical tensions
-    let m_floater = hydro.displaced_mass;
+    // Exact static vertical buoyancy balancing floater + tower + RNA + 3 catenary fairlead vertical tensions:
+    // under TDPF (`hydro_body`), Archimedes buoyancy equals `hydro.displaced_mass * g` directly, so
+    // `m_floater` carries the remaining hull ballast mass after tower, RNA, and mooring vertical pretension.
+    let m_floater = if tdpf_h5_path.is_some() {
+        (hydro.displaced_mass - m_tower - m_rna - 3.0 * cat0.vertical_tension_fairlead / g).max(1.0e6)
+    } else {
+        hydro.displaced_mass
+    };
     let f_buoy_eq = (m_floater + m_tower + m_rna) * g + 3.0 * cat0.vertical_tension_fairlead;
 
     let t_end = 16.0;
@@ -153,16 +193,23 @@ pub fn build() -> Project {
     let desc = format!(
         "15 MW floating offshore wind turbine (FOWT) semi-submersible coupled model (16.0 s HHT \
          transient covering 1.6 JONSWAP wave periods and >2 rotor revolutions): pure-Rust 3D \
-         Panel BEM hydrostatics, added mass (`hydro_added_mass`), and irregular JONSWAP wave forcing \
-         (Hs = {hs:.1} m, Tp = {tp:.1} s, γ = {gamma:.1}), three 3D `fe_line` catenary mooring lines \
-         at 120° spread anchored at 60 m coastal depth (r = 170 m), a flexible 140 m Euler-beam tower \
-         carrying a 1000 t nacelle RNA under 2.2 MN aerodynamic thrust, and a nacelle induction-generator drivetrain. \
+         Panel BEM hydrostatics exported to a BEMIO HDF5 file driving Chrono::FSI-TDPF (`hydro_body` \
+         with 6-DOF hydrostatic restoring, infinite-frequency added mass, Cummins RIRF radiation \
+         convolution, and irregular JONSWAP wave excitation, Hs = {hs:.1} m, Tp = {tp:.1} s, \
+         γ = {gamma:.1}; automatic fallback to BEM added mass + Haskind tables when TDPF is absent), \
+         three 3D `fe_line` catenary mooring lines at 120° spread anchored at 60 m coastal depth \
+         (r = 170 m), a flexible 140 m Euler-beam tower carrying a 1000 t nacelle RNA, and a lumped \
+         aerodynamic `wind_rotor` (R = 120 m, v_w = 10.5 m/s, β = 2°, wired directly to NacelleRNA \
+         for live aerodynamic thrust, hub-arm moment, reaction torque, and physical relative-wind \
+         fore-aft damping ∂F_T/∂v_nac = −ρ·A·Ct·v_rel, and wired to Rotor15MW driving a 1:200 \
+         geared 15 MW / 6.6 kV 50 Hz nacelle induction generator). \
          Analytic checks: displaced mass = {mdisp:.0} t, waterplane area A_wp = {awp:.1} m², z_B = {zb:.2} m, \
          GM_T = {gmt:.2} m, C_33 = {c33:.3e} N/m, A_33(Tp) = {a33:.2e} kg, B_33(Tp) = {b33:.2e} N·s/m; \
          each spread catenary line carries T_fairlead = {tf:.1} kN pretension with {laid:.1} m resting on \
          the seabed (radial tangent stiffness {km:.1} kN/m); flexible 15 MW tower fundamental fore-aft \
-         frequency f_1 = (1/2π)√(3EI/(L³(M_RNA+0.24·m_t))) = {f1:.2} Hz and static aerodynamic pitch tilt \
-         under 2.2 MN hub thrust is θ_5 ≈ F_T·(z_hub - z_G)/C_55 ≈ {th5:.2} deg.",
+         frequency f_1 = (1/2π)√(3EI/(L³(M_RNA+0.24·m_t))) = {f1:.2} Hz; rated rotor output \
+         P_aero = {paero:.2} MW, thrust F_T = {ft_mn:.2} MN (Cp = {cp:.3}, Ct = {ct:.3}), giving \
+         static aerodynamic pitch tilt θ_5 ≈ F_T·(z_hub - z_G)/C_55 ≈ {th5:.2} deg.",
         mdisp = hydro.displaced_mass * 1e-3,
         awp = hydro.waterplane_area,
         zb = hydro.center_of_buoyancy[2],
@@ -174,6 +221,10 @@ pub fn build() -> Project {
         laid = cat0.laid_length_on_seabed,
         km = k_moor_line * 1e-3,
         f1 = f1_tower,
+        paero = aero_nom.power * 1e-6,
+        ft_mn = f_thrust * 1e-6,
+        cp = aero_nom.cp,
+        ct = aero_nom.ct,
         th5 = theta_pitch_deg,
     );
 
@@ -268,62 +319,107 @@ pub fn build() -> Project {
     );
     b.p.comp_mut(floater).unwrap().material = Some("offshore_safety_yellow".into());
 
-    let bem_am = b.add(
-        "hydro_added_mass",
-        "BemAddedMass",
-        420.0,
-        80.0,
-        &[("m", v3(a11, a22, a33)), ("j", v3(a44, a55, a66)), ("frame", ch("Body"))],
-    );
-    let pitch_bushing = b.add(
-        "bushing",
-        "HydrostaticRestoring6DOF",
-        240.0,
-        240.0,
-        &[
-            ("loc_mode", ch("Absolute")),
-            ("pos", v3(0.0, 0.0, cog[2])),
-            ("type", ch("Generic (6 DOF)")),
-            ("kt", v3(0.5 * k_moor_line, 0.5 * k_moor_line, hydro.c33)),
-            ("ct", v3(1.5e5, 1.5e5, b33_hyd)),
-            ("kr", v3(hydro.c44.max(1.5e9), c55_eff, 8.0e7)),
-            ("cr", v3(b55_hyd, b55_hyd, 2.0e6)),
-        ],
-    );
-    let wave_heave = b.add(
-        "force",
-        "BuoyancyJonswapHeave",
-        600.0,
-        140.0,
-        &[
-            ("type", ch("Force")),
-            ("mode", ch("Direction × f(t)")),
-            ("dir", v3(0.0, 0.0, 1.0)),
-            ("fn", f(FnSpec::Table { pts: fz_pts })),
-            ("point", v3(0.0, 0.0, cog[2])),
-            ("local", no()),
-            ("point_local", yes()),
-        ],
-    );
-    let wave_pitch = b.add(
-        "force",
-        "JonswapWavePitch",
-        600.0,
-        240.0,
-        &[
-            ("type", ch("Moment")),
-            ("mode", ch("Direction × f(t)")),
-            ("dir", v3(0.0, 1.0, 0.0)),
-            ("fn", f(FnSpec::Table { pts: my_pts })),
-            ("local", no()),
-        ],
-    );
+    if let Some(ref h5_path) = tdpf_h5_path {
+        // Real Chrono::FSI-TDPF hydrodynamic body: applies exact Archimedes buoyancy, 6-DOF hydrostatic
+        // restoring, infinite-frequency added mass, Cummins RIRF radiation damping, and JONSWAP wave loads.
+        let tdpf = b.add(
+            "hydro_body",
+            "TdpfWaveHydro",
+            420.0,
+            80.0,
+            &[
+                ("h5", txt(h5_path)),
+                ("hydro_name", txt("body1")),
+                ("custom_ref", yes()),
+                ("ref_point", v3(cog[0], cog[1], cog[2])),
+                ("wave", ch("Irregular (JONSWAP)")),
+                ("height", n(hs)),
+                ("period", n(tp)),
+                ("direction", n(0.0)),
+                ("gamma", n(gamma)),
+                ("seed", i(42)),
+                ("n_omega", i(64)),
+                ("ramp", n(1.0)),
+                ("radiation", ch("Convolution (RIRF)")),
+            ],
+        );
+        // Horizontal/yaw viscous drag damping only (zero stiffness, so no hydrostatic double-counting)
+        let drag_bush = b.add(
+            "bushing",
+            "HullViscousDrag",
+            240.0,
+            240.0,
+            &[
+                ("loc_mode", ch("Absolute")),
+                ("pos", v3(0.0, 0.0, cog[2])),
+                ("type", ch("Generic (6 DOF)")),
+                ("kt", v3(0.0, 0.0, 0.0)),
+                ("ct", v3(1.5e5, 1.5e5, 0.0)),
+                ("kr", v3(0.0, 0.0, 0.0)),
+                ("cr", v3(0.0, 0.0, 2.0e6)),
+            ],
+        );
+        b.con(tdpf, "body", floater, "frame");
+        b.con(drag_bush, "A", seabed, "frame");
+        b.con(drag_bush, "B", floater, "frame");
+    } else {
+        let bem_am = b.add(
+            "hydro_added_mass",
+            "BemAddedMass",
+            420.0,
+            80.0,
+            &[("m", v3(a11, a22, a33)), ("j", v3(a44, a55, a66)), ("frame", ch("Body"))],
+        );
+        let pitch_bushing = b.add(
+            "bushing",
+            "HydrostaticRestoring6DOF",
+            240.0,
+            240.0,
+            &[
+                ("loc_mode", ch("Absolute")),
+                ("pos", v3(0.0, 0.0, cog[2])),
+                ("type", ch("Generic (6 DOF)")),
+                ("kt", v3(0.5 * k_moor_line, 0.5 * k_moor_line, hydro.c33)),
+                ("ct", v3(1.5e5, 1.5e5, b33_hyd)),
+                ("kr", v3(hydro.c44.max(1.5e9), c55_eff, 8.0e7)),
+                ("cr", v3(b55_hyd, b55_hyd, 2.0e6)),
+            ],
+        );
+        let wave_heave = b.add(
+            "force",
+            "BuoyancyJonswapHeave",
+            600.0,
+            140.0,
+            &[
+                ("type", ch("Force")),
+                ("mode", ch("Direction × f(t)")),
+                ("dir", v3(0.0, 0.0, 1.0)),
+                ("fn", f(FnSpec::Table { pts: fz_pts })),
+                ("point", v3(0.0, 0.0, cog[2])),
+                ("local", no()),
+                ("point_local", yes()),
+            ],
+        );
+        let wave_pitch = b.add(
+            "force",
+            "JonswapWavePitch",
+            600.0,
+            240.0,
+            &[
+                ("type", ch("Moment")),
+                ("mode", ch("Direction × f(t)")),
+                ("dir", v3(0.0, 1.0, 0.0)),
+                ("fn", f(FnSpec::Table { pts: my_pts })),
+                ("local", no()),
+            ],
+        );
 
-    b.con(bem_am, "body", floater, "frame");
-    b.con(pitch_bushing, "A", seabed, "frame");
-    b.con(pitch_bushing, "B", floater, "frame");
-    b.con(wave_heave, "to", floater, "frame");
-    b.con(wave_pitch, "to", floater, "frame");
+        b.con(bem_am, "body", floater, "frame");
+        b.con(pitch_bushing, "A", seabed, "frame");
+        b.con(pitch_bushing, "B", floater, "frame");
+        b.con(wave_heave, "to", floater, "frame");
+        b.con(wave_pitch, "to", floater, "frame");
+    }
 
     // ------------------------------------------------------------------ 3x 3D FE catenary mooring lines (120 deg spread)
     let d_chain = 0.14;
@@ -399,8 +495,6 @@ pub fn build() -> Project {
     let m_nacelle = 7.0e5; // 700 t nacelle + drivetrain housing
     let m_rotor = m_rna - m_nacelle; // 300 t 3-blade rotor + hub (total RNA = 1000 t)
     let x_rotor = -13.5_f64;
-    let gear_ratio = 200.0_f64; // 7.8 rpm rotor -> 1560 rpm 4-pole 50 Hz induction generator (4% slip)
-    let omega_rotor0 = 163.36_f64 / gear_ratio; // 0.8168 rad/s (~7.8 rpm rated IEA-15MW class)
     let rna = b.add(
         "body",
         "NacelleRNA",
@@ -557,30 +651,30 @@ pub fn build() -> Project {
         &[("axis", v3(1.0, 0.0, 0.0))],
     );
 
-    let thrust = b.add(
-        "force",
-        "AeroRotorThrust",
-        780.0,
+    let wind_rotor = b.add(
+        "wind_rotor",
+        "RotorAero15MW",
+        920.0,
         490.0,
         &[
-            ("type", ch("Force")),
-            ("mode", ch("Direction × f(t)")),
-            ("dir", v3(1.0, 0.0, 0.0)),
-            ("fn", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.6, y1: f_thrust })),
-            ("point", v3(0.0, 0.0, 0.0)),
-            ("local", no()),
-            ("point_local", yes()),
+            ("radius", n(r_rotor)),
+            ("rho", n(1.225)),
+            ("wind_speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.6, y1: v_wind_rated })),
+            ("axis", v3(1.0, 0.0, 0.0)),
+            ("pitch", n(pitch_deg)),
+            ("hub_offset", v3(x_rotor, 0.0, 0.0)),
+            ("v_cut_in", n(0.0)),
         ],
     );
     b.con(tower, "end A", floater, "frame");
     b.con(tower, "end B", rna, "frame");
-    b.con(thrust, "to", rna, "frame");
+    b.con(wind_rotor, "nacelle", rna, "frame");
     b.con(main_bearing, "A", rotor_body, "frame");
     b.con(main_bearing, "B", rna, "frame");
 
-    // ------------------------------------------------------------------ 15 MW nacelle rotor drivetrain on 400 V / 50 Hz grid
+    // ------------------------------------------------------------------ 15 MW nacelle rotor drivetrain on 6.6 kV / 50 Hz grid
     let gnd_e = b.add("el_ground", "GridN", 840.0, 240.0, &[]);
-    let vpk = 400.0 * (2.0_f64 / 3.0).sqrt();
+    let vpk = 6600.0 * (2.0_f64 / 3.0).sqrt();
     let mut grid = Vec::new();
     for (k, (ph, deg)) in [("a", 0.0), ("b", -120.0), ("c", 120.0)].iter().enumerate() {
         grid.push(b.add(
@@ -591,20 +685,33 @@ pub fn build() -> Project {
             &[("wave", ch("Sine")), ("amp", n(vpk)), ("freq", n(50.0)), ("phase", n(*deg))],
         ));
     }
-    let genr = b.add("el_induction", "NacelleGen", 1020.0, 120.0, &[]);
+    // 15 MW / 6.6 kV / 50 Hz 4-pole inverse-Gamma induction generator (Z_base = 2.90 Ohm, ~1.5% rated slip)
+    let genr = b.add(
+        "el_induction",
+        "NacelleGen",
+        1020.0,
+        120.0,
+        &[
+            ("preset", ch("Custom")),
+            ("pp", i(2)),
+            ("rs", n(0.044)),
+            ("rr", n(0.044)),
+            ("lsgm", n(1.11e-3)),
+            ("lm", n(0.0277)),
+        ],
+    );
     for (k, ph) in ["a", "b", "c"].iter().enumerate() {
         b.con(grid[k], "p", genr, ph);
         b.con(grid[k], "n", gnd_e, "p");
     }
-    let hss = b.add("shaft", "GenShaft", 1200.0, 120.0, &[("inertia", n(0.25)), ("speed0", n(omega_rotor0 * gear_ratio))]);
+    let hss = b.add("shaft", "GenShaft", 1200.0, 120.0, &[("inertia", n(50.0)), ("speed0", n(omega_rotor0 * gear_ratio))]);
     let gear = b.add("gear", "DrivetrainGear", 1200.0, 200.0, &[("ratio", n(gear_ratio))]);
     let rotor_s = b.add("shaft", "Rotor15MW", 1200.0, 280.0, &[("inertia", n(120.0)), ("speed0", n(omega_rotor0))]);
-    let wind_load = b.add("applied_torque", "AerodynamicTorque", 1380.0, 280.0, &[("torque", fc(3600.0))]);
     b.add("energy_probe", "SystemEnergy", 1380.0, 120.0, &[]);
 
     b.con(shaft_coupling, "body", rotor_body, "frame");
     b.con(shaft_coupling, "shaft", rotor_s, "shaft");
-    b.con(wind_load, "shaft", rotor_s, "shaft");
+    b.con(wind_rotor, "shaft", rotor_s, "shaft");
     b.con(gear, "in", rotor_s, "shaft");
     b.con(gear, "out", hss, "shaft");
     b.con(genr, "shaft", hss, "shaft");

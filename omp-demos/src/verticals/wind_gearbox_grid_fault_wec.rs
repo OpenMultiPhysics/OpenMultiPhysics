@@ -54,16 +54,13 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 pub fn build() -> Project {
     let wind_cfg = KaimalWindParams::default();
     let series = synthesize_kaimal_wind(&wind_cfg, 1.5, 0.01);
-    let torque_pts: Vec<[f64; 2]> = series
+    let v_mean_rig = 5.2; // 2.2 kW / 1:21 test-rig rotor (R = 4.0 m) rated mean inflow [m/s]
+    let wind_pts: Vec<[f64; 2]> = series
         .times_s
         .iter()
         .zip(&series.u_mps)
         .step_by(3)
-        .map(|(&t, &u)| {
-            // Aerodynamic rotor torque scaled to 2.2 kW / 1:21 3-stage test drivetrain (~72 N*m class)
-            let ratio_v = (u / wind_cfg.v_hub_mps).max(0.4);
-            [t, 72.0 * ratio_v * ratio_v]
-        })
+        .map(|(&t, &u)| [t, v_mean_rig * (u / wind_cfg.v_hub_mps).max(0.4)])
         .collect();
 
     // WEC transient risk check across a 200 ms LVRT grid voltage sag & torque reversal
@@ -83,17 +80,22 @@ pub fn build() -> Project {
 
     let desc = format!(
         "NREL GRC-class 3-stage wind turbine gearbox under IEC 61400-1 Kaimal turbulent wind inflow \
-         and LVRT grid-fault torque reversal. Turbulent aerodynamic rotor torque drives a 1:21 3-stage \
-         step-up gearbox (Stage 1: 1:3.5 planetary with 24/60 sun/ring teeth; Stage 2: 1:2.0 intermediate \
-         parallel gear 60/30 teeth; Stage 3: 1:3.0 high-speed parallel gear 72/24 teeth) coupled to a \
+         and LVRT grid-fault torque reversal. A lumped aerodynamic wind rotor (`wind_rotor`, R = 4.0 m, \
+         Heier/Slootweg Cp(λ,β) driven by synthesized IEC Kaimal turbulent wind around 5.2 m/s) drives \
+         a 1:21 3-stage step-up gearbox (Stage 1: 1:3.5 planetary with 24/60 sun/ring teeth; Stage 2: \
+         1:2.0 intermediate parallel gear 60/30 teeth; Stage 3: 1:3.0 high-speed parallel gear 72/24 \
+         teeth; η = 0.985 per stage, combined efficiency 95.6%) coupled to a \
          400 V / 50 Hz induction generator. A Grid Fault supervisor (`ctl_grid_fault`) injects a 75% \
          LVRT voltage dip over t = 0.25–0.45 s (v_rem = 0.25), tracked by an SRF-PLL and abc->dq0 Park \
          transform while driving the three grid phase sources via Signal Actuators so the voltage collapse \
          induces a real electromagnetic torque reversal on the high-speed shaft. The 3D HSS rotor (120 kg) \
          rides on twin cylindrical roller bearings (Z = 14, D = 22 mm, d_m = 110 mm) monitored by an \
          ISO 281 L10m bearing life monitor and an ASTM E1049 rainflow S-N tooth-root fatigue monitor, while \
-         a pumped dielectric-oil lubrication loop cools gearbox mesh and generator losses. Analytic checks: \
-         total gear ratio = 3.5 × 2.0 × 3.0 = 21.0 (rotor ~7.48 rad/s -> HSS 157.08 rad/s / 1500 rpm); \
+         a pumped dielectric-oil lubrication loop cools direct meshing losses wired from the `heat` \
+         interfaces of all three gearbox stages (PlanetaryStage, InterGearStage, HighSpeedStage) and \
+         generator losses. Analytic checks: \
+         total gear ratio = 3.5 × 2.0 × 3.0 = 21.0 (rotor ~7.48 rad/s -> HSS 157.08 rad/s / 1500 rpm; \
+         nominal λ = 5.75, Cp = 0.351, P_aero ≈ 1.52 kW, T_LSS ≈ 203 N·m); \
          dq0 direct voltage steps from v_d = {vpk:.1} V to {vdip:.1} V during LVRT; static roller bearing \
          radial load is F_r = m·g/2 = 588.6 N; Kruhöffer–Loos (2017) WEC screening gives peak Hertzian \
          contact pressure p_max = {p:.2} GPa and cumulative sliding energy density E_f = {ef:.3e} J/m².",
@@ -198,12 +200,19 @@ pub fn build() -> Project {
     // ------------------------------------------------------------------ 3-stage 1:21 wind gearbox (Planetary + 2 Parallel)
     let ws_in = 157.08 / 21.0;
     let rotor_s = b.add("shaft", "RotorHub", 620.0, 120.0, &[("inertia", n(18.0)), ("speed0", n(ws_in))]);
-    let wind_t = b.add(
-        "applied_torque",
-        "KaimalWindTorque",
+    let wind_r = b.add(
+        "wind_rotor",
+        "KaimalWindRotor",
         620.0,
         240.0,
-        &[("torque", f(FnSpec::Table { pts: torque_pts }))],
+        &[
+            ("radius", n(4.0)),
+            ("rho", n(1.225)),
+            ("wind_speed", f(FnSpec::Table { pts: wind_pts })),
+            ("axis", v3(1.0, 0.0, 0.0)),
+            ("pitch", n(0.0)),
+            ("v_cut_in", n(0.0)),
+        ],
     );
     let ring_gnd = b.add("shaft_ground", "RingHousing", 780.0, 240.0, &[]);
     let pg = b.add(
@@ -211,7 +220,7 @@ pub fn build() -> Project {
         "PlanetaryStage",
         780.0,
         120.0,
-        &[("t0", n(-2.5)), ("teeth_sun", i(24)), ("teeth_ring", i(60))],
+        &[("t0", n(-2.5)), ("teeth_sun", i(24)), ("teeth_ring", i(60)), ("eta", n(0.985))],
     );
     let inter1 = b.add("shaft", "InterShaft1", 940.0, 120.0, &[("inertia", n(0.40)), ("speed0", n(ws_in * 3.5))]);
     let gear2 = b.add(
@@ -219,7 +228,7 @@ pub fn build() -> Project {
         "InterGearStage",
         1080.0,
         120.0,
-        &[("ratio", n(-2.0)), ("teeth_in", i(60)), ("teeth_out", i(30))],
+        &[("ratio", n(-2.0)), ("teeth_in", i(60)), ("teeth_out", i(30)), ("eta", n(0.985))],
     );
     let inter2 = b.add("shaft", "InterShaft2", 1220.0, 120.0, &[("inertia", n(0.15)), ("speed0", n(-ws_in * 7.0))]);
     let gear3 = b.add(
@@ -227,11 +236,11 @@ pub fn build() -> Project {
         "HighSpeedStage",
         1360.0,
         120.0,
-        &[("ratio", n(-3.0)), ("teeth_in", i(72)), ("teeth_out", i(24))],
+        &[("ratio", n(-3.0)), ("teeth_in", i(72)), ("teeth_out", i(24)), ("eta", n(0.985))],
     );
     let hss = b.add("shaft", "HSSShaft", 1500.0, 120.0, &[("inertia", n(0.08)), ("speed0", n(157.08))]);
 
-    b.con(wind_t, "shaft", rotor_s, "shaft");
+    b.con(wind_r, "shaft", rotor_s, "shaft");
     b.con(pg, "carrier", rotor_s, "shaft");
     b.con(pg, "ring", ring_gnd, "shaft");
     b.con(pg, "sun", inter1, "shaft");
@@ -491,9 +500,8 @@ pub fn build() -> Project {
         ],
     );
 
-    // ------------------------------------------------------------------ Gearbox lube-oil cooling loop
-    let sump_th = b.add("th_mass", "GearboxThermalMass", 440.0, 440.0, &[("c", n(12_000.0)), ("T0", n(323.15))]);
-    let mesh_loss = b.add("th_heat_source", "GearMeshLoss", 260.0, 440.0, &[("P", fc(450.0))]);
+    // ------------------------------------------------------------------ Gearbox lube-oil cooling loop (direct stage mesh + generator heat coupling)
+    let sump_th = b.add("th_mass", "GearboxThermalMass", 460.0, 440.0, &[("c", n(12_000.0)), ("T0", n(323.15))]);
     let oil_sump = b.add(
         "hyd_tank",
         "OilSump",
@@ -540,7 +548,9 @@ pub fn build() -> Project {
     );
 
     b.con(genr, "heat", sump_th, "node");
-    b.con(mesh_loss, "node", sump_th, "node");
+    b.con(pg, "heat", sump_th, "node");
+    b.con(gear2, "heat", sump_th, "node");
+    b.con(gear3, "heat", sump_th, "node");
     b.con(oil_jacket, "heat", sump_th, "node");
     b.con(oil_sump, "node", lube_pump, "in");
     b.con(lube_pump, "out", oil_jacket, "in");

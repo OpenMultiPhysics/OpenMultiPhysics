@@ -25,6 +25,8 @@ fn sub_circle(r: f64) -> Feature {
 }
 
 /// 4-pole / 6-slot surface-PM motor with sliding-band rotation coupled to a Chrono shaft, 3D FE stator housing, and WBM acoustics.
+/// Note: the magnetic force -> stator housing -> WBM acoustic radiation chain is intentionally one-way
+/// (housing vibration does not deform the 2D magnetic air-gap mesh and acoustic pressure does not load the housing).
 /// Analytic check: 3-phase 50 Hz currents (I_pk = 10 A, N = 60 turns per tooth coil on teeth 0, 2, 4, k_w = 0.866)
 /// synchronized with a 4-pole NdFeB rotor at omega_sync = 2*pi*50/2 = 157.08 rad/s (1500 RPM) produce air-gap
 /// flux density B_g ~ 0.62 T and Arkkio electromagnetic torque T_z ~ 1.5-2.5 N*m (depth L_eff = 60 mm) with
@@ -32,7 +34,7 @@ fn sub_circle(r: f64) -> Feature {
 pub fn build() -> Project {
     let mut b = B::new(
         "SPM motor (4-pole, 6-slot) - sliding-band torque and vibro-acoustics",
-        "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.02 s): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 1.0 N·m load brake. The stator link wires to a 3D Tetra-4 elastic stator housing coupled to WBM acoustics (150–300 Hz). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and Arkkio air-gap torque T_z ≈ 1.5–2.5 N·m accelerate the 0.002 kg·m² rotor while exciting 6th-order slot ripple at 150–300 Hz.",
+        "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.02 s): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 1.0 N·m load brake. The stator link wires to a 3D Tetra-4 elastic stator housing coupled to WBM acoustics (150–300 Hz). Coupling note: the magnetic force → stator housing → WBM acoustic radiation chain is intentionally one-way (electromagnetic tooth forces excite housing vibration and WBM radiates its sound field, without structural deflection feeding back into the 2D magnetic mesh or acoustic pressure loading the housing). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and Arkkio air-gap torque T_z ≈ 1.5–2.5 N·m accelerate the 0.002 kg·m² rotor while exciting 6th-order slot ripple at 150–300 Hz.",
     );
 
     let mut stator_feats = vec![circle(0.062), sub_circle(0.048)];

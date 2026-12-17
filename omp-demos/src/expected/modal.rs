@@ -178,4 +178,48 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(3e-2),
         "Love/Blevins in-plane bending mode k = 4 (thick-ring shear lowers by 2.3 %)",
     ),
+    // --- 6 m hanging Euler beam under own-weight gravity tension T(s) = rho A g s (0.05 x 0.30 m, E = 100 MPa, rho = 1000 kg/m^3, modal preload):
+    // 8-term polynomial Ritz solution of EI w'''' - (T(x) w')' = rho A omega^2 w (clamped top, free bottom):
+    // weak plane (EI = 312.5 N m^2): f_1 = 0.26170 Hz, f_2 = 0.74064 Hz, f_3 = 1.5989 Hz (20 elements give 0.2615, 0.7377, 1.5882 Hz);
+    // strong plane (EI = 11250 N m^2): f_1 = 0.49617 Hz (20 elements give 0.4957 Hz).
+    ex(
+        "modal_hanging_beam",
+        0,
+        "",
+        "",
+        Stat::ModeFreq(0),
+        0.26170,
+        Tol::Rel(5e-3),
+        "Ritz 1st weak-plane mode of gravity-tensioned hanging Euler beam",
+    ),
+    ex(
+        "modal_hanging_beam",
+        0,
+        "",
+        "",
+        Stat::ModeFreq(1),
+        0.49617,
+        Tol::Rel(5e-3),
+        "Ritz 1st strong-plane mode of gravity-tensioned hanging Euler beam",
+    ),
+    ex(
+        "modal_hanging_beam",
+        0,
+        "",
+        "",
+        Stat::ModeFreq(2),
+        0.74064,
+        Tol::Rel(1e-2),
+        "Ritz 2nd weak-plane mode of gravity-tensioned hanging Euler beam (20 elements)",
+    ),
+    ex(
+        "modal_hanging_beam",
+        0,
+        "",
+        "",
+        Stat::ModeFreq(3),
+        1.59893,
+        Tol::Rel(1.5e-2),
+        "Ritz 3rd weak-plane mode of gravity-tensioned hanging Euler beam (20 elements)",
+    ),
 ];

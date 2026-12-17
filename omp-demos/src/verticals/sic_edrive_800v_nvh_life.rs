@@ -62,17 +62,20 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 ///   $P_{\text{mech}} = 60 \times 314.16 = 18.85\text{ kW}$.
 /// - Reflected drivetrain inertia $J_{\text{tot}} = 0.025 + 0.00245 + 0.040/9 + 0.80/81 = 0.0418\text{ kg}\cdot\text{m}^2$,
 ///   matching `FOC_MTPA | j_est`.
-/// - Under 2400 N gear-mesh radial load + 39.2 N rotor weight, each of the two Hertzian ball
+/// - Under live gear-mesh radial load $F_r = |T_{\text{stage1}}| / r_b$ ($r_b = 0.025\text{ m}$ -> 2400 N
+///   at 60 N·m steady pinion torque) + 39.2 N rotor weight, each of the two Hertzian ball
 ///   bearings (`Z = 9`, $d = 12.7\text{ mm}$, $d_m = 65\text{ mm}$) carries $F_r \approx 1220\text{ N}$
 ///   with ball-pass outer-race frequency $f_{\text{BPFO}} = 9 \times 0.402 \times 50 = 181\text{ Hz}$
 ///   at 3000 rpm and ISO 281 basic life $L_{10} = (42000/1220)^3 = 40\,800\text{ Mrev}$.
-/// - Stator copper losses heat `StatorCore` cooled by the pumped water-glycol jacket loop,
-///   while `SiC_BondWires` (Bayerer), `SiC_DieAttach` (SAC305 Norris–Landzberg), and
+/// - Stator copper losses (`IPM_Motor.heat`) and live SiC inverter switching/conduction losses
+///   (`SiC_Inverter.heat`, two-way case-temperature feedback into the SiC Foster junction model)
+///   flow directly into `StatorCore`, cooled by the pumped water-glycol jacket loop, while
+///   `SiC_BondWires` (Bayerer), `SiC_DieAttach` (SAC305 Norris–Landzberg), and
 ///   `PinionBrgLife` (ISO 281 $L_{10m}$) quantify module and bearing durability.
 pub fn build() -> Project {
     let mut b = B::new(
         "800 V SiC electric drive - IPM motor, 2-stage gearbox, cooling jacket, NVH and lifetime",
-        "Full multiphysics 800 V SiC electric traction drive (Transient study, 0.12 s, HHT): an 800 V DC bus feeds a 20 kHz switching three-phase 1200 V / 360 A SiC MOSFET inverter (0.5 µs dead time, SVPWM, Foster junction thermal network) driving an 8-pole interior permanent-magnet (IPM) traction motor (p = 4, R_s = 77 mΩ, L_d = 0.65 mH, L_q = 1.75 mH, ψ_f = 70 mWb) under MTPA + field-weakening FOC. The motor shaft (J = 0.025 kg·m²) drives a two-stage 9:1 gear reducer (stage 1: 19/57 teeth = 3:1 onto CounterShaft J = 0.04 kg·m²; stage 2: 20/60 teeth = 3:1 gearbox onto WheelShaft J = 0.80 kg·m², reflected total J = 0.0418 kg·m²) carrying a 540 N·m step road load (60 N·m at the motor pinion, 18.85 kW at 3000 rpm). A 3D pinion rotor body coupled to the pinion shaft is supported by two Hertzian deep-groove ball bearings (Z = 9, d = 12.7 mm, d_m = 65 mm) under a 2.4 kN radial gear-mesh load (~1.22 kN per bearing, outer-race ball-pass frequency 181 Hz at 3000 rpm, L10 ≈ 40 800 Mrev). Stator winding losses flow into a stator thermal mass cooled by a pumped water jacket (cold plate + air radiator). A 3D WBM acoustic model radiates housing vibration across 200–1200 Hz to 1 m NVH microphones, while three post-processing durability monitors evaluate SiC MOSFET bond-wire power cycling (Bayerer CIPS 2008), die-attach solder fatigue (SAC305 Norris–Landzberg), and ISO 281 modified bearing life L10m.",
+        "Full multiphysics 800 V SiC electric traction drive (Transient study, 0.12 s, HHT): an 800 V DC bus feeds a 20 kHz switching three-phase 1200 V / 360 A SiC MOSFET inverter (0.5 µs dead time, SVPWM, Foster junction thermal network) driving an 8-pole interior permanent-magnet (IPM) traction motor (p = 4, R_s = 77 mΩ, L_d = 0.65 mH, L_q = 1.75 mH, ψ_f = 70 mWb) under MTPA + field-weakening FOC. The motor shaft (J = 0.025 kg·m²) drives a two-stage 9:1 gear reducer (stage 1: 19/57 teeth = 3:1 onto CounterShaft J = 0.04 kg·m²; stage 2: 20/60 teeth = 3:1 gearbox onto WheelShaft J = 0.80 kg·m², reflected total J = 0.0418 kg·m²) carrying a 540 N·m step road load (60 N·m at the motor pinion, 18.85 kW at 3000 rpm). A 3D pinion rotor body coupled to the pinion shaft is supported by two Hertzian deep-groove ball bearings (Z = 9, d = 12.7 mm, d_m = 65 mm) loaded by a live radial gear-mesh force driven from Stage1Gear input torque via MeshTorqueSens -> MeshForceMag -> MeshForceAct -> MeshRadialLoad (F_mesh = |T_1|/r_b with r_b = 25 mm, reaching 2.4 kN at 60 N·m, ~1.22 kN per bearing, outer-race ball-pass frequency 181 Hz at 3000 rpm, L10 ≈ 40 800 Mrev). Stator winding losses and live SiC inverter switching/conduction losses flow directly through the `heat` interfaces of IPM_Motor and SiC_Inverter into the coolant-coupled StatorCore thermal mass cooled by a pumped water jacket (cold plate + air radiator), with case temperature feeding back into the SiC Foster junction model and stator copper resistance. A 3D WBM acoustic model radiates housing vibration across 200–1200 Hz to 1 m NVH microphones, while three post-processing durability monitors evaluate SiC MOSFET bond-wire power cycling (Bayerer CIPS 2008), die-attach solder fatigue (SAC305 Norris–Landzberg), and ISO 281 modified bearing life L10m.",
     );
 
     b.note(
@@ -347,18 +350,40 @@ pub fn build() -> Project {
     };
     let brg_de = mk_brg(&mut b, "DriveEndBrg", -0.06, 930.0, 260.0);
     let brg_nde = mk_brg(&mut b, "NonDriveBrg", 0.06, 930.0, 360.0);
+    // Live gear-mesh radial force driven by Stage1Gear input torque: F_mesh = |T_1| / r_b (r_b = 0.025 m -> 40 N/(N*m))
     let mesh_f = b.add(
-        "force",
+        "motor_lin",
         "MeshRadialLoad",
         790.0,
         400.0,
         &[
-            ("type", ch("Force")),
-            ("mode", ch("Direction × f(t)")),
-            ("dir", v3(0.0, 0.0, -2400.0)),
-            ("fn", f(FnSpec::Step { t0: 0.06, y0: 0.0, t1: 0.07, y1: 1.0 })),
-            ("point", v3(0.0, 0.0, 0.0)),
-            ("local", no()),
+            ("mode", ch("Force")),
+            ("guide", ch("Free")),
+            ("loc_mode", ch("Absolute")),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("axis", v3(0.0, 0.0, -1.0)),
+            ("fn", fc(0.0)),
+        ],
+    );
+    let mesh_tq_sens = b.add(
+        "ctl_sensor",
+        "MeshTorqueSens",
+        620.0,
+        400.0,
+        &[("meas", txt("Stage1Gear | torque on input")), ("scale", n(1.0)), ("offset", n(0.0)), ("default_val", n(0.0))],
+    );
+    let mesh_tq_abs = b.add("ctl_math", "MeshForceMag", 700.0, 460.0, &[("op", ch("Abs"))]);
+    let mesh_f_act = b.add(
+        "ctl_actuator",
+        "MeshForceAct",
+        790.0,
+        460.0,
+        &[
+            ("target", txt("MeshRadialLoad | fn")),
+            ("scale", n(40.0)),
+            ("offset", n(0.0)),
+            ("u_min", n(0.0)),
+            ("u_max", n(20000.0)),
         ],
     );
 
@@ -368,10 +393,13 @@ pub fn build() -> Project {
     b.con(brg_de, "B", housing, "frame");
     b.con(brg_nde, "A", rotor_3d, "frame");
     b.con(brg_nde, "B", housing, "frame");
-    b.con(mesh_f, "to", rotor_3d, "frame");
+    b.con(mesh_f, "slider", rotor_3d, "frame");
+    b.con(mesh_f, "guide", housing, "frame");
+    b.con(mesh_tq_sens, "out", mesh_tq_abs, "in1");
+    b.con(mesh_tq_abs, "out", mesh_f_act, "in");
 
     // ------------------------------------------------------------------ liquid cooling jacket lane
-    let stator_mass = b.add("th_mass", "StatorCore", 430.0, 340.0, &[("c", n(12000.0)), ("T0", n(313.15))]);
+    let stator_mass = b.add("th_mass", "StatorCore", 320.0, 340.0, &[("c", n(12000.0)), ("T0", n(313.15))]);
     let res = b.add("hyd_tank", "Reservoir", 40.0, 500.0, &[("T0", n(313.15)), ("v_tank", n(2.0)), ("fluid", ch("Water"))]);
     let pump = b.add(
         "hyd_pump",
@@ -415,6 +443,7 @@ pub fn build() -> Project {
         ],
     );
 
+    b.con(inv, "heat", stator_mass, "node");
     b.con(motor, "heat", stator_mass, "node");
     b.con(jacket, "heat", stator_mass, "node");
     b.con(res, "node", pump, "in");

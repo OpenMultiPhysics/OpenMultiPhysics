@@ -53,7 +53,8 @@ pub fn build() -> Project {
          enclosure). Analytic check (Wang et al. 2007; Armillotta et al. 2018): upward bending \
          sensitivity is δ_z / ΔT = +α·L²/(2·h) = +0.140 mm/K of (T_bot − T_top), and heating the \
          enclosure in Case 1 cuts upward corner-lift warpage (`TipWarpProbe | area mean \
-         displacement z > 0`) by > 60%.",
+         displacement z > 0`) by > 60%. The surrounding printer frame and rastering gantry move \
+         as synchronized kinematic scenery and do not apply mechanical loads to the FE polymer bar.",
     );
 
     b.note(

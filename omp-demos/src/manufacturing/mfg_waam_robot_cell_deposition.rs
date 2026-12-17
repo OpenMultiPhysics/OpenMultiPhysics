@@ -44,7 +44,9 @@ pub fn build() -> Project {
          (active interpass cooling: T_0 = 293 K, water-cooled chuck h = 500 W/(m²·K)). Analytic \
          checks (Williams et al. 2016; Ding et al. 2011): active interpass cooling accelerates \
          t_85 heat extraction, keeps fusion width controlled across the second pass, and lowers \
-         peak substrate distortion compared to hot uncooled stacking.",
+         peak substrate distortion compared to hot uncooled stacking. The surrounding 6-axis WAAM \
+         robot cell and positioner move as synchronized kinematic scenery and do not exchange \
+         structural reaction forces with the FE weld substrate.",
     );
 
     if let Some(ss) = find_builtin_material("steel_aisi316l").or_else(|| find_builtin_material("steel_aisi304")) {

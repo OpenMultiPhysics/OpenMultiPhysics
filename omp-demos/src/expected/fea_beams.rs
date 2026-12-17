@@ -167,4 +167,73 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(3e-2),
         "clamp carries the rest of the weight, q L - R",
     ),
+    // --- L-shaped Euler beam frame (L1 = 0.6 m vertical, L2 = 0.5 m horizontal, 12 x 25 mm, E = 200 GPa, rho = 7800 kg/m^3, tip load +50 N y, -50 N z, own weight on):
+    // lateral (+y) deflection decouples from gravity: F_y (L1^3 + L2^3) / (3 EI_y) + F_y L2^2 L1 / (G J) = 17.581 mm (EI_y = 720, GJ = 774.2 N m^2);
+    // vertical equilibrium: mean clamp reaction Fz equals 50 N tip load + self-weight rho A g (L1 + L2) = 50 + 25.251 = 75.251 N;
+    // vertical (-z) static deflection including arm self-weight q = 22.955 N/m is -3.400 mm (light damping rings about -3.54 mm, ~4.3 % larger as noted for corotational beam).
+    ex(
+        "beams_euler",
+        0,
+        "Frame",
+        "end B displacement y",
+        Stat::Mean(0.2, 1.0),
+        0.017581,
+        Tol::Rel(2e-2),
+        "Euler-Bernoulli bending + Saint-Venant torsion mean tip deflection y = 17.58 mm",
+    ),
+    ex(
+        "beams_euler",
+        0,
+        "Frame",
+        "end B displacement z",
+        Stat::Mean(0.2, 1.0),
+        -0.003400,
+        Tol::Rel(5e-2),
+        "Euler-Bernoulli mean tip deflection z including horizontal-arm self-weight",
+    ),
+    ex(
+        "beams_euler",
+        0,
+        "Support1",
+        "reaction Fz",
+        Stat::Mean(0.2, 1.0),
+        75.251,
+        Tol::Rel(2e-2),
+        "vertical force balance: 50 N tip load + 25.25 N frame weight",
+    ),
+    // --- tensioned IGA Cosserat rod (L = 1 m, d = 10 mm, E = 200 MPa, nu = 0.3, F_t = 3.5 N) twisted past Michell's helical buckling torque:
+    // EI = 0.098175 N m^2, GJ = 0.075519 N m^2; infinite-rod Michell T_cr = 2 sqrt(EI F_t) = 1.1724 N m (theta = 15.524 rad at t = 1.556 s);
+    // clamped-clamped T_cr,cc = sqrt(T_cr^2 + (8.9868 EI / L)^2) = 1.4673 N m (theta = 19.429 rad at t = 1.812 s; Greenhill 1883, Michell 1890, Thompson & Champneys 1996).
+    // Before buckling at t = 1.4 s (theta = 13.0 rad): Saint-Venant torque GJ theta / L = 0.9818 N m (viscous damping adds ~0.8 %) and lateral |u| < 0.5 mm;
+    // lateral pop-out through 1 mm occurs at t = 1.672 s, inside the [1.556, 1.812] s window corresponding to [T_cr, T_cr,cc].
+    ex(
+        "rod_michell_buckling",
+        0,
+        "TwistMotor",
+        "torque",
+        Stat::At(1.4),
+        0.98175,
+        Tol::Rel(2e-2),
+        "pre-buckling Saint-Venant torsion T = G J theta / L at theta = 13.0 rad (t = 1.4 s)",
+    ),
+    ex(
+        "rod_michell_buckling",
+        0,
+        "MidDeflection",
+        "node displacement |u|",
+        Stat::At(1.4),
+        0.0,
+        Tol::Abs(5e-4),
+        "rod remains straight (|u| < 0.5 mm) below Michell critical torque",
+    ),
+    ex(
+        "rod_michell_buckling",
+        0,
+        "MidDeflection",
+        "node displacement |u|",
+        Stat::CrossUp(0.001),
+        1.6840,
+        Tol::Abs(0.128),
+        "helical buckling onset between infinite-rod T_cr (1.556 s) and clamped-clamped T_cr,cc (1.812 s)",
+    ),
 ];

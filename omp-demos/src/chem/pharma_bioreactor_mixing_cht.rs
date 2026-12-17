@@ -6,7 +6,21 @@ use omp_core::biomed::bioreactor::{BioreactorSpec, evaluate_bioreactor_steady};
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
 pub fn build() -> Project {
-    let spec = BioreactorSpec::default();
+    // Reconcile lumped thermal spec with the 0.50 × 0.50 × 0.50 m (0.125 m³, ~125.6 kg) 3D CFD tank
+    // and its D = 0.17 m Rushton turbine impeller so thermal and CFD broth masses match identically.
+    let v_cfd = 0.50_f64 * 0.50 * 0.50; // 0.125 m³
+    let spec = BioreactorSpec {
+        tank_diameter_m: (4.0 * v_cfd / (std::f64::consts::PI * 0.50)).sqrt(),
+        impeller_diameter_m: 0.17,
+        liquid_height_m: 0.50,
+        density_kg_m3: 1005.0,
+        cp_j_kgk: 4180.0,
+        gas_flow_m3_s: v_cfd / 60.0, // 1 vvm for 0.125 m³
+        metabolic_heat_w: 200.0,     // 1.6 kW/m³ broth heat density
+        jacket_ua_w_k: 320.0,
+        jacket_mass_kg: 12.0,
+        ..BioreactorSpec::default()
+    };
     let hydro = evaluate_bioreactor_steady(&spec);
 
     let desc = format!(
@@ -16,20 +30,23 @@ pub fn build() -> Project {
          spin a PMSM up to {rpm:.0} rpm driving ImpellerShaft directly into the 3D CFD Rushton \
          turbine impeller (6 blades, D = 0.17 m) inside a 0.50 x 0.50 x 0.50 m baffled vessel \
          (32 x 32 x 32 cells, 4 internal wall baffles preventing solid-body swirl, passive \
-         temperature field at 37 C / 310.15 K). Middle lane (mixing & probes): 300 passive \
+         temperature field at 37 C / 310.15 K, working volume V = {v:.3} m^3, broth mass {mb:.1} kg). \
+         Middle lane (mixing & probes): 300 passive \
          Lagrangian tracer particles seeded in an upper nutrient bolus disperse through the stirred \
          broth while impeller-zone and upper-tank probes record circulation speeds. Bottom lane \
-         (jacket CHT): metabolic heat ({qmet:.0} W) enters BrothVolume (coupled to the 3D stirred \
-         flow through the internal cooling coil convective boundary) and rejects across the \
-         stainless vessel wall into a pumped chilled-water jacket loop (pump, cold plate, chiller \
-         heat exchanger). Bioreactor steady-state reference (Rushton/Nagata, Grenville–Nienow, \
-         van 't Riet 1979 for V = {v:.3} m^3 at 1 vvm aeration): gassed torque T_g = {tq:.2} N*m \
+         (jacket CHT): metabolic heat ({qmet:.0} W) enters BrothVolume (mass {mb:.1} kg matching the \
+         0.125 m^3 CFD vessel, coupled to the 3D stirred flow through the internal cooling coil \
+         convective boundary) and rejects across the stainless vessel wall into a pumped chilled-water \
+         jacket loop (pump, cold plate, chiller heat exchanger). Bioreactor steady-state reference \
+         (Rushton/Nagata, Grenville–Nienow, van 't Riet 1979 for V = {v:.3} m^3 at 1 vvm aeration): \
+         gassed torque T_g = {tq:.2} N*m \
          (N_p = {np:.2}, P_g/V = {pv:.1} W/m^3), Re = {re:.2e}, Kolmogorov microscale \
          eta_K = {eta:.1} um, impeller-zone max turbulent shear = {tau:.2} Pa, 95% blend time \
          theta_95 = {mix:.2} s, oxygen k_L a = {kla:.4} s^-1.",
         rpm = spec.speed_rpm,
         qmet = spec.metabolic_heat_w,
         v = hydro.working_volume_m3,
+        mb = spec.density_kg_m3 * hydro.working_volume_m3,
         tq = hydro.shaft_torque_nm,
         np = hydro.power_number,
         pv = hydro.power_per_volume_w_m3,

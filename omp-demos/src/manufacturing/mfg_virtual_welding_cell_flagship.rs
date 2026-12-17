@@ -330,7 +330,8 @@ pub fn build() -> Project {
          {dt_bulk_nom:.1} K) vs arc-loss fault E_in = {e_in_drop:.0} J (~28% drop, Vis_RejectPusher \
          strokes +0.35 m in Case 1); CellPLC steps 0 -> 1 -> 2 -> 3 -> 4 with safety_ok = 1; \
          Amr_LiftingAmr transits +1.40 m cleanly along the front aisle with 0.85 m fence clearance \
-         under sub-15 mm PL-ICP localization."
+         under sub-15 mm PL-ICP localization. The surrounding cell robot, positioner, enclosure, \
+         and conveyor hardware act as synchronized moving scenery alongside the FE weld plate."
     );
 
     let mut b = B::new(

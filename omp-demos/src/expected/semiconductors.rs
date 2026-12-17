@@ -1366,9 +1366,9 @@ pub const ENTRIES: &[Expected] = &[
         "Q1",
         "Ic",
         Stat::At(-0.05),
-        2.4992e-04,
-        Tol::Rel(0.10),
-        "I_C1 = I_EE (1 + tanh(V_id / (2 phi_t))) / 2 at V_id = -0.05 V",
+        2.700e-04,
+        Tol::Rel(0.05),
+        "Gummel-Poon diff pair I_C1 at V_id = -0.05 V with Early effect (V_AF = 100 V, V_AR = 20 V) and R_E = 0.5 Ohm",
     ),
     ex_curve(
         "el_bjt_diff_pair",

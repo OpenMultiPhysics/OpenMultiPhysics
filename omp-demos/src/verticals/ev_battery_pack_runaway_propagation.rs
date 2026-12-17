@@ -51,10 +51,11 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 }
 
 /// 6-cell EV battery module thermal runaway propagation (0D+3D) with staged Hatchard/Kim/Feng kinetics,
-/// ethylene-glycol liquid cold-plate loop (`hyd_*`), pressure-actuated burst-disc vent gas release into
-/// the pack enclosure (`gas_combustor` + `ctl_state_machine` + `gas_orifice`), 3D `fe_shell` Al 6061-T6
-/// top-cover overpressure deflection, Li-ion health monitor (`ctl_life_battery`), and aerogel spacer
-/// mitigation cases.
+/// ethylene-glycol liquid cold-plate loop (`hyd_*`), live Arrhenius-driven decomposition vent gas
+/// injection (`th_reaction.gas` -> `gas_volume`) with pressure-actuated burst-disc PRV
+/// (`ctl_state_machine` + `gas_orifice`), live channel-driven overpressure deflection on the 3D
+/// `fe_shell` Al 6061-T6 top cover (`pressure.source_channel = "PackVolume | pressure"`), Li-ion
+/// health monitor (`ctl_life_battery`), and aerogel spacer mitigation cases.
 ///
 /// Analytic / reference checks:
 /// - Total exothermic reaction enthalpy per 45 g 18650 cell = 3.5 kJ (SEI/early anode) +
@@ -62,14 +63,18 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 ///   (matching `KineticsParams::nmc_18650()` from Hatchard et al. 2001 / Kim et al. 2007).
 /// - Case 0 (`r_cc = 0.45 K/W`, touching cells): internal short on Cell 1 drives runaway (~600 °C) and
 ///   cell-to-cell conduction exceeds bottom-TIM cold-plate heat rejection (`R_tim = 4.5 K/W`), propagating
-///   sequentially across multiple cells (`Cell 1 -> Cell 2 -> Cell 3+`) within 600 s.
-/// - Case 1 (`r_cc = 35.0 K/W`, insulating aerogel spacer): Cell 1 runs away while Cell 2 stays well below
-///   the SEI onset (~90–140 °C, peak < 65 °C), meeting the no-propagation design criterion.
+///   sequentially across multiple cells (`Cell 1 -> Cell 2 -> Cell 3+`) within 600 s; each reacting
+///   cell's `Cell{k}MainRx` vents 9 g of hot NMC decomposition gas (`ṁ_vent = Y_vent · dX/dt`) live
+///   into `PackVolume`.
+/// - Case 1 (`r_cc = 35.0 K/W`, insulating aerogel spacer): Cell 1 runs away and vents 9 g while Cell 2
+///   stays well below the SEI onset (~90–140 °C, peak < 65 °C) with zero neighbor venting, meeting the
+///   no-propagation design criterion.
 /// - Pack vent burst disc (`BurstDiscFSM`): ruptures `PackPRV` dynamically when `PackVolume` pressure
-///   reaches 112 kPa (~10.7 kPa gauge) during the 9 g hot NMC vent-gas release.
-/// - 3D Al 6061-T6 module top lid (`0.40 × 0.30 m`, `t = 2.5 mm`, clamped on all 4 edges,
-///   `D = E t^3 / (12 (1 - nu^2)) = 100.7 N·m`) under 15 kPa vent gauge overpressure:
-///   Timoshenko clamped-plate center deflection `w_c = 0.00191 * p * a^4 / D = 2.31 mm`.
+///   reaches 112 kPa (~10.7 kPa gauge), while `VentOverpressure` applies live gauge pressure
+///   `Δp(t) = p_PackVolume(t) - 101325 Pa` onto the 3D Al 6061-T6 module top lid (`0.40 × 0.30 m`,
+///   `t = 2.5 mm`, clamped on all 4 edges, `D = E t^3 / (12 (1 - nu^2)) = 100.7 N·m`; Timoshenko
+///   clamped-plate center deflection `w_c = 0.00191 * Δp * a^4 / D = 0.154 mm/kPa`, i.e., 2.31 mm
+///   at 15 kPa gauge).
 pub fn build() -> Project {
     let kin = KineticsParams::nmc_18650();
     let vent = VentEnclosureSpec::ev_module_default();
@@ -82,14 +87,17 @@ loop (hyd_tank, hyd_pump, hyd_cold_plate, hyd_hx radiator) inside a 40 L vented 
 clamped Al 6061-T6 top cover (fe_shell). Each 45 g cell (c_p = 1100 J/(kg·K)) carries two-stage \
 Hatchard/Kim/Feng Arrhenius decomposition reactions (Stage 1 SEI / early anode 3.5 kJ, E_a = 135.1 kJ/mol; \
 Stage 2 main anode/cathode/electrolyte 16.8 kJ, E_a = 148 kJ/mol; total 20.3 kJ, adiabatic rise 410 K). \
-Cell 1 suffers a 45 mΩ internal short that latches open at 300 °C separator breakdown. A 9 g vent pulse \
-of NMC runaway gas (CO2/CO/H2/CH4/C2H4 at 650 K) pressurizes PackVolume (40 L gas_combustor); \
-PackPressureSensor and BurstDiscFSM dynamically rupture PackPRV (25 mm orifice) at 112 kPa while \
-VentOverpressure (15 kPa gauge) deflects the 0.40 × 0.30 m × 2.5 mm Al 6061-T6 ModuleTopLid (3D Reissner \
-shell, analytic Timoshenko center deflection 2.31 mm at LidCenterProbe). Cell2Health (ctl_life_battery) \
-monitors neighbor-cell thermal exposure. Case sweep on cell-to-cell resistance [r_cc]: Case 0 touching \
-cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; Case 1 aerogel spacer \
-(35 K/W) confines runaway cleanly to Cell 1 (< 65 °C on Cell 2).",
+Cell 1 suffers a 45 mΩ internal short that latches open at 300 °C separator breakdown. Every cell's main \
+decomposition reaction (Cell1MainRx..Cell6MainRx) vents Y_vent = 9 g of NMC runaway gas \
+(CO2/CO/H2/CH4/C2H4 at live cell temperature, ṁ_vent = Y_vent·dX/dt) directly via its `gas` interface into \
+PackVolume (40 L gas_volume); PackPressureSensor and BurstDiscFSM dynamically rupture PackPRV (25 mm \
+orifice) at 112 kPa while channel-driven VentOverpressure (source_channel = 'PackVolume | pressure', \
+p_ref = 101325 Pa) deflects the 0.40 × 0.30 m × 2.5 mm Al 6061-T6 ModuleTopLid live in lockstep with \
+enclosure gauge pressure (3D Reissner shell, Timoshenko sensitivity 0.154 mm/kPa -> 2.31 mm at 15 kPa \
+at LidCenterProbe). Cell2Health (ctl_life_battery) monitors neighbor-cell thermal exposure. Case sweep on \
+cell-to-cell resistance [r_cc]: Case 0 touching cells (0.45 K/W, bottom TIM 4.5 K/W) propagate and vent \
+sequentially across Cells 1..6; Case 1 aerogel spacer (35 K/W) confines runaway and venting cleanly to \
+Cell 1 (< 65 °C on Cell 2).",
     );
 
     let t0 = 298.15;
@@ -158,6 +166,7 @@ cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; C
 
     // ------------------------------------------------------------------ 6-cell EV module
     let mut masses = Vec::with_capacity(n_cells);
+    let mut rx_mains = Vec::with_capacity(n_cells);
     for k in 0..n_cells {
         let x = 160.0 * k as f32 + 120.0;
         let cell = b.add(
@@ -196,8 +205,17 @@ cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; C
             &format!("Cell{}MainRx", k + 1),
             x + 35.0,
             270.0,
-            &[("q_total", n(16800.0)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))],
+            &[
+                ("q_total", n(16800.0)),
+                ("a", n(6.3e12)),
+                ("ea", n(148.0)),
+                ("order", n(1.0)),
+                ("vent_gas_yield", n(0.009)),
+                ("vent_species", txt(&gas_str)),
+                ("vent_temp_offset", n(0.0)),
+            ],
         );
+        rx_mains.push(rx_main);
         let tim = b.add("th_conduction", &format!("TIM{}", k + 1), x, 410.0, &[("r", n(4.5))]);
 
         b.con(cell, "heat", mass, "node");
@@ -244,18 +262,8 @@ cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; C
 
     // ------------------------------------------------------------------ pack vent volume + dynamic burst-disc PRV + enclosure wall
     b.add("gas_setup", "GasSetup", 1160.0, 40.0, &[("species_out", txt("CO2, CO, H2, CH4"))]);
-    let vent_pulse = FnSpec::Table {
-        pts: vec![
-            [0.0, 0.0],
-            [59.0, 0.0],
-            [61.0, 0.0006],
-            [74.0, 0.0006],
-            [76.0, 0.0],
-            [500.0, 0.0],
-        ],
-    };
     let pack_vol = b.add(
-        "gas_combustor",
+        "gas_volume",
         "PackVolume",
         1160.0,
         240.0,
@@ -265,15 +273,15 @@ cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; C
             ("T0", n(t0)),
             ("comp", ch("Air (Gas Setup oxidizer)")),
             ("chem", ch("None (frozen)")),
-            ("fuel_in", txt(&gas_str)),
-            ("fuel_flow", f(vent_pulse)),
-            ("fuel_T", n(vent.t_gas_vent_k)),
             ("wall", ch("Heat transfer (h·A)")),
             ("h_wall", n(25.0)),
             ("a_wall", n(1.0)),
             ("T_wall", n(t0)),
         ],
     );
+    for rx_main in rx_mains {
+        b.con(rx_main, "gas", pack_vol, "a");
+    }
     let prv = b.add("gas_orifice", "PackPRV", 1360.0, 240.0, &[("d", n(0.025)), ("cd", n(0.7)), ("open", fc(0.0))]);
     let amb = b.add("gas_ambient", "AmbientAir", 1540.0, 240.0, &[("p", fc(101325.0)), ("T", fc(t0))]);
     let encl_wall = b.add("th_mass", "EnclosureWall", 1160.0, 410.0, &[("c", n(4500.0)), ("T0", n(t0))]);
@@ -309,7 +317,7 @@ cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; C
     b.con(p_sens, "out", burst_fsm, "in1");
     b.con(burst_fsm, "out", prv_act, "in");
 
-    b.con(pack_vol, "out", prv, "a");
+    b.con(pack_vol, "b", prv, "a");
     b.con(prv, "b", amb, "node");
     b.con(pack_vol, "heat", encl_wall, "node");
     b.con(encl_cool, "surface", encl_wall, "node");
@@ -362,9 +370,9 @@ cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; C
         1320.0,
         540.0,
         &[
-            ("p", n(15000.0)),
+            ("source_channel", txt("PackVolume | pressure")),
+            ("p_ref", n(101325.0)),
             ("flip", Value::Bool(false)),
-            ("fn", f(FnSpec::Pulse { t_on: 60.0, t_off: 75.0, value: 1.0 })),
         ],
     );
     b.con(lid_p, "surface", lid, "surface");

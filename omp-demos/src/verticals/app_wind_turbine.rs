@@ -1,10 +1,11 @@
-//! Small wind turbine drivetrain: aerodynamic torque on the rotor → compliant low-speed shaft →
-//! 1:6 gear → brake disc → induction generator on a 400 V / 50 Hz grid.
+//! Small wind turbine drivetrain: aerodynamic wind rotor (`wind_rotor`) → compliant low-speed
+//! shaft → 1:6 gear → brake disc → induction generator on a 400 V / 50 Hz grid.
 use crate::prelude::*;
 
-// Sizing (2 kW class, 3.5 m rotor):
-//  * rotor: three 8 kg, 1.75 m blades (m·L²/3 = 8.2 kg·m² each) + hub → J_rotor = 25 kg·m²; rated
-//    rotor speed 26.2 rad/s (250 rpm, tip speed ratio ≈ 5 at 9 m/s);
+// Sizing (2 kW class, 4.4 m diameter / R = 2.20 m rotor):
+//  * rotor: three 2.20 m blades + hub → J_rotor = 25 kg·m²; rated rotor speed 27.1 rad/s (258 rpm,
+//    tip speed ratio λ = 7.9 at 7.50 m/s -> Cp = 0.479, T_aero = 70 N·m; gust to 8.282 m/s ->
+//    λ = 7.19, Cp = 0.460, T_aero = 90.0 N·m, P_aero = 2.44 kW);
 //  * 1:6 gear (ω_HSS = 6·ω_rotor) to a 4-pole 2.2 kW induction generator (synchronous 157.1 rad/s);
 //    generator rotor + brake disc 0.05 kg·m² on the high-speed shaft, gear input 0.1 kg·m²;
 //  * low-speed shaft k = 1e5 N·m/rad: drivetrain mode f = √(k·(J1 + J2')/(J1·J2'))/2π with
@@ -13,7 +14,7 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Wind turbine drivetrain with a grid-connected induction generator",
-        "Renewable energy: a 3.5 m, 2 kW-class wind rotor (25 kg·m²) drives a 2.2 kW four-pole induction generator on a stiff 400 V / 50 Hz grid through a compliant low-speed shaft (1e5 N·m/rad) and a 1:6 gear. The aerodynamic torque rises to 70 N·m, then a sharp gust steps it to 90 N·m at 2 s. Results: the generator runs 3.4 % above synchronous speed (162.4 rad/s) and feeds 2.11 kW into the grid (electrical power negative = generating) from 2.44 kW of rotor power (η ≈ 86 %, copper losses); the gust rings the drivetrain at 38.6 Hz, against 37.9 Hz from the two-inertia formula √(k·(J1 + J2')/(J1·J2'))/2π (the generator's slip torque adds a little stiffness).",
+        "Renewable energy: a 4.4 m (R = 2.20 m), 2 kW-class lumped aerodynamic wind rotor (`wind_rotor`, Heier/Slootweg Cp(λ,β), J = 25 kg·m²) drives a 2.2 kW four-pole induction generator on a stiff 400 V / 50 Hz grid through a compliant low-speed shaft (1e5 N·m/rad) and a 1:6 gear. Wind speed ramps to 7.50 m/s (λ = 7.88, Cp = 0.479, T_aero = 70 N·m), then a sharp gust steps to 8.282 m/s at 2 s (λ = 7.19, Cp = 0.460, T_aero = 90.0 N·m). Results: the generator runs 3.4 % above synchronous speed (162.4 rad/s) at −15.0 N·m electromagnetic torque and feeds 2.11 kW into the grid (electrical power negative = generating) from 2.44 kW of rotor power (η ≈ 86 %, copper losses); the gust rings the drivetrain at 38.6 Hz, against 37.9 Hz from the two-inertia formula √(k·(J1 + J2')/(J1·J2'))/2π (the generator's slip torque adds a little stiffness).",
     );
     // electrical row: grid (star, 230 V phase RMS) and generator
     let vpk = 400.0 * (2.0f64).sqrt() / (3.0f64).sqrt();
@@ -27,11 +28,26 @@ pub fn build() -> Project {
         b.con(grid[k], "p", genr, ph);
         b.con(grid[k], "n", gnd, "p");
     }
-    // shaft row: rotor → low-speed shaft → gear → high-speed shaft (generator rotor + brake disc)
+    // shaft row: wind rotor → rotor inertia → low-speed shaft → gear → high-speed shaft (generator rotor + brake disc)
     let ws = 157.08 / 6.0;
-    let aero = FnSpec::Table { pts: vec![[0.0, 0.0], [0.2, 0.0], [0.7, 70.0], [2.0, 70.0], [2.001, 90.0], [3.5, 90.0]] };
+    let wind_v = FnSpec::Table {
+        pts: vec![[0.0, 0.0], [0.2, 0.0], [0.7, 7.4987], [2.0, 7.4987], [2.001, 8.2823], [3.5, 8.2823]],
+    };
     let rotor = b.add("shaft", "Rotor", 360.0, 60.0, &[("inertia", n(25.0)), ("speed0", n(ws))]);
-    let wind = b.add("applied_torque", "AeroTorque", 360.0, 180.0, &[("torque", f(aero))]);
+    let wind = b.add(
+        "wind_rotor",
+        "WindRotor",
+        360.0,
+        180.0,
+        &[
+            ("radius", n(2.20)),
+            ("rho", n(1.225)),
+            ("wind_speed", f(wind_v)),
+            ("axis", v3(1.0, 0.0, 0.0)),
+            ("pitch", n(0.0)),
+            ("v_cut_in", n(0.0)),
+        ],
+    );
     let lss = b.add("torsion_spring", "LowSpeedShaft", 510.0, 60.0, &[("k", n(1e5)), ("c", n(1.0))]);
     let gin = b.add("shaft", "GearInput", 660.0, 60.0, &[("inertia", n(0.1)), ("speed0", n(ws))]);
     let gear = b.add("gear", "Gearbox", 810.0, 60.0, &[("ratio", n(6.0))]);

@@ -58,9 +58,11 @@ pub fn build() -> Project {
     let desc = format!(
         "Full 4-rotor 3D Quad-eVTOL aero-electro-thermal-acoustic model (Transient study, 0.40 s, \
          HHT + omp-lbm 3D D3Q19). An 800 V Li-ion traction pack (216S2P, cooled via BatteryPackMass \
-         + PackAirCooling) feeds four three-phase ESC inverters whose FOC controllers spin four \
-         direct-drive 24-pole PMSMs (p = 12, R_s = 0.15 Ω, ψ_f = 0.18 Wb, stators wired to the \
-         480 kg 3D airframe) up to 1200 rpm. Four 3-blade 1.50 m actuator-disk CFD rotors (two CW, \
+         + PackAirCooling) feeds four three-phase SiC ESC inverters (averaged conduction + switching \
+         loss model wired via `heat` to the integrated nacelle pods) whose FOC controllers spin four \
+         direct-drive 24-pole PMSMs (p = 12, R_s = 0.15 Ω, α_r = +0.0039 /K, ψ_f = 0.18 Wb, stators wired to the \
+         480 kg 3D airframe and heat interfaces shared with ESC_1..4 and MotorHousing_1..4 rotor-wash \
+         convection so combined motor + ESC temperatures and resistances evolve live) up to 1200 rpm. Four 3-blade 1.50 m actuator-disk CFD rotors (two CW, \
          two CCW at ±1.10 m arms) interact in a 6.4 x 6.4 x 6.0 m D3Q19 lattice (64 x 64 x 60 cells, \
          dx = 0.10 m, 15 cells/diameter, passive temperature field for propeller-wash cooling of all \
          four motor housings). Aerodynamic rotor torques load the motor shafts while total lift acts \
@@ -425,7 +427,16 @@ pub fn build() -> Project {
             &format!("ESC_{}", k + 1),
             240.0,
             40.0 + row,
-            &[("fsw", n(16e3)), ("vdc_nom", n(800.0))],
+            &[
+                ("fsw", n(16e3)),
+                ("vdc_nom", n(800.0)),
+                ("avg_loss", yes()),
+                ("avg_r_on", n(0.025)),
+                ("avg_tc_r", n(0.004)),
+                ("avg_e_sw", n(0.8)),
+                ("avg_i_ref", n(50.0)),
+                ("avg_v_ref", n(800.0)),
+            ],
         );
         let mot = b.add(
             "el_pmsm",
@@ -441,6 +452,8 @@ pub fn build() -> Project {
                 ("psif", n(0.18)),
                 ("thermal", yes()),
                 ("c_th", n(600.0)),
+                ("alpha_r", n(0.0039)),
+                ("T_ref", n(25.0)),
                 ("housing_axis", v3(0.0, 0.0, if ccw { 1.0 } else { -1.0 })),
             ],
         );
@@ -530,6 +543,7 @@ pub fn build() -> Project {
         b.con(cool, "body", airframe, "frame");
         b.con(cool, "domain", dom, "objects");
         b.con(cool, "heat", mot, "heat");
+        b.con(esc, "heat", mot, "heat");
     }
 
     let s = &mut b.p.study;

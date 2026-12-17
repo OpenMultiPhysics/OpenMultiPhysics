@@ -5,6 +5,7 @@ crate::demo_group! {
     app_wind_turbine: "0D", "Applications", "Wind turbine drivetrain with a grid-connected induction generator", "", Advanced;
     app_elevator_hoist: "0D+3D", "Applications", "Elevator hoist - PMSM drive lifting a car one floor", "", Advanced;
     app_washing_machine: "0D+3D", "Applications", "Washing machine spin cycle - unbalanced drum on a suspended tub", "", Advanced;
+    hyd_refrig_motor_coupled: "0D", "Applications", "Motor-driven hydraulic pump and refrigerant chiller - shared electro-thermal loop", "", Advanced;
     ev_battery_pack_runaway_propagation: "0D+3D", "Applications", "EV battery pack thermal runaway - 6-cell liquid-cooled module, vent gas, lid overpressure and spacer mitigation", "", Flagship;
     ev_battery_pole_impact_crush: "0D+3D", "Applications", "EV battery pole-impact crush - 3D elastoplastic indentation to internal short and thermal runaway", "", Flagship;
     ev_multiloop_thermal_wltp: "0D", "Applications", "EV multi-loop thermal management - battery, drive unit and dual-zone cabin heat pump (WLTP)", "", Flagship;

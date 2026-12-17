@@ -38,7 +38,9 @@ pub fn build() -> Project {
          scaling): fusion kerf width scales inversely with speed as w_m ≈ 2·η·P / \
          (√(2πe)·ρ·c_p·h·v·ΔT_m); doubling traverse speed to 40 mm/s halves heat input per unit \
          length and significantly reduces both `LaserSheetCut | fusion_width` and thermal \
-         warpage `max_distortion`.",
+         warpage `max_distortion`. The surrounding laser-cutter machine and traversing gantry move \
+         as synchronized kinematic scenery and do not exchange structural reaction forces with the \
+         FE sheet.",
     );
 
     if let Some(steel) = find_builtin_material("steel_s355") {

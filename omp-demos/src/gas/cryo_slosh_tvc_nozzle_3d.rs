@@ -81,7 +81,10 @@ pub fn build() -> Project {
          Earth albedo/solar sink (250 K) and deep space (2.7 K). \
          Middle lane (3D VOF cryogenic sloshing): a closed 0.80 x 0.40 x 0.80 m tank (24 x 12 x 24 \
          D3Q19 FP32 lattice, dx = 33.3 mm, rho = {rho:.2} kg/m^3, sigma = 1.9 mN/m, wetting contact \
-         angle 5 deg) starts with an asymmetric LH2 wave crest (h_L = 0.46 m, h_R = 0.30 m, mean \
+         angle 5 deg, No-slip walls on x/y/z) is two-way coupled to the UpperStage body via its \
+         `follow` interface (stage translational acceleration enters the fluid frame while live \
+         6-DOF sloshing wall reaction forces and torques act back on UpperStage via wall bounce-back \
+         momentum exchange), starts with an asymmetric LH2 wave crest (h_L = 0.46 m, h_R = 0.30 m, mean \
          h = {h:.2} m, liquid mass ~{mvof:.2} kg) and sloshes freely under gravity g = 9.81 m/s^2 \
          at the Housner/Abramson fundamental mode f_1 = sqrt(g*k_1*tanh(k_1*h))/(2*pi) = {f1:.3} Hz \
          (omega_1 = {w1:.3} rad/s, period {t1:.2} s; differential hydrostatic pressure monitored \
@@ -518,6 +521,7 @@ pub fn build() -> Project {
     let stand_weld = b.add("fixed_joint", "StandBaseMount", 140.0, 580.0, &[]);
     b.con(stand_weld, "A", stand_rig, "frame");
     b.con(stand_weld, "B", gnd, "frame");
+    b.con(vof_dom, "follow", stage, "frame");
     b.con(pivot, "A", stage, "frame");
     b.con(pivot, "B", gnd, "frame");
     b.con(att_spring, "A", stage, "frame");

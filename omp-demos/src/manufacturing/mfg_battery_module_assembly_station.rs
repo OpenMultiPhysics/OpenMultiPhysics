@@ -54,7 +54,9 @@ pub fn build() -> Project {
          F_ext = 10.0 kN EOL cell-swelling load (0.26–0.36 s). Analytic checks (VDI 2230 joint \
          diagram): bolt tension rises to F_b = F_0 + Φ·F_ext = 22.0 kN, residual clamp force \
          settles to F_c = F_0 − (1 − Φ)·F_ext = 12.0 kN (> 0, separation load 25.0 kN, SF = 2.50), \
-         and stack compression equals 12.0 mm.",
+         and stack compression equals 12.0 mm. The surrounding compression station frame and \
+         multi-spindle fastening gantry operate as synchronized kinematic scenery alongside the \
+         3D FE bolted joint.",
     );
 
     b.note(

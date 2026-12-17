@@ -67,22 +67,26 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 ///   to 187.8 V and asserts `fault_active = 1`, commanding `SSCB_Trip` -> `SSCB_Gate = 0 V` so
 ///   `SSCB` isolates the BESS string cleanly while `PLL` retains 60 Hz lock; after fault clearing
 ///   at $t = 0.042\text{ s}$, `SSCB` recloses and resumes power transfer.
-/// - Thermal & hum vibro-acoustics: MF transformer core/Litz loss (450 W/cell) heats `MF_CoreMass`,
-///   while the pumped water-glycol cold-plate loop (`ConverterColdPlate` + `DryCooler`) removes
-///   BESS string Joule losses; 3D WBM radiates magnetizing-current driven core hum across 120–600 Hz
-///   to front/side 1 m cabinet microphones.
+/// - Thermal & hum vibro-acoustics: all three SiC converter bridges (`SiC_AFE`, `DAB_Pri`,
+///   `DAB_Sec`), the medium-frequency isolation transformer (`MF_HFT`, $R_{\text{core}} = 1420\;\Omega$
+///   $\implies P_{\text{core}} = 800^2 / 1420 \approx 451\text{ W/cell}$ plus Litz winding $I^2 R(T)$
+///   losses with copper $\alpha = 0.0039\text{ K}^{-1}$), and `BESS_String` wire directly via their
+///   `heat` interfaces to the liquid-cooled `BESS_ColdBlock` cold-plate node (`ConverterColdPlate` +
+///   `DryCooler`), giving full two-way temperature feedback into the SiC Foster junction models and
+///   transformer winding resistances; 3D WBM radiates primary-current driven core hum across
+///   120–600 Hz to front/side 1 m cabinet microphones.
 /// - Durability: `AFE_BondWires` evaluates SiC MOSFET power-cycling damage (Bayerer CIPS 2008) from
 ///   `SiC_AFE` junction temperature, and `BESS_SOH` tracks Wang/Schmalstieg Li-ion capacity fade.
 pub fn build() -> Project {
     let mut b = B::new(
         "1 MW SiC solid-state transformer and BESS bay - LVRT fault, cooling, hum and lifetime",
-        "Grid-scale 1 MW modular medium-frequency SiC Solid-State Transformer (SST) + BESS bay with dq0 LVRT fault protection, liquid cold-plate cooling, transformer hum acoustics, and component lifetime monitors (Transient study, 0.050 s). One balanced three-phase power-cell slice represents 1/30 of a 13.8 kV (60 Hz) 30-cell input-series/output-parallel (ISOP) SST cabinet (460 V L-L RMS / 375.6 V phase peak per cell, ~33 kW/cell = 1 MW cabinet): 1 mH boost inductors -> 20 kHz 1200 V / 360 A SiC MOSFET Active Front End (AFE, Foster junction thermal model) holding an 800 V DC link -> 20 kHz SiC Dual Active Bridge (DAB) with a 1:1 medium-frequency transformer (50 µH leakage, 5 mH magnetizing) -> 1 mF output bus -> Solid-State Circuit Breaker (SSCB) -> 800 V BESS string (210 NMC cells in series at 60% SOC). In the control lane, a Grid Fault block injects a 50% LVRT voltage sag on t = 32–42 ms tracked by an SRF-PLL and abc->dq0 Park transform while tripping the SSCB gate to isolate the BESS during the sag and reclosing after fault clear. In the thermal and acoustic lanes, a pumped liquid cold-plate loop cools the BESS string, a dedicated thermal branch tracks 450 W/cell medium-frequency core/Litz losses, a 3D WBM acoustic model radiates magnetizing-current transformer hum across 120–600 Hz to 1 m cabinet microphones, and life monitors compute SiC AFE bond-wire cycling (Bayerer) and BESS capacity fade (Wang/Schmalstieg).",
+        "Grid-scale 1 MW modular medium-frequency SiC Solid-State Transformer (SST) + BESS bay with dq0 LVRT fault protection, liquid cold-plate cooling, transformer hum acoustics, and component lifetime monitors (Transient study, 0.050 s). One balanced three-phase power-cell slice represents 1/30 of a 13.8 kV (60 Hz) 30-cell input-series/output-parallel (ISOP) SST cabinet (460 V L-L RMS / 375.6 V phase peak per cell, ~33 kW/cell = 1 MW cabinet): 1 mH boost inductors -> 20 kHz 1200 V / 360 A SiC MOSFET Active Front End (AFE, Foster junction thermal model) holding an 800 V DC link -> 20 kHz SiC Dual Active Bridge (DAB) with a 1:1 medium-frequency isolation transformer (el_transformer: L1 = 5 mH, k = 0.995 giving 50 µH short-circuit leakage, 7.5 mΩ primary/secondary Litz resistances with copper α = 0.0039 /K, R_core = 1420 Ω dissipating ~451 W/cell core loss at 800 V) -> 1 mF output bus -> Solid-State Circuit Breaker (SSCB) -> 800 V BESS string (210 NMC cells in series at 60% SOC). In the control lane, a Grid Fault block injects a 50% LVRT voltage sag on t = 32–42 ms tracked by an SRF-PLL and abc->dq0 Park transform while tripping the SSCB gate to isolate the BESS during the sag and reclosing after fault clear. In the thermal and acoustic lanes, all three SiC power converters (SiC_AFE, DAB_Pri, DAB_Sec), MF_HFT, and BESS_String wire directly through their `heat` interfaces to the liquid-cooled cold-plate thermal mass (BESS_ColdBlock -> ConverterColdPlate -> DryCooler) for two-way loss and case/winding temperature coupling; a 3D WBM acoustic model radiates MF_HFT primary-current driven transformer hum across 120–600 Hz to 1 m cabinet microphones, and life monitors compute SiC AFE bond-wire cycling (Bayerer) and BESS capacity fade (Wang/Schmalstieg).",
     );
 
     b.note(
         40.0,
         -60.0,
-        "Top: dq0 SRF-PLL & LVRT fault supervisor tripping SSCB (32–42 ms sag). Middle: 1 MW (30-cell) 20 kHz SiC SST -> SSCB -> 800 V BESS. Bottom: liquid cold-plate cooling, core thermal branch, 3D WBM transformer hum & life monitors.",
+        "Top: dq0 SRF-PLL & LVRT fault supervisor tripping SSCB (32–42 ms sag). Middle: 1 MW (30-cell) 20 kHz SiC SST (AFE + DAB + MF_HFT) -> SSCB -> 800 V BESS. Bottom: direct-coupled liquid cold-plate cooling, 3D WBM transformer hum & life monitors.",
     );
 
     let dev_sic = ("mosfet", ch("Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)"));
@@ -237,9 +241,24 @@ pub fn build() -> Project {
             ("r_ca", n(0.12)),
         ],
     );
-    let lk = b.add("el_inductor", "Lk_MF", 870.0, 300.0, &[("l", n(50.0e-6)), ("r", n(15.0e-3))]);
-    let xf = b.add("el_ideal_transformer", "MF_HFT", 1010.0, 340.0, &[("ratio", n(1.0))]);
-    let lm = b.add("el_inductor", "Lm_MF", 1010.0, 480.0, &[("l", n(5.0e-3))]);
+    // Medium-frequency 1:1 isolation transformer: L1 = 5 mH, k = 0.995 -> L_sc = (1 - k^2)*L1 = 49.9 uH,
+    // R1 = R2 = 7.5 mOhm (copper alpha_r = 0.0039 /K), R_core = 1420 Ohm (~451 W/cell core loss at 800 V).
+    let xf = b.add(
+        "el_transformer",
+        "MF_HFT",
+        940.0,
+        340.0,
+        &[
+            ("l1", n(5.0e-3)),
+            ("ratio", n(1.0)),
+            ("k", n(0.995)),
+            ("r1", n(7.5e-3)),
+            ("r2", n(7.5e-3)),
+            ("r_core", n(1420.0)),
+            ("alpha_r", n(0.0039)),
+            ("T_ref", n(25.0)),
+        ],
+    );
     let hb2 = b.add(
         "el_hbridge",
         "DAB_Sec",
@@ -272,11 +291,8 @@ pub fn build() -> Project {
 
     b.con(afe, "dcp", hb1, "dcp");
     b.con(afe, "dcn", hb1, "dcn");
-    b.con(hb1, "a", lk, "p");
-    b.con(lk, "n", xf, "p1");
+    b.con(hb1, "a", xf, "p1");
     b.con(hb1, "b", xf, "n1");
-    b.con(lm, "p", xf, "p1");
-    b.con(lm, "n", xf, "n1");
     b.con(xf, "p2", hb2, "a");
     b.con(xf, "n2", hb2, "b");
     b.con(dab_ctl, "pri", hb1, "cmd");
@@ -323,8 +339,8 @@ pub fn build() -> Project {
     b.con(ibess, "n", bess, "p");
     b.con(bess, "n", g2, "p");
 
-    // ------------------------------------------------------------------ liquid cold-plate & MF core thermal lane
-    let bess_mass = b.add("th_mass", "BESS_ColdBlock", 1790.0, 520.0, &[("c", n(4.5e4)), ("T0", n(298.15))]);
+    // ------------------------------------------------------------------ liquid cold-plate thermal lane (direct converter + MF_HFT + BESS heat coupling)
+    let bess_mass = b.add("th_mass", "BESS_ColdBlock", 1080.0, 520.0, &[("c", n(5.35e4)), ("T0", n(298.15))]);
     let tank = b.add("hyd_tank", "CoolantTank", 1320.0, 660.0, &[("T0", n(298.15)), ("v_tank", n(4.0)), ("fluid", ch("Water"))]);
     let pump = b.add(
         "hyd_pump",
@@ -367,25 +383,16 @@ pub fn build() -> Project {
             ("air_rated", n(0.9)),
         ],
     );
+    b.con(afe, "heat", bess_mass, "node");
+    b.con(hb1, "heat", bess_mass, "node");
+    b.con(xf, "heat", bess_mass, "node");
+    b.con(hb2, "heat", bess_mass, "node");
     b.con(bess, "heat", bess_mass, "node");
     b.con(cplate, "heat", bess_mass, "node");
     b.con(tank, "node", pump, "in");
     b.con(pump, "out", cplate, "in");
     b.con(cplate, "out", hx, "in");
     b.con(hx, "out", tank, "node");
-
-    // Medium-frequency transformer iGSE core + Litz winding thermal branch (450 W/cell)
-    let core_loss = b.add("th_heat_source", "MF_CoreLoss", 720.0, 620.0, &[("P", fc(450.0))]);
-    let core_mass = b.add("th_mass", "MF_CoreMass", 910.0, 620.0, &[("c", n(8500.0)), ("T0", n(313.15))]);
-    let core_cool = b.add(
-        "th_convection",
-        "CoreAirCooling",
-        1100.0,
-        620.0,
-        &[("h", n(28.0)), ("area", n(0.65)), ("Tf", f(FnSpec::Const { v: 298.15 }))],
-    );
-    b.con(core_loss, "node", core_mass, "node");
-    b.con(core_cool, "surface", core_mass, "node");
 
     // ------------------------------------------------------------------ 3D WBM transformer hum vibro-acoustics
     let air = b.add(
@@ -411,7 +418,7 @@ pub fn build() -> Project {
             ("pos", v3(0.0, 0.0, 0.0)),
             ("skind", ch("Amplitude (Pa at 1 m)")),
             ("s_src", ch("Study output channel (Fourier transform)")),
-            ("s_ch", txt("Lm_MF | current")),
+            ("s_ch", txt("MF_HFT | current")),
         ],
     );
     let core_obs = b.add("ac_obstacle", "MF_CoreTank", 240.0, 770.0, &[("bc", ch("Rigid"))]);

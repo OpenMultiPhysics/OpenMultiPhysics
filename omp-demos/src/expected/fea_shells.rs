@@ -110,4 +110,39 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(1e-4),
         "vertical equilibrium: clamp reaction equals 1 N load",
     ),
+    // --- 0.5 m clamped square steel plate (t = 2 mm, E = 210 GPa, nu = 0.3, rho = 7800 kg/m^3, D = 153.85 N m) hit by a 5 ms, 200 Pa pulse:
+    // Leissa (1969) clamped square plate fundamental frequency f_1 = 35.99 / (2 pi a^2) sqrt(D / (rho t)) = 71.954 Hz -> period T_1 = 0.013898 s;
+    // static centre deflection w_st = 0.00126 p a^4 / D = 0.10238 mm (Timoshenko & Woinowsky-Krieger), 1-DOF rectangular-pulse DAF = 2 sin(pi f_1 t_p) = 1.8094 -> w_peak = 0.1852 mm.
+    ex(
+        "plate_pressure",
+        0,
+        "Panel",
+        "part mean displacement z",
+        Stat::Period(0.006),
+        1.0 / 71.954,
+        Tol::Rel(2e-2),
+        "Leissa clamped square plate fundamental period 1 / f_1 (10 x 10 Reissner mesh)",
+    ),
+    ex(
+        "plate_pressure",
+        0,
+        "Panel",
+        "part max displacement |u|",
+        Stat::Max,
+        0.0001852,
+        Tol::Rel(3e-2),
+        "peak centre deflection w_st * 2 sin(pi f_1 t_p) for 5 ms 200 Pa pulse",
+    ),
+    // --- 0.6 m square Kirchhoff BST thin shell hinged at two corners of one edge and released horizontally under gravity:
+    // rigid-plate swing to opposite horizontal gives free-edge travel 2 L = 1.20 m (flexibility and damping reduce peak to 1.186 m, -1.2 %).
+    ex(
+        "shells_bst",
+        0,
+        "Sheet",
+        "part max displacement |u|",
+        Stat::Max,
+        1.20,
+        Tol::Rel(2e-2),
+        "rigid-hinge free-edge swing travel 2 L = 1.20 m",
+    ),
 ];

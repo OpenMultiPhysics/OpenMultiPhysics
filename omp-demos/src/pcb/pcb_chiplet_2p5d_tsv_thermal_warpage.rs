@@ -97,14 +97,15 @@ pub fn build() -> Project {
         &format!(
             "0D+3D heterogeneous 2.5D chiplet packaging thermal, reliability, and thermo-elastic warpage \
 co-simulation. Top/middle 0D thermal network couples a 7-port DELPHI Star+Shunt ComputeChiplet (cyclic \
-20 W <-> 80 W workload over 600 s periods) and a 2-Resistor HBM_Chiplet (steady 15 W) through a 100 um \
-homogenized copper-TSV silicon interposer (k_z = {:.1} W/(m*K), k_xy = {:.1} W/(m*K), R_tsv = {:.4} K/W) \
-to a 305 K liquid cold plate above and micro-bumps + organic substrate + 315 K PCB sink below. \
+20 W <-> 80 W workload over 600 s periods) and a 2-Resistor HBM_Chiplet (steady 15 W) upward via TIMs to \
+a 305 K liquid cold plate and downward through TSV_Compute (k_z = {:.1} W/(m*K), k_xy = {:.1} W/(m*K), \
+R_tsv = {:.4} K/W), MicroBumpZone, InterposerTop, and TSV_HBM directly into the top thermal face of the \
+3D thermo-elastic FE interposer (SiInterposer3D, Hexa 8 multiphysics, 24 x 24 x 10 mm homogenized package \
+coupon with E_eff = {:.1} GPa, alpha_eff = {:.2} ppm/K). Heat conducts through the 3D FE interposer and \
+exits its bottom face through OrganicSubstrate -> SubstrateZone -> PCB_Bond into the 315 K PCB sink, \
+eliminating duplicate typed heat-flux BCs while driving live cyclic 3D thermo-elastic bow at WarpageProbe. \
 SAC305 Norris-Landzberg (MicroBumpLife) and LESIT bond-wire/die-attach (PowerCycleLife) monitors \
-rainflow-count thermal cycles. Bottom 3D thermo-elastic FEA (SiInterposer3D, Hexa 8 multiphysics, \
-24 x 24 x 10 mm homogenized package coupon with E_eff = {:.1} GPa, alpha_eff = {:.2} ppm/K) resolves \
-cyclic top-surface die heating against 315 K bottom substrate clamping and 305 K top cold-plate \
-convection, measuring 3D thermo-elastic bow at WarpageProbe. Analytic checks: CLT bilayer warpage for \
+rainflow-count thermal cycles. Analytic checks: CLT bilayer warpage for \
 a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta_T_bump ~ 35-45 K.",
             tsv.k_z_w_mk,
             tsv.k_xy_w_mk,
@@ -199,7 +200,7 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
         &[("T", f(FnSpec::Const { v: 305.0 }))],
     );
 
-    // Bottom TSV interposer + micro-bump node + lateral spreading + organic substrate -> PCB sink
+    // Bottom TSV interposer + micro-bump node -> 3D FE SiInterposer3D -> organic substrate -> PCB sink
     let r_tsv_c = b.add(
         "th_conduction",
         "TSV_Compute",
@@ -221,12 +222,12 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
         220.0,
         &[("mode", ch("Heat capacity")), ("c", n(4.0)), ("T0", n(312.0))],
     );
-    let r_lat = b.add(
+    let r_top_fe = b.add(
         "th_conduction",
-        "InterposerSpread",
+        "InterposerTop",
         540.0,
         340.0,
-        &[("mode", ch("Thermal resistance")), ("r", n(1.5))],
+        &[("mode", ch("Thermal resistance")), ("r", n(r_tsv_interposer + 0.10))],
     );
     let sub_node = b.add(
         "th_mass",
@@ -238,14 +239,21 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
     let r_sub = b.add(
         "th_conduction",
         "OrganicSubstrate",
-        740.0,
-        220.0,
+        640.0,
+        460.0,
         &[("mode", ch("Thermal resistance")), ("r", n(1.8))],
+    );
+    let r_pcb = b.add(
+        "th_conduction",
+        "PCB_Bond",
+        840.0,
+        280.0,
+        &[("mode", ch("Thermal resistance")), ("r", n(0.40))],
     );
     let pcb_sink = b.add(
         "th_temperature",
         "PCB_Sink_315K",
-        940.0,
+        960.0,
         220.0,
         &[("T", f(FnSpec::Const { v: 315.0 }))],
     );
@@ -323,41 +331,6 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
     );
 
     b.fix(interposer_3d, "anchor", 160.0, 520.0);
-    let sub_t_bc = b.add(
-        "temperature_bc",
-        "SubstrateRefTemp",
-        160.0,
-        640.0,
-        &[("T", fc(315.0))],
-    );
-    b.con(sub_t_bc, "surface", interposer_3d, "bottom");
-
-    // Cyclic compute die heat flux on top face (20-80 W across 24 x 24 mm footprint = 34.7-138.9 kW/m^2)
-    let area_top = 0.024 * 0.024;
-    let q_die = FnSpec::Table {
-        pts: vec![
-            [0.0, 20.0 / area_top],
-            [300.0, 80.0 / area_top],
-            [600.0, 20.0 / area_top],
-            [900.0, 80.0 / area_top],
-            [1200.0, 20.0 / area_top],
-            [1500.0, 80.0 / area_top],
-            [1800.0, 20.0 / area_top],
-            [2100.0, 80.0 / area_top],
-            [2400.0, 20.0 / area_top],
-        ],
-    };
-    let flux_bc = b.add("heat_flux_bc", "DieFootprintFlux", 420.0, 460.0, &[("q", f(q_die))]);
-    b.con(flux_bc, "surface", interposer_3d, "top");
-
-    let cp_conv = b.add(
-        "convection_bc",
-        "ColdPlateConv",
-        660.0,
-        520.0,
-        &[("h", n(4000.0)), ("Tinf", fc(305.0))],
-    );
-    b.con(cp_conv, "surface", interposer_3d, "top");
 
     let warp_probe = b.add("point_probe", "WarpageProbe", 660.0, 640.0, &[]);
     b.con(warp_probe, "at", interposer_3d, "free_edge");
@@ -473,7 +446,7 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
     }
     add_stack_body(&mut b, "CopperIHS3D", die_body, 1100.0, 660.0, "copper_ihs_cutaway", cad_union("CopperIHS3D", ihs_feats));
 
-    // Wire 0D thermal network
+    // Wire 0D thermal network directly into SiInterposer3D top/bottom FE thermal faces
     b.con(compute_die, "top_inner", tim_c, "a");
     b.con(tim_c, "b", cold_plate, "node");
     b.con(compute_die, "top_outer", tim_c_outer, "a");
@@ -484,12 +457,14 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
     b.con(compute_die, "bot_inner", r_tsv_c, "a");
     b.con(compute_die, "bot_outer", r_tsv_c, "a");
     b.con(r_tsv_c, "b", ubump_node, "node");
+    b.con(ubump_node, "node", r_top_fe, "a");
+    b.con(r_top_fe, "b", interposer_3d, "top");
     b.con(hbm_die, "board", r_tsv_h, "a");
-    b.con(r_tsv_h, "b", sub_node, "node");
-    b.con(ubump_node, "node", r_lat, "a");
-    b.con(r_lat, "b", sub_node, "node");
-    b.con(ubump_node, "node", r_sub, "a");
-    b.con(r_sub, "b", pcb_sink, "node");
+    b.con(r_tsv_h, "b", interposer_3d, "top");
+    b.con(r_sub, "a", interposer_3d, "bottom");
+    b.con(r_sub, "b", sub_node, "node");
+    b.con(sub_node, "node", r_pcb, "a");
+    b.con(r_pcb, "b", pcb_sink, "node");
 
     b.note(80.0, 10.0, "Top: 7-Port DELPHI Compute + HBM TSV Network & Life Monitors | Bottom: 3D Thermo-Elastic Package CTE Warpage");
 

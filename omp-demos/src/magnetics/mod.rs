@@ -35,6 +35,7 @@ crate::demo_group! {
     mag_flux_regulation_loop_0d: "0D", "Magnetics", "Flux regulation through a probe signal (0D magnetics + control)", "";
     mag_field_regulation_loop_2d: "2D", "Magnetics", "Field regulation through a probe signal (2D planar magnetostatics + control)", "", Advanced;
     mag_winding_rl_circuit_2d: "0D+2D", "Magnetics", "Finite-element winding on a voltage source - RL step (0D circuit + 2D magnetics)", "", Advanced;
+    mag_fe_winding_moving_rotor: "0D+2D+3D", "Magnetics", "FE magnetic winding on a live circuit with moving rotor and free housing", "", Advanced;
     mag_winding_heat_2d: "2D", "Magnetics", "Finite-element winding copper loss heating a thermal mass (2D magnetics + heat)", "";
     mag_magnet_temperature_2d: "2D", "Magnetics", "Permanent magnet field at a temperature step (2D magnetostatics + heat)", "";
     mag_axi_eddy_loss_heat: "2D", "Magnetics", "Axisymmetric eddy-current loss heating a thermal mass (2D axisymmetric + heat)", "", Advanced;

@@ -46,7 +46,9 @@ pub fn build() -> Project {
          continuous arc, 2200 W) produces an unbroken thermal bead inside the [28, 75] mm pass \
          band (`gap_count = 0`, `pass = 1`); Case 1 (mid-seam arc-loss fault, P = 0 W over \
          1.5–2.5 s) opens a cold mid-seam discontinuity (`gap_count >= 1` or shortened bead < 28 mm) \
-         and flags inspection failure (`pass = 0`).",
+         and flags inspection failure (`pass = 0`). The surrounding cobot arm and welding table \
+         act as synchronized kinematic scenery positioning the inspection camera above the FE weld \
+         coupon without transferring structural forces to the coupon.",
     );
 
     b.note(

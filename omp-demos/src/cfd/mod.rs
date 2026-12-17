@@ -31,6 +31,7 @@ crate::demo_group! {
     sph_dam_break_3d: "3D", "Free surface and particles", "3D dam break impacting a rigid obstacle (SPH)", "";
     cfd_droplet_laplace_3d: "3D", "Free surface and particles", "3D droplet Laplace pressure jump (VOF surface tension)", "";
     cfd_particles_settling: "3D", "Free surface and particles", "Stokes settling of coupled particles (two-way drag)", "";
+    cfd_particles_two_way: "3D", "Free surface and particles", "Particle cloud two-way versus one-way coupling - fluid entrainment and momentum exchange", "", Advanced;
     cfd_particles_tracer_vs_inertial_cases: "3D", "Free surface and particles", "Passive tracer and inertial particle released in a uniform stream - Schiller-Naumann relaxation (3D CFD, cases)", "";
     cfd_wave_flume_2d: "2D", "Free surface and particles", "2D numerical wave flume - wetting contact angle (VOF free surface)", "";
     cfd_spray_droplets_evaporation_erosion: "3D", "Free surface and particles", "Droplet evaporation (d²-law) and wall erosion (Finnie) in a still chamber", "";

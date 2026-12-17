@@ -181,6 +181,9 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
         }
         "ref_ecompressor_ac" => {
             h.at("Supply48V", 0.0, 0.0).at("MotorCurrent", 200.0, 0.0).at("Motor", 400.0, 0.0).at("GND", 200.0, 170.0);
+            h.at("CompressorMount", 400.0, -170.0).size("CompressorMount", 64.0, 52.0);
+            h.at("MotorCase", 400.0, 220.0).size("MotorCase", 96.0, 68.0);
+            h.at("MotorCooling", 400.0, 420.0).size("MotorCooling", 92.0, 60.0);
             h.at("CompressorShaft", 620.0, 0.0).at("Compressor", 840.0, 190.0);
             h.at("Condenser", 1090.0, 0.0).at("ReceiverDrier", 1340.0, 0.0).at("TXV", 1590.0, 190.0).at(
                 "Evaporator",
@@ -191,6 +194,7 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
                 .at("SolarLoad", 970.0, 570.0)
                 .at("BodyShell", 1460.0, 570.0)
                 .at("Ambient", 1700.0, 570.0);
+            h.via("MotorCooling", "Ambient", &[(400.0, 700.0), (1700.0, 700.0)]);
         }
         "el_bridge_dc" => {
             h.at("V10", 0.0, 170.0)
@@ -502,7 +506,7 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("GearInput", 980.0, 260.0).size("GearInput", 88.0, 60.0);
             h.at("LowSpeedShaft", 1140.0, 260.0).size("LowSpeedShaft", 100.0, 64.0);
             h.at("Rotor", 1300.0, 260.0).size("Rotor", 92.0, 64.0);
-            h.at("AeroTorque", 1300.0, 110.0).size("AeroTorque", 92.0, 64.0);
+            h.at("WindRotor", 1300.0, 110.0).size("WindRotor", 96.0, 64.0);
             h.at("Energy", 60.0, 440.0).size("Energy", 64.0, 52.0);
         }
         "gas_microturbine_genset" => {
@@ -518,6 +522,9 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("Spool", 590.0, 290.0).size("Spool", 300.0, 56.0);
             h.at("Starter", 330.0, 290.0).size("Starter", 92.0, 64.0);
             h.at("Generator", 590.0, 440.0).size("Generator", 108.0, 80.0);
+            h.at("GensetFrame", 380.0, 440.0).size("GensetFrame", 64.0, 52.0);
+            h.at("GenStator", 590.0, 600.0).size("GenStator", 96.0, 68.0);
+            h.at("GenCooling", 380.0, 600.0).size("GenCooling", 92.0, 60.0);
             h.at("LoadBank", 800.0, 400.0).size("LoadBank", 88.0, 60.0);
             h.at("GND", 800.0, 530.0).size("GND", 64.0, 52.0);
         }
@@ -578,7 +585,10 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("Cabinet", 1370.0, 640.0).size("Cabinet", 560.0, 44.0);
         }
         "gas_engine_cooling" => {
-            // gas path in the top row, coolant circuit in the row below: liner and head → wall heat transfer → jacket → pump / return hose → radiator → air
+            // crankshaft lane above the gas path driving the coolant pump directly, gas path in the middle row,
+            // coolant circuit in the row below: liner and head → wall heat transfer → jacket → pump / return hose → radiator → air
+            h.at("Dyno", 260.0, -60.0).size("Dyno", 92.0, 64.0);
+            h.at("Crankshaft", 700.0, -60.0).size("Crankshaft", 580.0, 48.0);
             h.at("IntakeAir", 70.0, 100.0).size("IntakeAir", 88.0, 64.0);
             h.at("IntakeRunner", 230.0, 100.0).size("IntakeRunner", 92.0, 60.0);
             h.at("Cylinder", 430.0, 100.0).size("Cylinder", 120.0, 92.0);

@@ -130,4 +130,48 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(5e-3),
         "electro-thermal ODE C dT/dt = V^2 / R(T) - (T - T_amb) / R_th at t = 40 s",
     ),
+    // --- 400 V DC-link two-level 3-phase SPWM inverter (5 kHz carrier, ideal switches, 50 Hz) feeding a star 10 ohm + 20 mH load:
+    // Mohan, Undeland & Robbins (Power Electronics, ch. 8): |Z| = sqrt(10^2 + (2 pi 50 * 0.02)^2) = 11.8101 ohm;
+    // linear-range fundamental peak I = m V_dc / (2 |Z|) = 5.0804, 10.1608, 15.2412 A -> RMS = I / sqrt(2) = 3.5924, 7.1848, 10.7772 A for m = 0.3, 0.6, 0.9.
+    // Over [0.06, 0.10] s (two complete 50 Hz cycles), 5 kHz PWM ripple adds < 0.1 % to RMS; KCL enforces i_a + i_b + i_c = 0.
+    ex(
+        "el_inverter3_ideal_switch_modulation_index_cases",
+        0,
+        "La",
+        "current",
+        Stat::Rms(0.06, 0.10),
+        3.59238,
+        Tol::Rel(2e-3),
+        "SPWM fundamental RMS phase current m V_dc / (2 sqrt(2) |R + j w L|) at m = 0.3",
+    ),
+    ex(
+        "el_inverter3_ideal_switch_modulation_index_cases",
+        1,
+        "La",
+        "current",
+        Stat::Rms(0.06, 0.10),
+        7.18477,
+        Tol::Rel(2e-3),
+        "SPWM fundamental RMS phase current at m = 0.6",
+    ),
+    ex(
+        "el_inverter3_ideal_switch_modulation_index_cases",
+        2,
+        "La",
+        "current",
+        Stat::Rms(0.06, 0.10),
+        10.77715,
+        Tol::Rel(2e-3),
+        "SPWM fundamental RMS phase current at m = 0.9",
+    ),
+    ex(
+        "el_inverter3_ideal_switch_modulation_index_cases",
+        0,
+        "StarLoad",
+        "sum of 3-phase load currents",
+        Stat::SumChannels(&[("La", "current"), ("Lb", "current"), ("Lc", "current")], &Stat::MaxAbs),
+        0.0,
+        Tol::Abs(1e-6),
+        "Kirchhoff current law at floating star neutral: i_a + i_b + i_c = 0",
+    ),
 ];

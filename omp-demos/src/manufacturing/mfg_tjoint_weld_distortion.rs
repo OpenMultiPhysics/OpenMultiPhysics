@@ -36,7 +36,9 @@ pub fn build() -> Project {
          (Masubuchi 1980; Radaj 1992). Analytic checks: 3D Rosenthal cooling baseline is \
          t_85 = 1.13 s at k(700 °C) = 31.5 W/(m·K); clamping both ends markedly reduces \
          `TJointWeld | max_distortion` while elevating locked-in residual von Mises stress toward \
-         S355 yield (355 MPa) and increasing plastic strain.",
+         S355 yield (355 MPa) and increasing plastic strain. The surrounding 2-axis weld positioner \
+         serves as synchronized moving scenery and does not exchange structural loads with the \
+         FE T-joint.",
     );
 
     if let Some(steel) = find_builtin_material("steel_s355") {

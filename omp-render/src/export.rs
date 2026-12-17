@@ -200,7 +200,7 @@ impl StillSource {
             let mut solids: std::collections::HashMap<String, omp_cad::EvaluatedSolid> =
                 std::collections::HashMap::new();
             for part in &asm.parts {
-                if let Ok(s) = omp_cad::evaluate_part(part, &std::collections::BTreeMap::new()) {
+                if let Ok(s) = omp_cad::evaluate_part_solid(part) {
                     solids.insert(part.id.clone(), s);
                 }
             }

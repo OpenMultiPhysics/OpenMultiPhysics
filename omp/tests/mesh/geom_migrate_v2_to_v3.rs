@@ -162,7 +162,7 @@ fn geom_migrate_v0_structural_and_thermal() {
     let log = migrate(&mut p);
     assert!(!log.is_empty());
     assert_eq!(p.format, FORMAT);
-    assert_eq!(FORMAT, 4);
+    assert!(FORMAT >= 4);
 
     for retired in ["solid", "thermal_solid", "beam", "cable", "plate", "ac_cutout"] {
         assert!(p.components.iter().all(|c| c.kind != retired), "retired component kind '{retired}' still present");

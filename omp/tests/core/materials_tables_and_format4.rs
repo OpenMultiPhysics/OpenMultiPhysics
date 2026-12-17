@@ -71,7 +71,7 @@ fn custom_material_def() -> MaterialDef {
 
 #[test]
 fn format4_lossless_v3_migration_and_roundtrip() {
-    assert_eq!(FORMAT, 4, "expected FORMAT = 4 for unified materials & tables");
+    assert!(FORMAT >= 4, "expected FORMAT >= 4 for unified materials & tables");
 
     // Build a legacy format-3 project with components and a connection, without project-level material/table assets.
     let mut bld = B::new("v3_thermal_legacy", "v3 format migration check");
@@ -144,7 +144,7 @@ fn format4_lossless_v3_migration_and_roundtrip() {
         roundtripped, migrated,
         "FORMAT = 4 project with materials and 1D/2D/3D tables must roundtrip identically"
     );
-    assert_eq!(roundtripped.format, 4);
+    assert_eq!(roundtripped.format, FORMAT);
     assert_eq!(roundtripped.materials.len(), 1);
     assert_eq!(roundtripped.tables.len(), 3);
 

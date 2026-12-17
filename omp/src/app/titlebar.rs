@@ -290,18 +290,19 @@ impl OmpApp {
             |ui| self.file_menu(ui),
         );
         let (can_undo, can_redo, saving) = {
-            let d = &self.docs[self.active];
-            (d.can_undo_flag, !d.redo.is_empty(), d.saving())
+            let d = &mut self.docs[self.active];
+            let (undo, redo) = d.history_flags();
+            (undo, redo, d.saving())
         };
         let m = if MAC { "⌘" } else { "Ctrl+" };
         if icon_button(ui, vec2(28.0, BAR_H), !saving, false, &format!("Save ({m}S)"), ic::SAVE).clicked() {
             self.save_active(false, false);
         }
         if icon_button(ui, vec2(28.0, BAR_H), can_undo, false, &format!("Undo ({m}Z)"), ic::UNDO).clicked() {
-            self.docs[self.active].undo();
+            self.docs[self.active].undo_last();
         }
         if icon_button(ui, vec2(28.0, BAR_H), can_redo, false, &format!("Redo ({m}⇧Z / {m}Y)"), ic::REDO).clicked() {
-            self.docs[self.active].redo();
+            self.docs[self.active].redo_last();
         }
         vsep(ui);
         // ---- model tabs (clamped so the '+' button always stays cleanly inside the left rect)

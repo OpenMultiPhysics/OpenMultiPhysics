@@ -88,7 +88,7 @@ macro_rules! demo_group {
                 build_raw: $m::build,
                 build: {
                     fn arranged() -> omp_core::model::Project {
-                        crate::layout::arrange_demo(stringify!($m), $m::build())
+                        crate::cad_designs::link(stringify!($m), crate::layout::arrange_demo(stringify!($m), $m::build()))
                     }
                     arranged
                 },
@@ -108,7 +108,7 @@ macro_rules! demo_group {
                 build_raw: $m::build,
                 build: {
                     fn arranged() -> omp_core::model::Project {
-                        crate::layout::arrange_demo(stringify!($m), $m::build())
+                        crate::cad_designs::link(stringify!($m), crate::layout::arrange_demo(stringify!($m), $m::build()))
                     }
                     arranged
                 },
@@ -118,6 +118,10 @@ macro_rules! demo_group {
 }
 pub(crate) use demo_group;
 
+/// CAD designs of the parts of the examples.
+pub mod cad_designs;
+/// Building blocks of the examples that are CAD assemblies.
+pub mod cad_kit;
 /// Tidy model-map layout of the examples.
 pub mod layout;
 /// Common imports shared by example models.

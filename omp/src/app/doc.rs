@@ -32,6 +32,7 @@ enum BlobSlot {
     GeomImport { geom_idx: usize, feat_idx: usize },
     GeomScript { geom_idx: usize },
     AssemblySolidCraft { asm_idx: usize },
+    CadDocumentJson { doc_idx: usize },
 }
 
 /// Content-addressed weak intern pool for large embedded geometry / CAD text payloads.
@@ -133,6 +134,12 @@ impl UndoSnapshot {
                 blobs.push((BlobSlot::AssemblySolidCraft { asm_idx }, pool.intern(taken)));
             }
         }
+        for (doc_idx, cd) in project.cad_documents.iter_mut().enumerate() {
+            if !cd.design_json.is_empty() {
+                let taken = std::mem::take(&mut cd.design_json);
+                blobs.push((BlobSlot::CadDocumentJson { doc_idx }, pool.intern(taken)));
+            }
+        }
         Self { project, blobs }
     }
 
@@ -165,6 +172,11 @@ impl UndoSnapshot {
                 BlobSlot::AssemblySolidCraft { asm_idx } => {
                     if let Some(a) = self.project.assemblies.get_mut(asm_idx) {
                         a.solidcraft_json = Some(arc.as_ref().to_owned());
+                    }
+                }
+                BlobSlot::CadDocumentJson { doc_idx } => {
+                    if let Some(cd) = self.project.cad_documents.get_mut(doc_idx) {
+                        cd.design_json = arc.as_ref().to_owned();
                     }
                 }
             }
@@ -956,6 +968,68 @@ impl Doc {
         }
     }
 
+    /// The live CAD editor while it is on screen.
+    fn shown_cad_editor(&mut self) -> Option<&mut solidcraft_embed::EmbeddedCadEditor> {
+        let st = &mut self.geom_editor;
+        let shown = self.workspace == super::ribbon::Workspace::Geometry
+            && st.stage == super::geom_editor::GeomEditorStage::SketchCad
+            && (st.embedded_doc_id.is_some() || st.cad_ui.scratch);
+        st.embedded_cad.as_mut().filter(|ed| shown && ed.has_wgpu())
+    }
+
+    /// `(undo, redo)`: does the next step belong to the CAD editor on screen? Materials, interfaces and other model
+    /// edits made in Design after the last CAD edit come first. A design that was just loaded, for example by an undo
+    /// in another workspace, has no steps of its own yet: there the history of the model goes on.
+    fn cad_history(&mut self) -> (bool, bool) {
+        let (edits, undone) = (self.geom_editor.cad_ui.model_edits, self.geom_editor.cad_ui.model_undone);
+        let shown = self.shown_cad_editor().is_some_and(|ed| ed.can_undo() || ed.can_redo() || ed.is_editing());
+        (shown && edits == 0, shown && undone == 0)
+    }
+
+    /// Does the embedded CAD editor handle the undo and redo keys by itself now?
+    pub fn cad_owns_undo(&mut self) -> bool {
+        self.cad_history() == (true, true)
+    }
+
+    /// Whether Undo and Redo do something, for their buttons.
+    pub fn history_flags(&mut self) -> (bool, bool) {
+        let (cad_undo, cad_redo) = self.cad_history();
+        let model = (self.can_undo_flag, !self.redo.is_empty());
+        let cad = self.shown_cad_editor().map_or((false, false), |ed| (ed.can_undo(), ed.can_redo()));
+        (if cad_undo { cad.0 } else { model.0 }, if cad_redo { cad.1 } else { model.1 })
+    }
+
+    /// Undo as the user means it: the last step of the CAD editor while that is being used, else of the model.
+    pub fn undo_last(&mut self) {
+        if self.cad_history().0 {
+            if let Some(ed) = self.shown_cad_editor() {
+                ed.undo();
+            }
+            return;
+        }
+        self.undo();
+        let ui = &mut self.geom_editor.cad_ui;
+        if ui.model_edits > 0 {
+            ui.model_edits -= 1;
+            ui.model_undone += 1;
+        }
+    }
+
+    pub fn redo_last(&mut self) {
+        if self.cad_history().1 {
+            if let Some(ed) = self.shown_cad_editor() {
+                ed.redo();
+            }
+            return;
+        }
+        self.redo();
+        let ui = &mut self.geom_editor.cad_ui;
+        if ui.model_undone > 0 {
+            ui.model_undone -= 1;
+            ui.model_edits += 1;
+        }
+    }
+
     /// Copies the currently selected component(s) and their internal connections.
     pub fn copy_selected(&self) -> Option<super::canvas::ComponentClipboard> {
         self.canvas.copy_selected(&self.project)
@@ -1018,6 +1092,8 @@ impl Doc {
         if !keep {
             self.canvas.selected = None;
         }
+        super::cad_workspace::follow_project(&mut self.geom_editor, &self.project);
+        self.geom_editor.cad_ui.clear_status();
         self.geom_editor.reconcile_selection(&self.project);
         self.geom_editor.fit_requested = true;
         // drags, a bend point and a connection waiting for its interfaces refer to components and
@@ -1047,6 +1123,9 @@ impl Doc {
         let (touched, replaced, results_changed, opt_mc_changed, saved_now) =
             (c.touched, c.replaced, c.results_changed, c.opt_mc_changed, c.saved_now);
         let _ = job.reply.send(r);
+        if touched || replaced {
+            super::cad_workspace::follow_project(&mut self.geom_editor, &self.project);
+        }
         if touched {
             self.messages.push((false, format!("assistant: {}", job.label)));
             self.touch();
@@ -2166,8 +2245,8 @@ impl Doc {
             self.messages.push((false, "a save is already in progress for this model".into()));
             return SaveOutcome::CancelledOrFailed;
         }
-        // the CAD part being edited may still wait for the pointer to be released
-        if super::solidcraft_ui::persist_cad_part(self, true) {
+        // Persist any live edits in the embedded CAD editor before saving.
+        if super::cad_workspace::persist_cad_doc(self) {
             self.touch();
             self.commit();
         }

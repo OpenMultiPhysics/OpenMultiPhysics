@@ -4,7 +4,7 @@
 use super::convert::to_fe_part_env;
 use super::eval::{EvalOutcome, asset_eval_fingerprint, eval_asset_cached, materialize_import_file, write_cached_obj};
 use super::{
-    GeomDim, GeomSelector, GeometryAsset, MeshPreset, MeshQuality, MeshSpec, NodeOverride, ParamEnv, PreviewMesh,
+    GeomDim, GeomEntityKind, GeomInterfaceDef, GeomSelector, GeometryAsset, MeshPreset, MeshQuality, MeshSpec, NodeOverride, ParamEnv, PreviewMesh,
 };
 use crate::fe::cache::KeyedOnce;
 use crate::fe::geom::{V3, add, cross, dist, dot, norm, scale, sub, unit};
@@ -288,6 +288,59 @@ pub fn mesh_asset_with_assets(
     mesh_asset_with_spec(asset, &spec, env, all_assets, cancel)
 }
 
+/// Finds the triangles of the faces that have an element size of their own. Returns a warning for each face that no
+/// longer exists.
+fn locate_refined_faces(
+    mesh: &Mesh,
+    asset: &GeometryAsset,
+    preview: &PreviewMesh,
+    ext: &mut crate::fe::meshops::MeshExt,
+) -> Vec<String> {
+    let Some(sizing) = ext.sizing.as_mut().filter(|s| !s.faces.is_empty()) else { return Vec::new() };
+    let probe = GeometryAsset {
+        interfaces: sizing
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(i, f)| GeomInterfaceDef {
+                name: i.to_string(),
+                entity_kind: GeomEntityKind::Face,
+                selectors: vec![f.face.clone()],
+                surface_only: true,
+                frame_axis: None,
+                default_domain: None,
+            })
+            .collect(),
+        node_overrides: Vec::new(),
+        ..asset.clone()
+    };
+    let resolved = resolve_interfaces(mesh, &probe, Some(preview)).unwrap_or_default();
+    let facets = mesh.region_boundary_facets();
+    let nc = mesh.facet_corners().max(1);
+    let mut warnings = Vec::new();
+    for (i, f) in sizing.faces.iter_mut().enumerate() {
+        let picked = resolved.get(i).map(|r| r.facets.as_slice()).unwrap_or_default();
+        f.tris = picked
+            .iter()
+            .filter_map(|&k| facets.get(k))
+            .flat_map(|b| {
+                let p: Vec<V3> = b.nodes[..nc.min(b.nodes.len())].iter().map(|&n| mesh.nodes[n as usize]).collect();
+                let last = p.len().saturating_sub(1);
+                // a 2D boundary edge is a triangle without area
+                (1..last.max(2)).filter_map(move |k| Some([*p.first()?, *p.get(k)?, *p.get(k + 1).or(p.last())?]))
+            })
+            .collect();
+        if f.tris.is_empty() {
+            let name = match &f.face {
+                GeomSelector::FaceName { name, .. } => name.clone(),
+                other => format!("{other:?}"),
+            };
+            warnings.push(format!("sizing: face '{name}' is not on this geometry any more, so it is not refined"));
+        }
+    }
+    warnings
+}
+
 pub fn mesh_asset_with_spec(
     asset: &GeometryAsset,
     spec: &MeshSpec,
@@ -337,7 +390,10 @@ pub fn mesh_asset_with_spec_cancel(
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(fe::CANCELLED.into());
             }
-            let out = crate::fe::meshops::apply_ext((*m).clone(), &spec.ext, params.size)?;
+            let mut ext = spec.ext.clone();
+            let lost = locate_refined_faces(&m, asset, &outcome.preview, &mut ext);
+            let mut out = crate::fe::meshops::apply_ext((*m).clone(), &ext, params.size)?;
+            out.warnings.extend(lost);
             Ok(Arc::new(out))
         });
         match res {
@@ -1216,6 +1272,35 @@ impl<'a> SpatialTriGrid<'a> {
         };
         self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check)) || self.large_tris.iter().copied().any(check)
     }
+
+    fn within_tol_with_normal(&self, p: V3, facet_n: Option<V3>, tol: f64, min_abs_dot: f64) -> bool {
+        let c = [
+            (p[0] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+            (p[1] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+            (p[2] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
+        ];
+        let check = |ti: usize| {
+            let t = self.tris[ti];
+            let a = self.verts[t[0] as usize];
+            let b = self.verts[t[1] as usize];
+            let d = self.verts[t[2] as usize];
+            if dist(p, fe::geom::closest_on_tri(p, a, b, d)) > tol {
+                return false;
+            }
+            if let Some(fnm) = facet_n {
+                let tn = cross(sub(b, a), sub(d, a));
+                let tlen = norm(tn);
+                if tlen > 1e-18 {
+                    let cos_a = (dot(fnm, tn) / tlen).abs();
+                    if cos_a < min_abs_dot {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check)) || self.large_tris.iter().copied().any(check)
+    }
 }
 
 fn eval_geom_selectors_on_region_facets(
@@ -1268,6 +1353,82 @@ fn eval_geom_selectors_on_region_facets(
             ns.sort_unstable();
             (ns, picked_facets)
         }
+        GeomSelector::FaceName { name, .. } => {
+            // Strict exact persistent-name resolution: NEVER silently fall back to hint_point or another face.
+            let matched_fids: HashSet<u32> = if let Some(prev) = preview {
+                super::eval::resolve_face_name_ids(prev, name).into_iter().collect()
+            } else {
+                asset
+                    .persistent_face_names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, n)| (n == name && !name.is_empty()).then_some(idx as u32))
+                    .collect()
+            };
+            if matched_fids.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            if let Some(prev) = preview {
+                let face_tris: Vec<[u32; 3]> = prev
+                    .tris
+                    .iter()
+                    .zip(&prev.face_ids)
+                    .filter(|(_, fid)| matched_fids.contains(fid))
+                    .map(|(t, _)| *t)
+                    .collect();
+                if !face_tris.is_empty() {
+                    let facet_h = |f: &BFace| -> f64 {
+                        let mut mh = 0.0f64;
+                        for k in 0..nc {
+                            let a = mesh.nodes[f.nodes[k] as usize];
+                            let b = mesh.nodes[f.nodes[(k + 1) % nc] as usize];
+                            mh = mh.max(dist(a, b));
+                        }
+                        mh
+                    };
+                    let max_h = rb_facets.iter().map(&facet_h).fold(mesh_edge, f64::max);
+                    let max_tol = (0.35 * max_h).max(0.25 * mesh_edge).max(1e-6 * diag);
+                    let grid = SpatialTriGrid::new(&prev.verts, face_tris, max_tol);
+                    let mut ns = HashSet::new();
+                    let mut fs = Vec::new();
+                    for (fi, f) in rb_facets.iter().enumerate() {
+                        let fh = facet_h(f);
+                        let tol = (0.35 * fh).max(0.25 * mesh_edge).max(1e-6 * diag);
+                        let cen = scale(
+                            f.nodes[..nc].iter().fold([0.0; 3], |a, &k| add(a, mesh.nodes[k as usize])),
+                            1.0 / nc as f64,
+                        );
+                        let facet_n = if nc >= 3 {
+                            let n = cross(
+                                sub(mesh.nodes[f.nodes[1] as usize], mesh.nodes[f.nodes[0] as usize]),
+                                sub(mesh.nodes[f.nodes[2] as usize], mesh.nodes[f.nodes[0] as usize]),
+                            );
+                            let l = norm(n);
+                            (l > 1e-18).then(|| scale(n, 1.0 / l))
+                        } else {
+                            None
+                        };
+                        if grid.within_tol_with_normal(cen, facet_n, tol, 0.6)
+                            && f.nodes[..nc].iter().all(|&n| grid.within_tol(mesh.nodes[n as usize], tol))
+                        {
+                            fs.push(fi);
+                            for &n in &f.nodes {
+                                ns.insert(n);
+                            }
+                        }
+                    }
+                    let fs = dedup_facets(mesh, rb_facets, fs, nc);
+                    let mut out: Vec<u32> = ns.into_iter().collect();
+                    out.sort_unstable();
+                    return (out, fs);
+                }
+            }
+            let sel_vec: Vec<FeSelector> =
+                matched_fids.into_iter().map(|face| FeSelector::CadFace { feature: 0, face }).collect();
+            let area = Area { name: String::new(), sel: sel_vec, surface_only };
+            let (ns, fs) = mesh.select_area(&area, pdim);
+            (ns, dedup_facets(mesh, rb_facets, remap_bf(fs), nc))
+        }
         GeomSelector::CadFace { feature, face } => {
             // Try preview OCCT face match first if mesh lacks imported cad_face tags
             if mesh.cad_face.is_empty()
@@ -1297,7 +1458,17 @@ fn eval_geom_selectors_on_region_facets(
                             f.nodes[..nc].iter().fold([0.0; 3], |a, &k| add(a, mesh.nodes[k as usize])),
                             1.0 / nc as f64,
                         );
-                        if grid.within_tol(cen, tol)
+                        let facet_n = if nc >= 3 {
+                            let n = cross(
+                                sub(mesh.nodes[f.nodes[1] as usize], mesh.nodes[f.nodes[0] as usize]),
+                                sub(mesh.nodes[f.nodes[2] as usize], mesh.nodes[f.nodes[0] as usize]),
+                            );
+                            let l = norm(n);
+                            (l > 1e-18).then(|| scale(n, 1.0 / l))
+                        } else {
+                            None
+                        };
+                        if grid.within_tol_with_normal(cen, facet_n, tol, 0.6)
                             && f.nodes[..nc].iter().all(|&n| grid.within_tol(mesh.nodes[n as usize], tol))
                         {
                             fs.push(fi);

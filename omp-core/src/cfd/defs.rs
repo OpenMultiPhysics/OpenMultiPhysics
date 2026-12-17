@@ -26,7 +26,7 @@ pub const BODY_SOURCES: &[&str] = &["Wired body", "Geometry asset", "Porous / fa
 pub const RHEOLOGIES: &[&str] = &["Newtonian", "Carreau-Yasuda"];
 /// Operating mode of a `cfd_inlet`.
 pub const INLET_MODES: &[&str] = &["Gas jet", "Wave maker (regular / JONSWAP)"];
-/// Legacy shape choices (kept for unmigrated demos until Phase 2 Step 3).
+/// Legacy shape choices of a `cfd_body` without a bound geometry.
 pub const SHAPES: &[&str] = &[
     "Shape of the wired body",
     "Box / rectangle",

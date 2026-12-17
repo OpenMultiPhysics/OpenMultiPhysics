@@ -11,8 +11,8 @@ fn fourbar_grashof_limits() {
     let (cr, cp, ro, gl) = (0.2f64, 0.5f64, 0.4f64, 0.5f64);
     let psi = |d: f64| ((d * d - gl * gl - ro * ro) / (2.0 * gl * ro)).acos().to_degrees();
     let (lo, hi) = (psi(cp + cr), psi(cp - cr));
-    let (x, z) = (channel(&r, "Rocker", "position x"), channel(&r, "Rocker", "position z"));
-    let ang: Vec<f64> = x.iter().zip(&z).map(|(x, z)| z.atan2(x - gl).to_degrees()).collect();
+    // the rocker stands upright in the design; a positive pitch turns it from z toward x
+    let ang: Vec<f64> = channel(&r, "Rocker", "orientation pitch (Y)").iter().map(|pitch| 90.0 - pitch).collect();
     let (mn, mx) = ang.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
     assert!(
         (mn - lo).abs() < 0.3 && (mx - hi).abs() < 0.3,

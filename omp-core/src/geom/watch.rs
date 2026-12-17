@@ -228,6 +228,7 @@ fn selector_matches_preview(sel: &GeomSelector, preview: &PreviewMesh, asset: &G
         preview.verts.iter().chain(&preview.edge_pts).chain(&preview.vertices).any(|&p| pred(p))
     };
     match sel {
+        GeomSelector::FaceName { name, .. } => !super::eval::resolve_face_name_ids(preview, name).is_empty(),
         GeomSelector::CadFace { face, .. } => preview.face_ids.contains(face),
         GeomSelector::CadEdge { edge, .. } => preview.edge_ids.contains(edge),
         GeomSelector::CadVertex { vertex, .. } => (*vertex as usize) < preview.vertices.len(),

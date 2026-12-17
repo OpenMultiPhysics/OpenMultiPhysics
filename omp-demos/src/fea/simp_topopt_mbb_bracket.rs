@@ -113,6 +113,7 @@ V_f = 0.450 +/- 0.005.",
     );
 
     b.p.assemblies.push(build_parametric_bracket_cad());
+    omp_core::migrate::promote_solidcraft_assemblies(&mut b.p);
 
     // Primary design domain part (center of map) carrying geometry, material, and projected interfaces.
     let part = b.add(

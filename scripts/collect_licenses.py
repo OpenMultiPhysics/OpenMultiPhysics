@@ -345,9 +345,13 @@ def vendored_license_files(crate_dir):
     """License and notice files that belong to a path crate of a vendored project without a license file of its own.
 
     The crates of the solidcraft/ submodule (the embedded CAD engine) carry no license file in their folders: their
-    copyright line is in the project's NOTICE. The crates of its solidcore kernel (a port of NVIDIA's USD BRep, Apache-2.0
+    copyright line is in the project's NOTICE. The projects vendored in solidcraft/vendor/ (egui, winit) keep their own
+    license files in their top folder. The crates of its solidcore kernel (a port of NVIDIA's USD BRep, Apache-2.0
     only) fall under solidcore/LICENSE and solidcore/NOTICE, which Apache-2.0 section 4 requires to stay with copies."""
     d = crate_dir.replace(os.sep, "/")
+    m = re.match(r"(.*/solidcraft/vendor/[^/]+)(/|$)", d)
+    if m:
+        return sorted(glob.glob(os.path.join(m.group(1), "LICENSE*")))
     if "/solidcraft/solidcore/" in d:
         folder, names = "solidcore", ("LICENSE", "NOTICE")
     elif "/solidcraft/" in d:

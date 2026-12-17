@@ -51,6 +51,8 @@ fn geom_wbm_cats_eye() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     });
 

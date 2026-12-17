@@ -24,7 +24,7 @@
 //!     [`promote_snapshot_to_assembly`]: Converts any 2D or 3D [`TopologySnapshot`] into a
 //!     watertight [`SurfaceMesh3D`], smooth-shaded [`SurfaceMeshPreview`], or SimReady
 //!     [`AssemblyAsset`] + [`SimReadyMetadata`] (preserving SolidCraft B-Rep JSON when available,
-//!     or crease-clustered persistent `face_ids` on `CadFeatureKind::ImportedMesh`).
+//!     or crease-clustered persistent `face_ids` on [`CadPart`]'s embedded mesh).
 //!
 //! # Units & Sign Conventions
 //! - All OMP public interfaces use SI units: lengths in meters `[m]`, areas in `[m^2]`, volumes
@@ -40,8 +40,8 @@ use std::path::Path;
 #[cfg(not(feature = "cad-solidcraft"))]
 use crate::geom::solidcraft_bridge::SolidCraftHost;
 use omp_cad::{
-    AssemblyAsset, CadFeatureKind, CadPart, ConnectionPort, PartEvalCache, PartInstance, PhysicsRole, PlcIoProfile,
-    PortKind, SimReadyMetadata, Transform3D, compute_mass_props, evaluate_part, material_density_kg_m3,
+    AssemblyAsset, CadPart, ConnectionPort, PartEvalCache, PartInstance, PhysicsRole, PlcIoProfile, PortKind,
+    SimReadyMetadata, Transform3D, compute_mass_props, evaluate_part_solid, material_density_kg_m3,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "cad-solidcraft")]
@@ -1882,8 +1882,8 @@ fn cluster_faces_by_crease(mesh: &SurfaceMesh3D, crease_deg: f64) -> Vec<u32> {
 ///   parametric B-Rep document (`solidcraft_json`) via [`host_to_assembly_asset`] so downstream
 ///   CAD editing and AP214/AP242 STEP export work directly.
 /// - Otherwise takes [`snapshot_to_surface_mesh_3d`], clusters triangles by a 35-degree normal
-///   crease angle into persistent `face_ids`, and constructs an [`AssemblyAsset`] backed by
-///   [`CadFeatureKind::ImportedMesh`].
+///   crease angle into persistent `face_ids`, and constructs an [`AssemblyAsset`] with the
+///   clustered mesh embedded on [`CadPart`].
 /// - Attaches a [`PortKind::BaseMount`] connection port at the bottom-center of the assembly
 ///   bounding box and computes `target_mass_kg` from the evaluated volume and material density so
 ///   [`omp_cad::verify_asset_physics_report`] verifies cleanly.
@@ -1948,15 +1948,7 @@ pub fn promote_snapshot_to_assembly(
             let face_ids = cluster_faces_by_crease(&mesh, 35.0);
             let mut part = CadPart::new(&asset_id, &display_name);
             part.material_id = material_id.map(str::to_string);
-            part.add_feature(
-                &display_name,
-                CadFeatureKind::ImportedMesh {
-                    verts: mesh.verts,
-                    tris: mesh.tris,
-                    tag: display_name.clone(),
-                    face_ids,
-                },
-            );
+            part.set_mesh(mesh.verts, mesh.tris, face_ids, &display_name);
             let mut a = AssemblyAsset::new(&display_name);
             a.parts.push(part);
             a.instances.push(PartInstance {
@@ -1985,7 +1977,7 @@ pub fn promote_snapshot_to_assembly(
         let Some(part) = asm.part(&inst.part_id) else {
             continue;
         };
-        if let Ok(solid) = evaluate_part(part, &BTreeMap::new()) {
+        if let Ok(solid) = evaluate_part_solid(part) {
             let rho = material_density_kg_m3(
                 inst.material_override.as_deref().or(part.material_id.as_deref()).or(material_id),
             );
@@ -2045,7 +2037,7 @@ pub fn promote_snapshot_to_assembly(
 mod tests {
     use super::*;
     use crate::topopt::ContourPoly;
-    use omp_cad::{DimValue, FeatureOp, verify_asset_physics_report};
+    use omp_cad::{mesh_box, verify_asset_physics_report};
 
     fn make_plate_with_hole_contours() -> Vec<Contour2D> {
         vec![
@@ -2132,14 +2124,11 @@ mod tests {
         let (asm_3d, meta_3d) =
             promote_snapshot_to_assembly(&snap_3d, "MeshTopOpt", Some("steel_s355")).expect("promote 3D snapshot");
         assert_eq!(asm_3d.parts.len(), 1);
-        match &asm_3d.parts[0].features[0].kind {
-            CadFeatureKind::ImportedMesh { face_ids, tris, .. } => {
-                assert_eq!(face_ids.len(), tris.len());
-                let max_fid = face_ids.iter().copied().max().unwrap_or(0);
-                assert!(max_fid >= 5, "plate with hole should cluster into >= 6 crease faces");
-            }
-            other => panic!("expected ImportedMesh, got {other:?}"),
-        }
+        let p3d = &asm_3d.parts[0];
+        assert!(p3d.has_mesh(), "3D promoted part must carry an embedded mesh");
+        assert_eq!(p3d.mesh_face_ids.len(), p3d.mesh_tris.len());
+        let max_fid = p3d.mesh_face_ids.iter().copied().max().unwrap_or(0);
+        assert!(max_fid >= 5, "plate with hole should cluster into >= 6 crease faces");
         let rep_3d = verify_asset_physics_report(&asm_3d, &meta_3d);
         assert!(rep_3d.meets_criteria, "3D promoted assembly failed verification: {:?}", rep_3d.notes);
     }
@@ -2149,33 +2138,12 @@ mod tests {
         let mut proj = Project::default();
         let mut asm = AssemblyAsset::new("BracketAsm");
 
-        let mut design_part = CadPart::new("design_body", "design_body");
-        design_part.add_feature(
-            "main_block",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.05, 0.025, 0.01],
-                size: [DimValue::Value(0.10), DimValue::Value(0.05), DimValue::Value(0.02)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let mut boss_part = CadPart::new("fixed_mount_boss", "fixed_mount_boss");
-        boss_part.add_feature(
-            "boss",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.01, 0.025, 0.01],
-                size: [DimValue::Value(0.02), DimValue::Value(0.05), DimValue::Value(0.02)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let mut hole_part = CadPart::new("keep_out_hole", "keep_out_hole");
-        hole_part.add_feature(
-            "hole",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.05, 0.025, 0.01],
-                size: [DimValue::Value(0.02), DimValue::Value(0.02), DimValue::Value(0.02)],
-                op: FeatureOp::NewBody,
-            },
-        );
+        let design_solid = mesh_box([0.10, 0.05, 0.02], [0.05, 0.025, 0.01]);
+        let design_part = CadPart::from_solid("design_body", "design_body", &design_solid, "main_block");
+        let boss_solid = mesh_box([0.02, 0.05, 0.02], [0.01, 0.025, 0.01]);
+        let boss_part = CadPart::from_solid("fixed_mount_boss", "fixed_mount_boss", &boss_solid, "boss");
+        let hole_solid = mesh_box([0.02, 0.02, 0.02], [0.05, 0.025, 0.01]);
+        let hole_part = CadPart::from_solid("keep_out_hole", "keep_out_hole", &hole_solid, "hole");
         asm.parts.extend([design_part, boss_part, hole_part]);
         for pid in ["design_body", "fixed_mount_boss", "keep_out_hole"] {
             asm.instances.push(PartInstance {

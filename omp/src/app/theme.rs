@@ -387,6 +387,17 @@ fn install_fonts(ctx: &egui::Context) {
     bold_list.extend(prop_fallbacks);
     fonts.families.insert(FontFamily::Name(FONT_FAMILY_SEMIBOLD.into()), bold_list);
 
+    // The weight families of the embedded CAD editor's widgets draw with the same faces.
+    for (name, weight) in [
+        ("ui-medium", FONT_FAMILY_MEDIUM),
+        ("ui-semibold", FONT_FAMILY_SEMIBOLD),
+        ("ui-bold", FONT_FAMILY_SEMIBOLD),
+    ] {
+        if let Some(list) = fonts.families.get(&FontFamily::Name(weight.into())).cloned() {
+            fonts.families.insert(FontFamily::Name(name.into()), list);
+        }
+    }
+
     let mut mono_list = vec!["plex_mono".to_owned()];
     mono_list.extend(mono_fallbacks);
     fonts.families.insert(FontFamily::Monospace, mono_list);

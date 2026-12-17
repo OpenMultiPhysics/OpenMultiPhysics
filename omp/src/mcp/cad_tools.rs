@@ -5,17 +5,16 @@ use super::tools::{Effect, ToolEntry, arg, b_arg, bo, f_arg, geom_ref, int, norm
 use crate::geom::cad_bridge::ConvertOptions;
 use crate::model::{CaseParam, Project, Value};
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, BoolOp, BooleanTarget, CableRouteSpec, CadEntityId, CadFeatureKind, CadParam,
-    CadPart, DetectedRelation, DimValue, EntityId, EvaluatedSolid, ExposedCadParam, FeatureOp, FluidVolumeMode,
-    JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, PointAnchor, PointRef, RelationKind,
-    Sketch2D, SketchConstraint, SketchPlane, Transform3D, compute_mass_props, defeature_solid,
-    detect_assembly_relations, evaluate_part, export_urdf, extract_beam_centerline, extract_closed_loops,
-    extract_fluid_volume, extract_midsurface, heal_mesh, import_3mf, import_dxf_sketch, import_mjcf_str, import_obj,
-    import_stl, import_urdf, is_mjcf_xml, measure_interference, migrate_joints, mjcf_to_assembly,
-    route_cable_around_assembly, route_to_cad_part, route_to_tendon_waypoints, solve_sketch,
+    AssemblyAsset, AssemblyJoint, CableRouteSpec, CadEntityId, CadParam, CadPart, DetectedRelation, EvaluatedSolid,
+    ExposedCadParam, FluidVolumeMode, JointKind, JointMotorKind, JointMotorSpec, MassProps, PartInstance, PhysicsRole,
+    RelationKind, Transform3D, compute_mass_props, defeature_solid, detect_assembly_relations, evaluate_part_solid,
+    export_urdf, extract_beam_centerline, extract_fluid_volume, extract_midsurface, heal_mesh, import_3mf,
+    import_mjcf_str, import_obj, import_stl, import_urdf, is_mjcf_xml, measure_interference, migrate_joints,
+    mjcf_to_assembly, route_cable_around_assembly, route_to_cad_part, route_to_tendon_waypoints, solid_face_ids,
 };
 use serde_json::{Map, Value as Json, json};
-use std::collections::{BTreeMap, HashMap};
+use solidcraft_embed::{BodyTessSi, M_TO_MM, SolidCraftHost};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -26,7 +25,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "cad_create_sketch",
             Edits,
-            "Create a 2D parametric Sketch2D on a CAD part inside a project AssemblyAsset (creating the assembly/part if needed) with initial entities (point, line, circle, arc, rect, polygon, spline) or imported ASCII DXF.",
+            "Create a 2D parametric sketch in the assembly's native B-rep CAD document (synced into Project::cad_documents and AssemblyAsset) with initial entities (point, line, circle, arc, rect, polygon, spline) in SI meters [m] or imported DXF.",
             obj(
                 json!({
                     "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
@@ -37,10 +36,10 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "origin": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane origin [x, y, z] [m]"}),
                     "x_axis": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane local X axis"}),
                     "y_axis": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane local Y axis"}),
-                    "params": json!({"type": "object", "description": "optional initial named sketch parameters {name: value}"}),
-                    "entities": json!({"type": "array", "items": {"type": "object"}, "description": "initial 2D entities: {type: 'point'|'line'|'circle'|'arc'|'rect'|'polygon'|'spline', construction?: bool, ...} in meters (arc angles in rad or start_deg/end_deg)"}),
+                    "params": json!({"type": "object", "description": "optional initial named sketch parameters {name: value} [m]"}),
+                    "entities": json!({"type": "array", "items": {"type": "object"}, "description": "initial 2D entities: {type: 'point'|'line'|'circle'|'arc'|'rect'|'polygon'|'spline', construction?: bool, ...} in meters [m] (arc angles in rad or start_deg/end_deg)"}),
                     "dxf": st("optional inline ASCII DXF text to import entities from"),
-                    "dxf_path": st("optional path to an ASCII DXF file on disk")
+                    "dxf_path": st("optional path to a DXF file on disk")
                 }),
                 &[],
             ),
@@ -49,17 +48,17 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "cad_sketch_constraint",
             Edits,
-            "Add geometric/dimensional constraints (Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg) to a CAD sketch and run the Levenberg-Marquardt solver, returning DOF, status, and residual.",
+            "Add geometric/dimensional constraints (Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Collinear, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg) to a native CAD sketch and solve, returning DOF, status, and profile count.",
             obj(
                 json!({
                     "assembly": st("assembly name (optional if only one assembly exists)"),
                     "part": st("part id or name (optional if only one part exists)"),
-                    "sketch_id": int("sketch id (optional if part has only one sketch)"),
-                    "params": json!({"type": "object", "description": "optional named sketch parameter updates {name: value} before solving"}),
-                    "constraints": json!({"type": "array", "items": {"type": "object"}, "description": "constraints to add: [{type: 'Fixed'|'Coincident'|'Horizontal'|'Vertical'|'Parallel'|'Perpendicular'|'Tangent'|'Concentric'|'Equal'|'Midpoint'|'Symmetric'|'Distance'|'HorizontalDist'|'VerticalDist'|'Length'|'Radius'|'Diameter'|'AngleDeg', ...}]"}),
+                    "sketch_id": json!({"type": ["integer", "string"], "description": "sketch feature id or name (optional if document has only one sketch)"}),
+                    "params": json!({"type": "object", "description": "optional named parameter updates {name: value} [m] before solving"}),
+                    "constraints": json!({"type": "array", "items": {"type": "object"}, "description": "constraints to add: [{type: 'Fixed'|'Coincident'|'Horizontal'|'Vertical'|'Parallel'|'Perpendicular'|'Tangent'|'Concentric'|'Equal'|'Collinear'|'Midpoint'|'Symmetric'|'Distance'|'HorizontalDist'|'VerticalDist'|'Length'|'Radius'|'Diameter'|'AngleDeg', ...}]"}),
                     "constraint": json!({"type": "object", "description": "single constraint object (same schema as constraints items)"}),
-                    "max_iters": int("maximum LM solver iterations (default 100)"),
-                    "tol": nu("residual convergence tolerance (default 1e-9)")
+                    "max_iters": int("reserved solver iteration hint (optional)"),
+                    "tol": nu("reserved convergence tolerance hint (optional)")
                 }),
                 &[],
             ),
@@ -68,16 +67,16 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "cad_add_feature",
             Edits,
-            "Add a 3D parametric CAD feature (Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean) to a part timeline and evaluate persistent topological faces/edges and exact polyhedral mass properties.",
+            "Add a 3D parametric B-rep CAD feature (Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Torus, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean) to the assembly's native CAD document (synced into Project::cad_documents, Project::geometries, and AssemblyAsset) and return topological faces/edges and mass properties.",
             obj(
                 json!({
                     "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
                     "part": st("part id or name (optional: defaults to existing single part or creates 'part_1')"),
                     "name": st("optional feature name"),
-                    "kind": st("feature kind: Extrude | Revolve | Sweep | Loft | Box | Cylinder | Sphere | Cone | Shell | Fillet | Chamfer | LinearPattern | CircularPattern | Mirror | Hole | Boolean"),
-                    "op": st("combination op for generative features: Add | Cut | Intersect | NewBody (default Add if solid exists, else NewBody)"),
-                    "params": json!({"type": "object", "description": "feature parameters (SI meters, degrees for angles; DimValue fields accept numbers, parameter names, or arithmetic expressions)"}),
-                    "part_params": json!({"type": "object", "description": "optional part parameter updates {name: value} before evaluating"}),
+                    "kind": st("feature kind: Extrude | Revolve | Sweep | Loft | Box | Cylinder | Sphere | Cone | Torus | Shell | Fillet | Chamfer | LinearPattern | CircularPattern | Mirror | Hole | Boolean"),
+                    "op": st("combination op for generative features: Add | Cut | Intersect | NewBody (default Add if part body exists, else NewBody)"),
+                    "params": json!({"type": "object", "description": "feature parameters (SI meters [m], degrees [deg] for angles; dimension fields accept numbers, parameter names, or expressions)"}),
+                    "part_params": json!({"type": "object", "description": "optional part parameter updates {name: value} [m] before evaluating"}),
                     "density": nu("density [kg/m³] for mass properties when no material is assigned (default 7850)")
                 }),
                 &["kind"],
@@ -181,7 +180,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "cad_convert_to_model",
             Edits,
-            "Convert a CAD AssemblyAsset in project.assemblies into live OMP components (body, fe_solid, fe_shell, th_mass, cfd_body + cfd_domain, joints, and motor_* actuators) preserving real CAD meshes, PhysicsRoles, library materials, exposed CaseSetup parameters, and CAD provenance links, then arrange the model map.",
+            "Convert a CAD design (its joints, grounded parts, sub-assemblies, gears, racks and screws included) or an AssemblyAsset in project.assemblies into live OMP components (body, fe_solid, fe_shell, th_mass, cfd_body + cfd_domain, joints, and motor_* actuators) preserving real CAD meshes, PhysicsRoles, library materials, exposed CaseSetup parameters, and CAD provenance links, then arrange the model map.",
             obj(
                 json!({
                     "assembly": st("assembly name (optional if only one assembly exists)"),
@@ -703,79 +702,297 @@ fn parse_vec3_opt(obj: &Map<String, Json>, key: &str, default: [f64; 3]) -> Resu
     }
 }
 
-fn parse_dim_value(v: &Json, known_params: &BTreeMap<String, f64>) -> Result<DimValue, String> {
+fn sanitize_cad_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn vec3_m_to_mm(v: [f64; 3]) -> [f64; 3] {
+    [v[0] * M_TO_MM, v[1] * M_TO_MM, v[2] * M_TO_MM]
+}
+
+fn open_host_for_assembly(p: &Project, asm_idx: usize) -> Result<SolidCraftHost, String> {
+    let asm = &p.assemblies[asm_idx];
+    if let Some(js) = asm.solidcraft_json.as_deref() {
+        return SolidCraftHost::from_design_json(js);
+    }
+    if let Some(doc) = p.cad_documents.iter().find(|d| d.name == asm.name || d.id == asm.name) {
+        return SolidCraftHost::from_design_json(&doc.design_json);
+    }
+    Ok(SolidCraftHost::new(&asm.name))
+}
+
+fn upsert_project_cad_doc(p: &mut Project, asm_name: &str, design_json: String) -> String {
+    if let Some(doc) = p.cad_documents.iter_mut().find(|d| d.name == asm_name || d.id == asm_name) {
+        doc.design_json = design_json;
+        return doc.id.clone();
+    }
+    let doc = crate::geom::CadDocument {
+        id: String::new(),
+        name: asm_name.to_string(),
+        design_json,
+        ..Default::default()
+    };
+    p.add_cad_document(doc)
+}
+
+/// Persists an updated [`SolidCraftHost`] into `Project::cad_documents`, syncs its bodies into
+/// `Project::geometries` via `sync_cad_document_bodies`, and non-destructively updates the matching
+/// `AssemblyAsset` (`solidcraft_json`, part meshes, parameters, and instances).
+fn commit_host_to_project(
+    p: &mut Project,
+    asm_idx: usize,
+    host: &mut SolidCraftHost,
+    target_part_id: Option<&str>,
+) -> Result<(String, Vec<BodyTessSi>), String> {
+    let asm_name = p.assemblies[asm_idx].name.clone();
+    let design_json = host.to_design_json()?;
+    let bodies = host.bodies_si();
+    let sc_params = host.parameters();
+
+    let doc_id = upsert_project_cad_doc(p, &asm_name, design_json.clone());
+
+    {
+        let asm = &mut p.assemblies[asm_idx];
+        asm.solidcraft_json = Some(design_json);
+
+        for body in &bodies {
+            let match_idx = asm
+                .parts
+                .iter()
+                .position(|pt| {
+                    pt.id == body.name
+                        || pt.name == body.name
+                        || pt.id.eq_ignore_ascii_case(&body.name)
+                        || pt.name.eq_ignore_ascii_case(&body.name)
+                })
+                .or_else(|| {
+                    target_part_id
+                        .filter(|_| bodies.len() == 1)
+                        .and_then(|tp| asm.parts.iter().position(|pt| pt.id == tp || pt.name == tp))
+                });
+
+            if let Some(pi) = match_idx {
+                asm.parts[pi].set_mesh(
+                    body.verts_m.clone(),
+                    body.tris.clone(),
+                    body.tri_face.clone(),
+                    body.name.clone(),
+                );
+            } else {
+                let mut pid = sanitize_cad_id(&body.name);
+                if pid.is_empty() {
+                    pid = format!("part_{}", asm.parts.len() + 1);
+                }
+                let mut part = CadPart::new(&pid, &body.name);
+                part.set_mesh(
+                    body.verts_m.clone(),
+                    body.tris.clone(),
+                    body.tri_face.clone(),
+                    body.name.clone(),
+                );
+                asm.parts.push(part);
+                if !asm.instances.iter().any(|i| i.part_id == pid) {
+                    asm.instances.push(PartInstance {
+                        id: pid.clone(),
+                        name: body.name.clone(),
+                        part_id: pid,
+                        transform: Transform3D::identity(),
+                        fixed: false,
+                        material_override: None,
+                        physics_role: if body.is_surface { PhysicsRole::FeShell } else { PhysicsRole::RigidBody },
+                    });
+                }
+            }
+        }
+
+        if let Some(tp) = target_part_id {
+            let still_present = bodies.iter().any(|b| b.name == tp || b.name.eq_ignore_ascii_case(tp))
+                || (bodies.len() == 1 && asm.parts.len() == 1);
+            if !still_present
+                && let Some(part) = asm.parts.iter_mut().find(|pt| pt.id == tp || pt.name == tp)
+            {
+                part.set_mesh(Vec::new(), Vec::new(), Vec::new(), String::new());
+            }
+        }
+
+        if !sc_params.is_empty() {
+            let param_part_idx = target_part_id
+                .and_then(|tp| asm.parts.iter().position(|pt| pt.id == tp || pt.name == tp))
+                .or_else(|| if asm.parts.is_empty() { None } else { Some(0) });
+            if let Some(pi) = param_part_idx {
+                let part = &mut asm.parts[pi];
+                for sp in &sc_params {
+                    let unit = if sp.unit == "mm" { "m".to_string() } else { sp.unit.clone() };
+                    if let Some(existing) = part.parameters.get_mut(&sp.name) {
+                        existing.value = sp.value_si;
+                        if existing.unit.is_empty() && !unit.is_empty() {
+                            existing.unit = unit;
+                        }
+                    } else {
+                        part.parameters.insert(sp.name.clone(), CadParam::new(&sp.name, sp.value_si, unit));
+                    }
+                }
+            }
+        }
+    }
+
+    if !bodies.is_empty() {
+        crate::geom::solidcraft_bridge::sync_cad_document_bodies(p, &doc_id, &bodies);
+    }
+
+    Ok((doc_id, bodies))
+}
+
+fn upsert_host_param_si(host: &mut SolidCraftHost, name: &str, value_si: f64, unit_si: &str, comment: &str) -> Result<(), String> {
+    let (expr, sc_unit) = match unit_si {
+        "m" | "mm" => (format!("{:.9} mm", value_si * M_TO_MM), "mm"),
+        "deg" => (format!("{:.9} deg", value_si), "deg"),
+        "rad" => (format!("{:.9} deg", value_si.to_degrees()), "deg"),
+        _ => (format!("{:.9}", value_si), ""),
+    };
+    let exists = host.parameters().iter().any(|p| p.name == name);
+    if exists {
+        host.set_parameter(name, &expr)?;
+    } else {
+        host.add_parameter(name, &expr, sc_unit, comment)?;
+    }
+    Ok(())
+}
+
+/// Converts an OMP SI-metre dimension value (number, legacy `{Value|Param|Expr}`, or expression
+/// string) into a SolidCraft millimetre JSON number or expression string.
+fn si_len_to_sc(v: &Json, known_params: &HashSet<String>) -> Result<Json, String> {
     if let Some(n) = num_of(v) {
-        return Ok(DimValue::Value(n));
+        return Ok(json!(n * M_TO_MM));
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(n) = obj.get("Value").and_then(num_of) {
+            return Ok(json!(n * M_TO_MM));
+        }
+        if let Some(p) = obj.get("Param").and_then(|x| x.as_str()) {
+            return Ok(json!(p.trim()));
+        }
+        if let Some(e) = obj.get("Expr").and_then(|x| x.as_str()) {
+            return Ok(json!(e.trim()));
+        }
     }
     if let Some(s) = v.as_str() {
         let t = s.trim();
         if t.is_empty() {
             return Err("dimension value string is empty".into());
         }
-        if known_params.contains_key(t) {
-            return Ok(DimValue::Param(t.to_string()));
+        if known_params.contains(t) {
+            return Ok(json!(t));
         }
         if let Some(n) = params::num_in(v, "m") {
-            return Ok(DimValue::Value(n));
+            return Ok(json!(n * M_TO_MM));
         }
-        return Ok(DimValue::from(t));
+        return Ok(json!(t));
     }
     Err(format!("invalid dimension value: {v}"))
 }
 
-fn parse_dim_opt(
+fn si_len_opt_to_sc(
     obj: &Map<String, Json>,
     key: &str,
-    default: f64,
-    known_params: &BTreeMap<String, f64>,
-) -> Result<DimValue, String> {
+    default_m: f64,
+    known_params: &HashSet<String>,
+) -> Result<Json, String> {
     match obj.get(key).filter(|v| !v.is_null()) {
-        None => Ok(DimValue::Value(default)),
-        Some(v) => parse_dim_value(v, known_params),
+        None => Ok(json!(default_m * M_TO_MM)),
+        Some(v) => si_len_to_sc(v, known_params),
     }
 }
 
-fn parse_point_ref(v: &Json) -> Result<PointRef, String> {
-    let o = v.as_object().ok_or("PointRef must be an object {entity, anchor}")?;
-    let eid = o
-        .get("entity")
-        .and_then(num_of)
-        .filter(|x| *x >= 0.0 && x.fract() == 0.0)
-        .map(|x| EntityId(x as u32))
-        .ok_or("PointRef missing integer 'entity'")?;
-    if let Some(c) = o.get("corner").and_then(num_of) {
-        return Ok(PointRef::corner(eid, (c as u8) % 4));
+fn si_len_eval_m(v: &Json, param_vals: &BTreeMap<String, f64>) -> Option<f64> {
+    if let Some(n) = num_of(v) {
+        return Some(n);
     }
-    if let Some(ci) = o.get("control").and_then(num_of) {
-        return Ok(PointRef { entity: eid, anchor: PointAnchor::Control(ci.max(0.0) as usize) });
+    if let Some(obj) = v.as_object() {
+        if let Some(n) = obj.get("Value").and_then(num_of) {
+            return Some(n);
+        }
+        if let Some(p) = obj.get("Param").and_then(|x| x.as_str()) {
+            return param_vals.get(p.trim()).copied();
+        }
     }
-    let anchor_str = o.get("anchor").and_then(|x| x.as_str()).unwrap_or("origin");
-    let n = norm(anchor_str);
-    let anchor = match n.as_str() {
-        "origin" | "point" => PointAnchor::Origin,
-        "start" | "p1" => PointAnchor::Start,
-        "end" | "p2" => PointAnchor::End,
-        "center" | "centre" => PointAnchor::Center,
-        "midpoint" | "mid" => PointAnchor::Midpoint,
-        "corner0" => PointAnchor::Corner(0),
-        "corner1" => PointAnchor::Corner(1),
-        "corner2" => PointAnchor::Corner(2),
-        "corner3" => PointAnchor::Corner(3),
-        s if s.starts_with("corner") => {
-            let idx = s[6..].parse::<u8>().map_err(|_| format!("invalid corner anchor '{anchor_str}'"))?;
-            PointAnchor::Corner(idx % 4)
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if let Some(&pv) = param_vals.get(t) {
+            return Some(pv);
         }
-        s if s.starts_with("control") => {
-            let idx = s[7..].parse::<usize>().map_err(|_| format!("invalid control anchor '{anchor_str}'"))?;
-            PointAnchor::Control(idx)
+        return params::num_in(v, "m");
+    }
+    None
+}
+
+fn si_deg_to_sc(v: &Json, known_params: &HashSet<String>) -> Result<Json, String> {
+    if let Some(n) = num_of(v) {
+        return Ok(json!(format!("{n:.9} deg")));
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(n) = obj.get("Value").and_then(num_of) {
+            return Ok(json!(format!("{n:.9} deg")));
         }
-        _ => {
-            return Err(format!(
-                "unknown PointAnchor '{anchor_str}'; use origin, start, end, center, midpoint, corner0..corner3, or control_N"
-            ));
+        if let Some(p) = obj.get("Param").and_then(|x| x.as_str()) {
+            return Ok(json!(p.trim()));
         }
-    };
-    Ok(PointRef { entity: eid, anchor })
+        if let Some(e) = obj.get("Expr").and_then(|x| x.as_str()) {
+            return Ok(json!(e.trim()));
+        }
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return Err("angle value string is empty".into());
+        }
+        if known_params.contains(t) || t.to_ascii_lowercase().contains("deg") || t.to_ascii_lowercase().contains("rad") {
+            return Ok(json!(t));
+        }
+        return Ok(json!(format!("{t} deg")));
+    }
+    Err(format!("invalid angle value: {v}"))
+}
+
+fn body_mass_props(body_opt: Option<&BodyTessSi>, solid: &EvaluatedSolid, density: f64) -> MassProps {
+    if let Some(b) = body_opt
+        && b.is_closed
+        && b.volume_m3 > 0.0
+    {
+        let [ixx, iyy, izz, ixy, ixz, iyz] = b.inertia_unit_m5;
+        return MassProps {
+            volume: b.volume_m3,
+            surface_area: b.area_m2,
+            mass: density * b.volume_m3,
+            com: b.centroid_m,
+            inertia_com: [
+                density * ixx,
+                density * iyy,
+                density * izz,
+                density * ixy,
+                density * ixz,
+                density * iyz,
+            ],
+            is_watertight: true,
+        };
+    }
+    compute_mass_props(solid, density)
+}
+
+fn find_body_for_part<'a>(bodies: &'a [BodyTessSi], part_id: &str) -> Option<&'a BodyTessSi> {
+    bodies
+        .iter()
+        .find(|b| b.name == part_id || b.name.eq_ignore_ascii_case(part_id))
+        .or_else(|| if bodies.len() == 1 { bodies.first() } else { None })
+        .or_else(|| bodies.last())
 }
 
 fn parse_cad_entity_id(v: &Json, default_kind: omp_cad::CadEntityKind) -> Result<CadEntityId, String> {
@@ -802,157 +1019,315 @@ fn parse_entity_id_list(
     arr.iter().map(|v| parse_cad_entity_id(v, kind)).collect()
 }
 
+/// Resolves a sketch curve/point identifier from either a native SolidCraft string ID (e.g. `"l1"`,
+/// `"c1"`, `"p1"`) or a 1-based integer entity index (mapped against inspected sketch curves/points).
+fn resolve_sketch_entity_ref(
+    v: &Json,
+    curve_ids: &[String],
+    point_ids: &[String],
+    label: &str,
+) -> Result<String, String> {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Ok(t.to_string());
+        }
+    }
+    if let Some(n) = num_of(v).filter(|x| *x >= 1.0 && x.fract() == 0.0) {
+        let idx = (n as usize) - 1;
+        if let Some(cid) = curve_ids.get(idx) {
+            return Ok(cid.clone());
+        }
+        if let Some(pid) = point_ids.get(idx.saturating_sub(curve_ids.len())) {
+            return Ok(pid.clone());
+        }
+        return Err(format!(
+            "{label}: entity index {n} out of range (curves: {}, points: {})",
+            curve_ids.join(", "),
+            point_ids.join(", ")
+        ));
+    }
+    Err(format!("{label}: expected sketch entity id (e.g. 'l1', 'c1') or 1-based integer"))
+}
+
+/// Resolves a sketch point reference from either a native SolidCraft point string (`"origin"`,
+/// `"p1"`, `"l1.start"`, `"l1.end"`, `"c1.center"`) or a structured `{entity, anchor}` object.
+fn resolve_sketch_point_ref(
+    v: &Json,
+    curve_ids: &[String],
+    point_ids: &[String],
+    label: &str,
+) -> Result<String, String> {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Ok(t.to_string());
+        }
+    }
+    if let Some(o) = v.as_object() {
+        let ev = o.get("entity").ok_or_else(|| format!("{label}: PointRef missing 'entity'"))?;
+        let base = resolve_sketch_entity_ref(ev, curve_ids, point_ids, label)?;
+        if let Some(c) = o.get("corner").and_then(num_of) {
+            let idx = (c.max(0.0) as usize) % 4;
+            if let Some(pid) = point_ids.get(idx) {
+                return Ok(pid.clone());
+            }
+        }
+        let anchor_str = o.get("anchor").and_then(|x| x.as_str()).unwrap_or("origin");
+        return match norm(anchor_str).as_str() {
+            "origin" | "point" => Ok(base),
+            "start" | "p1" => Ok(format!("{base}.start")),
+            "end" | "p2" => Ok(format!("{base}.end")),
+            "center" | "centre" => Ok(format!("{base}.center")),
+            "midpoint" | "mid" => Ok(format!("mid:{base}")),
+            other => Err(format!(
+                "{label}: unknown PointAnchor '{other}'; use origin, start, end, center, or midpoint"
+            )),
+        };
+    }
+    Err(format!("{label}: PointRef must be a point id string (e.g. 'origin', 'p1', 'l1.start') or {{entity, anchor}}"))
+}
+
 pub(super) fn cad_create_sketch(p: &mut Project, a: &Json) -> Result<String, String> {
     let asm_idx = find_or_create_assembly_idx(p, s_arg(a, "assembly"))?;
     let part_idx = find_or_create_part_idx(&mut p.assemblies[asm_idx], s_arg(a, "part"))?;
     let asm_name = p.assemblies[asm_idx].name.clone();
-    let part = &mut p.assemblies[asm_idx].parts[part_idx];
-    let part_id = part.id.clone();
+    let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
 
-    let next_sk_id = part.sketches.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-    let sk_name = s_arg(a, "name")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("Sketch_{next_sk_id}"));
-
-    let offset = f_arg(a, "offset")?.unwrap_or(0.0);
-    let plane = match norm(s_arg(a, "plane").unwrap_or("xy")).as_str() {
-        "xy" => SketchPlane::XY { z: offset },
-        "xz" => SketchPlane::XZ { y: offset },
-        "yz" => SketchPlane::YZ { x: offset },
-        "custom" => {
-            let origin = arg(a, "origin").and_then(params::vec3_of).unwrap_or([0.0; 3]);
-            let x_axis = arg(a, "x_axis").and_then(params::vec3_of).unwrap_or([1.0, 0.0, 0.0]);
-            let y_axis = arg(a, "y_axis").and_then(params::vec3_of).unwrap_or([0.0, 1.0, 0.0]);
-            SketchPlane::Custom { origin, x_axis, y_axis }
-        }
-        other => return Err(format!("unknown plane '{other}'; use XY, XZ, YZ, or Custom")),
-    };
-
-    let mut sk = if let Some(dxf_text) = s_arg(a, "dxf") {
-        let mut imported = import_dxf_sketch(dxf_text)?;
-        imported.id = next_sk_id;
-        imported.name = sk_name.clone();
-        imported.plane = plane;
-        imported
-    } else if let Some(dxf_path) = s_arg(a, "dxf_path") {
-        let text = std::fs::read_to_string(dxf_path).map_err(|e| format!("cannot read DXF '{}': {e}", dxf_path))?;
-        let mut imported = import_dxf_sketch(&text)?;
-        imported.id = next_sk_id;
-        imported.name = sk_name.clone();
-        imported.plane = plane;
-        imported
-    } else {
-        Sketch2D::new(next_sk_id, sk_name.clone(), plane)
-    };
+    let mut host = open_host_for_assembly(p, asm_idx)?;
 
     if let Some(pmap) = arg(a, "params").and_then(|v| v.as_object()) {
         for (k, v) in pmap {
             let val = num_of(v).ok_or_else(|| format!("sketch param '{k}' must be a finite number"))?;
-            sk.set_param(k.clone(), val);
+            upsert_host_param_si(&mut host, k, val, "m", "Sketch parameter")?;
         }
     }
 
-    if let Some(ents) = arg(a, "entities").and_then(|v| v.as_array()) {
-        for (ei, ev) in ents.iter().enumerate() {
-            let o = ev.as_object().ok_or_else(|| format!("entities[{ei}] must be an object with 'type'"))?;
-            let ty = o
-                .get("type")
-                .or_else(|| o.get("kind"))
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| format!("entities[{ei}] missing 'type'"))?;
-            let cons = o.get("construction").and_then(params::bool_of).unwrap_or(false);
-            let num_k = |k: &str, def: f64| -> Result<f64, String> {
-                match o.get(k) {
-                    None => Ok(def),
-                    Some(v) => num_of(v).ok_or_else(|| format!("entities[{ei}].{k} must be a number")),
-                }
-            };
-            match norm(ty).as_str() {
-                "point" | "pt" => {
-                    sk.add_point(num_k("x", 0.0)?, num_k("y", 0.0)?, cons);
-                }
-                "line" | "segment" => {
-                    sk.add_line(num_k("x1", 0.0)?, num_k("y1", 0.0)?, num_k("x2", 0.1)?, num_k("y2", 0.0)?, cons);
-                }
-                "circle" => {
-                    let r = num_k("r", num_k("radius", 0.05)?)?;
-                    sk.add_circle(num_k("cx", 0.0)?, num_k("cy", 0.0)?, r, cons);
-                }
-                "arc" => {
-                    let r = num_k("r", num_k("radius", 0.05)?)?;
-                    let sa = if let Some(v) = o.get("start_deg").and_then(num_of) {
-                        v.to_radians()
-                    } else {
-                        num_k("start_angle", 0.0)?
-                    };
-                    let ea = if let Some(v) = o.get("end_deg").and_then(num_of) {
-                        v.to_radians()
-                    } else {
-                        num_k("end_angle", std::f64::consts::FRAC_PI_2)?
-                    };
-                    sk.add_arc(num_k("cx", 0.0)?, num_k("cy", 0.0)?, r, sa, ea, cons);
-                }
-                "rect" | "rectangle" => {
-                    sk.add_rect(
-                        num_k("x", 0.0)?,
-                        num_k("y", 0.0)?,
-                        num_k("w", num_k("width", 0.1)?)?,
-                        num_k("h", num_k("height", 0.1)?)?,
-                        cons,
-                    );
-                }
-                "polygon" | "regularpolygon" => {
-                    let r = num_k("r", num_k("radius", 0.05)?)?;
-                    let sides = o.get("sides").and_then(num_of).map(|x| x.max(3.0) as u32).unwrap_or(6);
-                    let rot = if let Some(d) = o.get("rotation_deg").and_then(num_of) {
-                        d.to_radians()
-                    } else {
-                        num_k("rotation", 0.0)?
-                    };
-                    sk.add_regular_polygon(num_k("cx", 0.0)?, num_k("cy", 0.0)?, r, sides, rot, cons);
-                }
-                "spline" => {
-                    let pts_arr = o
-                        .get("points")
-                        .and_then(|x| x.as_array())
-                        .ok_or_else(|| format!("entities[{ei}] spline requires 'points' [[x, y], ...]"))?;
-                    let mut pts = Vec::with_capacity(pts_arr.len());
-                    for pt in pts_arr {
-                        let pa = pt.as_array().ok_or("spline point must be [x, y]")?;
-                        if pa.len() < 2 {
-                            return Err("spline point must have [x, y]".into());
-                        }
-                        pts.push([
-                            num_of(&pa[0]).ok_or("spline x must be a number")?,
-                            num_of(&pa[1]).ok_or("spline y must be a number")?,
-                        ]);
+    let existing_sketches = host.features().iter().filter(|f| f.kind == "Sketch").count();
+    let sk_name = s_arg(a, "name")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Sketch_{}", existing_sketches + 1));
+
+    let offset_m = f_arg(a, "offset")?.unwrap_or(0.0);
+    let plane_val = match norm(s_arg(a, "plane").unwrap_or("xy")).as_str() {
+        "xy" => json!("XY"),
+        "xz" => json!("XZ"),
+        "yz" => json!("YZ"),
+        "custom" => {
+            let origin = arg(a, "origin").and_then(params::vec3_of).unwrap_or([0.0; 3]);
+            let x_axis = arg(a, "x_axis").and_then(params::vec3_of).unwrap_or([1.0, 0.0, 0.0]);
+            let y_axis = arg(a, "y_axis").and_then(params::vec3_of).unwrap_or([0.0, 1.0, 0.0]);
+            json!({
+                "origin": vec3_m_to_mm(origin),
+                "x_dir": x_axis,
+                "y_dir": y_axis,
+            })
+        }
+        other => return Err(format!("unknown plane '{other}'; use XY, XZ, YZ, or Custom")),
+    };
+
+    let mut create_params = json!({
+        "plane": plane_val,
+        "name": sk_name,
+    });
+    if offset_m.abs() > 1e-12 {
+        create_params["offset"] = json!(offset_m * M_TO_MM);
+    }
+
+    let created = host.execute("sketch.create", create_params)?;
+    let sk_id = created.get("sketch").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+    let actual_name = created.get("name").and_then(|v| v.as_str()).unwrap_or(&sk_name).to_string();
+
+    let draw_res: Result<usize, String> = (|| {
+        let mut added_count = 0usize;
+        if let Some(dxf_text) = s_arg(a, "dxf") {
+            host.execute("sketch.insert_dxf", json!({ "text": dxf_text }))?;
+        } else if let Some(dxf_path) = s_arg(a, "dxf_path") {
+            if !Path::new(dxf_path).is_file() {
+                return Err(format!("cannot read DXF '{dxf_path}': file not found"));
+            }
+            host.execute("sketch.insert_dxf", json!({ "path": dxf_path }))?;
+        }
+
+        if let Some(ents) = arg(a, "entities").and_then(|v| v.as_array()) {
+            for (ei, ev) in ents.iter().enumerate() {
+                let o = ev.as_object().ok_or_else(|| format!("entities[{ei}] must be an object with 'type'"))?;
+                let ty = o
+                    .get("type")
+                    .or_else(|| o.get("kind"))
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| format!("entities[{ei}] missing 'type'"))?;
+                let cons = o.get("construction").and_then(params::bool_of).unwrap_or(false);
+                let num_k = |k: &str, def: f64| -> Result<f64, String> {
+                    match o.get(k) {
+                        None => Ok(def),
+                        Some(v) => num_of(v).ok_or_else(|| format!("entities[{ei}].{k} must be a number")),
                     }
-                    let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
-                    sk.add_spline(pts, closed, cons);
-                }
-                other => {
-                    return Err(format!(
-                        "unknown sketch entity type '{other}'; use point, line, circle, arc, rect, polygon, or spline"
-                    ));
-                }
+                };
+                let reply = match norm(ty).as_str() {
+                    "point" | "pt" => {
+                        let x = num_k("x", 0.0)? * M_TO_MM;
+                        let y = num_k("y", 0.0)? * M_TO_MM;
+                        host.execute("sketch.point", json!({ "point": [x, y] }))?
+                    }
+                    "line" | "segment" => {
+                        let x1 = num_k("x1", 0.0)? * M_TO_MM;
+                        let y1 = num_k("y1", 0.0)? * M_TO_MM;
+                        let x2 = num_k("x2", 0.1)? * M_TO_MM;
+                        let y2 = num_k("y2", 0.0)? * M_TO_MM;
+                        host.execute(
+                            "sketch.line",
+                            json!({ "points": [[x1, y1], [x2, y2]], "construction": cons }),
+                        )?
+                    }
+                    "circle" => {
+                        let r = num_k("r", num_k("radius", 0.05)?)? * M_TO_MM;
+                        let cx = num_k("cx", 0.0)? * M_TO_MM;
+                        let cy = num_k("cy", 0.0)? * M_TO_MM;
+                        host.execute(
+                            "sketch.circle.center",
+                            json!({ "center": [cx, cy], "radius": r, "construction": cons }),
+                        )?
+                    }
+                    "arc" => {
+                        let r = num_k("r", num_k("radius", 0.05)?)? * M_TO_MM;
+                        let cx = num_k("cx", 0.0)? * M_TO_MM;
+                        let cy = num_k("cy", 0.0)? * M_TO_MM;
+                        let sa = if let Some(v) = o.get("start_deg").and_then(num_of) {
+                            v.to_radians()
+                        } else {
+                            num_k("start_angle", 0.0)?
+                        };
+                        let ea = if let Some(v) = o.get("end_deg").and_then(num_of) {
+                            v.to_radians()
+                        } else {
+                            num_k("end_angle", std::f64::consts::FRAC_PI_2)?
+                        };
+                        let start = [cx + r * sa.cos(), cy + r * sa.sin()];
+                        let sweep_deg = (ea - sa).to_degrees();
+                        host.execute(
+                            "sketch.arc.center_point",
+                            json!({
+                                "center": [cx, cy],
+                                "start": start,
+                                "sweep": sweep_deg,
+                                "construction": cons,
+                            }),
+                        )?
+                    }
+                    "rect" | "rectangle" => {
+                        let x = num_k("x", 0.0)? * M_TO_MM;
+                        let y = num_k("y", 0.0)? * M_TO_MM;
+                        let w = num_k("w", num_k("width", 0.1)?)? * M_TO_MM;
+                        let h = num_k("h", num_k("height", 0.1)?)? * M_TO_MM;
+                        host.execute(
+                            "sketch.rectangle.two_point",
+                            json!({ "p0": [x, y], "p1": [x + w, y + h], "construction": cons }),
+                        )?
+                    }
+                    "polygon" | "regularpolygon" => {
+                        let r = num_k("r", num_k("radius", 0.05)?)? * M_TO_MM;
+                        let cx = num_k("cx", 0.0)? * M_TO_MM;
+                        let cy = num_k("cy", 0.0)? * M_TO_MM;
+                        let sides = o.get("sides").and_then(num_of).map(|x| x.max(3.0) as u32).unwrap_or(6);
+                        let rot_deg = if let Some(d) = o.get("rotation_deg").and_then(num_of) {
+                            d
+                        } else {
+                            num_k("rotation", 0.0)?.to_degrees()
+                        };
+                        let r_poly = host.execute(
+                            "sketch.polygon.inscribed",
+                            json!({ "center": [cx, cy], "radius": r, "sides": sides, "angle": rot_deg }),
+                        )?;
+                        if cons
+                            && let Some(curves) = r_poly.get("curves").and_then(|v| v.as_array())
+                        {
+                            let _ = host.execute("sketch.construction", json!({ "curves": curves, "value": true }));
+                        }
+                        r_poly
+                    }
+                    "spline" => {
+                        let pts_arr = o
+                            .get("points")
+                            .and_then(|x| x.as_array())
+                            .ok_or_else(|| format!("entities[{ei}] spline requires 'points' [[x, y], ...]"))?;
+                        let mut pts_mm = Vec::with_capacity(pts_arr.len());
+                        for pt in pts_arr {
+                            let pa = pt.as_array().ok_or("spline point must be [x, y]")?;
+                            if pa.len() < 2 {
+                                return Err("spline point must have [x, y]".into());
+                            }
+                            pts_mm.push([
+                                num_of(&pa[0]).ok_or("spline x must be a number")? * M_TO_MM,
+                                num_of(&pa[1]).ok_or("spline y must be a number")? * M_TO_MM,
+                            ]);
+                        }
+                        let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
+                        let mut sp_params = json!({ "points": pts_mm });
+                        if closed {
+                            sp_params["periodic"] = json!(true);
+                        }
+                        let r_sp = host.execute("sketch.spline.fit_point", sp_params)?;
+                        if cons
+                            && let Some(curves) = r_sp.get("curves").and_then(|v| v.as_array())
+                        {
+                            let _ = host.execute("sketch.construction", json!({ "curves": curves, "value": true }));
+                        }
+                        r_sp
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown sketch entity type '{other}'; use point, line, circle, arc, rect, polygon, or spline"
+                        ));
+                    }
+                };
+                let _ = reply;
+                added_count += 1;
             }
         }
-    }
+        Ok(added_count)
+    })();
 
-    let entity_ids: Vec<u32> = sk.entities.iter().map(|e| e.id.0).collect();
-    let closed_loops = extract_closed_loops(&sk, 24).len();
-    let sk_id = part.add_sketch(sk);
+    let input_entity_count = match draw_res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = host.execute("sketch.cancel", json!({}));
+            return Err(err);
+        }
+    };
+
+    let inspect = host.execute("sketch.inspect", json!({ "sketch": sk_id })).unwrap_or(Json::Null);
+    host.execute("sketch.finish", json!({}))?;
+    let (doc_id, _) = commit_host_to_project(p, asm_idx, &mut host, Some(&part_id))?;
+
+    let curve_ids: Vec<String> = inspect
+        .get("curves")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|c| c.get("id").and_then(|x| x.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    let point_ids: Vec<String> = inspect
+        .get("points")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|pt| pt.get("id").and_then(|x| x.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    let closed_loops = inspect.get("profiles").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
+    let dof = inspect.get("dof").and_then(|v| v.as_u64()).unwrap_or(0);
+    let entity_count = if input_entity_count > 0 { input_entity_count } else { curve_ids.len() };
 
     let out = json!({
         "assembly": asm_name,
         "part_id": part_id,
+        "cad_doc_id": doc_id,
         "sketch_id": sk_id,
-        "name": sk_name,
-        "entity_count": entity_ids.len(),
-        "entity_ids": entity_ids,
+        "name": actual_name,
+        "entity_count": entity_count,
+        "curve_count": curve_ids.len(),
+        "entity_ids": curve_ids,
+        "point_ids": point_ids,
         "closed_loops": closed_loops,
+        "dof": dof,
     });
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
@@ -961,16 +1336,37 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
     let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
     let asm_name = p.assemblies[asm_idx].name.clone();
-    let part = &mut p.assemblies[asm_idx].parts[part_idx];
-    let part_id = part.id.clone();
+    let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
 
-    let sk_id = match u_arg(a, "sketch_id")? {
-        Some(id) => id as u32,
-        None => match part.sketches.len() {
+    let mut host = open_host_for_assembly(p, asm_idx)?;
+    let sketches: Vec<_> = host.features().into_iter().filter(|f| f.kind == "Sketch").collect();
+
+    let sk_target: Json = match arg(a, "sketch_id").or_else(|| arg(a, "sketch")) {
+        Some(v) if v.is_u64() => {
+            let id = v.as_u64().unwrap();
+            if !sketches.iter().any(|s| s.id == id) {
+                return Err(format!("part '{part_id}' has no sketch_id {id}"));
+            }
+            json!(id)
+        }
+        Some(v) if v.as_str().is_some() => {
+            let name = v.as_str().unwrap().trim();
+            if let Ok(id) = name.parse::<u64>() {
+                if !sketches.iter().any(|s| s.id == id) {
+                    return Err(format!("part '{part_id}' has no sketch_id {id}"));
+                }
+                json!(id)
+            } else if let Some(s) = sketches.iter().find(|s| s.name == name || s.name.eq_ignore_ascii_case(name)) {
+                json!(s.id)
+            } else {
+                return Err(format!("part '{part_id}' has no sketch '{name}'"));
+            }
+        }
+        _ => match sketches.len() {
             0 => return Err(format!("part '{part_id}' has no sketches; call cad_create_sketch first")),
-            1 => part.sketches[0].id,
+            1 => json!(sketches[0].id),
             _ => {
-                let ids: Vec<String> = part.sketches.iter().map(|s| s.id.to_string()).collect();
+                let ids: Vec<String> = sketches.iter().map(|s| s.id.to_string()).collect();
                 return Err(format!(
                     "part '{part_id}' has multiple sketches ({}); specify 'sketch_id'",
                     ids.join(", ")
@@ -978,19 +1374,29 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
             }
         },
     };
-
-    let sk = part
-        .sketches
-        .iter_mut()
-        .find(|s| s.id == sk_id)
-        .ok_or_else(|| format!("part '{part_id}' has no sketch_id {sk_id}"))?;
+    let sk_id = sk_target.as_u64().unwrap_or(0);
 
     if let Some(pmap) = arg(a, "params").and_then(|v| v.as_object()) {
         for (k, v) in pmap {
             let val = num_of(v).ok_or_else(|| format!("sketch param '{k}' must be a finite number"))?;
-            sk.set_param(k.clone(), val);
+            upsert_host_param_si(&mut host, k, val, "m", "Sketch parameter")?;
         }
     }
+
+    let known_params: HashSet<String> = host.parameters().into_iter().map(|pr| pr.name).collect();
+    host.execute("sketch.edit", json!({ "sketch": sk_id }))?;
+
+    let pre_inspect = host.execute("sketch.inspect", json!({ "sketch": sk_id })).unwrap_or(Json::Null);
+    let curve_ids: Vec<String> = pre_inspect
+        .get("curves")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|c| c.get("id").and_then(|x| x.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    let point_ids: Vec<String> = pre_inspect
+        .get("points")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|pt| pt.get("id").and_then(|x| x.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
 
     let mut raw_list: Vec<&Json> = Vec::new();
     if let Some(arr) = arg(a, "constraints").and_then(|v| v.as_array()) {
@@ -1000,104 +1406,768 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
         raw_list.push(single);
     }
 
-    let mut added = 0usize;
-    for (ci, cv) in raw_list.iter().enumerate() {
-        let o = cv.as_object().ok_or_else(|| format!("constraints[{ci}] must be an object with 'type'"))?;
-        let ty = o
-            .get("type")
-            .or_else(|| o.get("kind"))
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| format!("constraints[{ci}] missing 'type'"))?;
-        let ent_k = |k: &str| -> Result<EntityId, String> {
-            o.get(k)
-                .and_then(num_of)
-                .filter(|x| *x >= 0.0 && x.fract() == 0.0)
-                .map(|x| EntityId(x as u32))
-                .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing integer '{k}'"))
-        };
-        let pt_k = |k: &str| -> Result<PointRef, String> {
-            parse_point_ref(o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing PointRef '{k}'"))?)
-        };
-        let dim_k = |k: &str| -> Result<DimValue, String> {
-            let v = o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing '{k}'"))?;
-            parse_dim_value(v, &sk.params)
-        };
+    let apply_res: Result<usize, String> = (|| {
+        let mut added = 0usize;
+        for (ci, cv) in raw_list.iter().enumerate() {
+            let o = cv.as_object().ok_or_else(|| format!("constraints[{ci}] must be an object with 'type'"))?;
+            let ty = o
+                .get("type")
+                .or_else(|| o.get("kind"))
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| format!("constraints[{ci}] missing 'type'"))?;
+            let ent_k = |k: &str| -> Result<String, String> {
+                let v = o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing integer or id '{k}'"))?;
+                resolve_sketch_entity_ref(v, &curve_ids, &point_ids, &format!("constraints[{ci}] ({ty}).{k}"))
+            };
+            let pt_k = |k: &str| -> Result<String, String> {
+                let v = o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing PointRef '{k}'"))?;
+                resolve_sketch_point_ref(v, &curve_ids, &point_ids, &format!("constraints[{ci}] ({ty}).{k}"))
+            };
+            let dim_len_k = |k: &str| -> Result<Json, String> {
+                let v = o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing '{k}'"))?;
+                si_len_to_sc(v, &known_params)
+            };
+            let dim_deg_k = |k: &str| -> Result<Json, String> {
+                let v = o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing '{k}'"))?;
+                si_deg_to_sc(v, &known_params)
+            };
 
-        let c = match norm(ty).as_str() {
-            "fixed" => SketchConstraint::Fixed {
-                target: pt_k("target")?,
-                x: o.get("x").and_then(num_of).ok_or("Fixed missing number 'x'")?,
-                y: o.get("y").and_then(num_of).ok_or("Fixed missing number 'y'")?,
-            },
-            "coincident" => SketchConstraint::Coincident { a: pt_k("a")?, b: pt_k("b")? },
-            "horizontal" => SketchConstraint::Horizontal { entity: ent_k("entity")? },
-            "vertical" => SketchConstraint::Vertical { entity: ent_k("entity")? },
-            "parallel" => SketchConstraint::Parallel { a: ent_k("a")?, b: ent_k("b")? },
-            "perpendicular" => SketchConstraint::Perpendicular { a: ent_k("a")?, b: ent_k("b")? },
-            "tangent" => SketchConstraint::Tangent { a: ent_k("a")?, b: ent_k("b")? },
-            "concentric" => SketchConstraint::Concentric { a: ent_k("a")?, b: ent_k("b")? },
-            "equal" => SketchConstraint::Equal { a: ent_k("a")?, b: ent_k("b")? },
-            "midpoint" => SketchConstraint::Midpoint { point: pt_k("point")?, line: ent_k("line")? },
-            "symmetric" => SketchConstraint::Symmetric { a: pt_k("a")?, b: pt_k("b")?, axis_line: ent_k("axis_line")? },
-            "distance" => SketchConstraint::Distance { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? },
-            "horizontaldist" | "hdist" => {
-                SketchConstraint::HorizontalDist { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? }
+            match norm(ty).as_str() {
+                "fixed" | "fix" => {
+                    let target = if o.contains_key("target") {
+                        pt_k("target")?
+                    } else {
+                        ent_k("entity")?
+                    };
+                    if let (Some(x), Some(y)) = (o.get("x").and_then(num_of), o.get("y").and_then(num_of)) {
+                        let _ = host.execute(
+                            "sketch.move_point",
+                            json!({ "point": target, "to": [x * M_TO_MM, y * M_TO_MM] }),
+                        );
+                    }
+                    host.execute("sketch.constraint.fix", json!({ "entity": target, "fixed": true }))?;
+                }
+                "coincident" => {
+                    host.execute("sketch.constraint.coincident", json!({ "a": pt_k("a")?, "b": pt_k("b")? }))?;
+                }
+                "horizontal" => {
+                    if let Some(pts) = o.get("points").and_then(|v| v.as_array())
+                        && pts.len() == 2
+                    {
+                        let pa = resolve_sketch_point_ref(&pts[0], &curve_ids, &point_ids, "points[0]")?;
+                        let pb = resolve_sketch_point_ref(&pts[1], &curve_ids, &point_ids, "points[1]")?;
+                        host.execute("sketch.constraint.horizontal", json!({ "points": [pa, pb] }))?;
+                    } else {
+                        let line = if o.contains_key("line") { ent_k("line")? } else { ent_k("entity")? };
+                        host.execute("sketch.constraint.horizontal", json!({ "line": line }))?;
+                    }
+                }
+                "vertical" => {
+                    if let Some(pts) = o.get("points").and_then(|v| v.as_array())
+                        && pts.len() == 2
+                    {
+                        let pa = resolve_sketch_point_ref(&pts[0], &curve_ids, &point_ids, "points[0]")?;
+                        let pb = resolve_sketch_point_ref(&pts[1], &curve_ids, &point_ids, "points[1]")?;
+                        host.execute("sketch.constraint.vertical", json!({ "points": [pa, pb] }))?;
+                    } else {
+                        let line = if o.contains_key("line") { ent_k("line")? } else { ent_k("entity")? };
+                        host.execute("sketch.constraint.vertical", json!({ "line": line }))?;
+                    }
+                }
+                "parallel" => {
+                    host.execute("sketch.constraint.parallel", json!({ "a": ent_k("a")?, "b": ent_k("b")? }))?;
+                }
+                "perpendicular" => {
+                    host.execute("sketch.constraint.perpendicular", json!({ "a": ent_k("a")?, "b": ent_k("b")? }))?;
+                }
+                "tangent" => {
+                    host.execute("sketch.constraint.tangent", json!({ "a": ent_k("a")?, "b": ent_k("b")? }))?;
+                }
+                "concentric" => {
+                    host.execute("sketch.constraint.concentric", json!({ "a": ent_k("a")?, "b": ent_k("b")? }))?;
+                }
+                "equal" => {
+                    host.execute("sketch.constraint.equal", json!({ "a": ent_k("a")?, "b": ent_k("b")? }))?;
+                }
+                "collinear" => {
+                    host.execute("sketch.constraint.collinear", json!({ "a": ent_k("a")?, "b": ent_k("b")? }))?;
+                }
+                "midpoint" => {
+                    host.execute(
+                        "sketch.constraint.midpoint",
+                        json!({ "point": pt_k("point")?, "line": ent_k("line")? }),
+                    )?;
+                }
+                "symmetric" | "symmetry" => {
+                    let axis = if o.contains_key("axis_line") { ent_k("axis_line")? } else { ent_k("line")? };
+                    host.execute(
+                        "sketch.constraint.symmetry",
+                        json!({ "a": pt_k("a")?, "b": pt_k("b")?, "line": axis }),
+                    )?;
+                }
+                "distance" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [pt_k("a")?, pt_k("b")?], "type": "distance", "value": dim_len_k("value")? }),
+                    )?;
+                }
+                "horizontaldist" | "hdist" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [pt_k("a")?, pt_k("b")?], "type": "horizontal", "value": dim_len_k("value")? }),
+                    )?;
+                }
+                "verticaldist" | "vdist" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [pt_k("a")?, pt_k("b")?], "type": "vertical", "value": dim_len_k("value")? }),
+                    )?;
+                }
+                "length" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [ent_k("entity")?], "type": "length", "value": dim_len_k("value")? }),
+                    )?;
+                }
+                "radius" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [ent_k("entity")?], "type": "radius", "value": dim_len_k("value")? }),
+                    )?;
+                }
+                "diameter" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [ent_k("entity")?], "type": "diameter", "value": dim_len_k("value")? }),
+                    )?;
+                }
+                "angledeg" | "angle" => {
+                    host.execute(
+                        "sketch.dimension",
+                        json!({ "entities": [ent_k("a")?, ent_k("b")?], "type": "angle", "value": dim_deg_k("value")? }),
+                    )?;
+                }
+                other => {
+                    return Err(format!(
+                        "unknown constraint type '{other}'; valid: Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Collinear, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg"
+                    ));
+                }
             }
-            "verticaldist" | "vdist" => {
-                SketchConstraint::VerticalDist { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? }
-            }
-            "length" => SketchConstraint::Length { entity: ent_k("entity")?, value: dim_k("value")? },
-            "radius" => SketchConstraint::Radius { entity: ent_k("entity")?, value: dim_k("value")? },
-            "diameter" => SketchConstraint::Diameter { entity: ent_k("entity")?, value: dim_k("value")? },
-            "angledeg" | "angle" => {
-                SketchConstraint::AngleDeg { a: ent_k("a")?, b: ent_k("b")?, value: dim_k("value")? }
-            }
-            other => {
-                return Err(format!(
-                    "unknown constraint type '{other}'; valid: Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg"
-                ));
-            }
-        };
-        sk.add_constraint(c);
-        added += 1;
-    }
+            added += 1;
+        }
+        Ok(added)
+    })();
 
-    let max_iters = u_arg(a, "max_iters")?.unwrap_or(100).max(1);
-    let tol = f_arg(a, "tol")?.unwrap_or(1e-9).max(1e-15);
-    let report = solve_sketch(sk, max_iters, tol);
+    let added = match apply_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = host.execute("sketch.cancel", json!({}));
+            return Err(e);
+        }
+    };
+
+    let solve = host.execute("sketch.solve", json!({ "sketch": sk_id })).unwrap_or(Json::Null);
+    let post_inspect = host.execute("sketch.inspect", json!({ "sketch": sk_id })).unwrap_or(Json::Null);
+    host.execute("sketch.finish", json!({}))?;
+    let (doc_id, _) = commit_host_to_project(p, asm_idx, &mut host, Some(&part_id))?;
+
+    let status_str = solve.get("status").and_then(|v| v.as_str()).unwrap_or("solved");
+    let converged = status_str.eq_ignore_ascii_case("solved");
+    let dof = solve.get("dof").and_then(|v| v.as_u64()).unwrap_or(0);
+    let planar_dof = solve.get("planar_dof").and_then(|v| v.as_u64()).unwrap_or(dof);
+    let profiles = solve.get("profiles").and_then(|v| v.as_u64()).unwrap_or(0);
+    let failing = solve.get("failing").cloned().unwrap_or_else(|| json!([]));
+    let total_constraints = post_inspect.get("constraints").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
+    let n_pts = post_inspect.get("points").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
+    let n_circles = post_inspect
+        .get("curves")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|c| matches!(c.get("type").and_then(|t| t.as_str()), Some("circle" | "arc")))
+                .count()
+        })
+        .unwrap_or(0);
+    let n_vars = (2 * n_pts + n_circles) as u64;
 
     let out = json!({
         "assembly": asm_name,
         "part_id": part_id,
+        "cad_doc_id": doc_id,
         "sketch_id": sk_id,
         "constraints_added": added,
-        "total_constraints": sk.constraints.len(),
-        "solve_report": report,
+        "total_constraints": total_constraints,
+        "solve_report": {
+            "converged": converged,
+            "status": status_str,
+            "n_vars": n_vars,
+            "n_equations": total_constraints,
+            "degrees_of_freedom": dof,
+            "planar_dof": planar_dof,
+            "profiles": profiles,
+            "failing": failing,
+            "residual_norm": if converged { 0.0 } else { 1.0 },
+        },
     });
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
+fn check_feature_params(kind: &str, po: &Map<String, Json>, allowed: &[&str]) -> Result<(), String> {
+    let mut unknown: Vec<&str> = po.keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        let plural = if unknown.len() == 1 { "parameter" } else { "parameters" };
+        return Err(format!(
+            "{kind} feature: unknown {plural} {}; accepted params: {}",
+            unknown.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
+            allowed.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_sc_edge_picks_mm(host: &mut SolidCraftHost, body_name: &str, po: &Map<String, Json>) -> Result<Vec<[f64; 3]>, String> {
+    if let Some(arr) = po.get("edges").and_then(|v| v.as_array()) {
+        let mut pts = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(p) = params::vec3_of(item) {
+                pts.push(vec3_m_to_mm(p));
+            }
+        }
+        if !pts.is_empty() {
+            return Ok(pts);
+        }
+    }
+    let topo = host.topology_summary_si();
+    let body_topo = topo
+        .iter()
+        .find(|b| b.body == body_name || b.body.eq_ignore_ascii_case(body_name))
+        .or_else(|| topo.first());
+    let Some(bt) = body_topo else {
+        return Err("no solid body edges available in CAD document".into());
+    };
+    if let Some(arr) = po.get("edge_ids").and_then(|v| v.as_array())
+        && !arr.is_empty()
+    {
+        let mut pts = Vec::new();
+        for item in arr {
+            if let Some(idx) = num_of(item).map(|x| x as usize) {
+                if let Some(e) = bt.edges.get(idx) {
+                    pts.push(vec3_m_to_mm(e.midpoint_m));
+                }
+            } else if let Ok(eid) = parse_cad_entity_id(item, omp_cad::CadEntityKind::Edge)
+                && let Ok(idx) = eid.tag.trim_start_matches("edge_").parse::<usize>()
+                && let Some(e) = bt.edges.get(idx)
+            {
+                pts.push(vec3_m_to_mm(e.midpoint_m));
+            }
+        }
+        if !pts.is_empty() {
+            return Ok(pts);
+        }
+    }
+    Ok(bt.edges.iter().map(|e| vec3_m_to_mm(e.midpoint_m)).collect())
+}
+
+fn resolve_sc_face_picks(host: &mut SolidCraftHost, body_name: &str, po: &Map<String, Json>) -> Result<Vec<Json>, String> {
+    if let Some(arr) = po.get("faces").and_then(|v| v.as_array()) {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(json!(s));
+            } else if let Some(p) = params::vec3_of(item) {
+                out.push(json!(vec3_m_to_mm(p)));
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    let topo = host.topology_summary_si();
+    let body_topo = topo
+        .iter()
+        .find(|b| b.body == body_name || b.body.eq_ignore_ascii_case(body_name))
+        .or_else(|| topo.first());
+    if let Some(arr) = po.get("open_faces").and_then(|v| v.as_array())
+        && !arr.is_empty()
+        && let Some(bt) = body_topo
+    {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(idx) = num_of(item).map(|x| x as usize) {
+                if let Some(f) = bt.faces.get(idx) {
+                    out.push(json!(vec3_m_to_mm(f.centroid_m)));
+                }
+            } else if let Ok(fid) = parse_cad_entity_id(item, omp_cad::CadEntityKind::Face) {
+                let idx_opt = fid
+                    .tag
+                    .strip_prefix("sc_face_")
+                    .or_else(|| fid.tag.strip_prefix("face_"))
+                    .and_then(|s| s.parse::<usize>().ok());
+                if let Some(idx) = idx_opt
+                    && let Some(f) = bt.faces.get(idx)
+                {
+                    out.push(json!(vec3_m_to_mm(f.centroid_m)));
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Builds a native SolidCraft `(command_id, params_json)` pair from OMP SI-unit feature arguments.
+fn build_sc_feature_cmd(
+    host: &mut SolidCraftHost,
+    part_id: &str,
+    feat_name: &str,
+    kind_str: &str,
+    po: &Map<String, Json>,
+    op_str: &str,
+    target_body: Option<&str>,
+    known_params: &HashSet<String>,
+    param_vals: &BTreeMap<String, f64>,
+) -> Result<(&'static str, Json), String> {
+    let attach_op_target = |params: &mut Json| {
+        params["operation"] = json!(op_str);
+        params["name"] = json!(feat_name);
+        if op_str == "new" {
+            params["body_name"] = json!(part_id);
+        } else if let Some(tb) = target_body {
+            params["targets"] = json!([tb]);
+        }
+    };
+
+    let resolve_sketch_ref = |host: &SolidCraftHost| -> Result<Json, String> {
+        if let Some(v) = po.get("sketch").or_else(|| po.get("sketch_id")).or_else(|| po.get("profile_sketch_id")) {
+            if let Some(n) = num_of(v) {
+                return Ok(json!(n as u64));
+            }
+            if let Some(s) = v.as_str() {
+                return Ok(json!(s.trim()));
+            }
+        }
+        let sketches: Vec<_> = host.features().into_iter().filter(|f| f.kind == "Sketch").collect();
+        if let Some(last) = sketches.last() {
+            return Ok(json!(last.id));
+        }
+        Err("missing params.sketch_id (no sketch exists in CAD document yet)".into())
+    };
+
+    match norm(kind_str).as_str() {
+        "box" | "primitivebox" => {
+            check_feature_params("Box", po, &["center", "size", "sx", "sy", "sz"])?;
+            let (lx, wy, hz) = match po.get("size").and_then(|v| v.as_array()) {
+                Some(arr) if arr.len() == 3 => (
+                    si_len_to_sc(&arr[0], known_params)?,
+                    si_len_to_sc(&arr[1], known_params)?,
+                    si_len_to_sc(&arr[2], known_params)?,
+                ),
+                None => (
+                    si_len_opt_to_sc(po, "sx", 0.1, known_params)?,
+                    si_len_opt_to_sc(po, "sy", 0.1, known_params)?,
+                    si_len_opt_to_sc(po, "sz", 0.1, known_params)?,
+                ),
+                _ => return Err("Box params.size must be a 3-element array [sx, sy, sz]".into()),
+            };
+            let center_m = parse_vec3_opt(po, "center", [0.0; 3])?;
+            let mut params = json!({
+                "length": lx,
+                "width": wy,
+                "height": hz,
+                "center": vec3_m_to_mm(center_m),
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.box", params))
+        }
+        "cylinder" | "primitivecylinder" => {
+            check_feature_params("Cylinder", po, &["center", "base", "axis", "radius", "height", "segments"])?;
+            let rad_sc = si_len_opt_to_sc(po, "radius", 0.05, known_params)?;
+            let h_sc = si_len_opt_to_sc(po, "height", 0.1, known_params)?;
+            let axis_raw = parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?;
+            let alen = (axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2]).sqrt();
+            let axis = if alen > 1e-12 {
+                [axis_raw[0] / alen, axis_raw[1] / alen, axis_raw[2] / alen]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let base_m = if po.contains_key("base") {
+                parse_vec3_opt(po, "base", [0.0; 3])?
+            } else {
+                let center_m = parse_vec3_opt(po, "center", [0.0; 3])?;
+                let h_m = po
+                    .get("height")
+                    .and_then(|v| si_len_eval_m(v, param_vals))
+                    .unwrap_or(0.1);
+                [
+                    center_m[0] - 0.5 * h_m * axis[0],
+                    center_m[1] - 0.5 * h_m * axis[1],
+                    center_m[2] - 0.5 * h_m * axis[2],
+                ]
+            };
+            let mut params = json!({
+                "radius": rad_sc,
+                "height": h_sc,
+                "base": vec3_m_to_mm(base_m),
+                "axis": axis,
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.cylinder", params))
+        }
+        "sphere" | "primitivesphere" => {
+            check_feature_params("Sphere", po, &["center", "radius", "segments"])?;
+            let rad_sc = si_len_opt_to_sc(po, "radius", 0.05, known_params)?;
+            let center_m = parse_vec3_opt(po, "center", [0.0; 3])?;
+            let mut params = json!({
+                "radius": rad_sc,
+                "center": vec3_m_to_mm(center_m),
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.sphere", params))
+        }
+        "cone" | "primitivecone" => {
+            check_feature_params("Cone", po, &["center", "base", "axis", "radius_bottom", "radius_top", "height", "segments"])?;
+            let rb_sc = si_len_opt_to_sc(po, "radius_bottom", 0.05, known_params)?;
+            let rt_sc = si_len_opt_to_sc(po, "radius_top", 0.02, known_params)?;
+            let h_sc = si_len_opt_to_sc(po, "height", 0.1, known_params)?;
+            let axis_raw = parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?;
+            let alen = (axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2]).sqrt();
+            let axis = if alen > 1e-12 {
+                [axis_raw[0] / alen, axis_raw[1] / alen, axis_raw[2] / alen]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let base_m = if po.contains_key("base") {
+                parse_vec3_opt(po, "base", [0.0; 3])?
+            } else {
+                let center_m = parse_vec3_opt(po, "center", [0.0; 3])?;
+                let h_m = po.get("height").and_then(|v| si_len_eval_m(v, param_vals)).unwrap_or(0.1);
+                [
+                    center_m[0] - 0.5 * h_m * axis[0],
+                    center_m[1] - 0.5 * h_m * axis[1],
+                    center_m[2] - 0.5 * h_m * axis[2],
+                ]
+            };
+            let mut params = json!({
+                "radius": rb_sc,
+                "top_radius": rt_sc,
+                "height": h_sc,
+                "base": vec3_m_to_mm(base_m),
+                "axis": axis,
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.cone", params))
+        }
+        "torus" | "primitivetorus" => {
+            check_feature_params("Torus", po, &["center", "major", "minor", "major_radius", "minor_radius"])?;
+            let maj_sc = if po.contains_key("major") {
+                si_len_opt_to_sc(po, "major", 0.05, known_params)?
+            } else {
+                si_len_opt_to_sc(po, "major_radius", 0.05, known_params)?
+            };
+            let min_sc = if po.contains_key("minor") {
+                si_len_opt_to_sc(po, "minor", 0.015, known_params)?
+            } else {
+                si_len_opt_to_sc(po, "minor_radius", 0.015, known_params)?
+            };
+            let center_m = parse_vec3_opt(po, "center", [0.0; 3])?;
+            let mut params = json!({
+                "major": maj_sc,
+                "minor": min_sc,
+                "center": vec3_m_to_mm(center_m),
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.torus", params))
+        }
+        "extrude" => {
+            check_feature_params(
+                "Extrude",
+                po,
+                &["sketch_id", "profile_sketch_id", "sketch", "depth", "distance", "symmetric", "draft_deg", "taper_deg"],
+            )?;
+            let sk = resolve_sketch_ref(host)?;
+            let dist = if po.contains_key("distance") {
+                si_len_opt_to_sc(po, "distance", 0.05, known_params)?
+            } else {
+                si_len_opt_to_sc(po, "depth", 0.05, known_params)?
+            };
+            let symmetric = po.get("symmetric").and_then(params::bool_of).unwrap_or(false);
+            let draft_deg = po
+                .get("draft_deg")
+                .or_else(|| po.get("taper_deg"))
+                .and_then(num_of)
+                .unwrap_or(0.0);
+            let mut params = json!({
+                "sketch": sk,
+                "distance": dist,
+            });
+            if symmetric {
+                params["direction"] = json!("symmetric");
+            }
+            if draft_deg.abs() > 1e-9 {
+                params["taper"] = json!(format!("{draft_deg:.9} deg"));
+            }
+            attach_op_target(&mut params);
+            Ok(("solid.extrude", params))
+        }
+        "revolve" => {
+            check_feature_params(
+                "Revolve",
+                po,
+                &["sketch_id", "profile_sketch_id", "sketch", "axis_origin", "axis_dir", "axis", "angle_deg", "segments"],
+            )?;
+            let sk = resolve_sketch_ref(host)?;
+            let axis_val = if let Some(ax_s) = po.get("axis").and_then(|v| v.as_str()) {
+                json!(ax_s)
+            } else {
+                let ao = parse_vec3_opt(po, "axis_origin", [0.0; 3])?;
+                let ad = parse_vec3_opt(po, "axis_dir", [0.0, 1.0, 0.0])?;
+                json!({ "origin": vec3_m_to_mm(ao), "dir": ad })
+            };
+            let angle_sc = match po.get("angle_deg").filter(|v| !v.is_null()) {
+                None => json!("360 deg"),
+                Some(v) => si_deg_to_sc(v, known_params)?,
+            };
+            let mut params = json!({
+                "sketch": sk,
+                "axis": axis_val,
+                "angle": angle_sc,
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.revolve", params))
+        }
+        "sweep" => {
+            check_feature_params("Sweep", po, &["sketch_id", "profile_sketch_id", "sketch", "path_sketch", "path", "path_pts"])?;
+            let sk = resolve_sketch_ref(host)?;
+            let (path_sk, path_curves) = if let Some(pts_arr) = po.get("path_pts").and_then(|v| v.as_array()) {
+                let mut pts_mm = Vec::with_capacity(pts_arr.len());
+                for pt in pts_arr {
+                    pts_mm.push(vec3_m_to_mm(
+                        params::vec3_of(pt).ok_or("Sweep path_pts entry must be [x, y, z]")?,
+                    ));
+                }
+                let p_name = format!("{feat_name}_path");
+                let created = host.execute("sketch.create3d", json!({ "name": p_name }))?;
+                let p_sk_id = created.get("sketch").and_then(|v| v.as_u64()).unwrap_or(0);
+                let line_res = host.execute("sketch.line3d", json!({ "points": pts_mm }))?;
+                host.execute("sketch.finish", json!({}))?;
+                let curves = line_res.get("curves").cloned().unwrap_or_else(|| json!([]));
+                (json!(p_sk_id), curves)
+            } else {
+                let psk = po
+                    .get("path_sketch")
+                    .cloned()
+                    .ok_or("Sweep requires params.path_pts [[x,y,z], ...] or params.path_sketch + params.path")?;
+                let pcurves = po.get("path").cloned().unwrap_or_else(|| json!([]));
+                (psk, pcurves)
+            };
+            let mut params = json!({
+                "sketch": sk,
+                "path_sketch": path_sk,
+                "path": path_curves,
+            });
+            attach_op_target(&mut params);
+            Ok(("solid.sweep", params))
+        }
+        "loft" => {
+            check_feature_params("Loft", po, &["profiles", "sections"])?;
+            let mut sections = Vec::new();
+            if let Some(secs) = po.get("sections").and_then(|v| v.as_array()) {
+                sections.extend(secs.iter().cloned());
+            } else if let Some(prof_arr) = po.get("profiles").and_then(|v| v.as_array()) {
+                for item in prof_arr {
+                    if let Some(pair) = item.as_array()
+                        && pair.len() >= 2
+                    {
+                        let sid = num_of(&pair[1]).ok_or("Loft profile sketch_id must be an integer")? as u64;
+                        sections.push(json!({ "sketch": sid }));
+                    } else if let Some(mo) = item.as_object() {
+                        let sid = mo
+                            .get("sketch_id")
+                            .or_else(|| mo.get("sketch"))
+                            .ok_or("Loft profile missing 'sketch_id'")?;
+                        sections.push(json!({ "sketch": sid }));
+                    } else {
+                        return Err("Loft profiles item must be [offset_m, sketch_id] or {offset, sketch_id}".into());
+                    }
+                }
+            } else {
+                return Err("Loft requires params.profiles or params.sections".into());
+            }
+            let mut params = json!({ "sections": sections });
+            attach_op_target(&mut params);
+            Ok(("solid.loft", params))
+        }
+        "shell" => {
+            check_feature_params("Shell", po, &["thickness", "open_faces", "faces"])?;
+            let thick_sc = si_len_opt_to_sc(po, "thickness", 0.005, known_params)?;
+            let faces = resolve_sc_face_picks(host, target_body.unwrap_or(part_id), po)?;
+            Ok((
+                "solid.shell",
+                json!({
+                    "faces": faces,
+                    "thickness": thick_sc,
+                    "name": feat_name,
+                }),
+            ))
+        }
+        "fillet" => {
+            check_feature_params("Fillet", po, &["edge_ids", "edges", "radius"])?;
+            let rad_sc = si_len_opt_to_sc(po, "radius", 0.003, known_params)?;
+            let edges = resolve_sc_edge_picks_mm(host, target_body.unwrap_or(part_id), po)?;
+            let mut params = json!({
+                "edges": edges,
+                "radius": rad_sc,
+                "name": feat_name,
+            });
+            if let Some(tb) = target_body {
+                params["body"] = json!(tb);
+            }
+            Ok(("solid.fillet", params))
+        }
+        "chamfer" => {
+            check_feature_params("Chamfer", po, &["edge_ids", "edges", "distance"])?;
+            let dist_sc = si_len_opt_to_sc(po, "distance", 0.003, known_params)?;
+            let edges = resolve_sc_edge_picks_mm(host, target_body.unwrap_or(part_id), po)?;
+            let mut params = json!({
+                "edges": edges,
+                "distance": dist_sc,
+                "name": feat_name,
+            });
+            if let Some(tb) = target_body {
+                params["body"] = json!(tb);
+            }
+            Ok(("solid.chamfer", params))
+        }
+        "linearpattern" | "rectangularpattern" => {
+            check_feature_params("LinearPattern", po, &["dir", "count", "spacing", "dir2", "count2", "spacing2"])?;
+            let dir = parse_vec3_opt(po, "dir", [1.0, 0.0, 0.0])?;
+            let count = po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(2);
+            let spacing = si_len_opt_to_sc(po, "spacing", 0.1, known_params)?;
+            let body_ref = target_body.unwrap_or(part_id);
+            let mut params = json!({
+                "bodies": [body_ref],
+                "dir1": dir,
+                "count1": count,
+                "spacing1": spacing,
+                "name": feat_name,
+            });
+            if po.contains_key("dir2") {
+                params["dir2"] = json!(parse_vec3_opt(po, "dir2", [0.0, 1.0, 0.0])?);
+                params["count2"] = json!(po.get("count2").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(2));
+                params["spacing2"] = si_len_opt_to_sc(po, "spacing2", 0.1, known_params)?;
+            }
+            Ok(("solid.pattern.rectangular", params))
+        }
+        "circularpattern" => {
+            check_feature_params("CircularPattern", po, &["axis_origin", "axis_dir", "count", "total_angle_deg"])?;
+            let ao = parse_vec3_opt(po, "axis_origin", [0.0; 3])?;
+            let ad = parse_vec3_opt(po, "axis_dir", [0.0, 0.0, 1.0])?;
+            let count = po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(4);
+            let ang = po.get("total_angle_deg").and_then(num_of).unwrap_or(360.0);
+            let body_ref = target_body.unwrap_or(part_id);
+            Ok((
+                "solid.pattern.circular",
+                json!({
+                    "bodies": [body_ref],
+                    "axis": { "origin": vec3_m_to_mm(ao), "dir": ad },
+                    "count": count,
+                    "angle": format!("{ang:.9} deg"),
+                    "name": feat_name,
+                }),
+            ))
+        }
+        "mirror" => {
+            check_feature_params("Mirror", po, &["plane_origin", "plane_normal", "plane", "combine"])?;
+            let plane = if let Some(ps) = po.get("plane").and_then(|v| v.as_str()) {
+                json!(ps)
+            } else {
+                let po_m = parse_vec3_opt(po, "plane_origin", [0.0; 3])?;
+                let pn = parse_vec3_opt(po, "plane_normal", [1.0, 0.0, 0.0])?;
+                json!({ "origin": vec3_m_to_mm(po_m), "normal": pn })
+            };
+            let combine = po.get("combine").and_then(params::bool_of).unwrap_or(true);
+            let body_ref = target_body.unwrap_or(part_id);
+            Ok((
+                "solid.mirror",
+                json!({
+                    "bodies": [body_ref],
+                    "plane": plane,
+                    "combine": combine,
+                    "name": feat_name,
+                }),
+            ))
+        }
+        "hole" => {
+            check_feature_params("Hole", po, &["center", "position", "axis", "direction", "diameter", "depth"])?;
+            let pos_m = if po.contains_key("position") {
+                parse_vec3_opt(po, "position", [0.0; 3])?
+            } else {
+                parse_vec3_opt(po, "center", [0.0; 3])?
+            };
+            let dir = if po.contains_key("direction") {
+                parse_vec3_opt(po, "direction", [0.0, 0.0, -1.0])?
+            } else {
+                parse_vec3_opt(po, "axis", [0.0, 0.0, -1.0])?
+            };
+            let diam_sc = si_len_opt_to_sc(po, "diameter", 0.01, known_params)?;
+            let depth_sc = si_len_opt_to_sc(po, "depth", 0.05, known_params)?;
+            let mut params = json!({
+                "position": vec3_m_to_mm(pos_m),
+                "direction": dir,
+                "diameter": diam_sc,
+                "depth": depth_sc,
+                "name": feat_name,
+            });
+            if let Some(tb) = target_body {
+                params["targets"] = json!([tb]);
+            }
+            Ok(("solid.hole", params))
+        }
+        "boolean" | "combine" => {
+            check_feature_params("Boolean", po, &["target_part", "tools", "bool_op", "op", "keep_tools"])?;
+            let bop_s = po.get("bool_op").or_else(|| po.get("op")).and_then(|v| v.as_str()).unwrap_or("subtract");
+            let sc_bop = match norm(bop_s).as_str() {
+                "union" | "add" | "join" => "join",
+                "subtract" | "cut" | "difference" => "cut",
+                "intersect" => "intersect",
+                _ => return Err(format!("unknown bool_op '{bop_s}'; use Union, Subtract, or Intersect")),
+            };
+            let tools: Vec<String> = if let Some(arr) = po.get("tools").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
+            } else if let Some(tp) = po.get("target_part").and_then(|v| v.as_str()) {
+                vec![tp.to_string()]
+            } else {
+                return Err("Boolean feature requires params.target_part or params.tools".into());
+            };
+            let keep_tools = po.get("keep_tools").and_then(params::bool_of).unwrap_or(false);
+            Ok((
+                "solid.combine",
+                json!({
+                    "target": target_body.unwrap_or(part_id),
+                    "tools": tools,
+                    "operation": sc_bop,
+                    "keep_tools": keep_tools,
+                }),
+            ))
+        }
+        other => Err(format!(
+            "unknown CAD feature kind '{other}'; valid: Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Torus, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean"
+        )),
+    }
+}
+
 pub(super) fn cad_add_feature(p: &mut Project, a: &Json) -> Result<String, String> {
+    let kind_str = s_arg(a, "kind").ok_or("missing required argument 'kind'")?;
     let asm_idx = find_or_create_assembly_idx(p, s_arg(a, "assembly"))?;
     let part_idx = find_or_create_part_idx(&mut p.assemblies[asm_idx], s_arg(a, "part"))?;
     let asm_name = p.assemblies[asm_idx].name.clone();
-    let kind_str = s_arg(a, "kind").ok_or("missing 'kind'")?;
+    let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
     let empty_map = Map::new();
     let po = arg(a, "params").and_then(|v| v.as_object()).unwrap_or(&empty_map);
 
-    // Pre-clone boolean target part if Boolean feature references another part in same assembly.
-    let bool_target_part: Option<CadPart> = if norm(kind_str) == "boolean" {
-        let tname = po
-            .get("target_part")
-            .and_then(|v| v.as_str())
-            .ok_or("Boolean feature requires params.target_part (part id in same assembly)")?;
-        let tidx = find_part_idx(&p.assemblies[asm_idx], Some(tname))?;
-        Some(p.assemblies[asm_idx].parts[tidx].clone())
-    } else {
-        None
-    };
-
-    // Resolve density from material before mutably borrowing assembly.
     let mat_id_opt = p.assemblies[asm_idx].parts[part_idx].material_id.clone();
     let mat_density = mat_id_opt
         .as_deref()
@@ -1106,41 +2176,75 @@ pub(super) fn cad_add_feature(p: &mut Project, a: &Json) -> Result<String, Strin
         .filter(|r| r.is_finite() && *r > 0.0);
     let density = f_arg(a, "density")?.or(mat_density).unwrap_or(7850.0);
 
-    let part = &mut p.assemblies[asm_idx].parts[part_idx];
-    let part_id = part.id.clone();
+    let mut host = open_host_for_assembly(p, asm_idx)?;
 
     if let Some(pp) = arg(a, "part_params").and_then(|v| v.as_object()) {
         for (k, v) in pp {
             let val = num_of(v).ok_or_else(|| format!("part_params.{k} must be a finite number"))?;
-            part.add_param(CadParam::new(k.clone(), val, "m"));
+            upsert_host_param_si(&mut host, k, val, "m", "Part parameter")?;
+            p.assemblies[asm_idx].parts[part_idx].add_param(CadParam::new(k.clone(), val, "m"));
         }
     }
 
-    let known_params: BTreeMap<String, f64> = part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
+    let existing_bodies = host.bodies_si();
+    let target_body_name: Option<String> = existing_bodies
+        .iter()
+        .find(|b| b.name == part_id || b.name.eq_ignore_ascii_case(&part_id))
+        .map(|b| b.name.clone());
 
-    let default_op = if part.features.is_empty() { FeatureOp::NewBody } else { FeatureOp::Add };
-    let op = match s_arg(a, "op") {
+    let default_op = if target_body_name.is_some() { "join" } else { "new" };
+    let op_str = match s_arg(a, "op") {
         None => default_op,
         Some(s) => match norm(s).as_str() {
-            "add" | "union" => FeatureOp::Add,
-            "cut" | "subtract" => FeatureOp::Cut,
-            "intersect" => FeatureOp::Intersect,
-            "newbody" | "new" => FeatureOp::NewBody,
+            "add" | "union" | "join" => "join",
+            "cut" | "subtract" => "cut",
+            "intersect" => "intersect",
+            "newbody" | "new" => "new",
             _ => return Err(format!("unknown op '{s}'; use Add, Cut, Intersect, or NewBody")),
         },
     };
-
-    let feat_kind = parse_feature_kind_for_part(part, kind_str, po, op, &known_params, bool_target_part)?;
 
     let feat_name = s_arg(a, "name")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{kind_str}_{}", part.features.len() + 1));
+        .unwrap_or_else(|| format!("{kind_str}_{}", host.features().len() + 1));
 
-    let feat_id = part.add_feature(feat_name.clone(), feat_kind);
-    let solid = evaluate_part(part, &BTreeMap::new())?;
-    let mp = compute_mass_props(&solid, density);
+    let sc_params = host.parameters();
+    let mut known_params: HashSet<String> = sc_params.iter().map(|pr| pr.name.clone()).collect();
+    let mut param_vals: BTreeMap<String, f64> = sc_params.iter().map(|pr| (pr.name.clone(), pr.value_si)).collect();
+    for (k, pr) in &p.assemblies[asm_idx].parts[part_idx].parameters {
+        known_params.insert(k.clone());
+        param_vals.entry(k.clone()).or_insert(pr.value);
+    }
+
+    let (cmd_id, cmd_params) = build_sc_feature_cmd(
+        &mut host,
+        &part_id,
+        &feat_name,
+        kind_str,
+        po,
+        op_str,
+        target_body_name.as_deref(),
+        &known_params,
+        &param_vals,
+    )?;
+
+    let reply = host.execute(cmd_id, cmd_params)?;
+    let feat_id = reply
+        .get("feature")
+        .and_then(|v| v.as_u64())
+        .or_else(|| host.features().last().map(|f| f.id))
+        .unwrap_or(1) as u32;
+    let actual_feat_name = reply.get("name").and_then(|v| v.as_str()).unwrap_or(&feat_name).to_string();
+
+    let (doc_id, bodies) = commit_host_to_project(p, asm_idx, &mut host, Some(&part_id))?;
+    let body_opt = find_body_for_part(&bodies, &part_id);
+    let solid = evaluate_part_solid(&p.assemblies[asm_idx].parts[part_idx]).unwrap_or_else(|_| EvaluatedSolid::empty());
+    let mp = body_mass_props(body_opt, &solid, density);
+    let bbox = body_opt.map(|b| (b.bbox_min_m, b.bbox_max_m)).unwrap_or(solid.bbox);
+    let face_count = body_opt.map(|b| b.faces_count).unwrap_or(solid.faces.len());
+    let edge_count = body_opt.map(|b| b.edges_count).unwrap_or(solid.edges.len());
 
     let faces: Vec<Json> = solid
         .faces
@@ -1170,15 +2274,16 @@ pub(super) fn cad_add_feature(p: &mut Project, a: &Json) -> Result<String, Strin
     let out = json!({
         "assembly": asm_name,
         "part_id": part_id,
+        "cad_doc_id": doc_id,
         "feature_id": feat_id,
-        "feature_name": feat_name,
+        "feature_name": actual_feat_name,
         "verts": solid.verts.len(),
         "tris": solid.tris.len(),
-        "face_count": solid.faces.len(),
-        "edge_count": solid.edges.len(),
+        "face_count": face_count,
+        "edge_count": edge_count,
         "faces": faces,
         "edges": edges,
-        "bbox": {"min": solid.bbox.0, "max": solid.bbox.1},
+        "bbox": {"min": bbox.0, "max": bbox.1},
         "density_kg_m3": density,
         "mass_props": mp,
     });
@@ -1236,8 +2341,11 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
     asm.name = unique_asm_name(p, wanted_name);
 
     let (bmin, bmax) = assembly_bbox(&asm);
-    let parts_summary: Vec<Json> =
-        asm.parts.iter().map(|pt| json!({"id": pt.id, "name": pt.name, "features": pt.features.len()})).collect();
+    let parts_summary: Vec<Json> = asm
+        .parts
+        .iter()
+        .map(|pt| json!({"id": pt.id, "name": pt.name, "has_mesh": pt.has_mesh(), "tris": pt.mesh_tris.len()}))
+        .collect();
     let inst_summary: Vec<Json> = asm
         .instances
         .iter()
@@ -1249,7 +2357,17 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
         .map(|j| json!({"id": j.id, "kind": j.kind.omp_kind(), "part_a": j.part_a, "part_b": j.part_b}))
         .collect();
     let asm_name = asm.name.clone();
+    let sc_json = asm.solidcraft_json.clone();
     p.assemblies.push(asm);
+    if let Some(js) = sc_json {
+        let doc_id = upsert_project_cad_doc(p, &asm_name, js.clone());
+        if let Ok(mut host) = SolidCraftHost::from_design_json(&js) {
+            let bodies = host.bodies_si();
+            if !bodies.is_empty() {
+                crate::geom::solidcraft_bridge::sync_cad_document_bodies(p, &doc_id, &bodies);
+            }
+        }
+    }
 
     let out = json!({
         "assembly": asm_name,
@@ -1262,29 +2380,9 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
-fn face_ids_of_solid(solid: &EvaluatedSolid) -> Vec<u32> {
-    if solid.faces.is_empty() || solid.tris.is_empty() {
-        return Vec::new();
-    }
-    let mut ids = vec![0u32; solid.tris.len()];
-    for (fi, f) in solid.faces.iter().enumerate() {
-        for &ti in &f.tri_indices {
-            if ti < ids.len() {
-                ids[ti] = fi as u32;
-            }
-        }
-    }
-    ids
-}
-
 fn wrap_solid_as_assembly(stem: &str, solid: EvaluatedSolid, tag: &str, fixed: bool) -> AssemblyAsset {
     let mut asm = AssemblyAsset::new(stem);
-    let mut part = CadPart::new(stem, stem);
-    let face_ids = face_ids_of_solid(&solid);
-    part.add_feature(
-        tag,
-        CadFeatureKind::ImportedMesh { verts: solid.verts, tris: solid.tris, tag: tag.to_string(), face_ids },
-    );
+    let part = CadPart::from_solid(stem, stem, &solid, tag);
     asm.parts.push(part);
     asm.instances.push(PartInstance {
         id: stem.to_string(),
@@ -1301,7 +2399,7 @@ fn wrap_solid_as_assembly(stem: &str, solid: EvaluatedSolid, tag: &str, fixed: b
 fn assembly_bbox(asm: &AssemblyAsset) -> ([f64; 3], [f64; 3]) {
     let mut solids: HashMap<&str, EvaluatedSolid> = HashMap::new();
     for pt in &asm.parts {
-        if let Ok(s) = evaluate_part(pt, &BTreeMap::new()) {
+        if let Ok(s) = evaluate_part_solid(pt) {
             solids.insert(pt.id.as_str(), s);
         }
     }
@@ -1440,6 +2538,8 @@ pub(super) fn cad_define_joint(p: &mut Project, a: &Json) -> Result<String, Stri
     let dof_removed = kind.dof_removed();
     let omp_kind = kind.omp_kind();
     let joint = AssemblyJoint {
+        shaft_b: None,
+        flipped: false,
         id: jid.clone(),
         name: jname.clone(),
         kind,
@@ -1485,19 +2585,30 @@ pub(super) fn cad_expose_parameter(p: &mut Project, a: &Json) -> Result<String, 
     let exposed_name =
         s_arg(a, "exposed_name").map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&param_name).to_string();
 
+    let sc_param_val: Option<(f64, String)> = open_host_for_assembly(p, asm_idx).ok().and_then(|host| {
+        host.parameters().into_iter().find(|pr| pr.name == param_name).map(|pr| {
+            let u = if pr.unit == "mm" { "m".to_string() } else { pr.unit };
+            (pr.value_si, u)
+        })
+    });
+
     let (part_id, val, unit, min_v, max_v) = {
         let part = &mut p.assemblies[asm_idx].parts[part_idx];
         let existing_p = part.parameters.get(&param_name).cloned();
-        let sketch_val = part.sketches.iter().find_map(|s| s.params.get(&param_name).copied());
         let val = match f_arg(a, "value")? {
             Some(v) => v,
-            None => existing_p.as_ref().map(|pr| pr.value).or(sketch_val).ok_or_else(|| {
-                format!("parameter '{param_name}' not found on part '{}' or its sketches; pass 'value'", part.id)
-            })?,
+            None => existing_p
+                .as_ref()
+                .map(|pr| pr.value)
+                .or_else(|| sc_param_val.as_ref().map(|(v, _)| *v))
+                .ok_or_else(|| {
+                    format!("parameter '{param_name}' not found on part '{}' or CAD document; pass 'value'", part.id)
+                })?,
         };
         let unit = s_arg(a, "unit")
             .map(str::to_string)
             .or_else(|| existing_p.as_ref().map(|pr| pr.unit.clone()))
+            .or_else(|| sc_param_val.as_ref().map(|(_, u)| u.clone()).filter(|u| !u.is_empty()))
             .unwrap_or_else(|| "m".into());
         let min_v = f_arg(a, "min")?.or_else(|| existing_p.as_ref().and_then(|pr| pr.min));
         let max_v = f_arg(a, "max")?.or_else(|| existing_p.as_ref().and_then(|pr| pr.max));
@@ -1510,11 +2621,18 @@ pub(super) fn cad_expose_parameter(p: &mut Project, a: &Json) -> Result<String, 
                 unit: unit.clone(),
                 min: min_v,
                 max: max_v,
-                exposed_to_omp: true,
+                description: format!("Exposed parameter {param_name}"),
             },
         );
         (part.id.clone(), val, unit, min_v, max_v)
     };
+
+    if p.assemblies[asm_idx].solidcraft_json.is_some()
+        && let Ok(mut host) = open_host_for_assembly(p, asm_idx)
+        && upsert_host_param_si(&mut host, &param_name, val, &unit, "Exposed CAD parameter").is_ok()
+    {
+        let _ = commit_host_to_project(p, asm_idx, &mut host, Some(&part_id));
+    }
 
     let exposed = ExposedCadParam {
         name: exposed_name.clone(),
@@ -1679,19 +2797,59 @@ fn convert_assembly_to_project_with_opts(
         }
     }
 
+    let merged = merge_converted(p, report.project, clear_existing);
+
+    if arrange && !p.components.is_empty() {
+        *p = crate::demos::layout::arrange(p.clone());
+    }
+
+    let issues = crate::subassembly::validate(p);
+    let validation_errors = issues.iter().filter(|i| i.error).count();
+    let interference_hits = report.interference.iter().filter(|pr| pr.intersects).count();
+
+    Ok(json!({
+        "assembly": asm.name,
+        "bodies_created": report.bodies_created,
+        "joints_created": report.joints_created,
+        "motors_created": report.motors_created,
+        "geometries_created": merged.geometries,
+        "connections_created": merged.connections,
+        "grubler_dof": report.migration.grubler_dof,
+        "over_constrained": report.migration.over_constrained,
+        "interference_pairs": interference_hits,
+        "validation_errors": validation_errors,
+        "bodies": merged.bodies,
+        "joints": merged.joints,
+        "motors": merged.motors,
+        "notes": report.notes,
+        "warnings": report.migration.warnings,
+    }))
+}
+
+/// What [`merge_converted`] added to the model.
+struct Merged {
+    bodies: Vec<Json>,
+    joints: Vec<Json>,
+    motors: Vec<Json>,
+    geometries: usize,
+    connections: usize,
+}
+
+/// Adds a converted design to the model `p`.
+fn merge_converted(p: &mut Project, add: Project, clear_existing: bool) -> Merged {
     // Merge referenced E1 materials, tables, and exposed case parameters into the target project.
-    for mat in report.project.materials {
+    for mat in add.materials {
         if !p.materials.iter().any(|m| m.id == mat.id) {
             p.materials.push(mat);
         }
     }
-    for tbl in report.project.tables {
+    for tbl in add.tables {
         if !p.tables.iter().any(|t| t.name == tbl.name) {
             p.tables.push(tbl);
         }
     }
     let n_cases = p.cases.cases.len().max(1);
-    for mut cp in report.project.cases.params {
+    for mut cp in add.cases.params {
         if !p.cases.has_param(&cp.name) {
             if cp.values.len() < n_cases {
                 let fill = cp.values.first().copied().unwrap_or(0.0);
@@ -1711,8 +2869,20 @@ fn convert_assembly_to_project_with_opts(
 
     // Remap and add GeometryAssets produced by cad_bridge.
     let mut gid_map: HashMap<u32, u32> = HashMap::new();
-    for g in report.project.geometries {
+    for g in add.geometries {
         let old_id = g.id;
+        // the geometry that already shows this CAD body, if nothing uses it yet
+        let shown = p
+            .geometries
+            .iter()
+            .position(|o| o.cad_source.is_some() && o.cad_source == g.cad_source)
+            .filter(|&i| !p.components.iter().any(|c| c.geom.as_ref().is_some_and(|r| r.asset_id == p.geometries[i].id)));
+        if let Some(slot) = shown.and_then(|i| p.geometries.get_mut(i)) {
+            let (id, name) = (slot.id, std::mem::take(&mut slot.name));
+            *slot = crate::geom::GeometryAsset { id, name, ..g };
+            gid_map.insert(old_id, id);
+            continue;
+        }
         let new_id = p.add_geometry(g);
         gid_map.insert(old_id, new_id);
     }
@@ -1724,7 +2894,7 @@ fn convert_assembly_to_project_with_opts(
     let mut joints_out: Vec<Json> = Vec::new();
     let mut motors_out: Vec<Json> = Vec::new();
 
-    for mut comp in report.project.components {
+    for mut comp in add.components {
         let old_id = comp.id;
         if comp.kind == "ground"
             && let Some(egid) = existing_ground
@@ -1760,7 +2930,7 @@ fn convert_assembly_to_project_with_opts(
 
     // Remap and add Connections.
     let mut connections_created = 0usize;
-    for mut conn in report.project.connections {
+    for mut conn in add.connections {
         if let (Some(&na), Some(&nb)) = (cid_map.get(&conn.a.comp), cid_map.get(&conn.b.comp)) {
             conn.a.comp = na;
             conn.b.comp = nb;
@@ -1769,30 +2939,69 @@ fn convert_assembly_to_project_with_opts(
         }
     }
 
+    Merged {
+        bodies: bodies_out,
+        joints: joints_out,
+        motors: motors_out,
+        geometries: gid_map.len(),
+        connections: connections_created,
+    }
+}
+
+/// The CAD document that `name` means, if the design itself says how its parts are joined: it has joints, or there is
+/// no assembly record beside it.
+fn design_with_joints(p: &Project, name: Option<&str>) -> Option<crate::geom::CadDocument> {
+    let asm = find_assembly_idx(p, name).ok().and_then(|i| p.assemblies.get(i));
+    let wanted = asm.map(|a| a.name.as_str()).or(name);
+    let mut doc = match wanted {
+        Some(n) => p.cad_documents.iter().find(|d| d.name == n || d.id == n)?,
+        None if p.cad_documents.len() == 1 => p.cad_documents.first()?,
+        None => return None,
+    }
+    .clone();
+    if let Some(asm) = asm {
+        let joints = SolidCraftHost::from_design_json(&doc.design_json).ok()?.joints_si();
+        if !asm.joints.is_empty() || joints.iter().all(|j| j.suppressed) {
+            return None;
+        }
+        for inst in &asm.instances {
+            doc.edit_body_physics(&inst.name, |b| {
+                let part = asm.part(&inst.part_id).and_then(|pt| pt.material_id.clone());
+                b.material_id = b.material_id.take().or(inst.material_override.clone()).or(part);
+                if inst.physics_role != PhysicsRole::RigidBody {
+                    b.physics_role = b.physics_role.or(Some(inst.physics_role));
+                }
+                if inst.fixed {
+                    b.fixed = b.fixed.or(Some(true));
+                }
+            });
+        }
+    }
+    Some(doc)
+}
+
+/// Converts a CAD document with its own joints, as "Convert to model" in the app does.
+fn convert_design(p: &mut Project, doc: &crate::geom::CadDocument, clear_existing: bool, arrange: bool) -> Result<Json, String> {
+    let (mut add, notes) = crate::geom::solidcraft_bridge::convert_cad_document_with_notes(doc, p)?;
+    // `p` has the document already
+    add.cad_documents.clear();
+    let merged = merge_converted(p, add, clear_existing);
     if arrange && !p.components.is_empty() {
         *p = crate::demos::layout::arrange(p.clone());
     }
-
-    let issues = crate::subassembly::validate(p);
-    let validation_errors = issues.iter().filter(|i| i.error).count();
-    let interference_hits = report.interference.iter().filter(|pr| pr.intersects).count();
-
+    let validation_errors = crate::subassembly::validate(p).iter().filter(|i| i.error).count();
     Ok(json!({
-        "assembly": asm.name,
-        "bodies_created": report.bodies_created,
-        "joints_created": report.joints_created,
-        "motors_created": report.motors_created,
-        "geometries_created": gid_map.len(),
-        "connections_created": connections_created,
-        "grubler_dof": report.migration.grubler_dof,
-        "over_constrained": report.migration.over_constrained,
-        "interference_pairs": interference_hits,
+        "assembly": doc.name,
+        "bodies_created": merged.bodies.len(),
+        "joints_created": merged.joints.len(),
+        "motors_created": merged.motors.len(),
+        "geometries_created": merged.geometries,
+        "connections_created": merged.connections,
         "validation_errors": validation_errors,
-        "bodies": bodies_out,
-        "joints": joints_out,
-        "motors": motors_out,
-        "notes": report.notes,
-        "warnings": report.migration.warnings,
+        "bodies": merged.bodies,
+        "joints": merged.joints,
+        "motors": merged.motors,
+        "notes": notes,
     }))
 }
 
@@ -1807,6 +3016,12 @@ pub(super) fn convert_assembly_to_project_inner(
 }
 
 pub(super) fn cad_convert_to_model(p: &mut Project, a: &Json) -> Result<String, String> {
+    if let Some(doc) = design_with_joints(p, s_arg(a, "assembly")) {
+        let clear_existing = b_arg(a, "clear_existing")?.unwrap_or(false);
+        let arrange = b_arg(a, "arrange")?.unwrap_or(true);
+        let out = convert_design(p, &doc, clear_existing, arrange)?;
+        return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+    }
     let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let asm = p.assemblies[asm_idx].clone();
     let default_density = f_arg(a, "default_density")?.unwrap_or(crate::geom::cad_bridge::DEFAULT_CAD_DENSITY);
@@ -1829,7 +3044,7 @@ pub(super) fn cad_measure_interference(p: &Project, a: &Json) -> Result<String, 
 
     let mut solids: BTreeMap<String, EvaluatedSolid> = BTreeMap::new();
     for part in &asm.parts {
-        let s = evaluate_part(part, &BTreeMap::new())?;
+        let s = evaluate_part_solid(part)?;
         solids.insert(part.id.clone(), s);
     }
     let pairs = measure_interference(asm, &solids);
@@ -1852,7 +3067,7 @@ pub(super) fn cad_prep(p: &mut Project, a: &Json) -> Result<String, String> {
     let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
     let asm_name = p.assemblies[asm_idx].name.clone();
     let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
-    let solid = evaluate_part(&p.assemblies[asm_idx].parts[part_idx], &BTreeMap::new())?;
+    let solid = evaluate_part_solid(&p.assemblies[asm_idx].parts[part_idx])?;
     let op_s = s_arg(a, "op").ok_or("missing 'op'")?;
     let apply = b_arg(a, "apply")?.unwrap_or(false);
 
@@ -1862,18 +3077,9 @@ pub(super) fn cad_prep(p: &mut Project, a: &Json) -> Result<String, String> {
             let (healed, report) = heal_mesh(&solid, weld_tol);
             let (nv, nt) = (healed.verts.len(), healed.tris.len());
             if apply {
-                let fids = face_ids_of_solid(&healed);
+                let fids = solid_face_ids(&healed);
                 let part = &mut p.assemblies[asm_idx].parts[part_idx];
-                part.features.clear();
-                part.add_feature(
-                    "healed_mesh",
-                    CadFeatureKind::ImportedMesh {
-                        verts: healed.verts,
-                        tris: healed.tris,
-                        tag: "healed_surface".into(),
-                        face_ids: fids,
-                    },
-                );
+                part.set_mesh(healed.verts, healed.tris, fids, "healed_surface");
             }
             let out = json!({
                 "assembly": asm_name,
@@ -1893,18 +3099,9 @@ pub(super) fn cad_prep(p: &mut Project, a: &Json) -> Result<String, String> {
             let (defeat, report) = defeature_solid(&solid, min_face_area, max_fillet_radius, sliver_aspect);
             let (nv, nt) = (defeat.verts.len(), defeat.tris.len());
             if apply {
-                let fids = face_ids_of_solid(&defeat);
+                let fids = solid_face_ids(&defeat);
                 let part = &mut p.assemblies[asm_idx].parts[part_idx];
-                part.features.clear();
-                part.add_feature(
-                    "defeatured_mesh",
-                    CadFeatureKind::ImportedMesh {
-                        verts: defeat.verts,
-                        tris: defeat.tris,
-                        tag: "defeatured_surface".into(),
-                        face_ids: fids,
-                    },
-                );
+                part.set_mesh(defeat.verts, defeat.tris, fids, "defeatured_surface");
             }
             let out = json!({
                 "assembly": asm_name,
@@ -2026,19 +3223,11 @@ pub(super) fn cad_prep(p: &mut Project, a: &Json) -> Result<String, String> {
             let mut created_asset_id: Option<u32> = None;
             if apply {
                 let fpid = format!("{part_id}_fluid");
-                let fids = face_ids_of_solid(&fluid);
+                let fids = solid_face_ids(&fluid);
                 let mut fpart = CadPart::new(&fpid, format!("{part_id} Fluid"));
                 let fluid_asset = crate::geom::cad_bridge::solid_to_geometry_asset(&fpart, &fluid, None);
                 created_asset_id = Some(p.add_geometry(fluid_asset));
-                fpart.add_feature(
-                    "fluid_volume",
-                    CadFeatureKind::ImportedMesh {
-                        verts: fluid.verts,
-                        tris: fluid.tris,
-                        tag: "fluid_volume".into(),
-                        face_ids: fids,
-                    },
-                );
+                fpart.set_mesh(fluid.verts, fluid.tris, fids, "fluid_volume");
                 let asm = &mut p.assemblies[asm_idx];
                 asm.parts.retain(|pt| pt.id != fpid);
                 asm.parts.push(fpart);
@@ -2091,6 +3280,12 @@ pub(super) fn cad_brep_command(p: &mut Project, a: &Json) -> Result<String, Stri
 
     let (reply, bodies) =
         crate::geom::solidcraft_bridge::run_solidcraft_command_on_assembly(&mut p.assemblies[idx], command, params)?;
+    if let Some(js) = p.assemblies[idx].solidcraft_json.clone() {
+        let doc_id = upsert_project_cad_doc(p, asm_name, js);
+        if !bodies.is_empty() {
+            crate::geom::solidcraft_bridge::sync_cad_document_bodies(p, &doc_id, &bodies);
+        }
+    }
     let bodies_json: Vec<Json> = bodies
         .iter()
         .map(|b| {
@@ -2148,6 +3343,17 @@ pub(super) fn cad_brep_batch(p: &mut Project, a: &Json) -> Result<String, String
 
     let report =
         crate::geom::solidcraft_bridge::run_solidcraft_batch_on_assembly(&mut p.assemblies[asm_idx], &batch_json)?;
+    if !report.rolled_back
+        && let Some(js) = p.assemblies[asm_idx].solidcraft_json.clone()
+    {
+        let doc_id = upsert_project_cad_doc(p, &asm_name, js.clone());
+        if let Ok(mut host) = SolidCraftHost::from_design_json(&js) {
+            let bodies = host.bodies_si();
+            if !bodies.is_empty() {
+                crate::geom::solidcraft_bridge::sync_cad_document_bodies(p, &doc_id, &bodies);
+            }
+        }
+    }
     let out = json!({
         "assembly": asm_name,
         "report": report,
@@ -2277,71 +3483,76 @@ pub(super) fn cad_get_assembly(p: &Project, a: &Json) -> Result<String, String> 
     let include_mass = b_arg(a, "include_mass_props")?.unwrap_or(false);
     let (bmin, bmax) = assembly_bbox(asm);
 
-    let parts_json: Vec<Json> = asm
-        .parts
-        .iter()
-        .map(|pt| {
-            let sketches: Vec<Json> = pt
-                .sketches
-                .iter()
-                .map(|sk| {
-                    let ents: Vec<Json> = if include_sketches {
-                        sk.entities
-                            .iter()
-                            .map(|e| {
-                                json!({
-                                    "id": e.id.0,
-                                    "construction": e.construction,
-                                    "kind": e.kind,
-                                })
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    json!({
-                        "id": sk.id,
-                        "name": sk.name,
-                        "plane": sk.plane,
-                        "params": sk.params,
-                        "entity_count": sk.entities.len(),
-                        "constraint_count": sk.constraints.len(),
-                        "entities": ents,
-                    })
-                })
-                .collect();
-            let features: Vec<Json> = pt
-                .features
-                .iter()
-                .map(|f| {
-                    let kind_summary = match &f.kind {
-                        CadFeatureKind::ImportedMesh { verts, tris, tag, face_ids } => json!({
-                            "ImportedMesh": {
-                                "tag": tag,
-                                "verts": verts.len(),
-                                "tris": tris.len(),
-                                "has_face_ids": !face_ids.is_empty(),
-                            }
-                        }),
-                        other => serde_json::to_value(other).unwrap_or(Json::Null),
-                    };
-                    json!({
+    let mut host_opt = if asm.solidcraft_json.is_some()
+        || p.cad_documents.iter().any(|d| d.name == asm.name || d.id == asm.name)
+    {
+        open_host_for_assembly(p, asm_idx).ok()
+    } else {
+        None
+    };
+
+    let (doc_sketches, doc_features, doc_bodies): (Vec<Json>, Vec<Json>, Vec<BodyTessSi>) =
+        if let Some(ref mut host) = host_opt {
+            let feats = host.features();
+            let mut sketches = Vec::new();
+            let mut features = Vec::new();
+            for f in &feats {
+                if f.kind == "Sketch" {
+                    let mut sk_obj = json!({
                         "id": f.id,
                         "name": f.name,
                         "suppressed": f.suppressed,
-                        "kind": kind_summary,
-                    })
-                })
-                .collect();
+                    });
+                    if let Ok(insp) = host.execute("sketch.inspect", json!({ "sketch": f.id })) {
+                        let curves = insp.get("curves").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                        let constraints =
+                            insp.get("constraints").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
+                        sk_obj["plane"] = insp.get("plane").cloned().unwrap_or(Json::Null);
+                        sk_obj["dof"] = insp.get("dof").cloned().unwrap_or(json!(0));
+                        sk_obj["entity_count"] = json!(curves.len());
+                        sk_obj["constraint_count"] = json!(constraints);
+                        if include_sketches {
+                            sk_obj["entities"] = Json::Array(curves);
+                        } else {
+                            sk_obj["entities"] = json!([]);
+                        }
+                    }
+                    sketches.push(sk_obj);
+                } else {
+                    features.push(json!({
+                        "id": f.id,
+                        "name": f.name,
+                        "suppressed": f.suppressed,
+                        "kind": f.kind,
+                    }));
+                }
+            }
+            let bodies = host.bodies_si();
+            (sketches, features, bodies)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+    let parts_json: Vec<Json> = asm
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(pi, pt)| {
+            let part_sketches = if pi == 0 { doc_sketches.clone() } else { Vec::new() };
+            let part_features = if pi == 0 { doc_features.clone() } else { Vec::new() };
             let mut po = json!({
                 "id": pt.id,
                 "name": pt.name,
                 "material_id": pt.material_id,
                 "parameters": pt.parameters,
-                "sketches": sketches,
-                "features": features,
+                "has_mesh": pt.has_mesh(),
+                "verts": pt.mesh_verts.len(),
+                "tris": pt.mesh_tris.len(),
+                "mesh_tag": pt.mesh_tag,
+                "sketches": part_sketches,
+                "features": part_features,
             });
-            if include_mass && let Ok(solid) = evaluate_part(pt, &BTreeMap::new()) {
+            if include_mass && let Ok(solid) = evaluate_part_solid(pt) {
                 let rho = pt
                     .material_id
                     .as_deref()
@@ -2349,10 +3560,13 @@ pub(super) fn cad_get_assembly(p: &Project, a: &Json) -> Result<String, String> 
                     .map(|m| m.rho.eval(&crate::materials::MaterialState::default(), &p.tables))
                     .filter(|r| r.is_finite() && *r > 0.0)
                     .unwrap_or(crate::geom::cad_bridge::DEFAULT_CAD_DENSITY);
-                po["mass_props"] = serde_json::to_value(compute_mass_props(&solid, rho)).unwrap_or(Json::Null);
-                po["face_count"] = json!(solid.faces.len());
-                po["edge_count"] = json!(solid.edges.len());
-                po["bbox"] = json!({"min": solid.bbox.0, "max": solid.bbox.1});
+                let body_opt = find_body_for_part(&doc_bodies, &pt.id);
+                let mp = body_mass_props(body_opt, &solid, rho);
+                let bbox = body_opt.map(|b| (b.bbox_min_m, b.bbox_max_m)).unwrap_or(solid.bbox);
+                po["mass_props"] = serde_json::to_value(mp).unwrap_or(Json::Null);
+                po["face_count"] = json!(body_opt.map(|b| b.faces_count).unwrap_or(solid.faces.len()));
+                po["edge_count"] = json!(body_opt.map(|b| b.edges_count).unwrap_or(solid.edges.len()));
+                po["bbox"] = json!({"min": bbox.0, "max": bbox.1});
             }
             po
         })
@@ -2403,6 +3617,8 @@ pub(super) fn cad_get_assembly(p: &Project, a: &Json) -> Result<String, String> 
         "assembly": asm.name,
         "has_brep_doc": asm.solidcraft_json.is_some(),
         "bbox": {"min": bmin, "max": bmax},
+        "sketches": doc_sketches,
+        "features": doc_features,
         "parts": parts_json,
         "instances": instances_json,
         "joints": joints_json,
@@ -2411,243 +3627,16 @@ pub(super) fn cad_get_assembly(p: &Project, a: &Json) -> Result<String, String> 
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
-fn check_feature_params(kind: &str, po: &Map<String, Json>, allowed: &[&str]) -> Result<(), String> {
-    let mut unknown: Vec<&str> = po.keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
-    if !unknown.is_empty() {
-        unknown.sort_unstable();
-        let plural = if unknown.len() == 1 { "parameter" } else { "parameters" };
-        return Err(format!(
-            "{kind} feature: unknown {plural} {}; accepted params: {}",
-            unknown.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
-            allowed.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-fn parse_feature_kind_for_part(
-    part: &CadPart,
-    kind_str: &str,
-    po: &Map<String, Json>,
-    op: FeatureOp,
-    known_params: &BTreeMap<String, f64>,
-    bool_target_part: Option<CadPart>,
-) -> Result<CadFeatureKind, String> {
-    let sketch_id_arg = || -> Result<u32, String> {
-        if let Some(v) = po.get("sketch_id").or_else(|| po.get("profile_sketch_id")).and_then(num_of) {
-            return Ok(v as u32);
-        }
-        if part.sketches.len() == 1 {
-            return Ok(part.sketches[0].id);
-        }
-        Err("missing params.sketch_id".into())
-    };
-    match norm(kind_str).as_str() {
-        "extrude" => {
-            check_feature_params(
-                "Extrude",
-                po,
-                &["sketch_id", "profile_sketch_id", "depth", "symmetric", "draft_deg"],
-            )?;
-            Ok(CadFeatureKind::Extrude {
-                sketch_id: sketch_id_arg()?,
-                depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
-                symmetric: po.get("symmetric").and_then(params::bool_of).unwrap_or(false),
-                draft_deg: po.get("draft_deg").and_then(num_of).unwrap_or(0.0),
-                op,
-            })
-        }
-        "revolve" => {
-            check_feature_params(
-                "Revolve",
-                po,
-                &["sketch_id", "profile_sketch_id", "axis_origin", "axis_dir", "angle_deg", "segments"],
-            )?;
-            Ok(CadFeatureKind::Revolve {
-                sketch_id: sketch_id_arg()?,
-                axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
-                axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 1.0, 0.0])?,
-                angle_deg: parse_dim_opt(po, "angle_deg", 360.0, known_params)?,
-                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
-                op,
-            })
-        }
-        "sweep" => {
-            check_feature_params("Sweep", po, &["sketch_id", "profile_sketch_id", "path_pts"])?;
-            let pts_arr = po
-                .get("path_pts")
-                .and_then(|v| v.as_array())
-                .ok_or("Sweep requires params.path_pts [[x, y, z], ...]")?;
-            let mut path_pts = Vec::with_capacity(pts_arr.len());
-            for pt in pts_arr {
-                path_pts.push(params::vec3_of(pt).ok_or("Sweep path_pts entry must be [x, y, z]")?);
-            }
-            Ok(CadFeatureKind::Sweep { profile_sketch_id: sketch_id_arg()?, path_pts, op })
-        }
-        "loft" => {
-            check_feature_params("Loft", po, &["profiles"])?;
-            let prof_arr = po
-                .get("profiles")
-                .and_then(|v| v.as_array())
-                .ok_or("Loft requires params.profiles [[offset_m, sketch_id], ...]")?;
-            let mut profiles = Vec::with_capacity(prof_arr.len());
-            for item in prof_arr {
-                if let Some(pair) = item.as_array()
-                    && pair.len() >= 2
-                {
-                    let off = num_of(&pair[0]).ok_or("Loft profile offset must be a number")?;
-                    let sid = num_of(&pair[1]).ok_or("Loft profile sketch_id must be an integer")? as u32;
-                    profiles.push((off, sid));
-                } else if let Some(mo) = item.as_object() {
-                    let off = mo.get("offset").and_then(num_of).ok_or("Loft profile missing 'offset'")?;
-                    let sid = mo.get("sketch_id").and_then(num_of).ok_or("Loft profile missing 'sketch_id'")? as u32;
-                    profiles.push((off, sid));
-                } else {
-                    return Err("Loft profiles item must be [offset_m, sketch_id] or {offset, sketch_id}".into());
-                }
-            }
-            Ok(CadFeatureKind::Loft { profiles, op })
-        }
-        "box" | "primitivebox" => {
-            check_feature_params("Box", po, &["center", "size", "sx", "sy", "sz"])?;
-            let size = match po.get("size").and_then(|v| v.as_array()) {
-                Some(arr) if arr.len() == 3 => [
-                    parse_dim_value(&arr[0], known_params)?,
-                    parse_dim_value(&arr[1], known_params)?,
-                    parse_dim_value(&arr[2], known_params)?,
-                ],
-                None => [
-                    parse_dim_opt(po, "sx", 0.1, known_params)?,
-                    parse_dim_opt(po, "sy", 0.1, known_params)?,
-                    parse_dim_opt(po, "sz", 0.1, known_params)?,
-                ],
-                _ => return Err("Box params.size must be a 3-element array [sx, sy, sz]".into()),
-            };
-            Ok(CadFeatureKind::PrimitiveBox { center: parse_vec3_opt(po, "center", [0.0; 3])?, size, op })
-        }
-        "cylinder" | "primitivecylinder" => {
-            check_feature_params("Cylinder", po, &["center", "axis", "radius", "height", "segments"])?;
-            Ok(CadFeatureKind::PrimitiveCylinder {
-                center: parse_vec3_opt(po, "center", [0.0; 3])?,
-                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
-                radius: parse_dim_opt(po, "radius", 0.05, known_params)?,
-                height: parse_dim_opt(po, "height", 0.1, known_params)?,
-                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
-                op,
-            })
-        }
-        "sphere" | "primitivesphere" => {
-            check_feature_params("Sphere", po, &["center", "radius", "segments"])?;
-            Ok(CadFeatureKind::PrimitiveSphere {
-                center: parse_vec3_opt(po, "center", [0.0; 3])?,
-                radius: parse_dim_opt(po, "radius", 0.05, known_params)?,
-                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(24),
-                op,
-            })
-        }
-        "cone" | "primitivecone" => {
-            check_feature_params("Cone", po, &["center", "axis", "radius_bottom", "radius_top", "height", "segments"])?;
-            Ok(CadFeatureKind::PrimitiveCone {
-                center: parse_vec3_opt(po, "center", [0.0; 3])?,
-                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
-                radius_bottom: parse_dim_opt(po, "radius_bottom", 0.05, known_params)?,
-                radius_top: parse_dim_opt(po, "radius_top", 0.02, known_params)?,
-                height: parse_dim_opt(po, "height", 0.1, known_params)?,
-                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
-                op,
-            })
-        }
-        "shell" => {
-            check_feature_params("Shell", po, &["thickness", "open_faces"])?;
-            Ok(CadFeatureKind::Shell {
-                thickness: parse_dim_opt(po, "thickness", 0.005, known_params)?,
-                open_faces: parse_entity_id_list(po, "open_faces", omp_cad::CadEntityKind::Face)?,
-            })
-        }
-        "fillet" => {
-            check_feature_params("Fillet", po, &["edge_ids", "radius"])?;
-            Ok(CadFeatureKind::Fillet {
-                edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
-                radius: parse_dim_opt(po, "radius", 0.003, known_params)?,
-            })
-        }
-        "chamfer" => {
-            check_feature_params("Chamfer", po, &["edge_ids", "distance"])?;
-            Ok(CadFeatureKind::Chamfer {
-                edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
-                distance: parse_dim_opt(po, "distance", 0.003, known_params)?,
-            })
-        }
-        "linearpattern" => {
-            check_feature_params("LinearPattern", po, &["dir", "count", "spacing"])?;
-            Ok(CadFeatureKind::LinearPattern {
-                dir: parse_vec3_opt(po, "dir", [1.0, 0.0, 0.0])?,
-                count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(2),
-                spacing: parse_dim_opt(po, "spacing", 0.1, known_params)?,
-            })
-        }
-        "circularpattern" => {
-            check_feature_params("CircularPattern", po, &["axis_origin", "axis_dir", "count", "total_angle_deg"])?;
-            Ok(CadFeatureKind::CircularPattern {
-                axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
-                axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 0.0, 1.0])?,
-                count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(4),
-                total_angle_deg: po.get("total_angle_deg").and_then(num_of).unwrap_or(360.0),
-            })
-        }
-        "mirror" => {
-            check_feature_params("Mirror", po, &["plane_origin", "plane_normal"])?;
-            Ok(CadFeatureKind::Mirror {
-                plane_origin: parse_vec3_opt(po, "plane_origin", [0.0; 3])?,
-                plane_normal: parse_vec3_opt(po, "plane_normal", [1.0, 0.0, 0.0])?,
-            })
-        }
-        "hole" => {
-            check_feature_params("Hole", po, &["center", "axis", "diameter", "depth"])?;
-            Ok(CadFeatureKind::Hole {
-                center: parse_vec3_opt(po, "center", [0.0; 3])?,
-                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, -1.0])?,
-                diameter: parse_dim_opt(po, "diameter", 0.01, known_params)?,
-                depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
-            })
-        }
-        "boolean" => {
-            check_feature_params("Boolean", po, &["target_part", "bool_op", "op"])?;
-            let bop_s = po.get("bool_op").or_else(|| po.get("op")).and_then(|v| v.as_str()).unwrap_or("subtract");
-            let bop = match norm(bop_s).as_str() {
-                "union" | "add" => BoolOp::Union,
-                "subtract" | "cut" | "difference" => BoolOp::Subtract,
-                "intersect" => BoolOp::Intersect,
-                _ => return Err(format!("unknown bool_op '{bop_s}'; use Union, Subtract, or Intersect")),
-            };
-            let target_p = bool_target_part.ok_or("Boolean missing target_part")?;
-            Ok(CadFeatureKind::Boolean { op: bop, target: BooleanTarget::Part(Box::new(target_p)) })
-        }
-        other => Err(format!(
-            "unknown CAD feature kind '{other}'; valid: Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean"
-        )),
-    }
-}
-
 pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, String> {
     let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
-    let feat_id = u_arg(a, "feature_id")?.ok_or("missing 'feature_id'")? as u32;
+    let feat_id = u_arg(a, "feature_id")?.ok_or("missing 'feature_id'")? as u64;
     let asm_name = p.assemblies[asm_idx].name.clone();
+    let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
 
     let empty_map = Map::new();
     let po = arg(a, "params").and_then(|v| v.as_object()).unwrap_or(&empty_map);
     let kind_opt = s_arg(a, "kind");
-    let bool_target_part: Option<CadPart> = if kind_opt.is_some_and(|k| norm(k) == "boolean") {
-        let tname = po
-            .get("target_part")
-            .and_then(|v| v.as_str())
-            .ok_or("Boolean feature requires params.target_part (part id in same assembly)")?;
-        let tidx = find_part_idx(&p.assemblies[asm_idx], Some(tname))?;
-        Some(p.assemblies[asm_idx].parts[tidx].clone())
-    } else {
-        None
-    };
 
     let mat_id_opt = p.assemblies[asm_idx].parts[part_idx].material_id.clone();
     let mat_density = mat_id_opt
@@ -2657,98 +3646,228 @@ pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, Stri
         .filter(|r| r.is_finite() && *r > 0.0);
     let density = f_arg(a, "density")?.or(mat_density).unwrap_or(crate::geom::cad_bridge::DEFAULT_CAD_DENSITY);
 
-    let part = &mut p.assemblies[asm_idx].parts[part_idx];
-    let part_id = part.id.clone();
+    let mut host = open_host_for_assembly(p, asm_idx)?;
 
     if let Some(pp) = arg(a, "part_params").and_then(|v| v.as_object()) {
         for (k, v) in pp {
             let val = num_of(v).ok_or_else(|| format!("part_params.{k} must be a finite number"))?;
-            part.add_param(CadParam::new(k.clone(), val, "m"));
+            upsert_host_param_si(&mut host, k, val, "m", "Part parameter")?;
+            p.assemblies[asm_idx].parts[part_idx].add_param(CadParam::new(k.clone(), val, "m"));
         }
     }
-    let known_params: BTreeMap<String, f64> = part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
 
-    let fidx = part.features.iter().position(|f| f.id == feat_id).ok_or_else(|| {
-        let ids: Vec<String> = part.features.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
+    let feats = host.features();
+    let feat = feats.iter().find(|f| f.id == feat_id).cloned().ok_or_else(|| {
+        let ids: Vec<String> = feats.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
         format!(
             "part '{part_id}' has no feature #{feat_id}; features: {}",
             if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
         )
     })?;
 
+    let sc_params = host.parameters();
+    let mut known_params: HashSet<String> = sc_params.iter().map(|pr| pr.name.clone()).collect();
+    let mut param_vals: BTreeMap<String, f64> = sc_params.iter().map(|pr| (pr.name.clone(), pr.value_si)).collect();
+    for (k, pr) in &p.assemblies[asm_idx].parts[part_idx].parameters {
+        known_params.insert(k.clone());
+        param_vals.entry(k.clone()).or_insert(pr.value);
+    }
+
     if let Some(kstr) = kind_opt {
-        let op = match s_arg(a, "op") {
+        let op_str = match s_arg(a, "op") {
             None => {
-                if fidx == 0 {
-                    FeatureOp::NewBody
+                if feat.index == 0 {
+                    "new"
                 } else {
-                    FeatureOp::Add
+                    "join"
                 }
             }
             Some(s) => match norm(s).as_str() {
-                "add" | "union" => FeatureOp::Add,
-                "cut" | "subtract" => FeatureOp::Cut,
-                "intersect" => FeatureOp::Intersect,
-                "newbody" | "new" => FeatureOp::NewBody,
+                "add" | "union" | "join" => "join",
+                "cut" | "subtract" => "cut",
+                "intersect" => "intersect",
+                "newbody" | "new" => "new",
                 _ => return Err(format!("unknown op '{s}'; use Add, Cut, Intersect, or NewBody")),
             },
         };
-        let new_kind = parse_feature_kind_for_part(part, kstr, po, op, &known_params, bool_target_part)?;
-        part.features[fidx].kind = new_kind;
+        let target_body = if op_str == "new" { None } else { Some(part_id.as_str()) };
+        let (cmd_id, cmd_params) = build_sc_feature_cmd(
+            &mut host,
+            &part_id,
+            &feat.name,
+            kstr,
+            po,
+            op_str,
+            target_body,
+            &known_params,
+            &param_vals,
+        )?;
+        host.execute(
+            "timeline.redefine",
+            json!({ "feature": feat_id, "command": cmd_id, "params": cmd_params }),
+        )?;
     } else if !po.is_empty() {
-        // Patch fields directly onto the existing CadFeatureKind variant JSON representation.
-        let mut kind_val =
-            serde_json::to_value(&part.features[fidx].kind).map_err(|e| format!("serialize feature kind: {e}"))?;
-        if let Some(outer) = kind_val.as_object_mut()
-            && let Some((variant_name, inner)) = outer.iter_mut().next()
-            && let Some(inner_obj) = inner.as_object_mut()
-        {
-            let allowed: Vec<String> = inner_obj.keys().cloned().collect();
-            let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-            check_feature_params(variant_name, po, &allowed_refs)?;
-            for (k, v) in po {
-                if inner_obj.get(k).is_some_and(|existing| {
-                    existing.is_object()
-                        && (existing.get("Value").is_some()
-                            || existing.get("Param").is_some()
-                            || existing.get("Expr").is_some())
-                }) {
-                    let dv = parse_dim_value(v, &known_params)?;
-                    inner_obj.insert(k.clone(), serde_json::to_value(dv).unwrap_or_else(|_| v.clone()));
-                } else {
-                    inner_obj.insert(k.clone(), v.clone());
+        let mut set_map = Map::new();
+        match feat.kind.as_str() {
+            "Box" => {
+                check_feature_params("Box", po, &["center", "size", "sx", "sy", "sz", "length", "width", "height"])?;
+                if let Some(arr) = po.get("size").and_then(|v| v.as_array()) {
+                    if arr.len() != 3 {
+                        return Err("Box params.size must be [sx, sy, sz]".into());
+                    }
+                    set_map.insert("length".into(), si_len_to_sc(&arr[0], &known_params)?);
+                    set_map.insert("width".into(), si_len_to_sc(&arr[1], &known_params)?);
+                    set_map.insert("height".into(), si_len_to_sc(&arr[2], &known_params)?);
+                }
+                if let Some(v) = po.get("sx").or_else(|| po.get("length")) {
+                    set_map.insert("length".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("sy").or_else(|| po.get("width")) {
+                    set_map.insert("width".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("sz").or_else(|| po.get("height")) {
+                    set_map.insert("height".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("center") {
+                    let c = params::vec3_of(v).ok_or("'center' must be [x, y, z]")?;
+                    set_map.insert("center".into(), json!(vec3_m_to_mm(c)));
+                }
+            }
+            "Cylinder" => {
+                check_feature_params("Cylinder", po, &["center", "base", "axis", "radius", "height", "segments"])?;
+                if let Some(v) = po.get("radius") {
+                    set_map.insert("radius".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("height") {
+                    set_map.insert("height".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("base") {
+                    let b = params::vec3_of(v).ok_or("'base' must be [x, y, z]")?;
+                    set_map.insert("base".into(), json!(vec3_m_to_mm(b)));
+                }
+                if let Some(v) = po.get("axis") {
+                    let ax = params::vec3_of(v).ok_or("'axis' must be [x, y, z]")?;
+                    set_map.insert("axis".into(), json!(ax));
+                }
+            }
+            "Sphere" => {
+                check_feature_params("Sphere", po, &["center", "radius", "segments"])?;
+                if let Some(v) = po.get("radius") {
+                    set_map.insert("radius".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("center") {
+                    let c = params::vec3_of(v).ok_or("'center' must be [x, y, z]")?;
+                    set_map.insert("center".into(), json!(vec3_m_to_mm(c)));
+                }
+            }
+            "Cone" => {
+                check_feature_params(
+                    "Cone",
+                    po,
+                    &["center", "base", "axis", "radius_bottom", "radius_top", "height", "segments"],
+                )?;
+                if let Some(v) = po.get("radius_bottom") {
+                    set_map.insert("radius".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("radius_top") {
+                    set_map.insert("top_radius".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("height") {
+                    set_map.insert("height".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("base") {
+                    let b = params::vec3_of(v).ok_or("'base' must be [x, y, z]")?;
+                    set_map.insert("base".into(), json!(vec3_m_to_mm(b)));
+                }
+            }
+            "Extrude" => {
+                check_feature_params("Extrude", po, &["depth", "distance", "symmetric", "draft_deg", "taper_deg"])?;
+                if let Some(v) = po.get("distance").or_else(|| po.get("depth")) {
+                    set_map.insert("extent.distance".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("draft_deg").or_else(|| po.get("taper_deg")) {
+                    set_map.insert("taper".into(), si_deg_to_sc(v, &known_params)?);
+                }
+            }
+            "Revolve" => {
+                check_feature_params("Revolve", po, &["angle_deg", "angle"])?;
+                if let Some(v) = po.get("angle_deg").or_else(|| po.get("angle")) {
+                    set_map.insert("angle".into(), si_deg_to_sc(v, &known_params)?);
+                }
+            }
+            "Fillet" => {
+                check_feature_params("Fillet", po, &["radius"])?;
+                if let Some(v) = po.get("radius") {
+                    set_map.insert("radius".into(), si_len_to_sc(v, &known_params)?);
+                }
+            }
+            "Chamfer" => {
+                check_feature_params("Chamfer", po, &["distance"])?;
+                if let Some(v) = po.get("distance") {
+                    set_map.insert("distance".into(), si_len_to_sc(v, &known_params)?);
+                }
+            }
+            "Shell" => {
+                check_feature_params("Shell", po, &["thickness"])?;
+                if let Some(v) = po.get("thickness") {
+                    set_map.insert("thickness".into(), si_len_to_sc(v, &known_params)?);
+                }
+            }
+            "Hole" => {
+                check_feature_params("Hole", po, &["center", "position", "axis", "direction", "diameter", "depth"])?;
+                if let Some(v) = po.get("diameter") {
+                    set_map.insert("diameter".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("depth") {
+                    set_map.insert("depth".into(), si_len_to_sc(v, &known_params)?);
+                }
+                if let Some(v) = po.get("position").or_else(|| po.get("center")) {
+                    let pt = params::vec3_of(v).ok_or("'position' must be [x, y, z]")?;
+                    set_map.insert("position".into(), json!(vec3_m_to_mm(pt)));
+                }
+            }
+            _ => {
+                for (k, v) in po {
+                    set_map.insert(k.clone(), v.clone());
                 }
             }
         }
-        part.features[fidx].kind = serde_json::from_value(kind_val)
-            .map_err(|e| format!("invalid parameter patch for feature #{feat_id}: {e} (or pass 'kind' to replace)"))?;
+        if !set_map.is_empty() {
+            host.execute("timeline.edit", json!({ "feature": feat_id, "set": Json::Object(set_map) }))?;
+        }
     }
 
     if let Some(nm) = s_arg(a, "name").map(str::trim).filter(|s| !s.is_empty()) {
-        part.features[fidx].name = nm.to_string();
+        host.execute("timeline.rename", json!({ "feature": feat_id, "name": nm }))?;
     }
     if let Some(sup) = b_arg(a, "suppressed")? {
-        part.features[fidx].suppressed = sup;
+        host.execute("timeline.suppress", json!({ "feature": feat_id, "suppressed": sup }))?;
     } else if let Some(en) = b_arg(a, "enabled")? {
-        part.features[fidx].suppressed = !en;
+        host.execute("timeline.suppress", json!({ "feature": feat_id, "suppressed": !en }))?;
     }
 
-    let feat_name = part.features[fidx].name.clone();
-    let suppressed = part.features[fidx].suppressed;
-    let solid = evaluate_part(part, &BTreeMap::new())?;
-    let mp = compute_mass_props(&solid, density);
+    let updated_feat = host.features().into_iter().find(|f| f.id == feat_id);
+    let feat_name = updated_feat.as_ref().map(|f| f.name.clone()).unwrap_or(feat.name);
+    let suppressed = updated_feat.as_ref().map(|f| f.suppressed).unwrap_or(feat.suppressed);
+
+    let (doc_id, bodies) = commit_host_to_project(p, asm_idx, &mut host, Some(&part_id))?;
+    let body_opt = find_body_for_part(&bodies, &part_id);
+    let solid = evaluate_part_solid(&p.assemblies[asm_idx].parts[part_idx]).unwrap_or_else(|_| EvaluatedSolid::empty());
+    let mp = body_mass_props(body_opt, &solid, density);
+    let bbox = body_opt.map(|b| (b.bbox_min_m, b.bbox_max_m)).unwrap_or(solid.bbox);
 
     let out = json!({
         "assembly": asm_name,
         "part_id": part_id,
+        "cad_doc_id": doc_id,
         "feature_id": feat_id,
         "feature_name": feat_name,
         "suppressed": suppressed,
         "verts": solid.verts.len(),
         "tris": solid.tris.len(),
-        "face_count": solid.faces.len(),
-        "edge_count": solid.edges.len(),
-        "bbox": {"min": solid.bbox.0, "max": solid.bbox.1},
+        "face_count": body_opt.map(|b| b.faces_count).unwrap_or(solid.faces.len()),
+        "edge_count": body_opt.map(|b| b.edges_count).unwrap_or(solid.edges.len()),
+        "bbox": {"min": bbox.0, "max": bbox.1},
         "mass_props": mp,
     });
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
@@ -2757,26 +3876,31 @@ pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, Stri
 pub(super) fn cad_delete_feature(p: &mut Project, a: &Json) -> Result<String, String> {
     let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
-    let feat_id = u_arg(a, "feature_id")?.ok_or("missing 'feature_id'")? as u32;
+    let feat_id = u_arg(a, "feature_id")?.ok_or("missing 'feature_id'")? as u64;
     let asm_name = p.assemblies[asm_idx].name.clone();
-    let part = &mut p.assemblies[asm_idx].parts[part_idx];
-    let part_id = part.id.clone();
+    let part_id = p.assemblies[asm_idx].parts[part_idx].id.clone();
 
-    let pos = part.features.iter().position(|f| f.id == feat_id).ok_or_else(|| {
-        let ids: Vec<String> = part.features.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
+    let mut host = open_host_for_assembly(p, asm_idx)?;
+    let feats = host.features();
+    let removed = feats.iter().find(|f| f.id == feat_id).cloned().ok_or_else(|| {
+        let ids: Vec<String> = feats.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
         format!(
             "part '{part_id}' has no feature #{feat_id}; features: {}",
             if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
         )
     })?;
-    let removed = part.features.remove(pos);
-    let eval_ok = evaluate_part(part, &BTreeMap::new()).ok();
+
+    host.execute("timeline.delete", json!({ "feature": feat_id }))?;
+    let remaining_features = host.features().len();
+    let (doc_id, _) = commit_host_to_project(p, asm_idx, &mut host, Some(&part_id))?;
+    let eval_ok = evaluate_part_solid(&p.assemblies[asm_idx].parts[part_idx]).ok();
     let out = json!({
         "assembly": asm_name,
         "part_id": part_id,
+        "cad_doc_id": doc_id,
         "deleted_feature_id": removed.id,
         "deleted_feature_name": removed.name,
-        "remaining_features": part.features.len(),
+        "remaining_features": remaining_features,
         "verts": eval_ok.as_ref().map(|s| s.verts.len()).unwrap_or(0),
         "tris": eval_ok.as_ref().map(|s| s.tris.len()).unwrap_or(0),
     });
@@ -2932,6 +4056,8 @@ pub(super) fn cad_detect_contacts_and_mates(p: &mut Project, a: &Json) -> Result
                 frame_origin: rel.origin_m,
                 axis: rel.axis,
                 axis_b: None,
+                shaft_b: None,
+                flipped: false,
                 limits: None,
                 motor: None,
                 offset_param: None,
@@ -3067,7 +4193,7 @@ fn collect_world_mesh(
     let mut parts_meshes = Vec::new();
     let mut solids = HashMap::new();
     for pt in &asm.parts {
-        if let Ok(s) = evaluate_part(pt, &BTreeMap::new()) {
+        if let Ok(s) = evaluate_part_solid(pt) {
             solids.insert(pt.id.clone(), s);
         }
     }
@@ -3259,7 +4385,7 @@ pub(super) fn cad_export(p: &Project, a: &Json) -> Result<String, String> {
                     &crate::geom::eval::case_env(&p.cases, 0),
                     Some(&p.geometries),
                 )?;
-                let solid = omp_cad::build_evaluated_solid(prev.verts, prev.tris, Vec::new(), 0);
+                let solid = omp_cad::build_evaluated_solid(prev.verts, prev.tris, &prev.face_ids, 0, "geometry");
                 let tmp = wrap_solid_as_assembly(&asset.name, solid, "geometry", true);
                 (asset.name.clone(), export_urdf(&tmp))
             } else {

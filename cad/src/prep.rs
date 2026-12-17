@@ -10,11 +10,10 @@
 //!   outward-tagged boundary faces (`inlet`, `outlet`, `wall_*`) minus inverted obstacle (`body_wall`),
 //!   yielding exact fluid volume $V_{\text{fluid}} = V_{\text{box}} - V_{\text{solid}}$.
 
-use crate::brep::{
-    CadEntityId, EvaluatedSolid, MeshBuilder, add3, build_evaluated_solid, cross3, dot3, len3, norm3, ortho_basis,
-    scale3, sub3,
+use crate::mesh_types::{
+    CadEntityId, EvaluatedSolid, MeshBuilder, add3, build_evaluated_solid_with_tags, cross3, dot3, len3, norm3,
+    ortho_basis, polygon_signed_area, scale3, sub3,
 };
-use crate::sketch::polygon_signed_area;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
@@ -184,7 +183,7 @@ pub fn heal_mesh(solid: &EvaluatedSolid, weld_tol: f64) -> (EvaluatedSolid, Heal
     let non_manifold_edges = undir_edges.values().filter(|&&cnt| cnt > 2).count();
     let is_watertight = open_boundary_edges == 0 && non_manifold_edges == 0 && !new_tris.is_empty();
 
-    let healed = build_evaluated_solid(new_verts, new_tris, new_tags, solid.param_hash);
+    let healed = build_evaluated_solid_with_tags(new_verts, new_tris, new_tags);
     let report = HealReport {
         original_verts: orig_verts,
         welded_verts: welded_count,
@@ -235,11 +234,11 @@ pub fn defeature_solid(
             small_face_ids.insert(f.id.clone());
             continue;
         }
-        if max_fillet_radius > 0.0 && f.tri_indices.len() >= 2 {
+        if max_fillet_radius > 0.0 && f.tris.len() >= 2 {
             // Estimate curvature radius from dihedral angles between triangles within this face.
             let mut r_sum = 0.0;
             let mut r_cnt = 0usize;
-            for w in f.tri_indices.windows(2) {
+            for w in f.tris.windows(2) {
                 let n0 = tri_normal(&verts, tris[w[0]]);
                 let n1 = tri_normal(&verts, tris[w[1]]);
                 let cos_a = dot3(n0, n1).clamp(-1.0, 1.0);
@@ -264,7 +263,7 @@ pub fn defeature_solid(
     collapsed_faces.extend(fillet_face_ids.iter().cloned());
     for f in &solid.faces {
         if collapsed_faces.contains(&f.id) {
-            for &ti in &f.tri_indices {
+            for &ti in &f.tris {
                 for vi in tris[ti] {
                     verts[vi as usize] = f.centroid;
                 }
@@ -302,7 +301,7 @@ pub fn defeature_solid(
         }
     }
 
-    let tmp = build_evaluated_solid(verts, tris, tags, solid.param_hash);
+    let tmp = build_evaluated_solid_with_tags(verts, tris, tags);
     let weld_tol = (min_face_area.sqrt() * 1e-3).clamp(1e-7, 1e-4);
     let (healed, heal) = heal_mesh(&tmp, weld_tol);
 
@@ -336,6 +335,29 @@ pub fn extract_midsurface(solid: &EvaluatedSolid, max_thickness: f64) -> Result<
         return Err("extract_midsurface requires a solid with at least 2 faces".into());
     }
 
+    // Precompute per-face bounding boxes for projected overlap tests.
+    let face_bboxes: Vec<([f64; 3], [f64; 3])> = solid
+        .faces
+        .iter()
+        .map(|f| {
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            for &ti in &f.tris {
+                if let Some(&[i0, i1, i2]) = solid.tris.get(ti) {
+                    for vi in [i0, i1, i2] {
+                        if let Some(&p) = solid.verts.get(vi as usize) {
+                            for k in 0..3 {
+                                bmin[k] = bmin[k].min(p[k]);
+                                bmax[k] = bmax[k].max(p[k]);
+                            }
+                        }
+                    }
+                }
+            }
+            (bmin, bmax)
+        })
+        .collect();
+
     // Score candidate opposing parallel face pairs.
     let mut candidates: Vec<(usize, usize, f64, f64)> = Vec::new();
     for i in 0..solid.faces.len() {
@@ -356,7 +378,7 @@ pub fn extract_midsurface(solid: &EvaluatedSolid, max_thickness: f64) -> Result<
             }
             // Verify projected 2D overlap perpendicular to n_a.
             let (u, v) = ortho_basis(fa.normal);
-            if projected_bbox_overlaps(fa.bbox, fb.bbox, u, v) {
+            if projected_bbox_overlaps(face_bboxes[i], face_bboxes[j], u, v) {
                 let area_score = fa.area.min(fb.area);
                 candidates.push((i, j, t, area_score));
             }
@@ -383,7 +405,7 @@ pub fn extract_midsurface(solid: &EvaluatedSolid, max_thickness: f64) -> Result<
         let primary = if solid.faces[i].area >= solid.faces[j].area { &solid.faces[i] } else { &solid.faces[j] };
         let shift = scale3(primary.normal, -0.5 * t);
 
-        for &ti in &primary.tri_indices {
+        for &ti in &primary.tris {
             let [a, b, c] = solid.tris[ti];
             let base = verts.len() as u32;
             for vi in [a, b, c] {
@@ -810,7 +832,7 @@ pub fn extract_fluid_volume(solid: &EvaluatedSolid, mode: FluidVolumeMode) -> Re
                 mb.push_tri(off + a, off + c, off + b, body_tag.clone());
             }
 
-            Ok(mb.finalize(solid.param_hash))
+            Ok(mb.finalize())
         }
         FluidVolumeMode::InternalCavity { cap_faces } => {
             let tri_tags = solid.tri_face_ids();
@@ -911,7 +933,7 @@ pub fn extract_fluid_volume(solid: &EvaluatedSolid, mode: FluidVolumeMode) -> Re
             }
 
             mb.ensure_outward_winding();
-            Ok(mb.finalize(solid.param_hash))
+            Ok(mb.finalize())
         }
     }
 }
@@ -987,22 +1009,11 @@ fn dist2_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brep::{CadFeatureKind, CadPart, FeatureOp, compute_mass_props, evaluate_part};
-    use crate::sketch::DimValue;
-    use std::collections::BTreeMap;
+    use crate::mesh_types::{compute_mass_props, mesh_box};
 
     #[test]
     fn midsurface_extracts_thin_plate_thickness() {
-        let mut part = CadPart::new("plate", "ThinPlate");
-        part.add_feature(
-            "PlateBox",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0, 0.0, 0.0],
-                size: [DimValue::Value(0.40), DimValue::Value(0.30), DimValue::Value(0.005)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let solid = evaluate_part(&part, &BTreeMap::new()).unwrap();
+        let solid = mesh_box([0.40, 0.30, 0.005], [0.0, 0.0, 0.0]);
         let mid = extract_midsurface(&solid, 0.02).expect("midsurface failed");
         assert_eq!(mid.pair_count, 1);
         assert!((mid.mean_thickness - 0.005).abs() < 1e-9);
@@ -1014,16 +1025,7 @@ mod tests {
         let l = 1.0_f64;
         let w = 0.04_f64;
         let h = 0.06_f64;
-        let mut part = CadPart::new("beam", "RectBeam");
-        part.add_feature(
-            "BeamBox",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.5 * l, 0.0, 0.0],
-                size: [DimValue::Value(l), DimValue::Value(w), DimValue::Value(h)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let solid = evaluate_part(&part, &BTreeMap::new()).unwrap();
+        let solid = mesh_box([l, w, h], [0.5 * l, 0.0, 0.0]);
         let beam = extract_beam_centerline(&solid).expect("beam extraction failed");
         assert!((beam.length - l).abs() < 1e-6);
         assert!((beam.principal_axis[0].abs() - 1.0).abs() < 1e-6);
@@ -1038,18 +1040,61 @@ mod tests {
         assert!(matches!(beam.profile, BeamProfile::Rect { .. }));
     }
 
+    /// Build a watertight open-top hollow cup box (`outer = 0.1`, wall `t = 0.01`) with inner cavity
+    /// faces tagged `"shell_inner"` to test [`FluidVolumeMode::InternalCavity`].
+    fn make_open_shell_cup() -> EvaluatedSolid {
+        let mut mb = MeshBuilder::new();
+        let o = 0.05;
+        let i = 0.04;
+        let ov = [
+            mb.push_vert([-o, -o, -o]),
+            mb.push_vert([o, -o, -o]),
+            mb.push_vert([o, o, -o]),
+            mb.push_vert([-o, o, -o]),
+            mb.push_vert([-o, -o, o]),
+            mb.push_vert([o, -o, o]),
+            mb.push_vert([o, o, o]),
+            mb.push_vert([-o, o, o]),
+        ];
+        let iv = [
+            mb.push_vert([-i, -i, -i]),
+            mb.push_vert([i, -i, -i]),
+            mb.push_vert([i, i, -i]),
+            mb.push_vert([-i, i, -i]),
+            mb.push_vert([-i, -i, o]),
+            mb.push_vert([i, -i, o]),
+            mb.push_vert([i, i, o]),
+            mb.push_vert([-i, i, o]),
+        ];
+        let tag_out = CadEntityId::face(1, "outer");
+        let tag_in = CadEntityId::face(2, "shell_inner");
+        let tag_rim = CadEntityId::face(2, "shell_rim");
+
+        // Outer 5 faces (bottom + 4 sides, open top z=+o).
+        mb.push_quad(ov[0], ov[3], ov[2], ov[1], tag_out.clone());
+        mb.push_quad(ov[0], ov[1], ov[5], ov[4], tag_out.clone());
+        mb.push_quad(ov[1], ov[2], ov[6], ov[5], tag_out.clone());
+        mb.push_quad(ov[2], ov[3], ov[7], ov[6], tag_out.clone());
+        mb.push_quad(ov[3], ov[0], ov[4], ov[7], tag_out);
+
+        // Inner 5 faces (inverted normals facing into cavity).
+        mb.push_quad(iv[0], iv[1], iv[2], iv[3], tag_in.clone());
+        mb.push_quad(iv[0], iv[4], iv[5], iv[1], tag_in.clone());
+        mb.push_quad(iv[1], iv[5], iv[6], iv[2], tag_in.clone());
+        mb.push_quad(iv[2], iv[6], iv[7], iv[3], tag_in.clone());
+        mb.push_quad(iv[3], iv[7], iv[4], iv[0], tag_in);
+
+        // Top rim stitching outer top edge to inner top edge.
+        mb.push_quad(ov[4], ov[5], iv[5], iv[4], tag_rim.clone());
+        mb.push_quad(ov[5], ov[6], iv[6], iv[5], tag_rim.clone());
+        mb.push_quad(ov[6], ov[7], iv[7], iv[6], tag_rim.clone());
+        mb.push_quad(ov[7], ov[4], iv[4], iv[7], tag_rim);
+        mb.finalize()
+    }
+
     #[test]
     fn fluid_enclosure_and_internal_cavity() {
-        let mut part = CadPart::new("cube", "Cube");
-        part.add_feature(
-            "CubeBox",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0; 3],
-                size: [DimValue::Value(0.1), DimValue::Value(0.1), DimValue::Value(0.1)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let solid = evaluate_part(&part, &BTreeMap::new()).unwrap();
+        let solid = mesh_box([0.1, 0.1, 0.1], [0.0; 3]);
         let enc = extract_fluid_volume(
             &solid,
             FluidVolumeMode::Enclosure { pad_neg: [0.2, 0.1, 0.1], pad_pos: [0.4, 0.1, 0.1] },
@@ -1063,23 +1108,7 @@ mod tests {
         assert!((mp.volume - expected_v).abs() < 1e-9);
 
         // Shelled box with open top -> internal cavity extraction.
-        let mut shell_part = CadPart::new("cup", "OpenShell");
-        shell_part.add_feature(
-            "Outer",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0; 3],
-                size: [DimValue::Value(0.1), DimValue::Value(0.1), DimValue::Value(0.1)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        shell_part.add_feature(
-            "ShellWall",
-            CadFeatureKind::Shell {
-                thickness: DimValue::Value(0.01),
-                open_faces: vec![CadEntityId::face(1, "box_z1")],
-            },
-        );
-        let shelled = evaluate_part(&shell_part, &BTreeMap::new()).unwrap();
+        let shelled = make_open_shell_cup();
         let cav = extract_fluid_volume(&shelled, FluidVolumeMode::InternalCavity { cap_faces: Vec::new() })
             .expect("cavity failed");
         assert!(cav.faces.iter().any(|f| f.id.tag == "cavity_cap_0"));
@@ -1089,17 +1118,8 @@ mod tests {
 
     #[test]
     fn heal_welds_stl_soup_into_watertight_solid() {
-        // Build an unwelded box (24 separate vertices per face) and verify heal_mesh makes it watertight.
-        let mut part = CadPart::new("b", "Box");
-        part.add_feature(
-            "B",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0; 3],
-                size: [DimValue::Value(0.2), DimValue::Value(0.2), DimValue::Value(0.2)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let solid = evaluate_part(&part, &BTreeMap::new()).unwrap();
+        // Build an unwelded box (36 separate vertices) and verify heal_mesh makes it watertight.
+        let solid = mesh_box([0.2, 0.2, 0.2], [0.0; 3]);
         // Explode into triangle soup with flipped first triangle.
         let mut soup_v = Vec::new();
         let mut soup_t = Vec::new();
@@ -1116,7 +1136,7 @@ mod tests {
             }
             soup_tags.push(CadEntityId::face(1, "soup"));
         }
-        let soup = build_evaluated_solid(soup_v, soup_t, soup_tags, 0);
+        let soup = build_evaluated_solid_with_tags(soup_v, soup_t, soup_tags);
         let (healed, rep) = heal_mesh(&soup, 1e-6);
         assert!(rep.is_watertight);
         assert_eq!(healed.verts.len(), 8);

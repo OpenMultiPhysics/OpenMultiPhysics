@@ -922,6 +922,7 @@ pub fn flatten_for_case(p: &Project, case: usize) -> Result<Flat, String> {
         tables: root.tables.clone(),
         scripts: root.scripts.clone(),
         assemblies: root.assemblies.clone(),
+        cad_documents: root.cad_documents.clone(),
     };
     let mut fx =
         Flattener { subs: &root.subs, out, comp_trace: BTreeMap::new(), conn_trace: vec![], stack: vec![], case };

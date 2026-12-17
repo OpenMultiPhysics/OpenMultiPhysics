@@ -1,111 +1,35 @@
-//! Stage 2 Assembly, Joints & Materials UI inside the Geometry Editor.
+//! Stage 2 Physics setup UI inside the Geometry workspace.
+//!
+//! Operates natively on `Project::cad_documents` (`CadDocument::body_physics`, native
+//! `joints_si()`, `convert_cad_document_to_project`, simulation prep, and live auto-linked CAD
+//! parameters via `collect_cad_document_params`) while keeping full compatibility for legacy
+//! `Project::assemblies` (`URDF`/`3MF`/`STL`/`OBJ`).
 
 use super::resolve_material_tint;
 use super::state::*;
+use crate::app::cad_workspace::{self, CachedMaterialRow};
 use crate::app::doc::Doc;
 use crate::app::icons::{self, ui as ic};
-use crate::app::solidcraft_ui;
+use crate::app::numfield;
 use crate::app::theme;
 use crate::app::viewkit;
-use eframe::egui::{self, Color32, RichText, Sense, Stroke, StrokeKind, vec2};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, StrokeKind, vec2};
+use omp::geom::solidcraft_bridge::collect_cad_document_params;
 
-/// Opens a file dialog to import a URDF, 3MF, STL, or OBJ file into `d.project.assemblies`.
-pub(super) fn import_assembly_dialog(d: &mut Doc, out: &mut EditorOut) {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("CAD / Assembly", &["urdf", "xml", "3mf", "stl", "obj"])
-        .pick_file()
-    else {
-        return;
-    };
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
-    let res: Result<omp_cad::AssemblyAsset, String> = match ext.as_str() {
-        "urdf" | "xml" => std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|txt| omp_cad::import_urdf(&txt)),
-        "3mf" => std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| omp_cad::import_3mf(&bytes)),
-        "stl" => std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| omp_cad::import_stl(&bytes))
-            .map(|solid| {
-                let mut asm = omp_cad::AssemblyAsset::new(stem.clone());
-                let mut part = omp_cad::CadPart::new("stl_1", stem.clone());
-                part.add_feature(
-                    "Imported STL",
-                    omp_cad::CadFeatureKind::ImportedMesh {
-                        verts: solid.verts,
-                        tris: solid.tris,
-                        tag: stem.clone(),
-                        face_ids: Vec::new(),
-                    },
-                );
-                asm.parts.push(part);
-                asm.instances.push(omp_cad::PartInstance {
-                    id: "inst_1".into(),
-                    name: stem,
-                    part_id: "stl_1".into(),
-                    transform: omp_cad::Transform3D::identity(),
-                    fixed: false,
-                    material_override: None,
-                    physics_role: omp_cad::PhysicsRole::RigidBody,
-                });
-                asm
-            }),
-        "obj" => std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|txt| omp_cad::import_obj(&txt))
-            .map(|solid| {
-                let mut asm = omp_cad::AssemblyAsset::new(stem.clone());
-                let mut part = omp_cad::CadPart::new("obj_1", stem.clone());
-                part.add_feature(
-                    "Imported OBJ",
-                    omp_cad::CadFeatureKind::ImportedMesh {
-                        verts: solid.verts,
-                        tris: solid.tris,
-                        tag: stem.clone(),
-                        face_ids: Vec::new(),
-                    },
-                );
-                asm.parts.push(part);
-                asm.instances.push(omp_cad::PartInstance {
-                    id: "inst_1".into(),
-                    name: stem,
-                    part_id: "obj_1".into(),
-                    transform: omp_cad::Transform3D::identity(),
-                    fixed: false,
-                    material_override: None,
-                    physics_role: omp_cad::PhysicsRole::RigidBody,
-                });
-                asm
-            }),
-        _ => Err(format!("unsupported extension '.{ext}'")),
-    };
-    match res {
-        Ok(asm) => {
-            d.geom_editor.cad.asm_status = format!(
-                "Imported '{}' ({} parts, {} instances, {} joints)",
-                asm.name,
-                asm.parts.len(),
-                asm.instances.len(),
-                asm.joints.len()
-            );
-            d.geom_editor.cad.asm_eval_cache = eval_assembly_solids(&asm);
-            d.geom_editor.cad.asm_mesh_cache = None;
-            d.project.assemblies.push(asm);
-            d.geom_editor.cad.selected_asm = d.project.assemblies.len() - 1;
-            d.geom_editor.view_target = GeomViewTarget::Assembly;
-            d.geom_editor.cad.interference.clear();
-            d.geom_editor.cad.mate_report = None;
-            d.geom_editor.view3d.fitted = false;
-            out.changed = true;
-            out.discrete_commit = true;
-        }
-        Err(e) => d.geom_editor.cad.asm_status = format!("Import failed: {e}"),
-    }
+/// Asks for a CAD or mesh file to add to the design, as the Import command does.
+fn ask_for_import(ctx: &egui::Context) {
+    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_cad_cmd"), "asm.insert".to_string()));
 }
 
-/// Runs interference & clearance detection on the currently selected assembly.
+/// Looks for bodies that overlap, in the active CAD document or the selected imported assembly.
 pub(super) fn run_interference_check(d: &mut Doc) {
-    if d.project.assemblies.is_empty() {
-        d.geom_editor.cad.asm_status = "No assembly selected to check".into();
+    if d.geom_editor.view_target != GeomViewTarget::Assembly || d.project.assemblies.is_empty() {
+        let Doc { project, geom_editor, .. } = d;
+        let (text, bad) = match cad_workspace::interference_summary(geom_editor, project) {
+            Ok(text) => (text, false),
+            Err(e) => (format!("The overlap check failed: {e}"), true),
+        };
+        geom_editor.cad_ui.set_status(text, bad);
         return;
     }
     let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
@@ -120,15 +44,45 @@ pub(super) fn run_interference_check(d: &mut Doc) {
     d.geom_editor.cad.interference = pairs;
 }
 
-/// Dispatches workflow ribbon assembly commands (`asm.*`, `file.import`, `inspect.*`) in Stage 2.
+fn role_label(r: omp_cad::PhysicsRole) -> &'static str {
+    match r {
+        omp_cad::PhysicsRole::RigidBody => "Rigid body",
+        omp_cad::PhysicsRole::FeSolid => "FE solid",
+        omp_cad::PhysicsRole::FeShell => "FE shell",
+        omp_cad::PhysicsRole::ThermalSolid => "Thermal solid",
+        omp_cad::PhysicsRole::CfdSolid => "CFD obstacle",
+        omp_cad::PhysicsRole::CfdFluid => "CFD fluid",
+        omp_cad::PhysicsRole::Ignore => "Ignore",
+    }
+}
+
+fn next_physics_role(r: omp_cad::PhysicsRole) -> omp_cad::PhysicsRole {
+    match r {
+        omp_cad::PhysicsRole::RigidBody => omp_cad::PhysicsRole::FeSolid,
+        omp_cad::PhysicsRole::FeSolid => omp_cad::PhysicsRole::FeShell,
+        omp_cad::PhysicsRole::FeShell => omp_cad::PhysicsRole::ThermalSolid,
+        omp_cad::PhysicsRole::ThermalSolid => omp_cad::PhysicsRole::CfdSolid,
+        omp_cad::PhysicsRole::CfdSolid => omp_cad::PhysicsRole::CfdFluid,
+        omp_cad::PhysicsRole::CfdFluid => omp_cad::PhysicsRole::Ignore,
+        omp_cad::PhysicsRole::Ignore => omp_cad::PhysicsRole::RigidBody,
+    }
+}
+
+/// Dispatches workflow ribbon Physics setup commands (`asm.*`, `prep.*`, `file.import`, `inspect.*`).
 pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
     match cmd {
-        "asm.insert" | "file.import" => import_assembly_dialog(d, out),
         "asm.standard" => {
             d.geom_editor.stage = GeomEditorStage::SketchCad;
-            solidcraft_ui::dispatch_ribbon_cad_cmd("parts.library", d, out);
+            d.geom_editor.set_status("Use the Design stage toolbar to insert standard CAD parts");
         }
         "asm.joint" => {
+            if cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project).is_some()
+                && d.geom_editor.view_target != GeomViewTarget::Assembly
+            {
+                d.geom_editor.stage = GeomEditorStage::SketchCad;
+                d.geom_editor.set_status("Add the joint here with the Joint command of the Assemble panel. Physics setup lists it afterwards.");
+                return;
+            }
             if d.project.assemblies.is_empty() {
                 let idx = d.project.assemblies.len() + 1;
                 d.project.assemblies.push(omp_cad::AssemblyAsset::new(format!("Assembly {idx}")));
@@ -160,6 +114,8 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
                 frame_origin: origin,
                 axis: [0.0, 0.0, 1.0],
                 axis_b: None,
+                shaft_b: None,
+                flipped: false,
                 limits: None,
                 motor: None,
                 offset_param: None,
@@ -169,10 +125,27 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
             out.changed = true;
             out.discrete_commit = true;
         }
-        "asm.contacts" | "asm.interference" | "inspect.measure" => run_interference_check(d),
+        "asm.interference" | "inspect.measure" => run_interference_check(d),
         "asm.ground" => {
+            if let Some(doc_id) = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project)
+                && d.geom_editor.view_target != GeomViewTarget::Assembly
+            {
+                let Doc { project, geom_editor, .. } = d;
+                cad_workspace::refresh_cached_bodies(geom_editor, project, false);
+                if let Some(body) = selected_cad_body(geom_editor)
+                    && let Some(doc) = project.cad_document_mut(&doc_id)
+                {
+                    let fixed = !doc.body_fixed(&body.name, body.grounded);
+                    doc.edit_body_physics(&body.name, |p| p.fixed = Some(fixed));
+                    let state = if fixed { "Grounded" } else { "Ungrounded" };
+                    geom_editor.cad_ui.set_status(format!("{state} '{}'", body.name), false);
+                    out.changed = true;
+                    out.discrete_commit = true;
+                    return;
+                }
+            }
             if d.project.assemblies.is_empty() {
-                d.geom_editor.cad.asm_status = "No assembly part to ground".into();
+                d.geom_editor.cad.asm_status = "No body or assembly part to ground".into();
                 return;
             }
             let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
@@ -192,8 +165,24 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
             out.discrete_commit = true;
         }
         "asm.role" => {
+            if let Some(doc_id) = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project)
+                && d.geom_editor.view_target != GeomViewTarget::Assembly
+            {
+                let Doc { project, geom_editor, .. } = d;
+                cad_workspace::refresh_cached_bodies(geom_editor, project, false);
+                if let Some(body) = selected_cad_body(geom_editor)
+                    && let Some(doc) = project.cad_document_mut(&doc_id)
+                {
+                    let role = next_physics_role(doc.body_role(&body.name, body.is_surface));
+                    doc.edit_body_physics(&body.name, |p| p.physics_role = Some(role));
+                    geom_editor.cad_ui.set_status(format!("Set '{}' role to {}", body.name, role_label(role)), false);
+                    out.changed = true;
+                    out.discrete_commit = true;
+                    return;
+                }
+            }
             if d.project.assemblies.is_empty() {
-                d.geom_editor.cad.asm_status = "No assembly part to assign a physics role".into();
+                d.geom_editor.cad.asm_status = "No body or assembly part to assign a physics role".into();
                 return;
             }
             let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
@@ -204,24 +193,56 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
             }
             let ii = d.geom_editor.cad.selected_inst.unwrap_or(0).min(asm.instances.len() - 1);
             d.geom_editor.cad.selected_inst = Some(ii);
-            let next = match asm.instances[ii].physics_role {
-                omp_cad::PhysicsRole::RigidBody => omp_cad::PhysicsRole::FeSolid,
-                omp_cad::PhysicsRole::FeSolid => omp_cad::PhysicsRole::FeShell,
-                omp_cad::PhysicsRole::FeShell => omp_cad::PhysicsRole::ThermalSolid,
-                omp_cad::PhysicsRole::ThermalSolid => omp_cad::PhysicsRole::CfdSolid,
-                omp_cad::PhysicsRole::CfdSolid => omp_cad::PhysicsRole::CfdFluid,
-                omp_cad::PhysicsRole::CfdFluid => omp_cad::PhysicsRole::Ignore,
-                omp_cad::PhysicsRole::Ignore => omp_cad::PhysicsRole::RigidBody,
-            };
-            asm.instances[ii].physics_role = next;
-            d.geom_editor.cad.asm_status = format!("Set '{}' role to {next:?}", asm.instances[ii].name);
+            asm.instances[ii].physics_role = next_physics_role(asm.instances[ii].physics_role);
+            d.geom_editor.cad.asm_status = format!(
+                "Set '{}' role to {}",
+                asm.instances[ii].name,
+                role_label(asm.instances[ii].physics_role)
+            );
             out.changed = true;
             out.discrete_commit = true;
+        }
+        "prep.defeature" | "prep.midsurface" | "prep.beam" | "prep.enclosure" => {
+            let Doc { project, geom_editor, .. } = d;
+            cad_workspace::refresh_cached_bodies(geom_editor, project, false);
+            if let Some(body) = selected_cad_body(geom_editor) {
+                let mat_id = cad_workspace::resolve_active_cad_doc_id(geom_editor, project)
+                    .and_then(|id| project.cad_document(&id))
+                    .and_then(|doc| doc.body_material(&body.name).map(str::to_string));
+                let res = match cmd {
+                    "prep.defeature" => cad_workspace::run_prep_defeature(
+                        &body,
+                        geom_editor.cad_ui.defeature_min_area,
+                        geom_editor.cad_ui.defeature_max_fillet_r,
+                        mat_id.as_deref(),
+                        project,
+                    ),
+                    "prep.midsurface" => cad_workspace::run_prep_midsurface(
+                        &body,
+                        geom_editor.cad_ui.midsurface_max_t,
+                        mat_id.as_deref(),
+                        project,
+                    ),
+                    "prep.beam" => cad_workspace::run_prep_beam(&body, project),
+                    _ => cad_workspace::run_prep_fluid(&body, geom_editor.cad_ui.enclosure_pad, project),
+                };
+                match res {
+                    Ok(msg) => {
+                        geom_editor.cad_ui.prep_log = msg.clone();
+                        geom_editor.cad_ui.set_status(msg, false);
+                        out.changed = true;
+                        out.discrete_commit = true;
+                    }
+                    Err(e) => geom_editor.cad_ui.set_status(format!("Prep failed: {e}"), true),
+                }
+            } else {
+                geom_editor.cad_ui.set_status("Select a CAD body first for simulation prep", true);
+            }
         }
         "inspect.section" => {
             d.geom_editor.view3d.ortho = !d.geom_editor.view3d.ortho;
             d.geom_editor.cad.asm_status = if d.geom_editor.view3d.ortho {
-                "Orthographic inspection view enabled (open CAD stage for section plane)".into()
+                "Orthographic inspection view enabled".into()
             } else {
                 "Perspective view restored".into()
             };
@@ -230,50 +251,581 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
     }
 }
 
-/// Renders the rolled-in Assembly, Joints & Materials inspector inside the unified right-docked
-/// CAD inspector panel (no separate page or window).
+fn selected_cad_body(st: &GeomEditorState) -> Option<solidcraft_embed::BodyTessSi> {
+    if let Some(ref name) = st.cad_ui.selected_body_name
+        && let Some(b) = st.cad_ui.cached_bodies.iter().find(|b| &b.name == name)
+    {
+        return Some(b.clone());
+    }
+    st.cad_ui.cached_bodies.first().cloned()
+}
+
+/// Renders the Stage 2 Physics setup inspector inside the right-docked inspector panel.
 pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
     let dark = ui.visuals().dark_mode;
-    let mat_rows: Vec<solidcraft_ui::CachedMaterialRow> = solidcraft_ui::cached_material_rows(
+    let mat_rows: Vec<CachedMaterialRow> = cad_workspace::cached_material_rows(
         &d.project,
-        &mut d.geom_editor.solidcraft.mat_cache_key,
-        &mut d.geom_editor.solidcraft.mat_cache,
+        &mut d.geom_editor.cad_ui.mat_cache_key,
+        &mut d.geom_editor.cad_ui.mat_cache,
     )
     .to_vec();
 
+    let active_cad_id = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project);
+    let show_cad_doc = active_cad_id.is_some() && d.geom_editor.view_target != GeomViewTarget::Assembly;
+
+    if show_cad_doc && let Some(doc_id) = active_cad_id {
+        cad_doc_physics_inspector(ui, d, &doc_id, &mat_rows, out);
+        return;
+    }
+
+    legacy_assembly_inspector(ui, d, &mat_rows, dark, out);
+}
+
+/// "Convert to model" and "Import CAD file…", above the scrolled part of the panel.
+pub(super) fn cad_doc_actions(ui: &mut egui::Ui, d: &mut Doc, dark: bool) {
+    let accent_bg = theme::solid_accent_bg(dark);
+    let accent_fg = theme::on_solid(accent_bg);
     ui.horizontal_wrapped(|ui| {
-        if ui.button("+ New assembly").clicked() {
-            let idx = d.project.assemblies.len() + 1;
-            d.project.assemblies.push(omp_cad::AssemblyAsset::new(format!("Assembly {idx}")));
-            d.geom_editor.cad.selected_asm = d.project.assemblies.len() - 1;
-            d.geom_editor.view_target = GeomViewTarget::Assembly;
-            d.geom_editor.cad.asm_eval_cache.clear();
-            d.geom_editor.cad.asm_mesh_cache = None;
-            out.changed = true;
-            out.discrete_commit = true;
-        }
         if ui
-            .button("Import URDF / 3MF / STL / OBJ…")
-            .on_hover_text("Import a robot/mechanism URDF, 3MF assembly, or STL/OBJ mesh into project assemblies")
+            .add(egui::Button::new(RichText::new("Convert to model").color(accent_fg).strong()).fill(accent_bg))
+            .on_hover_text("Convert this CAD document into wired bodies, joints, and motors on the model map")
             .clicked()
         {
-            import_assembly_dialog(d, out);
+            d.geom_editor.cad_ui.confirm_convert = true;
+        }
+        if ui
+            .button("Import CAD file…")
+            .on_hover_text("Add a STEP, IGES, FreeCAD, Rhino or mesh file to this design")
+            .clicked()
+        {
+            ask_for_import(ui.ctx());
+        }
+    });
+    ui.separator();
+}
+
+/// Native `CadDocument` Physics setup inspector:
+/// - physics of each body (material, role, fixed)
+/// - CAD joints and their motors
+/// - Live auto-linked CAD parameters (`collect_cad_document_params`, read-only)
+/// - Simulation prep (`defeature`, `midsurface`, `beam`, `fluid`)
+fn cad_doc_physics_inspector(
+    ui: &mut egui::Ui,
+    d: &mut Doc,
+    doc_id: &str,
+    mat_rows: &[CachedMaterialRow],
+    out: &mut EditorOut,
+) {
+    {
+        let Doc { project, geom_editor, .. } = d;
+        cad_workspace::refresh_cached_bodies(geom_editor, project, false);
+    }
+
+    let bodies = d.geom_editor.cad_ui.cached_bodies.clone();
+    // a joint of a sub-assembly that is placed several times is listed once
+    let joints: Vec<_> = d.geom_editor.cad_ui.cached_joints.iter().filter(|j| j.copy == 0).cloned().collect();
+    let mut adopt_mat_ids: Vec<String> = Vec::new();
+
+    // Default material for bodies without per-occurrence override
+    {
+        let Doc { project, geom_editor, .. } = d;
+        if let Some(doc) = project.cad_document_mut(doc_id) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Default material").small().strong());
+                let cur_lbl = doc
+                    .default_material_id
+                    .as_deref()
+                    .and_then(|id| mat_rows.iter().find(|r| r.id == id).map(|r| r.name.as_str()).or(Some(id)))
+                    .unwrap_or("Unassigned (7850 kg/m³)")
+                    .to_owned();
+                if let Some(p) = material_menu(
+                    ui,
+                    ("cad_doc_def_mat", doc_id),
+                    short_name(&cur_lbl),
+                    doc.default_material_id.as_deref(),
+                    Some("Unassigned"),
+                    &mut geom_editor.cad_ui.material_filter,
+                    mat_rows,
+                ) {
+                    adopt_mat_ids.extend(p.id.clone().filter(|_| p.adopt));
+                    doc.default_material_id = p.id;
+                    geom_editor.cad_ui.material_changed = true;
+                    out.changed = true;
+                    out.discrete_commit = true;
+                }
+            });
+        }
+    }
+
+    // ---- 1. Bodies ----
+    ui.separator();
+    egui::CollapsingHeader::new(RichText::new(format!("Bodies and physics ({})", bodies.len())).strong())
+        .id_salt(("cad_phys_bodies", doc_id))
+        .default_open(true)
+        .show(ui, |ui| {
+            if bodies.is_empty() {
+                ui.label(
+                    RichText::new("No solid bodies in this CAD document yet. Create geometry in the Design stage.")
+                        .small()
+                        .weak(),
+                );
+                return;
+            }
+            let Doc { project, geom_editor, .. } = d;
+            if let Some(doc) = project.cad_document_mut(doc_id) {
+                for (bi, body) in bodies.iter().enumerate() {
+                    let is_sel = geom_editor.cad_ui.selected_body_name.as_deref() == Some(body.name.as_str());
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(is_sel, RichText::new(&body.name).strong())
+                                .on_hover_text(format!(
+                                    "{} m³, {} m², {} faces",
+                                    omp::model::fmt_num(body.volume_m3),
+                                    omp::model::fmt_num(body.area_m2),
+                                    body.faces_count
+                                ))
+                                .clicked()
+                            {
+                                geom_editor.cad_ui.selected_body_name = Some(body.name.clone());
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut fixed = doc.body_fixed(&body.name, body.grounded);
+                                if ui
+                                    .checkbox(&mut fixed, "Fixed")
+                                    .on_hover_text("Attached to the ground in the model")
+                                    .changed()
+                                {
+                                    doc.edit_body_physics(&body.name, |p| p.fixed = Some(fixed));
+                                    out.changed = true;
+                                    out.discrete_commit = true;
+                                }
+                            });
+                        });
+                        egui::Grid::new(("cad_body_grid", doc_id, bi)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Simulate as").small().weak());
+                            let role = doc.body_role(&body.name, body.is_surface);
+                            let mut new_role = role;
+                            egui::ComboBox::from_id_salt(("cad_body_role", doc_id, bi))
+                                .selected_text(role_label(role))
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for r in [
+                                        omp_cad::PhysicsRole::RigidBody,
+                                        omp_cad::PhysicsRole::FeSolid,
+                                        omp_cad::PhysicsRole::FeShell,
+                                        omp_cad::PhysicsRole::ThermalSolid,
+                                        omp_cad::PhysicsRole::CfdSolid,
+                                        omp_cad::PhysicsRole::CfdFluid,
+                                        omp_cad::PhysicsRole::Ignore,
+                                    ] {
+                                        ui.selectable_value(&mut new_role, r, role_label(r));
+                                    }
+                                });
+                            if new_role != role {
+                                doc.edit_body_physics(&body.name, |p| p.physics_role = Some(new_role));
+                                out.changed = true;
+                                out.discrete_commit = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Material").small().weak());
+                            let own = doc.body_physics.get(&body.name).and_then(|p| p.material_id.clone());
+                            let name_of = |id: &str| {
+                                mat_rows.iter().find(|r| r.id == id).map_or_else(|| id.to_owned(), |r| r.name.clone())
+                            };
+                            let label = match (&own, doc.default_material_id.as_deref()) {
+                                (Some(id), _) => name_of(id),
+                                (None, Some(id)) => format!("Default ({})", name_of(id)),
+                                (None, None) => "Default".to_owned(),
+                            };
+                            if let Some(p) = material_menu(
+                                ui,
+                                ("cad_body_mat", doc_id, bi),
+                                short_name(&label),
+                                own.as_deref(),
+                                Some("Default of the document"),
+                                &mut geom_editor.cad_ui.material_filter,
+                                mat_rows,
+                            ) {
+                                adopt_mat_ids.extend(p.id.clone().filter(|_| p.adopt));
+                                doc.edit_body_physics(&body.name, |b| b.material_id = p.id);
+                                geom_editor.cad_ui.material_changed = true;
+                                out.changed = true;
+                                out.discrete_commit = true;
+                            }
+                            ui.end_row();
+                        });
+                    });
+                }
+            }
+        });
+
+    for mid in adopt_mat_ids {
+        omp::materials::adopt_package_material(&mut d.project.materials, &mut d.project.tables, &mid);
+    }
+    if std::mem::take(&mut d.geom_editor.cad_ui.material_changed) {
+        omp::geom::solidcraft_bridge::sync_cad_document_bodies(&mut d.project, doc_id, &bodies);
+    }
+
+    // ---- 2. Native CAD Joints (from SolidCraft joints_si()) ----
+    ui.separator();
+    egui::CollapsingHeader::new(RichText::new(format!("CAD joints ({})", joints.len())).strong())
+        .id_salt(("cad_phys_joints", doc_id))
+        .default_open(!joints.is_empty())
+        .show(ui, |ui| {
+            if joints.is_empty() {
+                ui.label(
+                    RichText::new("No assembly joints defined in this CAD document. Add joints in the Design stage.")
+                        .small()
+                        .weak(),
+                );
+            } else {
+                let Some(doc) = d.project.cad_document_mut(doc_id) else { return };
+                for (ji, j) in joints.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let name = if j.name.is_empty() { format!("Joint {}", ji + 1) } else { j.name.clone() };
+                        ui.label(RichText::new(name).strong());
+                        ui.label(RichText::new(j.kind.replace('_', " ")).small().weak());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if j.suppressed {
+                                ui.label(RichText::new("Suppressed").small().weak());
+                                return;
+                            }
+                            let linear = matches!(j.kind.as_str(), "slider" | "cylindrical");
+                            if !linear && j.kind != "revolute" {
+                                return; // a motor needs one axis to act about or along
+                            }
+                            let mut on = doc.joint_motors.contains_key(&j.id);
+                            if ui.checkbox(&mut on, "Motor").changed() {
+                                if on {
+                                    let kind = if linear {
+                                        omp_cad::JointMotorKind::Linear
+                                    } else {
+                                        omp_cad::JointMotorKind::Rotational
+                                    };
+                                    doc.joint_motors.insert(
+                                        j.id,
+                                        omp_cad::JointMotorSpec { kind, mode: "Speed".into(), value: 1.0 },
+                                    );
+                                } else {
+                                    doc.joint_motors.remove(&j.id);
+                                }
+                                out.changed = true;
+                                out.discrete_commit = true;
+                            }
+                        });
+                    });
+                    if let Some(mot) = doc.joint_motors.get_mut(&j.id).filter(|_| !j.suppressed) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            let modes: &[(&str, &str)] = match mot.kind {
+                                omp_cad::JointMotorKind::Rotational => {
+                                    &[("Angle", "rad"), ("Speed", "rad/s"), ("Torque", "N·m")]
+                                }
+                                omp_cad::JointMotorKind::Linear => &[("Position", "m"), ("Speed", "m/s"), ("Force", "N")],
+                            };
+                            let before = mot.mode.clone();
+                            egui::ComboBox::from_id_salt(("cad_joint_mmode", doc_id, j.id))
+                                .selected_text(&mot.mode)
+                                .width(84.0)
+                                .show_ui(ui, |ui| {
+                                    for (m, _) in modes {
+                                        ui.selectable_value(&mut mot.mode, (*m).to_string(), *m);
+                                    }
+                                });
+                            let unit = modes.iter().find(|(m, _)| *m == mot.mode).map_or("", |(_, u)| *u);
+                            let r = numfield::bounded_drag(ui, &mut mot.value, -1e9, 1e9, |dv| dv.speed(0.1));
+                            ui.label(RichText::new(unit).small().weak());
+                            if mot.mode != before || r.changed() {
+                                out.changed = true;
+                            }
+                            if mot.mode != before || r.drag_stopped() || r.lost_focus() {
+                                out.discrete_commit = true;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+    // ---- 2b. Closed sketches that can be used as 2D geometry ----
+    let sketches: Vec<(u64, String)> =
+        d.geom_editor.cad_ui.cached_sketches.iter().map(|a| (a.feature_id, a.name.clone())).collect();
+    if !sketches.is_empty() {
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new(format!("Sketches ({})", sketches.len())).strong())
+            .id_salt(("cad_phys_sketches", doc_id))
+            .default_open(bodies.is_empty())
+            .show(ui, |ui| {
+                for (id, name) in &sketches {
+                    let used = d.project.geometries.iter().find(|g| {
+                        g.cad_source.as_ref().is_some_and(|s| {
+                            s.doc_id == doc_id
+                                && matches!(&s.target, omp::geom::CadSourceTarget::SketchProfile { sketch_feature_id, .. }
+                                    if sketch_feature_id == id)
+                        })
+                    });
+                    let used = used.map(|g| g.id);
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match used {
+                            Some(g) => {
+                                if ui.link("Show the 2D geometry").clicked() {
+                                    d.geom_editor.selected_asset = Some(g);
+                                    d.geom_editor.view_target = GeomViewTarget::Asset;
+                                    d.geom_editor.stage = GeomEditorStage::MeshingInterfaces;
+                                    d.geom_sub = crate::app::ribbon::GeomSubView::Mesh;
+                                }
+                            }
+                            None => {
+                                if ui
+                                    .button("Use as 2D geometry")
+                                    .on_hover_text("For plane, axisymmetric and shell parts. It follows the sketch.")
+                                    .clicked()
+                                {
+                                    let Doc { project, geom_editor, .. } = &mut *d;
+                                    if cad_workspace::use_sketch_as_geometry(geom_editor, project, *id).is_some() {
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+    }
+
+    // ---- 3. Auto-linked CAD parameters (read-only live list; NO manual Expose/Pull buttons) ----
+    ui.separator();
+    let linked_params = collect_cad_document_params(&d.project);
+    egui::CollapsingHeader::new(RichText::new(format!("Linked parameters ({})", linked_params.len())).strong())
+        .id_salt(("cad_phys_params", doc_id))
+        .default_open(!linked_params.is_empty())
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("CAD parameters are linked automatically to Study case parameters.")
+                    .small()
+                    .weak(),
+            );
+            if linked_params.is_empty() {
+                ui.label(RichText::new("No named parameters in the CAD document yet.").small().weak());
+            } else {
+                egui::Grid::new(("cad_phys_params_grid", doc_id))
+                    .striped(true)
+                    .spacing([8.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").strong().small());
+                        ui.label(RichText::new("Value").strong().small());
+                        ui.label(RichText::new("Unit").strong().small());
+                        ui.label(RichText::new("Source").strong().small());
+                        ui.end_row();
+                        for (name, val, unit, src_doc_id) in &linked_params {
+                            let doc_lbl = d
+                                .project
+                                .cad_document(src_doc_id)
+                                .map(|c| c.name.as_str())
+                                .unwrap_or(src_doc_id.as_str());
+                            ui.label(RichText::new(name).small().monospace());
+                            ui.label(RichText::new(omp::model::fmt_num(*val)).small().monospace());
+                            ui.label(RichText::new(unit).small().weak());
+                            ui.label(RichText::new(doc_lbl).small().weak());
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+
+    // ---- 4. Simulation prep (Defeature, Mid-surface, Beam centerline, Fluid enclosure) ----
+    ui.separator();
+    egui::CollapsingHeader::new(RichText::new("Simulation prep").strong())
+        .id_salt(("cad_phys_prep", doc_id))
+        .default_open(false)
+        .show(ui, |ui| {
+            let target_lbl = d
+                .geom_editor
+                .cad_ui
+                .selected_body_name
+                .as_deref()
+                .unwrap_or("(no body)");
+            ui.label(RichText::new(format!("Target body: {target_lbl}")).small().weak());
+            egui::Grid::new(("cad_phys_prep_grid", doc_id))
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Defeature min area [m²]").small());
+                    numfield::bounded_sci(ui, &mut d.geom_editor.cad_ui.defeature_min_area, 1e-10, 1.0, 1e-6);
+                    ui.end_row();
+                    ui.label(RichText::new("Max fillet radius [m]").small());
+                    numfield::bounded_drag(ui, &mut d.geom_editor.cad_ui.defeature_max_fillet_r, 1e-5, 1.0, |dv| {
+                        dv.speed(0.0005).max_decimals(5)
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Mid-surface max t [m]").small());
+                    numfield::bounded_drag(ui, &mut d.geom_editor.cad_ui.midsurface_max_t, 1e-4, 1.0, |dv| {
+                        dv.speed(0.001).max_decimals(4)
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Enclosure pad [m]").small());
+                    ui.horizontal(|ui| {
+                        for c in &mut d.geom_editor.cad_ui.enclosure_pad {
+                            numfield::bounded_drag(ui, c, 0.0, 100.0, |dv| dv.speed(0.01).max_decimals(3));
+                        }
+                    });
+                    ui.end_row();
+                });
+            let mut prep_cmd: Option<&'static str> = None;
+            ui.horizontal_wrapped(|ui| {
+                let enabled = !bodies.is_empty();
+                if ui.add_enabled(enabled, egui::Button::new("Defeature").small()).clicked() {
+                    prep_cmd = Some("prep.defeature");
+                }
+                if ui.add_enabled(enabled, egui::Button::new("Mid-surface").small()).clicked() {
+                    prep_cmd = Some("prep.midsurface");
+                }
+                if ui.add_enabled(enabled, egui::Button::new("Beam").small()).clicked() {
+                    prep_cmd = Some("prep.beam");
+                }
+                if ui.add_enabled(enabled, egui::Button::new("Fluid enclosure").small()).clicked() {
+                    prep_cmd = Some("prep.enclosure");
+                }
+            });
+            if let Some(cmd) = prep_cmd {
+                dispatch_asm_cmd(cmd, d, out);
+            }
+            if !d.geom_editor.cad_ui.prep_log.is_empty() {
+                ui.label(RichText::new(&d.geom_editor.cad_ui.prep_log).small().weak());
+            }
+        });
+}
+
+/// What was chosen in [`material_menu`]: a material, or `None` for the default one. `adopt`: the material comes from a
+/// library and has to be added to the project.
+pub(super) struct PickedMaterial {
+    pub id: Option<String>,
+    pub adopt: bool,
+}
+
+/// `name`, shortened so that its button doesn't widen the panel.
+fn short_name(name: &str) -> String {
+    const MAX: usize = 28;
+    if name.chars().count() <= MAX {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MAX - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
+/// Button `label` with a searchable list of materials. `default_label` adds an entry that clears the choice.
+pub(super) fn material_menu(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug + Copy,
+    label: impl Into<RichText>,
+    current: Option<&str>,
+    default_label: Option<&str>,
+    filter: &mut String,
+    mat_rows: &[CachedMaterialRow],
+) -> Option<PickedMaterial> {
+    let mut picked = None;
+    let border_col = theme::border_default(ui.visuals().dark_mode);
+    // the search field is inside the menu: only a choice or a click outside closes it
+    let menu = egui::containers::menu::MenuButton::new(label.into()).config(
+        egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+    );
+    let (button, _) = menu.ui(ui, |ui| {
+        ui.set_width(300.0);
+        let search = egui::Id::unique(("mat_pick_search", id_salt));
+        viewkit::search_box(ui, search, filter, "Search materials…", None);
+        ui.separator();
+        let q = filter.trim().to_ascii_lowercase();
+        let found = |r: &&CachedMaterialRow| {
+            q.is_empty() || r.name.to_ascii_lowercase().contains(&q) || r.id.to_ascii_lowercase().contains(&q)
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(("mat_pick_scroll", id_salt))
+            .max_height(260.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if let Some(text) = default_label.filter(|_| q.is_empty())
+                    && ui.selectable_label(current.is_none(), text).clicked()
+                {
+                    picked = Some(PickedMaterial { id: None, adopt: false });
+                }
+                let mut none = true;
+                for row in mat_rows.iter().filter(found) {
+                    none = false;
+                    ui.horizontal(|ui| {
+                        let (sr, _) = ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
+                        ui.painter().rect_filled(sr, 2.0, row.swatch);
+                        ui.painter().rect_stroke(sr, 2.0, Stroke::new(1.0, border_col), StrokeKind::Inside);
+                        let on = current == Some(row.id.as_str());
+                        let source = if row.is_project { Some("in this project") } else { row.package.as_deref() };
+                        let hint = format!("{:.0} kg/m³{}", row.rho, source.map(|s| format!(", {s}")).unwrap_or_default());
+                        if ui.selectable_label(on, &row.name).on_hover_text(hint).clicked() {
+                            picked = Some(PickedMaterial { id: Some(row.id.clone()), adopt: !row.is_project });
+                        }
+                    });
+                }
+                if none {
+                    ui.label(RichText::new("No material matches").small().weak());
+                }
+            });
+        if picked.is_some() {
+            filter.clear();
+            ui.close();
+        }
+    });
+    if button.clicked() {
+        filter.clear();
+        ui.memory_mut(|m| m.request_focus(egui::Id::unique(("mat_pick_search", id_salt))));
+    }
+    picked
+}
+
+/// Legacy `AssemblyAsset` Physics setup inspector (for imported URDF / 3MF / STL / OBJ assemblies).
+fn legacy_assembly_inspector(
+    ui: &mut egui::Ui,
+    d: &mut Doc,
+    mat_rows: &[CachedMaterialRow],
+    dark: bool,
+    out: &mut EditorOut,
+) {
+    if d.project.assemblies.is_empty() {
+        let selected = d.geom_editor.selected_asset.and_then(|id| d.project.geometry(id)).map(|g| (g.id, g.name.clone(), g.dim));
+        match selected {
+            Some((id, name, dim)) if dim != omp::geom::GeomDim::D1 => {
+                ui.label(format!(
+                    "Materials, roles and joints are set here for the bodies of a CAD design. '{name}' is not one yet."
+                ));
+                ui.label(RichText::new("Its components keep their own materials on the model map.").small().weak());
+                ui.add_space(4.0);
+                if ui
+                    .button("Edit in CAD")
+                    .on_hover_text("Turn the features of this geometry into a CAD design. The model keeps using the same geometry.")
+                    .clicked()
+                {
+                    d.geom_editor.edit_in_cad = Some(id);
+                }
+            }
+            _ => {
+                ui.label("Materials, roles and joints are set here for the bodies of a CAD design. Start one in Design.");
+            }
+        }
+        ui.add_space(8.0);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Import CAD file…")
+            .on_hover_text("Add a STEP, IGES, FreeCAD, Rhino or mesh file. Robots (URDF, MJCF) are imported with File > Import Robot.")
+            .clicked()
+        {
+            ask_for_import(ui.ctx());
         }
     });
 
-    if !d.geom_editor.cad.asm_status.is_empty() {
-        ui.label(RichText::new(&d.geom_editor.cad.asm_status).small().color(theme::accent(dark)));
-    }
-
     if d.project.assemblies.is_empty() {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "No assemblies yet. Click '+ New assembly', 'Import URDF / 3MF / STL / OBJ…', or create a 3D CAD part.",
-            )
-            .small()
-            .weak(),
-        );
         return;
     }
 
@@ -327,11 +879,9 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
         d.geom_editor.cad.mate_report = Some(rep);
     }
 
-    // ---- Assembly Tree: Instances & Searchable Material Assignment ----
     ui.separator();
     let mut adopt_mat_ids: Vec<String> = Vec::new();
     let asm = &mut d.project.assemblies[ai];
-    let border_col = theme::border_default(dark);
     egui::CollapsingHeader::new(RichText::new(format!("Part instances ({})", asm.instances.len())).strong())
         .id_salt(("cad_s2_insts", ai))
         .default_open(true)
@@ -346,23 +896,14 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                         if ui.selectable_label(sel, RichText::new(&inst.name).strong()).clicked() {
                             d.geom_editor.cad.selected_inst = Some(ii);
                         }
-                        if ui.checkbox(&mut inst.fixed, "fixed").changed() {
+                        if ui.checkbox(&mut inst.fixed, "Fixed").changed() {
                             d.geom_editor.cad.asm_mesh_cache = None;
                             out.changed = true;
                         }
-                        let role_lbl = |r: omp_cad::PhysicsRole| match r {
-                            omp_cad::PhysicsRole::RigidBody => "RigidBody",
-                            omp_cad::PhysicsRole::FeSolid => "FeSolid",
-                            omp_cad::PhysicsRole::FeShell => "FeShell",
-                            omp_cad::PhysicsRole::ThermalSolid => "ThermalSolid",
-                            omp_cad::PhysicsRole::CfdSolid => "CfdSolid",
-                            omp_cad::PhysicsRole::CfdFluid => "CfdFluid",
-                            omp_cad::PhysicsRole::Ignore => "Ignore",
-                        };
                         let prev_r = inst.physics_role;
                         egui::ComboBox::from_id_salt(("cad_s2_role", ai, ii))
-                            .selected_text(role_lbl(inst.physics_role))
-                            .width(92.0)
+                            .selected_text(role_label(inst.physics_role))
+                            .width(96.0)
                             .show_ui(ui, |ui| {
                                 for r in [
                                     omp_cad::PhysicsRole::RigidBody,
@@ -373,7 +914,7 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                                     omp_cad::PhysicsRole::CfdFluid,
                                     omp_cad::PhysicsRole::Ignore,
                                 ] {
-                                    ui.selectable_value(&mut inst.physics_role, r, role_lbl(r));
+                                    ui.selectable_value(&mut inst.physics_role, r, role_label(r));
                                 }
                             });
                         if inst.physics_role != prev_r {
@@ -388,70 +929,21 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                             .and_then(|id| mat_rows.iter().find(|r| r.id == id).map(|r| r.name.as_str()).or(Some(id)))
                             .unwrap_or("Unassigned (7850 kg/m³)")
                             .to_owned();
-                        ui.menu_button(cur_mat_label, |ui| {
-                            ui.set_min_width(240.0);
-                            viewkit::search_box(
-                                ui,
-                                egui::Id::unique(("cad_s2_mat_search", ai, ii)),
-                                &mut d.geom_editor.cad.mat_filter,
-                                "Search materials…",
-                                None,
-                            );
-                            let q = d.geom_editor.cad.mat_filter.trim().to_ascii_lowercase();
-                            if ui.selectable_label(inst.material_override.is_none(), "Unassigned (7850 kg/m³)").clicked()
-                            {
-                                inst.material_override = None;
-                                d.geom_editor.cad.asm_mesh_cache = None;
-                                out.changed = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            egui::ScrollArea::vertical()
-                                .id_salt(("cad_s2_mat_scroll", ai, ii))
-                                .max_height(220.0)
-                                .show(ui, |ui| {
-                                    for row in &mat_rows {
-                                        if !q.is_empty()
-                                            && !row.name.to_ascii_lowercase().contains(&q)
-                                            && !row.id.to_ascii_lowercase().contains(&q)
-                                        {
-                                            continue;
-                                        }
-                                        let on = inst.material_override.as_deref() == Some(row.id.as_str());
-                                        let mut clicked = false;
-                                        ui.horizontal(|ui| {
-                                            let (sr, _) = ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
-                                            ui.painter().rect_filled(sr, 2.0, row.swatch);
-                                            ui.painter().rect_stroke(
-                                                sr,
-                                                2.0,
-                                                Stroke::new(1.0, border_col),
-                                                StrokeKind::Inside,
-                                            );
-                                            let tag = if row.is_project {
-                                                " [Proj]".to_string()
-                                            } else {
-                                                row.package.as_ref().map(|p| format!(" [{p}]")).unwrap_or_default()
-                                            };
-                                            if ui
-                                                .selectable_label(on, format!("{}{tag} · {:.0} kg/m³", row.name, row.rho))
-                                                .clicked()
-                                            {
-                                                clicked = true;
-                                            }
-                                        });
-                                        if clicked {
-                                            inst.material_override = Some(row.id.clone());
-                                            if !row.is_project {
-                                                adopt_mat_ids.push(row.id.clone());
-                                            }
-                                            d.geom_editor.cad.asm_mesh_cache = None;
-                                            out.changed = true;
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                        });
+                        if let Some(p) = material_menu(
+                            ui,
+                            ("cad_s2_mat", ai, ii),
+                            short_name(&cur_mat_label),
+                            inst.material_override.as_deref(),
+                            Some("Unassigned"),
+                            &mut d.geom_editor.cad.mat_filter,
+                            mat_rows,
+                        ) {
+                            adopt_mat_ids.extend(p.id.clone().filter(|_| p.adopt));
+                            inst.material_override = p.id;
+                            d.geom_editor.cad.asm_mesh_cache = None;
+                            out.changed = true;
+                            out.discrete_commit = true;
+                        }
                     });
                 });
             }
@@ -461,7 +953,6 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
     }
     let asm = &mut d.project.assemblies[ai];
 
-    // ---- Assembly Joints / Mates ----
     ui.separator();
     egui::CollapsingHeader::new(RichText::new(format!("Joints and mates ({})", asm.joints.len())).strong())
         .id_salt(("cad_s2_joints", ai))
@@ -510,13 +1001,15 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                             frame_origin: origin,
                             axis: [0.0, 0.0, 1.0],
                             axis_b: None,
+                            shaft_b: None,
+                            flipped: false,
                             limits: None,
                             motor: None,
                             offset_param: None,
                             source_mate: format!("GUI {tag}"),
                         });
                     };
-                    if ui.small_button("+ Revolute").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("+ Revolute")).clicked() {
                         add_joint(
                             asm,
                             omp_cad::JointKind::Revolute,
@@ -526,7 +1019,7 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                         );
                         out.changed = true;
                     }
-                    if ui.small_button("+ Prismatic").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("+ Prismatic")).clicked() {
                         add_joint(
                             asm,
                             omp_cad::JointKind::Prismatic,
@@ -536,7 +1029,7 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                         );
                         out.changed = true;
                     }
-                    if ui.small_button("+ Fixed").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("+ Fixed")).clicked() {
                         add_joint(
                             asm,
                             omp_cad::JointKind::Fixed,
@@ -561,7 +1054,7 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
                         ))
                         .small(),
                     );
-                    if ui.small_button("×").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
                         rm_j = Some(ji);
                     }
                 });
@@ -572,7 +1065,6 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
             }
         });
 
-    // ---- Inline Mate Migration & Interference Reports ----
     if let Some(rep) = &d.geom_editor.cad.mate_report {
         ui.separator();
         egui::CollapsingHeader::new(RichText::new("Mate migration and mobility").strong())
@@ -658,7 +1150,7 @@ pub(crate) fn assembly_inspector_contents(ui: &mut egui::Ui, d: &mut Doc, out: &
     }
 }
 
-/// Shows the unified "Convert to OMP model" confirmation modal for the selected assembly.
+/// Shows the "Convert to model" dialog for the selected legacy assembly.
 pub(crate) fn show_assembly_convert_modal(ctx: &egui::Context, d: &mut Doc, out: &mut EditorOut) {
     if !d.geom_editor.cad.confirm_convert || d.project.assemblies.is_empty() {
         return;
@@ -669,20 +1161,18 @@ pub(crate) fn show_assembly_convert_modal(ctx: &egui::Context, d: &mut Doc, out:
     let n_joints = asm.joints.len();
     let n_motors = asm.joints.iter().filter(|j| j.motor.is_some()).count();
     let asm_name = asm.name.clone();
-    if let Some(choice) = solidcraft_ui::show_unified_convert_modal(
+    if let Some(choice) = cad_workspace::show_unified_convert_modal(
         ctx,
         "stage2",
         &asm_name,
-        n_bodies,
-        n_joints,
-        n_motors,
+        [n_bodies, n_joints, n_motors],
         &d.project,
         &mut d.geom_editor.cad.convert_mode,
     ) {
         d.geom_editor.cad.confirm_convert = false;
         if let Some(mode) = choice {
             let asm_clone = d.project.assemblies[ai].clone();
-            match solidcraft_ui::apply_assembly_conversion(
+            match cad_workspace::apply_assembly_conversion(
                 &asm_clone,
                 &mut d.project,
                 mode,
@@ -695,7 +1185,7 @@ pub(crate) fn show_assembly_convert_modal(ctx: &egui::Context, d: &mut Doc, out:
                     out.discrete_commit = true;
                 }
                 Err(e) => {
-                    let msg = format!("Convert to OMP model failed: {e}");
+                    let msg = format!("Convert to model failed: {e}");
                     d.geom_editor.cad.asm_status = msg.clone();
                     d.messages.push((true, msg));
                 }
@@ -704,8 +1194,7 @@ pub(crate) fn show_assembly_convert_modal(ctx: &egui::Context, d: &mut Doc, out:
     }
 }
 
-/// Builds/reuses the cached evaluated assembly surfaces plus joint axis markers for rendering
-/// inside the unified 3D CAD viewport.
+/// Builds/reuses the cached evaluated legacy assembly surfaces plus joint axis markers for rendering.
 #[allow(clippy::type_complexity)]
 pub(crate) fn assembly_viewport_overlays(
     d: &mut Doc,

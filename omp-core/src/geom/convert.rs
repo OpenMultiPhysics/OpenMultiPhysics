@@ -122,6 +122,8 @@ pub fn from_fe_part(part: &FePart, mp: &MeshParams, name: impl Into<String>) -> 
         node_overrides,
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     }
 }
@@ -412,7 +414,10 @@ fn geom_sel_to_fe_sel(s: &GeomSelector) -> Option<FeSelector> {
         GeomSelector::Paint { pts, radius } => Some(FeSelector::Paint { pts: pts.clone(), radius: *radius }),
         GeomSelector::Nearest { point } => Some(FeSelector::Nearest { point: *point }),
         GeomSelector::All => Some(FeSelector::All),
-        GeomSelector::CadEdge { .. } | GeomSelector::CadVertex { .. } | GeomSelector::Region { .. } => None,
+        GeomSelector::CadEdge { .. }
+        | GeomSelector::CadVertex { .. }
+        | GeomSelector::Region { .. }
+        | GeomSelector::FaceName { .. } => None,
     }
 }
 
@@ -473,6 +478,8 @@ pub fn from_geom2d(g: &Geom2D, name: impl Into<String>) -> GeometryAsset {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     }
 }
@@ -540,6 +547,8 @@ fn single_feature_asset(
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     }
 }

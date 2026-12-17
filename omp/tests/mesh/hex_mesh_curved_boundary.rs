@@ -71,7 +71,7 @@ fn check(name: &str, p: &FePart, h: f64, surf: &dyn Fn([f64; 3]) -> f64, exact: 
         sj = sj.min(fe::mesh3d::hex_scaled_jacobian(&x));
     }
     let span = m.face_patch.iter().filter(|k| **k == u32::MAX).count();
-    let warned = m.warnings.iter().any(|w| w.contains("tetrahedra"));
+    let warned = m.warnings.iter().any(|w| w.contains("tetrahedra") || w.contains("cut across a sharp edge"));
     println!(
         "{name} h {h}: {} hexahedra, boundary nodes off ≤ {off:.2e}, volume {:+.3} %, min scaled Jacobian {sj:.3}, {invalid} invalid, {span} of {} faces across an edge, warnings {:?}",
         m.elems.len(),

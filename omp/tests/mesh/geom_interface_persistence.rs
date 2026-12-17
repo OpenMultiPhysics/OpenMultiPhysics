@@ -93,6 +93,8 @@ fn geom_interface_persistence() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -316,6 +318,8 @@ fn geom_interface_multiregion_selectors() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -403,6 +407,8 @@ fn geom_interface_multiregion_selectors() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m2 = mesh_asset(&asset_2d, &env).unwrap();
@@ -457,6 +463,8 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
         node_overrides: Vec::new(),
         next_feature_id: 1,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -517,6 +525,8 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
         }],
         next_feature_id: 1,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 

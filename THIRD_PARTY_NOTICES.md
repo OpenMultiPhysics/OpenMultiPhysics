@@ -116,9 +116,10 @@ Libraries that OpenCASCADE depends on (present as far as the platform's OpenCASC
 
 * SolidCraft — the parametric CAD engine of the geometry editor (sketches, features, B-rep modeling, file
   import and export, the ribbon and sketch user interface) is the Rust library SolidCraft, compiled into `omp`
-  from the git submodule `solidcraft/` (the crates `solidcraft-*`). The submodule is a modified, reduced copy
-  of SolidCraft (https://github.com/tangency-labs/solidcraft, formerly github.com/bherbruck/solidcraft,
-  which redirects there; upstream commit 0e745cf18244a80ef90789da8f533696f1b0fdf7) kept at https://github.com/keonjoe/solidcraft-embedded; its
+  from the git submodule `solidcraft/` (the crates `solidcraft-*`). The submodule is a modified copy of
+  SolidCraft (https://github.com/tangency-labs/solidcraft, formerly github.com/bherbruck/solidcraft, which
+  redirects there; upstream commit 6cadd4bc4ecbb1de6221fe4bfca0c13580e90b8d, version 0.66.0) kept at
+  https://github.com/keonjoe/solidcraft-embedded; its
   MODIFICATIONS.md (licenses/solidcraft/) lists the changes. Copyright (c) 2026 SolidCraft contributors.
   MIT License or Apache License 2.0, at your option (licenses/solidcraft/LICENSE-MIT and
   LICENSE-APACHE). Its NOTICE, ATTRIBUTION.md and THIRD-PARTY-LICENSES.txt (the licenses of the

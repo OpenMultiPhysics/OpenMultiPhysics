@@ -18,6 +18,7 @@ mod docs_cross_references_and_equation_labels;
 mod efficiency_bounds_component_extremes;
 mod efficiency_bounds_heat_pump_second_law;
 mod every_choice_option_is_exercised_or_listed;
+mod example_parts_have_cad_designs;
 mod export_csv_columns_equal_channel_data;
 mod export_spice_values_equal_attributes;
 mod fixtures_format1_and_format4_migration;

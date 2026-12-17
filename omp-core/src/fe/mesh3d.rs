@@ -58,11 +58,23 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         return convert(m, p.shape);
     }
     let hex = p.shape.linear() == ElemShape::Hex8;
-    // hexahedra follow the surface patches of an import (B-rep faces, groups, smooth regions), so
+    // the mesh follows the surface patches of an import (B-rep faces, groups, smooth regions), so
     // that its sharp edges and corners are kept like those of a box
-    let solid = if hex { Solid::with_import_patches(&part.features, p.size)? } else { Solid::new(&part.features)? };
+    let h = if hex { p.size } else { p.min_size.min(p.size) };
+    let solid = Solid::with_import_patches(&part.features, h)?;
+    match mesh_solid(&solid, p, hex) {
+        // patches that the tetrahedral mesher cannot follow: the surface as a whole
+        Err(e) if !hex && e != super::CANCELLED && solid.n_patches() > 1 => {
+            let whole = Solid::new(&part.features)?;
+            if whole.n_patches() == solid.n_patches() { Err(e) } else { mesh_solid(&whole, p, hex) }
+        }
+        r => r,
+    }
+}
+
+fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> {
     let build = |p: &MeshParams| -> Result<Mesh, String> {
-        let mut m = if hex { hex_mesh(&solid, p)? } else { tet_mesh(&solid, p)? };
+        let mut m = if hex { hex_mesh(solid, p)? } else { tet_mesh(solid, p)? };
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
@@ -70,7 +82,7 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
-        place_mid_nodes(&mut m, &solid);
+        place_mid_nodes(&mut m, solid);
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
@@ -86,12 +98,13 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     if super::cancelled() {
         return Err(super::CANCELLED.into());
     }
-    let mut q = jaggedness(&m, &solid);
+    let mut q = jaggedness(&m, solid);
     if super::cancelled() {
         return Err(super::CANCELLED.into());
     }
-    // each refinement multiplies the elements, and the time, by about 8: another pass is tried
-    // only if it can be expected to stay below about 200 000 elements (minutes of meshing)
+    // each refinement multiplies the elements, and the time, by 4 (thin parts) to 8: another pass
+    // is tried only if it can be expected to stay below about 200 000 elements, or 400 000 when
+    // holes or gaps are still closed, since such a mesh has the wrong shape
     let mut last = m.elems.len();
     let first_min = p.min_size.min(p.size);
     let mut tries = 0;
@@ -102,7 +115,7 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     let refine = |q: &Jaggedness, m: &Mesh| {
         q.frac > JAGGED_FRACTION || q.missed > 0 || (q.spanning > 0 && m.elems.len() < 20_000)
     };
-    while !hex && refine(&q, &m) && tries < 3 && m.elems.len() < 150_000 && last <= 25_000 {
+    while !hex && refine(&q, &m) && tries < 3 && m.elems.len() < 150_000 && last <= if q.missed > 0 { 80_000 } else { 25_000 } {
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
@@ -116,7 +129,7 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
-        let q2 = jaggedness(&m2, &solid);
+        let q2 = jaggedness(&m2, solid);
         last = m2.elems.len();
         if std::env::var("OMP_MESH_VERBOSE").is_ok() {
             eprintln!(
@@ -170,11 +183,19 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         if q.spanning > 0 {
             what.push(format!("{} boundary faces cut across a sharp edge of the solid", q.spanning));
         }
-        m.warnings.push(format!(
+        if q.missed == 0 && q.frac <= JAGGED_FRACTION && q.jagged <= q.spanning {
+            // the shape is right; a few faces take a short cut
+            m.warnings.push(format!(
+                "{} of {} boundary faces cut across a sharp edge of the solid{at}",
+                q.spanning, q.boundary
+            ));
+        } else {
+            m.warnings.push(format!(
             "jagged boundary{at}: {}. The elements are too large for small features of the geometry (holes, fillets, thin walls, edges meeting at a small angle). {}",
             what.join("; "),
             if hex { format!("Hexahedra are uniform: reduce the element size (e.g. ≤ {}) or use tetrahedra, which refine towards the boundary.", fmt_num(pp.size * 0.4)) } else { format!("Reduce the minimum size (e.g. ≤ {suggest}) and the growth rate, or the element size.") }
         ));
+        }
     }
     m.jagged = q.frac;
     if !q.face_patch.is_empty() {

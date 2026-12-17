@@ -145,7 +145,7 @@ fn format1_spring_mass_opens_migrates_runs_and_saves() {
 
 #[test]
 fn format4_thermal_rc_material_table_roundtrips_and_is_idempotent() {
-    assert_eq!(FORMAT, 4, "fixture targets current FORMAT = 4; add a new frozen fixture on bump");
+    assert_eq!(FORMAT, 5, "fixture targets previous FORMAT = 4 migrating to current FORMAT = 5");
 
     let raw = open_raw("format4_thermal_rc_material_table.json");
     assert_eq!(raw.format, 4, "fixture must be format 4");
@@ -155,14 +155,18 @@ fn format4_thermal_rc_material_table_roundtrips_and_is_idempotent() {
 
     let mut p = raw.clone();
     let log = omp::migrate::migrate(&mut p);
-    assert!(log.is_empty(), "migrating a frozen format-4 fixture must emit no log entries: {log:?}");
-    assert_eq!(p, raw, "migrating a frozen format-4 fixture must leave the project identical");
+    assert!(log.is_empty(), "migrating a frozen format-4 fixture without CAD assemblies must emit no log entries: {log:?}");
+    assert_eq!(p.format, FORMAT, "migrating format-4 fixture must bump format to {FORMAT}");
+    let mut expected = raw.clone();
+    expected.format = FORMAT;
+    assert_eq!(p, expected, "migrating a frozen format-4 fixture must preserve all fields except format");
     assert_eq!(p.physics_flags.baseline_version, "0.6.0", "explicit format-4 baseline_version must be preserved");
 
     // Second migration is strictly idempotent.
+    let migrated_once = p.clone();
     let log2 = omp::migrate::migrate(&mut p);
     assert!(log2.is_empty(), "second format-4 migration logged entries: {log2:?}");
-    assert_eq!(p, raw, "second format-4 migration mutated the project");
+    assert_eq!(p, migrated_once, "second format-4 migration mutated the project");
 
     // Verify format-4 material and table asset evaluation.
     let mat = p.material("custom_copper_alloy").expect("custom_copper_alloy material missing");

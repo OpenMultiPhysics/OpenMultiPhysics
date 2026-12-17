@@ -423,93 +423,32 @@ const ALL_RESULT_TABS: &[RTab] = &[
 fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
     match d.workspace {
         Workspace::Geometry => {
-            let stage_group = RGroup::new(
-                "Stage",
-                vec![
-                    RItem::large(ic::SKETCH, "CAD", "Parametric solid & sketch modeling", RibbonAction::SetGeomSub(GeomSubView::Cad))
-                        .sel(matches!(d.geom_sub, GeomSubView::Cad | GeomSubView::Sketch)),
-                    RItem::large(ic::ASSEMBLY, "Assembly", "Parts, mates, contacts, and physics roles", RibbonAction::SetGeomSub(GeomSubView::Assembly))
-                        .sel(d.geom_sub == GeomSubView::Assembly),
-                    RItem::large(ic::MESH, "Mesh and\ninterfaces", "Finite-element mesh and model interfaces", RibbonAction::SetGeomSub(GeomSubView::Mesh))
-                        .sel(d.geom_sub == GeomSubView::Mesh),
-                ],
-            );
+            // the stages (Design, Physics setup, Mesh) are in the strip under the ribbon
             let exchange_group = RGroup::new(
                 "Exchange",
                 vec![
-                    RItem::large(ic::IMPORT, "Import", "Import STEP, IGES, STL, OBJ, or USD geometry", RibbonAction::ImportGeometry),
+                    RItem::large(ic::IMPORT, "Import", "Import a STEP, IGES, FreeCAD, Rhino or mesh file", RibbonAction::ImportGeometry),
                     RItem::large(ic::EXPORT, "Export", "Export geometry, mesh, or glTF", RibbonAction::OpenSheet(ActiveSheet::Export)),
                 ],
             );
             match d.geom_sub {
-                GeomSubView::Sketch => vec![
+                GeomSubView::Cad | GeomSubView::Sketch => vec![exchange_group],
+                GeomSubView::Assembly => vec![
                     RGroup::new(
-                        "Draw",
+                        "Assign",
                         vec![
-                            RItem::large(ic::EDIT, "Line", "Sketch line segment (L)", RibbonAction::CadCommand("sketch.line")).key("L"),
-                            RItem::large(ic::HOLE, "Circle", "Sketch circle (C)", RibbonAction::CadCommand("sketch.circle")).key("C"),
-                            RItem::large(ic::CHAMFER, "Rectangle", "Sketch rectangle (R)", RibbonAction::CadCommand("sketch.rect")).key("R"),
-                            RItem::small(vi::WAVE, "Arc", "Sketch 3-point arc", RibbonAction::CadCommand("sketch.arc")),
-                            RItem::small(vi::CURVES, "Spline", "Sketch spline curve", RibbonAction::CadCommand("sketch.spline")),
-                            RItem::small(ic::EYE, "Project edges", "Project 3D edges into sketch", RibbonAction::CadCommand("sketch.project")),
-                        ],
-                    )
-                    .with_more(),
-                    RGroup::new(
-                        "Constrain",
-                        vec![
-                            RItem::large(ic::MEASURE, "Dimension", "Add driving dimension (D)", RibbonAction::CadCommand("sketch.dimension")).key("D"),
-                            RItem::small(ic::MINUS, "Horizontal", "Constrain horizontal/vertical", RibbonAction::CadCommand("sketch.constrain.hv")),
-                            RItem::small(ic::LINK, "Coincident", "Constrain coincident", RibbonAction::CadCommand("sketch.constrain.coincident")),
-                            RItem::small(ic::PATTERN, "Equal", "Constrain equal length/radius", RibbonAction::CadCommand("sketch.constrain.equal")),
-                            RItem::small(vi::TARGET, "Tangent", "Constrain tangent", RibbonAction::CadCommand("sketch.constrain.tangent")),
-                            RItem::small(ic::PIN, "Fix", "Fix point or curve", RibbonAction::CadCommand("sketch.constrain.fix")),
-                        ],
-                    )
-                    .with_more(),
-                    RGroup::new(
-                        "Modify",
-                        vec![
-                            RItem::large(ic::FILLET, "Fillet", "2D sketch fillet", RibbonAction::CadCommand("sketch.fillet")),
-                            RItem::small(ic::CLOSE, "Trim", "Trim curve to intersection", RibbonAction::CadCommand("sketch.trim")),
-                            RItem::small(ic::SHELL, "Offset", "Offset sketch chain", RibbonAction::CadCommand("sketch.offset")),
-                            RItem::small(vi::COMPARE, "Mirror", "Mirror sketch entities", RibbonAction::CadCommand("sketch.mirror")),
+                            RItem::large(ic::BRUSH, "Material", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                            RItem::large(ic::PHYS_MECHANICS, "Physics\nrole", "Cycle body physics role (rigid, FE, thermal, CFD)", RibbonAction::CadCommand("asm.role")),
+                            RItem::large(ic::PIN, "Ground", "Fix selected body to world frame", RibbonAction::CadCommand("asm.ground")),
                         ],
                     ),
                     RGroup::new(
-                        "Finish",
+                        "Mates",
                         vec![
-                            RItem::large(ic::CHECK, "Finish sketch", "Accept sketch and return to CAD", RibbonAction::SetGeomSub(GeomSubView::Cad)),
-                            RItem::large(ic::CLOSE, "Cancel", "Discard sketch edits", RibbonAction::SetGeomSub(GeomSubView::Cad)),
-                        ],
-                    )
-                    .finish(theme::ctx_sketch(dark)),
-                ],
-                GeomSubView::Cad => vec![
-                    stage_group,
-                    RGroup::new(
-                        "Create",
-                        vec![
-                            RItem::large(ic::SKETCH, "New sketch", "Create a 2D sketch on a plane or face (S)", RibbonAction::SetGeomSub(GeomSubView::Sketch)).key("S"),
-                            RItem::large(ic::EXTRUDE, "Extrude", "Extrude sketch profile (E)", RibbonAction::CadCommand("solid.extrude")).key("E"),
-                            RItem::large(ic::REVOLVE, "Revolve", "Revolve profile around axis (V)", RibbonAction::CadCommand("solid.revolve")).key("V"),
-                            RItem::large(ic::HOLE, "Hole", "Create counterbored or simple hole (H)", RibbonAction::CadCommand("solid.hole")).key("H"),
-                            RItem::small(ic::CUBE, "Box", "Create a parametric box primitive", RibbonAction::CadCommand("solid.box")),
-                            RItem::small(ic::GEOM, "Cylinder", "Create a parametric cylinder primitive", RibbonAction::CadCommand("solid.cylinder")),
-                            RItem::small(vi::ISO, "Sphere", "Create a parametric sphere primitive", RibbonAction::CadCommand("solid.sphere")),
-                            RItem::small(ic::SKETCH, "2D profile", "Create or edit a 2D parametric sketch asset", RibbonAction::CadCommand("geom.new_2d")),
-                            RItem::small(ic::MINUS, "1D curve", "Create a 1D centerline or beam curve", RibbonAction::CadCommand("geom.new_1d")),
-                            RItem::small(ic::PLUS, "New 3D part", "Create a new empty 3D CAD part in this model", RibbonAction::CadCommand("geom.new_3d")),
-                        ],
-                    )
-                    .with_more(),
-                    RGroup::new(
-                        "Modify",
-                        vec![
-                            RItem::large(ic::FILLET, "Fillet", "Round selected edges (F)", RibbonAction::CadCommand("solid.fillet")).key("F"),
-                            RItem::large(ic::CHAMFER, "Chamfer", "Bevel selected edges", RibbonAction::CadCommand("solid.chamfer")),
-                            RItem::large(ic::SHELL, "Shell", "Hollow solid to uniform wall thickness", RibbonAction::CadCommand("solid.shell")),
-                            RItem::large(ic::PATTERN, "Pattern", "Linear or circular feature pattern", RibbonAction::CadCommand("solid.pattern")),
+                            RItem::large(ic::LINK, "Joint", "Add a joint between two parts in Design", RibbonAction::CadCommand("asm.joint")),
+                            RItem::small(ic::PLUS, "Insert part", "Add a STEP, IGES, FreeCAD, Rhino or mesh file to the design", RibbonAction::CadCommand("asm.insert")),
+                            RItem::small(ic::WARNING, "Interference", "Find bodies that overlap", RibbonAction::CadCommand("asm.interference")),
+                            RItem::small(vi::SECTION, "Ortho view", "Toggle orthographic inspection view", RibbonAction::CadCommand("inspect.section")),
                         ],
                     )
                     .with_more(),
@@ -518,60 +457,17 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         vec![
                             RItem::small(ic::EYE_OFF, "Defeature", "Remove small fillets and holes for simulation", RibbonAction::CadCommand("prep.defeature")),
                             RItem::small(ic::SHELL, "Mid-surface", "Extract shell mid-surface", RibbonAction::CadCommand("prep.midsurface")),
-                            RItem::small(ic::PHYS_CFD, "Flow enclosure", "Create negative fluid volume around body", RibbonAction::CadCommand("prep.enclosure")),
-                        ],
-                    ),
-                    RGroup::new(
-                        "Inspect",
-                        vec![
-                            RItem::small(ic::MEASURE, "Measure", "Measure distance, angle, area, or volume (M)", RibbonAction::CadCommand("inspect.measure")).key("M"),
-                            RItem::small(vi::SECTION, "Section", "Toggle 3D section analysis plane", RibbonAction::CadCommand("inspect.section")),
-                            RItem::small(ic::PARAM, "Parameters", "Edit parametric dimensions", RibbonAction::CadCommand("manage.parameters")),
-                        ],
-                    ),
-                    exchange_group,
-                ],
-                GeomSubView::Assembly => vec![
-                    stage_group,
-                    RGroup::new(
-                        "Components",
-                        vec![
-                            RItem::large(ic::PLUS, "Insert part", "Insert geometry asset into assembly", RibbonAction::CadCommand("asm.insert")),
-                            RItem::large(ic::PHYS_MECHANICS, "Standard part", "Insert parametric mechanical component", RibbonAction::CadCommand("asm.standard")),
-                        ],
-                    ),
-                    RGroup::new(
-                        "Mates",
-                        vec![
-                            RItem::large(ic::LINK, "Joint", "Define kinematic joint between parts (J)", RibbonAction::CadCommand("asm.joint")).key("J"),
-                            RItem::large(ic::WIRE, "Detect\ncontacts", "Auto-detect touching faces", RibbonAction::CadCommand("asm.contacts")),
-                            RItem::large(ic::PIN, "Ground", "Fix selected component to world frame", RibbonAction::CadCommand("asm.ground")),
-                        ],
-                    )
-                    .with_more(),
-                    RGroup::new(
-                        "Assign",
-                        vec![
-                            RItem::large(ic::BRUSH, "Material", "Assign material to bodies", RibbonAction::OpenSheet(ActiveSheet::Materials)),
-                            RItem::large(ic::PHYS_MECHANICS, "Physics role", "Tag body as rigid, flexible FE, or fluid obstacle", RibbonAction::CadCommand("asm.role")),
-                        ],
-                    ),
-                    RGroup::new(
-                        "Check",
-                        vec![
-                            RItem::small(ic::WARNING, "Interference", "Check body overlaps", RibbonAction::CadCommand("asm.interference")),
-                            RItem::small(ic::MEASURE, "Clearance", "Measure minimum clearance", RibbonAction::CadCommand("inspect.measure")),
-                            RItem::small(vi::SECTION, "Section", "Section cut view", RibbonAction::CadCommand("inspect.section")),
+                            RItem::small(ic::MINUS, "Beam", "Extract 1D beam centerline", RibbonAction::CadCommand("prep.beam")),
+                            RItem::small(ic::PHYS_CFD, "Fluid\nenclosure", "Create negative fluid volume around body", RibbonAction::CadCommand("prep.enclosure")),
                         ],
                     ),
                     RGroup::new(
                         "Model",
-                        vec![RItem::large(ic::MAP, "Add to\nmodel map", "Bind this geometry asset to components on the map", RibbonAction::AddGeomToMap)],
+                        vec![RItem::large(ic::MAP, "Model\nmap", "Switch to the Model workspace", RibbonAction::AddGeomToMap)],
                     ),
                     exchange_group,
                 ],
                 GeomSubView::Mesh => vec![
-                    stage_group,
                     RGroup::new(
                         "Mesh",
                         vec![
@@ -933,7 +829,11 @@ pub fn show_ribbon(
 ) {
     let dark = ui.visuals().dark_mode;
     let prefs = theme::prefs();
-    let groups_h = theme::ribbon_groups_h();
+    // Hybrid ribbon: in Geometry Design stage, collapse OMP's command-groups row so the embedded
+    // SolidCraft ribbon runs directly below OMP's workspace tab strip and compact stage strip.
+    let collapse_for_design =
+        d.workspace == Workspace::Geometry && matches!(d.geom_sub, GeomSubView::Cad | GeomSubView::Sketch);
+    let groups_h = if collapse_for_design { 0.0 } else { theme::ribbon_groups_h() };
     let total_h = theme::H_TABS + groups_h + 1.0;
     let panel_bg = theme::panel_fill(dark);
     let border = theme::border_default(dark);
@@ -989,7 +889,8 @@ fn draw_study_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions:
     let muted = theme::ink_muted(dark);
     let acc = theme::accent(dark);
     if compact {
-        let g = child.painter().layout_no_wrap(d.project.study.kind.name().to_string(), theme::font_medium(11.5), ink);
+        let lbl = format!("{} ▾", short_study_name(d.project.study.kind));
+        let g = child.painter().layout_no_wrap(lbl, theme::font_medium(11.5), ink);
         child.painter().galley(pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, ink);
     } else {
         let icon_r = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 18.0), Vec2::splat(24.0));
@@ -1193,11 +1094,10 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
     let tabs_right = rect.right() - search_w - 8.0;
 
     let mut x = rect.left() + 8.0;
-    let in_sketch = d.workspace == Workspace::Geometry && d.geom_sub == GeomSubView::Sketch;
     let in_subasm = d.workspace == Workspace::Model && (!d.project.nav.is_empty() || d.model_sub == ModelSubView::Subassembly);
 
     for ws in Workspace::ALL {
-        let active = d.workspace == ws && !(ws == Workspace::Geometry && in_sketch) && !(ws == Workspace::Model && in_subasm);
+        let active = d.workspace == ws && !(ws == Workspace::Model && in_subasm);
         let live_on = ws == Workspace::Live && d.rt_running();
         let dot_extra = if live_on { 12.0 } else { 0.0 };
         let font = if active { theme::font_semibold(12.5) } else { theme::font_medium(12.5) };
@@ -1245,10 +1145,8 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
         x += tab_w + 2.0;
     }
 
-    // Contextual tab: Sketch (green) or Sub-assembly (violet)
-    let ctx_tab = if in_sketch {
-        Some(("Sketch", theme::ctx_sketch(dark), theme::ctx_sketch_bg(dark)))
-    } else if in_subasm {
+    // Contextual tab: Sub-assembly (violet)
+    let ctx_tab = if in_subasm {
         Some(("Sub-assembly", theme::subassembly(dark), theme::ctx_expr_bg(dark)))
     } else {
         None
@@ -1276,7 +1174,7 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
         child.painter().rect(sr, theme::r_sm() as f32, sbg, Stroke::new(1.0, theme::border_default(dark)), StrokeKind::Inside);
         icons::paint(child.painter(), Rect::from_center_size(pos2(sr.left() + 12.0, sr.center().y), Vec2::splat(13.0)), ic::SEARCH, theme::ink_muted(dark));
         if search_w > 100.0 {
-            let g = child.painter().layout_no_wrap("Search commands".into(), FontId::proportional(11.5), theme::ink_muted(dark));
+            let g = child.painter().layout_no_wrap("Search app".into(), FontId::proportional(11.5), theme::ink_muted(dark));
             child.painter().galley(pos2(sr.left() + 24.0, sr.center().y - g.size().y * 0.5), g, theme::ink_muted(dark));
             let k = child.painter().layout_no_wrap(format!("{m}K"), FontId::monospace(10.5), theme::ink_muted(dark));
             child.painter().galley(pos2(sr.right() - k.size().x - 7.0, sr.center().y - k.size().y * 0.5), k, theme::ink_muted(dark));
@@ -1666,6 +1564,9 @@ fn status_hint(d: &Doc) -> &'static str {
         Workspace::Geometry => match d.geom_sub {
             GeomSubView::Sketch => "Click to place sketch entities · Esc finishes active tool · D adds dimension",
             GeomSubView::Mesh => "Click faces or edges to bind interfaces · Drag orbits, Shift-drag pans",
+            GeomSubView::Cad if d.geom_editor.embedded_doc_id.is_some() || d.geom_editor.cad_ui.scratch => {
+                "Click selects, drag selects a box · Middle or right drag orbits, Shift+middle drag pans, scroll zooms"
+            }
             _ => "Click a face or edge to select · Drag orbits, Shift-drag pans, scroll zooms",
         },
         Workspace::Model => match d.model_sub {

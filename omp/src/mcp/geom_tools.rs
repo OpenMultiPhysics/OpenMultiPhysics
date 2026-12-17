@@ -1195,6 +1195,10 @@ fn fmt_selector(sel: &GeomSelector) -> String {
         GeomSelector::Paint { pts, radius } => format!("Paint {{{} pts, radius={}}}", pts.len(), fmt_num(*radius)),
         GeomSelector::Nearest { point } => format!("Nearest {{point={}}}", fmt_f3(*point)),
         GeomSelector::Region { name } => format!("Region {{name='{name}'}}"),
+        GeomSelector::FaceName { name, body, .. } => match body {
+            Some(b) => format!("FaceName {{body='{b}', name='{name}'}}"),
+            None => format!("FaceName {{name='{name}'}}"),
+        },
         GeomSelector::All => "All {}".into(),
     }
 }

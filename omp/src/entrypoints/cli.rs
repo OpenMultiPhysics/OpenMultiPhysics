@@ -4367,27 +4367,7 @@ fn run_cad_cli(args: &[String]) {
 
     let wrap_solid = |solid: omp_cad::EvaluatedSolid, tag: &str| -> omp_cad::AssemblyAsset {
         let mut asm = omp_cad::AssemblyAsset::new(stem);
-        let mut part = omp_cad::CadPart::new(stem, stem);
-        let mut face_ids = Vec::new();
-        if solid.faces.len() > 1 {
-            face_ids.resize(solid.tris.len(), 0u32);
-            for (fi, face) in solid.faces.iter().enumerate() {
-                for &ti in &face.tri_indices {
-                    if ti < face_ids.len() {
-                        face_ids[ti] = fi as u32;
-                    }
-                }
-            }
-        }
-        part.add_feature(
-            tag,
-            omp_cad::CadFeatureKind::ImportedMesh {
-                verts: solid.verts,
-                tris: solid.tris,
-                tag: tag.to_string(),
-                face_ids,
-            },
-        );
+        let part = omp_cad::CadPart::from_solid(stem, stem, &solid, tag);
         asm.parts.push(part);
         asm.instances.push(omp_cad::PartInstance {
             id: stem.to_string(),
@@ -4463,7 +4443,7 @@ fn run_cad_cli(args: &[String]) {
     let mut bmax = [f64::NEG_INFINITY; 3];
     let mut any_v = false;
     for pt in &asm.parts {
-        if let Ok(s) = omp_cad::evaluate_part(pt, &std::collections::BTreeMap::new()) {
+        if let Ok(s) = omp_cad::evaluate_part_solid(pt) {
             solids.insert(pt.id.clone(), s);
         }
     }

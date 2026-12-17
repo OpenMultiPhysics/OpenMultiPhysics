@@ -26,7 +26,7 @@
 //!   V&V / PE sign-off disclaimer.
 
 use crate::assembly::{AssemblyAsset, PhysicsRole, Transform3D, measure_interference};
-use crate::brep::{EvaluatedSolid, compute_mass_props, evaluate_part};
+use crate::mesh_types::{EvaluatedSolid, compute_mass_props, evaluate_part_solid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -357,7 +357,7 @@ pub fn verify_asset_physics_report(asm: &AssemblyAsset, meta: &SimReadyMetadata)
     let mut eval_failures = 0usize;
 
     for part in &asm.parts {
-        match evaluate_part(part, &BTreeMap::new()) {
+        match evaluate_part_solid(part) {
             Ok(solid) => {
                 evaluated_solids.insert(part.id.clone(), solid);
             }
@@ -387,7 +387,7 @@ pub fn verify_asset_physics_report(asm: &AssemblyAsset, meta: &SimReadyMetadata)
         let rho = material_density_kg_m3(inst.material_override.as_deref().or(part_mat));
         let mp = compute_mass_props(solid, rho);
         let mass = mp.mass.abs();
-        let c_world = inst.transform.transform_point(mp.centroid);
+        let c_world = inst.transform.transform_point(mp.com);
 
         total_mass_kg += mass;
         for k in 0..3 {

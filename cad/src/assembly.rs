@@ -7,13 +7,12 @@
 //! - Exact broad-phase AABB + narrow-phase Möller (1997) triangle-triangle intersection and
 //!   Ericson Voronoi minimum surface-to-surface clearance distance.
 
-use crate::brep::{
-    CadEntityId, CadFeatureKind, CadPart, EvaluatedSolid, add3, build_evaluated_solid, cross3, dot3, len3, norm3,
-    scale3, sub3,
-};
 use crate::mates::{AssemblyJoint, JointKind};
 pub use crate::mates::{DetectedRelation, RelationKind, detect_assembly_relations};
-use crate::sketch::DimValue;
+use crate::mesh_types::{
+    CadEntityId, CadParam, CadPart, EvaluatedSolid, add3, build_evaluated_solid, build_evaluated_solid_with_tags,
+    cross3, dot3, len3, mesh_box, mesh_cylinder, mesh_sphere, norm3, scale3, solid_face_ids, sub3,
+};
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -103,6 +102,16 @@ impl Transform3D {
 
     pub fn compose(&self, child: &Transform3D) -> Self {
         Self { pos: self.transform_point(child.pos), quat: quat_mul(self.quat, child.quat) }
+    }
+
+    /// Apply this rigid transform to an [`EvaluatedSolid`], recomputing face normals, centroids, and bbox.
+    pub fn transform_solid(&self, solid: &EvaluatedSolid) -> EvaluatedSolid {
+        if solid.verts.is_empty() || solid.tris.is_empty() {
+            return EvaluatedSolid::empty();
+        }
+        let verts: Vec<[f64; 3]> = solid.verts.iter().map(|&v| self.transform_point(v)).collect();
+        let tri_tags = solid.tri_face_ids();
+        build_evaluated_solid_with_tags(verts, solid.tris.clone(), tri_tags)
     }
 }
 
@@ -239,59 +248,33 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
         if let Some(gp) = geom_parent {
             let geom_origin = gp.find_child("origin").map(parse_urdf_origin).unwrap_or_else(Transform3D::identity);
             if let Some(geom) = gp.find_child("geometry") {
-                if let Some(bx) = geom.find_child("box") {
+                let geom_mesh: Option<(EvaluatedSolid, &str)> = if let Some(bx) = geom.find_child("box") {
                     let sz = parse_vec3_attr(bx, "size").unwrap_or([0.1, 0.1, 0.1]);
-                    part.add_feature(
-                        "urdf_box",
-                        CadFeatureKind::PrimitiveBox {
-                            center: geom_origin.pos,
-                            size: [DimValue::Value(sz[0]), DimValue::Value(sz[1]), DimValue::Value(sz[2])],
-                            op: crate::brep::FeatureOp::NewBody,
-                        },
-                    );
+                    Some((geom_origin.transform_solid(&mesh_box(sz, [0.0; 3])), "urdf_box"))
                 } else if let Some(cyl) = geom.find_child("cylinder") {
                     let r = parse_f64_attr(cyl, "radius").unwrap_or(0.05);
                     let l = parse_f64_attr(cyl, "length").unwrap_or(0.1);
-                    let ax = geom_origin.rotate_dir([0.0, 0.0, 1.0]);
-                    part.add_feature(
-                        "urdf_cylinder",
-                        CadFeatureKind::PrimitiveCylinder {
-                            center: geom_origin.pos,
-                            axis: ax,
-                            radius: DimValue::Value(r),
-                            height: DimValue::Value(l),
-                            segments: 24,
-                            op: crate::brep::FeatureOp::NewBody,
-                        },
-                    );
+                    Some((geom_origin.transform_solid(&mesh_cylinder(r, l, [0.0; 3], 24)), "urdf_cylinder"))
                 } else if let Some(sph) = geom.find_child("sphere") {
                     let r = parse_f64_attr(sph, "radius").unwrap_or(0.05);
-                    part.add_feature(
-                        "urdf_sphere",
-                        CadFeatureKind::PrimitiveSphere {
-                            center: geom_origin.pos,
-                            radius: DimValue::Value(r),
-                            segments: 24,
-                            op: crate::brep::FeatureOp::NewBody,
-                        },
-                    );
+                    Some((geom_origin.transform_solid(&mesh_sphere(r, [0.0; 3], 24)), "urdf_sphere"))
                 } else if let Some(msh) = geom.find_child("mesh") {
-                    // Store mesh filename metadata as material/part reference; fallback proxy box.
+                    // Store mesh filename metadata as part name; fallback proxy box.
                     let fname = msh.attrs.get("filename").cloned().unwrap_or_default();
                     let scale = parse_vec3_attr(msh, "scale").unwrap_or([1.0, 1.0, 1.0]);
                     part.name = format!("{lname} ({fname})");
-                    part.add_feature(
-                        "urdf_mesh_proxy",
-                        CadFeatureKind::PrimitiveBox {
-                            center: geom_origin.pos,
-                            size: [
-                                DimValue::Value(0.1 * scale[0].abs().max(1e-3)),
-                                DimValue::Value(0.1 * scale[1].abs().max(1e-3)),
-                                DimValue::Value(0.1 * scale[2].abs().max(1e-3)),
-                            ],
-                            op: crate::brep::FeatureOp::NewBody,
-                        },
-                    );
+                    let sz = [
+                        0.1 * scale[0].abs().max(1e-3),
+                        0.1 * scale[1].abs().max(1e-3),
+                        0.1 * scale[2].abs().max(1e-3),
+                    ];
+                    Some((geom_origin.transform_solid(&mesh_box(sz, [0.0; 3])), "urdf_mesh_proxy"))
+                } else {
+                    None
+                };
+                if let Some((solid, tag)) = geom_mesh {
+                    let fids = solid_face_ids(&solid);
+                    part.set_mesh(solid.verts, solid.tris, fids, tag);
                 }
             }
         }
@@ -301,7 +284,7 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
             && let Some(m_node) = inert.find_child("mass")
             && let Some(mass_val) = parse_f64_attr(m_node, "value")
         {
-            part.add_param(crate::brep::CadParam::new("urdf_mass", mass_val, "kg"));
+            part.add_param(CadParam::new("urdf_mass", mass_val, "kg"));
         }
 
         asm.parts.push(part);
@@ -420,6 +403,8 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
             frame_origin: child_tf.pos,
             axis: norm3(world_axis),
             axis_b: None,
+            shaft_b: None,
+            flipped: false,
             limits,
             motor: None,
             offset_param: None,
@@ -449,36 +434,28 @@ pub fn export_urdf(asm: &AssemblyAsset) -> String {
                 );
                 s.push_str("    </inertial>\n");
             }
-            if let Some(feat) = part.features.first() {
-                let pmap: BTreeMap<String, f64> = part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
-                let geom_xml = match &feat.kind {
-                    CadFeatureKind::PrimitiveBox { center, size, .. } => {
-                        let sx = size[0].eval(&pmap).unwrap_or(0.1);
-                        let sy = size[1].eval(&pmap).unwrap_or(0.1);
-                        let sz = size[2].eval(&pmap).unwrap_or(0.1);
-                        Some((*center, format!("<box size=\"{sx:.6} {sy:.6} {sz:.6}\"/>")))
+            if !part.mesh_verts.is_empty() {
+                let mut bmin = [f64::INFINITY; 3];
+                let mut bmax = [f64::NEG_INFINITY; 3];
+                for &v in &part.mesh_verts {
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(v[k]);
+                        bmax[k] = bmax[k].max(v[k]);
                     }
-                    CadFeatureKind::PrimitiveCylinder { center, radius, height, .. } => {
-                        let r = radius.eval(&pmap).unwrap_or(0.05);
-                        let h = height.eval(&pmap).unwrap_or(0.1);
-                        Some((*center, format!("<cylinder radius=\"{r:.6}\" length=\"{h:.6}\"/>")))
-                    }
-                    CadFeatureKind::PrimitiveSphere { center, radius, .. } => {
-                        let r = radius.eval(&pmap).unwrap_or(0.05);
-                        Some((*center, format!("<sphere radius=\"{r:.6}\"/>")))
-                    }
-                    _ => None,
-                };
-                if let Some((c, gxml)) = geom_xml {
-                    for tag in ["visual", "collision"] {
-                        s.push_str(&format!("    <{tag}>\n"));
-                        s.push_str(&format!(
-                            "      <origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>\n",
-                            c[0], c[1], c[2]
-                        ));
-                        s.push_str(&format!("      <geometry>{gxml}</geometry>\n"));
-                        s.push_str(&format!("    </{tag}>\n"));
-                    }
+                }
+                let c = [0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])];
+                let sx = (bmax[0] - bmin[0]).max(1e-4);
+                let sy = (bmax[1] - bmin[1]).max(1e-4);
+                let sz = (bmax[2] - bmin[2]).max(1e-4);
+                let gxml = format!("<box size=\"{sx:.6} {sy:.6} {sz:.6}\"/>");
+                for tag in ["visual", "collision"] {
+                    s.push_str(&format!("    <{tag}>\n"));
+                    s.push_str(&format!(
+                        "      <origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>\n",
+                        c[0], c[1], c[2]
+                    ));
+                    s.push_str(&format!("      <geometry>{gxml}</geometry>\n"));
+                    s.push_str(&format!("    </{tag}>\n"));
                 }
             }
         }
@@ -617,10 +594,7 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
                 }
                 let pid = format!("part_{oid}");
                 let mut part = CadPart::new(pid.clone(), oname);
-                part.add_feature(
-                    "3mf_mesh",
-                    CadFeatureKind::ImportedMesh { verts, tris, tag: "3mf_surface".into(), face_ids: Vec::new() },
-                );
+                part.set_mesh(verts, tris, Vec::new(), "3mf_surface");
                 asm.parts.push(part);
                 obj_part_ids.insert(oid, pid);
             }
@@ -775,8 +749,6 @@ pub fn import_stl(bytes: &[u8]) -> Result<EvaluatedSolid, String> {
 fn import_stl_binary(bytes: &[u8], tri_count: usize) -> Result<EvaluatedSolid, String> {
     let mut verts = Vec::with_capacity(tri_count * 3);
     let mut tris = Vec::with_capacity(tri_count);
-    let mut tags = Vec::with_capacity(tri_count);
-    let fid = CadEntityId::face(1, "stl_surface");
 
     for t in 0..tri_count {
         let base = 84 + t * 50 + 12; // skip 12-byte facet normal
@@ -790,17 +762,14 @@ fn import_stl_binary(bytes: &[u8], tri_count: usize) -> Result<EvaluatedSolid, S
             verts.push([x, y, z]);
         }
         tris.push(idx);
-        tags.push(fid.clone());
     }
-    Ok(build_evaluated_solid(verts, tris, tags, 0))
+    Ok(build_evaluated_solid(verts, tris, &[], 1, "stl_surface"))
 }
 
 fn import_stl_ascii(text: &str) -> Result<EvaluatedSolid, String> {
     let mut verts = Vec::new();
     let mut tris = Vec::new();
-    let mut tags = Vec::new();
     let mut tri_buf: Vec<[f64; 3]> = Vec::with_capacity(3);
-    let fid = CadEntityId::face(1, "stl_surface");
 
     for line in text.lines() {
         let t = line.trim();
@@ -812,7 +781,6 @@ fn import_stl_ascii(text: &str) -> Result<EvaluatedSolid, String> {
                     let b = verts.len() as u32;
                     verts.extend_from_slice(&tri_buf);
                     tris.push([b, b + 1, b + 2]);
-                    tags.push(fid.clone());
                     tri_buf.clear();
                 }
             }
@@ -821,7 +789,7 @@ fn import_stl_ascii(text: &str) -> Result<EvaluatedSolid, String> {
     if tris.is_empty() {
         return Err("ASCII STL contained no triangles".into());
     }
-    Ok(build_evaluated_solid(verts, tris, tags, 0))
+    Ok(build_evaluated_solid(verts, tris, &[], 1, "stl_surface"))
 }
 
 /// Import a Wavefront OBJ string into an [`EvaluatedSolid`].
@@ -881,7 +849,7 @@ pub fn import_obj(text: &str) -> Result<EvaluatedSolid, String> {
     if tris.is_empty() {
         return Err("OBJ input contained no faces".into());
     }
-    Ok(build_evaluated_solid(verts, tris, tags, 0))
+    Ok(build_evaluated_solid_with_tags(verts, tris, tags))
 }
 
 // =========================================================================
@@ -1496,7 +1464,6 @@ fn closest_pts_seg_seg(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brep::{FeatureOp, evaluate_part};
     use flate2::Compression;
     use flate2::write::DeflateEncoder;
     use std::io::Write;
@@ -1635,16 +1602,8 @@ mod tests {
 
     #[test]
     fn moller_interference_and_clearance() {
-        let mut p_a = CadPart::new("box_a", "BoxA");
-        p_a.add_feature(
-            "B1",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0; 3],
-                size: [DimValue::Value(0.1), DimValue::Value(0.1), DimValue::Value(0.1)],
-                op: FeatureOp::NewBody,
-            },
-        );
-        let solid_a = evaluate_part(&p_a, &BTreeMap::new()).unwrap();
+        let solid_a = mesh_box([0.1, 0.1, 0.1], [0.0; 3]);
+        let p_a = CadPart::from_solid("box_a", "BoxA", &solid_a, "box_a");
         let mut solids = BTreeMap::new();
         solids.insert("box_a".into(), solid_a);
 

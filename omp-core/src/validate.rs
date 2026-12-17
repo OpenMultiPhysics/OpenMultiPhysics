@@ -3263,26 +3263,26 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                         for a in &asset.interfaces {
                             if !names.insert(a.name.clone()) {
                                 err(&mut out, id, format!(
-                                    "duplicate geometry interface name '{}' on Geometry Asset '{}': rename or remove the duplicate in Geometry Editor → Step 1 Interfaces (MCP: define_geometry_interface)",
+                                    "duplicate geometry interface name '{}' on Geometry Asset '{}': rename or remove the duplicate in Geometry → Mesh → Interfaces and regions (MCP: define_geometry_interface)",
                                     a.name, asset.name
                                 ));
                             } else if library::def(&c.kind).is_some_and(|d| d.interface(&a.name).is_some()) {
                                 err(&mut out, id, format!(
-                                    "geometry interface '{}' clashes with a built-in {} interface of the same name: rename it in Geometry Editor → Step 1 Interfaces (MCP: define_geometry_interface)",
+                                    "geometry interface '{}' clashes with a built-in {} interface of the same name: rename it in Geometry → Mesh → Interfaces and regions (MCP: define_geometry_interface)",
                                     a.name, def.name
                                 ));
                             }
                             let has_override = asset.node_overrides.iter().any(|o| o.interface_name == a.name && !o.add_nodes.is_empty());
                             if a.selectors.is_empty() && !has_override {
                                 warn(&mut out, id, format!(
-                                    "geometry interface '{}' has no selection: add a selector in Geometry Editor → Step 1 Interfaces (MCP: define_geometry_interface)",
+                                    "geometry interface '{}' has no selection: add a selector in Geometry → Mesh → Interfaces and regions (MCP: define_geometry_interface)",
                                     a.name
                                 ));
                             }
                         }
                         let reduce = matches!(c.params.get("reduce"), Some(Value::Bool(true)));
                         if num(c, "n_modes").is_some() && reduce && asset.interfaces.is_empty() {
-                            err(&mut out, id, "modal reduction needs geometry interfaces (boundary nodes): define interfaces in Geometry Editor → Step 1 Interfaces (MCP: define_geometry_interface)".into());
+                            err(&mut out, id, "modal reduction needs geometry interfaces (boundary nodes): define interfaces in Geometry → Mesh → Interfaces and regions (MCP: define_geometry_interface)".into());
                         }
                         // ChModalAssembly works on nodes with 6 velocity coordinates (ChNodeFEAxyzrot): Euler / IGA / Timoshenko beams and Reissner shells
                         let ph = choice(c, "physics");
@@ -3396,7 +3396,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                             &mut out,
                             id,
                             format!(
-                                "Geometry Asset '{}' has no enabled features: add or enable a feature in Geometry Editor → Step 1 (MCP: add_geometry_feature)",
+                                "Geometry Asset '{}' has no enabled features: add or enable a feature in Geometry → Design (MCP: add_geometry_feature)",
                                 asset.name
                             ),
                         );
@@ -3415,7 +3415,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                     comp: id,
                                     conn: None,
                                     msg: format!(
-                                        "Geometry Asset '{}' feature #{} ('{}') has an unrecognized operation (saved by a newer version or unsupported op): remove or replace it in Geometry Editor → Step 1 (MCP: add_geometry_feature)",
+                                        "Geometry Asset '{}' feature #{} ('{}') has an unrecognized operation (saved by a newer version or unsupported op): remove or replace it in Geometry → Design (MCP: add_geometry_feature)",
                                         asset_name, feat.id, feat.name
                                     ),
                                 });
@@ -3427,7 +3427,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                     comp: id,
                                     conn: None,
                                     msg: format!(
-                                        "Geometry Asset '{}' feature #{} ('{}') is not allowed in a {} asset: remove or move it in Geometry Editor → Step 1 (MCP: add_geometry_feature)",
+                                        "Geometry Asset '{}' feature #{} ('{}') is not allowed in a {} asset: remove or move it in Geometry → Design (MCP: add_geometry_feature)",
                                         asset_name, feat.id, feat.name, dim.name()
                                     ),
                                 });
@@ -3466,7 +3466,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                 &mut out,
                                 id,
                                 format!(
-                                    "Geometry Asset '{}' has no MeshSpec (required by {}): configure meshing in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                    "Geometry Asset '{}' has no MeshSpec (required by {}): configure meshing in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                     asset.name, def.name
                                 ),
                             ),
@@ -3476,7 +3476,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                         &mut out,
                                         id,
                                         format!(
-                                            "Geometry Asset '{}' has meshing disabled: enable it in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                            "Geometry Asset '{}' has meshing disabled: enable it in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                             asset.name
                                         ),
                                     );
@@ -3486,7 +3486,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                         &mut out,
                                         id,
                                         format!(
-                                            "Geometry Asset '{}' mesh size must be positive: update it in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                            "Geometry Asset '{}' mesh size must be positive: update it in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                             asset.name
                                         ),
                                     );
@@ -3496,7 +3496,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                         &mut out,
                                         id,
                                         format!(
-                                            "Geometry Asset '{}' minimum mesh size must be positive: update it in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                            "Geometry Asset '{}' minimum mesh size must be positive: update it in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                             asset.name
                                         ),
                                     );
@@ -3506,7 +3506,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                         &mut out,
                                         id,
                                         format!(
-                                            "Geometry Asset '{}' mesh growth rate must be ≥ 1: update it in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                            "Geometry Asset '{}' mesh growth rate must be ≥ 1: update it in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                             asset.name
                                         ),
                                     );
@@ -3516,7 +3516,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                         &mut out,
                                         id,
                                         format!(
-                                            "Geometry Asset '{}' minimum mesh size is larger than the element size: adjust sizes in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                            "Geometry Asset '{}' minimum mesh size is larger than the element size: adjust sizes in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                             asset.name
                                         ),
                                     );
@@ -3531,7 +3531,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                         &mut out,
                                         id,
                                         format!(
-                                            "Geometry Asset '{}' mesh element shape {:?} does not match {}: choose a {} element shape in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry)",
+                                            "Geometry Asset '{}' mesh element shape {:?} does not match {}: choose a {} element shape in Geometry → Mesh → Meshing (MCP: mesh_geometry)",
                                             asset.name,
                                             ms.shape,
                                             asset.dim.name(),
@@ -3557,7 +3557,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                                 &mut out,
                                                 id,
                                                 format!(
-                                                    "Geometry Asset '{}' MeshSpec shape ({:?}) does not match component element '{}' ({:?}); the run will mesh with {:?}. Update the mesh shape in Geometry Editor → Step 2 Meshing (MCP: mesh_geometry) or change the component's element in Properties",
+                                                    "Geometry Asset '{}' MeshSpec shape ({:?}) does not match component element '{}' ({:?}); the run will mesh with {:?}. Update the mesh shape in Geometry → Mesh → Meshing (MCP: mesh_geometry) or change the component's element in Properties",
                                                     asset.name, ms.shape, el, target_shape, target_shape
                                                 ),
                                             );
@@ -3574,7 +3574,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                 &mut out,
                                 id,
                                 format!(
-                                    "region '{reg}' does not exist on Geometry Asset '{}': select a valid region in Properties → Geometry (MCP: bind_component_geometry) or add it in Geometry Editor → Step 1 (MCP: add_geometry_feature)",
+                                    "region '{reg}' does not exist on Geometry Asset '{}': select a valid region in Properties → Geometry (MCP: bind_component_geometry) or add it in Geometry → Design (MCP: add_geometry_feature)",
                                     asset.name
                                 ),
                             );
@@ -3594,7 +3594,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                                 &mut out,
                                 id,
                                 format!(
-                                    "open profile '{prof}' not found on Geometry Asset '{}': select a valid open Sketch/Polyline in Properties → Geometry (MCP: bind_component_geometry) or add one in Geometry Editor → Step 1 (MCP: add_geometry_feature)",
+                                    "open profile '{prof}' not found on Geometry Asset '{}': select a valid open Sketch/Polyline in Properties → Geometry (MCP: bind_component_geometry) or add one in Geometry → Design (MCP: add_geometry_feature)",
                                     asset.name
                                 ),
                             );
@@ -4374,6 +4374,42 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                         }
                     }
                 }
+            }
+        }
+    }
+    // Persistent SolidCraft FaceName interface resolution checks: block runs when any named face is missing.
+    {
+        let env0 = crate::geom::eval::case_env(&p.cases, active_cases[0]);
+        for asset in &p.geometries {
+            let has_face_name = asset
+                .interfaces
+                .iter()
+                .any(|iface| iface.selectors.iter().any(|s| matches!(s, crate::geom::GeomSelector::FaceName { .. })));
+            if !has_face_name {
+                continue;
+            }
+            let preview = crate::geom::eval::eval_preview(asset, &env0, Some(&p.geometries)).unwrap_or_else(|_| {
+                crate::geom::PreviewMesh { face_names: asset.persistent_face_names.clone(), ..Default::default() }
+            });
+            let unresolved = crate::geom::eval::check_unresolved_interfaces(asset, &preview);
+            if unresolved.is_empty() {
+                continue;
+            }
+            let bound_comp = p
+                .components
+                .iter()
+                .find(|c| c.geom.as_ref().is_some_and(|g| g.asset_id == asset.id))
+                .map(|c| c.id);
+            for u in unresolved {
+                let suggestion = u.rebind_hint();
+                err(
+                    &mut out,
+                    bound_comp,
+                    format!(
+                        "Geometry '{}' interface '{}': persistent face '{}' no longer exists after CAD rebuild{suggestion}",
+                        asset.name, u.interface_name, u.missing_face_name
+                    ),
+                );
             }
         }
     }

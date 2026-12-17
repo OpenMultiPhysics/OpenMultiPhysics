@@ -1,4 +1,4 @@
-//! Phase 3A Electric Motor & Magnetics Topology Optimization (`omp::topopt::eval_motor`).
+//! Electric Motor & Magnetics Topology Optimization (`omp::topopt::eval_motor`).
 //!
 //! Provides two tightly integrated capabilities:
 //!

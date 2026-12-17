@@ -39,7 +39,7 @@ kinds! {
     // chemistry
     "chem_equilibrium", "chem_properties", "chem_transport", "chem_ignition", "chem_flame", "chem_reactor",
     // computational fluid dynamics
-    "cfd_domain", "cfd_body", "cfd_rotor", "cfd_probe", "cfd_inlet", "cfd_liquid", "cfd_particles",
+    "cfd_domain", "cfd_body", "cfd_rotor", "wind_rotor", "cfd_probe", "cfd_inlet", "cfd_liquid", "cfd_particles",
     "sph_domain", "sph_liquid", "sph_body", "sph_inlet", "sph_probe",
     // refrigeration and heat pumps
     "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
@@ -795,6 +795,21 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.wave(2.0, 8.0, 7.0, 0.8, 1.0);
             p.wave(2.0, 8.0, 17.0, 0.8, 1.0);
             p.bezier([18.5, 12.0], [20.0, 9.5], [21.0, 14.5], [22.0, 12.0]);
+        }
+        "wind_rotor" => {
+            // tower, hub and three blades
+            p.circle([12.0, 9.0], 1.8);
+            for k in 0..3 {
+                let a = (90.0 + 120.0 * k as f32).to_radians();
+                let at = |r: f32, t: f32| {
+                    [12.0 + r * a.cos() - t * a.sin(), 9.0 - r * a.sin() - t * a.cos()]
+                };
+                p.bezier(at(1.8, 0.0), at(3.5, 2.2), at(6.0, 1.2), at(7.5, 0.0));
+                p.line(at(7.5, 0.0), at(1.8, 0.0));
+            }
+            p.line([11.4, 13.0], [10.8, 21.5]);
+            p.line([12.6, 13.0], [13.2, 21.5]);
+            p.line([8.5, 21.5], [15.5, 21.5]);
         }
         "cfd_rotor" => {
             p.circle([12.0, 12.0], 2.0);

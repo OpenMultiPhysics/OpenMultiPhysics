@@ -51,10 +51,12 @@
 //!   Determination of Minimum Cost Paths*. IEEE Trans. Syst. Sci. Cybern., 4(2), 100–107.
 
 use crate::assembly::{AssemblyAsset, PhysicsRole};
-use crate::brep::{CadFeatureKind, CadParam, CadPart, add3, cross3, dot3, evaluate_part, len3, norm3, scale3, sub3};
+use crate::mesh_types::{
+    CadParam, CadPart, add3, build_evaluated_solid, cross3, dot3, evaluate_part_solid, len3, norm3, scale3, sub3,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::f64::consts::TAU;
 
 /// Large finite sentinel reported for `min_achieved_bend_radius_m` on a perfectly straight route
@@ -133,7 +135,6 @@ struct ObstacleField {
 impl ObstacleField {
     fn from_assembly(asm: &AssemblyAsset, start_pos: [f64; 3], end_pos: [f64; 3], diameter_m: f64) -> Self {
         let mut meshes = Vec::new();
-        let empty_params = BTreeMap::new();
         for inst in &asm.instances {
             if inst.physics_role == PhysicsRole::Ignore {
                 continue;
@@ -141,7 +142,7 @@ impl ObstacleField {
             let Some(part) = asm.part(&inst.part_id) else {
                 continue;
             };
-            let Ok(solid) = evaluate_part(part, &empty_params) else {
+            let Ok(solid) = evaluate_part_solid(part) else {
                 continue;
             };
             if solid.verts.is_empty() || solid.tris.is_empty() {
@@ -1163,19 +1164,11 @@ pub fn route_cable_around_assembly(asm: &AssemblyAsset, spec: &CableRouteSpec) -
 /// Convert a routed [`CableRouteResult`] into a watertight [`CadPart`] ready for insertion into an
 /// [`AssemblyAsset`] (carrying routing verification metrics as exposed [`CadParam`] entries).
 pub fn route_to_cad_part(res: &CableRouteResult, part_id: &str) -> CadPart {
-    let mut part = CadPart::new(part_id, &res.name);
+    let solid = build_evaluated_solid(res.swept_verts.clone(), res.swept_tris.clone(), &[], 1, &res.name);
+    let mut part = CadPart::from_solid(part_id, &res.name, &solid, &res.name);
     part.add_param(CadParam::new("length_m", res.length_m, "m"));
     part.add_param(CadParam::new("min_achieved_bend_radius_m", res.min_achieved_bend_radius_m, "m"));
     part.add_param(CadParam::new("min_obstacle_clearance_m", res.min_obstacle_clearance_m, "m"));
-    part.add_feature(
-        format!("routed_cable_{}", res.name),
-        CadFeatureKind::ImportedMesh {
-            verts: res.swept_verts.clone(),
-            tris: res.swept_tris.clone(),
-            tag: res.name.clone(),
-            face_ids: Vec::new(),
-        },
-    );
     part
 }
 
@@ -1251,21 +1244,13 @@ fn point_to_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
 mod tests {
     use super::*;
     use crate::assembly::{PartInstance, Transform3D};
-    use crate::brep::{FeatureOp, compute_mass_props};
-    use crate::sketch::DimValue;
+    use crate::mesh_types::{compute_mass_props, mesh_box};
     use std::collections::HashMap;
 
     fn make_box_assembly(center: [f64; 3], size: [f64; 3]) -> AssemblyAsset {
         let mut asm = AssemblyAsset::new("obstacle_cell");
-        let mut part = CadPart::new("box_obs", "ObstacleBox");
-        part.add_feature(
-            "box",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0; 3],
-                size: [DimValue::Value(size[0]), DimValue::Value(size[1]), DimValue::Value(size[2])],
-                op: FeatureOp::Add,
-            },
-        );
+        let solid = mesh_box(size, [0.0; 3]);
+        let part = CadPart::from_solid("box_obs", "ObstacleBox", &solid, "box");
         asm.parts.push(part);
         asm.instances.push(PartInstance {
             id: "obs_1".into(),
@@ -1328,7 +1313,7 @@ mod tests {
         // Verify CadPart conversion, evaluation, and polyhedral volume matching pi * r^2 * L.
         let part = route_to_cad_part(&res, "harness_part");
         assert_eq!(part.id, "harness_part");
-        let eval = evaluate_part(&part, &BTreeMap::new()).expect("routed CadPart should evaluate");
+        let eval = evaluate_part_solid(&part).expect("routed CadPart should evaluate");
         assert_eq!(eval.tris.len(), res.swept_tris.len());
         let props = compute_mass_props(&eval, 1000.0);
         let r = 0.5 * spec.diameter_m;

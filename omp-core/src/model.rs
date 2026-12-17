@@ -526,6 +526,13 @@ pub struct Component {
     pub cad_link: Option<CadLink>,
 }
 
+impl Component {
+    /// Whether this body has a mass that was entered, not one from its shape and density.
+    pub fn has_given_mass(&self) -> bool {
+        matches!(self.params.get("mass_mode"), Some(Value::Choice(m)) if m != "From density")
+    }
+}
+
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 encoding (for images embedded in models).
@@ -2030,14 +2037,21 @@ pub struct Project {
     /// Parametric CAD assemblies with joints/mates (`E9`; see `omp_cad::AssemblyAsset`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assemblies: Vec<omp_cad::AssemblyAsset>,
+    /// First-class embedded SolidCraft parametric CAD documents (`FORMAT = 5`; see [`crate::geom::CadDocument`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cad_documents: Vec<crate::geom::CadDocument>,
 }
 
 fn one_u32() -> u32 {
     1
 }
 
-/// Current version of the model format (see [`Project::format`] and `migrate`). 3: shared geometry assets. 4: unified materials, 1D/2D/3D lookup tables, and CAD assemblies.
-pub const FORMAT: u32 = 4;
+/// Current version of the model format (see [`Project::format`] and `migrate`).
+/// 3: shared geometry assets.
+/// 4: unified materials, 1D/2D/3D lookup tables, and CAD assemblies.
+/// 5: first-class embedded SolidCraft [`crate::geom::CadDocument`]s, `cad_source` provenance links,
+/// and persistent `GeomSelector::FaceName` interfaces.
+pub const FORMAT: u32 = 5;
 
 impl Default for Project {
     fn default() -> Self {
@@ -2062,6 +2076,7 @@ impl Default for Project {
             tables: vec![],
             scripts: vec![],
             assemblies: vec![],
+            cad_documents: vec![],
         }
     }
 }
@@ -2340,6 +2355,35 @@ impl Project {
 
     pub fn geometry_mut(&mut self, id: u32) -> Option<&mut crate::geom::GeometryAsset> {
         self.geometries.iter_mut().find(|g| g.id == id)
+    }
+
+    /// Looks up a first-class [`crate::geom::CadDocument`] by its stable ID.
+    pub fn cad_document(&self, id: &str) -> Option<&crate::geom::CadDocument> {
+        self.cad_documents.iter().find(|d| d.id == id)
+    }
+
+    /// Mutable lookup of a first-class [`crate::geom::CadDocument`] by its stable ID.
+    pub fn cad_document_mut(&mut self, id: &str) -> Option<&mut crate::geom::CadDocument> {
+        self.cad_documents.iter_mut().find(|d| d.id == id)
+    }
+
+    /// Adds a [`crate::geom::CadDocument`] to `self.cad_documents`, assigning the next unused
+    /// `"cad_1"`, `"cad_2"`, ... ID if `doc.id` is empty, and returns the assigned ID.
+    pub fn add_cad_document(&mut self, mut doc: crate::geom::CadDocument) -> String {
+        if doc.id.trim().is_empty() {
+            let mut n = 1usize;
+            loop {
+                let cand = format!("cad_{n}");
+                if !self.cad_documents.iter().any(|d| d.id == cand) {
+                    doc.id = cand;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let id = doc.id.clone();
+        self.cad_documents.push(doc);
+        id
     }
 
     /// Looks up a material in `self.materials` first, then falls back to the built-in library.

@@ -8136,6 +8136,46 @@
           "tier": "fast"
         },
         {
+          "filter": "cad_documents_keep_model_links::bodies_keep_their_own_physics_in_the_model_and_when_renamed",
+          "file": "omp/tests/mesh/cad_documents_keep_model_links.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_documents_keep_model_links::cad_component_with_two_bodies_moves_as_one_on_its_motorized_hinge",
+          "file": "omp/tests/mesh/cad_documents_keep_model_links.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_documents_keep_model_links::features_keep_their_volume_in_cad_for_rotated_cuts_and_every_length_unit",
+          "file": "omp/tests/mesh/cad_documents_keep_model_links.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_documents_keep_model_links::geometry_turned_into_cad_keeps_its_component",
+          "file": "omp/tests/mesh/cad_documents_keep_model_links.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_rework_v5_facename_and_params::format4_to_format5_migration_promotes_cad_document_and_is_idempotent",
+          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_rework_v5_facename_and_params::geom_asset_conversion_and_autolinked_cad_document_param_sweep",
+          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_rework_v5_facename_and_params::persistent_facename_selector_resolves_and_blocks_on_lost_face",
+          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "cad_rework_v5_facename_and_params::placed_component_world_transform_and_resolved_joint_frame",
+          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "tier": "fast"
+        },
+        {
           "filter": "cad_step_import::cad_step_import",
           "file": "omp/tests/mesh/cad_step_import.rs",
           "tier": "helper"

@@ -314,6 +314,8 @@ fn geom_multiregion_mesh() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m2_tri = mesh_asset(&asset_2d, &env).unwrap();
@@ -400,6 +402,8 @@ fn geom_multiregion_mesh() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m3_tet = mesh_asset(&asset_3d, &env).unwrap();
@@ -553,6 +557,8 @@ fn geom_multiregion_mesh() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m2_3reg = mesh_asset(&asset_2d_3reg, &env).unwrap();
@@ -627,6 +633,8 @@ fn geom_multiregion_mesh() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m3_3reg = mesh_asset(&asset_3d_3reg, &env).unwrap();
@@ -713,6 +721,8 @@ fn geom_multiregion_mesh() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m3_4reg = mesh_asset(&asset_3d_4reg, &env).unwrap();

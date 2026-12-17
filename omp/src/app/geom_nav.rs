@@ -22,7 +22,7 @@
 use super::theme;
 use super::view3d::View3D;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2,
 };
 
 /// Axis-aligned world bounds `(lo, hi)`.
@@ -56,14 +56,8 @@ pub struct NavState {
     drag: Option<PointerButton>,
     /// Modifier state when that drag started: (shift, ctrl).
     drag_mods: (bool, bool),
-    /// Translate gizmo drag in progress.
-    gizmo: Option<GizmoDrag>,
-    /// The gizmo owns the pointer this frame (hovered or dragged): the camera leaves it alone.
-    block_nav: bool,
-    /// The pointer is on the orientation gizmo, the view bar or the translate gizmo (their clicks are not the viewport's).
+    /// The pointer is on the orientation gizmo or the view bar (their clicks are not the viewport's).
     claimed: bool,
-    /// Gizmo geometry of this frame, for [`gizmo_draw`].
-    gz: Option<GizmoGeo>,
     /// Optional horizontal left-inset (px) for the top-left view bar when a left floating panel is open.
     pub bar_left_inset: f32,
     /// Actual rendered screen rect of the top-left view bar on the previous frame (avoids dead-zone padding).
@@ -75,22 +69,6 @@ impl NavState {
     pub fn claimed(&self) -> bool {
         self.claimed
     }
-}
-
-#[derive(Clone, Copy)]
-struct GizmoGeo {
-    origin: Pos2,
-    tips: [Option<Pos2>; 3],
-    len_w: f64,
-    hot: Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-struct GizmoDrag {
-    axis: usize,
-    start: Pos2,
-    /// Translation along the axis so far (metres).
-    delta_m: f64,
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -401,9 +379,8 @@ pub fn begin(
             || live_ui.is_some_and(|r| r.contains(p))
             || v.over_legend(p)
     });
-    let free = over_view && !over_overlay && !st.block_nav;
-    st.claimed = (over_view && over_overlay) || st.block_nav;
-    st.block_nav = false;
+    let free = over_view && !over_overlay;
+    st.claimed = over_view && over_overlay;
 
     // Orientation gizmo drag-to-orbit (primary or middle button anywhere on the gizmo area, excluding the Home chip)
     st.axis_gizmo.just_finished_orbit = false;
@@ -535,7 +512,7 @@ pub fn finish(
     }
 
     let bar_max = Rect::from_min_max(
-        Pos2::new((rect.right() - 168.0).max(rect.left() + 8.0), lay.bar_rect.top()),
+        Pos2::new((rect.right() - 190.0).max(rect.left() + 8.0), lay.bar_rect.top()),
         Pos2::new(rect.right() - 8.0, lay.bar_rect.top() + 36.0),
     );
     let mut bar_ui =
@@ -548,14 +525,14 @@ pub fn finish(
         .show(&mut bar_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if ui.small_button("Fit").on_hover_text("Fit all (middle double-click)").clicked()
+                if ui.add(crate::app::viewkit::mini_button("Fit")).on_hover_text("Fit all (middle double-click)").clicked()
                     && let Some(b) = bounds
                 {
                     fit(v, b);
                     moved = true;
                 }
                 if ui
-                    .add_enabled(selection.is_some(), egui::Button::new("Zoom sel").small())
+                    .add_enabled(selection.is_some(), crate::app::viewkit::mini_button("Zoom to selection"))
                     .on_hover_text("Zoom to the selected body / feature")
                     .clicked()
                     && let Some(b) = selection
@@ -807,169 +784,6 @@ pub fn verts_bounds(verts: &[[f64; 3]]) -> Option<Bounds> {
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-/// Screen position of world point `p` under the camera `View3D::show` uses for `rect`.
-fn project(v: &View3D, rect: Rect, p: [f64; 3]) -> Option<Pos2> {
-    let (r, u, back) = basis(v);
-    let foc = focal(rect);
-    let c = rect.center();
-    if v.ortho {
-        let d = sub(p, v.target);
-        let s = foc / v.dist.max(1e-9);
-        return Some(Pos2::new(c.x + (dot(d, r) * s) as f32, c.y - (dot(d, u) * s) as f32));
-    }
-    let eye = add(v.target, scale(back, v.dist));
-    let d = sub(p, eye);
-    let z = -dot(d, back);
-    if z <= 1e-6 {
-        return None;
-    }
-    Some(Pos2::new(c.x + (dot(d, r) / z * foc) as f32, c.y - (dot(d, u) / z * foc) as f32))
-}
-
-fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let l2 = ab.length_sq();
-    if l2 < 1e-6 {
-        return p.distance(a);
-    }
-    let t = (((p - a).x * ab.x + (p - a).y * ab.y) / l2).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
-}
-
-/// Gizmo input (call before `View3D::show`, after [`begin`]): three axis arrows at `center`
-/// (world, metres). Dragging an arrow slides along that axis; returns `(axis, translation in
-/// metres)` once, when the button is released. While the pointer is on the gizmo the camera
-/// (and the viewport click) leave it alone. Draw it with [`gizmo_draw`] after `show`.
-pub fn gizmo_update(
-    ui: &mut egui::Ui,
-    v: &View3D,
-    st: &mut NavState,
-    rect: Rect,
-    center: [f64; 3],
-) -> Option<(usize, f64)> {
-    st.gz = None;
-    let len_w = v.dist * 0.12;
-    let origin = project(v, rect, center)?;
-    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let tips = [0, 1, 2].map(|k| project(v, rect, add(center, scale(axes[k], len_w))));
-    let (hover, pressed, down) =
-        ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.pointer.primary_down()));
-    let layer = ui.layer_id();
-    let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
-
-    let mut hot: Option<usize> = None;
-    if st.gizmo.is_none()
-        && over_view
-        && let Some(h) = hover
-    {
-        let mut best = 9.0f32;
-        for (k, t) in tips.iter().enumerate() {
-            if let Some(t) = t {
-                let d = dist_to_segment(h, origin, *t);
-                if d < best {
-                    best = d;
-                    hot = Some(k);
-                }
-            }
-        }
-    }
-    if st.gizmo.is_none()
-        && over_view
-        && pressed
-        && let Some(k) = hot
-        && let Some(p) = hover
-    {
-        st.gizmo = Some(GizmoDrag { axis: k, start: p, delta_m: 0.0 });
-    }
-
-    let mut result = None;
-    if let Some(mut g) = st.gizmo {
-        if down {
-            if let (Some(p), Some(t)) = (hover, tips[g.axis]) {
-                let s = t - origin;
-                let l = s.length().max(1.0);
-                let along = ((p - g.start).x * s.x + (p - g.start).y * s.y) / l;
-                g.delta_m = (along / l) as f64 * len_w;
-                st.gizmo = Some(g);
-            }
-            ui.ctx().request_repaint();
-        } else {
-            if g.delta_m.abs() > 1e-6 {
-                result = Some((g.axis, g.delta_m));
-            }
-            st.gizmo = None;
-        }
-    }
-    st.block_nav = hot.is_some() || st.gizmo.is_some();
-    st.claimed |= st.block_nav;
-    st.gz = Some(GizmoGeo { origin, tips, len_w, hot });
-    if hot.is_some() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
-    result
-}
-
-/// Paints the gizmo prepared by [`gizmo_update`] (call after `View3D::show`).
-pub fn gizmo_draw(ui: &mut egui::Ui, st: &mut NavState, rect: Rect) {
-    let Some(geo) = st.gz.take() else { return };
-    let dark = ui.visuals().dark_mode;
-    let cols = [theme::vp_axis(0, dark), theme::vp_axis(1, dark), theme::vp_axis(2, dark)];
-    let painter = ui.painter().with_clip_rect(rect);
-    let active = st.gizmo.map(|g| g.axis).or(geo.hot);
-    for (k, t) in geo.tips.iter().enumerate() {
-        let Some(t) = t else { continue };
-        let w = if active == Some(k) { 3.5 } else { 2.2 };
-        let col = cols[k];
-        painter.line_segment([geo.origin, *t], egui::Stroke::new(w, col));
-        let d = *t - geo.origin;
-        if d.length() > 2.0 {
-            let u = d.normalized();
-            let n = Vec2::new(-u.y, u.x);
-            painter.add(egui::Shape::convex_polygon(
-                vec![*t + u * 9.0, *t - u * 3.0 + n * 5.0, *t - u * 3.0 - n * 5.0],
-                col,
-                egui::Stroke::NONE,
-            ));
-        }
-    }
-    painter.circle(geo.origin, 4.0, ui.visuals().strong_text_color(), Stroke::new(1.5, theme::scrim_fill(dark)));
-    if let Some(g) = st.gizmo
-        && let Some(t) = geo.tips[g.axis]
-    {
-        let shift = (t - geo.origin) * (g.delta_m / geo.len_w) as f32;
-        painter
-            .line_segment([geo.origin + shift, t + shift], egui::Stroke::new(2.0, cols[g.axis].gamma_multiply(0.65)));
-        let label = format!("{:+.2} mm", g.delta_m * 1000.0);
-        let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), cols[g.axis]);
-        let pad = Vec2::new(6.0, 3.0);
-        let size = galley.size() + pad * 2.0;
-        let mut pill = Rect::from_min_size(geo.origin + shift + Vec2::new(10.0, -size.y - 6.0), size);
-        let dx = if pill.right() > rect.right() - 4.0 {
-            (rect.right() - 4.0) - pill.right()
-        } else if pill.left() < rect.left() + 4.0 {
-            (rect.left() + 4.0) - pill.left()
-        } else {
-            0.0
-        };
-        let dy = if pill.top() < rect.top() + 4.0 {
-            (rect.top() + 4.0) - pill.top()
-        } else if pill.bottom() > rect.bottom() - 4.0 {
-            (rect.bottom() - 4.0) - pill.bottom()
-        } else {
-            0.0
-        };
-        pill = pill.translate(Vec2::new(dx, dy));
-        painter.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-        painter.rect_stroke(
-            pill,
-            CornerRadius::same(theme::R_SM),
-            Stroke::new(1.0, theme::popover_stroke(dark)),
-            StrokeKind::Inside,
-        );
-        painter.galley(pill.min + pad, galley, cols[g.axis]);
-    }
 }
 
 #[cfg(test)]

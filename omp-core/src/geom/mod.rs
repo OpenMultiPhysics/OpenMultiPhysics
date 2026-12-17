@@ -760,6 +760,14 @@ pub enum GeomSelector {
     Region {
         name: String,
     },
+    /// Persistent topological face selector matched strictly by exact SolidCraft face name.
+    FaceName {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint_point: Option<[f64; 3]>,
+    },
     All,
 }
 
@@ -923,6 +931,119 @@ pub struct ExternalScriptSource {
     pub cached_bytes_b64: Option<String>,
 }
 
+/// Physics settings of one body of a [`CadDocument`]. `None` means "use the default", so a body without settings
+/// of its own has no entry in [`CadDocument::body_physics`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyPhysics {
+    /// Material of this body; `None` uses [`CadDocument::default_material_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_id: Option<String>,
+    /// `None`: FE shell for a surface body, rigid body otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_role: Option<omp_cad::PhysicsRole>,
+    /// `None`: as in the design, where the first body stands still if nothing is grounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<bool>,
+}
+
+/// First-class embedded SolidCraft parametric CAD document stored directly on [`crate::model::Project`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CadDocument {
+    pub id: String,
+    pub name: String,
+    pub design_json: String,
+    /// Physics settings by body name. The names of a design's placed bodies are unique (a body of a component that is
+    /// placed twice has one name per placement), while every body outside a component has the same occurrence ID 0.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub body_physics: BTreeMap<String, BodyPhysics>,
+    /// Motors by the ID of the CAD joint that they drive.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joint_motors: BTreeMap<u64, omp_cad::JointMotorSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_material_id: Option<String>,
+}
+
+impl CadDocument {
+    /// Material of `body`: its own, or the default material of the document.
+    pub fn body_material(&self, body: &str) -> Option<&str> {
+        self.body_physics.get(body).and_then(|p| p.material_id.as_deref()).or(self.default_material_id.as_deref())
+    }
+
+    /// Physics role of `body` (see [`BodyPhysics::physics_role`] for the default).
+    pub fn body_role(&self, body: &str, is_surface: bool) -> omp_cad::PhysicsRole {
+        self.body_physics.get(body).and_then(|p| p.physics_role).unwrap_or(if is_surface {
+            omp_cad::PhysicsRole::FeShell
+        } else {
+            omp_cad::PhysicsRole::RigidBody
+        })
+    }
+
+    /// Whether `body` is fixed to the ground. `grounded`: the design holds it still.
+    pub fn body_fixed(&self, body: &str, grounded: bool) -> bool {
+        self.body_physics.get(body).and_then(|p| p.fixed).unwrap_or(grounded)
+    }
+
+    /// Changes the physics settings of `body`; an entry left without any setting is removed.
+    pub fn edit_body_physics(&mut self, body: &str, edit: impl FnOnce(&mut BodyPhysics)) {
+        let mut phys = self.body_physics.remove(body).unwrap_or_default();
+        edit(&mut phys);
+        if phys != BodyPhysics::default() {
+            self.body_physics.insert(body.to_string(), phys);
+        }
+    }
+}
+
+/// Entity inside a [`CadDocument`] from which a [`GeometryAsset`] is derived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CadSourceTarget {
+    Body {
+        name: String,
+        #[serde(default)]
+        occurrence_id: u64,
+    },
+    SketchProfile {
+        sketch_feature_id: u64,
+        #[serde(default)]
+        profile_index: usize,
+    },
+    SketchWire {
+        sketch_feature_id: u64,
+        #[serde(default)]
+        wire_index: usize,
+    },
+}
+
+/// Provenance link binding a [`GeometryAsset`] to a [`CadDocument`] entity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CadSourceRef {
+    pub doc_id: String,
+    pub target: CadSourceTarget,
+}
+
+/// Diagnostic record for a [`GeomSelector::FaceName`] interface whose persistent face name is
+/// missing after a CAD rebuild. `suggested_face_id` / `suggested_face_name` are advisory hints
+/// computed from `hint_point` for explicit user repair in UI only — never auto-applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedInterface {
+    pub interface_name: String,
+    pub missing_face_name: String,
+    pub suggested_face_id: Option<u32>,
+    pub suggested_face_name: Option<String>,
+}
+
+impl UnresolvedInterface {
+    /// Human-readable repair hint suffix for validation diagnostics.
+    pub fn rebind_hint(&self) -> String {
+        match (&self.suggested_face_name, self.suggested_face_id) {
+            (Some(sn), Some(fid)) => {
+                format!(" (nearest candidate face: '{sn}' [#{fid}]; re-bind explicitly in Geometry Editor)")
+            }
+            (None, Some(fid)) => format!(" (nearest candidate face: #{fid}; re-bind explicitly in Geometry Editor)"),
+            _ => " (re-bind or delete the broken interface in Geometry Editor)".to_string(),
+        }
+    }
+}
+
 /// Project-level parametric geometry shared across mechanical, FE, thermal, EM, acoustic, and CFD components.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GeometryAsset {
@@ -947,6 +1068,12 @@ pub struct GeometryAsset {
     /// Optional provenance link back to a parametric CAD assembly instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cad_link: Option<crate::model::CadLink>,
+    /// Optional provenance link binding this geometry asset to a first-class [`CadDocument`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_source: Option<CadSourceRef>,
+    /// Persistent SolidCraft B-rep face names indexed by `face_id`, retained across reloads/caches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persistent_face_names: Vec<String>,
     /// Optional opt-in external parametric CAD script source (STEP or USDA).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_script: Option<ExternalScriptSource>,
@@ -966,6 +1093,8 @@ impl Default for GeometryAsset {
             node_overrides: Vec::new(),
             next_feature_id: 0,
             cad_link: None,
+            cad_source: None,
+            persistent_face_names: Vec::new(),
             external_script: None,
         }
     }
@@ -1050,6 +1179,8 @@ pub struct PreviewMesh {
     pub verts: Vec<[f64; 3]>,
     pub tris: Vec<[u32; 3]>,
     pub face_ids: Vec<u32>,
+    /// Persistent B-rep face names indexed by `face_id` (populated for SolidCraft bodies; empty otherwise).
+    pub face_names: Vec<String>,
     pub edge_pts: Vec<[f64; 3]>,
     pub edge_segs: Vec<[u32; 2]>,
     pub edge_ids: Vec<u32>,

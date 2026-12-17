@@ -1,8 +1,8 @@
-//! Pure Geometry Editor state, caches, background eval/mesh jobs, hashing, 2D handles, and asset helpers.
+//! Pure Geometry Editor state, caches, background eval/mesh jobs, hashing, and asset helpers.
 
-use crate::app::geom2d_editor::Canvas2DState;
+use crate::app::cad_workspace::{CadUiState, ConvertMode};
+use crate::app::geom_nav::NavState;
 use crate::app::render_export::RenderExport;
-use crate::app::solidcraft_ui::ConvertMode;
 use crate::app::view3d::{Field, View3D};
 use eframe::egui::{self, Color32};
 use omp::assemble::Visual;
@@ -17,7 +17,7 @@ use omp::geom::{
     BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeomSelector, GeometryAsset, ImportSource, MeshPreset,
     MeshQuality, MeshSpec, ParamEnv, ParamNum, sha256_hex, v2_num, v3_num,
 };
-use omp::geom2d::{P, Seg, Shape as G2Shape};
+use omp::geom2d::Seg;
 use omp::model::{GeometryUsage, Project};
 use omp::run::Snapshot;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -28,15 +28,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-/// Top-level 3-stage workflow in the unified Geometry workspace (CAD, Assembly, Meshing).
+/// Top-level 3-stage workflow in the unified Geometry workspace (Design, Physics setup, Mesh).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum GeomEditorStage {
-    /// Parametric 2D constraint sketcher, B-Rep feature timeline, primitives, and 1D/2D/3D features.
+    /// Design stage: embedded parametric 3D CAD and constraint sketching.
     #[default]
     SketchCad,
-    /// Multi-part CAD assemblies, URDF/3MF/STL/OBJ import, materials, interference & Mate Migration Wizard.
+    /// Physics setup stage: materials, physics roles, joints, simulation prep, and model conversion.
     AssemblyMaterials,
-    /// FE meshing, quality diagnostics, regions, and persistent GeomSelector interface rules.
+    /// Mesh stage: FE meshing, quality diagnostics, regions, and persistent face interfaces.
     MeshingInterfaces,
 }
 
@@ -48,8 +48,6 @@ pub enum GeomViewTarget {
     Asset,
     /// A standalone multi-part `AssemblyAsset` (`project.assemblies[cad.selected_asm]`).
     Assembly,
-    /// All 3D bodies from the model map (`d.preview`).
-    ModelPreview,
 }
 
 pub(crate) struct AsmMeshCache {
@@ -137,7 +135,7 @@ pub(super) enum ImportTarget {
 
 pub(super) type ImportJobHandle = (ImportTarget, Receiver<Result<Vec<u8>, String>>);
 
-/// Synthetic component ID for the active FE mesh in Step 2 so it never collides with
+/// Synthetic component ID for the active FE mesh in the Mesh stage so it never collides with
 /// project component IDs (or `BG_ID = u32::MAX - 1`) in `view3d.comp_appearances`.
 pub(super) const ACTIVE_MESH_COMP: u32 = u32::MAX - 2;
 
@@ -165,13 +163,6 @@ pub(super) struct MeshWithModelCache {
     pub(super) visuals: Vec<Visual>,
 }
 
-pub(super) struct Mesh2DCache {
-    pub(super) mesh_key: String,
-    pub(super) plane_hash: u64,
-    pub(super) polys: Vec<Vec<P>>,
-    pub(super) lines: Vec<[P; 2]>,
-}
-
 pub(super) struct Step1GizmoCache {
     pub(super) key: u64,
     pub(super) hl_faces: Vec<u32>,
@@ -196,9 +187,16 @@ pub struct GeomEditorState {
     pub show_bad_elements: bool,
     /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small.
     pub cad: Box<CadWorkspaceState>,
-    /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small while preserving
-    /// direct deref field access for `solidcraft_ui`.
-    pub solidcraft: Box<crate::app::solidcraft_ui::SolidCraftWorkspace>,
+    /// Native embedded SolidCraft editor (`SolveApp` in `embed_editor` mode), lazily created.
+    pub embedded_cad: Option<solidcraft_embed::EmbeddedCadEditor>,
+    /// Active `CadDocument::id` currently loaded into `embedded_cad`.
+    pub embedded_doc_id: Option<String>,
+    /// Latest selection snapshot read from `embedded_cad` (or software preview face picking).
+    pub last_selection: solidcraft_embed::EmbeddedSelection,
+    /// Lean CAD UI state (cached bodies/joints, software preview fallback, material cache, prep).
+    pub cad_ui: Box<CadUiState>,
+    /// CAD 3D viewport navigation controller shared by software preview, Physics setup, and Mesh.
+    pub nav: NavState,
     pub selected_asset: Option<u32>,
     pub step: GeomStep,
     pub selected_feature: Option<usize>,
@@ -221,13 +219,11 @@ pub struct GeomEditorState {
     pub last_brush_pt: Option<[f64; 3]>,
     pub(super) brush_dirty: bool,
     pub status: String,
-    pub(super) status_at: Option<Instant>,
     pub embed_imports: bool,
     pub watch: GeomWatchState,
     pub(super) watch_rev: u64,
     pub(super) watch_toast: Option<(String, bool, Instant)>,
     pub view3d: View3D,
-    pub view2d: Canvas2DState,
     pub fit_requested: bool,
     /// True while dragging or typing inside the detached Geometry Editor viewport.
     pub interacting: bool,
@@ -235,7 +231,7 @@ pub struct GeomEditorState {
     pub(super) key_ctx: Option<(u64, u64, Option<u32>, usize)>,
     pub(super) cached_eval_hash: u64,
     pub(super) cached_mesh_key: String,
-    // Step 1 debounced background evaluation cache
+    // Debounced background evaluation cache
     pub(super) eval_key: u64,
     pub(super) eval_outcome: Option<Result<Arc<EvalOutcome>, String>>,
     pub(crate) last_good_eval: Option<Arc<EvalOutcome>>,
@@ -246,10 +242,16 @@ pub struct GeomEditorState {
     pub(crate) eval_immediate: bool,
     // Async import file reader
     pub(super) import_job: Option<ImportJobHandle>,
-    // Step 2 debounced cancellable mesh worker
+    // Debounced cancellable mesh worker
     pub(crate) mesh_job: Option<MeshJobHandle>,
     pub(crate) mesh_want: Option<(String, Instant)>,
     pub(crate) mesh_now: bool,
+    /// The user asked for a mesh and waits to be told how it went.
+    pub(crate) mesh_asked: bool,
+    /// Open the advanced meshing options in the next frame.
+    pub(crate) open_advanced: bool,
+    /// Geometry that a panel asked to turn into a CAD design.
+    pub(crate) edit_in_cad: Option<u32>,
     pub(crate) mesh_failed: Option<(String, String)>,
     pub(crate) last_mesh_key: String,
     pub(crate) last_mesh: Option<Arc<Mesh>>,
@@ -265,9 +267,6 @@ pub struct GeomEditorState {
     // Viewport caches
     pub(super) mesh_render_cache: Option<MeshRenderCache>,
     pub(super) mesh_with_model_cache: Option<MeshWithModelCache>,
-    pub(super) mesh_2d_cache: Option<Mesh2DCache>,
-    pub(super) outlines_2d_key: (u64, i32),
-    pub(super) outlines_2d: Vec<(Vec<P>, bool)>,
     pub(super) gizmo_cache: Option<Step1GizmoCache>,
     pub(crate) pending_delete: Option<PendingDeleteModal>,
     /// Offline/high-res still render export dialog for Geometry Editor 3D views.
@@ -286,7 +285,11 @@ impl Default for GeomEditorState {
             cad_feature_inspector_open: false,
             show_bad_elements: false,
             cad: Box::new(CadWorkspaceState::default()),
-            solidcraft: Box::new(crate::app::solidcraft_ui::SolidCraftWorkspace::default()),
+            embedded_cad: None,
+            embedded_doc_id: None,
+            last_selection: Default::default(),
+            cad_ui: Box::new(CadUiState::default()),
+            nav: NavState::default(),
             selected_asset: None,
             step: GeomStep::Setup,
             selected_feature: None,
@@ -307,13 +310,11 @@ impl Default for GeomEditorState {
             last_brush_pt: None,
             brush_dirty: false,
             status: String::new(),
-            status_at: None,
             embed_imports: true,
             watch: GeomWatchState::default(),
             watch_rev: 0,
             watch_toast: None,
             view3d: View3D { field: Field::None, show_glyphs: false, ..Default::default() },
-            view2d: Canvas2DState::default(),
             fit_requested: true,
             interacting: false,
             key_ctx: None,
@@ -329,8 +330,11 @@ impl Default for GeomEditorState {
             eval_immediate: true,
             import_job: None,
             mesh_job: None,
+            open_advanced: false,
+            edit_in_cad: None,
             mesh_want: None,
             mesh_now: false,
+            mesh_asked: false,
             mesh_failed: None,
             last_mesh_key: String::new(),
             last_mesh: None,
@@ -343,9 +347,6 @@ impl Default for GeomEditorState {
             resolved_err: None,
             mesh_render_cache: None,
             mesh_with_model_cache: None,
-            mesh_2d_cache: None,
-            outlines_2d_key: (0, 0),
-            outlines_2d: Vec::new(),
             gizmo_cache: None,
             pending_delete: None,
             render_export: RenderExport::default(),
@@ -389,12 +390,10 @@ impl GeomEditorState {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
-        self.status_at = Some(Instant::now());
     }
 
     pub fn clear_status(&mut self) {
         self.status.clear();
-        self.status_at = None;
     }
 
     /// Invalidates cached evaluation, mesh, interface resolution, and viewport data after an
@@ -418,8 +417,6 @@ impl GeomEditorState {
         self.resolved_err = None;
         self.mesh_render_cache = None;
         self.mesh_with_model_cache = None;
-        self.mesh_2d_cache = None;
-        self.outlines_2d_key = (0, 0);
         self.gizmo_cache = None;
     }
 
@@ -467,9 +464,6 @@ impl GeomEditorState {
         self.resolved_err = None;
         self.mesh_render_cache = None;
         self.mesh_with_model_cache = None;
-        self.mesh_2d_cache = None;
-        self.outlines_2d_key = (0, 0);
-        self.outlines_2d.clear();
         self.gizmo_cache = None;
     }
 
@@ -843,6 +837,15 @@ pub(super) fn hash_geom_selector(s: &GeomSelector, h: &mut impl Hasher) {
             }
         }
         GeomSelector::Region { name } => name.hash(h),
+        GeomSelector::FaceName { name, body, hint_point } => {
+            name.hash(h);
+            body.hash(h);
+            if let Some(p) = hint_point {
+                for x in p {
+                    x.to_bits().hash(h);
+                }
+            }
+        }
         GeomSelector::All => {}
     }
 }
@@ -1377,6 +1380,7 @@ pub(super) fn mesh_job_key(
     }
     spec.auto_refine.hash(&mut h);
     spec.crease_angle.to_bits().hash(&mut h);
+    serde_json::to_string(&spec.ext).unwrap_or_default().hash(&mut h);
     hash_env(env, &mut h);
     hash_sub_assets(asset, all_assets, &mut h);
     watch_rev.hash(&mut h);
@@ -1475,6 +1479,27 @@ pub(super) fn poll_or_start_mesh(
     env: &ParamEnv,
     key: &str,
 ) -> Option<Result<Arc<Mesh>, String>> {
+    let mesh = poll_or_start_mesh_job(ctx, st, asset, all_assets, env, key);
+    if st.mesh_asked
+        && let Some(result) = &mesh
+    {
+        st.mesh_asked = false;
+        st.set_status(match result {
+            Ok(m) => format!("Mesh ready: {} nodes, {} elements", m.nodes.len(), m.elems.len()),
+            Err(e) => format!("Meshing failed: {e}"),
+        });
+    }
+    mesh
+}
+
+fn poll_or_start_mesh_job(
+    ctx: &egui::Context,
+    st: &mut GeomEditorState,
+    asset: &GeometryAsset,
+    all_assets: &[GeometryAsset],
+    env: &ParamEnv,
+    key: &str,
+) -> Option<Result<Arc<Mesh>, String>> {
     if !asset.mesh_spec.as_ref().is_some_and(|s| s.enabled) {
         st.cancel_mesh_jobs();
         return None;
@@ -1482,17 +1507,17 @@ pub(super) fn poll_or_start_mesh(
     if st.last_mesh_key == key
         && let Some(m) = &st.last_mesh
     {
+        let m = m.clone();
         st.mesh_want = None;
         st.mesh_now = false;
-        return Some(Ok(m.clone()));
+        st.cancel_mesh_jobs();
+        return Some(Ok(m));
     }
     if !st.mesh_now
         && let Some(m) = mesh_asset_ready_with_assets(asset, env, Some(all_assets))
     {
         st.mesh_want = None;
-        if let Some(j) = &st.mesh_job {
-            j.3.store(true, Ordering::Relaxed);
-        }
+        st.cancel_mesh_jobs();
         if st.last_mesh_key != key {
             st.last_mesh_key = key.to_string();
             st.last_quality = Some(compute_mesh_quality(&m));
@@ -1577,167 +1602,6 @@ pub(super) fn poll_or_start_mesh(
             Some(Err(e))
         }
         None => None,
-    }
-}
-
-pub(super) fn geom_op_to_g2shape(op: &GeomOp, env: &ParamEnv) -> Option<G2Shape> {
-    match op {
-        GeomOp::Rect { center, size, angle_deg } => Some(G2Shape::Rect {
-            center: [center[0].eval_unit(env, "m").ok()?, center[1].eval_unit(env, "m").ok()?],
-            size: [size[0].eval_unit(env, "m").ok()?, size[1].eval_unit(env, "m").ok()?],
-            angle_deg: angle_deg.eval_unit(env, "deg").ok()?,
-        }),
-        GeomOp::Circle { center, radius } => Some(G2Shape::Circle {
-            center: [center[0].eval_unit(env, "m").ok()?, center[1].eval_unit(env, "m").ok()?],
-            radius: radius.eval_unit(env, "m").ok()?,
-        }),
-        GeomOp::RegularPolygon { center, radius, sides, angle_deg } => Some(G2Shape::RegularPolygon {
-            center: [center[0].eval_unit(env, "m").ok()?, center[1].eval_unit(env, "m").ok()?],
-            radius: radius.eval_unit(env, "m").ok()?,
-            sides: *sides,
-            angle_deg: angle_deg.eval_unit(env, "deg").ok()?,
-        }),
-        GeomOp::Polygon { pts } => Some(G2Shape::Polygon {
-            pts: pts
-                .iter()
-                .map(|p| Some([p[0].eval_unit(env, "m").ok()?, p[1].eval_unit(env, "m").ok()?]))
-                .collect::<Option<Vec<_>>>()?,
-        }),
-        GeomOp::Polyline { pts, closed } => Some(G2Shape::Polyline {
-            pts: pts
-                .iter()
-                .map(|p| Some([p[0].eval_unit(env, "m").ok()?, p[1].eval_unit(env, "m").ok()?]))
-                .collect::<Option<Vec<_>>>()?,
-            closed: *closed,
-        }),
-        GeomOp::Sketch { start, segs, closed } => Some(G2Shape::Sketch {
-            start: [start[0].eval_unit(env, "m").ok()?, start[1].eval_unit(env, "m").ok()?],
-            segs: segs.clone(),
-            closed: *closed,
-        }),
-        _ => None,
-    }
-}
-
-pub(super) fn set_if_num(p: &mut ParamNum, val: f64) {
-    if let ParamNum::Num(slot) = p {
-        *slot = val;
-    }
-}
-
-pub(super) fn is_expr(p: &ParamNum) -> bool {
-    matches!(p, ParamNum::Expr(_))
-}
-
-pub(super) fn handle_is_fully_expr(op: &GeomOp, handle_idx: usize) -> bool {
-    match op {
-        GeomOp::Rect { center, size, .. } => match handle_idx {
-            0 => is_expr(&center[0]) && is_expr(&center[1]),
-            1 => is_expr(&size[0]),
-            2 => is_expr(&size[1]),
-            _ => false,
-        },
-        GeomOp::Circle { center, radius } => match handle_idx {
-            0 => is_expr(&center[0]) && is_expr(&center[1]),
-            1 => is_expr(radius),
-            _ => false,
-        },
-        GeomOp::RegularPolygon { center, radius, angle_deg, .. } => match handle_idx {
-            0 => is_expr(&center[0]) && is_expr(&center[1]),
-            1 => is_expr(radius) && is_expr(angle_deg),
-            _ => false,
-        },
-        GeomOp::Polygon { pts } => pts.get(handle_idx).is_some_and(|p| is_expr(&p[0]) && is_expr(&p[1])),
-        GeomOp::Polyline { pts, .. } => pts.get(handle_idx).is_some_and(|p| is_expr(&p[0]) && is_expr(&p[1])),
-        GeomOp::Sketch { start, .. } if handle_idx == 0 => is_expr(&start[0]) && is_expr(&start[1]),
-        _ => false,
-    }
-}
-
-pub(super) fn handle_has_any_expr(op: &GeomOp, handle_idx: usize) -> bool {
-    match op {
-        GeomOp::Rect { center, size, .. } => match handle_idx {
-            0 => is_expr(&center[0]) || is_expr(&center[1]),
-            1 => is_expr(&size[0]),
-            2 => is_expr(&size[1]),
-            _ => false,
-        },
-        GeomOp::Circle { center, radius } => match handle_idx {
-            0 => is_expr(&center[0]) || is_expr(&center[1]),
-            1 => is_expr(radius),
-            _ => false,
-        },
-        GeomOp::RegularPolygon { center, radius, angle_deg, .. } => match handle_idx {
-            0 => is_expr(&center[0]) || is_expr(&center[1]),
-            1 => is_expr(radius) || is_expr(angle_deg),
-            _ => false,
-        },
-        GeomOp::Polygon { pts } => pts.get(handle_idx).is_some_and(|p| is_expr(&p[0]) || is_expr(&p[1])),
-        GeomOp::Polyline { pts, .. } => pts.get(handle_idx).is_some_and(|p| is_expr(&p[0]) || is_expr(&p[1])),
-        GeomOp::Sketch { start, .. } if handle_idx == 0 => is_expr(&start[0]) || is_expr(&start[1]),
-        _ => false,
-    }
-}
-
-pub(super) fn apply_2d_handle(op: &mut GeomOp, env: &ParamEnv, handle_idx: usize, pos: P) {
-    let Some(mut g2) = geom_op_to_g2shape(op, env) else {
-        return;
-    };
-    g2.set_handle(handle_idx, pos);
-    match (op, g2) {
-        (GeomOp::Rect { center, size, .. }, G2Shape::Rect { center: c, size: s, .. }) => match handle_idx {
-            0 => {
-                set_if_num(&mut center[0], c[0]);
-                set_if_num(&mut center[1], c[1]);
-            }
-            1 => set_if_num(&mut size[0], s[0]),
-            2 => set_if_num(&mut size[1], s[1]),
-            _ => {}
-        },
-        (GeomOp::Circle { center, radius }, G2Shape::Circle { center: c, radius: r }) => match handle_idx {
-            0 => {
-                set_if_num(&mut center[0], c[0]);
-                set_if_num(&mut center[1], c[1]);
-            }
-            1 => set_if_num(radius, r),
-            _ => {}
-        },
-        (
-            GeomOp::RegularPolygon { center, radius, angle_deg, .. },
-            G2Shape::RegularPolygon { center: c, radius: r, angle_deg: a, .. },
-        ) => match handle_idx {
-            0 => {
-                set_if_num(&mut center[0], c[0]);
-                set_if_num(&mut center[1], c[1]);
-            }
-            1 => {
-                set_if_num(radius, r);
-                set_if_num(angle_deg, a);
-            }
-            _ => {}
-        },
-        (GeomOp::Polygon { pts }, G2Shape::Polygon { pts: np }) => {
-            if let (Some(pt), Some(&npt)) = (pts.get_mut(handle_idx), np.get(handle_idx)) {
-                set_if_num(&mut pt[0], npt[0]);
-                set_if_num(&mut pt[1], npt[1]);
-            }
-        }
-        (GeomOp::Polyline { pts, .. }, G2Shape::Polyline { pts: np, .. }) => {
-            if let (Some(pt), Some(&npt)) = (pts.get_mut(handle_idx), np.get(handle_idx)) {
-                set_if_num(&mut pt[0], npt[0]);
-                set_if_num(&mut pt[1], npt[1]);
-                // Preserve pt[2]
-            }
-        }
-        (GeomOp::Sketch { start, segs, .. }, G2Shape::Sketch { start: ns, segs: nsegs, .. }) => {
-            if handle_idx == 0 {
-                set_if_num(&mut start[0], ns[0]);
-                set_if_num(&mut start[1], ns[1]);
-            } else {
-                *segs = nsegs;
-            }
-        }
-        _ => {}
     }
 }
 
@@ -2012,6 +1876,7 @@ pub(super) fn geom_sel_name(s: &GeomSelector) -> &'static str {
         GeomSelector::Paint { .. } => "Paint Brush",
         GeomSelector::Nearest { .. } => "Nearest Point",
         GeomSelector::Region { .. } => "Region",
+        GeomSelector::FaceName { .. } => "Face name",
         GeomSelector::All => "All",
     }
 }
@@ -2032,7 +1897,7 @@ pub(super) fn transform_point(tf: &omp_cad::Transform3D, p: [f64; 3]) -> [f64; 3
 pub(crate) fn eval_assembly_solids(asm: &omp_cad::AssemblyAsset) -> BTreeMap<String, omp_cad::EvaluatedSolid> {
     let mut map = BTreeMap::new();
     for p in &asm.parts {
-        if let Ok(s) = omp_cad::evaluate_part(p, &BTreeMap::new()) {
+        if let Ok(s) = omp_cad::evaluate_part_solid(p) {
             map.insert(p.id.clone(), s);
         }
     }

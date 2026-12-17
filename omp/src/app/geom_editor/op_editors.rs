@@ -31,8 +31,7 @@ pub(super) fn param_num_edit(ui: &mut egui::Ui, p: &mut ParamNum, unit: &str, ex
                         ui.data_mut(|d| d.insert_temp(uid, disp));
                     }
                 }
-                if ui
-                    .small_button("fx")
+                if ui.add(crate::app::viewkit::mini_button("fx"))
                     .on_hover_text("Enter parametric expression using Case Setup parameters or [units]")
                     .clicked()
                 {
@@ -139,7 +138,7 @@ pub(super) fn import_source_editor(
     if src.embedded_b64.is_some() {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Embedded in model").small().weak());
-            if ui.small_button("Unembed").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("Unembed")).clicked() {
                 src.embedded_b64 = None;
                 src.sha256 = None;
                 discrete = true;
@@ -257,7 +256,7 @@ pub(super) fn geom_op_1d_editor(
                     discrete |= param_num_edit(ui, &mut p[0], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[1], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[2], "m", ex);
-                    if ui.small_button("×").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
                         rm = Some(k);
                     }
                 });
@@ -266,7 +265,7 @@ pub(super) fn geom_op_1d_editor(
                 pts.remove(k);
                 discrete = true;
             }
-            if ui.small_button("+ point").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("+ point")).clicked() {
                 pts.push(v3_num([0.1, 0.0, 0.0]));
                 discrete = true;
             }
@@ -302,7 +301,7 @@ pub(super) fn geom_op_1d_editor(
                     discrete |= param_num_edit(ui, &mut p[0], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[1], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[2], "m", ex);
-                    if ui.small_button("×").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
                         rm = Some(k);
                     }
                 });
@@ -311,7 +310,7 @@ pub(super) fn geom_op_1d_editor(
                 ctrl.remove(k);
                 discrete = true;
             }
-            if ui.small_button("+ control pt").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("+ control pt")).clicked() {
                 ctrl.push(v3_num([0.2, 0.0, 0.0]));
                 discrete = true;
             }
@@ -364,7 +363,7 @@ pub(super) fn geom_op_2d_editor(
                     ui.label(RichText::new(format!("p{k}")).small());
                     discrete |= param_num_edit(ui, &mut p[0], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[1], "m", ex);
-                    if ui.small_button("×").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
                         rm = Some(k);
                     }
                 });
@@ -373,7 +372,7 @@ pub(super) fn geom_op_2d_editor(
                 pts.remove(k);
                 discrete = true;
             }
-            if ui.small_button("+ vertex").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("+ vertex")).clicked() {
                 pts.push(v2_num([0.1, 0.1]));
                 discrete = true;
             }
@@ -415,7 +414,7 @@ pub(super) fn geom_op_2d_editor(
             for (k, s) in segs.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}. {}", k + 1, s.kind())).small().strong());
-                    if ui.small_button("×").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
                         rm = Some(k);
                     }
                 });
@@ -475,7 +474,7 @@ pub(super) fn geom_op_2d_editor(
                                 num_edit(ui, &mut p[1]);
                             });
                         }
-                        if ui.small_button("+ spline pt").clicked() {
+                        if ui.add(crate::app::viewkit::mini_button("+ spline pt")).clicked() {
                             let l = through.last().copied().unwrap_or([0.0, 0.0]);
                             through.push([l[0] + 0.05, l[1]]);
                             discrete = true;
@@ -490,19 +489,19 @@ pub(super) fn geom_op_2d_editor(
             let last = segs.last().map(|s| s.end()).unwrap_or([0.0, 0.0]);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Add seg:").small());
-                if ui.small_button("Line").clicked() {
+                if ui.add(crate::app::viewkit::mini_button("Line")).clicked() {
                     segs.push(Seg::Line { to: [last[0] + 0.1, last[1]] });
                     discrete = true;
                 }
-                if ui.small_button("Arc").clicked() {
+                if ui.add(crate::app::viewkit::mini_button("Arc")).clicked() {
                     segs.push(Seg::Arc { mid: [last[0] + 0.05, last[1] + 0.05], to: [last[0] + 0.1, last[1]] });
                     discrete = true;
                 }
-                if ui.small_button("Quad").clicked() {
+                if ui.add(crate::app::viewkit::mini_button("Quad")).clicked() {
                     segs.push(Seg::Quad { c: [last[0] + 0.05, last[1] + 0.05], to: [last[0] + 0.1, last[1]] });
                     discrete = true;
                 }
-                if ui.small_button("Cubic").clicked() {
+                if ui.add(crate::app::viewkit::mini_button("Cubic")).clicked() {
                     segs.push(Seg::Cubic {
                         c1: [last[0] + 0.03, last[1] + 0.05],
                         c2: [last[0] + 0.07, last[1] + 0.05],
@@ -701,7 +700,7 @@ pub(super) fn edge_ids_picker_row(
                 GeomPickMode::PickFeatureEdges(feat_id)
             };
         }
-        if !edge_ids.is_empty() && ui.small_button("Clear").clicked() {
+        if !edge_ids.is_empty() && ui.add(crate::app::viewkit::mini_button("Clear")).clicked() {
             edge_ids.clear();
             *discrete = true;
         }
@@ -765,8 +764,7 @@ pub(super) fn extrude_target_editor(
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Inline 2D Features").small().strong());
-                if ui
-                    .small_button("Promote to 2D Asset")
+                if ui.add(crate::app::viewkit::mini_button("Promote to 2D Asset"))
                     .on_hover_text("Create a standalone reusable 2D Geometry Asset from these inline features")
                     .clicked()
                 {
@@ -794,13 +792,13 @@ pub(super) fn extrude_target_editor(
                                 }
                             }
                         });
-                    if k > 0 && ui.small_button("↑").clicked() {
+                    if k > 0 && ui.add(crate::app::viewkit::mini_button("↑")).clicked() {
                         mv = Some((k, -1));
                     }
-                    if k + 1 < n && ui.small_button("↓").clicked() {
+                    if k + 1 < n && ui.add(crate::app::viewkit::mini_button("↓")).clicked() {
                         mv = Some((k, 1));
                     }
-                    if ui.small_button("×").clicked() {
+                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
                         rm = Some(k);
                     }
                 });
@@ -956,6 +954,23 @@ pub(super) fn geom_sel_editor(ui: &mut egui::Ui, sel: &mut GeomSelector, regions
                             ui.selectable_value(name, r.name.clone(), &r.name);
                         }
                     },
+                );
+            }
+        }
+        GeomSelector::FaceName { name, body, hint_point } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("face").small());
+                ui.add(egui::TextEdit::singleline(name).desired_width(140.0));
+                if let Some(b) = body.as_deref() {
+                    ui.label(RichText::new(format!("({b})")).small().weak());
+                }
+            });
+            if let Some(pt) = hint_point {
+                ui.label(
+                    RichText::new(format!("hint [{:.4}, {:.4}, {:.4}] m", pt[0], pt[1], pt[2]))
+                        .small()
+                        .weak()
+                        .monospace(),
                 );
             }
         }

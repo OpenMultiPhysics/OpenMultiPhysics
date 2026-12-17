@@ -4,6 +4,7 @@
 //! The field is the pointwise minimum of
 //!
 //! * `h_max`,
+//! * faces `(F_i, h_i)` that the user wants finer: `h_i + (g − 1) d(x, F_i)`, with `d` the distance to the face,
 //! * point sources `(p_i, h_i)` graded outwards with the growth rate `g`:
 //!   `h_i + (g − 1) |x − p_i|` (the sources are the boundary nodes with a small curvature or
 //!   proximity size, user points, ...), and
@@ -360,11 +361,12 @@ pub struct SizeField {
     pts: Vec<V3>,
     hs: Vec<f64>,
     sing: Vec<Singular>,
+    faces: Vec<(Vec<[V3; 3]>, f64)>,
 }
 
 impl SizeField {
     pub fn new(h_max: f64, growth: f64) -> SizeField {
-        SizeField { h_max, growth: growth.max(1.0001), l_ref: 1.0, pts: vec![], hs: vec![], sing: vec![] }
+        SizeField { h_max, growth: growth.max(1.0001), l_ref: 1.0, pts: vec![], hs: vec![], sing: vec![], faces: vec![] }
     }
     /// Adds a point source: size `h` at `p`, growing with the growth rate away from it.
     pub fn add_point(&mut self, p: V3, h: f64) {
@@ -376,8 +378,14 @@ impl SizeField {
     pub fn add_singular(&mut self, s: Singular) {
         self.sing.push(s);
     }
+    /// Adds a face source: size `h` on the triangles `tris`, growing with the growth rate away from them.
+    pub fn add_face(&mut self, tris: Vec<[V3; 3]>, h: f64) {
+        if h < self.h_max && !tris.is_empty() {
+            self.faces.push((tris, h.max(1e-12)));
+        }
+    }
     pub fn n_sources(&self) -> usize {
-        self.pts.len() + self.sing.len()
+        self.pts.len() + self.sing.len() + self.faces.len()
     }
     /// Target size at `x`.
     pub fn eval(&self, x: V3) -> f64 {
@@ -390,6 +398,13 @@ impl SizeField {
                 h = v;
             }
         }
+        for (tris, hs) in &self.faces {
+            for t in tris {
+                if *hs < h {
+                    h = h.min(hs + g * dist(x, closest_on_tri(x, t[0], t[1], t[2])));
+                }
+            }
+        }
         for s in &self.sing {
             let r = dist(x, s.p) / self.l_ref.max(1e-300);
             let v = (self.h_max * r.powf(s.beta)).max(s.h_tip);
@@ -399,6 +414,18 @@ impl SizeField {
         }
         h
     }
+}
+
+/// A face of a geometry on which the mesh is finer than elsewhere.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FaceSize {
+    /// the face
+    pub face: crate::geom::GeomSelector,
+    /// element size on the face [m]
+    pub size: f64,
+    /// triangles of the face in the mesh that is refined (filled in while meshing)
+    #[serde(skip)]
+    pub tris: Vec<[V3; 3]>,
 }
 
 /// Parameters of a size field built from a mesh boundary (serialized in the mesh settings).
@@ -431,6 +458,9 @@ pub struct SizingSpec {
     /// refinement sweeps of the bisection towards the field (each halves the edges at most once)
     #[serde(default = "default_passes")]
     pub max_passes: u32,
+    /// faces with a size of their own
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<FaceSize>,
 }
 
 fn default_growth() -> f64 {
@@ -441,6 +471,18 @@ fn default_crease() -> f64 {
 }
 fn default_passes() -> u32 {
     8
+}
+
+impl SizingSpec {
+    /// Finer elements at curved surfaces and in narrow gaps.
+    pub fn automatic() -> Self {
+        SizingSpec { curvature_angle_deg: 15.0, proximity_cells: 2.0, ..SizingSpec::default() }
+    }
+
+    /// Whether anything but the sizes of single faces is set.
+    pub fn is_field(&self) -> bool {
+        *self != SizingSpec { faces: self.faces.clone(), ..SizingSpec::default() }
+    }
 }
 
 impl Default for SizingSpec {
@@ -455,6 +497,7 @@ impl Default for SizingSpec {
             singular_corners: false,
             singular_h_tip: 0.0,
             max_passes: default_passes(),
+            faces: vec![],
         }
     }
 }
@@ -478,6 +521,10 @@ pub fn build_size_field(bg: &BoundaryGeom, spec: &SizingSpec, h_default: f64) ->
     }
     if lo[0].is_finite() {
         f.l_ref = dist(lo, hi).max(1e-12);
+    }
+    for fs in &spec.faces {
+        // the size of a face may be below the smallest size that curvature and gaps ask for
+        f.add_face(fs.tris.clone(), if fs.size > 0.0 { fs.size } else { 0.25 * h_max });
     }
     if spec.curvature_angle_deg > 0.0 {
         let dth = spec.curvature_angle_deg.to_radians();

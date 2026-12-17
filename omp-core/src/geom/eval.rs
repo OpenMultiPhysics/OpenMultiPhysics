@@ -4,8 +4,9 @@
 //! crease edge detection, and divergence-theorem mass/inertia fallback.
 
 use super::{
-    BoolOpOrMod, ExternalCadFormat, ExternalScriptSource, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset,
-    ImportSource, MeshSpec, ParamEnv, ParamNum, PreviewMesh, Sha256, eval_v2, eval_v3, sha256_hex,
+    BoolOpOrMod, ExternalCadFormat, ExternalScriptSource, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeomSelector,
+    GeometryAsset, ImportSource, MeshSpec, ParamEnv, ParamNum, PreviewMesh, Sha256, UnresolvedInterface, eval_v2,
+    eval_v3, sha256_hex,
 };
 use crate::chrono::cad::{CadBoolOp, CadMassProps, CadShape};
 use crate::chrono::cad_available;
@@ -957,6 +958,7 @@ pub(crate) fn asset_eval_fingerprint(
         asset.plane,
         &asset.features,
         &asset.regions,
+        &asset.persistent_face_names,
         mesh_spec,
         &resolved,
         &prof_payload,
@@ -1034,7 +1036,7 @@ fn eval_asset_mode(
                     let first_part = asm.parts.first().ok_or_else(|| {
                         format!("external STEP script '{}' produced no solid bodies", ext_src.script_path)
                     })?;
-                    let solid = omp_cad::evaluate_part(first_part, &BTreeMap::new())?;
+                    let solid = omp_cad::evaluate_part_solid(first_part)?;
                     let ga = crate::geom::cad_bridge::solid_to_geometry_asset(first_part, &solid, None);
                     match ga.features.into_iter().next().map(|f| f.shape) {
                         Some(GeomOp::SurfaceImport { src }) => src,
@@ -1084,11 +1086,126 @@ fn eval_asset_mode(
             }
         }
     }
-    match asset.dim {
-        GeomDim::D1 => eval_1d(asset, env),
-        GeomDim::D2 => eval_2d(asset, env),
-        GeomDim::D3 => eval_3d(asset, env, all_assets, need_solids),
+    let mut outcome = match asset.dim {
+        GeomDim::D1 => eval_1d(asset, env)?,
+        GeomDim::D2 => eval_2d(asset, env)?,
+        GeomDim::D3 => eval_3d(asset, env, all_assets, need_solids)?,
+    };
+    if outcome.preview.face_names.is_empty() && !asset.persistent_face_names.is_empty() {
+        outcome.preview.face_names = asset.persistent_face_names.clone();
     }
+    Ok(outcome)
+}
+
+/// Resolves a [`GeomSelector::FaceName`] strictly by exact match in `mesh.face_names`.
+///
+/// Returns every `face_id` where `mesh.face_names[face_id] == face_name` (and, when `mesh.tris` is
+/// non-empty, where at least one triangle carries that `face_id`). Never falls back by spatial
+/// proximity or index.
+pub fn resolve_face_name_ids(mesh: &PreviewMesh, face_name: &str) -> Vec<u32> {
+    if face_name.is_empty() || mesh.face_names.is_empty() {
+        return Vec::new();
+    }
+    let present_ids: Option<HashSet<u32>> = if !mesh.tris.is_empty() && mesh.face_ids.len() == mesh.tris.len() {
+        Some(mesh.face_ids.iter().copied().collect())
+    } else {
+        None
+    };
+    mesh.face_names
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, n)| {
+            let fid = idx as u32;
+            if n == face_name && present_ids.as_ref().is_none_or(|set| set.contains(&fid)) {
+                Some(fid)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Inspects every [`GeomSelector::FaceName`] selector on `asset` against `mesh` and returns an
+/// [`UnresolvedInterface`] entry for each persistent face name that resolves to zero faces.
+///
+/// When a missing selector carries a `hint_point`, computes `suggested_face_id` and
+/// `suggested_face_name` from the face whose area-weighted centroid is nearest `hint_point`.
+/// Suggestions are advisory hints for explicit user repair in UI only and are never auto-applied.
+pub fn check_unresolved_interfaces(asset: &GeometryAsset, mesh: &PreviewMesh) -> Vec<UnresolvedInterface> {
+    let mut unresolved = Vec::new();
+    let mut face_centroids: Option<BTreeMap<u32, V3>> = None;
+
+    for iface in &asset.interfaces {
+        for sel in &iface.selectors {
+            let GeomSelector::FaceName { name, hint_point, .. } = sel else {
+                continue;
+            };
+            if !resolve_face_name_ids(mesh, name).is_empty() {
+                continue;
+            }
+            let (suggested_face_id, suggested_face_name) = if let Some(hp) = hint_point {
+                let centroids = face_centroids.get_or_insert_with(|| compute_face_centroids(mesh));
+                let best = centroids
+                    .iter()
+                    .map(|(&fid, &c)| (fid, dist(c, *hp)))
+                    .filter(|(_, d)| d.is_finite())
+                    .min_by(|(fa, da), (fb, db)| da.total_cmp(db).then_with(|| fa.cmp(fb)));
+                match best {
+                    Some((fid, _)) => {
+                        let fname = mesh.face_names.get(fid as usize).filter(|s| !s.is_empty()).cloned();
+                        (Some(fid), fname)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            unresolved.push(UnresolvedInterface {
+                interface_name: iface.name.clone(),
+                missing_face_name: name.clone(),
+                suggested_face_id,
+                suggested_face_name,
+            });
+        }
+    }
+    unresolved
+}
+
+fn compute_face_centroids(mesh: &PreviewMesh) -> BTreeMap<u32, V3> {
+    let mut accum: BTreeMap<u32, (V3, f64, V3, usize)> = BTreeMap::new();
+    if mesh.tris.is_empty() || mesh.face_ids.len() != mesh.tris.len() {
+        return BTreeMap::new();
+    }
+    for (tri, &fid) in mesh.tris.iter().zip(mesh.face_ids.iter()) {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.verts.get(tri[0] as usize),
+            mesh.verts.get(tri[1] as usize),
+            mesh.verts.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let tc = scale(add(add(a, b), c), 1.0 / 3.0);
+        let area = 0.5 * norm(cross(sub(b, a), sub(c, a)));
+        let entry = accum.entry(fid).or_insert(([0.0; 3], 0.0, [0.0; 3], 0));
+        if area.is_finite() && area > 0.0 {
+            entry.0 = add(entry.0, scale(tc, area));
+            entry.1 += area;
+        }
+        entry.2 = add(entry.2, tc);
+        entry.3 += 1;
+    }
+    accum
+        .into_iter()
+        .filter_map(|(fid, (wsum, area, psum, cnt))| {
+            if area > 1e-24 {
+                Some((fid, scale(wsum, 1.0 / area)))
+            } else if cnt > 0 {
+                Some((fid, scale(psum, 1.0 / cnt as f64)))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl GeometryAsset {
@@ -2931,6 +3048,7 @@ fn eval_3d(
                     verts: tess.verts,
                     tris: tess.tris,
                     face_ids: tess.face_ids,
+                    face_names: asset.persistent_face_names.clone(),
                     edge_pts: tess.edge_pts,
                     edge_segs: tess.edge_segs,
                     edge_ids: tess.edge_ids,
@@ -2998,6 +3116,7 @@ fn eval_3d(
         verts,
         tris,
         face_ids,
+        face_names: asset.persistent_face_names.clone(),
         edge_pts,
         edge_segs,
         edge_ids,

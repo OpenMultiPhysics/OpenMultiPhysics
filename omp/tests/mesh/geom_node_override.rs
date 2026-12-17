@@ -73,6 +73,8 @@ fn geom_node_override() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -208,6 +210,8 @@ fn geom_node_override_preset_uses_mean_edge() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -281,6 +285,8 @@ fn geom_node_override_preset_uses_mean_edge() {
         }],
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let m_small = mesh_asset(&small, &env).unwrap();
@@ -363,6 +369,8 @@ fn geom_node_override_multiregion() {
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 

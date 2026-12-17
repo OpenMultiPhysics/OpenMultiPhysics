@@ -70,6 +70,7 @@ C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constr
             Some("al6061_t6"),
         );
         b.p.assemblies.push(asm);
+        omp_core::migrate::promote_solidcraft_assemblies(&mut b.p);
     }
 
     // Primary 3D housing envelope part (center of map) carrying case-parametric alloy properties and CAD twin link.

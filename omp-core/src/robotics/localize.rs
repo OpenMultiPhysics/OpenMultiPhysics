@@ -59,7 +59,6 @@ use crate::result::ChannelMeta;
 use crate::run::CaseResult;
 use crate::sensors::LidarPointCloud;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 /// Component kind identifier for the LiDAR scan-matching localization block.
@@ -304,7 +303,6 @@ impl FloorplanMap2D {
         }
 
         // 3) Also extract fixed CAD assembly instances intersecting z_slice_m.
-        let empty_cad_params = BTreeMap::new();
         for asm in &project.assemblies {
             for inst in &asm.instances {
                 if !inst.fixed || inst.physics_role == omp_cad::PhysicsRole::Ignore {
@@ -319,7 +317,7 @@ impl FloorplanMap2D {
                 let Some(part) = asm.part(&inst.part_id) else {
                     continue;
                 };
-                let Ok(solid) = omp_cad::evaluate_part(part, &empty_cad_params) else {
+                let Ok(solid) = omp_cad::evaluate_part_solid(part) else {
                     continue;
                 };
                 if solid.verts.is_empty() {

@@ -956,6 +956,33 @@ fn rows() -> Vec<Row> {
                 b.con(vbc, "mech", 1, "frame");
             })
         }),
+        r("unresolved_persistent_face_name", true, "no longer exists after CAD rebuild", || {
+            with(|b| {
+                use omp::geom::{
+                    GeomDim, GeomEntityKind, GeomInterfaceDef, GeomSelector, GeometryAsset,
+                };
+                let asset = GeometryAsset {
+                    id: 1,
+                    name: "Part".into(),
+                    dim: GeomDim::D3,
+                    persistent_face_names: vec!["F1:existing".into()],
+                    interfaces: vec![GeomInterfaceDef {
+                        name: "top_load".into(),
+                        entity_kind: GeomEntityKind::Face,
+                        selectors: vec![GeomSelector::FaceName {
+                            name: "F99:missing_face".into(),
+                            body: None,
+                            hint_point: Some([0.0, 0.0, 0.05]),
+                        }],
+                        surface_only: true,
+                        frame_axis: None,
+                        default_domain: None,
+                    }],
+                    ..GeometryAsset::default()
+                };
+                b.p.geometries.push(asset);
+            })
+        }),
     ]
 }
 
@@ -1276,9 +1303,9 @@ const OPEN_SITES: &[&str] = &[
     "throat and exit areas must be positive",
     ": rebind in Properties → Geome…MCP: bind_component_geometry)",
     "): rebind in Properties → Geom…MCP: bind_component_geometry)",
-    "' has no enabled features: add…1 (MCP: add_geometry_feature)",
-    "') has an unrecognized operati…1 (MCP: add_geometry_feature)",
-    "asset: remove or move it in Ge…1 (MCP: add_geometry_feature)",
+    "' has no enabled features: add…n (MCP: add_geometry_feature)",
+    "') has an unrecognized operati…n (MCP: add_geometry_feature)",
+    "asset: remove or move it in Ge…n (MCP: add_geometry_feature)",
     "STEP / IGES / BREP import need…rt the CAD model to STL / OBJ",
     "): configure meshing in Geomet… Meshing (MCP: mesh_geometry)",
     "' has meshing disabled: enable… Meshing (MCP: mesh_geometry)",
@@ -1286,10 +1313,10 @@ const OPEN_SITES: &[&str] = &[
     "' minimum mesh size must be po… Meshing (MCP: mesh_geometry)",
     "' mesh growth rate must be ≥ 1… Meshing (MCP: mesh_geometry)",
     "' minimum mesh size is larger … Meshing (MCP: mesh_geometry)",
-    "element shape in Geometry Edit… Meshing (MCP: mesh_geometry)",
+    "element shape in Geometry → Me… Meshing (MCP: mesh_geometry)",
     ". Update the mesh shape in Geo…onent's element in Properties",
-    "': select a valid region in Pr…1 (MCP: add_geometry_feature)",
-    "': select a valid open Sketch/…1 (MCP: add_geometry_feature)",
+    "': select a valid region in Pr…n (MCP: add_geometry_feature)",
+    "': select a valid open Sketch/…n (MCP: add_geometry_feature)",
     "Run Setup: output interval is …n the finest active substep (",
     ") converges poorly on stiff FE…MKL) for models with FE parts",
     "DC Sweep: start and stop values must be finite",

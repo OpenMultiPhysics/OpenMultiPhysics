@@ -99,6 +99,8 @@ fn geom_cache_invalidates_on_case_sweep() {
         node_overrides: Vec::new(),
         next_feature_id: 1,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -181,6 +183,8 @@ fn geom_cache_invalidates_on_case_sweep() {
         node_overrides: Vec::new(),
         next_feature_id: 1,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
     let mut beam_asset = beam_asset;
@@ -243,6 +247,8 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
             node_overrides: Vec::new(),
             next_feature_id: 1,
             cad_link: None,
+            cad_source: None,
+            persistent_face_names: Vec::new(),
             external_script: None,
         },
         GeometryAsset {
@@ -279,6 +285,8 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
             node_overrides: Vec::new(),
             next_feature_id: 1,
             cad_link: None,
+            cad_source: None,
+            persistent_face_names: Vec::new(),
             external_script: None,
         },
     ];

@@ -40,8 +40,7 @@ use omp::opt::run_optimization;
 use omp::opt::schema::{DesignVar, GradMode, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind};
 use omp::run::{ChannelMeta, EvalMode, run_case_with_mode};
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadPart, DimValue, FeatureOp, JointKind, PartInstance, PhysicsRole,
-    Transform3D,
+    AssemblyAsset, AssemblyJoint, CadPart, JointKind, PartInstance, PhysicsRole, Transform3D, mesh_box,
 };
 use serde_json::json;
 use solidcraft_embed::SolidCraftHost;
@@ -128,6 +127,8 @@ fn shape_fd_sensitivity_matches_analytic_box_mass_derivative() {
         frame_origin: [0.0, 0.0, 0.0],
         axis: [0.0, 0.0, 1.0],
         axis_b: None,
+        shaft_b: None,
+        flipped: false,
         limits: None,
         motor: None,
         offset_param: None,
@@ -234,16 +235,9 @@ fn shape_fd_sensitivity_matches_analytic_box_mass_derivative() {
 #[test]
 fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
     let make_box_part = |id: &str, name: &str, mat: &str, size: [f64; 3]| -> CadPart {
-        let mut p = CadPart::new(id, name);
+        let solid = mesh_box(size, [0.0, 0.0, 0.0]);
+        let mut p = CadPart::from_solid(id, name, &solid, name);
         p.material_id = Some(mat.into());
-        p.add_feature(
-            "Box",
-            CadFeatureKind::PrimitiveBox {
-                center: [0.0, 0.0, 0.0],
-                size: [DimValue::Value(size[0]), DimValue::Value(size[1]), DimValue::Value(size[2])],
-                op: FeatureOp::NewBody,
-            },
-        );
         p
     };
 

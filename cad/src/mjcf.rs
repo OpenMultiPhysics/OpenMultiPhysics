@@ -41,9 +41,11 @@
 //!       \quad \mathbf{d}_i = \mathbf{p}_i - \mathbf{c}.$$
 
 use crate::assembly::{AssemblyAsset, PartInstance, PhysicsRole, Transform3D};
-use crate::brep::{CadFeatureKind, CadParam, CadPart, FeatureOp, add3, cross3, dot3, len3, norm3, scale3, sub3};
 use crate::mates::{AssemblyJoint, JointKind, JointMotorKind, JointMotorSpec};
-use crate::sketch::DimValue;
+use crate::mesh_types::{
+    CadParam, CadPart, EvaluatedSolid, add3, cross3, dot3, len3, merge_solids, mesh_box, mesh_capsule, mesh_cylinder,
+    mesh_sphere, norm3, scale3, solid_face_ids, sub3,
+};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -643,13 +645,11 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
         let world_tf = parent_tf.compose(&local_tf);
         ctx.body_world_tf.insert(body.name.clone(), world_tf);
 
-        // Build CadPart with primitive features for every non-plane geom on this body.
+        // Build CadPart with merged analytic triangle meshes for every non-plane geom on this body.
         let mut part = CadPart::new(body.name.clone(), body.name.clone());
-        let mut feat_count = 0usize;
+        let mut geom_solids: Vec<EvaluatedSolid> = Vec::new();
 
-        for (gi, g) in body.geoms.iter().enumerate() {
-            let op = if feat_count == 0 { FeatureOp::NewBody } else { FeatureOp::Add };
-            let feat_label = g.name.clone().unwrap_or_else(|| format!("{}_geom_{}", body.name, gi));
+        for g in &body.geoms {
             let geom_tf = Transform3D { pos: g.pos, quat: g.quat };
 
             match g.geom_type {
@@ -658,76 +658,37 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                     let hx = g.size.first().copied().unwrap_or(0.05).max(1e-5);
                     let hy = g.size.get(1).copied().unwrap_or(hx).max(1e-5);
                     let hz = g.size.get(2).copied().unwrap_or(hy).max(1e-5);
-                    part.add_feature(
-                        feat_label,
-                        CadFeatureKind::PrimitiveBox {
-                            center: g.pos,
-                            size: [DimValue::Value(2.0 * hx), DimValue::Value(2.0 * hy), DimValue::Value(2.0 * hz)],
-                            op,
-                        },
-                    );
-                    feat_count += 1;
+                    let solid = mesh_box([2.0 * hx, 2.0 * hy, 2.0 * hz], [0.0; 3]);
+                    geom_solids.push(geom_tf.transform_solid(&solid));
                 }
                 MjcfGeomType::Sphere => {
                     let r = g.size.first().copied().unwrap_or(0.05).max(1e-5);
-                    part.add_feature(
-                        feat_label,
-                        CadFeatureKind::PrimitiveSphere { center: g.pos, radius: DimValue::Value(r), segments: 24, op },
-                    );
-                    feat_count += 1;
+                    let solid = mesh_sphere(r, [0.0; 3], 24);
+                    geom_solids.push(geom_tf.transform_solid(&solid));
                 }
                 MjcfGeomType::Cylinder => {
                     let r = g.size.first().copied().unwrap_or(0.05).max(1e-5);
                     let half_len = g.size.get(1).copied().unwrap_or(0.05).max(1e-5);
-                    let axis = norm3(geom_tf.rotate_dir([0.0, 0.0, 1.0]));
-                    part.add_feature(
-                        feat_label,
-                        CadFeatureKind::PrimitiveCylinder {
-                            center: g.pos,
-                            axis,
-                            radius: DimValue::Value(r),
-                            height: DimValue::Value(2.0 * half_len),
-                            segments: 24,
-                            op,
-                        },
-                    );
-                    feat_count += 1;
+                    let solid = mesh_cylinder(r, 2.0 * half_len, [0.0; 3], 24);
+                    geom_solids.push(geom_tf.transform_solid(&solid));
                 }
                 MjcfGeomType::Capsule => {
-                    // Approximate capsule as cylinder spanning the full end-to-end length
-                    // `2 * half_len + 2 * r` along the capsule's local +Z axis.
                     let r = g.size.first().copied().unwrap_or(0.05).max(1e-5);
                     let half_len = g.size.get(1).copied().unwrap_or(0.05).max(0.0);
-                    let axis = norm3(geom_tf.rotate_dir([0.0, 0.0, 1.0]));
-                    part.add_feature(
-                        feat_label,
-                        CadFeatureKind::PrimitiveCylinder {
-                            center: g.pos,
-                            axis,
-                            radius: DimValue::Value(r),
-                            height: DimValue::Value(2.0 * half_len + 2.0 * r),
-                            segments: 24,
-                            op,
-                        },
-                    );
-                    feat_count += 1;
+                    let solid = mesh_capsule(r, half_len, [0.0; 3], 24);
+                    geom_solids.push(geom_tf.transform_solid(&solid));
                 }
                 MjcfGeomType::Ellipsoid => {
                     let rx = g.size.first().copied().unwrap_or(0.05).max(1e-5);
                     let ry = g.size.get(1).copied().unwrap_or(rx).max(1e-5);
                     let rz = g.size.get(2).copied().unwrap_or(ry).max(1e-5);
-                    // Volume-equivalent sphere radius r_eq = (rx * ry * rz)^(1/3).
-                    let r_eq = (rx * ry * rz).cbrt();
-                    part.add_feature(
-                        feat_label,
-                        CadFeatureKind::PrimitiveSphere {
-                            center: g.pos,
-                            radius: DimValue::Value(r_eq),
-                            segments: 24,
-                            op,
-                        },
-                    );
-                    feat_count += 1;
+                    let mut solid = mesh_sphere(1.0, [0.0; 3], 24);
+                    for v in &mut solid.verts {
+                        v[0] *= rx;
+                        v[1] *= ry;
+                        v[2] *= rz;
+                    }
+                    geom_solids.push(geom_tf.transform_solid(&solid));
                 }
                 MjcfGeomType::Mesh => {
                     let scale = g
@@ -739,21 +700,20 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                     if let Some(mname) = &g.mesh {
                         part.name = format!("{} ({mname})", body.name);
                     }
-                    part.add_feature(
-                        feat_label,
-                        CadFeatureKind::PrimitiveBox {
-                            center: g.pos,
-                            size: [
-                                DimValue::Value(0.1 * scale[0].abs().max(1e-3)),
-                                DimValue::Value(0.1 * scale[1].abs().max(1e-3)),
-                                DimValue::Value(0.1 * scale[2].abs().max(1e-3)),
-                            ],
-                            op,
-                        },
-                    );
-                    feat_count += 1;
+                    let sz = [
+                        0.1 * scale[0].abs().max(1e-3),
+                        0.1 * scale[1].abs().max(1e-3),
+                        0.1 * scale[2].abs().max(1e-3),
+                    ];
+                    let solid = mesh_box(sz, [0.0; 3]);
+                    geom_solids.push(geom_tf.transform_solid(&solid));
                 }
             }
+        }
+        if !geom_solids.is_empty() {
+            let merged = merge_solids(&geom_solids, &body.name);
+            let fids = solid_face_ids(&merged);
+            part.set_mesh(merged.verts, merged.tris, fids, body.name.clone());
         }
 
         // Preserve effective mass properties as CAD parameters on the part.
@@ -806,6 +766,8 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                     frame_origin: world_tf.pos,
                     axis: [0.0, 0.0, 1.0],
                     axis_b: None,
+                    shaft_b: None,
+                    flipped: false,
                     limits: None,
                     motor: None,
                     offset_param: None,
@@ -845,6 +807,8 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                     frame_origin: w_origin,
                     axis: w_axis,
                     axis_b: None,
+                    shaft_b: None,
+                    flipped: false,
                     limits,
                     motor,
                     offset_param: None,
@@ -891,6 +855,8 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                         frame_origin: w_anchor,
                         axis: [0.0, 0.0, 1.0],
                         axis_b: None,
+                        shaft_b: None,
+                        flipped: false,
                         limits: None,
                         motor: None,
                         offset_param: None,
@@ -914,6 +880,8 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                         frame_origin: w_anchor,
                         axis: [0.0, 0.0, 1.0],
                         axis_b: None,
+                        shaft_b: None,
+                        flipped: false,
                         limits: None,
                         motor: None,
                         offset_param: None,
@@ -938,6 +906,8 @@ pub fn mjcf_to_assembly(m: &MjcfModel) -> AssemblyAsset {
                         frame_origin: *o1,
                         axis: *ax1,
                         axis_b: None,
+                        shaft_b: None,
+                        flipped: false,
                         limits: None,
                         motor: None,
                         offset_param: None,
@@ -992,6 +962,8 @@ fn try_emit_compound_joints(
                 frame_origin: world_tf.transform_point(j0.pos),
                 axis: ax0,
                 axis_b: None,
+                shaft_b: None,
+                flipped: false,
                 limits: None,
                 motor: None,
                 offset_param: None,
@@ -1016,6 +988,8 @@ fn try_emit_compound_joints(
                 frame_origin: world_tf.transform_point(j0.pos),
                 axis: ax0,
                 axis_b: Some(ax1),
+                shaft_b: None,
+                flipped: false,
                 limits: None,
                 motor: None,
                 offset_param: None,
@@ -1041,6 +1015,8 @@ fn try_emit_compound_joints(
                     frame_origin: world_tf.transform_point(hinges[0].pos),
                     axis: h,
                     axis_b: None,
+                    shaft_b: None,
+                    flipped: false,
                     limits: None,
                     motor: None,
                     offset_param: None,

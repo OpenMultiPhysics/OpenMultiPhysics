@@ -49,8 +49,8 @@ use omp::model::{Case, FnSpec, Integrator, StudyKind, Value, base64_encode};
 use omp::run::run_case;
 use omp_cad::mates::{RelationKind, detect_assembly_relations};
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadPart, DimValue, FeatureOp, JointKind, PartInstance, PhysicsRole,
-    SizePreset, Transform3D, compute_mass_props, evaluate_part, heal_mesh, material_density_kg_m3,
+    AssemblyAsset, AssemblyJoint, CadPart, JointKind, PartInstance, PhysicsRole, SizePreset, Transform3D,
+    compute_mass_props, evaluate_part_solid, heal_mesh, material_density_kg_m3, mesh_box,
     verify_asset_physics_report,
 };
 use serde_json::json;
@@ -71,11 +71,11 @@ fn vec_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn is_inertia_spd(i: [[f64; 3]; 3]) -> bool {
-    let m1 = i[0][0];
-    let m2 = i[0][0] * i[1][1] - i[0][1] * i[1][0];
-    let det = i[0][0] * (i[1][1] * i[2][2] - i[1][2] * i[2][1]) - i[0][1] * (i[1][0] * i[2][2] - i[1][2] * i[2][0])
-        + i[0][2] * (i[1][0] * i[2][1] - i[1][1] * i[2][0]);
+fn is_inertia_spd(i: [f64; 6]) -> bool {
+    let [ixx, iyy, izz, ixy, ixz, iyz] = i;
+    let m1 = ixx;
+    let m2 = ixx * iyy - ixy * ixy;
+    let det = ixx * (iyy * izz - iyz * iyz) - ixy * (ixy * izz - iyz * ixz) + ixz * (ixy * iyz - iyy * ixz);
     m1.is_finite() && m2.is_finite() && det.is_finite() && m1 > 0.0 && m2 > 0.0 && det > 0.0
 }
 
@@ -107,16 +107,9 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
     asm.instances[0].material_override = Some("al_6061_t6".into());
     let plate_inst_id = asm.instances[0].id.clone();
 
-    let mut native_sensor = CadPart::new("native_sensor_part", "NativeSensor");
+    let sensor_solid = mesh_box([0.01, 0.01, 0.01], [0.0, 0.0, 0.0]);
+    let mut native_sensor = CadPart::from_solid("native_sensor_part", "NativeSensor", &sensor_solid, "");
     native_sensor.material_id = Some("al_6061_t6".into());
-    native_sensor.add_feature(
-        "SensorCube",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0, 0.0, 0.0],
-            size: [DimValue::Value(0.01), DimValue::Value(0.01), DimValue::Value(0.01)],
-            op: FeatureOp::NewBody,
-        },
-    );
     asm.parts.push(native_sensor);
     asm.instances.push(PartInstance {
         id: "native_sensor".into(),
@@ -136,6 +129,8 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
         frame_origin: [0.0, 0.0, -0.01],
         axis: [0.0, 0.0, 1.0],
         axis_b: None,
+        shaft_b: None,
+        flipped: false,
         limits: None,
         motor: None,
         offset_param: None,
@@ -308,95 +303,66 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
 
 #[test]
 fn assembly_relation_detection_bonded_weld_and_revolute() {
-    // 1. Touching planar blocks:
+    // 1. Touching planar blocks authored natively in SolidCraft (mm):
     //    - plate_a (0.10 x 0.10 x 0.04 m, z in [-0.02, 0.02]) and
     //      plate_b (0.10 x 0.10 x 0.04 m, z in [0.02, 0.06]) -> BondedContact (area 0.01 m^2).
     //    - gusset  (0.08 x 0.008 x 0.05 m, z in [0.06, 0.11]) atop plate_b -> WeldSeam (L = 0.08 m).
-    let mut plate_a = CadPart::new("plate_a_part", "PlateA");
-    plate_a.add_feature(
-        "BoxA",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0, 0.0, 0.0],
-            size: [DimValue::Value(0.10), DimValue::Value(0.10), DimValue::Value(0.04)],
-            op: FeatureOp::NewBody,
-        },
-    );
-
-    let mut plate_b = CadPart::new("plate_b_part", "PlateB");
-    plate_b.add_feature(
-        "BoxB",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0, 0.0, 0.04],
-            size: [DimValue::Value(0.10), DimValue::Value(0.10), DimValue::Value(0.04)],
-            op: FeatureOp::NewBody,
-        },
-    );
-
-    let mut gusset = CadPart::new("gusset_part", "Gusset");
-    gusset.add_feature(
-        "GussetWeb",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0, 0.0, 0.085],
-            size: [DimValue::Value(0.08), DimValue::Value(0.008), DimValue::Value(0.05)],
-            op: FeatureOp::NewBody,
-        },
-    );
-
     // 2. Coaxial pin-in-bore pair separated in +X so it does not touch the planar stack:
     //    - housing: 0.08 x 0.08 x 0.04 m block centered at [0.30, 0, 0] with through-bore
     //      D = 0.0202 m (R_bore = 0.0101 m) along Z.
-    //    - pin: R_pin = 0.0100 m, H = 0.04 m centered at [0.30, 0, 0] (matched length -> RevoluteJoint).
-    let mut housing = CadPart::new("housing_part", "Housing");
-    housing.add_feature(
-        "HousingBlock",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.30, 0.0, 0.0],
-            size: [DimValue::Value(0.08), DimValue::Value(0.08), DimValue::Value(0.04)],
-            op: FeatureOp::NewBody,
-        },
-    );
-    housing.add_feature(
-        "Bore",
-        CadFeatureKind::Hole {
-            center: [0.30, 0.0, -0.02],
-            axis: [0.0, 0.0, 1.0],
-            diameter: DimValue::Value(0.0202),
-            depth: DimValue::Value(0.04),
-        },
-    );
+    //    - pin: R_pin = 0.0100 m, parametric H = pin_h (0.04 m -> RevoluteJoint; 0.09 m -> CylindricalJoint).
+    let mut host = SolidCraftHost::new("RelationsAsm");
+    host.add_parameter("pin_h", "40 mm", "mm", "Pin length").expect("add pin_h");
+    host.execute(
+        "solid.box",
+        json!({
+            "length": 100.0, "width": 100.0, "height": 40.0,
+            "center": [0.0, 0.0, 0.0], "operation": "new", "body_name": "plate_a"
+        }),
+    )
+    .expect("plate_a");
+    host.execute(
+        "solid.box",
+        json!({
+            "length": 100.0, "width": 100.0, "height": 40.0,
+            "center": [0.0, 0.0, 40.0], "operation": "new", "body_name": "plate_b"
+        }),
+    )
+    .expect("plate_b");
+    host.execute(
+        "solid.box",
+        json!({
+            "length": 80.0, "width": 8.0, "height": 50.0,
+            "center": [0.0, 0.0, 85.0], "operation": "new", "body_name": "gusset"
+        }),
+    )
+    .expect("gusset");
+    host.execute(
+        "solid.box",
+        json!({
+            "length": 80.0, "width": 80.0, "height": 40.0,
+            "center": [300.0, 0.0, 0.0], "operation": "new", "body_name": "housing"
+        }),
+    )
+    .expect("housing block");
+    host.execute(
+        "solid.cylinder",
+        json!({
+            "radius": 10.1, "height": 50.0,
+            "base": [300.0, 0.0, -25.0], "operation": "cut"
+        }),
+    )
+    .expect("housing bore cut");
+    host.execute(
+        "solid.cylinder",
+        json!({
+            "radius": 10.0, "height": "pin_h",
+            "base": [300.0, 0.0, "-pin_h / 2"], "operation": "new", "body_name": "pin"
+        }),
+    )
+    .expect("pin shaft");
 
-    let mut pin = CadPart::new("pin_part", "Pin");
-    pin.add_feature(
-        "PinShaft",
-        CadFeatureKind::PrimitiveCylinder {
-            center: [0.30, 0.0, 0.0],
-            axis: [0.0, 0.0, 1.0],
-            radius: DimValue::Value(0.0100),
-            height: DimValue::Value(0.04),
-            segments: 24,
-            op: FeatureOp::NewBody,
-        },
-    );
-
-    let make_inst = |id: &str, part_id: &str, fixed: bool| PartInstance {
-        id: id.into(),
-        name: id.into(),
-        part_id: part_id.into(),
-        transform: Transform3D::identity(),
-        fixed,
-        material_override: None,
-        physics_role: PhysicsRole::RigidBody,
-    };
-
-    let mut asm = AssemblyAsset::new("RelationsAsm");
-    asm.parts = vec![plate_a, plate_b, gusset, housing, pin];
-    asm.instances = vec![
-        make_inst("plate_a", "plate_a_part", true),
-        make_inst("plate_b", "plate_b_part", false),
-        make_inst("gusset", "gusset_part", false),
-        make_inst("housing", "housing_part", true),
-        make_inst("pin", "pin_part", false),
-    ];
+    let asm = host_to_assembly_asset(&mut host, "RelationsAsm", None);
 
     let rels = detect_assembly_relations(&asm, 1e-3);
     let find_rel = |a: &str, b: &str, kind: RelationKind| {
@@ -433,21 +399,13 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         rev.origin_m
     );
     assert!(rev.axis[2].abs() > 0.99, "revolute axis should align with Z, got {:?}", rev.axis);
-    // 24-segment polygon approximation of bore/pin gives radial gap close to 1e-4 m (within 3e-4 m).
+    // Polygonal tessellation of bore/pin gives radial gap close to 1e-4 m (within 3e-4 m).
     assert!((rev.gap_m - 1e-4).abs() < 3e-4, "revolute radial gap = {:.6} m, expected ~1e-4 m", rev.gap_m);
 
     // Lengthen pin to 0.09 m (no axial thrust shoulder, unmatched length) -> CylindricalJoint.
-    if let Some(p) = asm.parts.iter_mut().find(|p| p.id == "pin_part") {
-        p.features[0].kind = CadFeatureKind::PrimitiveCylinder {
-            center: [0.30, 0.0, 0.0],
-            axis: [0.0, 0.0, 1.0],
-            radius: DimValue::Value(0.0100),
-            height: DimValue::Value(0.09),
-            segments: 24,
-            op: FeatureOp::NewBody,
-        };
-    }
-    let rels_cyl = detect_assembly_relations(&asm, 1e-3);
+    host.set_parameter("pin_h", "90 mm").expect("lengthen pin_h to 90 mm");
+    let asm_cyl = host_to_assembly_asset(&mut host, "RelationsAsmCyl", None);
+    let rels_cyl = detect_assembly_relations(&asm_cyl, 1e-3);
     let cyl = rels_cyl
         .iter()
         .find(|r| {
@@ -492,6 +450,8 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
         frame_origin: [0.0, 0.0, 0.0],
         axis: [0.0, 0.0, 1.0],
         axis_b: None,
+        shaft_b: None,
+        flipped: false,
         limits: None,
         motor: None,
         offset_param: None,
@@ -713,8 +673,8 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
 
         // Verify every part mesh is watertight and yields positive mass and SPD inertia.
         for part in &asm.parts {
-            let solid = evaluate_part(part, &empty_ov)
-                .unwrap_or_else(|e| panic!("evaluate_part('{}.{}') failed: {e}", entry.id, part.id));
+            let solid = evaluate_part_solid(part)
+                .unwrap_or_else(|e| panic!("evaluate_part_solid('{}.{}') failed: {e}", entry.id, part.id));
             let (_healed, hrep) = heal_mesh(&solid, 1e-6);
             assert!(
                 hrep.is_watertight,

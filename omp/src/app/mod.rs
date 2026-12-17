@@ -6,6 +6,7 @@
 mod assistant;
 mod audio;
 mod auto_hint;
+mod cad_workspace;
 mod cal_window;
 mod canvas;
 mod cfd3d;
@@ -23,13 +24,12 @@ mod fatigue_window;
 mod fields;
 mod fields3d;
 mod flow;
-mod geom2d_editor;
-mod geom_cmd_form;
 mod geom_editor;
 mod geom_nav;
 mod harmonic;
 mod home;
 mod icons;
+mod input_script;
 mod mag3d;
 mod mag_view;
 mod markdown;
@@ -55,7 +55,6 @@ mod robotics_viz;
 mod rom_explorer;
 mod scene_baseline;
 mod sensor_view;
-mod solidcraft_ui;
 mod subasm;
 mod tables_window;
 mod theme;
@@ -650,6 +649,8 @@ pub struct OmpApp {
     /// version lines of the application and the bundled libraries (`omp::versions::lines`), shown stacked
     version_lines: Vec<String>,
     autorun: bool,
+    /// OMP_INPUT_SCRIPT=<file>: scripted mouse and keyboard input (scripted checks)
+    input_script: Option<input_script::InputScript>,
     /// OMP_SCREENSHOT=<file.png>: save a screenshot once idle, then quit (scripted checks)
     shot: Option<(String, u32)>,
     show_preview: bool,
@@ -696,6 +697,8 @@ pub struct OmpApp {
     tree_auto_closed: bool,
     /// Concise hardware summary shown on the right end of the status bar.
     hw_label: String,
+    /// Shared `eframe` wgpu render state (when running on wgpu), passed into the embedded SolidCraft editor.
+    render_state: Option<eframe::egui_wgpu::RenderState>,
 }
 
 /// Summary of the active GUI/3D GPU adapter and graphics backend (`wgpu` or `glow` OpenGL), shown in the info panels.
@@ -795,9 +798,9 @@ impl OmpApp {
         }
         if let Ok(sub) = std::env::var("OMP_SUBVIEW") {
             match sub.to_ascii_lowercase().as_str() {
-                "cad" => doc.geom_sub = ribbon::GeomSubView::Cad,
+                "cad" | "design" => doc.geom_sub = ribbon::GeomSubView::Cad,
                 "sketch" => doc.geom_sub = ribbon::GeomSubView::Sketch,
-                "assembly" => doc.geom_sub = ribbon::GeomSubView::Assembly,
+                "assembly" | "physics" | "physics_setup" => doc.geom_sub = ribbon::GeomSubView::Assembly,
                 "mesh" => doc.geom_sub = ribbon::GeomSubView::Mesh,
                 "map" => doc.model_sub = ribbon::ModelSubView::Map,
                 "split" => doc.model_sub = ribbon::ModelSubView::Split,
@@ -848,6 +851,7 @@ impl OmpApp {
             version_lines: omp::versions::lines_with_gpu(gpu_line),
             autorun: std::env::var("OMP_AUTORUN").is_ok(),
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
+            input_script: input_script::InputScript::from_env(),
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
             show_geom_editor: std::env::var("OMP_GEOM_EDITOR").is_ok() || std::env::var("OMP_FE_EDITOR").is_ok(),
             show_script_window: false,
@@ -895,6 +899,7 @@ impl OmpApp {
             project_tree_open: true,
             tree_auto_closed: false,
             hw_label,
+            render_state: cc.wgpu_render_state.clone(),
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
         if let Ok(path) = std::env::var("OMP_OPEN")
@@ -962,6 +967,7 @@ impl OmpApp {
         }
         if app.show_geom_editor {
             app.docs[0].set_workspace(ribbon::Workspace::Geometry);
+            app.show_geom_editor = false;
         }
         app
     }
@@ -1020,7 +1026,15 @@ impl OmpApp {
                 RibbonAction::SwitchWorkspace(ws) => {
                     self.close_active_sheet(ctx);
                     self.home = false;
-                    self.docs[self.active].set_workspace(ws);
+                    let d = &mut self.docs[self.active];
+                    if d.workspace == Workspace::Geometry && ws != Workspace::Geometry {
+                        if cad_workspace::persist_cad_doc(d) {
+                            d.touch();
+                            d.commit();
+                        }
+                        geom_editor::retain_cad_views(d, self.render_state.as_ref());
+                    }
+                    d.set_workspace(ws);
                 }
                 RibbonAction::SetGeomSub(sub) => {
                     self.close_active_sheet(ctx);
@@ -1250,7 +1264,10 @@ impl OmpApp {
                 RibbonAction::CadCommand(cmd) => {
                     let d = &mut self.docs[self.active];
                     d.set_workspace(Workspace::Geometry);
-                    if cmd.starts_with("sketch.") {
+                    if matches!(cmd, "sketch.finish" | "sketch.cancel") {
+                        d.geom_sub = GeomSubView::Cad;
+                        d.geom_editor.stage = geom_editor::GeomEditorStage::SketchCad;
+                    } else if cmd.starts_with("sketch.") {
                         d.geom_sub = GeomSubView::Sketch;
                         d.geom_editor.stage = geom_editor::GeomEditorStage::SketchCad;
                     } else if cmd.starts_with("asm.") {
@@ -1983,11 +2000,20 @@ impl OmpApp {
         };
         if let Some(ws) = ws_target {
             self.close_active_sheet(ctx);
-            self.docs[self.active].set_workspace(ws);
+            let d = &mut self.docs[self.active];
+            if d.workspace == ribbon::Workspace::Geometry && ws != ribbon::Workspace::Geometry {
+                if cad_workspace::persist_cad_doc(d) {
+                    d.touch();
+                    d.commit();
+                }
+                geom_editor::retain_cad_views(d, self.render_state.as_ref());
+            }
+            d.set_workspace(ws);
         }
 
-        // Undo / redo (text fields keep their own undo while they have focus)
-        if !self.docs[self.active].geom_editor.interacting {
+        // Undo / redo (text fields and the embedded SolidCraft CAD editor keep their own undo history)
+        let cad_owns_undo = self.docs[self.active].cad_owns_undo();
+        if !self.docs[self.active].geom_editor.interacting && !cad_owns_undo {
             let (r1, r2, u) = ctx.input_mut(|i| {
                 (
                     i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::Z)),
@@ -1997,9 +2023,9 @@ impl OmpApp {
             });
             let d = &mut self.docs[self.active];
             if r1 || r2 {
-                d.redo();
+                d.redo_last();
             } else if u {
-                d.undo();
+                d.undo_last();
             }
         }
 
@@ -4421,6 +4447,7 @@ impl OmpApp {
                 ctx.request_repaint();
                 return;
             }
+            self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -4483,6 +4510,12 @@ impl OmpApp {
 }
 
 impl eframe::App for OmpApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(script) = &mut self.input_script {
+            script.feed(ctx, raw);
+        }
+    }
+
     // (the signature carries the GL context because eframe's "glow" feature is on: OMP_RENDERER=glow)
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.assistant.shutdown();
@@ -4646,6 +4679,7 @@ impl eframe::App for OmpApp {
                 project_tree_open,
                 tree_auto_closed,
                 assistant,
+                render_state,
                 ..
             } = self;
             // 4) Collapsible 216 px bottom drawer above the status bar (Model check / Log / Jobs / Open models)
@@ -4749,7 +4783,7 @@ impl eframe::App for OmpApp {
             }
             match d.workspace {
                 ribbon::Workspace::Geometry => {
-                    geom_editor::show_embedded(ui, d);
+                    geom_editor::show_embedded(ui, d, render_state.as_ref());
                 }
                 ribbon::Workspace::Model => {
                     if *lib_open || *inspector == ribbon::InspectorPage::Library {
@@ -5148,7 +5182,12 @@ impl eframe::App for OmpApp {
                 self.docs[self.active].commit();
             }
             if !geom_embedded || self.show_geom_editor {
-                geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
+                geom_editor::geom_editor_window(
+                    &ctx,
+                    &mut self.docs[self.active],
+                    &mut self.show_geom_editor,
+                    self.render_state.as_ref(),
+                );
             }
             Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
             materials_editor::set_model_dir(

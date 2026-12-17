@@ -3881,24 +3881,15 @@ mod tests {
     #[test]
     fn assembly_id_bridges_project_cad_to_define_dfm_and_export() {
         use super::super::tools::Local;
-        use omp_cad::{
-            AssemblyAsset, CadFeatureKind, CadPart, DimValue, FeatureOp, PartInstance, PhysicsRole, Transform3D,
-        };
+        use omp_cad::{AssemblyAsset, CadPart, PartInstance, PhysicsRole, Transform3D, mesh_box};
 
         let acc = Local::new();
         acc.edit(
             "seed_test_assembly",
             Box::new(|c| {
                 let mut asm = AssemblyAsset::new("BracketCad");
-                let mut part = CadPart::new("plate", "plate");
-                part.add_feature(
-                    "block",
-                    CadFeatureKind::PrimitiveBox {
-                        center: [0.0, 0.0, 0.0],
-                        size: [DimValue::Value(0.06), DimValue::Value(0.04), DimValue::Value(0.02)],
-                        op: FeatureOp::NewBody,
-                    },
-                );
+                let solid = mesh_box([0.06, 0.04, 0.02], [0.0, 0.0, 0.0]);
+                let part = CadPart::from_solid("plate", "plate", &solid, "plate");
                 asm.parts.push(part);
                 asm.instances.push(PartInstance {
                     id: "plate".into(),

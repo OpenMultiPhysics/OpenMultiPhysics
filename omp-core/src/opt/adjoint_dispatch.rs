@@ -684,12 +684,13 @@ pub fn try_prepare_adjoint(
     let modifies_asm = eval_proj.assemblies.iter().any(|asm| {
         asm.exposed_params.iter().any(|ep| var_names.contains(&ep.name) || var_names.contains(&ep.param_name))
             || asm.parts.iter().any(|pt| {
-                pt.parameters.iter().any(|(pname, pdef)| {
-                    pdef.exposed_to_omp
-                        && (var_names.contains(pname) || var_names.contains(&format!("{}_{}", pt.id, pname)))
+                pt.parameters.keys().any(|pname| {
+                    var_names.contains(pname) || var_names.contains(&format!("{}_{}", pt.id, pname))
                 })
             })
-    });
+    }) || crate::geom::solidcraft_bridge::collect_cad_document_params(&eval_proj)
+        .into_iter()
+        .any(|(pname, _, _, _)| var_names.contains(&pname));
     if modifies_geom || modifies_asm {
         for obj in &setup.objectives {
             crate::opt::kpi::check_measurement_expr(&obj.expr)?;

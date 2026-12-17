@@ -240,6 +240,9 @@ mod params {
             axis: vec3("Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]),
             alpha: num("Pressure angle", "Main", "deg", 20.0),
             beta: num("Helix angle", "Main", "deg", 0.0),
+            shafts: choice("Shafts through", "Placement", &["Body origins", "Absolute points"], "Body origins"),
+            pos_a: vec3("Point on shaft A (absolute)", "Placement", "m", [0.0; 3]),
+            pos_b: vec3("Point on shaft B (absolute)", "Placement", "m", [0.0; 3]),
         }
     }
 
@@ -970,6 +973,8 @@ pub(super) fn connector(
             }
             // universal joint: shaft direction of B (absolute; zero = both cross arms normal to the axis)
             4 => params::UniversalJointParams::try_read(p)?.axis_b.to_vec(),
+            // orthogonal axes: axis of B (absolute; zero = X axis of the joint frame)
+            9 => params::UniversalJointParams::try_read(p)?.axis_b.to_vec(),
             17 | 18 => {
                 let lp = params::JointLimitsParams::try_read(p)?;
                 let (lo, hi) = (lp.lim_min, lp.lim_max);
@@ -994,7 +999,7 @@ pub(super) fn connector(
             5 => ([true, true, true], [true, true, true]),              // fixed_joint
             7 => ([false, false, true], [true, true, false]),           // planar
             8 => ([false, false, false], [true, true, false]),          // parallel
-            11 => ([true, true, false], [false, false, false]),         // point_line
+            11 => ([false, true, true], [false, false, false]),         // point_line (free along X)
             12 => ([false, false, true], [false, false, false]),        // point_plane
             13 => ([false, false, true], [true, true, true]),           // oldham
             15 => ([false, false, false], [true, true, true]),          // align
@@ -1331,19 +1336,19 @@ pub(super) fn connector(
             let (ia, ib) = (body(cx, pa)?, body(cx, pb)?);
             let pair_radii =
                 |ra, rb, za, zb| crate::mechviz::teeth::pair_radii(ra, rb, za, zb).map_err(|e| format!("{name}: {e}"));
+            let mut shafts: Option<[[f64; 3]; 2]> = None;
             let (id, glyph_data) = match def.kind {
                 "gear_3d" => {
                     let gp = params::Gear3dParams::try_read(p)?;
                     let [ra, rb] = pair_radii(gp.ra, gp.rb, gp.teeth_a, gp.teeth_b)?;
                     let teeth = [gp.teeth_a.max(0) as u32, gp.teeth_b.max(0) as u32];
-                    let id = cx.sim.coupling3d_add(
-                        0,
-                        ia,
-                        ib,
-                        [0.0; 3],
-                        gp.axis,
-                        &[ra, rb, gp.epicyclic as i32 as f64, gp.alpha, gp.beta],
-                    )?;
+                    let mut data = vec![ra, rb, gp.epicyclic as i32 as f64, gp.alpha, gp.beta];
+                    if gp.shafts == "Absolute points" {
+                        data.extend(gp.pos_a);
+                        data.extend(gp.pos_b);
+                        shafts = Some([gp.pos_a, gp.pos_b]);
+                    }
+                    let id = cx.sim.coupling3d_add(0, ia, ib, [0.0; 3], gp.axis, &data)?;
                     (id, Some((gp.axis, [ra, rb], teeth, gp.epicyclic)))
                 }
                 "pulley" => {
@@ -1371,10 +1376,14 @@ pub(super) fn connector(
             if let Some((axis, radii, teeth, internal)) = glyph_data {
                 use crate::mechviz::glyph::{Glyph, GlyphKind};
                 let kind = if def.kind == "pulley" { GlyphKind::Pulley } else { GlyphKind::Gear };
-                // drawn on the body origins; the shaft axis is given in the frame of body A
+                // drawn on the shafts; the shaft axis is given in the frame of body A
+                let [first, at] = match shafts {
+                    Some([pa, pb]) => [anchor_local(cx, ia, pa), anchor_local(cx, ib, pb)],
+                    None => [[0.0; 3]; 2],
+                };
                 cx.visuals.push(Visual::Glyph {
-                    at: Anchor { body: ib, local: [0.0; 3] },
-                    first: Anchor { body: ia, local: [0.0; 3] },
+                    at: Anchor { body: ib, local: at },
+                    first: Anchor { body: ia, local: first },
                     glyph: Glyph::coupling(kind, axis, radii, teeth, internal),
                     comp: comp.id,
                     name: name.into(),

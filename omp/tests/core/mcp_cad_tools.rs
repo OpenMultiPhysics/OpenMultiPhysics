@@ -285,8 +285,13 @@ fn material_parameters_export_and_import() {
     assert!(e.contains("file not found"), "{e}");
     let e = call(&l, "cad_export", json!({"path": dir.join("plate.xyz").display().to_string()})).unwrap_err();
     assert!(e.contains("unsupported cad_export format") && e.contains("stl"), "{e}");
-    let e = call(&l, "cad_export", json!({"path": dir.join("plate.step").display().to_string()})).unwrap_err();
-    assert!(e.contains("no embedded B-rep") && e.contains("stl"), "{e}");
+    // SolidCraft-backed CAD parts now carry native B-rep geometry and export valid STEP files.
+    let step_path = dir.join("plate.step");
+    let stp = json_of(&l, "cad_export", json!({"path": step_path.display().to_string()}));
+    assert_eq!(stp["format"], "step", "{stp}");
+    assert!(stp["bytes"].as_u64().unwrap_or(0) > 100, "{stp}");
+    let step_text = std::fs::read_to_string(&step_path).unwrap();
+    assert!(step_text.contains("ISO-10303-21"), "STEP export must be ISO-10303-21");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -312,7 +317,8 @@ fn sketches_and_constraints_solve_with_a_residual() {
     let e =
         call(&l, "cad_sketch_constraint", json!({"constraints": [{"type": "Horizontal", "entity": 1}]})).unwrap_err();
     assert!(e.contains("multiple sketches") && e.contains("sketch_id"), "{e}");
-    // a horizontal line of length 0.1 m: 4 coordinates, 2 equations -> 2 degrees of freedom (the position), converged
+    // In SolidCraft, a line starting at (0, 0) auto-snaps to the fixed sketch origin (1 coincident
+    // constraint + Horizontal + Length = 3 constraints, 0 remaining DOF, converged).
     let s = json_of(
         &l,
         "cad_sketch_constraint",
@@ -323,7 +329,7 @@ fn sketches_and_constraints_solve_with_a_residual() {
     assert_eq!(rep["converged"], true, "{s}");
     assert_eq!(
         (rep["n_vars"].as_u64(), rep["n_equations"].as_u64(), rep["degrees_of_freedom"].as_u64()),
-        (Some(4), Some(2), Some(2)),
+        (Some(6), Some(3), Some(0)),
         "{s}"
     );
     assert!(rep["residual_norm"].as_f64().unwrap() < 1e-8, "{s}");
@@ -333,7 +339,7 @@ fn sketches_and_constraints_solve_with_a_residual() {
     assert!(e.contains("unknown constraint type 'wobble'") && e.contains("Horizontal"), "{e}");
     let e = call(&l, "cad_sketch_constraint", json!({"sketch_id": sid, "constraints": [{"type": "Horizontal"}]}))
         .unwrap_err();
-    assert!(e.contains("missing integer 'entity'"), "{e}");
+    assert!(e.contains("missing integer") && e.contains("'entity'"), "{e}");
     let e = call(&l, "cad_create_sketch", json!({"entities": [{"type": "blob"}]})).unwrap_err();
     assert!(e.contains("unknown sketch entity type 'blob'") && e.contains("rect"), "{e}");
 }

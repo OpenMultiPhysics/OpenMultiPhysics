@@ -10,10 +10,11 @@
 //! is the number of scalar kinematic constraints imposed by joint $j$.
 
 use crate::assembly::{AssemblyAsset, PhysicsRole};
-use crate::brep::{EvaluatedSolid, PartEvalCache, add3, cross3, dot3, len3, norm3, ortho_basis, scale3, sub3};
+use crate::mesh_types::{EvaluatedSolid, PartEvalCache, add3, cross3, dot3, len3, norm3, ortho_basis, scale3, sub3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// All 17 OMP/Chrono kinematic joint & mate constraint families.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,8 @@ pub enum JointKind {
     Spherical,
     Planar,
     RevPrismatic,
+    /// A pin of B in a slot of A: B turns about the axis and slides along `axis_b`, the slot.
+    PinSlot,
     PointOnLine,
     PointOnPlane,
     Parallel,
@@ -50,6 +53,14 @@ pub enum JointKind {
         /// Pinion pitch radius (`m`).
         radius: f64,
     },
+    /// The coordinate of joint `slave` follows that of joint `master` (both with one degree of freedom).
+    Mimic {
+        /// Joint IDs.
+        master: String,
+        slave: String,
+        /// Slave motion per master motion (`rad` and `m`).
+        ratio: f64,
+    },
     Generic6Dof {
         /// Translational lock flags `[cx, cy, cz]`.
         lock_t: [bool; 3],
@@ -69,6 +80,7 @@ impl JointKind {
             JointKind::Spherical => 3,
             JointKind::Planar => 3,
             JointKind::RevPrismatic => 4,
+            JointKind::PinSlot => 4,
             JointKind::PointOnLine => 2,
             JointKind::PointOnPlane => 1,
             JointKind::Parallel => 2,
@@ -78,6 +90,7 @@ impl JointKind {
             JointKind::Screw { .. } => 5,
             JointKind::Gear { .. } => 1,
             JointKind::RackPinion { .. } => 1,
+            JointKind::Mimic { .. } => 1,
             JointKind::Generic6Dof { lock_t, lock_r } => {
                 lock_t.iter().chain(lock_r.iter()).filter(|&&b| b).count() as i32
             }
@@ -94,6 +107,7 @@ impl JointKind {
             JointKind::Spherical => "spherical",
             JointKind::Planar => "planar",
             JointKind::RevPrismatic => "rev_prismatic",
+            JointKind::PinSlot => "rev_trans",
             JointKind::PointOnLine => "point_line",
             JointKind::PointOnPlane => "point_plane",
             JointKind::Parallel => "parallel",
@@ -103,6 +117,7 @@ impl JointKind {
             JointKind::Screw { .. } => "screw",
             JointKind::Gear { .. } => "gear_3d",
             JointKind::RackPinion { .. } => "rack_pinion",
+            JointKind::Mimic { .. } => "mimic_joint",
             JointKind::Generic6Dof { .. } => "generic_joint",
         }
     }
@@ -131,7 +146,7 @@ pub struct AssemblyJoint {
     pub id: String,
     pub name: String,
     pub kind: JointKind,
-    /// `None` means attached to world ground.
+    /// The part the joint is based on. `None` means attached to world ground.
     pub part_a: Option<String>,
     /// Target child/moving part instance ID.
     pub part_b: String,
@@ -141,6 +156,12 @@ pub struct AssemblyJoint {
     pub axis: [f64; 3],
     /// Optional secondary axis (e.g., Cardan shaft B for `Universal`, rack dir for `RackPinion`).
     pub axis_b: Option<[f64; 3]>,
+    /// A point of the shaft of gear B (world space, `m`); `None`: the shafts go through the body origins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shaft_b: Option<[f64; 3]>,
+    /// `part_a` is the part that moves and `part_b` the one it moves on (normally the other way round).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flipped: bool,
     /// Optional lower/upper motion limits (`rad` for rotational, `m` for translational).
     pub limits: Option<[f64; 2]>,
     /// Optional motor actuation attached to the joint coordinate.
@@ -239,6 +260,23 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
                 params.insert("rb".into(), json!(rb));
                 params.insert("axis".into(), json!(ax));
                 params.insert("epicyclic".into(), json!(*ratio < 0.0));
+                if let Some(other) = j.shaft_b {
+                    params.insert("shafts".into(), json!("Absolute points"));
+                    params.insert("pos_a".into(), json!(j.frame_origin));
+                    params.insert("pos_b".into(), json!(other));
+                }
+            }
+            JointKind::Mimic { ratio, .. } => {
+                // the two joints and the stiffness are set once the model has their components
+                params.insert("ratio".into(), json!(*ratio));
+            }
+            JointKind::PinSlot => {
+                let dir = j.axis_b.map(norm3).unwrap_or_else(|| ortho_basis(ax).0);
+                params.insert("pt_mode".into(), json!("Absolute"));
+                params.insert("pa".into(), json!(j.frame_origin));
+                params.insert("pb".into(), json!(j.frame_origin));
+                params.insert("axis".into(), json!(ax));
+                params.insert("dir_x".into(), json!(dir));
             }
             JointKind::RackPinion { radius } => {
                 let rack_dir = j.axis_b.map(norm3).unwrap_or_else(|| {
@@ -261,7 +299,7 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
                     JointKind::Distance { distance } => {
                         params.insert("distance".into(), json!(*distance));
                     }
-                    JointKind::Universal => {
+                    JointKind::Universal | JointKind::Orthogonal => {
                         if let Some(ab) = j.axis_b {
                             params.insert("axis_b".into(), json!(norm3(ab)));
                         }
@@ -329,6 +367,21 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
         }
 
         total_constraints += dof_removed;
+
+        // A coupling between joints is no joint between the bodies.
+        if matches!(j.kind, JointKind::Mimic { .. } | JointKind::Gear { .. } | JointKind::RackPinion { .. }) {
+            warnings.extend(j_warnings.iter().cloned());
+            mappings.push(OmpJointMapping {
+                joint_id: j.id.clone(),
+                omp_kind,
+                extra_motor_kind,
+                params,
+                motor_params,
+                warnings: j_warnings,
+                dof_removed,
+            });
+            continue;
+        }
 
         // Track unordered body pairs for duplicate-mate detection.
         let ka = j.part_a.clone().unwrap_or_else(|| "__ground__".into());
@@ -549,9 +602,9 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
     let tol = tolerance_m.abs().max(1e-6);
     let mut cache = PartEvalCache::new();
     let empty_ov = BTreeMap::new();
-    let mut solids: HashMap<String, EvaluatedSolid> = HashMap::new();
+    let mut solids: HashMap<String, Arc<EvaluatedSolid>> = HashMap::new();
     for part in &asm.parts {
-        if let Ok(solid) = cache.evaluate(part, &empty_ov) {
+        if let Ok(solid) = cache.eval_cached(part, &empty_ov) {
             solids.insert(part.id.clone(), solid);
         }
     }
@@ -580,12 +633,12 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
         let mut planar = Vec::new();
         let mut cyl = Vec::new();
         for face in &solid.faces {
-            if face.tri_indices.is_empty() || face.area <= 1e-12 {
+            if face.tris.is_empty() || face.area <= 1e-12 {
                 continue;
             }
-            if let Some(pf) = classify_planar_face(&world_verts, &solid.tris, &face.tri_indices) {
+            if let Some(pf) = classify_planar_face(&world_verts, &solid.tris, &face.tris) {
                 planar.push(pf);
-            } else if let Some(cf) = classify_cylindrical_face(&world_verts, &solid.tris, &face.tri_indices) {
+            } else if let Some(cf) = classify_cylindrical_face(&world_verts, &solid.tris, &face.tris) {
                 cyl.push(cf);
             }
         }
@@ -1207,6 +1260,8 @@ mod tests {
             frame_origin: pos,
             axis: [0.0, 0.0, 1.0],
             axis_b: None,
+            shaft_b: None,
+            flipped: false,
             limits: Some([-1.5, 1.5]),
             motor: None,
             offset_param: None,

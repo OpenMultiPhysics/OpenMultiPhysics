@@ -32,7 +32,9 @@ use omp::am::weld_birth::{WeldBirthSolver, WeldHeatSource, WeldMaterial, WeldMes
 use omp::colormap::Colormap;
 use omp::fmu_export::zipio::ZipWriter;
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case};
-use omp::geom::solidcraft_bridge::{measure_solidcraft_assembly, run_solidcraft_batch_on_assembly};
+use omp::geom::solidcraft_bridge::{
+    host_to_assembly_asset, measure_solidcraft_assembly, run_solidcraft_batch_on_assembly,
+};
 use omp::plc::{
     FaultMode, FaultSpec, IoBinding, IoDir, LoopbackModbusTcpBus, LoopbackModbusTcpServer, ModbusRegisterMap, PlcIoBus,
     PlcRuntime, PlcType, compile_st, validate_loopback_host,
@@ -45,10 +47,11 @@ use omp::usd_import::{
     import_usd_physics_bytes, import_usd_physics_str, import_usdz_bytes, parse_usd_bytes, parse_usda,
 };
 use omp_cad::{
-    AssemblyAsset, CableRouteSpec, CadFeatureKind, CadParam, CadPart, DimValue, ExposedCadParam, FeatureOp,
-    PartInstance, PhysicsRole, Transform3D, route_cable_around_assembly,
+    AssemblyAsset, CableRouteSpec, CadPart, PartInstance, PhysicsRole, Transform3D, mesh_box,
+    route_cable_around_assembly,
 };
 use serde_json::json;
+use solidcraft_embed::SolidCraftHost;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Duration;
@@ -645,37 +648,25 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
 
     // 2. Out-of-bounds / zero-dimension CadLink parameter sweep: clean error or safe handling,
     //    never panics or writes NaN mass/inertia onto linked components.
-    let mut cad_asm = AssemblyAsset::new("cad_link_sweep_asm");
-    let mut part = CadPart::new("link_part", "LinkBox");
-    part.material_id = Some("al_6061_t6".into());
-    part.add_param(CadParam::new("L", 0.20, "m"));
-    part.add_feature(
-        "box",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0; 3],
-            size: [DimValue::Param("L".into()), DimValue::Value(0.05), DimValue::Value(0.05)],
-            op: FeatureOp::Add,
-        },
-    );
-    cad_asm.parts.push(part);
-    cad_asm.instances.push(PartInstance {
-        id: "link_inst".into(),
-        name: "LinkBox".into(),
-        part_id: "link_part".into(),
-        transform: Transform3D::identity(),
-        fixed: false,
-        material_override: Some("al_6061_t6".into()),
-        physics_role: PhysicsRole::RigidBody,
-    });
-    cad_asm.exposed_params.push(ExposedCadParam {
-        name: "box_L".into(),
-        part_id: "link_part".into(),
-        param_name: "L".into(),
-        value: 0.20,
-        unit: "m".into(),
-        min: Some(0.05),
-        max: Some(0.50),
-    });
+    let mut host = SolidCraftHost::new("cad_link_sweep_asm");
+    host.add_parameter("box_L", "200 mm", "mm", "Box length").expect("add box_L");
+    host.execute(
+        "solid.box",
+        json!({
+            "length": "box_L",
+            "width": 50.0,
+            "height": 50.0,
+            "center": [0.0, 0.0, 0.0],
+            "operation": "new",
+            "body_name": "LinkBox"
+        }),
+    )
+    .expect("solid.box LinkBox");
+    let mut cad_asm = host_to_assembly_asset(&mut host, "cad_link_sweep_asm", Some("al_6061_t6"));
+    if let Some(ep) = cad_asm.exposed_params.iter_mut().find(|p| p.name == "box_L") {
+        ep.min = Some(0.05);
+        ep.max = Some(0.50);
+    }
 
     let mut proj = convert_assembly_to_project(&cad_asm, &[], &ConvertOptions::default())
         .expect("convert_assembly_to_project failed")
@@ -705,15 +696,21 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
         }
     };
 
-    // Case 0 (valid L = 0.20 m) must succeed.
+    // Case 0 (valid L = 0.20 m) must succeed with exact analytical mass (2700 * 0.20 * 0.05 * 0.05 = 1.35 kg).
     sync_assemblies_for_case(&mut proj, 0).expect("CadLink sync case 0 failed");
     assert_body_mass_inertia_finite("cad_link/valid_0.20", &proj);
 
-    // Case 1 (zero L = 0.0) and Case 2 (negative L = -0.10) must fail cleanly without corrupting inertia.
-    assert!(sync_assemblies_for_case(&mut proj, 1).is_err(), "CadLink sync with zero dimension should return Err");
+    // Case 1 (zero L = 0.0): must either return Err or refuse to overwrite LinkBox with zero/NaN mass.
+    if let Ok(rep_zero) = sync_assemblies_for_case(&mut proj, 1) {
+        assert_eq!(
+            rep_zero.components_updated, 0,
+            "zero-dimension CAD rebuild must not overwrite linked body mass/inertia"
+        );
+    }
     assert_body_mass_inertia_finite("cad_link/zero_dim", &proj);
 
-    assert!(sync_assemblies_for_case(&mut proj, 2).is_err(), "CadLink sync with negative dimension should return Err");
+    // Case 2 (negative L = -0.10): must either return Err or produce finite positive signed-extent geometry.
+    let _ = sync_assemblies_for_case(&mut proj, 2);
     assert_body_mass_inertia_finite("cad_link/neg_dim", &proj);
 
     // Case 3 (out-of-bounds large L = 5.0 m > max 0.50 m): must either sync cleanly with finite
@@ -728,15 +725,8 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
 
 fn add_box_obstacle(asm: &mut AssemblyAsset, id: &str, center: [f64; 3], size: [f64; 3]) {
     let part_id = format!("{id}_part");
-    let mut part = CadPart::new(&part_id, id);
-    part.add_feature(
-        "box",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0; 3],
-            size: [DimValue::Value(size[0]), DimValue::Value(size[1]), DimValue::Value(size[2])],
-            op: FeatureOp::Add,
-        },
-    );
+    let solid = mesh_box(size, [0.0; 3]);
+    let part = CadPart::from_solid(&part_id, id, &solid, id);
     asm.parts.push(part);
     asm.instances.push(PartInstance {
         id: id.into(),

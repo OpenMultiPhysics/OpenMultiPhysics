@@ -22,13 +22,21 @@ pub mod components;
 pub mod machine_tools;
 pub mod welding;
 
+#[cfg(feature = "cad-solidcraft")]
+use omp_cad::compute_mass_props;
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadParam, CadPart, CitedParamRange, ConnectionPort, DimValue,
-    ExposedCadParam, FeatureOp, JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, PlcIoDir,
-    PlcIoProfile, PlcIoSignal, PlcIoType, PortKind, SimReadyMetadata, SizePreset, Sketch2D, SketchPlane, Transform3D,
+    AssemblyAsset, AssemblyJoint, CadParam, CadPart, CitedParamRange, ConnectionPort, EvaluatedSolid, ExposedCadParam,
+    JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoSignal,
+    PlcIoType, PortKind, SimReadyMetadata, SizePreset, Transform3D, add3, build_evaluated_solid, cross3, merge_solids,
+    mesh_box, mesh_cone, mesh_cylinder, mesh_extrude_polygon, mesh_loft_polygons, mesh_revolve_polygon, mesh_sphere,
+    norm3, ortho_basis, polygon_signed_area, scale3, solid_face_ids, sub3,
 };
+#[cfg(feature = "cad-solidcraft")]
+use serde_json::json;
+#[cfg(feature = "cad-solidcraft")]
+use solidcraft_embed::{M_TO_MM, SolidCraftHost};
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// Nominal mechanical assembly clearance (`2 mm`) between adjacent moving or mounted rigid parts
 /// representing guideway, bearing race, gasket, or fastener-pad gaps so exact triangle-triangle
@@ -112,43 +120,231 @@ pub fn resolve_preset_param(
     }
 }
 
+/// Local orthonormal sketch plane used by industrial kit profile extrusions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KitPlane {
+    /// World XY plane at `z = 0` (`u = +X`, `v = +Y`, `normal = +Z`).
+    XY,
+    /// World XZ plane at `y = 0` (`u = +X`, `v = +Z`, `normal = -Y`).
+    XZ,
+    /// World YZ plane at `x = 0` (`u = +Y`, `v = +Z`, `normal = +X`).
+    YZ,
+    /// Arbitrary orthonormal plane defined by origin and in-plane basis vectors.
+    Custom { origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3] },
+}
+
+impl KitPlane {
+    /// Return `(origin, u_axis, v_axis, normal)` as a right-handed orthonormal frame (`u × v = n`).
+    pub fn basis(self) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+        match self {
+            KitPlane::XY => ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            KitPlane::XZ => ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]),
+            KitPlane::YZ => ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            KitPlane::Custom { origin, x_axis, y_axis } => {
+                let u = norm3(x_axis);
+                let n = norm3(cross3(u, y_axis));
+                let v = norm3(cross3(n, u));
+                (origin, u, v, n)
+            }
+        }
+    }
+}
+
+/// Extract a validated [`EvaluatedSolid`] from a [`SolidCraftHost`] (merging multiple bodies when
+/// present), returning `None` if SolidCraft produced an empty or zero-volume body.
+#[cfg(feature = "cad-solidcraft")]
+fn solid_from_host(host: &mut SolidCraftHost, tag: &str) -> Option<EvaluatedSolid> {
+    let bodies: Vec<EvaluatedSolid> = host
+        .bodies_si()
+        .iter()
+        .filter(|b| !b.verts_m.is_empty() && !b.tris.is_empty())
+        .map(crate::geom::solidcraft_bridge::body_to_evaluated_solid)
+        .filter(|s| !s.verts.is_empty() && !s.tris.is_empty())
+        .collect();
+    let solid = match bodies.len() {
+        0 => return None,
+        1 => bodies.into_iter().next()?,
+        _ => merge_solids(&bodies, tag),
+    };
+    let mp = compute_mass_props(&solid, 1.0);
+    if !(mp.volume.is_finite() && mp.volume > 1e-12) {
+        return None;
+    }
+    Some(solid)
+}
+
+/// Rotate a `+Z`-aligned [`EvaluatedSolid`] onto an arbitrary unit `axis` via a proper
+/// right-handed orthogonal frame (`det = +1`), preserving outward winding and topological face IDs.
+fn rotate_solid_z_to_axis(solid: EvaluatedSolid, axis: [f64; 3], tag: &str) -> EvaluatedSolid {
+    if solid.verts.is_empty() || solid.tris.is_empty() {
+        return solid;
+    }
+    let ax = norm3(axis);
+    if (ax[2] - 1.0).abs() < 1e-12 && ax[0].abs() < 1e-12 && ax[1].abs() < 1e-12 {
+        return solid;
+    }
+    let (u, v) = ortho_basis(ax);
+    let verts: Vec<[f64; 3]> = solid
+        .verts
+        .iter()
+        .map(|&p| add3(add3(scale3(u, p[0]), scale3(v, p[1])), scale3(ax, p[2])))
+        .collect();
+    let fids = solid_face_ids(&solid);
+    build_evaluated_solid(verts, solid.tris, &fids, 1, tag)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_box(id: &str, sx: f64, sy: f64, sz: f64) -> Option<EvaluatedSolid> {
+    let mut host = SolidCraftHost::new(id);
+    host.execute(
+        "solid.box",
+        json!({
+            "length": sx * M_TO_MM,
+            "width": sy * M_TO_MM,
+            "height": sz * M_TO_MM,
+            "center": [0.0, 0.0, 0.0],
+            "operation": "new",
+            "body_name": "body",
+        }),
+    )
+    .ok()?;
+    solid_from_host(&mut host, id)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_multi_box(id: &str, boxes: &[(&str, [f64; 3], [f64; 3])]) -> Option<EvaluatedSolid> {
+    if boxes.is_empty() {
+        return None;
+    }
+    let mut host = SolidCraftHost::new(id);
+    for (idx, (fname, center, size)) in boxes.iter().enumerate() {
+        let sx = size[0].max(1e-3);
+        let sy = size[1].max(1e-3);
+        let sz = size[2].max(1e-3);
+        let mut params = json!({
+            "length": sx * M_TO_MM,
+            "width": sy * M_TO_MM,
+            "height": sz * M_TO_MM,
+            "center": [center[0] * M_TO_MM, center[1] * M_TO_MM, center[2] * M_TO_MM],
+            "operation": if idx == 0 { "new" } else { "join" },
+            "name": fname,
+        });
+        if idx == 0 {
+            params["body_name"] = json!("body");
+        }
+        if host.execute("solid.box", params).is_err() {
+            // Disjoint boxes can fail `join`; retry as an independent body in the same host so
+            // `solid_from_host` merges the exact B-rep tessellations.
+            host.execute(
+                "solid.box",
+                json!({
+                    "length": sx * M_TO_MM,
+                    "width": sy * M_TO_MM,
+                    "height": sz * M_TO_MM,
+                    "center": [center[0] * M_TO_MM, center[1] * M_TO_MM, center[2] * M_TO_MM],
+                    "operation": "new",
+                    "body_name": format!("body_{idx}"),
+                    "name": fname,
+                }),
+            )
+            .ok()?;
+        }
+    }
+    solid_from_host(&mut host, id)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_cylinder(id: &str, axis: [f64; 3], r: f64, h: f64) -> Option<EvaluatedSolid> {
+    let ax = norm3(axis);
+    let base_mm = [-0.5 * h * ax[0] * M_TO_MM, -0.5 * h * ax[1] * M_TO_MM, -0.5 * h * ax[2] * M_TO_MM];
+    let mut host = SolidCraftHost::new(id);
+    host.execute(
+        "solid.cylinder",
+        json!({
+            "radius": r * M_TO_MM,
+            "height": h * M_TO_MM,
+            "base": base_mm,
+            "axis": ax,
+            "operation": "new",
+            "body_name": "cyl",
+        }),
+    )
+    .ok()?;
+    solid_from_host(&mut host, id)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_cone(id: &str, axis: [f64; 3], rb: f64, rt: f64, h: f64) -> Option<EvaluatedSolid> {
+    if (rb - rt).abs() < 1e-9 {
+        return sc_build_cylinder(id, axis, rb, h);
+    }
+    let ax = norm3(axis);
+    let base_mm = [-0.5 * h * ax[0] * M_TO_MM, -0.5 * h * ax[1] * M_TO_MM, -0.5 * h * ax[2] * M_TO_MM];
+    let mut host = SolidCraftHost::new(id);
+    host.execute(
+        "solid.cone",
+        json!({
+            "radius": rb * M_TO_MM,
+            "top_radius": rt * M_TO_MM,
+            "height": h * M_TO_MM,
+            "base": base_mm,
+            "axis": ax,
+            "operation": "new",
+            "body_name": "cone",
+        }),
+    )
+    .ok()?;
+    solid_from_host(&mut host, id)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_sphere(id: &str, r: f64) -> Option<EvaluatedSolid> {
+    let mut host = SolidCraftHost::new(id);
+    host.execute(
+        "solid.sphere",
+        json!({
+            "radius": r * M_TO_MM,
+            "center": [0.0, 0.0, 0.0],
+            "operation": "new",
+            "body_name": "sphere",
+        }),
+    )
+    .ok()?;
+    solid_from_host(&mut host, id)
+}
+
 /// Create a parametric box [`CadPart`] centered at the local origin `[0, 0, 0]`.
 pub fn make_box_part(id: &str, name: &str, material: &str, sx: f64, sy: f64, sz: f64) -> CadPart {
-    let mut p = CadPart::new(id, name);
+    let sx = sx.max(1e-3);
+    let sy = sy.max(1e-3);
+    let sz = sz.max(1e-3);
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_box(id, sx, sy, sz).unwrap_or_else(|| mesh_box([sx, sy, sz], [0.0, 0.0, 0.0]));
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = mesh_box([sx, sy, sz], [0.0, 0.0, 0.0]);
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
     p.material_id = Some(material.into());
-    p.add_param(CadParam::new("sx", sx.max(1e-3), "m"));
-    p.add_param(CadParam::new("sy", sy.max(1e-3), "m"));
-    p.add_param(CadParam::new("sz", sz.max(1e-3), "m"));
-    p.add_feature(
-        "body",
-        CadFeatureKind::PrimitiveBox {
-            center: [0.0, 0.0, 0.0],
-            size: [DimValue::Param("sx".into()), DimValue::Param("sy".into()), DimValue::Param("sz".into())],
-            op: FeatureOp::NewBody,
-        },
-    );
+    register_box_params(&mut p, sx, sy, sz);
     p
 }
 
 /// Create a composite multi-box [`CadPart`] combining 2–4 overlapping or joined rectangular ribs/bosses.
 pub fn make_multi_box_part(id: &str, name: &str, material: &str, boxes: &[(&str, [f64; 3], [f64; 3])]) -> CadPart {
-    let mut p = CadPart::new(id, name);
+    let fallback = || {
+        let parts: Vec<EvaluatedSolid> = boxes
+            .iter()
+            .map(|(_, center, size)| mesh_box([size[0].max(1e-3), size[1].max(1e-3), size[2].max(1e-3)], *center))
+            .collect();
+        merge_solids(&parts, id)
+    };
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_multi_box(id, boxes).unwrap_or_else(fallback);
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = fallback();
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
     p.material_id = Some(material.into());
-    for (idx, (fname, center, size)) in boxes.iter().enumerate() {
-        let op = if idx == 0 { FeatureOp::NewBody } else { FeatureOp::Add };
-        p.add_feature(
-            *fname,
-            CadFeatureKind::PrimitiveBox {
-                center: *center,
-                size: [
-                    DimValue::Value(size[0].max(1e-3)),
-                    DimValue::Value(size[1].max(1e-3)),
-                    DimValue::Value(size[2].max(1e-3)),
-                ],
-                op,
-            },
-        );
-    }
     p
 }
 
@@ -162,21 +358,18 @@ pub fn make_cyl_part(
     height: f64,
     segments: usize,
 ) -> CadPart {
-    let mut p = CadPart::new(id, name);
+    let r = radius.max(5e-4);
+    let h = height.max(1e-3);
+    let segs = segments.max(12);
+    let fallback = || rotate_solid_z_to_axis(mesh_cylinder(r, h, [0.0, 0.0, 0.0], segs), axis, id);
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_cylinder(id, axis, r, h).unwrap_or_else(fallback);
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = fallback();
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
     p.material_id = Some(material.into());
-    p.add_param(CadParam::new("radius", radius.max(5e-4), "m"));
-    p.add_param(CadParam::new("height", height.max(1e-3), "m"));
-    p.add_feature(
-        "cyl",
-        CadFeatureKind::PrimitiveCylinder {
-            center: [0.0, 0.0, 0.0],
-            axis,
-            radius: DimValue::Param("radius".into()),
-            height: DimValue::Param("height".into()),
-            segments: segments.max(12),
-            op: FeatureOp::NewBody,
-        },
-    );
+    register_cyl_params(&mut p, r, h);
     p
 }
 
@@ -191,36 +384,32 @@ pub fn make_cone_part(
     height: f64,
     segments: usize,
 ) -> CadPart {
-    let mut p = CadPart::new(id, name);
+    let rb = radius_bottom.max(5e-4);
+    let rt = radius_top.max(5e-4);
+    let h = height.max(1e-3);
+    let segs = segments.max(12);
+    let fallback = || rotate_solid_z_to_axis(mesh_cone(rb, rt, h, [0.0, 0.0, 0.0], segs), axis, id);
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_cone(id, axis, rb, rt, h).unwrap_or_else(fallback);
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = fallback();
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
     p.material_id = Some(material.into());
-    p.add_feature(
-        "cone",
-        CadFeatureKind::PrimitiveCone {
-            center: [0.0, 0.0, 0.0],
-            axis,
-            radius_bottom: DimValue::Value(radius_bottom.max(5e-4)),
-            radius_top: DimValue::Value(radius_top.max(5e-4)),
-            height: DimValue::Value(height.max(1e-3)),
-            segments: segments.max(12),
-            op: FeatureOp::NewBody,
-        },
-    );
     p
 }
 
 /// Create a parametric sphere [`CadPart`] centered at `[0, 0, 0]`.
 pub fn make_sphere_part(id: &str, name: &str, material: &str, radius: f64, segments: usize) -> CadPart {
-    let mut p = CadPart::new(id, name);
+    let r = radius.max(5e-4);
+    let segs = segments.max(12);
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_sphere(id, r).unwrap_or_else(|| mesh_sphere(r, [0.0, 0.0, 0.0], segs));
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = mesh_sphere(r, [0.0, 0.0, 0.0], segs);
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
     p.material_id = Some(material.into());
-    p.add_feature(
-        "sphere",
-        CadFeatureKind::PrimitiveSphere {
-            center: [0.0, 0.0, 0.0],
-            radius: DimValue::Value(radius.max(5e-4)),
-            segments: segments.max(12),
-            op: FeatureOp::NewBody,
-        },
-    );
     p
 }
 
@@ -320,6 +509,8 @@ pub fn add_joint(
         frame_origin,
         axis: unit_ax,
         axis_b: None,
+        shaft_b: None,
+        flipped: false,
         limits,
         motor,
         offset_param: None,
@@ -470,8 +661,8 @@ pub fn loft_mass(stations: &[(f64, f64)], mat: &str) -> f64 {
 // Watertight Parametric Multi-Feature Industrial Solid Builders
 // =========================================================================
 
-/// Filter out consecutive duplicate/near-coincident points (`< 3e-4 m`) so `extract_closed_loops`
-/// (snap tolerance `1e-4 m`) stitches every polygon edge cleanly into a watertight manifold.
+/// Filter out consecutive duplicate/near-coincident points (`< 3e-4 m`) so polygon loops stay
+/// free of degenerate edges.
 fn clean_closed_poly(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
     let min_d2 = 3e-4_f64 * 3e-4_f64;
@@ -498,19 +689,476 @@ fn clean_closed_poly(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
     out
 }
 
-/// Add a closed polygon loop of line segments to `sk`. Returns `false` if degenerate.
-fn add_closed_polyline(sk: &mut Sketch2D, pts: &[[f64; 2]]) -> bool {
-    let clean = clean_closed_poly(pts);
-    if clean.len() < 3 || poly_area_2d(&clean) < 1e-10 {
-        return false;
+/// Bridge a CW inner hole polygon into a CCW outer polygon using the rightmost hole vertex
+/// (Eberly visibility bridge) and return vertex-index triangles on `pts[0..(no + nh)]`.
+fn triangulate_poly_with_hole(outer_ccw: &[[f64; 2]], hole_cw: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    let no = outer_ccw.len();
+    let nh = hole_cw.len();
+    if no < 3 || nh < 3 {
+        return Vec::new();
     }
-    let n = clean.len();
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(no + nh);
+    pts.extend_from_slice(outer_ccw);
+    pts.extend_from_slice(hole_cw);
+
+    // 1. Pick rightmost vertex of hole (`h_local`).
+    let mut h_local = 0usize;
+    for i in 1..nh {
+        if hole_cw[i][0] > hole_cw[h_local][0]
+            || ((hole_cw[i][0] - hole_cw[h_local][0]).abs() < 1e-12 && hole_cw[i][1] > hole_cw[h_local][1])
+        {
+            h_local = i;
+        }
+    }
+    let m = hole_cw[h_local];
+
+    // 2. Cast horizontal ray `+u` from `m` against outer edges to find closest intersection `i_pt`.
+    let mut best_x = f64::INFINITY;
+    let mut best_edge = 0usize;
+    for i in 0..no {
+        let a = outer_ccw[i];
+        let b = outer_ccw[(i + 1) % no];
+        if (a[1] <= m[1] && b[1] > m[1]) || (b[1] <= m[1] && a[1] > m[1]) {
+            let t = (m[1] - a[1]) / (b[1] - a[1]);
+            let x_int = a[0] + t * (b[0] - a[0]);
+            if x_int >= m[0] - 1e-12 && x_int < best_x {
+                best_x = x_int;
+                best_edge = i;
+            }
+        }
+    }
+
+    // 3. Choose visible outer vertex `b_idx` on `best_edge` (the endpoint with larger x),
+    //    checking if any reflex outer vertex lies inside triangle `(m, [best_x, m[1]], p)`.
+    let ea = best_edge;
+    let eb = (best_edge + 1) % no;
+    let mut b_idx = if outer_ccw[ea][0] >= outer_ccw[eb][0] { ea } else { eb };
+    if best_x.is_finite() {
+        let i_pt = [best_x, m[1]];
+        let p_cand = outer_ccw[b_idx];
+        let mut best_ang = f64::INFINITY;
+        let mut best_dist2 = f64::INFINITY;
+        for (vi, &v) in outer_ccw.iter().enumerate() {
+            if vi == b_idx || v[0] < m[0] - 1e-12 {
+                continue;
+            }
+            if point_in_tri_2d(v, m, i_pt, p_cand) {
+                let dx = v[0] - m[0];
+                let dy = (v[1] - m[1]).abs();
+                let ang = dy.atan2(dx.max(1e-15));
+                let d2 = dx * dx + dy * dy;
+                if ang < best_ang - 1e-12 || ((ang - best_ang).abs() <= 1e-12 && d2 < best_dist2) {
+                    best_ang = ang;
+                    best_dist2 = d2;
+                    b_idx = vi;
+                }
+            }
+        }
+    } else {
+        // Fallback: pick nearest outer vertex with x >= m[0] (or closest overall).
+        let mut min_d2 = f64::INFINITY;
+        for (vi, &v) in outer_ccw.iter().enumerate() {
+            let dx = v[0] - m[0];
+            let dy = v[1] - m[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 < min_d2 {
+                min_d2 = d2;
+                b_idx = vi;
+            }
+        }
+    }
+
+    // 4. Splice bridged index ring: outer[0..=b_idx] + hole[h..nh] + hole[0..=h] + outer[b_idx..no].
+    let mut ring: Vec<usize> = Vec::with_capacity(no + nh + 2);
+    for i in 0..=b_idx {
+        ring.push(i);
+    }
+    for k in 0..=nh {
+        ring.push(no + ((h_local + k) % nh));
+    }
+    for i in b_idx..no {
+        ring.push(i);
+    }
+
+    ear_clip_indexed_2d(&pts, ring)
+}
+
+fn cross_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let c1 = cross_2d(a, b, p);
+    let c2 = cross_2d(b, c, p);
+    let c3 = cross_2d(c, a, p);
+    let has_neg = c1 < -1e-12 || c2 < -1e-12 || c3 < -1e-12;
+    let has_pos = c1 > 1e-12 || c2 > 1e-12 || c3 > 1e-12;
+    !(has_neg && has_pos)
+}
+
+fn ear_clip_indexed_2d(pts: &[[f64; 2]], mut ring: Vec<usize>) -> Vec<[usize; 3]> {
+    let mut tris = Vec::with_capacity(ring.len());
+    let mut guard = ring.len() * ring.len() + 16;
+    while ring.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = ring.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = ring[(i + m - 1) % m];
+            let curr = ring[i];
+            let next = ring[(i + 1) % m];
+            if prev == curr || curr == next || prev == next {
+                ring.remove(i);
+                clipped = true;
+                break;
+            }
+            let a = pts[prev];
+            let b = pts[curr];
+            let c = pts[next];
+            if cross_2d(a, b, c) <= 1e-13 {
+                continue;
+            }
+            let contains_other = ring.iter().any(|&vi| {
+                if vi == prev || vi == curr || vi == next {
+                    return false;
+                }
+                let p = pts[vi];
+                if (p[0] - a[0]).hypot(p[1] - a[1]) < 1e-12
+                    || (p[0] - b[0]).hypot(p[1] - b[1]) < 1e-12
+                    || (p[0] - c[0]).hypot(p[1] - c[1]) < 1e-12
+                {
+                    return false;
+                }
+                point_in_tri_2d(p, a, b, c)
+            });
+            if !contains_other {
+                tris.push([prev, curr, next]);
+                ring.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Relax collinearity threshold to finish nearly-collinear vertices cleanly.
+            let mut best = None;
+            let mut best_area = -f64::INFINITY;
+            for i in 0..m {
+                let prev = ring[(i + m - 1) % m];
+                let curr = ring[i];
+                let next = ring[(i + 1) % m];
+                if prev == curr || curr == next || prev == next {
+                    continue;
+                }
+                let area = cross_2d(pts[prev], pts[curr], pts[next]);
+                if area > best_area {
+                    best_area = area;
+                    best = Some(i);
+                }
+            }
+            let Some(i) = best else {
+                break;
+            };
+            let prev = ring[(i + m - 1) % m];
+            let curr = ring[i];
+            let next = ring[(i + 1) % m];
+            if best_area.abs() > 1e-14 {
+                tris.push([prev, curr, next]);
+            }
+            ring.remove(i);
+        }
+    }
+    if ring.len() == 3 && ring[0] != ring[1] && ring[1] != ring[2] && ring[2] != ring[0] {
+        tris.push([ring[0], ring[1], ring[2]]);
+    }
+    tris
+}
+
+/// Watertight analytic extrusion of a 2D outer polygon with optional inner hole polygon,
+/// centered symmetrically along the plane normal (`[-depth/2, +depth/2]`).
+fn analytic_extrude_solid(
+    plane: KitPlane,
+    outer_clean: &[[f64; 2]],
+    hole_clean: Option<&[[f64; 2]]>,
+    depth: f64,
+    tag: &str,
+) -> EvaluatedSolid {
+    let (origin, u, v, n) = plane.basis();
+    let start_origin = sub3(origin, scale3(n, 0.5 * depth));
+    let Some(hole_raw) = hole_clean else {
+        return mesh_extrude_polygon(outer_clean, depth, start_origin, u, v);
+    };
+
+    let mut outer = outer_clean.to_vec();
+    if polygon_signed_area(&outer) < 0.0 {
+        outer.reverse();
+    }
+    let mut hole = hole_raw.to_vec();
+    if polygon_signed_area(&hole) > 0.0 {
+        hole.reverse();
+    }
+
+    let cap_tris = triangulate_poly_with_hole(&outer, &hole);
+    if cap_tris.is_empty() {
+        return mesh_extrude_polygon(&outer, depth, start_origin, u, v);
+    }
+
+    let no = outer.len();
+    let nh = hole.len();
+    let n_ring = no + nh;
+    let mut verts = Vec::with_capacity(2 * n_ring);
+    let end_origin = add3(origin, scale3(n, 0.5 * depth));
+
+    for &[px, py] in outer.iter().chain(hole.iter()) {
+        verts.push(add3(start_origin, add3(scale3(u, px), scale3(v, py))));
+    }
+    for &[px, py] in outer.iter().chain(hole.iter()) {
+        verts.push(add3(end_origin, add3(scale3(u, px), scale3(v, py))));
+    }
+
+    let off = n_ring as u32;
+    let mut tris = Vec::with_capacity(2 * cap_tris.len() + 2 * (no + nh));
+    let mut face_ids = Vec::with_capacity(tris.capacity());
+
+    // Bottom cap (face 0, CW -> normal -n) and top cap (face 1, CCW -> normal +n).
+    for &[a, b, c] in &cap_tris {
+        tris.push([a as u32, c as u32, b as u32]);
+        face_ids.push(0u32);
+        tris.push([off + a as u32, off + b as u32, off + c as u32]);
+        face_ids.push(1u32);
+    }
+
+    // Outer side walls (face 2..2+no).
+    let mut next_fid = 2u32;
+    for i in 0..no {
+        let j = (i + 1) % no;
+        let b0 = i as u32;
+        let b1 = j as u32;
+        let t0 = off + b0;
+        let t1 = off + b1;
+        tris.push([b0, b1, t1]);
+        face_ids.push(next_fid);
+        tris.push([b0, t1, t0]);
+        face_ids.push(next_fid);
+        next_fid += 1;
+    }
+
+    // Inner hole side walls (CW hole -> outward normal points into the hole cavity).
+    for k in 0..nh {
+        let kn = (k + 1) % nh;
+        let b0 = (no + k) as u32;
+        let b1 = (no + kn) as u32;
+        let t0 = off + b0;
+        let t1 = off + b1;
+        tris.push([b0, b1, t1]);
+        face_ids.push(next_fid);
+        tris.push([b0, t1, t0]);
+        face_ids.push(next_fid);
+        next_fid += 1;
+    }
+
+    build_evaluated_solid(verts, tris, &face_ids, 1, tag)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_extrude(
+    id: &str,
+    plane: KitPlane,
+    outer_clean: &[[f64; 2]],
+    hole_clean: Option<&[[f64; 2]]>,
+    depth: f64,
+) -> Option<EvaluatedSolid> {
+    let (origin, u, v, n) = plane.basis();
+    let start_m = sub3(origin, scale3(n, 0.5 * depth));
+    let plane_val = json!({
+        "origin": [start_m[0] * M_TO_MM, start_m[1] * M_TO_MM, start_m[2] * M_TO_MM],
+        "x_dir": u,
+        "y_dir": v,
+    });
+    let outer_mm: Vec<[f64; 2]> = outer_clean.iter().map(|&[x, y]| [x * M_TO_MM, y * M_TO_MM]).collect();
+
+    let mut host = SolidCraftHost::new(id);
+    host.execute("sketch.create", json!({ "plane": plane_val, "name": "profile" })).ok()?;
+    if host.execute("sketch.line", json!({ "points": outer_mm, "closed": true, "infer": false })).is_err() {
+        let _ = host.execute("sketch.cancel", json!({}));
+        return None;
+    }
+    if host.execute("sketch.finish", json!({})).is_err() {
+        let _ = host.execute("sketch.cancel", json!({}));
+        return None;
+    }
+    host.execute(
+        "solid.extrude",
+        json!({
+            "sketch": "profile",
+            "distance": depth * M_TO_MM,
+            "direction": "positive",
+            "operation": "new",
+            "body_name": "body",
+        }),
+    )
+    .ok()?;
+
+    if let Some(hole) = hole_clean {
+        let pad_m = 5e-4;
+        let hole_start = sub3(origin, scale3(n, 0.5 * depth + pad_m));
+        let hole_plane = json!({
+            "origin": [hole_start[0] * M_TO_MM, hole_start[1] * M_TO_MM, hole_start[2] * M_TO_MM],
+            "x_dir": u,
+            "y_dir": v,
+        });
+        let hole_mm: Vec<[f64; 2]> = hole.iter().map(|&[x, y]| [x * M_TO_MM, y * M_TO_MM]).collect();
+        host.execute("sketch.create", json!({ "plane": hole_plane, "name": "hole_profile" })).ok()?;
+        if host.execute("sketch.line", json!({ "points": hole_mm, "closed": true, "infer": false })).is_err() {
+            let _ = host.execute("sketch.cancel", json!({}));
+            return None;
+        }
+        if host.execute("sketch.finish", json!({})).is_err() {
+            let _ = host.execute("sketch.cancel", json!({}));
+            return None;
+        }
+        host.execute(
+            "solid.extrude",
+            json!({
+                "sketch": "hole_profile",
+                "distance": (depth + 2.0 * pad_m) * M_TO_MM,
+                "direction": "positive",
+                "operation": "cut",
+                "targets": ["body"],
+            }),
+        )
+        .ok()?;
+    }
+
+    let solid = solid_from_host(&mut host, id)?;
+    let expected_area = (poly_area_2d(outer_clean) - hole_clean.map(poly_area_2d).unwrap_or(0.0)).max(0.0);
+    let expected_vol = expected_area * depth;
+    let mp = compute_mass_props(&solid, 1.0);
+    if expected_vol > 1e-12 && (mp.volume - expected_vol).abs() > 0.15 * expected_vol {
+        return None;
+    }
+    Some(solid)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_loft(
+    id: &str,
+    plane: KitPlane,
+    stations: &[(f64, Vec<[f64; 2]>)],
+    sx: f64,
+    sy: f64,
+    sz: f64,
+) -> Option<EvaluatedSolid> {
+    let (origin, u, v, n) = plane.basis();
+    let mut host = SolidCraftHost::new(id);
+    let mut sections_json = Vec::with_capacity(stations.len());
+    for (idx, (z_off, pts)) in stations.iter().enumerate() {
+        let st_orig = add3(origin, scale3(n, *z_off));
+        let st_name = format!("station_{idx}");
+        host.execute(
+            "sketch.create",
+            json!({
+                "plane": {
+                    "origin": [st_orig[0] * M_TO_MM, st_orig[1] * M_TO_MM, st_orig[2] * M_TO_MM],
+                    "x_dir": u,
+                    "y_dir": v,
+                },
+                "name": st_name,
+            }),
+        )
+        .ok()?;
+        let pts_mm: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| [x * M_TO_MM, y * M_TO_MM]).collect();
+        if host.execute("sketch.line", json!({ "points": pts_mm, "closed": true, "infer": false })).is_err() {
+            let _ = host.execute("sketch.cancel", json!({}));
+            return None;
+        }
+        if host.execute("sketch.finish", json!({})).is_err() {
+            let _ = host.execute("sketch.cancel", json!({}));
+            return None;
+        }
+        sections_json.push(json!({ "sketch": st_name }));
+    }
+    host.execute(
+        "solid.loft",
+        json!({
+            "sections": sections_json,
+            "operation": "new",
+            "body_name": "loft_body",
+        }),
+    )
+    .ok()?;
+    let solid = solid_from_host(&mut host, id)?;
+    // Verify the NURBS loft stays strictly inside the part's nominal envelope (+0.5 mm tolerance,
+    // well inside GAP = 2 mm) so stepped pedestals/links never bulge into adjacent parts.
+    let (lo, hi) = solid.bbox;
+    let tol = 5e-4;
+    if lo[0] < -0.5 * sx - tol
+        || hi[0] > 0.5 * sx + tol
+        || lo[1] < -0.5 * sy - tol
+        || hi[1] > 0.5 * sy + tol
+        || lo[2] < -0.5 * sz - tol
+        || hi[2] > 0.5 * sz + tol
+    {
+        return None;
+    }
+    Some(solid)
+}
+
+#[cfg(feature = "cad-solidcraft")]
+fn sc_build_revolve(id: &str, axis: [f64; 3], clean_rh: &[[f64; 2]]) -> Option<EvaluatedSolid> {
+    let (plane, ax) = revolve_plane_for_axis(axis);
+    let (origin, u, v, _) = plane.basis();
+    let pts_mm: Vec<[f64; 2]> = clean_rh.iter().map(|&[r, h]| [r * M_TO_MM, h * M_TO_MM]).collect();
+    let mut host = SolidCraftHost::new(id);
+    host.execute(
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": [origin[0] * M_TO_MM, origin[1] * M_TO_MM, origin[2] * M_TO_MM],
+                "x_dir": u,
+                "y_dir": v,
+            },
+            "name": "revolve_profile",
+        }),
+    )
+    .ok()?;
+    if host.execute("sketch.line", json!({ "points": pts_mm, "closed": true, "infer": false })).is_err() {
+        let _ = host.execute("sketch.cancel", json!({}));
+        return None;
+    }
+    if host.execute("sketch.finish", json!({})).is_err() {
+        let _ = host.execute("sketch.cancel", json!({}));
+        return None;
+    }
+    host.execute(
+        "solid.revolve",
+        json!({
+            "sketch": "revolve_profile",
+            "axis": {
+                "origin": [0.0, 0.0, 0.0],
+                "dir": ax,
+            },
+            "angle": "360 deg",
+            "operation": "new",
+            "body_name": "revolve_body",
+        }),
+    )
+    .ok()?;
+    let solid = solid_from_host(&mut host, id)?;
+    // Verify revolved volume agrees with the exact Pappus meridian integral.
+    let mut pappus_vol = 0.0;
+    let n = clean_rh.len();
     for i in 0..n {
-        let a = clean[i];
-        let b = clean[(i + 1) % n];
-        sk.add_line(a[0], a[1], b[0], b[1], false);
+        let j = (i + 1) % n;
+        let (r0, h0) = (clean_rh[i][0].max(0.0), clean_rh[i][1]);
+        let (r1, h1) = (clean_rh[j][0].max(0.0), clean_rh[j][1]);
+        pappus_vol += (PI / 3.0) * (h1 - h0) * (r0 * r0 + r0 * r1 + r1 * r1);
     }
-    true
+    let expected_vol = pappus_vol.abs();
+    let mp = compute_mass_props(&solid, 1.0);
+    if expected_vol > 1e-12 && (mp.volume - expected_vol).abs() > 0.12 * expected_vol {
+        return None;
+    }
+    Some(solid)
 }
 
 /// Construct a CCW chamfered-rectangle 2D loop centered at `(0, 0)` fitting strictly inside
@@ -547,7 +1195,8 @@ fn register_cyl_params(p: &mut CadPart, radius: f64, height: f64) {
 }
 
 /// Compute an orthonormal basis `(u, ax)` for revolution around unit axis `ax`.
-fn revolve_plane_for_axis(axis: [f64; 3]) -> (SketchPlane, [f64; 3]) {
+#[cfg(feature = "cad-solidcraft")]
+fn revolve_plane_for_axis(axis: [f64; 3]) -> (KitPlane, [f64; 3]) {
     let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
     let ax = if l > 1e-12 { [axis[0] / l, axis[1] / l, axis[2] / l] } else { [0.0, 0.0, 1.0] };
     let ref_v = if ax[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
@@ -555,19 +1204,19 @@ fn revolve_plane_for_axis(axis: [f64; 3]) -> (SketchPlane, [f64; 3]) {
         [ref_v[1] * ax[2] - ref_v[2] * ax[1], ref_v[2] * ax[0] - ref_v[0] * ax[2], ref_v[0] * ax[1] - ref_v[1] * ax[0]];
     let ul = (raw_u[0] * raw_u[0] + raw_u[1] * raw_u[1] + raw_u[2] * raw_u[2]).sqrt();
     let u = [raw_u[0] / ul, raw_u[1] / ul, raw_u[2] / ul];
-    let plane = SketchPlane::Custom { origin: [0.0, 0.0, 0.0], x_axis: u, y_axis: ax };
+    let plane = KitPlane::Custom { origin: [0.0, 0.0, 0.0], x_axis: u, y_axis: ax };
     (plane, ax)
 }
 
 /// Create a 100%-watertight extruded 2D-profile [`CadPart`] centered at `[0, 0, 0]`.
 ///
-/// The extruded depth is symmetric along the sketch plane normal; `depth_param` binds the
-/// extrusion depth to one of `"sx"`, `"sy"`, or `"sz"` when parametric sweeps vary that axis.
+/// The extruded depth is symmetric along the sketch plane normal; `depth_param` selects `"sx"`,
+/// `"sy"`, or `"sz"` as the extrusion depth.
 pub fn make_profile_extrude_part(
     id: &str,
     name: &str,
     material: &str,
-    plane: SketchPlane,
+    plane: KitPlane,
     outer_pts: &[[f64; 2]],
     hole_pts: Option<&[[f64; 2]]>,
     depth_param: &str,
@@ -575,27 +1224,29 @@ pub fn make_profile_extrude_part(
     sy: f64,
     sz: f64,
 ) -> CadPart {
-    let mut p = CadPart::new(id, name);
-    p.material_id = Some(material.into());
-    register_box_params(&mut p, sx, sy, sz);
-    let mut sk = Sketch2D::new(1, "profile", plane);
-    if !add_closed_polyline(&mut sk, outer_pts) {
+    let clean_outer = clean_closed_poly(outer_pts);
+    if clean_outer.len() < 3 || poly_area_2d(&clean_outer) < 1e-10 {
         return make_box_part(id, name, material, sx, sy, sz);
     }
-    if let Some(h) = hole_pts {
-        let _ = add_closed_polyline(&mut sk, h);
-    }
-    p.add_sketch(sk);
-    p.add_feature(
-        "extrude_body",
-        CadFeatureKind::Extrude {
-            sketch_id: 1,
-            depth: DimValue::Param(depth_param.into()),
-            symmetric: true,
-            draft_deg: 0.0,
-            op: FeatureOp::NewBody,
-        },
-    );
+    let clean_hole: Option<Vec<[f64; 2]>> = hole_pts.and_then(|h| {
+        let ch = clean_closed_poly(h);
+        if ch.len() >= 3 && poly_area_2d(&ch) >= 1e-10 { Some(ch) } else { None }
+    });
+    let depth = match depth_param {
+        "sx" => sx.max(1e-3),
+        "sy" => sy.max(1e-3),
+        _ => sz.max(1e-3),
+    };
+
+    let fallback = || analytic_extrude_solid(plane, &clean_outer, clean_hole.as_deref(), depth, id);
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_extrude(id, plane, &clean_outer, clean_hole.as_deref(), depth).unwrap_or_else(fallback);
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = fallback();
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
+    p.material_id = Some(material.into());
+    register_box_params(&mut p, sx, sy, sz);
     p
 }
 
@@ -613,7 +1264,7 @@ pub fn make_chamfered_box_part(
     let hx = 0.5 * sx.max(1e-3);
     let hy = 0.5 * sy.max(1e-3);
     let pts = chamfered_rect_2d(hx, hy, chamfer);
-    make_profile_extrude_part(id, name, material, SketchPlane::XY { z: 0.0 }, &pts, None, "sz", sx, sy, sz)
+    make_profile_extrude_part(id, name, material, KitPlane::XY, &pts, None, "sz", sx, sy, sz)
 }
 
 /// Create a 3D multi-station lofted solid [`CadPart`] along Z (or X / Y) with beveled top and
@@ -634,35 +1285,51 @@ pub fn make_lofted_box_part(
     if stations.len() < 2 {
         return make_box_part(id, name, material, sx, sy, sz);
     }
+    let sx = sx.max(1e-3);
+    let sy = sy.max(1e-3);
+    let sz = sz.max(1e-3);
     let plane = match axis {
-        'x' | 'X' => SketchPlane::YZ { x: 0.0 },
-        'y' | 'Y' => SketchPlane::Custom { origin: [0.0, 0.0, 0.0], x_axis: [0.0, 0.0, 1.0], y_axis: [1.0, 0.0, 0.0] },
-        _ => SketchPlane::XY { z: 0.0 },
+        'x' | 'X' => KitPlane::YZ,
+        'y' | 'Y' => KitPlane::Custom { origin: [0.0, 0.0, 0.0], x_axis: [0.0, 0.0, 1.0], y_axis: [1.0, 0.0, 0.0] },
+        _ => KitPlane::XY,
     };
-    let mut p = CadPart::new(id, name);
-    p.material_id = Some(material.into());
-    register_box_params(&mut p, sx, sy, sz);
 
-    let mut profiles: Vec<(f64, u32)> = Vec::with_capacity(stations.len());
+    let mut filtered_stations: Vec<(f64, Vec<[f64; 2]>)> = Vec::with_capacity(stations.len());
     let mut prev_z = f64::NEG_INFINITY;
-    for (idx, &(z_off, ha, hb, ch)) in stations.iter().enumerate() {
+    for &(z_off, ha, hb, ch) in stations {
         if z_off - prev_z < 4e-4 {
             continue;
         }
         prev_z = z_off;
-        let sk_id = (idx as u32) + 1;
-        let mut sk = Sketch2D::new(sk_id, format!("station_{sk_id}"), plane.clone());
-        let pts = chamfered_rect_2d(ha.max(1e-3), hb.max(1e-3), ch);
-        if !add_closed_polyline(&mut sk, &pts) {
+        let pts = clean_closed_poly(&chamfered_rect_2d(ha.max(1e-3), hb.max(1e-3), ch));
+        if pts.len() < 3 || poly_area_2d(&pts) < 1e-10 {
             return make_box_part(id, name, material, sx, sy, sz);
         }
-        p.add_sketch(sk);
-        profiles.push((z_off, sk_id));
+        filtered_stations.push((z_off, pts));
     }
-    if profiles.len() < 2 {
+    if filtered_stations.len() < 2 {
         return make_box_part(id, name, material, sx, sy, sz);
     }
-    p.add_feature("loft_body", CadFeatureKind::Loft { profiles, op: FeatureOp::NewBody });
+
+    let fallback = || {
+        let (origin, u, v, n) = plane.basis();
+        let sections_3d: Vec<Vec<[f64; 3]>> = filtered_stations
+            .iter()
+            .map(|(z_off, pts)| {
+                let st_orig = add3(origin, scale3(n, *z_off));
+                pts.iter().map(|&[px, py]| add3(st_orig, add3(scale3(u, px), scale3(v, py)))).collect()
+            })
+            .collect();
+        mesh_loft_polygons(&sections_3d)
+    };
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_loft(id, plane, &filtered_stations, sx, sy, sz).unwrap_or_else(fallback);
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = fallback();
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
+    p.material_id = Some(material.into());
+    register_box_params(&mut p, sx, sy, sz);
     p
 }
 
@@ -803,7 +1470,7 @@ pub fn make_c_channel_x_part(
     if sy < 0.010 || sz < 0.015 {
         return make_box_part(id, name, material, sx, sy, sz);
     }
-    // SketchPlane::YZ maps sketch (u -> +Y, v -> +Z), normal +X.
+    // KitPlane::YZ maps sketch (u -> +Y, v -> +Z), normal +X.
     let pts = if open_pos_y {
         vec![
             [-hy, -hz],
@@ -827,7 +1494,7 @@ pub fn make_c_channel_x_part(
             [-hy, -hz + flg_t],
         ]
     };
-    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", sx, sy, sz)
+    make_profile_extrude_part(id, name, material, KitPlane::YZ, &pts, None, "sx", sx, sy, sz)
 }
 
 /// Analytical mass (`kg`) of [`make_c_channel_x_part`].
@@ -845,9 +1512,9 @@ pub fn c_channel_x_mass(sx: f64, sy: f64, sz: f64, mat: &str) -> f64 {
 /// fitting strictly inside `[-sx/2, sx/2] x [-sy/2, sy/2] x [-sz/2, sz/2]`.
 pub fn make_ibeam_part(id: &str, name: &str, material: &str, axis: char, sx: f64, sy: f64, sz: f64) -> CadPart {
     let (plane, depth_param, w, h) = match axis {
-        'x' | 'X' => (SketchPlane::YZ { x: 0.0 }, "sx", sy, sz),
-        'y' | 'Y' => (SketchPlane::XZ { y: 0.0 }, "sy", sx, sz),
-        _ => (SketchPlane::XY { z: 0.0 }, "sz", sx, sy),
+        'x' | 'X' => (KitPlane::YZ, "sx", sy, sz),
+        'y' | 'Y' => (KitPlane::XZ, "sy", sx, sz),
+        _ => (KitPlane::XY, "sz", sx, sy),
     };
     if w < 0.025 || h < 0.025 {
         return make_chamfered_box_part(id, name, material, sx, sy, sz, 0.08 * sx.min(sy));
@@ -929,7 +1596,7 @@ pub fn make_tslot_table_part(
     }
     pts.push([-hy, hz]);
     pts.push([-hy, -hz + apron]);
-    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", sx, sy, sz)
+    make_profile_extrude_part(id, name, material, KitPlane::YZ, &pts, None, "sx", sx, sy, sz)
 }
 
 /// Create a stepped cast-iron machine column or C-frame headstock (`YZ` stepped profile extruded
@@ -953,14 +1620,14 @@ pub fn make_stepped_column_part(id: &str, name: &str, material: &str, sx: f64, s
         [hy - 0.08 * sy, hz],
         [-hy, hz],
     ];
-    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", sx, sy, sz)
+    make_profile_extrude_part(id, name, material, KitPlane::YZ, &pts, None, "sx", sx, sy, sz)
 }
 
 /// Create an L-shaped mounting bracket or fixture stop block extruded along `axis` (`'x'` or `'y'`).
 pub fn make_l_bracket_part(id: &str, name: &str, material: &str, axis: char, sx: f64, sy: f64, sz: f64) -> CadPart {
     let (plane, depth_param, w, h) = match axis {
-        'x' | 'X' => (SketchPlane::YZ { x: 0.0 }, "sx", sy, sz),
-        _ => (SketchPlane::XZ { y: 0.0 }, "sy", sx, sz),
+        'x' | 'X' => (KitPlane::YZ, "sx", sy, sz),
+        _ => (KitPlane::XZ, "sy", sx, sz),
     };
     let hw = 0.5 * w.max(1e-3);
     let hh = 0.5 * h.max(1e-3);
@@ -984,8 +1651,8 @@ pub fn make_window_frame_part(
     frame_w: f64,
 ) -> CadPart {
     let (plane, depth_param, w, h) = match normal_axis {
-        'x' | 'X' => (SketchPlane::YZ { x: 0.0 }, "sx", sy, sz),
-        _ => (SketchPlane::XZ { y: 0.0 }, "sy", sx, sz),
+        'x' | 'X' => (KitPlane::YZ, "sx", sy, sz),
+        _ => (KitPlane::XZ, "sy", sx, sz),
     };
     let hw = 0.5 * w.max(1e-3);
     let hh = 0.5 * h.max(1e-3);
@@ -1030,7 +1697,7 @@ pub fn make_fillet_weld_bead_part(
     } else {
         vec![[-hl, -hl], [hl, -hl], [hl, hl], [-0.08 * hl, 0.08 * hl]]
     };
-    make_profile_extrude_part(id, name, material, SketchPlane::YZ { x: 0.0 }, &pts, None, "sx", len, leg, leg)
+    make_profile_extrude_part(id, name, material, KitPlane::YZ, &pts, None, "sx", len, leg, leg)
 }
 
 /// Create a crowned V-groove butt-weld fusion seam (`XZ` crowned profile extruded along Y).
@@ -1040,7 +1707,7 @@ pub fn make_butt_weld_seam_part(id: &str, name: &str, material: &str, bw: f64, l
     let crown = (0.18 * bead_h).clamp(0.0008, 0.30 * bead_h);
     let root = hx * 0.62;
     let pts = [[-root, -hz], [root, -hz], [hx, hz - crown], [0.45 * hx, hz], [-0.45 * hx, hz], [-hx, hz - crown]];
-    make_profile_extrude_part(id, name, material, SketchPlane::XZ { y: 0.0 }, &pts, None, "sy", bw, len, bead_h)
+    make_profile_extrude_part(id, name, material, KitPlane::XZ, &pts, None, "sy", bw, len, bead_h)
 }
 
 /// Create a 100%-watertight 360-deg revolved solid [`CadPart`] around `axis` from meridian
@@ -1055,26 +1722,20 @@ pub fn make_revolved_profile_part(
     radius_param: f64,
     height_param: f64,
 ) -> CadPart {
-    let (plane, ax) = revolve_plane_for_axis(axis);
-    let mut p = CadPart::new(id, name);
+    let clean = clean_closed_poly(profile_rh);
+    if clean.len() < 3 || poly_area_2d(&clean) < 1e-10 {
+        return make_cyl_part(id, name, material, axis, radius_param, height_param, segments);
+    }
+    let segs = segments.max(14);
+    let fallback = || rotate_solid_z_to_axis(mesh_revolve_polygon(&clean, TAU, segs), axis, id);
+    #[cfg(feature = "cad-solidcraft")]
+    let solid = sc_build_revolve(id, axis, &clean).unwrap_or_else(fallback);
+    #[cfg(not(feature = "cad-solidcraft"))]
+    let solid = fallback();
+
+    let mut p = CadPart::from_solid(id, name, &solid, format!("kit:{id}"));
     p.material_id = Some(material.into());
     register_cyl_params(&mut p, radius_param, height_param);
-    let mut sk = Sketch2D::new(1, "revolve_profile", plane);
-    if !add_closed_polyline(&mut sk, profile_rh) {
-        return make_cyl_part(id, name, material, ax, radius_param, height_param, segments);
-    }
-    p.add_sketch(sk);
-    p.add_feature(
-        "revolve_body",
-        CadFeatureKind::Revolve {
-            sketch_id: 1,
-            axis_origin: [0.0, 0.0, 0.0],
-            axis_dir: ax,
-            angle_deg: DimValue::Value(360.0),
-            segments: segments.max(14),
-            op: FeatureOp::NewBody,
-        },
-    );
     p
 }
 
@@ -1486,11 +2147,11 @@ pub fn make_hex_nut_part(id: &str, name: &str, material: &str, axis: [f64; 3], r
     let r = radius.max(0.003);
     let h = height.max(0.003);
     let (plane, depth_param) = if axis[0].abs() > 0.5 {
-        (SketchPlane::YZ { x: 0.0 }, "sx")
+        (KitPlane::YZ, "sx")
     } else if axis[1].abs() > 0.5 {
-        (SketchPlane::XZ { y: 0.0 }, "sy")
+        (KitPlane::XZ, "sy")
     } else {
-        (SketchPlane::XY { z: 0.0 }, "sz")
+        (KitPlane::XY, "sz")
     };
     let mut pts = [[0.0_f64; 2]; 6];
     for (i, slot) in pts.iter_mut().enumerate() {

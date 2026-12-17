@@ -12,6 +12,7 @@ solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 wbm = { path = "../wbm", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
 ecolor.workspace = true
 emath.workspace = true
 rand.workspace = true

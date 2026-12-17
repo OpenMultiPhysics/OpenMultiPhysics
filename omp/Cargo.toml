@@ -9,7 +9,7 @@ autobins = false
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui_plot", "dep:rfd"]
+gui = ["dep:eframe", "dep:egui_plot", "dep:rfd", "solidcraft-embed/editor-ui"]
 # Opt-in on Unix to also compile the GUI entry point into `omp-cli` (always active on Windows when `gui` is enabled).
 cli-gui = ["gui"]
 

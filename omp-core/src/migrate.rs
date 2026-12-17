@@ -15,6 +15,10 @@
 //! * format 3 → 4: project-level unified materials (`Project::materials`), 1D/2D/3D lookup tables
 //!   (`Project::tables`), and versioned `physics_flags.baseline_version` were added (older models
 //!   without a baseline stamp receive `"0.4.0-legacy"`).
+//! * format 4 → 5: embedded SolidCraft assemblies (`AssemblyAsset::solidcraft_json`) are promoted
+//!   into first-class [`crate::geom::CadDocument`]s (`Project::cad_documents`) with migrated
+//!   `body_physics`, `joint_motors` and `cad_source` links on matching [`GeometryAsset`]s. Existing `GeomOp`
+//!   assets stay intact as code-only `GeomOp` (converted lazily on first edit).
 //!
 //! # Maintenance rule for `FORMAT` bumps
 //!
@@ -26,12 +30,12 @@ use crate::fe::select::DEFAULT_CREASE_ANGLE;
 use crate::fe::{Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape};
 use crate::geom::convert::{box_face_interfaces, from_fe_part, from_geom2d, rect_edge_interfaces};
 use crate::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomRef, GeomSelector,
-    GeometryAsset, ImportSource, MeshSpec, ParamNum, ParamV3, v2_num, v3_num,
+    BodyPhysics, BoolOpOrMod, CadDocument, CadSourceRef, CadSourceTarget, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature,
+    GeomInterfaceDef, GeomOp, GeomRef, GeomSelector, GeometryAsset, ImportSource, MeshSpec, ParamNum, ParamV3, v2_num, v3_num,
 };
 use crate::library::Domain;
 use crate::model::{Component, FnSpec, Project, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 fn take(c: &mut Component, k: &str) -> Option<Value> {
     c.params.remove(k)
@@ -351,6 +355,8 @@ fn make_box_asset_param(name: impl Into<String>, center: ParamV3, size: ParamV3,
         node_overrides: Vec::new(),
         next_feature_id: 0,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     }
 }
@@ -423,6 +429,20 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
             p.physics_flags.baseline_version =
                 if p.components.is_empty() { crate::VERSION.to_string() } else { "0.4.0-legacy".to_string() };
         }
+        if p.cad_documents.is_empty() && p.assemblies.iter().any(|a| a.solidcraft_json.is_some()) {
+            migrate_v4_to_v5(p, &mut log);
+        }
+        crate::geom::sync::sync_geometries(p);
+        crate::subassembly::sync_instances(p);
+        return log;
+    }
+    if p.format == 4 {
+        if p.physics_flags.baseline_version.is_empty() {
+            p.physics_flags.baseline_version =
+                if p.components.is_empty() { crate::VERSION.to_string() } else { "0.4.0-legacy".to_string() };
+        }
+        migrate_v4_to_v5(p, &mut log);
+        p.format = crate::model::FORMAT;
         crate::geom::sync::sync_geometries(p);
         crate::subassembly::sync_instances(p);
         return log;
@@ -431,6 +451,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         if p.physics_flags.baseline_version.is_empty() {
             p.physics_flags.baseline_version = "0.4.0-legacy".to_string();
         }
+        migrate_v4_to_v5(p, &mut log);
         p.format = crate::model::FORMAT;
         crate::geom::sync::sync_geometries(p);
         crate::subassembly::sync_instances(p);
@@ -580,6 +601,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
                             cad_link: None,
+                            cad_source: None,
+                            persistent_face_names: Vec::new(),
                             external_script: None,
                         };
                         attach_asset(p, &mut c, asset, None);
@@ -704,6 +727,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
                         cad_link: None,
+                        cad_source: None,
+                        persistent_face_names: Vec::new(),
                         external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
@@ -795,6 +820,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
                             cad_link: None,
+                            cad_source: None,
+                            persistent_face_names: Vec::new(),
                             external_script: None,
                         }
                     } else {
@@ -1007,6 +1034,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
                             cad_link: None,
+                            cad_source: None,
+                            persistent_face_names: Vec::new(),
                             external_script: None,
                         };
                         attach_asset(p, &mut c, asset, None);
@@ -1072,6 +1101,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
                         cad_link: None,
+                        cad_source: None,
+                        persistent_face_names: Vec::new(),
                         external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
@@ -1279,6 +1310,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
                                 cad_link: None,
+                                cad_source: None,
+                                persistent_face_names: Vec::new(),
                                 external_script: None,
                             }
                         };
@@ -1313,6 +1346,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
                                 cad_link: None,
+                                cad_source: None,
+                                persistent_face_names: Vec::new(),
                                 external_script: None,
                             }
                         } else if dim3 {
@@ -1345,6 +1380,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
                                 cad_link: None,
+                                cad_source: None,
+                                persistent_face_names: Vec::new(),
                                 external_script: None,
                             }
                         };
@@ -1532,6 +1569,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
                         cad_link: None,
+                        cad_source: None,
+                        persistent_face_names: Vec::new(),
                         external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
@@ -1570,6 +1609,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
                                 cad_link: None,
+                                cad_source: None,
+                                persistent_face_names: Vec::new(),
                                 external_script: None,
                             }
                         }
@@ -1601,6 +1642,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     node_overrides: Vec::new(),
                                     next_feature_id: 0,
                                     cad_link: None,
+                                    cad_source: None,
+                                    persistent_face_names: Vec::new(),
                                     external_script: None,
                                 }
                             } else {
@@ -1677,6 +1720,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
                             cad_link: None,
+                            cad_source: None,
+                            persistent_face_names: Vec::new(),
                             external_script: None,
                         }),
                         _ => None,
@@ -1792,6 +1837,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
                     cad_link: None,
+                    cad_source: None,
+                    persistent_face_names: Vec::new(),
                     external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
@@ -1886,6 +1933,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
                     cad_link: None,
+                    cad_source: None,
+                    persistent_face_names: Vec::new(),
                     external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
@@ -1996,6 +2045,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
                     cad_link: None,
+                    cad_source: None,
+                    persistent_face_names: Vec::new(),
                     external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
@@ -2294,10 +2345,125 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     if p.physics_flags.baseline_version.is_empty() {
         p.physics_flags.baseline_version = "0.4.0-legacy".to_string();
     }
+    migrate_v4_to_v5(p, &mut log);
     p.format = crate::model::FORMAT;
     crate::geom::sync::sync_geometries(p);
     crate::subassembly::sync_instances(p);
     log
+}
+
+/// Format 4 → 5 upgrade: promotes any `AssemblyAsset` with `solidcraft_json: Some(json)` into a
+/// first-class [`CadDocument`] in `p.cad_documents` (with stable ID `"cad_1"`, `"cad_2"`, ...),
+/// migrates per-instance `material_override`, `physics_role` and `fixed` into
+/// `CadDocument::body_physics` (by body name) and joint motors into `CadDocument::joint_motors`
+/// (by CAD joint ID), and links matching [`GeometryAsset`]s via `cad_source`.
+/// Existing code-only `GeomOp` assets are left intact (converted lazily on first edit).
+pub(crate) fn migrate_v4_to_v5(p: &mut Project, log: &mut Vec<String>) {
+    if p.assemblies.is_empty() {
+        return;
+    }
+    let assemblies = p.assemblies.clone();
+    for asm in &assemblies {
+        let Some(ref json) = asm.solidcraft_json else {
+            continue;
+        };
+        if json.trim().is_empty() {
+            continue;
+        }
+        // Idempotency: reuse existing CadDocument if already migrated with matching name and JSON.
+        let doc_id = if let Some(existing) =
+            p.cad_documents.iter().find(|d| d.name == asm.name && d.design_json == *json)
+        {
+            existing.id.clone()
+        } else {
+            let default_material_id = asm
+                .parts
+                .first()
+                .and_then(|pt| pt.material_id.clone())
+                .or_else(|| asm.instances.first().and_then(|inst| inst.material_override.clone()));
+
+            let mut body_physics: BTreeMap<String, BodyPhysics> = BTreeMap::new();
+            for inst in &asm.instances {
+                let material_id = inst
+                    .material_override
+                    .clone()
+                    .or_else(|| asm.part(&inst.part_id).and_then(|pt| pt.material_id.clone()));
+                body_physics.insert(
+                    cad_body_name(asm, inst),
+                    BodyPhysics {
+                        material_id,
+                        physics_role: Some(inst.physics_role),
+                        fixed: Some(inst.fixed),
+                    },
+                );
+            }
+            let joint_motors = asm
+                .joints
+                .iter()
+                .filter_map(|j| {
+                    let id = j.id.strip_prefix("sc_joint_")?.parse::<u64>().ok()?;
+                    Some((id, j.motor.clone()?))
+                })
+                .collect();
+
+            let doc = CadDocument {
+                id: String::new(),
+                name: asm.name.clone(),
+                design_json: json.clone(),
+                body_physics,
+                joint_motors,
+                default_material_id,
+            };
+            let assigned_id = p.add_cad_document(doc);
+            log.push(format!(
+                "assembly '{}': migrated embedded CAD document to first-class CadDocument '{assigned_id}'",
+                asm.name
+            ));
+            assigned_id
+        };
+
+        // Link matching GeometryAssets via `cad_source` without modifying existing GeomOp assets.
+        for asset in &mut p.geometries {
+            if asset.cad_source.is_some() {
+                continue;
+            }
+            if let Some(ref cl) = asset.cad_link
+                && cl.assembly_id == asm.name
+            {
+                let body_name = cl
+                    .instance_id
+                    .as_ref()
+                    .and_then(|iid| asm.instances.iter().find(|i| &i.id == iid))
+                    .map_or_else(|| asset.name.clone(), |inst| cad_body_name(asm, inst));
+                asset.cad_source = Some(CadSourceRef {
+                    doc_id: doc_id.clone(),
+                    target: CadSourceTarget::Body { name: body_name, occurrence_id: 0 },
+                });
+            } else if asset.cad_link.is_none()
+                && let Some(inst) = asm.instances.iter().find(|i| i.name == asset.name)
+            {
+                asset.cad_source = Some(CadSourceRef {
+                    doc_id: doc_id.clone(),
+                    target: CadSourceTarget::Body { name: cad_body_name(asm, inst), occurrence_id: 0 },
+                });
+            }
+        }
+    }
+}
+
+/// Adds a [`CadDocument`] for every `AssemblyAsset` with an embedded CAD design and links the matching
+/// [`GeometryAsset`]s to it. Assemblies that have their document already are left as they are.
+pub fn promote_solidcraft_assemblies(p: &mut Project) {
+    migrate_v4_to_v5(p, &mut Vec::new());
+}
+
+/// Name of the CAD body that an assembly instance was made from: the mesh of its part keeps it as
+/// `solidcraft:<body>`, also when the instance was renamed later.
+fn cad_body_name(asm: &omp_cad::AssemblyAsset, inst: &omp_cad::PartInstance) -> String {
+    asm.part(&inst.part_id)
+        .and_then(|pt| pt.mesh_tag.strip_prefix("solidcraft:"))
+        .unwrap_or(&inst.name)
+        .to_string()
 }
 
 /// Checks whether component `comp_id` connects to an `ac_domain` configured for 3D.

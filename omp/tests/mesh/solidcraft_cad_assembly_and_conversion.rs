@@ -189,6 +189,8 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
         frame_origin: [0.0, 0.0, 0.0],
         axis: [0.0, 0.0, 1.0],
         axis_b: None,
+        shaft_b: None,
+        flipped: false,
         limits: None,
         motor: None,
         offset_param: None,

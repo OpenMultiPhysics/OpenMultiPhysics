@@ -102,3 +102,16 @@ opt-level = "s"
 
 [profile.dist.package.omp-shim]
 opt-level = "s"
+
+# SolidCraft's vendored egui 0.37 patchset (keeps egui-wgpu, glow and embedded CAD viewport callbacks aligned).
+[patch.crates-io]
+ecolor = { path = "solidcraft/vendor/egui/crates/ecolor" }
+eframe = { path = "solidcraft/vendor/egui/crates/eframe" }
+egui = { path = "solidcraft/vendor/egui/crates/egui" }
+egui-wgpu = { path = "solidcraft/vendor/egui/crates/egui-wgpu" }
+egui-winit = { path = "solidcraft/vendor/egui/crates/egui-winit" }
+egui_glow = { path = "solidcraft/vendor/egui/crates/egui_glow" }
+emath = { path = "solidcraft/vendor/egui/crates/emath" }
+epaint = { path = "solidcraft/vendor/egui/crates/epaint" }
+epaint_default_fonts = { path = "solidcraft/vendor/egui/crates/epaint_default_fonts" }
+winit = { path = "solidcraft/vendor/winit" }

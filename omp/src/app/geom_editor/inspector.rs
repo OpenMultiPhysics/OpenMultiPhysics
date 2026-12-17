@@ -1,4 +1,4 @@
-//! Geometry Editor inspector panel: Step 1 (Setup / Feature Tree / Regions / Interfaces) and Step 2 (Meshing & Node Overrides).
+//! Geometry Editor panels of the Mesh stage: interfaces and regions, and meshing (with Node Overrides).
 
 use super::op_editors::{geom_op_editor, geom_sel_editor};
 use super::state::*;
@@ -9,88 +9,19 @@ use crate::app::theme;
 use eframe::egui::{self, RichText, vec2};
 use omp::fe::Mesh;
 use omp::fe::select::{DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE};
-use omp::geom::eval::EvalOutcome;
+use omp::geom::eval::{EvalOutcome, check_unresolved_interfaces};
 use omp::geom::mesh::{auto_mesh_params, compute_mesh_quality, invalidate_mesh_cache};
 use omp::geom::{
     BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomSelector, GeometryAsset, MeshPreset,
-    MeshSpec, ParamEnv, RegionTag,
+    MeshSpec, ParamEnv, RegionTag, UnresolvedInterface,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
 // ============================================================================
-// Inspector panel (Step 1: Setup, Step 2: Meshing & Node Overrides)
+// Panels of the Mesh stage
 // ============================================================================
-
-#[allow(dead_code)]
-pub(super) fn inspector_panel(
-    ui: &mut egui::Ui,
-    asset: &mut GeometryAsset,
-    all_assets: &[GeometryAsset],
-    st: &mut GeomEditorState,
-    ex: &ExprCtx,
-    env: &ParamEnv,
-    needs_mesh: bool,
-    consumer_names: &[String],
-    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
-    mesh_res: &Option<Result<Arc<Mesh>, String>>,
-) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
-    let mut discrete = false;
-    let mut renames = Vec::new();
-    let mut actions = Vec::new();
-    let dark = ui.visuals().dark_mode;
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let (tag, col) = theme::dim_badge(asset.dim, dark);
-        ui.label(RichText::new(tag).monospace().strong().color(col));
-        ui.add(egui::TextEdit::singleline(&mut asset.name).desired_width(f32::INFINITY));
-    });
-    ui.add_space(4.0);
-    // Two-step segmented switcher (wraps cleanly in narrow sidebars)
-    ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(st.step == GeomStep::Setup, RichText::new("1. Setup & Interfaces").strong()).clicked() {
-            st.step = GeomStep::Setup;
-            st.node_edit = false;
-            st.last_brush_pt = None;
-        }
-        let step2_lbl = if needs_mesh { "2. Meshing (required)" } else { "2. Meshing (optional)" };
-        if ui.selectable_label(st.step == GeomStep::Meshing, RichText::new(step2_lbl).strong()).clicked() {
-            st.step = GeomStep::Meshing;
-            st.pick_mode = GeomPickMode::None;
-        }
-    });
-    ui.separator();
-
-    egui::ScrollArea::vertical().id_salt("geom_inspector_scroll").auto_shrink([false, false]).show(ui, |ui| {
-        match st.step {
-            GeomStep::Setup => {
-                let (dc, rens, acts) = step1_setup(ui, asset, all_assets, st, ex, consumer_names, eval_res);
-                discrete |= dc;
-                renames.extend(rens);
-                actions.extend(acts);
-            }
-            GeomStep::Meshing => {
-                discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, eval_res, mesh_res);
-            }
-        }
-    });
-
-    if !st.status.is_empty() {
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&st.status).small().color(theme::info(dark)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::tool_button(ui, ic::CLOSE, 11.0, "Dismiss message").clicked() {
-                    st.clear_status();
-                }
-            });
-        });
-    }
-
-    (discrete, renames, actions)
-}
 
 /// Text field buffered in `ui.data_mut` that commits on Enter / `lost_focus()` with a non-empty trimmed name.
 pub(super) fn buffered_rename_edit(
@@ -339,10 +270,10 @@ pub(crate) fn mesh_interfaces_inspector_contents(
     let mut renames = Vec::new();
     let dark = ui.visuals().dark_mode;
 
-    // Clean segmented switcher: Interfaces & Regions vs Meshing
+    // Clean segmented switcher: Interfaces and regions vs Meshing
     ui.horizontal_wrapped(|ui| {
         if ui
-            .selectable_label(st.step == GeomStep::Setup, RichText::new("Interfaces & regions").strong())
+            .selectable_label(st.step == GeomStep::Setup, RichText::new("Interfaces and regions").strong())
             .clicked()
         {
             st.step = GeomStep::Setup;
@@ -356,6 +287,20 @@ pub(crate) fn mesh_interfaces_inspector_contents(
         }
     });
     ui.separator();
+
+    // Check for any broken persistent FaceName interfaces and show explicit repair actions (never silent).
+    if let Some(prev) = eval_res
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .or(st.last_good_eval.as_ref())
+        .map(|o| &o.preview)
+    {
+        let unresolved = check_unresolved_interfaces(asset, prev);
+        if !unresolved.is_empty() {
+            discrete |= show_unresolved_interfaces_banner(ui, asset, st, &unresolved, dark);
+            ui.add_space(4.0);
+        }
+    }
 
     match st.step {
         GeomStep::Setup => {
@@ -372,72 +317,7 @@ pub(crate) fn mesh_interfaces_inspector_contents(
         }
     }
 
-    if !st.status.is_empty() {
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&st.status).small().color(theme::info(dark)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::tool_button(ui, ic::CLOSE, 11.0, "Dismiss message").clicked() {
-                    st.clear_status();
-                }
-            });
-        });
-    }
-
     (discrete, renames)
-}
-
-#[allow(dead_code)]
-pub(super) fn step1_setup(
-    ui: &mut egui::Ui,
-    asset: &mut GeometryAsset,
-    all_assets: &[GeometryAsset],
-    st: &mut GeomEditorState,
-    ex: &ExprCtx,
-    consumer_names: &[String],
-    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
-) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
-    let mut discrete = false;
-    let mut renames = Vec::new();
-    let mut actions = Vec::new();
-
-    step1_eval_summary(ui, asset, st, eval_res);
-
-    // 2D plane transform
-    if asset.dim == GeomDim::D2 {
-        egui::CollapsingHeader::new(RichText::new("Sketch Plane (3D placement)").strong())
-            .id_salt(("geom_plane", asset.id))
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("origin [m]").small());
-                    for val in &mut asset.plane.origin {
-                        num_edit(ui, val);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("rot [deg]").small());
-                    for val in &mut asset.plane.rot {
-                        num_edit(ui, val);
-                    }
-                });
-            });
-    }
-
-    let (dc_f, rens_f, acts_f) = step1_feature_tree(ui, asset, all_assets, st, ex);
-    discrete |= dc_f;
-    renames.extend(rens_f);
-    actions.extend(acts_f);
-
-    let (dc_r, rens_r) = step1_regions_section(ui, asset);
-    discrete |= dc_r;
-    renames.extend(rens_r);
-
-    let (dc_i, rens_i) = step1_interfaces_section(ui, asset, st, consumer_names);
-    discrete |= dc_i;
-    renames.extend(rens_i);
-
-    (discrete, renames, actions)
 }
 
 pub(super) fn step1_eval_summary(
@@ -484,236 +364,6 @@ pub(super) fn step1_eval_summary(
     }
 }
 
-pub(super) fn step1_feature_tree(
-    ui: &mut egui::Ui,
-    asset: &mut GeometryAsset,
-    all_assets: &[GeometryAsset],
-    st: &mut GeomEditorState,
-    ex: &ExprCtx,
-) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
-    let mut discrete = false;
-    let mut renames = Vec::new();
-    let mut actions = Vec::new();
-    let asset_id = asset.id;
-    let asset_dim = asset.dim;
-
-    egui::CollapsingHeader::new(RichText::new(format!("Features ({})", asset.features.len())).strong())
-        .id_salt(("geom_feats", asset_id))
-        .default_open(true)
-        .show(ui, |ui| {
-            let mut mv: Option<(usize, isize)> = None;
-            let mut del: Option<usize> = None;
-            let mut dup: Option<usize> = None;
-            let reg_names: Vec<String> = asset.regions.iter().map(|r| r.name.clone()).collect();
-            let feat_choices: Vec<(u32, String)> = asset
-                .features
-                .iter()
-                .map(|f| {
-                    let lbl =
-                        if f.name.trim().is_empty() { geom_op_name(&f.shape).to_string() } else { f.name.clone() };
-                    (f.id, lbl)
-                })
-                .collect();
-            let n_feats = asset.features.len();
-
-            for (i, feat) in asset.features.iter_mut().enumerate() {
-                let sel = st.selected_feature == Some(i);
-                let item_id = ui.make_persistent_id(("geom_feat_item", asset_id, feat.id));
-                let cstate = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), item_id, false);
-                let was_open = cstate.is_open();
-                let display_name =
-                    if feat.name.trim().is_empty() { geom_op_name(&feat.shape) } else { feat.name.as_str() };
-                let mut name_text = RichText::new(display_name);
-                if !feat.enabled {
-                    name_text = name_text.weak().strikethrough();
-                }
-                let mut name_clicked = false;
-                cstate
-                    .show_header(ui, |ui| {
-                        ui.label(RichText::new(format!("#{}", feat.id)).monospace().small().weak());
-                        if ui.selectable_label(sel, name_text).clicked() {
-                            st.selected_feature = Some(i);
-                            name_clicked = true;
-                        }
-                    })
-                    .body(|ui| {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.checkbox(&mut feat.enabled, "Enabled").changed() {
-                                    discrete = true;
-                                }
-                                ui.label(RichText::new(geom_op_name(&feat.shape)).small().weak());
-                                if i > 0 && icons::tool_button(ui, ic::ARROW_UP, 13.0, "Move feature up").clicked() {
-                                    mv = Some((i, -1));
-                                }
-                                if i + 1 < n_feats
-                                    && icons::tool_button(ui, ic::CHEVRON_DOWN, 13.0, "Move feature down").clicked()
-                                {
-                                    mv = Some((i, 1));
-                                }
-                                if icons::tool_button(ui, ic::COPY, 13.0, "Duplicate feature").clicked() {
-                                    dup = Some(i);
-                                }
-                                if icons::tool_button(ui, ic::TRASH, 13.0, "Delete feature").clicked() {
-                                    del = Some(i);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Name");
-                                if let Some(new) =
-                                    buffered_rename_edit(ui, ("feat_rename", asset_id, feat.id), &feat.name, 150.0)
-                                {
-                                    renames.push(PendingRename::Feature { old: feat.name.clone(), new });
-                                    discrete = true;
-                                }
-                            });
-                            if !is_modifier(&feat.shape) && asset_dim != GeomDim::D1 {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Op");
-                                    egui::ComboBox::from_id_salt(("feat_op", feat.id))
-                                        .selected_text(feat.op.name())
-                                        .width(105.0)
-                                        .show_ui(ui, |ui| {
-                                            for op in [
-                                                BoolOpOrMod::Union,
-                                                BoolOpOrMod::Subtract,
-                                                BoolOpOrMod::Intersect,
-                                                BoolOpOrMod::Partition,
-                                            ] {
-                                                if ui.selectable_value(&mut feat.op, op, op.name()).changed() {
-                                                    discrete = true;
-                                                }
-                                            }
-                                        });
-                                    if !reg_names.is_empty() {
-                                        ui.label("Region");
-                                        let cur_r = feat.region.clone().unwrap_or_else(|| "(default)".into());
-                                        egui::ComboBox::from_id_salt(("feat_reg", feat.id))
-                                            .selected_text(cur_r)
-                                            .width(95.0)
-                                            .show_ui(ui, |ui| {
-                                                if ui.selectable_label(feat.region.is_none(), "(default)").clicked() {
-                                                    feat.region = None;
-                                                    discrete = true;
-                                                }
-                                                for rn in &reg_names {
-                                                    if ui
-                                                        .selectable_label(
-                                                            feat.region.as_deref() == Some(rn.as_str()),
-                                                            rn,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        feat.region = Some(rn.clone());
-                                                        discrete = true;
-                                                    }
-                                                }
-                                            });
-                                    }
-                                });
-                            } else if !reg_names.is_empty() && !is_modifier(&feat.shape) {
-                                ui.horizontal(|ui| {
-                                    ui.label("Region");
-                                    let cur_r = feat.region.clone().unwrap_or_else(|| "(default)".into());
-                                    egui::ComboBox::from_id_salt(("feat_reg1", feat.id)).selected_text(cur_r).show_ui(
-                                        ui,
-                                        |ui| {
-                                            if ui.selectable_label(feat.region.is_none(), "(default)").clicked() {
-                                                feat.region = None;
-                                                discrete = true;
-                                            }
-                                            for rn in &reg_names {
-                                                if ui
-                                                    .selectable_label(feat.region.as_deref() == Some(rn.as_str()), rn)
-                                                    .clicked()
-                                                {
-                                                    feat.region = Some(rn.clone());
-                                                    discrete = true;
-                                                }
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                            let fid = feat.id;
-                            let (dc, acts) =
-                                geom_op_editor(ui, &mut feat.shape, fid, all_assets, asset_id, &feat_choices, st, ex);
-                            discrete |= dc;
-                            actions.extend(acts);
-                        });
-                    });
-                if name_clicked {
-                    let mut cs =
-                        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), item_id, false);
-                    cs.toggle(ui);
-                    cs.store(ui.ctx());
-                } else {
-                    let cs = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), item_id, false);
-                    if !was_open && cs.is_open() {
-                        st.selected_feature = Some(i);
-                    }
-                }
-            }
-            if asset.features.is_empty() {
-                ui.label(RichText::new("No features yet. Add a primitive or import below.").weak());
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                ui.menu_button("+ Add feature", |ui| {
-                    for (label, shape, op) in feature_templates(asset_dim) {
-                        if ui.button(label).clicked() {
-                            let nid = asset.alloc_feature_id();
-                            let name = format!("{label}{nid}");
-                            asset.features.push(GeomFeature { id: nid, name, enabled: true, op, region: None, shape });
-                            let new_id = ui.make_persistent_id(("geom_feat_item", asset_id, nid));
-                            let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
-                                ui.ctx(),
-                                new_id,
-                                true,
-                            );
-                            cs.set_open(true);
-                            cs.store(ui.ctx());
-                            st.selected_feature = Some(asset.features.len() - 1);
-                            discrete = true;
-                            ui.close();
-                        }
-                    }
-                });
-            });
-
-            if let Some((i, d)) = mv {
-                let j = (i as isize + d) as usize;
-                asset.features.swap(i, j);
-                st.selected_feature = Some(j);
-                discrete = true;
-            }
-            if let Some(i) = dup {
-                let mut copy = asset.features[i].clone();
-                let nid = asset.alloc_feature_id();
-                copy.id = nid;
-                copy.name = format!("{} copy", copy.name);
-                asset.features.insert(i + 1, copy);
-                let new_id = ui.make_persistent_id(("geom_feat_item", asset_id, nid));
-                let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), new_id, true);
-                cs.set_open(true);
-                cs.store(ui.ctx());
-                st.selected_feature = Some(i + 1);
-                discrete = true;
-            }
-            if let Some(i) = del {
-                let removed_id = asset.features[i].id;
-                asset.features.remove(i);
-                if st.pick_mode == GeomPickMode::PickFeatureEdges(removed_id) {
-                    st.pick_mode = GeomPickMode::None;
-                }
-                st.selected_feature = (!asset.features.is_empty()).then(|| i.min(asset.features.len() - 1));
-                discrete = true;
-            }
-        });
-
-    (discrete, renames, actions)
-}
-
 pub(super) fn step1_regions_section(ui: &mut egui::Ui, asset: &mut GeometryAsset) -> (bool, Vec<PendingRename>) {
     let mut discrete = false;
     let mut renames = Vec::new();
@@ -724,7 +374,7 @@ pub(super) fn step1_regions_section(ui: &mut egui::Ui, asset: &mut GeometryAsset
         .default_open(!asset.regions.is_empty())
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Named sub-regions for multi-material FEA or fluid/solid partitions.").small().weak(),
+                RichText::new("Parts of this geometry with a material of their own.").small().weak(),
             );
             let mut rm_reg = None;
             let mut seen_names: HashMap<String, usize> = HashMap::new();
@@ -785,7 +435,7 @@ pub(super) fn step1_regions_section(ui: &mut egui::Ui, asset: &mut GeometryAsset
                 asset.regions.remove(ri);
                 discrete = true;
             }
-            if ui.small_button("+ Add region").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("+ Add region")).clicked() {
                 let mut n = asset.regions.len() + 1;
                 while asset.regions.iter().any(|r| r.name == format!("region_{n}")) {
                     n += 1;
@@ -824,7 +474,18 @@ pub(super) fn step1_interfaces_section(
         .default_open(true)
         .show(ui, |ui| {
             let usage_note = if consumer_names.is_empty() {
-                "Not bound to a component yet — bind this geometry to a component to expose these interfaces on the model map.".to_string()
+                if asset.interfaces.is_empty() {
+                    format!(
+                        "Pick {} in the view and create an interface to attach loads, supports or contacts to it.",
+                        match asset.dim {
+                            GeomDim::D1 => "a point",
+                            GeomDim::D2 => "an edge",
+                            GeomDim::D3 => "a face",
+                        }
+                    )
+                } else {
+                    "No component uses this geometry yet. Once one does, these interfaces appear on the model map.".to_string()
+                }
             } else {
                 format!(
                     "Exposed as interfaces on: {}.",
@@ -960,6 +621,7 @@ pub(super) fn step1_interfaces_section(
                             }
                             ui.menu_button("+ Add selector rule", |ui| {
                                 let presets: Vec<(&str, GeomSelector)> = vec![
+                                    ("Face name (persistent)", GeomSelector::FaceName { name: String::new(), body: None, hint_point: None }),
                                     ("Plane", GeomSelector::Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0], tol: 1e-4 }),
                                     ("Box", GeomSelector::Box { min: [-0.05; 3], max: [0.05; 3] }),
                                     ("Sphere", GeomSelector::Sphere { center: [0.0; 3], radius: 0.05 }),
@@ -1017,7 +679,7 @@ pub(super) fn step1_interfaces_section(
                 }
                 discrete = true;
             }
-            if ui.small_button("+ Add interface").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("+ Add interface")).clicked() {
                 let mut n = asset.interfaces.len() + 1;
                 while asset.interfaces.iter().any(|i| i.name == format!("iface_{n}")) {
                     n += 1;
@@ -1085,7 +747,7 @@ pub(super) fn plane_sel_row(ui: &mut egui::Ui, label: &str, sel: &mut Vec<omp::f
             ch = true;
         } else {
             ui.label(RichText::new(format!("{label}: {} selector(s) (edit via MCP)", sel.len())).small().weak());
-            if ui.small_button(format!("Replace {label} by a plane")).clicked() {
+            if ui.add(crate::app::viewkit::mini_button(format!("Replace {label} by a plane"))).clicked() {
                 *sel = vec![omp::fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 }];
                 ch = true;
             }
@@ -1107,6 +769,9 @@ pub(super) fn plane_sel_row(ui: &mut egui::Ui, label: &str, sel: &mut Vec<omp::f
 /// "Advanced meshing" section of the mesh settings: curvature / proximity sizing, inflation layers,
 /// virtual topology, periodic pairs, swept mesh and the readout of the resulting mesh. Returns true
 /// when an option changed (remeshes).
+/// Start of the message that says what a size field did: what was asked for, not a problem.
+const REFINED_NOTE: &str = "sizing: refined";
+
 pub(super) fn advanced_meshing(
     ui: &mut egui::Ui,
     sp: &mut MeshSpec,
@@ -1124,16 +789,20 @@ pub(super) fn advanced_meshing(
     let mut ch = false;
     let active = !sp.ext.is_default();
     let title = if active { "Advanced meshing (active)" } else { "Advanced meshing" };
-    egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("adv_mesh").default_open(active).show(ui, |ui| {
+    let open = std::mem::take(&mut st.open_advanced).then_some(true);
+    egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("adv_mesh").default_open(active).open(open).show(ui, |ui| {
         ui.label(RichText::new("Applied after the mesher, in the order: virtual topology, size field, inflation, periodic check. Sizing and inflation need triangle / tetrahedron / quad / hex meshes.").small().weak());
 
         // --- curvature / proximity sizing
-        let mut on = sp.ext.sizing.is_some();
-        if ui.checkbox(&mut on, "Curvature / proximity sizing").on_hover_text("Bisect elements towards a size field built from the boundary").changed() {
-            sp.ext.sizing = on.then(SizingSpec::default);
+        let mut on = sp.ext.sizing.as_ref().is_some_and(SizingSpec::is_field);
+        if ui.checkbox(&mut on, "Curvature / proximity sizing").on_hover_text("Smaller elements at curved surfaces and in narrow gaps").changed() {
+            let faces = sp.ext.sizing.take().map(|s| s.faces).unwrap_or_default();
+            let keep = on || !faces.is_empty();
+            let base = if on { SizingSpec::automatic() } else { SizingSpec::default() };
+            sp.ext.sizing = keep.then_some(SizingSpec { faces, ..base });
             ch = true;
         }
-        if let Some(sz) = sp.ext.sizing.as_mut() {
+        if let Some(sz) = sp.ext.sizing.as_mut().filter(|_| on) {
             egui::Grid::new("adv_sizing").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                 ui.label("Max size [m]");
                 ch |= drag_f(ui, &mut sz.h_max, 0.0, 100.0, 1e-3, "Largest size; 0 takes the element size above");
@@ -1164,6 +833,46 @@ pub(super) fn advanced_meshing(
                     ch |= drag_f(ui, &mut sz.singular_h_tip, 0.0, 100.0, 1e-4, "Size at the singular corner; 0: max size / 32");
                 });
             }
+        }
+
+        // --- faces with a size of their own ("Refine mesh here")
+        let n_faces = sp.ext.sizing.as_ref().map_or(0, |s| s.faces.len());
+        if n_faces > 0 {
+            ui.label(RichText::new(format!("Refined faces ({n_faces})")).small().strong());
+        }
+        let mut remove = None;
+        for (i, f) in sp.ext.sizing.iter_mut().flat_map(|s| s.faces.iter_mut()).enumerate() {
+            ui.horizontal(|ui| {
+                let (label, hint) = match &f.face {
+                    GeomSelector::FaceName { name, body, .. } => (
+                        body.as_ref().map_or_else(|| format!("Face {}", i + 1), |b| format!("Face {} of {b}", i + 1)),
+                        format!("Name in CAD: {name}"),
+                    ),
+                    other => (format!("Face {}", i + 1), format!("{other:?}")),
+                };
+                ui.label(label).on_hover_text(hint);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::tool_button(ui, ic::CLOSE, 12.0, "Do not refine this face").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(RichText::new("m").small().weak());
+                    let speed = if f.size > 0.0 { 0.02 * f.size } else { 1e-5 };
+                    ch |= numfield::bounded_drag(ui, &mut f.size, 0.0, 100.0, |dv| {
+                        dv.speed(speed).custom_formatter(|v, _| if v > 0.0 { format!("{v:.5}") } else { "auto".into() })
+                    })
+                    .on_hover_text("Element size at this face; 0 (auto) takes a quarter of the size elsewhere")
+                    .changed();
+                });
+            });
+        }
+        if let Some(i) = remove
+            && let Some(s) = sp.ext.sizing.as_mut()
+        {
+            s.faces.remove(i);
+            if *s == SizingSpec::default() {
+                sp.ext.sizing = None;
+            }
+            ch = true;
         }
 
         // --- inflation
@@ -1212,7 +921,7 @@ pub(super) fn advanced_meshing(
         // --- periodic pairs
         ui.horizontal(|ui| {
             ui.label(format!("Periodic pairs ({})", sp.ext.periodic.len()));
-            if ui.small_button("+ Add").on_hover_text("Pair two faces under a translation or rotation and check the match").clicked() {
+            if ui.add(crate::app::viewkit::mini_button("+ Add")).on_hover_text("Pair two faces under a translation or rotation and check the match").clicked() {
                 let n = sp.ext.periodic.len() + 1;
                 sp.ext.periodic.push(PeriodicSpec {
                     name: format!("pair{n}"),
@@ -1231,7 +940,7 @@ pub(super) fn advanced_meshing(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("name").small());
                         ch |= ui.add(egui::TextEdit::singleline(&mut pr.name).desired_width(110.0)).changed();
-                        if ui.small_button("Remove").clicked() {
+                        if ui.add(crate::app::viewkit::mini_button("Remove")).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -1330,7 +1039,7 @@ pub(super) fn advanced_meshing(
             });
         }
 
-        if ui.add_enabled(active, egui::Button::new("Reset advanced options").small()).clicked() {
+        if ui.add_enabled(active, crate::app::viewkit::mini_button("Reset advanced options")).clicked() {
             sp.ext = Default::default();
             ch = true;
         }
@@ -1404,7 +1113,7 @@ pub(super) fn step2_meshing(
     let dark = ui.visuals().dark_mode;
 
     let mut enabled = asset.mesh_spec.as_ref().is_some_and(|s| s.enabled);
-    if ui.checkbox(&mut enabled, "Enable Mesh (Step 2)").changed() {
+    if ui.checkbox(&mut enabled, "Mesh this geometry").changed() {
         if enabled {
             let mut sp = asset.mesh_spec.take().unwrap_or_else(|| default_mesh_spec(asset.dim));
             sp.enabled = true;
@@ -1418,7 +1127,7 @@ pub(super) fn step2_meshing(
         ui.horizontal_wrapped(|ui| {
             icons::show(ui, ic::WARNING, 14.0, theme::warn(dark));
             ui.label(
-                RichText::new("A bound FEA component requires Step 2 meshing to be enabled.")
+                RichText::new("A finite element part uses this geometry, so it needs a mesh.")
                     .small()
                     .color(theme::warn(dark)),
             );
@@ -1426,7 +1135,7 @@ pub(super) fn step2_meshing(
     } else if !needs_mesh && !enabled {
         ui.label(
             RichText::new(
-                "Rigid bodies, CFD, and acoustic components work directly from Step 1 CAD/surfaces without meshing.",
+                "Rigid bodies, CFD and acoustics use the geometry as it is, without a mesh.",
             )
             .small()
             .weak(),
@@ -1533,13 +1242,13 @@ pub(super) fn step2_meshing(
                 });
                 ui.end_row();
             });
-            ui.checkbox(&mut sp.auto_refine, "Auto-refine curved & small features");
+            ui.checkbox(&mut sp.auto_refine, "Refine curved and small features");
             if advanced_meshing(ui, sp, asset.id, all_assets, st, mesh_res, dark) {
                 discrete = true;
             }
 
             ui.horizontal(|ui| {
-                if ui.button("Mesh Now").on_hover_text("Invalidate mesh cache and force a fresh remesh").clicked() {
+                if ui.button("Mesh again").on_hover_text("Discard this mesh and make a new one").clicked() {
                     trigger_remesh = true;
                 }
                 if st.mesh_job.is_some() {
@@ -1560,7 +1269,6 @@ pub(super) fn step2_meshing(
             st.mesh_failed = None;
             st.resolved_key = 0;
             st.mesh_render_cache = None;
-            st.mesh_2d_cache = None;
             st.mesh_now = true;
             ui.ctx().request_repaint();
         }
@@ -1569,7 +1277,7 @@ pub(super) fn step2_meshing(
         match mesh_res {
             Some(Ok(mesh)) => {
                 let q = st.last_quality.get_or_insert_with(|| compute_mesh_quality(mesh));
-                ui.label(RichText::new("Mesh Diagnostics").strong());
+                ui.label(RichText::new("Mesh quality").strong());
                 ui.label(
                     RichText::new(format!("{} nodes · {} elements ({:?})", q.n_nodes, q.n_elems, mesh.shape)).small(),
                 );
@@ -1586,7 +1294,10 @@ pub(super) fn step2_meshing(
                     ))
                     .small(),
                 );
-                for w in q.warnings.iter().chain(&mesh.warnings) {
+                for note in mesh.warnings.iter().filter(|w| w.starts_with(REFINED_NOTE)) {
+                    ui.label(RichText::new(note).small().weak());
+                }
+                for w in q.warnings.iter().filter(|w| !mesh.warnings.contains(w)).chain(&mesh.warnings).filter(|w| !w.starts_with(REFINED_NOTE)) {
                     ui.horizontal_wrapped(|ui| {
                         icons::show(ui, ic::WARNING, 13.0, theme::warn(dark));
                         ui.label(RichText::new(w).small().color(theme::warn(dark)));
@@ -1634,12 +1345,12 @@ pub(super) fn step2_meshing(
                 );
 
                 ui.separator();
-                ui.label(RichText::new("Interface Node Overrides").strong());
+                ui.label(RichText::new("Nodes of an interface").strong());
                 if let Some(ref err) = st.resolved_err {
                     ui.colored_label(theme::error(dark), format!("Interface resolution error: {err}"));
                 }
                 if asset.interfaces.is_empty() {
-                    ui.label(RichText::new("Add an interface in Step 1 to edit its mesh nodes.").small().weak());
+                    ui.label(RichText::new("Add an interface to choose its mesh nodes by hand.").small().weak());
                 } else {
                     let cur_name = st.selected_iface.clone().unwrap_or_else(|| asset.interfaces[0].name.clone());
                     ui.horizontal(|ui| {
@@ -1655,12 +1366,12 @@ pub(super) fn step2_meshing(
                             }
                         });
                     });
-                    ui.checkbox(&mut st.node_edit, (icons::atom(ic::BRUSH), "Node Edit mode"));
+                    ui.checkbox(&mut st.node_edit, (icons::atom(ic::BRUSH), "Edit nodes"));
                     if st.node_edit {
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::Click, "Click");
                             ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::Brush, "Brush");
-                            ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::BoxSelect, "Box Select");
+                            ui.selectable_value(&mut st.node_edit_mode, NodeEditMode::BoxSelect, "Box");
                         });
                         ui.horizontal(|ui| {
                             ui.selectable_value(
@@ -1713,7 +1424,7 @@ pub(super) fn step2_meshing(
                             });
                         }
                     }
-                    if (add_n > 0 || rem_n > 0) && ui.small_button("Clear overrides").clicked() {
+                    if (add_n > 0 || rem_n > 0) && ui.add(crate::app::viewkit::mini_button("Clear overrides")).clicked() {
                         asset.node_overrides.retain(|o| o.interface_name != cur_name);
                         st.resolved_key = 0;
                         discrete = true;
@@ -1736,5 +1447,89 @@ pub(super) fn step2_meshing(
         }
     }
 
+    discrete
+}
+
+/// Prominent diagnostic warning card for any persistent `GeomSelector::FaceName` interfaces whose
+/// face name disappeared after a CAD rebuild. Never auto-repairs silently: offers explicit
+/// `Re-pick face` and (when a nearest-face hint is available) `Snap to nearest face` buttons.
+fn show_unresolved_interfaces_banner(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    st: &mut GeomEditorState,
+    unresolved: &[UnresolvedInterface],
+    dark: bool,
+) -> bool {
+    let mut discrete = false;
+    let warn_col = theme::warn(dark);
+    let warn_bg = warn_col.gamma_multiply(if dark { 0.14 } else { 0.10 });
+    egui::Frame::new()
+        .fill(warn_bg)
+        .stroke(egui::Stroke::new(1.0, warn_col.gamma_multiply(0.55)))
+        .corner_radius(theme::r_sm())
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                icons::show(ui, ic::WARNING, 14.0, warn_col);
+                ui.label(
+                    RichText::new(format!(
+                        "{} unresolved face interface{}",
+                        unresolved.len(),
+                        if unresolved.len() == 1 { "" } else { "s" }
+                    ))
+                    .small()
+                    .strong()
+                    .color(warn_col),
+                );
+            });
+            for item in unresolved {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Interface '{}' is missing face '{}'",
+                        item.interface_name, item.missing_face_name
+                    ))
+                    .small(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(crate::app::viewkit::mini_button("Re-pick face"))
+                        .on_hover_text("Select a replacement face directly in the 3D viewport")
+                        .clicked()
+                    {
+                        st.step = GeomStep::Setup;
+                        st.node_edit = false;
+                        st.selected_iface = Some(item.interface_name.clone());
+                        st.pick_mode = GeomPickMode::PickFace;
+                        st.set_status(format!(
+                            "Click a replacement face in the viewport for interface '{}'",
+                            item.interface_name
+                        ));
+                    }
+                    if let Some(ref sug_name) = item.suggested_face_name {
+                        let tip = match item.suggested_face_id {
+                            Some(fid) => format!("Replace missing face with nearest candidate '{sug_name}' (face #{fid})"),
+                            None => format!("Replace missing face with nearest candidate '{sug_name}'"),
+                        };
+                        if ui.add(crate::app::viewkit::mini_button("Snap to nearest face")).on_hover_text(tip).clicked() {
+                            if let Some(iface) = asset.interfaces.iter_mut().find(|i| i.name == item.interface_name) {
+                                for sel in &mut iface.selectors {
+                                    if let GeomSelector::FaceName { name, .. } = sel
+                                        && name == &item.missing_face_name
+                                    {
+                                        *name = sug_name.clone();
+                                        st.resolved_key = 0;
+                                        discrete = true;
+                                    }
+                                }
+                            }
+                            st.set_status(format!(
+                                "Snapped interface '{}' to face '{sug_name}'",
+                                item.interface_name
+                            ));
+                        }
+                    }
+                });
+            }
+        });
     discrete
 }

@@ -392,3 +392,26 @@ pub fn prune_dangling_geom_connections(p: &mut Project) -> usize {
 pub fn find_asset(assets: &[GeometryAsset], asset_id: u32) -> Option<&GeometryAsset> {
     assets.iter().find(|a| a.id == asset_id)
 }
+
+/// Builds the active case parameter environment for `case_idx` auto-linked with named user
+/// parameters from every [`super::CadDocument`] in `project.cad_documents`.
+///
+/// Explicit `CaseSetup` values take precedence over CAD defaults; un-overridden CAD parameters
+/// are injected automatically (bare `<param>` when unique, `<doc_slug>.<param>` on collision).
+pub fn case_env_with_cad_params(project: &Project, case_idx: usize) -> super::ParamEnv {
+    let mut env = super::eval::case_env(&project.cases, case_idx);
+    for (name, val_si, unit_si, _) in super::solidcraft_bridge::collect_cad_document_params(project) {
+        env.entry(name).or_insert((val_si, unit_si));
+    }
+    env
+}
+
+/// Rebuilds any [`super::CadDocument`] whose named parameters are overridden in `project.cases`
+/// for `case_idx` and surgically refreshes its `cad_source`-linked [`GeometryAsset`]s, rigid/thermal
+/// mass properties, and linked joint frames.
+pub fn sync_cad_documents_for_case(
+    project: &mut Project,
+    case_idx: usize,
+) -> Result<super::cad_bridge::AssemblySyncReport, String> {
+    super::cad_bridge::sync_assemblies_for_case(project, case_idx)
+}

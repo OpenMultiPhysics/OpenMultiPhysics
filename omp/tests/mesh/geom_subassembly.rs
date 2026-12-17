@@ -62,6 +62,8 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         node_overrides: Vec::new(),
         next_feature_id: 1,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 
@@ -126,6 +128,8 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         node_overrides: Vec::new(),
         next_feature_id: 30,
         cad_link: None,
+        cad_source: None,
+        persistent_face_names: Vec::new(),
         external_script: None,
     };
 

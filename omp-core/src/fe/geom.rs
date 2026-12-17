@@ -784,7 +784,7 @@ enum Prim3 {
         s: V3,
     },
     /// triangle surface; with patch groups its surface patches are the patches of the solid
-    /// (hexahedral mesher), otherwise it is one patch
+    /// (sharp edges are kept), otherwise it is one patch
     Mesh(Arc<TriSurface>, Option<Arc<PatchGroups>>),
 }
 
@@ -971,7 +971,7 @@ impl Solid {
 
     /// `new`, with the surface patches of imported surfaces (B-rep faces, groups, smooth regions,
     /// see [`patch`](super::patch)) as the surface patches of the solid, like the faces of a box: the
-    /// hexahedral mesher keeps the edges and corners between them. Patches whose area is below
+    /// tetrahedral and hexahedral meshers keep the edges and corners between them. Patches whose area is below
     /// (0.75·`h`)² (`h` the element size) are merged into their neighbours: faces that small have no
     /// element of their own.
     pub fn with_import_patches(features: &[Feature], h: f64) -> Result<Solid, String> {

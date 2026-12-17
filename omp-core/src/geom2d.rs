@@ -8,8 +8,7 @@
 //! All coordinates are model units (metres). The region is kept as a set of polygon rings filled
 //! by the even-odd rule; the boolean operations work on sampled outlines.
 //!
-//! The unified geometry editor is `app/geom_editor.rs` (reusing the 2D canvas helpers in
-//! `app/geom2d_editor.rs`). The value is stored as JSON text ([`Geom2D::to_json`]).
+//! The geometry workspace of the app is `app/geom_editor/`. The value is stored as JSON text ([`Geom2D::to_json`]).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

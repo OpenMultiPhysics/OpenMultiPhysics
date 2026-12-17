@@ -2891,6 +2891,11 @@ pub fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, accent:
     }
 }
 
+/// Compact text button for dense rows, tall enough that its text clears the frame.
+pub fn mini_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text).small()).min_size(egui::vec2(22.0, 22.0))
+}
+
 /// Standardized search input with leading search icon, optional match count label, clear button and `Esc` to clear.
 /// Returns `true` when `query` was modified.
 pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &str, match_label: Option<&str>) -> bool {
@@ -2908,7 +2913,11 @@ pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &st
             let avail = ui.available_width();
             let reserve = if active { 26.0 } else { 0.0 } + if match_label.is_some() { 56.0 } else { 0.0 };
             let resp = ui.add(
-                egui::TextEdit::singleline(query).id(id).hint_text(hint).desired_width((avail - reserve).max(80.0)),
+                egui::TextEdit::singleline(query)
+                    .id(id)
+                    .hint_text(hint)
+                    .vertical_align(egui::Align::Center)
+                    .desired_width((avail - reserve).max(80.0)),
             );
             if resp.changed() {
                 changed = true;

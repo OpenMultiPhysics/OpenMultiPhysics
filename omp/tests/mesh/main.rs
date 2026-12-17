@@ -3,7 +3,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod cad_assembly_joints_become_constraints;
 mod cad_batch_topology_relations_and_sweeps;
+mod cad_documents_keep_model_links;
+mod cad_rework_v5_facename_and_params;
 mod cad_step_import;
 mod csg_bracket_mesh_cases_and_cancel;
 mod geom_boolean_ops;

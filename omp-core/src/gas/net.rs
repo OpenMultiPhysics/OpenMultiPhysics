@@ -5973,13 +5973,19 @@ impl Runtime {
                                             return None;
                                         }
                                         *w = Warm::default();
-                                        if let Ok(yc) = mech.complete_combustion(src)
-                                            && fast.uv_into(mech, q.rho, e, &yc, q.t, w, &mut y_out).is_some()
-                                        {
-                                            for k in 0..ns {
-                                                ury_i[k] = y_out[k] * q.rho;
+                                        if let Ok(yc) = mech.complete_combustion(src) {
+                                            if fast.uv_into(mech, q.rho, e, &yc, q.t, w, &mut y_out).is_some() {
+                                                for k in 0..ns {
+                                                    ury_i[k] = y_out[k] * q.rho;
+                                                }
+                                                return None;
                                             }
-                                            return None;
+                                            if mech.mix(&yc).t_from_e(e, q.t) < 500.0 {
+                                                for k in 0..ns {
+                                                    ury_i[k] = yc[k] * q.rho;
+                                                }
+                                                return None;
+                                            }
                                         }
                                         Some(i)
                                     })
@@ -5998,13 +6004,19 @@ impl Runtime {
                                         continue;
                                     }
                                     *w = Warm::default();
-                                    if let Ok(yc) = mech.complete_combustion(src)
-                                        && fast.uv_into(mech, q.rho, e, &yc, q.t, w, &mut y_scratch).is_some()
-                                    {
-                                        for k in 0..ns {
-                                            p.u_ry[base + k] = y_scratch[k] * q.rho;
+                                    if let Ok(yc) = mech.complete_combustion(src) {
+                                        if fast.uv_into(mech, q.rho, e, &yc, q.t, w, &mut y_scratch).is_some() {
+                                            for k in 0..ns {
+                                                p.u_ry[base + k] = y_scratch[k] * q.rho;
+                                            }
+                                            continue;
                                         }
-                                        continue;
+                                        if mech.mix(&yc).t_from_e(e, q.t) < 500.0 {
+                                            for k in 0..ns {
+                                                p.u_ry[base + k] = yc[k] * q.rho;
+                                            }
+                                            continue;
+                                        }
                                     }
                                     ct_fallback.push(i);
                                 }

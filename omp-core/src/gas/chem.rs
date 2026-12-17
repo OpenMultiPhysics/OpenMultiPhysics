@@ -510,6 +510,13 @@ impl Chem {
                     self.warm.insert(key, w);
                     return Ok(te);
                 }
+                // Below 500 K, thermal dissociation of complete-combustion products is negligible (< 1e-25)
+                // and below 300 K Cantera's NASA7 polynomials are out of range; complete combustion is exact.
+                let t_cc = self.mech.mix(&yc).t_from_e(e, t);
+                if t_cc < 500.0 {
+                    y.copy_from_slice(&yc);
+                    return Ok(t_cc);
+                }
             }
         }
         if kind == ChemKind::Detailed && self.gas.is_some() {
@@ -548,6 +555,13 @@ impl Chem {
         match kind {
             ChemKind::None => Ok(t),
             ChemKind::Equilibrium => {
+                if let Ok(yc) = self.mech.complete_combustion(y) {
+                    let t_cc = self.mech.mix(&yc).t_from_e(e, t);
+                    if t_cc < 500.0 {
+                        y.copy_from_slice(&yc);
+                        return Ok(t_cc);
+                    }
+                }
                 self.equilibrate_uv(t, rho, y)?;
                 Ok(self.mech.mix(y).t_from_e(e, t))
             }

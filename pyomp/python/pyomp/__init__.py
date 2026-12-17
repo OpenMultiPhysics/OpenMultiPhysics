@@ -25,19 +25,30 @@ if _sys.platform == "win32":  # pragma: no cover - Windows resolves DLLs through
     _libs = _os.path.join(_os.path.dirname(__file__), "libs")
     if _os.path.isdir(_libs):
         _os.add_dll_directory(_libs)
+        # Child helper processes (e.g. pyomp/bin/omp-gpu.exe) do not inherit add_dll_directory; put libs on PATH
+        # so they find the bundled MSVC /MD runtime DLLs even in a clean environment.
+        _path_entries = _os.environ.get("PATH", "").split(_os.pathsep)
+        if _libs not in _path_entries:
+            _os.environ["PATH"] = _os.pathsep.join([p for p in _path_entries if p] + [_libs])
     for _d in _os.environ.get("OMP_LIB_DIRS", "").split(_os.pathsep):
         if _d and _os.path.isdir(_d):
             _os.add_dll_directory(_d)
 
-# A wheel built by scripts/repair_pyomp_wheel.py carries its libraries (libs/), Chrono's data files and the Cantera mechanism
-# files (data/), and the FMU runtime library: the application's lookup (next to the executable) cannot find them, python is
-# the executable, so they are named here. A variable set by the user wins.
+# A wheel built by scripts/repair_pyomp_wheel.py carries its libraries (libs/), unified GPU helper (bin/),
+# Chrono's data files and the Cantera mechanism files (data/), and the FMU runtime library: the application's
+# lookup (next to the executable) cannot find them, python is the executable, so they are named here. A variable
+# set by the user wins.
 _here = _os.path.dirname(__file__)
 _data = _os.path.join(_here, "data")
 if _os.path.isdir(_os.path.join(_data, "vehicle")):
     _os.environ.setdefault("OMP_CHRONO_DATA", _data)
 if _os.path.isdir(_os.path.join(_data, "cantera")):
     _os.environ.setdefault("OMP_CANTERA_DATA", _os.path.join(_data, "cantera"))
+_bin = _os.path.join(_here, "bin")
+for _gpu_name in ("omp-gpu.exe", "omp-gpu"):
+    if _os.path.isfile(_os.path.join(_bin, _gpu_name)):
+        _os.environ.setdefault("OMP_GPU_DIR", _bin)
+        break
 for _name in ("libomp_fmu.so", "libomp_fmu.dylib", "omp_fmu.dll"):
     _fmu = _os.path.join(_here, "libs", _name)
     if _os.path.isfile(_fmu):

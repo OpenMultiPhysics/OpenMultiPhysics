@@ -11,6 +11,7 @@ OpenCASCADE: they refuse or rename the libraries that oneMKL and Cantera load by
 
   pyomp/libs/    every shared library of the package (lib/<group>/*, all groups flat; including the `omp-fmu` library,
                  which `Model.export_fmu` packs into FMUs together with the libraries around it)
+  pyomp/bin/     unified GPU compute helper (`omp-gpu` / `omp-gpu.exe` for LBM CFD, MLS-MPM, and VBD), when present
   pyomp/data/    Chrono data (vehicle/, colormaps/) and the Cantera mechanism files (cantera/)
   <dist-info>/licenses/   the license texts of everything above, as in the package root: LICENSE-MIT, LICENSE-APACHE,
                  THIRD_PARTY_NOTICES.md, licenses/ (with INVENTORY.txt); every file is a `License-File` of the metadata.
@@ -43,7 +44,7 @@ from pathlib import Path
 
 LIB_RE = re.compile(r"(\.dll$|\.dylib$|\.so$|\.so\.)", re.I)
 # folders of lib/ that hold helper programs, runtime-loaded extras, or shaders rather than linked libraries
-NOT_LIBS = {"lbm", "mpm", "vbd", "gpu", "ffmpeg", "oidn", "share"}
+NOT_LIBS = {"lbm", "mpm", "vbd", "gpu", "ffmpeg", "oidn", "share", "sensor_shaders"}
 # Linux libraries that collide with the host Python process's system OpenSSL 3.0 (loaded by stdlib ssl/hashlib):
 # conda-forge's libcurl.so.4 (from HDF5's unused ROS3 VFD) requires OPENSSL_3.2.0 and libssl.so.3 requires
 # OPENSSL_3.3.0; skipping all three lets libhdf5 resolve against the host OS's libcurl/OpenSSL 3 cleanly.
@@ -117,19 +118,44 @@ def copy_data(package: Path, dest: Path) -> list:
     return got
 
 
-def copy_sensor_shaders(package: Path, dest: Path) -> int:
-    """Copies Chrono::Sensor Vulkan SPIR-V shaders (.spv) when present in the package."""
-    src = package / "lib" / "share" / "chrono_sensor" / "shaders" / "vulkan"
-    if not src.is_dir():
-        return 0
-    spvs = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".spv")
-    if not spvs:
-        return 0
-    out_dir = dest / "chrono_sensor" / "shaders" / "vulkan"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for p in spvs:
-        shutil.copyfile(p, out_dir / p.name)
-    return len(spvs)
+def copy_gpu_helper(package: Path, dest: Path, system: str) -> str:
+    """Copies the unified `omp-gpu` helper executable into pyomp/bin/ when present in the package."""
+    exe = "omp-gpu.exe" if system == "Windows" else "omp-gpu"
+    src = package / "lib" / "gpu" / exe
+    if not src.is_file():
+        return ""
+    dest.mkdir(parents=True, exist_ok=True)
+    out_path = dest / exe
+    shutil.copyfile(src, out_path)
+    shutil.copymode(src, out_path)
+    if system != "Windows":
+        os.chmod(out_path, out_path.stat().st_mode | 0o755)
+    return exe
+
+
+def copy_sensor_shaders(package: Path, pyomp_dir: Path) -> int:
+    """Copies Chrono::Sensor Vulkan SPIR-V shaders (.spv) preserving the relative path from pyomp/libs/:
+    Linux   -> pyomp/share/chrono/sensor_shaders/vulkan/*.spv  (../share/chrono/sensor_shaders/vulkan)
+    Windows -> pyomp/sensor_shaders/vulkan/*.spv               (../sensor_shaders/vulkan)
+    """
+    candidates = [
+        (Path("share") / "chrono" / "sensor_shaders" / "vulkan",),
+        (Path("sensor_shaders") / "vulkan",),
+        (Path("share") / "chrono_sensor" / "shaders" / "vulkan",),
+    ]
+    for (rel,) in candidates:
+        src = package / "lib" / rel
+        if not src.is_dir():
+            continue
+        spvs = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".spv")
+        if not spvs:
+            continue
+        out_dir = pyomp_dir / rel
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for p in spvs:
+            shutil.copyfile(p, out_dir / p.name)
+        return len(spvs)
+    return 0
 
 
 LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "LICENSE-chrono", "THIRD_PARTY_NOTICES.md")
@@ -207,7 +233,11 @@ def platform_tag(system: str, current: str, root: Path) -> str:
             return current
         return f"manylinux_{m.group(1)}_{m.group(2)}_{arch}"
     if system == "Darwin":
-        files = [p for p in root.rglob("*") if p.is_file() and (p.suffix in (".dylib", ".so"))]
+        files = [
+            p
+            for p in root.rglob("*")
+            if p.is_file() and (p.suffix in (".dylib", ".so") or p.parent.name == "bin")
+        ]
         major, minor = macos_min_version(files)
         arch = "arm64" if platform.machine() == "arm64" else "x86_64"
         return f"macosx_{major}_{minor}_{arch}"
@@ -245,13 +275,22 @@ def main():
             sys.exit(f"error: expected one pyomp/_native module in {a.wheel}, found {natives}")
         n = copy_libs(a.package, root / "pyomp" / "libs", natives[0], system)
         data = copy_data(a.package, root / "pyomp" / "data")
-        n_spv = copy_sensor_shaders(a.package, root / "pyomp" / "share")
-        print(f"== {n} libraries, data: {', '.join(data) or 'none'}" + (f", {n_spv} sensor shaders" if n_spv else ""))
+        gpu_exe = copy_gpu_helper(a.package, root / "pyomp" / "bin", system)
+        n_spv = copy_sensor_shaders(a.package, root / "pyomp")
+        print(
+            f"== {n} libraries, data: {', '.join(data) or 'none'}"
+            + (f", gpu helper: {gpu_exe}" if gpu_exe else "")
+            + (f", {n_spv} sensor shaders" if n_spv else "")
+        )
         if n == 0:
             sys.exit("error: the package has no libraries")
         for need in ("omp_chrono", "omp_cantera"):
             if not any(need in p.name for p in (root / "pyomp" / "libs").iterdir()):
                 sys.exit(f"error: no {need} library in the package")
+        if (a.package / "lib" / "gpu").is_dir() and not gpu_exe:
+            sys.exit("error: package has lib/gpu/ directory but no omp-gpu executable")
+        if system != "Darwin" and any("chrono_sensor" in p.name.lower() for p in (root / "pyomp" / "libs").iterdir()) and n_spv == 0:
+            sys.exit("error: Chrono::Sensor is bundled in pyomp/libs, but no Vulkan SPIR-V shaders (*.spv) were found in the package")
         fix_native(natives[0], system)
 
         distinfo = next(root.glob("pyomp-*.dist-info"))

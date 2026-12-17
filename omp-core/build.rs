@@ -189,10 +189,20 @@ fn mkl_version() -> Option<String> {
     ))
 }
 
-/// OpenCASCADE version from the `Standard_Version.hxx` of the install that `OMP_OCC_DIR` (`<occt>/lib/cmake/opencascade`) points to.
+/// OpenCASCADE version from `Standard_Version.hxx` relative to `OMP_OCC_DIR`
+/// (handles Windows OCCT `../inc`, vcpkg `../../include/opencascade`, Homebrew `../../../include/opencascade`,
+/// and Debian/Ubuntu multiarch `../../../../include/opencascade`).
 fn occt_version() -> Option<String> {
     let dir = PathBuf::from(env::var("OMP_OCC_DIR").ok()?);
-    let h = dir.join("../../../include/opencascade/Standard_Version.hxx");
+    let h = [
+        dir.join("../inc/Standard_Version.hxx"),
+        dir.join("../../include/opencascade/Standard_Version.hxx"),
+        dir.join("../../../include/opencascade/Standard_Version.hxx"),
+        dir.join("../../../../include/opencascade/Standard_Version.hxx"),
+        PathBuf::from("/usr/include/opencascade/Standard_Version.hxx"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
     Some(format!(
         "{}.{}.{}",
         header_define(&h, "OCC_VERSION_MAJOR")?,
@@ -326,6 +336,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OMP_REQUIRE_CANTERA");
     println!("cargo:rerun-if-env-changed=OMP_PACKAGE");
     println!("cargo:rerun-if-env-changed=MKLROOT");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
     for f in [

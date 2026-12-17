@@ -290,13 +290,13 @@ list_libs() {
   find "$LIBDIR" -path "$LIBDIR/oidn" -prune -o -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.dll' \) -print | sort
 }
 # lib_folders: the folders below lib/ that exist and hold linked libraries (not helper/tool dirs gpu/lbm/mpm/vbd/ffmpeg,
-# not lib/fmu, the FMU runtime that nothing links against, not lib/oidn, and not lib/share for sensor SPIR-V shaders)
+# not lib/fmu, the FMU runtime that nothing links against, not lib/oidn, and not lib/share or lib/sensor_shaders for sensor SPIR-V shaders)
 lib_folders() {
   local d b
   for d in "$LIBDIR"/*/; do
     [ -d "$d" ] || continue
     b="$(basename "$d")"
-    case "$b" in gpu|lbm|mpm|vbd|ffmpeg|fmu|oidn|share) continue ;; esac
+    case "$b" in gpu|lbm|mpm|vbd|ffmpeg|fmu|oidn|share|sensor_shaders) continue ;; esac
     echo "$b"
   done
 }
@@ -641,8 +641,9 @@ bundle_windows() {
     [ -n "$d" ] && [ -d "$d" ] || continue
     for f in "$d"/*.dll; do
       [ -e "$f" ] || continue
-      # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI / unused TBB/PGI layers, OpenCASCADE Draw test harness
-      case "$(basename "$f" | tr 'A-Z' 'a-z')" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*draw*|tkdcaf*|tkqadraw*) continue ;; esac
+      # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI / unused TBB/PGI layers,
+      # OpenCASCADE Draw test harness, and the Khronos Vulkan ICD loader (always use the host GPU driver's System32\vulkan-1.dll)
+      case "$(basename "$f" | tr 'A-Z' 'a-z')" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*draw*|tkdcaf*|tkqadraw*|vulkan-1*) continue ;; esac
       have_lib "$(basename "$f")" || place_lib "$f" other >/dev/null
     done
   done
@@ -776,22 +777,37 @@ case "$OS" in
 esac
 
 # ---- Chrono::Sensor Vulkan SPIR-V shaders --------------------------------------------------------------
-# Chrono::Sensor resolves shaders at <libChrono_sensor dir>/../share/chrono_sensor/shaders/vulkan (*.spv),
-# which maps to lib/share/chrono_sensor/shaders/vulkan inside the portable package.
+# Chrono::Sensor (ChFilterVulkanRTRender.cpp) resolves shaders via LocateSensorDirectory(CHRONO_SENSOR_SHADER_DIR_REL + "/vulkan")
+# relative to the directory holding libChrono_sensor.so / Chrono_sensor.dll (<pkg>/lib/chrono/):
+#   Linux   CHRONO_SENSOR_SHADER_DIR_REL = "../share/chrono/sensor_shaders" -> <pkg>/lib/share/chrono/sensor_shaders/vulkan/*.spv
+#   Windows CHRONO_SENSOR_SHADER_DIR_REL = "../sensor_shaders"              -> <pkg>/lib/sensor_shaders/vulkan/*.spv
+# (macOS embeds Metal RT shaders as C string literals and needs no external shader files.)
 SENSOR_SHADERS=""
-for d in "$CHRONO/share/chrono_sensor/shaders/vulkan" "$CHRONO/lib/share/chrono_sensor/shaders/vulkan"; do
+for d in \
+  "$CHRONO/share/chrono/sensor_shaders/vulkan" \
+  "$CHRONO/sensor_shaders/vulkan" \
+  "$CHRONO/bin/sensor_shaders/vulkan" \
+  "$CHRONO/share/chrono_sensor/shaders/vulkan" \
+  "$CHRONO/lib/share/chrono_sensor/shaders/vulkan"; do
   if [ -d "$d" ] && ls "$d"/*.spv >/dev/null 2>&1; then SENSOR_SHADERS="$d"; break; fi
 done
 if [ -n "$SENSOR_SHADERS" ]; then
-  mkdir -p "$LIBDIR/share/chrono_sensor/shaders/vulkan"
+  if [ "$OS" = windows ]; then
+    SENSOR_SHADER_DST="$LIBDIR/sensor_shaders/vulkan"
+  else
+    SENSOR_SHADER_DST="$LIBDIR/share/chrono/sensor_shaders/vulkan"
+  fi
+  mkdir -p "$SENSOR_SHADER_DST"
   N_SPV=0
   for spv in "$SENSOR_SHADERS"/*.spv; do
     [ -f "$spv" ] || continue
-    cp "$spv" "$LIBDIR/share/chrono_sensor/shaders/vulkan/"
-    printf '%s\t%s\n' "$LIBDIR/share/chrono_sensor/shaders/vulkan/$(basename "$spv")" "$spv" >> "$MANIFEST"
+    cp "$spv" "$SENSOR_SHADER_DST/"
+    printf '%s\t%s\n' "$SENSOR_SHADER_DST/$(basename "$spv")" "$spv" >> "$MANIFEST"
     N_SPV=$((N_SPV+1))
   done
-  echo "== Chrono::Sensor Vulkan shaders: $N_SPV .spv files from $SENSOR_SHADERS"
+  echo "== Chrono::Sensor Vulkan shaders: $N_SPV .spv files from $SENSOR_SHADERS -> ${SENSOR_SHADER_DST#"$PKG"/}"
+elif [ "$OS" != macos ] && { [ -f "$LIBDIR/chrono/libChrono_sensor.so" ] || [ -f "$LIBDIR/chrono/Chrono_sensor.dll" ]; }; then
+  die "Chrono::Sensor is bundled, but no Vulkan SPIR-V shaders (*.spv) were found under $CHRONO"
 fi
 
 # ---- data, models, docs ---------------------------------------------------------------------------------

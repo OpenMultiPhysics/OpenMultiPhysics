@@ -58,9 +58,18 @@ def check_wheel() -> None:
     assert (here / "libs").is_dir(), "the wheel has no pyomp/libs folder"
     leaked = [k for k in ("OMP_LIB_DIRS", "OMP_BRIDGE_DIR", "OMP_CHRONO_DIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH") if os.environ.get(k)]
     assert not leaked, f"variables in the environment would hide missing libraries (run through scripts/clean_run.sh): {leaked}"
-    for k in ("OMP_CHRONO_DATA", "OMP_CANTERA_DATA", "OMP_FMU_LIB"):
+    for k in ("OMP_CHRONO_DATA", "OMP_CANTERA_DATA", "OMP_FMU_LIB", "OMP_GPU_DIR"):
         v = os.environ.get(k, "")
         assert not v or str(here) in v, f"{k}={v} points outside the installation"
+    gpu_dir = os.environ.get("OMP_GPU_DIR", "")
+    assert gpu_dir, "the wheel did not set OMP_GPU_DIR (pyomp/bin/omp-gpu missing)"
+    gpu_bin = Path(gpu_dir) / ("omp-gpu.exe" if sys.platform == "win32" else "omp-gpu")
+    assert gpu_bin.is_file(), f"bundled omp-gpu helper not found at {gpu_bin}"
+    gpu_cp = subprocess.run([str(gpu_bin), "lbm"], input="HELLO\nQUIT\n", capture_output=True, text=True, timeout=60)
+    assert gpu_cp.returncode == 0 and "@@OMP HELLO proto=3" in gpu_cp.stdout, (
+        f"bundled omp-gpu failed handshake (rc={gpu_cp.returncode}): {gpu_cp.stdout!r} {gpu_cp.stderr!r}"
+    )
+    print(f"ok: bundled omp-gpu helper ({gpu_bin})")
     assert len(po.tools()) > 50, "the tool list of the model editor is empty"
     tp, m = plant()
     res = m.run(timeout_s=250)

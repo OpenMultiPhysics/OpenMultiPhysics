@@ -108,6 +108,8 @@ int omp_mp_material_set(OmpSys* s, int solid, int kind, const double* p, int np)
     }
     if (kind == 0)
         s->has_plasticity = true;
+    else if (kind == 1 || kind == 2)
+        ms.hyperelastic = true;
     return 0;
     OMP_CATCH(-1)
 }

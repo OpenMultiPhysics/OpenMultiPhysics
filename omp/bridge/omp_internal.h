@@ -81,6 +81,7 @@ struct Item {
 struct MpSolid {
     int mode = 0;
     int etype = 0;
+    bool hyperelastic = false;
     std::shared_ptr<ChFieldTemperature> tf;
     std::shared_ptr<ChFieldDisplacement3D> df;
     std::shared_ptr<ChFEModel> model;

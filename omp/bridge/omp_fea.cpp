@@ -3901,6 +3901,7 @@ int omp_mp_part_add(OmpSys* s, int mode, int etype, const double* xyz, int nnode
             m->SetYoungModulus(E);
             m->SetPoissonRatio(nu);
             model->material = m;
+            ms.hyperelastic = true;
         } else {
             auto m = chrono_types::make_shared<ChMaterial3DStressStVenant>();
             m->SetDensity(rho);

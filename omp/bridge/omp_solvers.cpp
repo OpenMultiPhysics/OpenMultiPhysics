@@ -2259,7 +2259,9 @@ int omp_static(OmpSys* s, int nonlinear) {
             return std::isfinite(r_inf) && std::isfinite(c_inf) && r_inf <= 1e-2 * f_scale && c_inf <= 1e-2;
         };
         auto static_converged = [&](const ChState& xs) -> bool { return static_converged_at(xs, 1.0); };
-        ok = s->sys.DoStaticNonlinear(20);
+        const bool has_hyperelastic =
+            std::any_of(s->mp.begin(), s->mp.end(), [](const MpSolid& ms) { return ms.hyperelastic; });
+        ok = !has_hyperelastic && s->sys.DoStaticNonlinear(20);
         x.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
         v.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
         s->sys.StateGather(x, v, t_after);

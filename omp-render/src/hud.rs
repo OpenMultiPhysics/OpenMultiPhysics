@@ -356,7 +356,7 @@ impl CornerLayout {
 
 // ------------------------------------------------------------------------------------ data queries
 
-fn find_channel<'a>(res: &'a CaseResult, comp: &str, channel: &str) -> Option<(usize, &'a [f64], &'a str)> {
+fn find_channel<'a>(res: &'a CaseResult, comp: &str, channel: &str) -> Option<(usize, std::borrow::Cow<'a, [f64]>, &'a str)> {
     let exact = res
         .channels
         .iter()
@@ -367,7 +367,10 @@ fn find_channel<'a>(res: &'a CaseResult, comp: &str, channel: &str) -> Option<(u
                 && c.name.to_ascii_lowercase().contains(&channel.to_ascii_lowercase())
         })
     })?;
-    let data = res.data.get(idx)?.as_slice();
+    let data = res.channel_cow(idx);
+    if data.is_empty() {
+        return None;
+    }
     Some((idx, data, res.channels[idx].unit.as_str()))
 }
 
@@ -516,9 +519,10 @@ fn draw_time_series_panel(
     cfg: &TimeSeriesPanel,
     res: &CaseResult,
 ) {
+    let time = res.time_cow();
     let found = find_channel(res, &cfg.comp, &cfg.channel);
-    let unit = if !cfg.unit.is_empty() { cfg.unit.as_str() } else { found.map(|(_, _, u)| u).unwrap_or("") };
-    let cur_val = found.and_then(|(_, data, _)| sample_at(&res.time, data, frame_t));
+    let unit = if !cfg.unit.is_empty() { cfg.unit.as_str() } else { found.as_ref().map(|(_, _, u)| *u).unwrap_or("") };
+    let cur_val = found.as_ref().and_then(|(_, data, _)| sample_at(&time, data, frame_t));
     let readout = match cur_val {
         Some(v) if unit.is_empty() => format!("{v:.1}"),
         Some(v) => format!("{v:.1} {unit}"),
@@ -548,13 +552,13 @@ fn draw_time_series_panel(
         c.draw_text_clipped("NO DATA", px0 + 6, (py0 + py1) / 2 - 4, scale, [150, 165, 185, 230], px1 - 2);
         return;
     };
-    let n = res.time.len().min(vals.len());
+    let n = time.len().min(vals.len());
     if n < 2 {
         c.draw_text_clipped("NO SAMPLES", px0 + 6, (py0 + py1) / 2 - 4, scale, [150, 165, 185, 230], px1 - 2);
         return;
     }
-    let t0 = res.time[0];
-    let t1 = res.time[n - 1].max(t0 + 1e-9);
+    let t0 = time[0];
+    let t1 = time[n - 1].max(t0 + 1e-9);
 
     let (y_lo, mut y_hi) = match cfg.y_range {
         Some((lo, hi)) if hi > lo => (lo, hi),
@@ -641,7 +645,7 @@ fn draw_time_series_panel(
     while i < n {
         let v = vals[i];
         if v.is_finite() {
-            let pt = (map_x(res.time[i]), map_y(v));
+            let pt = (map_x(time[i]), map_y(v));
             if let Some(p0) = prev {
                 c.draw_line_aa(p0.0, p0.1, pt.0, pt.1, 1.5, col);
             }
@@ -679,6 +683,7 @@ fn draw_plc_panel(
     let pad = 6 * scale as i32;
     let line_h = (14 * scale as i32).max(12);
 
+    let time = res.time_cow();
     // Build rungs either from explicit config or auto-discovered PLC/digital channels.
     let mut rungs: Vec<(String, Vec<(String, bool, bool)>, (String, bool))> = Vec::new();
     for spec in &cfg.rungs {
@@ -687,13 +692,13 @@ fn draw_plc_panel(
             .iter()
             .map(|(comp, ch, tag, nc)| {
                 let raw =
-                    find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t)).unwrap_or(0.0);
+                    find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&time, &d, frame_t)).unwrap_or(0.0);
                 let active = if *nc { raw <= 0.5 } else { raw > 0.5 };
                 (tag.clone(), *nc, active)
             })
             .collect();
         let coil_val = find_channel(res, &spec.coil.0, &spec.coil.1)
-            .and_then(|(_, d, _)| sample_at(&res.time, d, frame_t))
+            .and_then(|(_, d, _)| sample_at(&time, &d, frame_t))
             .unwrap_or(0.0)
             > 0.5;
         rungs.push((spec.label.clone(), contacts, (spec.coil.2.clone(), coil_val)));
@@ -701,7 +706,7 @@ fn draw_plc_panel(
 
     let mut tags: Vec<(String, f64, bool)> = Vec::new();
     for (comp, ch, lbl) in &cfg.tags {
-        let val = find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t)).unwrap_or(0.0);
+        let val = find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&time, &d, frame_t)).unwrap_or(0.0);
         let is_warn = lbl.to_ascii_lowercase().contains("fault") || lbl.to_ascii_lowercase().contains("estop");
         tags.push((lbl.clone(), val, is_warn));
     }
@@ -725,7 +730,8 @@ fn draw_plc_panel(
             if !is_plc {
                 continue;
             }
-            let val = res.data.get(idx).and_then(|d| sample_at(&res.time, d, frame_t)).unwrap_or(0.0);
+            let d = res.channel_cow(idx);
+            let val = sample_at(&time, &d, frame_t).unwrap_or(0.0);
             if rungs.len() < 4 {
                 let active = val > 0.5;
                 let short = ch.name.chars().take(8).collect::<String>();
@@ -839,10 +845,13 @@ fn draw_lidar_map_panel(
         Some((xd, yd))
     });
 
-    let cur_act =
-        actual_pair.and_then(|(xd, yd)| Some([sample_at(&res.time, xd, frame_t)?, sample_at(&res.time, yd, frame_t)?]));
-    let cur_est =
-        est_pair.and_then(|(xd, yd)| Some([sample_at(&res.time, xd, frame_t)?, sample_at(&res.time, yd, frame_t)?]));
+    let time = res.time_cow();
+    let cur_act = actual_pair
+        .as_ref()
+        .and_then(|(xd, yd)| Some([sample_at(&time, xd, frame_t)?, sample_at(&time, yd, frame_t)?]));
+    let cur_est = est_pair
+        .as_ref()
+        .and_then(|(xd, yd)| Some([sample_at(&time, xd, frame_t)?, sample_at(&time, yd, frame_t)?]));
 
     let pos_err_mm = match (cur_act, cur_est) {
         (Some(a), Some(e)) => Some(((a[0] - e[0]).powi(2) + (a[1] - e[1]).powi(2)).sqrt() * 1000.0),
@@ -875,7 +884,7 @@ fn draw_lidar_map_panel(
             xmax = xmax.max(p[0]);
             ymax = ymax.max(p[1]);
         }
-        if let Some((xd, yd)) = actual_pair {
+        if let Some((xd, yd)) = actual_pair.as_ref() {
             for (&x, &y) in xd.iter().zip(yd.iter()) {
                 if x.is_finite() && y.is_finite() {
                     xmin = xmin.min(x);
@@ -944,10 +953,10 @@ fn draw_lidar_map_panel(
 
     // Actual trajectory up to frame_t.
     let draw_traj = |c: &mut Canvas<'_>, pair: (&[f64], &[f64]), col: [u8; 4]| {
-        let n = res.time.len().min(pair.0.len()).min(pair.1.len());
+        let n = time.len().min(pair.0.len()).min(pair.1.len());
         let mut prev: Option<(f64, f64)> = None;
         for k in 0..n {
-            if res.time[k] > frame_t + 1e-9 {
+            if time[k] > frame_t + 1e-9 {
                 break;
             }
             let (x, y) = (pair.0[k], pair.1[k]);
@@ -960,11 +969,11 @@ fn draw_lidar_map_panel(
             }
         }
     };
-    if let Some(pair) = actual_pair {
-        draw_traj(c, pair, [68, 228, 128, 245]);
+    if let Some((xd, yd)) = actual_pair.as_ref() {
+        draw_traj(c, (xd.as_ref(), yd.as_ref()), [68, 228, 128, 245]);
     }
-    if let Some(pair) = est_pair {
-        draw_traj(c, pair, [255, 190, 64, 235]);
+    if let Some((xd, yd)) = est_pair.as_ref() {
+        draw_traj(c, (xd.as_ref(), yd.as_ref()), [255, 190, 64, 235]);
     }
     if let Some(a) = cur_act {
         let (px, py) = to_px(a[0], a[1]);
@@ -999,9 +1008,10 @@ fn draw_camera_inset(
     cfg: &CameraInsetPanel,
     res: &CaseResult,
 ) {
+    let time = res.time_cow();
     // Evaluate measured metric (e.g. weld length) and PASS/FAIL status.
     let (metric_val, metric_lbl, metric_unit) = if let Some((comp, ch, lbl, unit)) = &cfg.metric {
-        let v = find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t));
+        let v = find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&time, &d, frame_t));
         (v, lbl.as_str(), unit.as_str())
     } else if let Some(wl) = cfg.weld_length_mm {
         (Some(wl), "WELD", "mm")
@@ -1010,7 +1020,7 @@ fn draw_camera_inset(
     };
 
     let pass = if let Some((comp, ch)) = &cfg.pass_channel {
-        find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&res.time, d, frame_t)).is_some_and(|v| v > 0.5)
+        find_channel(res, comp, ch).and_then(|(_, d, _)| sample_at(&time, &d, frame_t)).is_some_and(|v| v > 0.5)
     } else if let (Some(v), Some((lo, hi))) = (metric_val, cfg.pass_range) {
         v >= lo && v <= hi
     } else {

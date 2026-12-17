@@ -42,8 +42,11 @@ use omp_core::cfd::scene::{hub_surf, obj_rgb};
 use omp_core::cfd::viz::{CfdViz, ObjKind};
 use omp_core::mag::viz::{Mag3dViz, has_mag3d_frames};
 use omp_core::model::Project;
+use omp_core::result::TerrainTile;
+use omp_core::result_store::FrameRef;
 use omp_core::run::{CaseResult, Snapshot};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -522,6 +525,333 @@ impl StillSource {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
+}
+
+/// Shared reference to a [`CaseResult`] used by [`LazyStillSource`] to fetch animation snapshots
+/// on demand without copying every frame up front on the UI thread.
+#[derive(Clone)]
+pub enum OnDemandCase {
+    Single(Arc<CaseResult>),
+    Indexed { results: Arc<Vec<CaseResult>>, case_idx: usize },
+}
+
+impl OnDemandCase {
+    #[inline]
+    pub fn get(&self) -> Option<&CaseResult> {
+        match self {
+            Self::Single(r) => Some(r.as_ref()),
+            Self::Indexed { results, case_idx } => results.get(*case_idx),
+        }
+    }
+}
+
+/// On-demand render/export source holding an `Arc`-backed [`CaseResult`] (or an existing
+/// [`StillSource`]) and decoding/assembling each [`Snapshot`] only when a frame is rendered.
+pub struct LazyStillSource {
+    meta: StillSource,
+    backing: Option<OnDemandCase>,
+    frame_count: usize,
+    raw_frame_count: usize,
+    base_bodies: usize,
+    cfd_extra_slots: Vec<(usize, usize)>,
+    cfd_only_times: Vec<f64>,
+    cached_field: Option<Field>,
+}
+
+impl LazyStillSource {
+    /// Wraps an already-materialized [`StillSource`] (e.g. a model preview).
+    pub fn from_still_source(src: StillSource) -> Self {
+        let frame_count = src.frames.len();
+        Self {
+            meta: src,
+            backing: None,
+            frame_count,
+            raw_frame_count: frame_count,
+            base_bodies: 0,
+            cfd_extra_slots: Vec::new(),
+            cfd_only_times: Vec::new(),
+            cached_field: None,
+        }
+    }
+
+    /// Builds an on-demand source directly from an `Arc<CaseResult>` without cloning any frames.
+    pub fn from_arc_result(name: &str, r: Arc<CaseResult>) -> Result<Self, String> {
+        Self::from_backing(name, OnDemandCase::Single(r))
+    }
+
+    /// Builds an on-demand source from a shared `Arc<Vec<CaseResult>>` and case index without
+    /// cloning any frames on the calling (UI) thread.
+    pub fn from_results_arc(name: &str, results: Arc<Vec<CaseResult>>, case_idx: usize) -> Result<Self, String> {
+        if case_idx >= results.len() {
+            return Err(format!("case index {case_idx} out of range (have {})", results.len()));
+        }
+        Self::from_backing(name, OnDemandCase::Indexed { results, case_idx })
+    }
+
+    fn from_backing(name: &str, backing: OnDemandCase) -> Result<Self, String> {
+        let r = backing.get().ok_or_else(|| "case result unavailable".to_string())?;
+        let raw_frame_count = r.frame_count();
+        let mut frame_count = raw_frame_count;
+        if has_mag3d_frames(&r.mag_3d) {
+            let n = r.mag_3d.as_ref().map_or(0, |m| m.domains.iter().map(|d| d.frames.len()).max().unwrap_or(0));
+            frame_count = frame_count.max(n);
+        }
+        let mut cfd_only_times = Vec::new();
+        if frame_count == 0
+            && let Some(d) =
+                r.cfd.as_ref().and_then(|c| c.domains.iter().filter(|d| d.size[0] > 0.0).max_by_key(|d| d.frames.len()))
+        {
+            cfd_only_times = d.frames.iter().map(|f| f.t).collect();
+            frame_count = cfd_only_times.len();
+        }
+        if frame_count == 0 {
+            return Err(match &r.error {
+                Some(e) => format!("the case has no frames (it failed: {e})"),
+                None => "the case has no stored frames".to_string(),
+            });
+        }
+
+        let mut visuals = r.visuals.clone();
+        let mut cfd_extra_slots: Vec<(usize, usize)> = Vec::new();
+        let mut base_bodies = 0usize;
+        if let Some(cfd) = &r.cfd {
+            if !r.frames.is_empty() {
+                base_bodies = r.frames.iter().map(|f| f.bodies.len()).max().unwrap_or(0);
+            } else {
+                let vis_max = visuals
+                    .iter()
+                    .filter_map(|v| match v {
+                        Visual::Body { id, .. } if *id >= 0 => Some(*id as usize + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let first_bodies = r.frame_at(0).map_or(0, |f| f.bodies.len());
+                base_bodies = vis_max.max(first_bodies);
+            }
+            for (di, d) in cfd.domains.iter().enumerate() {
+                if d.size[0] <= 0.0 || d.frames.is_empty() {
+                    continue;
+                }
+                for (si, s) in d.shapes.iter().enumerate() {
+                    let (surf, color) = match s.kind {
+                        ObjKind::Disk => match &s.surf {
+                            Some(m) => (Some(m.clone()), obj_rgb(ObjKind::Disk)),
+                            None => (Some(hub_surf(s.hub, 0.5 * s.hub)), [70, 74, 82]),
+                        },
+                        _ => (s.surf.clone(), obj_rgb(s.kind)),
+                    };
+                    let Some(surf) = surf else { continue };
+                    let reach = surf
+                        .verts
+                        .iter()
+                        .map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt())
+                        .fold(s.radius, f64::max);
+                    visuals.push(Visual::Body {
+                        id: (base_bodies + cfd_extra_slots.len()) as i32,
+                        comp: s.id,
+                        shape: 4,
+                        dims: [reach; 3],
+                        offset: [0.0; 3],
+                        color,
+                        name: s.comp.clone(),
+                        surf: Some(Arc::new(surf)),
+                    });
+                    cfd_extra_slots.push((di, si));
+                }
+            }
+        }
+
+        let cached_field = Some(result_field_for_case(r, &visuals));
+        let meta = StillSource {
+            name: name.to_string(),
+            visuals,
+            frames: Vec::new(),
+            field_name: r.field_name.clone(),
+            has_results: true,
+            mag_3d: r.mag_3d.clone(),
+            cfd: r.cfd.clone().filter(|c| !c.domains.is_empty()).map(Arc::new),
+            warnings: vec![],
+            appearances: Default::default(),
+            base_dir: None,
+            extra_surfaces: None,
+        };
+        Ok(Self {
+            meta,
+            backing: Some(backing),
+            frame_count,
+            raw_frame_count,
+            base_bodies,
+            cfd_extra_slots,
+            cfd_only_times,
+            cached_field,
+        })
+    }
+
+    /// Borrows the lightweight metadata [`StillSource`] (visuals, appearances, CFD/mag metadata).
+    #[inline]
+    pub fn meta(&self) -> &StillSource {
+        &self.meta
+    }
+
+    /// Mutably borrows the lightweight metadata [`StillSource`] (e.g. to set appearances, hidden
+    /// parts, `base_dir`, or `extra_surfaces`).
+    #[inline]
+    pub fn meta_mut(&mut self) -> &mut StillSource {
+        &mut self.meta
+    }
+
+    /// Borrows the underlying [`CaseResult`] when backed by an `Arc`.
+    #[inline]
+    pub fn case_result(&self) -> Option<&CaseResult> {
+        self.backing.as_ref().and_then(OnDemandCase::get)
+    }
+
+    /// Number of frames available.
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        if self.backing.is_some() { self.frame_count } else { self.meta.frames.len() }
+    }
+
+    /// Whether the source has CFD domains with a 3D box and frames.
+    #[inline]
+    pub fn has_cfd(&self) -> bool {
+        self.meta.has_cfd()
+    }
+
+    /// Fetches frame `idx` on demand (zero-copy borrow when in-memory without extra CFD body
+    /// slots, or single-frame decode from the paged [`ResultStore`]).
+    pub fn frame_at(&self, idx: usize) -> Option<Cow<'_, Snapshot>> {
+        let Some(backing) = &self.backing else {
+            return self.meta.frames.get(idx).map(Cow::Borrowed);
+        };
+        if idx >= self.frame_count {
+            return None;
+        }
+        let case = backing.get()?;
+        let base_snap: Cow<'_, Snapshot> = if self.raw_frame_count > 0 {
+            let src_idx = idx.min(self.raw_frame_count - 1);
+            match case.frame_at(src_idx)? {
+                FrameRef::Borrowed(s) => Cow::Borrowed(s),
+                FrameRef::Shared(arc) => Cow::Owned((*arc).clone()),
+            }
+        } else if let Some(&t) = self.cfd_only_times.get(idx) {
+            Cow::Owned(Snapshot { t, ..Default::default() })
+        } else {
+            Cow::Owned(Snapshot::default())
+        };
+        if self.cfd_extra_slots.is_empty() {
+            return Some(base_snap);
+        }
+        let mut snap = base_snap.into_owned();
+        if snap.bodies.len() < self.base_bodies {
+            snap.bodies.resize(self.base_bodies, [0.0, 0.0, -1e9, 1.0, 0.0, 0.0, 0.0]);
+        }
+        if let Some(cfd) = &self.meta.cfd {
+            for &(di, si) in &self.cfd_extra_slots {
+                let d = &cfd.domains[di];
+                let fi = volume::cfd_frame_at(d, snap.t);
+                let p = d.frames.get(fi).and_then(|fr| fr.poses.get(si)).map(|p| {
+                    [p[0] as f64, p[1] as f64, p[2] as f64, p[3] as f64, p[4] as f64, p[5] as f64, p[6] as f64]
+                });
+                snap.bodies.push(p.unwrap_or([0.0, 0.0, -1e9, 1.0, 0.0, 0.0, 0.0]));
+            }
+        }
+        Some(Cow::Owned(snap))
+    }
+
+    /// Reconstructs deformable terrain tiles at `idx` using `CaseResult::soil_at` when backed.
+    fn soil_at(&self, idx: usize) -> Vec<Vec<TerrainTile>> {
+        if let Some(case) = self.case_result() {
+            if self.raw_frame_count > 0 {
+                return case.soil_at(idx.min(self.raw_frame_count - 1));
+            }
+            return Vec::new();
+        }
+        omp_core::run::soil_at(&self.meta.frames, idx)
+    }
+}
+
+/// Internal unified view over an eager [`StillSource`] or an on-demand [`LazyStillSource`].
+#[derive(Clone, Copy)]
+enum SourceRef<'a> {
+    Eager(&'a StillSource),
+    Lazy(&'a LazyStillSource),
+}
+
+impl<'a> SourceRef<'a> {
+    #[inline]
+    fn meta(self) -> &'a StillSource {
+        match self {
+            Self::Eager(s) => s,
+            Self::Lazy(s) => &s.meta,
+        }
+    }
+
+    #[inline]
+    fn frame_count(self) -> usize {
+        match self {
+            Self::Eager(s) => s.frame_count(),
+            Self::Lazy(s) => s.frame_count(),
+        }
+    }
+
+    fn frame_at(self, idx: usize) -> Option<Cow<'a, Snapshot>> {
+        match self {
+            Self::Eager(s) => s.frames.get(idx).map(Cow::Borrowed),
+            Self::Lazy(s) => s.frame_at(idx),
+        }
+    }
+
+    fn soil_at(self, idx: usize) -> Vec<Vec<TerrainTile>> {
+        match self {
+            Self::Eager(s) => omp_core::run::soil_at(&s.frames, idx),
+            Self::Lazy(s) => s.soil_at(idx),
+        }
+    }
+
+    fn result_field(self) -> Field {
+        match self {
+            Self::Eager(s) => result_field(s),
+            Self::Lazy(s) => s.cached_field.unwrap_or_else(|| result_field(&s.meta)),
+        }
+    }
+}
+
+/// Determines default field coloring for a [`CaseResult`] without decoding every disk frame.
+fn result_field_for_case(r: &CaseResult, visuals: &[Visual]) -> Field {
+    let has_stress_vis = visuals.iter().any(|v| matches!(v, Visual::Mesh { stress: Some(_), .. }));
+    if !r.frames.is_empty() {
+        let has_stress = visuals.iter().any(|v| {
+            matches!(v, Visual::Mesh { stress: Some(si), .. }
+                if r.frames.iter().any(|f| f.stress.get(*si).is_some_and(|s| !s.is_empty())))
+        });
+        if has_stress {
+            return Field::Stress;
+        }
+        if r.frames.iter().any(|f| !f.field.is_empty()) {
+            return Field::Scalar;
+        }
+    } else if let Some(st) = r.store_stats() {
+        if has_stress_vis && st.has_stress {
+            return Field::Stress;
+        }
+        if st.field_range.is_some() {
+            return Field::Scalar;
+        }
+    } else if let Some(f0) = r.frame_at(0) {
+        let has_stress = visuals.iter().any(|v| {
+            matches!(v, Visual::Mesh { stress: Some(si), .. }
+                if f0.stress.get(*si).is_some_and(|s| !s.is_empty()))
+        });
+        if has_stress {
+            return Field::Stress;
+        }
+        if !f0.field.is_empty() {
+            return Field::Scalar;
+        }
+    }
+    if has_mag3d_frames(&r.mag_3d) { Field::MagB } else { Field::Displacement }
 }
 
 /// Orthographic window of a custom camera: `true` fits the model, a number is the visible height [m] of the smaller
@@ -1552,11 +1882,12 @@ pub fn render_still(src: &StillSource, req: &StillRequest) -> Result<Still, Stri
 }
 
 /// The bounds of the scene of frame `frame` as the fit camera sees them: the visuals, the CFD boxes and the 3D magnetics domains.
-fn fit_bounds(src: &StillSource, req: &StillRequest, frame: usize, snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
-    let mag = mag_view(src, req, frame, result_field(src));
+fn fit_bounds_ref(src: SourceRef<'_>, req: &StillRequest, frame: usize, snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
+    let meta = src.meta();
+    let mag = mag_view(meta, req, frame, src.result_field());
     let expand_2d = req.preset != Preset::Raster && req.volume.liquid.unwrap_or(true);
-    let boxes = cfd_boxes(src, snap.t, expand_2d);
-    let box_bounds = if req.show_cfd_box || src.visuals.is_empty() {
+    let boxes = cfd_boxes(meta, snap.t, expand_2d);
+    let box_bounds = if req.show_cfd_box || meta.visuals.is_empty() {
         boxes.iter().fold(None, |acc: Option<([f64; 3], [f64; 3])>, b| {
             Some(match acc {
                 None => (b.2, b.3),
@@ -1566,42 +1897,51 @@ fn fit_bounds(src: &StillSource, req: &StillRequest, frame: usize, snap: &Snapsh
     } else {
         None
     };
-    bbox_with(&src.visuals, snap, box_bounds, None, mag.as_ref().map(|m| m.viz))
+    bbox_with(&meta.visuals, snap, box_bounds, None, mag.as_ref().map(|m| m.viz))
 }
 
 /// Resolves the exact [`Cam`] that [`render_still_with`] uses for `(src, req)`, so callers can
 /// project 3D annotations (such as B-rep face IDs) into the rendered image coordinates.
 pub fn resolve_still_camera(src: &StillSource, req: &StillRequest) -> Result<Cam, String> {
+    resolve_still_camera_ref(SourceRef::Eager(src), req)
+}
+
+/// As [`resolve_still_camera`] for an on-demand [`LazyStillSource`].
+pub fn resolve_still_camera_lazy(src: &LazyStillSource, req: &StillRequest) -> Result<Cam, String> {
+    resolve_still_camera_ref(SourceRef::Lazy(src), req)
+}
+
+fn resolve_still_camera_ref(src: SourceRef<'_>, req: &StillRequest) -> Result<Cam, String> {
     if req.width == 0 || req.height == 0 {
         return Err("image size must be positive".to_string());
     }
+    let meta = src.meta();
     let n = src.frame_count();
     if n == 0 {
         return Err("nothing to render: no frames".to_string());
     }
     let frame = req.frame.unwrap_or(n - 1);
-    let raw_snap = src.frames.get(frame).ok_or_else(|| format!("frame {frame} out of range (the source has {n})"))?;
-    let has_dyn_soil = src.visuals.iter().any(|v| matches!(v, Visual::Terrain { dynamic: Some(_), .. }));
-    let owned_snap;
-    let snap = if has_dyn_soil {
-        let mut s = raw_snap.clone();
-        s.soil = omp_core::run::soil_at(&src.frames, frame);
-        owned_snap = s;
-        &owned_snap
+    let raw_snap = src.frame_at(frame).ok_or_else(|| format!("frame {frame} out of range (the source has {n})"))?;
+    let has_dyn_soil = meta.visuals.iter().any(|v| matches!(v, Visual::Terrain { dynamic: Some(_), .. }));
+    let snap: Cow<'_, Snapshot> = if has_dyn_soil {
+        let mut s = raw_snap.into_owned();
+        s.soil = src.soil_at(frame);
+        Cow::Owned(s)
     } else {
         raw_snap
     };
+    let snap = snap.as_ref();
     match &req.camera {
         CameraSpec::Baseline(v) if *v < baseline::VARIANTS => {
-            let field = result_field(src);
-            let mag = mag_view(src, req, frame, field);
+            let field = src.result_field();
+            let mag = mag_view(meta, req, frame, field);
             let mag = mag.as_ref().filter(|_| matches!(req.mag3d, MagSetting::Custom(_)));
-            let b = baseline::baseline_scene_mag(&src.visuals, snap, *v, req.width, req.height, true, mag);
+            let b = baseline::baseline_scene_mag(&meta.visuals, snap, *v, req.width, req.height, true, mag);
             Ok(b.cam)
         }
         CameraSpec::Baseline(v) => Err(format!("baseline camera {v} does not exist (0 or 1)")),
         spec => {
-            let (lo, hi) = fit_bounds(src, req, frame, snap).unwrap_or(([-1.0; 3], [1.0; 3]));
+            let (lo, hi) = fit_bounds_ref(src, req, frame, snap).unwrap_or(([-1.0; 3], [1.0; 3]));
             let (target, dist) = baseline::fit_box(lo, hi);
             match spec {
                 CameraSpec::Custom(p) => custom_cam(p, lo, hi, req.width, req.height),
@@ -1618,79 +1958,100 @@ pub fn render_still_with(
     req: &StillRequest,
     want: &StillOutputs,
 ) -> Result<Still, String> {
+    render_still_ref(backend, SourceRef::Eager(src), req, want)
+}
+
+/// As [`render_still_with`] for an on-demand [`LazyStillSource`], fetching only the requested
+/// frame (and frame 0 reference) without cloning the full trajectory.
+pub fn render_still_lazy(
+    backend: &dyn StillBackend,
+    src: &LazyStillSource,
+    req: &StillRequest,
+    want: &StillOutputs,
+) -> Result<Still, String> {
+    render_still_ref(backend, SourceRef::Lazy(src), req, want)
+}
+
+fn render_still_ref(
+    backend: &dyn StillBackend,
+    src: SourceRef<'_>,
+    req: &StillRequest,
+    want: &StillOutputs,
+) -> Result<Still, String> {
     if req.width == 0 || req.height == 0 {
         return Err("image size must be positive".to_string());
     }
+    let meta = src.meta();
     let n = src.frame_count();
     if n == 0 {
         return Err("nothing to render: no frames".to_string());
     }
     let frame = req.frame.unwrap_or(n - 1);
-    let raw_snap = src.frames.get(frame).ok_or_else(|| format!("frame {frame} out of range (the source has {n})"))?;
-    let has_dyn_soil = src.visuals.iter().any(|v| matches!(v, Visual::Terrain { dynamic: Some(_), .. }));
-    let owned_snap;
-    let snap = if has_dyn_soil {
-        let mut s = raw_snap.clone();
-        s.soil = omp_core::run::soil_at(&src.frames, frame);
-        owned_snap = s;
-        &owned_snap
+    let raw_snap = src.frame_at(frame).ok_or_else(|| format!("frame {frame} out of range (the source has {n})"))?;
+    let has_dyn_soil = meta.visuals.iter().any(|v| matches!(v, Visual::Terrain { dynamic: Some(_), .. }));
+    let snap: Cow<'_, Snapshot> = if has_dyn_soil {
+        let mut s = raw_snap.into_owned();
+        s.soil = src.soil_at(frame);
+        Cow::Owned(s)
     } else {
         raw_snap
     };
+    let snap = snap.as_ref();
     let t0 = Instant::now();
-    let mut warnings = src.warnings.clone();
+    let mut warnings = meta.warnings.clone();
     if req.preset == Preset::Raster && !req.env.is_default() {
         warnings.push(format!(
             "the raster preset ignores the environment '{}' (path tracer presets only)",
             req.env.label()
         ));
     }
-    let field = result_field(src);
-    let mag = mag_view(src, req, frame, field);
+    let field = src.result_field();
+    let mag = mag_view(meta, req, frame, field);
     let mag_info = mag.as_ref().map(mag_json);
     let (cam, scene, bg, lod) = match &req.camera {
         // the fixed cameras of the scripted scene check draw the magnetics only when the request asks for them
         CameraSpec::Baseline(v) if *v < baseline::VARIANTS => {
             let mag = mag.as_ref().filter(|_| matches!(req.mag3d, MagSetting::Custom(_)));
-            let b = baseline::baseline_scene_mag(&src.visuals, snap, *v, req.width, req.height, true, mag);
+            let b = baseline::baseline_scene_mag(&meta.visuals, snap, *v, req.width, req.height, true, mag);
             (b.cam, b.scene, b.bg, true)
         }
         CameraSpec::Baseline(v) => return Err(format!("baseline camera {v} does not exist (0 or 1)")),
         spec => {
             // the CFD boxes of the frame join the bounds (flow-only results have no other visuals)
             let expand_2d = req.preset != Preset::Raster && req.volume.liquid.unwrap_or(true);
-            let boxes = cfd_boxes(src, snap.t, expand_2d);
-            let (lo, hi) = fit_bounds(src, req, frame, snap).unwrap_or(([-1.0; 3], [1.0; 3]));
+            let boxes = cfd_boxes(meta, snap.t, expand_2d);
+            let (lo, hi) = fit_bounds_ref(src, req, frame, snap).unwrap_or(([-1.0; 3], [1.0; 3]));
             let (target, dist) = baseline::fit_box(lo, hi);
             let cam = match spec {
                 CameraSpec::Custom(p) => custom_cam(p, lo, hi, req.width, req.height)?,
                 _ => baseline::orbit_cam(-0.9, 0.45, dist * 0.62, target, req.width, req.height),
             };
-            let reference = src.frames.first().unwrap_or(snap);
+            let ref_holder = if frame == 0 { None } else { src.frame_at(0) };
+            let reference: &Snapshot = ref_holder.as_deref().unwrap_or(snap);
             let mut o = SceneOpts::new(reference);
             o.field = field;
             o.target = target;
             // the material appearances as in the 3D viewer: colors for every backend, transmission, emission and textures
             // for the path tracer
-            o.appearances = (!src.appearances.is_empty()).then_some(&src.appearances);
+            o.appearances = (!meta.appearances.is_empty()).then_some(&meta.appearances);
             if let Some(m) = &mag {
                 o.mag3d = m.opts;
                 o.mag_3d = Some(m.viz);
                 o.mag_3d_frame = m.frame;
                 o.mag_3d_phase = m.phase;
             }
-            let extra_surfs = src.extra_surfaces.as_ref().map(|f| f(frame, snap)).unwrap_or_default();
+            let extra_surfs = meta.extra_surfaces.as_ref().map(|f| f(frame, snap)).unwrap_or_default();
             if !extra_surfs.is_empty() {
                 o.surfaces = &extra_surfs;
             }
             let lod = backend.lod();
-            let mut scene = RenderScene::extract(&src.visuals, snap, &o, &cam, lod, &SceneCache::default());
-            scene.base_dir = src.base_dir.clone();
+            let mut scene = RenderScene::extract(&meta.visuals, snap, &o, &cam, lod, &SceneCache::default());
+            scene.base_dir = meta.base_dir.clone();
             if req.show_cfd_box {
                 add_box_outlines(&mut scene, &boxes);
             }
             if req.preset != Preset::Raster {
-                scene.media = build_media(src, req, frame, &boxes, &mut warnings).map(Arc::new);
+                scene.media = build_media(meta, req, frame, &boxes, &mut warnings).map(Arc::new);
             }
             (cam, scene, BG_LIGHT, lod)
         }
@@ -1701,7 +2062,7 @@ pub fn render_still_with(
         mag_info
     };
     finish(
-        &src.name,
+        &meta.name,
         &warnings,
         backend,
         req,
@@ -1916,8 +2277,8 @@ pub fn render_mag_case(
             bg: b.bg,
             lod: true,
             frame: case.frame,
-            frames: r.frames.len(),
-            t: r.frames.first().map_or(0.0, |f| f.t),
+            frames: r.frame_count(),
+            t: r.frame_at(0).map_or(0.0, |f| f.t),
             mag: Some(info),
             t0,
         },
@@ -1989,6 +2350,7 @@ pub fn write_sidecar(image: &Path, still: &Still) -> Result<PathBuf, String> {
 const _: fn() = || {
     fn send<T: Send>() {}
     send::<StillSource>();
+    send::<LazyStillSource>();
 };
 
 /// File format of the images of an export.
@@ -2381,13 +2743,14 @@ pub fn follow_body_pos(visuals: &[Visual], snap: &Snapshot, name: &str) -> Optio
 
 /// World position of a followable body, mesh, particle cloud, or CFD immersed body at `frame` of `case`.
 pub fn follow_case_pos(case: &CaseResult, frame: usize, name: &str) -> Option<[f64; 3]> {
-    let snap = case.frames.get(frame.min(case.frames.len().saturating_sub(1)));
-    if let Some(s) = snap
+    let nf = case.frame_count();
+    let snap = (nf > 0).then(|| case.frame_at(frame.min(nf - 1))).flatten();
+    if let Some(ref s) = snap
         && let Some(p) = follow_body_pos(&case.visuals, s, name)
     {
         return Some(p);
     }
-    let t = snap.map(|s| s.t).unwrap_or(0.0);
+    let t = snap.as_ref().map(|s| s.t).unwrap_or(0.0);
     if let Some(cfd) = &case.cfd {
         for exact in [true, false] {
             let hit = |n: &str| if exact { n == name } else { n.eq_ignore_ascii_case(name) };
@@ -2608,6 +2971,31 @@ pub fn run_export_with_options(
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     progress: &mut dyn FnMut(&ExportProgress) -> bool,
 ) -> Result<ExportReport, String> {
+    run_export_ref(SourceRef::Eager(src), job, opts, case_result, cancel, progress)
+}
+
+/// On-demand animation / still export using a [`LazyStillSource`]: fetches each frame lazily
+/// via `CaseResult::frame_at` on the export worker thread instead of cloning all snapshots up front.
+pub fn run_export_lazy(
+    src: &LazyStillSource,
+    job: &ExportJob,
+    opts: &AnimationOptions,
+    case_result: Option<&CaseResult>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    progress: &mut dyn FnMut(&ExportProgress) -> bool,
+) -> Result<ExportReport, String> {
+    run_export_ref(SourceRef::Lazy(src), job, opts, case_result.or_else(|| src.case_result()), cancel, progress)
+}
+
+fn run_export_ref(
+    src: SourceRef<'_>,
+    job: &ExportJob,
+    opts: &AnimationOptions,
+    case_result: Option<&CaseResult>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    progress: &mut dyn FnMut(&ExportProgress) -> bool,
+) -> Result<ExportReport, String> {
+    let meta = src.meta();
     let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     let t_start = Instant::now();
     let frames = job.frames.resolve(src.frame_count())?;
@@ -2626,7 +3014,7 @@ pub fn run_export_with_options(
             report.warnings.push(msg);
         }
     };
-    for w in &src.warnings {
+    for w in &meta.warnings {
         warn(&mut report, w.clone());
     }
     let preset = req.preset;
@@ -2716,7 +3104,9 @@ pub fn run_export_with_options(
     let ctx = if path.needs_bounds() {
         let mut b: Option<([f64; 3], [f64; 3])> = None;
         for &i in &frames {
-            if let Some((lo, hi)) = fit_bounds(src, req, i, &src.frames[i]) {
+            if let Some(snap) = src.frame_at(i)
+                && let Some((lo, hi)) = fit_bounds_ref(src, req, i, snap.as_ref())
+            {
                 b = Some(match b {
                     None => (lo, hi),
                     Some((l, h)) => ([0, 1, 2].map(|k| l[k].min(lo[k])), [0, 1, 2].map(|k| h[k].max(hi[k]))),
@@ -2729,9 +3119,9 @@ pub fn run_export_with_options(
         PathCtx::from_bounds([-1.0; 3], [1.0; 3])
     };
     if let Some(name) = path.follow_name() {
-        let found = frames.iter().any(|&i| follow_pos(src, &src.frames[i], name).is_some());
+        let found = frames.iter().any(|&i| src.frame_at(i).is_some_and(|s| follow_pos(meta, s.as_ref(), name).is_some()));
         if !found {
-            let names = follow_names(src);
+            let names = follow_names(meta);
             let shown: Vec<&str> = names.iter().take(12).map(String::as_str).collect();
             return Err(format!(
                 "camera path follow: no body, mesh or particle cloud called '{name}' in the selected frames (available: {}{})",
@@ -2770,12 +3160,12 @@ pub fn run_export_with_options(
             cancelled = true;
             break;
         }
-        let snap = &src.frames[i];
+        let snap = src.frame_at(i).ok_or_else(|| format!("frame {i} out of range"))?;
         let s = path.param(k, count);
-        let follow = path.follow_name().and_then(|n| follow_pos(src, snap, n));
+        let follow = path.follow_name().and_then(|n| follow_pos(meta, snap.as_ref(), n));
         let spec = path.spec_at(&ctx, s, snap.t, follow)?;
         let frame_req = StillRequest { frame: Some(i), camera: spec, ..req.clone() };
-        let mut still = match render_still_with(backend.as_ref(), src, &frame_req, &want) {
+        let mut still = match render_still_ref(backend.as_ref(), src, &frame_req, &want) {
             Ok(s) => s,
             Err(_) if is_cancelled() => {
                 cancelled = true;
@@ -2949,4 +3339,48 @@ pub fn run_export_with_options(
     }
     report.seconds = t_start.elapsed().as_secs_f64();
     Ok(report)
+}
+
+#[cfg(test)]
+mod lazy_source_tests {
+    use super::*;
+    use omp_core::result_store::InMemoryStore;
+
+    #[test]
+    fn lazy_still_source_fetches_store_backed_frames_without_eager_copy() {
+        let frames = vec![
+            Snapshot { t: 0.0, bodies: vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], ..Default::default() },
+            Snapshot { t: 0.5, bodies: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], ..Default::default() },
+            Snapshot { t: 1.0, bodies: vec![[2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], ..Default::default() },
+        ];
+        let store = Arc::new(InMemoryStore::from_parts(vec![0.0, 0.5, 1.0], vec![], frames));
+        let mut cr = omp_core::run::empty_result(&Project::default(), 0);
+        cr.case_name = "lazy".into();
+        cr.visuals.push(Visual::Body {
+            id: 0,
+            comp: 1,
+            shape: 0,
+            dims: [0.2, 0.2, 0.2],
+            offset: [0.0; 3],
+            color: [180, 120, 90],
+            name: "box".into(),
+            surf: None,
+        });
+        cr.attach_store(store);
+        assert!(cr.frames.is_empty(), "frames must live only in ResultStore");
+
+        let results = Arc::new(vec![cr]);
+        let lazy = LazyStillSource::from_results_arc("lazy", Arc::clone(&results), 0).expect("lazy source");
+        assert!(lazy.meta().frames.is_empty(), "LazyStillSource must not clone frames eagerly");
+        assert_eq!(lazy.frame_count(), 3);
+        let f1 = lazy.frame_at(1).expect("frame 1");
+        assert!((f1.t - 0.5).abs() < 1e-12);
+        assert!((f1.bodies[0][0] - 1.0).abs() < 1e-12);
+
+        let req = StillRequest { width: 64, height: 48, frame: Some(2), preset: Preset::Raster, ..Default::default() };
+        let backend = select_backend(Preset::Raster).expect("raster backend");
+        let still = render_still_lazy(backend.as_ref(), &lazy, &req, &StillOutputs::default()).expect("render lazy");
+        assert_eq!((still.width, still.height), (64, 48));
+        assert!((still.sidecar.t - 1.0).abs() < 1e-12);
+    }
 }

@@ -11,7 +11,6 @@ use std::sync::{Mutex, OnceLock};
 
 /// Kinds that are not assembled for a probe, with the text shown instead.
 fn skipped(kind: &str) -> Option<&'static str> {
-    const FE: &[&str] = &["fe_line", "fe_shell", "fe_solid", "peri_solid"];
     if kind == "cfd_domain" {
         return Some(
             "channels depend on enabled features (with free_surface = true: liquid mass [kg], liquid volume [m³], interface cells [-], plus extra scalar field 'fill fraction φ'; with thermal: heat content of the fluid [J], heat into the fluid [W]; with reactions: heat release rate [W], <fuel> burned [kg/s], <fuel> conversion [-], chemistry substeps; with multiple rotors: combined rotor acoustics); see component notes",
@@ -290,9 +289,34 @@ fn skipped(kind: &str) -> Option<&'static str> {
             "channels are created per domain and object when the run starts (forces, torques, loads, heat flow, rotor thrust/torque/noise, inlet mass/enthalpy, probe values); see the manual",
         );
     }
-    if FE.contains(&kind) {
+    if kind == "fe_solid" {
         return Some(
-            "channels (displacements, stresses, temperatures per geometry interface) exist after a run and depend on the mesh",
+            "channels exist after a run (depend on geometry/interfaces and physics): per-interface displacements [m], temperatures [K], and heat flows [W]; structural stress channels 'von Mises stress max' / 'von Mises stress mean' [Pa], 'max principal stress' / 'min principal stress' [Pa], 'Tresca stress max' [Pa], 'hydrostatic stress (peak)' [Pa], and peak location 'max von Mises x' / 'max von Mises y' / 'max von Mises z' [m]; with electrostatics '|E| max' [V/m] and 'capacitance' [F]; full 6-component elemental Cauchy stress tensors [sxx, syy, szz, txy, tyz, txz] are stored in CaseResult::stress_tensors (when store_stress_tensors is enabled)",
+        );
+    }
+    if kind == "fe_shell" {
+        return Some(
+            "channels exist after a run (depend on geometry/interfaces and physics): per-interface displacements [m], temperatures [K], and heat flows [W]; structural stress channels 'von Mises stress max' / 'von Mises stress mean' [Pa], 'max principal stress' / 'min principal stress' [Pa], 'Tresca stress max' [Pa], 'hydrostatic stress (peak)' [Pa], peak location 'max von Mises x' / 'max von Mises y' / 'max von Mises z' [m]; shell section resultants 'max membrane Nxx' / 'Nyy' / 'Nxy' [N/m], 'max bending Mxx' / 'Myy' / 'Mxy' [N·m/m], and 'max transverse shear Qx' / 'Qy' [N/m]; full 6-component stress tensors and shell resultants are stored in CaseResult::stress_tensors",
+        );
+    }
+    if matches!(kind, "fe_line" | "fe_beam") {
+        return Some(
+            "channels exist after a run (depend on geometry/interfaces and formulation): per-interface displacements [m]; stress channels 'von Mises stress max' / 'von Mises stress mean' [Pa], 'max principal stress' / 'min principal stress' [Pa], 'Tresca stress max' [Pa], 'hydrostatic stress (peak)' [Pa], peak location 'max von Mises x' / 'max von Mises y' / 'max von Mises z' [m]; beam/line section force and stress channels 'section axial force N (peak)' [N], 'section shear force Vy (peak)' / 'Vz (peak)' [N], 'section torque T (peak)' [N·m], 'section bending moment My (peak)' / 'Mz (peak)' [N·m], 'axial stress (peak)' [Pa] (bars), 'spring force (peak)' [N] (springs); attach a beam_stress monitor for 'max. beam stress (axial + bending)' [Pa] and 'max. beam stress x/y/z' [m]; full elemental stress tensors in CaseResult::stress_tensors",
+        );
+    }
+    if kind == "fe_part" {
+        return Some(
+            "FE part channels exist after a run and depend on geometry dimension (fe_solid / fe_shell / fe_line) and physics: displacements [m], temperatures [K], 'von Mises stress max' / 'mean' [Pa], 'max/min principal stress' [Pa], 'Tresca stress max' [Pa], 'hydrostatic stress (peak)' [Pa], peak location 'max von Mises x/y/z' [m], shell resultants ('max membrane Nxx/Nyy/Nxy', 'max bending Mxx/Myy/Mxy', 'max transverse shear Qx/Qy'), beam section forces/moments ('section axial force N', 'shear Vy/Vz', 'torque T', 'bending My/Mz') and beam stress ('max. beam stress (axial + bending)'), plus 6-component Cauchy stress tensors in CaseResult::stress_tensors",
+        );
+    }
+    if kind == "beam_stress" {
+        return Some(
+            "beam stress monitor channels (after a run): 'max. beam stress (axial + bending)' [Pa] and peak location 'max. beam stress x' / 'max. beam stress y' / 'max. beam stress z' [m]",
+        );
+    }
+    if kind == "peri_solid" {
+        return Some(
+            "channels exist after a run (depend on geometry/interfaces): per-interface displacements [m], 'broken bonds' [-], 'max damage' [-], and per-element/node stress/damage fields in the 3D viewer and VTU/VTKHDF exports",
         );
     }
     if library::is_kind_family(kind, "vehicle") {

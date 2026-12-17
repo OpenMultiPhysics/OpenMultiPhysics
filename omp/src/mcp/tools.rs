@@ -548,9 +548,9 @@ fn core_entries() -> Vec<ToolEntry> {
             obj(json!({"a": comp_ref("component"), "b": comp_ref("other component (optional)"), "interface_a": st("only connections at this interface of a"), "interface_b": st("only connections at this interface of b")}), &["a"]), disconnect),
         ToolEntry::edit_project("set_connection_points", Edits, "Set explicit polyline bend points [[x, y], ...] on an existing connection to route it with clean 90° horizontal/vertical turns around boxes or crossings. Pass an empty list [] to clear bend points back to a direct line.",
             obj(json!({"a": comp_ref("first component"), "b": comp_ref("second component"), "interface_a": st("interface of a (optional when only one connection joins a and b)"), "interface_b": st("interface of b (optional when only one connection joins a and b)"), "points": json!({"type": "array", "description": "ordered bend points [[x, y], ...] in canvas units from a toward b (empty [] clears bend points)", "items": {"type": "array", "items": {"type": "number"}}})}), &["a", "b", "points"]), set_connection_points),
-        ToolEntry::edit_project("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, dc_sweep = DC parametric sweep with optional nested family, buckling = linear buckling load factors and modes of the applied loads), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), multi-rate and adaptive stepping (stepping_mode, accuracy_preset, adaptive_mech, adaptive_thermal, async_cfd, power_bond_monitor, mech_dt, cfd_dt, thermal_dt, gas_dt, hyd_dt, refrig_dt, mag_dt, control_dt), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*), explicit-integrator mass lumping (explicit_lumping, explicit_ck, explicit_cr), periodic steady-state auto-stop (auto_stop_periodic, periodic_*), state checkpoint restart_file / save_checkpoint_file. The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
+        ToolEntry::edit_project("set_study", Edits, "Study and solver settings: kind (transient, static, modal, frequency = Steady State / AC sweep / time-harmonic MQS, random_vibration = modal base-acceleration PSD random vibration, dc_sweep = DC parametric sweep with optional nested family, buckling = linear buckling load factors and modes of the applied loads), time range and step (down to 1e-15 s for pure electrical / thermal / magnetic models without Chrono mechanics, else >= 1e-8 s), multi-rate and adaptive stepping (stepping_mode, accuracy_preset, adaptive_mech, adaptive_thermal, async_cfd, power_bond_monitor, mech_dt, cfd_dt, thermal_dt, gas_dt, hyd_dt, refrig_dt, mag_dt, control_dt), output interval, integrator, solver, gravity, modal / frequency / dc_sweep settings, contact settings, electrical circuit engine settings (circuit_*), chemistry numerics (chem_*, ignition_rise, flame_*), explicit-integrator mass lumping (explicit_lumping, explicit_ck, explicit_cr), periodic steady-state auto-stop (auto_stop_periodic, periodic_*), state checkpoint restart_file / save_checkpoint_file. The Run Setup of the app shows only the settings of the physics in the model. Only the given fields change.",
             obj(json!({
-                "kind": st_enum("transient | static | modal | frequency | dc_sweep | buckling (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, AC sweep of a circuit, and time-harmonic MQS; static solves equilibrium, steady heat, magnetostatics, and circuit DC operating point; dc_sweep sweeps a circuit source/attribute with optional nested family). Modal ignores circuits, magnetics, heat, gas and refrigerant; Static ignores gas networks; CFD runs in transient only", &["transient", "static", "modal", "frequency", "dc_sweep", "buckling"]), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 with Chrono mechanics or 1e-15 for pure electrical / thermal / magnetic models (scientific notation such as 1e-12 is fine)"), "out_dt": nu("output interval [s], at least 1e-8 (or 1e-15 without Chrono mechanics)"),
+                "kind": st_enum("transient | static | modal | frequency | random_vibration | dc_sweep | buckling (frequency is the app's \"Steady State (Frequency Domain)\": a harmonic sweep, AC sweep of a circuit, and time-harmonic MQS; random_vibration runs modal PSD random vibration; static solves equilibrium, steady heat, magnetostatics, and circuit DC operating point; dc_sweep sweeps a circuit source/attribute with optional nested family). Modal ignores circuits, magnetics, heat, gas and refrigerant; Static ignores gas networks; CFD runs in transient only", &["transient", "static", "modal", "frequency", "random_vibration", "dc_sweep", "buckling"]), "t_end": nu("end time [s]"), "dt": nu("time step [s], at least 1e-8 with Chrono mechanics or 1e-15 for pure electrical / thermal / magnetic models (scientific notation such as 1e-12 is fine)"), "out_dt": nu("output interval [s], at least 1e-8 (or 1e-15 without Chrono mechanics)"),
                 "integrator": st_enum("euler_linearized | euler_implicit | hht | newmark | leapfrog | euler_explicit | euler_semi_implicit", &["euler_linearized", "euler_implicit", "hht", "newmark", "leapfrog", "euler_explicit", "euler_semi_implicit"]), "solver": st_enum("sparse_qr | sparse_lu | pardiso | mumps | admm | bb | apgd | psor", &["sparse_qr", "sparse_lu", "pardiso", "mumps", "admm", "bb", "apgd", "psor"]),
                 "gravity": json!({"type": "array", "items": {"type": "number"}, "description": "[gx, gy, gz] m/s²"}), "max_iters": int("Newton iterations"), "tol": nu("solver tolerance"),
                 "n_modes": int("number of modes (modal) or of buckling load factors (buckling)"), "damped_modal": bo("damped modes"), "modal_preload": bo("static pre-load before the modal analysis"), "static_nonlinear": bo("nonlinear static"), "static_continuation": st_enum("load_control | arc_length (static: arc-length / Riks continuation past limit points; the applied loads and gravity are scaled by a load factor from 0 to arc_lambda_end, channel 'study / load factor')", &["load_control", "arc_length"]), "arc_lambda_end": nu("arc-length: final load factor (default 1)"), "arc_dlambda": nu("arc-length: load factor increment of the first step (default 0.1)"), "arc_steps": int("arc-length: maximum number of steps (default 100)"),
@@ -581,8 +581,8 @@ fn core_entries() -> Vec<ToolEntry> {
             .with_trace_run(),
         ToolEntry::read_ctx("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
             obj(json!({"case": int("case index (default: all)"), "query": st("filter channels / spectra by component or name text"), "samples": int("return this many evenly spaced samples of each matching channel"), "max_channels": int("most channels (default 24)")}), &[]), get_results),
-        ToolEntry::read_ctx("fatigue_analysis", ReadOnly, "Fatigue life of any channel of the last run treats the channel as a stress history [Pa] (stress = scale * channel + offset) and returns the damage, life and cycle statistics. Methods: 'rainflow' (ASTM E1049 rainflow + S-N + Palmgren-Miner, time domain), 'dirlik', 'narrow_band' and 'tovo_benasciutti' (spectral, from the Welch PSD of the channel) and 'steinberg' (three-band random vibration, needs z_allow and natural_frequency). The S-N curve is Basquin sigma_a = sf (2N)^b with an optional endurance limit se and mean-stress correction. Life monitor components (ctl_life_*) do the same inside a model.",
-            obj(json!({"channel": st("'Component | channel' of the signal, e.g. 'Cantilever | force'"), "case": int("case index (default: the first case with results)"), "method": st("rainflow (default), dirlik, narrow_band, tovo_benasciutti or steinberg"), "scale": nu("stress [Pa] per channel unit (default 1)"), "offset": nu("stress offset [Pa] (default 0)"), "t_skip": nu("ignore the first t_skip seconds (default 0)"), "gate": nu("rainflow hysteresis gate [Pa] (default 0)"), "sf": nu("Basquin fatigue strength coefficient [Pa] (default 900e6)"), "b": nu("Basquin exponent, negative (default -0.09)"), "su": nu("ultimate strength [Pa] (for the Goodman / Gerber correction)"), "se": nu("endurance limit [Pa] (0 = none)"), "mean_correction": st("none (default), goodman, gerber, soderberg or morrow"), "psd_segments": int("Welch segments for the spectral methods (default 8)"), "f_min": nu("lower band limit [Hz]"), "f_max": nu("upper band limit [Hz]"), "z_allow": nu("Steinberg allowable amplitude Z [signal unit * scale] (default 1e-3)"), "n_ref": nu("Steinberg reference cycles (default 2e7)"), "steinberg_b": nu("Steinberg exponent (default 6.4)"), "natural_frequency": nu("Steinberg natural frequency [Hz]")}), &["channel"]), fatigue_analysis),
+        ToolEntry::read_ctx("fatigue_analysis", ReadOnly, "Fatigue life of any channel of the last run (or per-element FE stress-tensor fatigue map when method = 'fe_map' or 'part' is set). Channel mode treats the channel as a stress history [Pa] (stress = scale * channel + offset) and returns damage, life and cycle statistics via 'rainflow' (ASTM E1049 + S-N + Palmgren-Miner), 'dirlik', 'narrow_band', 'tovo_benasciutti' (spectral), or 'steinberg' (three-band random vibration). FE map mode ('fe_map') runs rainflow + Basquin/Miner with optional mean-stress correction per element over stored StressTensorFrames and identifies the critical element and [x, y, z] hot-spot.",
+            obj(json!({"channel": st("'Component | channel' of the signal, e.g. 'Cantilever | force' (or part name / '' when using method='fe_map' with 'part')"), "part": st("fe_map: optional FE part name filter in CaseResult::stress_tensors"), "case": int("case index (default: the first case with results)"), "method": st("rainflow (default), dirlik, narrow_band, tovo_benasciutti, steinberg, or fe_map"), "stress_metric": st("fe_map: signed_von_mises (default), max_principal, or abs_max_principal"), "scale": nu("stress [Pa] per channel unit (default 1)"), "offset": nu("stress offset [Pa] (default 0)"), "t_skip": nu("ignore the first t_skip seconds (default 0)"), "gate": nu("rainflow hysteresis gate [Pa] (default 0)"), "sf": nu("Basquin fatigue strength coefficient [Pa] (default 900e6)"), "b": nu("Basquin exponent, negative (default -0.09)"), "su": nu("ultimate strength [Pa] (for Goodman / Gerber correction)"), "sy": nu("yield strength [Pa] (for Soderberg correction)"), "se": nu("endurance limit [Pa] (0 = none)"), "k_marin": nu("fe_map: combined Marin derating factor (default 1.0)"), "haibach_below_se": bo("fe_map: use Haibach slope 2k-1 below endurance limit (default false)"), "mean_correction": st("none (default), goodman, gerber, soderberg, morrow, or walker"), "psd_segments": int("Welch segments for the spectral methods (default 8)"), "f_min": nu("lower band limit [Hz]"), "f_max": nu("upper band limit [Hz]"), "z_allow": nu("Steinberg allowable amplitude Z [signal unit * scale] (default 1e-3)"), "n_ref": nu("Steinberg reference cycles (default 2e7)"), "steinberg_b": nu("Steinberg exponent (default 6.4)"), "natural_frequency": nu("Steinberg natural frequency [Hz]")}), &["channel"]), fatigue_analysis),
         ToolEntry::edit_args("map_field", Files, "Map nodal fields between two non-matching volume meshes (.vtu from export_results, or .msh/.inp/.vtk): nearest | consistent (shape-function, exact for linear fields) | conservative_l2 | conservative_lumped (exact tet-tet supermesh; integral conserved to round-off) | rbf (Wendland C2 + linear polynomial). Reports integrals before/after, conservation error, uncovered volumes; optional output .vtu on the target mesh.",
             obj(json!({"source": st("source .vtu (mesh with point data)"), "target": st("target mesh file"), "field": st("field to map (default: all scalar and vector point arrays)"), "method": st("nearest | consistent | conservative_l2 (default) | conservative_lumped | rbf"), "rbf_radius": nu("RBF support radius [m]"), "output": st("write the mapped fields on the target mesh to this .vtu")}), &["source", "target"]), crate::post3d::tools::map_field),
         ToolEntry::edit_args("field_calculator", Files, "Evaluate an expression over the fields of a .vtu (scalar, vector, tensor point arrays; cell arrays averaged to nodes): + - * / ^, grad, div, curl, laplacian, mag, dot, cross, u.x, T.xy, trace, det, sym, dev, i1..i3, vonmises, eig1..3, qcrit, lambda2, constants pi, x, y, z. Returns statistics; optional output .vtu.",
@@ -691,6 +691,30 @@ fn core_entries() -> Vec<ToolEntry> {
                 "steps": json!({"type": "array", "description": "sequence of {duration_s, inputs, expect, label} steps", "items": {"type": "object"}}),
                 "faults": json!({"type": "array", "description": "optional additional FaultSpec overrides for this verification sweep", "items": {"type": "object"}})
             }), &["component", "steps"]), plc_validate_interlocks_tool),
+        ToolEntry::direct_access(
+            "rom_compile",
+            Files,
+            "Inspect or explicitly compile slow physics subsystems of the open model into fast real-time surrogates / reduced-order models without mutating the source unless 'load_compiled' is true: 2D sliding-band FE electric motors (mag_domain_2d -> el_pmsm + MachineLut), 3D thermal FE solids (fe_solid -> passive SPD rom_thermal), CFD rotors/bodies (cfd_domain -> AeroForceSurrogate + FieldRom / rom_shaft), and optional 1D gas engines (gas_cylinder -> MVEM, opt-in via allow_mvem_gas=true). action='inspect' lists eligible candidates, estimated speedups, and acoustic/fidelity notes. action='compile' bakes the selected domains, computes held-out full-order relative RMS and max errors with passivity checks, optionally writes the compiled model to 'output_path' (.json) and/or loads it into the session ('load_compiled'), and returns a JSON validation report with V&V disclaimer.",
+            obj(
+                json!({
+                    "action": st_enum("inspect (list compilable slow subsystems without mutating or running) | compile (bake surrogates/ROMs and return held-out validation error report)", &["inspect", "compile"]),
+                    "output_path": st("compile: optional file path (.json) to write the compiled real-time project"),
+                    "load_compiled": bo("compile: replace the open session model with the compiled real-time project (default false; source stays untouched unless true)"),
+                    "bake_motor_lut": bo("compile: bake 2D sliding-band FE motors into el_pmsm + MachineLut (default true)"),
+                    "bake_thermal_rom": bo("compile: bake thermal FE solids into passive SPD rom_thermal (default true)"),
+                    "bake_cfd_surrogate": bo("compile: bake CFD rotors/bodies into AeroForceSurrogate + FieldRom / rom_shaft (default true)"),
+                    "allow_mvem_gas": bo("compile: opt in to replacing 1D compressible gas engine networks with a Mean-Value Engine Model (default false; setting true removes exhaust wave acoustics)"),
+                    "id_points": int("compile: d-axis current grid points for motor MachineLut sweep (>= 3, default 7)"),
+                    "iq_points": int("compile: q-axis current grid points for motor MachineLut sweep (>= 3, default 7)"),
+                    "theta_points": int("compile: electrical-period angle points for motor MachineLut sweep (>= 3, default 9)"),
+                    "rom_rank": int("compile: target reduced rank for thermal ROM and CFD FieldRom (>= 2, default 8)"),
+                    "max_rel_error": nu("compile: held-out relative error warning threshold (default 0.05 = 5%)"),
+                    "verify_passivity": bo("compile: verify continuous and discrete passivity of coupled ROMs and reject non-passive systems (default true)")
+                }),
+                &["action"],
+            ),
+            rom_compile_tool,
+        ),
     ]
 }
 
@@ -819,7 +843,7 @@ pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
 /// is given as well wins. "port" became "interface" in every tool (also inside the items of `links`); `update_case`
 /// and `remove_case` took the case as `index` (now `case`, as in `get_results`) and `run_study` filtered with
 /// `channels` (now `query`, as in `get_results`).
-fn former_names(tool: &str, mut args: Json) -> Json {
+fn former_names(tool: &str, schema: &Json, mut args: Json) -> Json {
     const RENAMED: [(&str, &str); 4] = [
         ("port_a", "interface_a"),
         ("port_b", "interface_b"),
@@ -867,11 +891,17 @@ fn former_names(tool: &str, mut args: Json) -> Json {
             }
         }
     }
+    let schema_props = schema.get("properties").and_then(|p| p.as_object());
     let canon = canonical_tool_name(tool);
     let own: Vec<(&str, &str)> =
         TOOL_RENAMED.iter().filter(|(t, _, _)| *t == canon).map(|(_, old, new)| (*old, *new)).collect();
     if let Some(o) = args.as_object_mut() {
-        rename(o, &RENAMED);
+        let generic: Vec<(&str, &str)> = RENAMED
+            .iter()
+            .copied()
+            .filter(|(old, _)| !schema_props.is_some_and(|props| props.contains_key(*old)))
+            .collect();
+        rename(o, &generic);
         rename(o, &own);
         for l in o.get_mut("links").and_then(|l| l.as_array_mut()).into_iter().flatten() {
             if let Some(lo) = l.as_object_mut() {
@@ -901,9 +931,9 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
     {
         args = obj;
     }
-    let mut args = former_names(name, args);
+    let mut args = former_names(name, &def.schema, args);
     coerce_args(&def.schema, &mut args);
-    let args = former_names(name, args);
+    let args = former_names(name, &def.schema, args);
     check_args(def, &args)?;
     let started = std::time::Instant::now();
     let out = disp.handler.invoke(acc, name, &args, def.effect, cancel);
@@ -1613,6 +1643,24 @@ fn study_str(s: &Study) -> String {
                 s.n_freq,
                 if s.freq_log { " (log)" } else { "" },
                 fmt_num(s.loss_factor)
+            )
+        }
+        StudyKind::RandomVibration => {
+            let unit = match s.psd_unit {
+                crate::model::PsdInputUnit::G2PerHz => "g²/Hz",
+                crate::model::PsdInputUnit::AccelSi2PerHz => "(m/s²)²/Hz",
+            };
+            t += &format!(
+                ", {} modes, {}–{} Hz ({} pts), ζ={}, axis=[{}, {}, {}], {} PSD breakpoints ({unit})",
+                s.n_modes,
+                fmt_num(s.psd_f_min),
+                fmt_num(s.psd_f_max),
+                s.psd_n_freqs,
+                fmt_num(s.psd_damping),
+                fmt_num(s.psd_axis[0]),
+                fmt_num(s.psd_axis[1]),
+                fmt_num(s.psd_axis[2]),
+                s.psd_points.len(),
             )
         }
         StudyKind::DcSweep => {
@@ -2739,8 +2787,10 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
             StudyKind::Modal
         } else if n.contains("freq") || n.contains("harmonic") || n.contains("steadystate") {
             StudyKind::Frequency
+        } else if n.contains("random") || n.contains("psd") {
+            StudyKind::RandomVibration
         } else {
-            return Err("kind must be transient, static, modal, frequency, dc_sweep or buckling".into());
+            return Err("kind must be transient, static, modal, frequency, random_vibration, dc_sweep or buckling".into());
         };
     }
     if let Some(v) = pos_arg(a, "t_end")? {
@@ -3988,11 +4038,10 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
             s += &format!("  … {} more (validate_model)\n", warnings.len() - 6);
         }
     }
-    let stored = results.clone();
     let _ = acc.edit(
         "run_study results",
         Box::new(move |c| {
-            *c.results = stored;
+            *c.results = results;
             *c.results_name = name;
             c.results_changed = true;
             Ok(Json::Null)
@@ -4091,6 +4140,151 @@ fn export_fmu(acc: &dyn Access, a: &Json) -> Result<String, String> {
     Ok(s)
 }
 
+/// Inspects or explicitly compiles slow subsystems of the open model into real-time surrogates /
+/// reduced-order models (`rom_compile` MCP tool). Works on a cloned snapshot outside the session
+/// lock so heavy FE/ROM baking never blocks UI/session access.
+fn rom_compile_tool(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    use crate::rom::rt_compile::{
+        RtCompileConfig, compile_for_realtime, format_candidates_text, inspect_rt_compile_candidates,
+    };
+
+    let action = s_arg(a, "action").ok_or("missing required 'action' ('inspect' or 'compile')")?;
+    let snap = acc.edit(
+        "rom_compile",
+        Box::new(|c| serde_json::to_value(&*crate::subassembly::rooted(c.project)).map_err(|e| e.to_string())),
+    )?;
+    let project: Project = serde_json::from_value(snap).map_err(|e| e.to_string())?;
+
+    match action {
+        "inspect" => {
+            let candidates = inspect_rt_compile_candidates(&project);
+            let summary = format_candidates_text(&candidates);
+            let payload = json!({
+                "action": "inspect",
+                "model": project.name,
+                "candidate_count": candidates.len(),
+                "candidates": candidates,
+                "summary": summary.trim_end(),
+                "disclaimer": crate::attest::DISCLAIMER,
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+        }
+        "compile" => {
+            let mut cfg = RtCompileConfig::default();
+            if let Some(v) = b_arg(a, "bake_motor_lut")? {
+                cfg.bake_motor_lut = v;
+            }
+            if let Some(v) = b_arg(a, "bake_thermal_rom")? {
+                cfg.bake_thermal_rom = v;
+            }
+            if let Some(v) = b_arg(a, "bake_cfd_surrogate")? {
+                cfg.bake_cfd_surrogate = v;
+            }
+            if let Some(v) = b_arg(a, "allow_mvem_gas")? {
+                cfg.allow_mvem_gas = v;
+            }
+            if let Some(v) = u_arg(a, "id_points")? {
+                if v < 3 {
+                    return Err("'id_points' must be >= 3".into());
+                }
+                cfg.id_points = v;
+            }
+            if let Some(v) = u_arg(a, "iq_points")? {
+                if v < 3 {
+                    return Err("'iq_points' must be >= 3".into());
+                }
+                cfg.iq_points = v;
+            }
+            if let Some(v) = u_arg(a, "theta_points")? {
+                if v < 3 {
+                    return Err("'theta_points' must be >= 3".into());
+                }
+                cfg.theta_points = v;
+            }
+            if let Some(v) = u_arg(a, "rom_rank")? {
+                if v < 2 {
+                    return Err("'rom_rank' must be >= 2".into());
+                }
+                cfg.rom_rank = v;
+            }
+            if let Some(v) = f_arg(a, "max_rel_error")? {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("'max_rel_error' must be a finite positive number".into());
+                }
+                cfg.max_rel_error = v;
+            }
+            if let Some(v) = b_arg(a, "verify_passivity")? {
+                cfg.verify_passivity = v;
+            }
+
+            let out_path = s_arg(a, "output_path").map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
+            if let Some(ref path) = out_path
+                && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                && !parent.is_dir()
+            {
+                return Err(format!("output folder {} does not exist", parent.display()));
+            }
+            let load_compiled = b_arg(a, "load_compiled")?.unwrap_or(false);
+
+            let comp_before = project.components.len();
+            let compiled = compile_for_realtime(&project, &cfg)?;
+            let comp_after = compiled.project.components.len();
+            let report = compiled.report(cfg.max_rel_error);
+
+            let issues = crate::subassembly::validate(&compiled.project);
+            let val_errors: Vec<String> =
+                issues.iter().filter(|i| i.error).map(|i| i.text(&compiled.project)).collect();
+            let val_warnings: Vec<String> =
+                issues.iter().filter(|i| !i.error).map(|i| i.text(&compiled.project)).collect();
+
+            if let Some(ref path) = out_path {
+                run::save_file(path, &compiled.project, None)?;
+            }
+            if load_compiled {
+                let compiled_project = compiled.project.clone();
+                let path_opt = out_path.clone();
+                acc.edit(
+                    "rom_compile load",
+                    Box::new(move |c| {
+                        *c.project = compiled_project;
+                        if let Some(p) = path_opt {
+                            *c.path = Some(p);
+                        }
+                        c.results.clear();
+                        c.results_name.clear();
+                        *c.opt_result = None;
+                        *c.mc_result = None;
+                        c.replaced = true;
+                        c.touched = true;
+                        c.results_changed = true;
+                        c.opt_mc_changed = true;
+                        Ok(Json::Null)
+                    }),
+                )?;
+            }
+
+            let payload = json!({
+                "action": "compile",
+                "model": compiled.project.name,
+                "component_count_before": comp_before,
+                "component_count_after": comp_after,
+                "output_path": out_path.as_ref().map(|p| p.display().to_string()),
+                "loaded_into_session": load_compiled,
+                "report": report,
+                "model_validation": {
+                    "error_count": val_errors.len(),
+                    "warning_count": val_warnings.len(),
+                    "errors": val_errors,
+                },
+                "summary": report.format_text().trim_end(),
+                "disclaimer": crate::attest::DISCLAIMER,
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown rom_compile action '{other}' (expected 'inspect' or 'compile')")),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 /// Converts an `omp_cad::AssemblyAsset` into live OMP `body`, joint, and `motor_*` components
 /// inside `project`, computing exact signed-tetrahedron mass/inertia from assigned materials,
@@ -4117,7 +4311,7 @@ mod tests {
         let props = def.schema["properties"].as_object().expect("set_study schema must have properties object");
 
         let required_enums: &[(&str, &[&str])] = &[
-            ("kind", &["transient", "static", "modal", "frequency", "dc_sweep", "buckling"]),
+            ("kind", &["transient", "static", "modal", "frequency", "random_vibration", "dc_sweep", "buckling"]),
             (
                 "integrator",
                 &[
@@ -4229,6 +4423,7 @@ mod tests {
             ("list_subassemblies", json!({})),
             ("manage_materials", json!({"action": "list"})),
             ("manage_tables", json!({"action": "list"})),
+            ("rom_compile", json!({"action": "inspect"})),
             ("set_study", json!({"kind": "static", "solver": "sparse_lu", "stepping_mode": "auto_adaptive"})),
         ] {
             let res = call_tool(&local, name, &args, &cancel);

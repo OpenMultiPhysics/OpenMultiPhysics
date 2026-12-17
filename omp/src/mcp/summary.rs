@@ -170,18 +170,59 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     if r.kind == StudyKind::Modal || r.kind == StudyKind::Buckling || !r.modes.is_empty() {
         // buckling: Mode::freq is the load factor λ (dimensionless), without damping
         let buck = r.kind == StudyKind::Buckling;
-        s += &format!("  {} ({}):", if buck { "buckling load factors λ" } else { "modes" }, r.modes.len());
-        for (i, m) in r.modes.iter().take(12).enumerate() {
-            if buck {
-                s += &format!(" #{} λ={}", i + 1, g(m.freq));
-            } else {
-                s += &format!(" #{} {} Hz (ζ={})", i + 1, g(m.freq), g(m.damping));
+        let mut tot_eff = [0.0f64; 3];
+        if !buck {
+            for m in &r.modes {
+                for k in 0..3 {
+                    if m.eff_mass[k].is_finite() {
+                        tot_eff[k] += m.eff_mass[k];
+                    }
+                }
             }
         }
-        if r.modes.len() > 12 {
-            s += &format!(" … +{}", r.modes.len() - 12);
+        let has_eff = !buck && tot_eff.iter().any(|&v| v > 1e-12);
+        if has_eff {
+            s += &format!(
+                "  modes ({}; ΣM_eff = [{}, {}, {}] kg):\n",
+                r.modes.len(),
+                g(tot_eff[0]),
+                g(tot_eff[1]),
+                g(tot_eff[2])
+            );
+            for (i, m) in r.modes.iter().take(12).enumerate() {
+                let fx = if tot_eff[0] > 1e-12 { 100.0 * m.eff_mass[0] / tot_eff[0] } else { 0.0 };
+                let fy = if tot_eff[1] > 1e-12 { 100.0 * m.eff_mass[1] / tot_eff[1] } else { 0.0 };
+                let fz = if tot_eff[2] > 1e-12 { 100.0 * m.eff_mass[2] / tot_eff[2] } else { 0.0 };
+                s += &format!(
+                    "    #{} {} Hz (ζ={}), M_eff=[{}, {}, {}] kg (frac=[{:.1}%, {:.1}%, {:.1}%])\n",
+                    i + 1,
+                    g(m.freq),
+                    g(m.damping),
+                    g(m.eff_mass[0]),
+                    g(m.eff_mass[1]),
+                    g(m.eff_mass[2]),
+                    fx,
+                    fy,
+                    fz
+                );
+            }
+            if r.modes.len() > 12 {
+                s += &format!("    … +{} more modes\n", r.modes.len() - 12);
+            }
+        } else {
+            s += &format!("  {} ({}):", if buck { "buckling load factors λ" } else { "modes" }, r.modes.len());
+            for (i, m) in r.modes.iter().take(12).enumerate() {
+                if buck {
+                    s += &format!(" #{} λ={}", i + 1, g(m.freq));
+                } else {
+                    s += &format!(" #{} {} Hz (ζ={})", i + 1, g(m.freq), g(m.damping));
+                }
+            }
+            if r.modes.len() > 12 {
+                s += &format!(" … +{}", r.modes.len() - 12);
+            }
+            s += "\n";
         }
-        s += "\n";
     }
     if !r.spectra.is_empty() {
         s += &format!("  spectra ({}): comp | name [unit]: points, range, peaks (freq: value)\n", r.spectra.len());

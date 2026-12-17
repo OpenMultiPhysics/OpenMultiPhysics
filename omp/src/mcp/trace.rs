@@ -435,6 +435,18 @@ fn format_study_summary(p: &Project) -> String {
             s.freq_log,
             fmt_num(s.loss_factor),
         ),
+        StudyKind::RandomVibration => format!(
+            "RandomVibration n_modes={} {}..{}Hz n={} zeta={} axis=({},{},{}) pts={} {g}",
+            s.n_modes,
+            fmt_num(s.psd_f_min),
+            fmt_num(s.psd_f_max),
+            s.psd_n_freqs,
+            fmt_num(s.psd_damping),
+            fmt_num(s.psd_axis[0]),
+            fmt_num(s.psd_axis[1]),
+            fmt_num(s.psd_axis[2]),
+            s.psd_points.len(),
+        ),
         StudyKind::DcSweep => format!(
             "DcSweep {}.{} {}..{} ({} pts, log={})",
             s.dc_sweep.primary_comp,

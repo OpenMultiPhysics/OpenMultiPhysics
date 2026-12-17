@@ -21,7 +21,7 @@ use omp::cosim::CoSim;
 use omp::mcp::tools::{self, Access, Local};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList};
 use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use std::path::PathBuf;
@@ -30,31 +30,42 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_VEC_ENVS: usize = 256;
 
+/// Computes the per-environment Rust thread budget when `active_envs` environments run concurrently
+/// across Rayon workers so each environment does not assume it owns all CPU cores.
+fn vec_env_thread_budget(active_envs: usize) -> usize {
+    let available_cores = omp_core::exec::thread_budget();
+    let denom = active_envs.max(1).min(available_cores);
+    (available_cores / denom).max(1)
+}
+
 fn rt_err(e: String) -> PyErr {
     PyRuntimeError::new_err(e)
 }
 
-fn f64_bytes(values: &[f64]) -> Vec<u8> {
+fn copy_f64_le_into(values: &[f64], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), std::mem::size_of_val(values));
     #[cfg(target_endian = "little")]
     {
-        let n_bytes = std::mem::size_of_val(values);
-        let mut out = vec![0u8; n_bytes];
-        if n_bytes > 0 {
+        if !dst.is_empty() {
             // SAFETY: f64 is a plain-old-data primitive with no padding; on little-endian targets
             // its in-memory bytes match IEEE 754 little-endian representation.
             unsafe {
-                std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), out.as_mut_ptr(), n_bytes);
+                std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
             }
         }
-        out
     }
     #[cfg(not(target_endian = "little"))]
     {
-        let mut out = Vec::with_capacity(values.len() * 8);
-        for x in values {
-            out.extend_from_slice(&x.to_le_bytes());
+        for (chunk, x) in dst.chunks_exact_mut(8).zip(values.iter()) {
+            chunk.copy_from_slice(&x.to_le_bytes());
         }
-        out
+    }
+}
+
+fn fill_f64_nan_le(dst: &mut [u8]) {
+    let nan = f64::NAN.to_le_bytes();
+    for chunk in dst.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&nan);
     }
 }
 
@@ -67,7 +78,9 @@ fn pybytes_from_f64<'py>(py: Python<'py>, values: &[f64]) -> Bound<'py, PyBytes>
     }
     #[cfg(not(target_endian = "little"))]
     {
-        PyBytes::new(py, &f64_bytes(values))
+        let mut out = vec![0u8; values.len() * 8];
+        copy_f64_le_into(values, &mut out);
+        PyBytes::new(py, &out)
     }
 }
 
@@ -267,7 +280,7 @@ impl Session {
     }
 
     /// Metadata of the results of the last run: a JSON list with one entry per case (`case`, `case_name`, `kind`, `error`,
-    /// `n_time`, `channels` (`comp`, `name`, `unit`), `metrics`).
+    /// `wall_time`, `n_time`, `n_frames`, `n_modes`, `n_spectra`, `n_curves`, `channels` (`comp`, `name`, `unit`), `metrics`).
     fn results_meta(&self) -> PyResult<String> {
         let v = self
             .local
@@ -284,7 +297,11 @@ impl Session {
                                 "kind": r.kind.name(),
                                 "error": r.error,
                                 "wall_time": r.wall_time,
-                                "n_time": r.time.len(),
+                                "n_time": r.sample_count(),
+                                "n_frames": r.frame_count(),
+                                "n_modes": r.modes.len(),
+                                "n_spectra": r.spectra.len(),
+                                "n_curves": r.curves.len(),
                                 "channels": r.channels.iter().map(|m| json!({"comp": m.comp, "name": m.name, "unit": m.unit})).collect::<Vec<_>>(),
                                 "metrics": r.metrics.iter().map(|(a, b, v, u)| json!({"comp": a, "name": b, "value": v, "unit": u})).collect::<Vec<_>>(),
                             })
@@ -297,38 +314,308 @@ impl Session {
         Ok(v.to_string())
     }
 
-    /// Time histories of one case as little-endian `float64`: `[n_time, n_channels, time[n_time], channel 0[n_time], channel 1[n_time], ...]`
-    /// (channels in the order of `results_meta`; missing samples are NaN).
-    fn results_data<'py>(&self, py: Python<'py>, case: usize) -> PyResult<Bound<'py, PyBytes>> {
-        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let b2 = buf.clone();
+    /// Modal / buckling results for `case` as a Python list of dicts:
+    /// `[{"index", "mode", "freq", "damping", "eff_mass", "eff_mass_fraction", "n_frames"}, ...]`.
+    fn results_modes<'py>(&self, py: Python<'py>, case: usize) -> PyResult<Bound<'py, PyList>> {
+        type ModeRow = (usize, f64, f64, [f64; 3], [f64; 3], usize);
+        let out: Arc<Mutex<Vec<ModeRow>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_w = out.clone();
         self.local
             .edit(
-                "pyomp results_data",
+                "pyomp results_modes",
                 Box::new(move |c| {
                     let r = c
                         .results
                         .iter()
                         .find(|r| r.case == case)
                         .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
-                    let (nt, nc) = (r.time.len(), r.channels.len());
-                    let mut out: Vec<f64> = Vec::with_capacity(2 + nt * (nc + 1));
-                    out.push(nt as f64);
-                    out.push(nc as f64);
-                    out.extend_from_slice(&r.time);
-                    for k in 0..nc {
-                        let d = r.data.get(k);
-                        for j in 0..nt {
-                            out.push(d.and_then(|d| d.get(j)).copied().unwrap_or(f64::NAN));
+                    let mut totals = [0.0f64; 3];
+                    for m in &r.modes {
+                        for k in 0..3 {
+                            if m.eff_mass[k].is_finite() {
+                                totals[k] += m.eff_mass[k];
+                            }
                         }
                     }
-                    *b2.lock().unwrap_or_else(|e| e.into_inner()) = f64_bytes(&out);
+                    let rows: Vec<ModeRow> = r
+                        .modes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| {
+                            let frac = [
+                                if totals[0] > 1e-12 { m.eff_mass[0] / totals[0] } else { 0.0 },
+                                if totals[1] > 1e-12 { m.eff_mass[1] / totals[1] } else { 0.0 },
+                                if totals[2] > 1e-12 { m.eff_mass[2] / totals[2] } else { 0.0 },
+                            ];
+                            (i, m.freq, m.damping, m.eff_mass, frac, m.frames.len())
+                        })
+                        .collect();
+                    *out_w.lock().unwrap_or_else(|e| e.into_inner()) = rows;
                     Ok(Json::Null)
                 }),
             )
             .map_err(rt_err)?;
-        let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(PyBytes::new(py, &bytes))
+
+        let rows = out.lock().unwrap_or_else(|e| e.into_inner());
+        let list = PyList::empty(py);
+        for &(i, freq, damping, eff_mass, frac, n_frames) in rows.iter() {
+            let d = PyDict::new(py);
+            d.set_item("index", i)?;
+            d.set_item("mode", i + 1)?;
+            d.set_item("freq", freq)?;
+            d.set_item("damping", damping)?;
+            d.set_item("eff_mass", eff_mass.to_vec())?;
+            d.set_item("eff_mass_fraction", frac.to_vec())?;
+            d.set_item("n_frames", n_frames)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// Frequency-domain spectra for `case` as a Python list of dicts:
+    /// `[{"comp", "name", "unit", "freq", "data"}, ...]`.
+    fn results_spectra<'py>(&self, py: Python<'py>, case: usize) -> PyResult<Bound<'py, PyList>> {
+        let out: Arc<Mutex<Vec<omp_core::wbm_link::Spectrum>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_w = out.clone();
+        self.local
+            .edit(
+                "pyomp results_spectra",
+                Box::new(move |c| {
+                    let r = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == case)
+                        .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                    *out_w.lock().unwrap_or_else(|e| e.into_inner()) = r.spectra.clone();
+                    Ok(Json::Null)
+                }),
+            )
+            .map_err(rt_err)?;
+
+        let spectra = out.lock().unwrap_or_else(|e| e.into_inner());
+        let list = PyList::empty(py);
+        for sp in spectra.iter() {
+            let d = PyDict::new(py);
+            d.set_item("comp", sp.comp.as_str())?;
+            d.set_item("name", sp.name.as_str())?;
+            d.set_item("unit", sp.unit.as_str())?;
+            d.set_item("freq", sp.freq.clone())?;
+            d.set_item("data", sp.data.clone())?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// x–y curves for `case` as a Python list of dicts:
+    /// `[{"comp", "name", "x_name", "x_unit", "unit", "x", "y", "log_x", "log_y", "domain"}, ...]`.
+    fn results_curves<'py>(&self, py: Python<'py>, case: usize) -> PyResult<Bound<'py, PyList>> {
+        let out: Arc<Mutex<Vec<omp_core::run::Curve>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_w = out.clone();
+        self.local
+            .edit(
+                "pyomp results_curves",
+                Box::new(move |c| {
+                    let r = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == case)
+                        .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                    *out_w.lock().unwrap_or_else(|e| e.into_inner()) = r.curves.clone();
+                    Ok(Json::Null)
+                }),
+            )
+            .map_err(rt_err)?;
+
+        let curves = out.lock().unwrap_or_else(|e| e.into_inner());
+        let list = PyList::empty(py);
+        for c in curves.iter() {
+            let dom = match c.domain {
+                omp_core::run::CurveDomain::Other => "other",
+                omp_core::run::CurveDomain::Chemistry => "chemistry",
+                omp_core::run::CurveDomain::Circuit => "circuit",
+                omp_core::run::CurveDomain::Refrig => "refrig",
+                omp_core::run::CurveDomain::Nozzle => "nozzle",
+                omp_core::run::CurveDomain::Valvetrain => "valvetrain",
+            };
+            let d = PyDict::new(py);
+            d.set_item("comp", c.comp.as_str())?;
+            d.set_item("name", c.name.as_str())?;
+            d.set_item("x_name", c.x_name.as_str())?;
+            d.set_item("x_unit", c.x_unit.as_str())?;
+            d.set_item("unit", c.unit.as_str())?;
+            d.set_item("x", c.x.clone())?;
+            d.set_item("y", c.y.clone())?;
+            d.set_item("log_x", c.log_x)?;
+            d.set_item("log_y", c.log_y)?;
+            d.set_item("domain", dom)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// 3D snapshot at `frame_idx` for `case` (resolved via `ResultStore`-aware `CaseResult::frame_at`),
+    /// returned as a Python dict with keys:
+    /// `frame_idx`, `n_frames`, `t`, `bodies`, `nodes`, `mp`, `field`, `stress`, `efield`,
+    /// `plastic`, `arrows`, `contacts`, `particles`, `scalars`.
+    fn results_frame<'py>(&self, py: Python<'py>, case: usize, frame_idx: usize) -> PyResult<Bound<'py, PyDict>> {
+        let out: Arc<Mutex<Option<(usize, omp_core::run::Snapshot)>>> = Arc::new(Mutex::new(None));
+        let out_w = out.clone();
+        let err_oob: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_oob_w = err_oob.clone();
+        self.local
+            .edit(
+                "pyomp results_frame",
+                Box::new(move |c| {
+                    let r = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == case)
+                        .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                    let n_frames = r.frame_count();
+                    match r.frame_at(frame_idx) {
+                        Some(fr) => {
+                            *out_w.lock().unwrap_or_else(|e| e.into_inner()) = Some((n_frames, (*fr).clone()));
+                            Ok(Json::Null)
+                        }
+                        None => {
+                            *err_oob_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                                "frame_idx {frame_idx} out of range for case {case} ({n_frames} frame(s))"
+                            ));
+                            Ok(Json::Null)
+                        }
+                    }
+                }),
+            )
+            .map_err(rt_err)?;
+
+        if let Some(msg) = err_oob.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(PyValueError::new_err(msg));
+        }
+        let Some((n_frames, snap)) = out.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return Err(rt_err(format!("failed to load frame {frame_idx} for case {case}")));
+        };
+
+        let d = PyDict::new(py);
+        d.set_item("frame_idx", frame_idx)?;
+        d.set_item("n_frames", n_frames)?;
+        d.set_item("t", snap.t)?;
+        let bodies: Vec<Vec<f64>> = snap.bodies.iter().map(|b| b.to_vec()).collect();
+        let nodes: Vec<Vec<f32>> = snap.nodes.iter().map(|p| p.to_vec()).collect();
+        let mp: Vec<Vec<Vec<f32>>> =
+            snap.mp.iter().map(|part| part.iter().map(|p| p.to_vec()).collect()).collect();
+        let arrows: Vec<Vec<f32>> = snap.arrows.iter().map(|a| a.to_vec()).collect();
+        let contacts: Vec<Vec<f32>> = snap.contacts.iter().map(|c| c.to_vec()).collect();
+        let particles: Vec<Vec<Vec<f32>>> =
+            snap.particles.iter().map(|cloud| cloud.iter().map(|p| p.to_vec()).collect()).collect();
+        d.set_item("bodies", bodies)?;
+        d.set_item("nodes", nodes)?;
+        d.set_item("mp", mp)?;
+        d.set_item("field", snap.field)?;
+        d.set_item("stress", snap.stress)?;
+        d.set_item("efield", snap.efield)?;
+        d.set_item("plastic", snap.plastic)?;
+        d.set_item("arrows", arrows)?;
+        d.set_item("contacts", contacts)?;
+        d.set_item("particles", particles)?;
+        d.set_item("scalars", snap.scalars)?;
+        Ok(d)
+    }
+
+    /// Time histories of one case as little-endian `float64`: `[n_time, n_channels, time[n_time], channel 0[n_time], channel 1[n_time], ...]`
+    /// (channels in the order of `results_meta`; missing samples are NaN).
+    ///
+    /// Allocates the output Python `bytes` buffer once and copies directly from `CaseResult::time_cow`
+    /// and `CaseResult::channel_cow` without intermediate `Vec<f64>` or `Vec<u8>` staging buffers.
+    fn results_data<'py>(&self, py: Python<'py>, case: usize) -> PyResult<Bound<'py, PyBytes>> {
+        struct SendMutBytes {
+            ptr: *mut u8,
+            len: usize,
+        }
+        // SAFETY: `Local::edit` executes its closure synchronously on the calling thread and returns
+        // before `PyBytes::new_with`'s closure exits, so the raw slice never outlives `dst`.
+        unsafe impl Send for SendMutBytes {}
+
+        for _ in 0..4 {
+            let dims = Arc::new(Mutex::new((0usize, 0usize)));
+            let dims_w = dims.clone();
+            self.local
+                .edit(
+                    "pyomp results_data probe",
+                    Box::new(move |c| {
+                        let r = c
+                            .results
+                            .iter()
+                            .find(|r| r.case == case)
+                            .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                        *dims_w.lock().unwrap_or_else(|e| e.into_inner()) = (r.sample_count(), r.channels.len());
+                        Ok(Json::Null)
+                    }),
+                )
+                .map_err(rt_err)?;
+            let (nt, nc) = *dims.lock().unwrap_or_else(|e| e.into_inner());
+            let total_f64 = nc
+                .checked_add(1)
+                .and_then(|cols| cols.checked_mul(nt))
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| rt_err("results_data buffer size overflow".into()))?;
+            let total_bytes = total_f64
+                .checked_mul(std::mem::size_of::<f64>())
+                .ok_or_else(|| rt_err("results_data byte size overflow".into()))?;
+
+            let shape_changed = Arc::new(AtomicBool::new(false));
+            let shape_changed_w = shape_changed.clone();
+            let bytes = PyBytes::new_with(py, total_bytes, |dst| {
+                let raw = SendMutBytes { ptr: dst.as_mut_ptr(), len: dst.len() };
+                self.local
+                    .edit(
+                        "pyomp results_data",
+                        Box::new(move |c| {
+                            let raw = raw;
+                            let r = c
+                                .results
+                                .iter()
+                                .find(|r| r.case == case)
+                                .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                            if r.sample_count() != nt || r.channels.len() != nc {
+                                shape_changed_w.store(true, Ordering::Relaxed);
+                                return Ok(Json::Null);
+                            }
+                            // SAFETY: `raw` points to the uniquely borrowed `dst` slice of `PyBytes::new_with`,
+                            // which remains alive and unaliased for the synchronous duration of `Local::edit`.
+                            let out = unsafe { std::slice::from_raw_parts_mut(raw.ptr, raw.len) };
+                            out[0..8].copy_from_slice(&(nt as f64).to_le_bytes());
+                            out[8..16].copy_from_slice(&(nc as f64).to_le_bytes());
+
+                            let time = r.time_cow();
+                            let n_t = time.len().min(nt);
+                            let t_end = 16 + n_t * 8;
+                            copy_f64_le_into(&time[..n_t], &mut out[16..t_end]);
+                            if n_t < nt {
+                                fill_f64_nan_le(&mut out[t_end..16 + nt * 8]);
+                            }
+                            drop(time);
+
+                            for k in 0..nc {
+                                let base = (2 + (k + 1) * nt) * 8;
+                                let ch = r.channel_cow(k);
+                                let n_c = ch.len().min(nt);
+                                let c_end = base + n_c * 8;
+                                copy_f64_le_into(&ch[..n_c], &mut out[base..c_end]);
+                                if n_c < nt {
+                                    fill_f64_nan_le(&mut out[c_end..base + nt * 8]);
+                                }
+                            }
+                            Ok(Json::Null)
+                        }),
+                    )
+                    .map_err(rt_err)?;
+                Ok(())
+            })?;
+            if !shape_changed.load(Ordering::Relaxed) {
+                return Ok(bytes);
+            }
+        }
+        Err(rt_err(format!("results for case {case} changed concurrently while reading")))
     }
 
     /// Writes the model and all results to `path` as compressed HDF5 (`.ompr`, `.h5`, `.vtkhdf`; opens in the app and in ParaView).
@@ -859,6 +1146,8 @@ impl NativeVecEnv {
         }
         let state = &self.state;
         let num_envs = self.num_envs;
+        let active_envs = mask.iter().filter(|&&m| m).count().max(1);
+        let per_env_budget = vec_env_thread_budget(active_envs);
         let in_place_flags = py
             .allow_threads(|| -> Result<Vec<bool>, String> {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -875,10 +1164,12 @@ impl NativeVecEnv {
                             if !mask[i] {
                                 return Ok(());
                             }
-                            *ip_slot = env.reset_in_place()?;
-                            env.sample_selected_into(out_indices, obs_row)?;
-                            *t_slot = env.time();
-                            Ok(())
+                            omp_core::exec::with_thread_budget(Some(per_env_budget), || -> Result<(), String> {
+                                *ip_slot = env.reset_in_place()?;
+                                env.sample_selected_into(out_indices, obs_row)?;
+                                *t_slot = env.time();
+                                Ok(())
+                            })
                         })?;
                 } else {
                     envs.par_iter_mut()
@@ -889,10 +1180,12 @@ impl NativeVecEnv {
                             if !mask[i] {
                                 return Ok(());
                             }
-                            *ip_slot = env.reset_in_place()?;
-                            env.sample_selected_into(out_indices, &mut [])?;
-                            *t_slot = env.time();
-                            Ok(())
+                            omp_core::exec::with_thread_budget(Some(per_env_budget), || -> Result<(), String> {
+                                *ip_slot = env.reset_in_place()?;
+                                env.sample_selected_into(out_indices, &mut [])?;
+                                *t_slot = env.time();
+                                Ok(())
+                            })
                         })?;
                 }
                 Ok(flags)
@@ -924,6 +1217,7 @@ impl NativeVecEnv {
         let repeat = action_repeat.max(1);
         let state = &self.state;
         let num_envs = self.num_envs;
+        let per_env_budget = vec_env_thread_budget(num_envs);
         enum StepErr {
             Value(String),
             Runtime(String),
@@ -944,21 +1238,23 @@ impl NativeVecEnv {
                     .zip(times_buf.par_iter_mut())
                     .enumerate()
                     .try_for_each(|(env_i, ((env, obs_row), t_slot))| -> Result<(), String> {
-                        let row = &actions_buf[env_i * n_in..(env_i + 1) * n_in];
-                        for (j, &idx) in in_indices.iter().enumerate() {
-                            let mut v = row[j];
-                            if !v.is_finite() {
-                                return Err(format!("env {env_i} input {j}: action is not finite"));
+                        omp_core::exec::with_thread_budget(Some(per_env_budget), || -> Result<(), String> {
+                            let row = &actions_buf[env_i * n_in..(env_i + 1) * n_in];
+                            for (j, &idx) in in_indices.iter().enumerate() {
+                                let mut v = row[j];
+                                if !v.is_finite() {
+                                    return Err(format!("env {env_i} input {j}: action is not finite"));
+                                }
+                                if clip_actions {
+                                    v = v.clamp(action_low[j], action_high[j]);
+                                }
+                                env.set_input(idx, v)?;
                             }
-                            if clip_actions {
-                                v = v.clamp(action_low[j], action_high[j]);
-                            }
-                            env.set_input(idx, v)?;
-                        }
-                        env.step_n(repeat)?;
-                        env.sample_selected_into(out_indices, obs_row)?;
-                        *t_slot = env.time();
-                        Ok(())
+                            env.step_n(repeat)?;
+                            env.sample_selected_into(out_indices, obs_row)?;
+                            *t_slot = env.time();
+                            Ok(())
+                        })
                     })
                     .map_err(StepErr::Runtime)?;
             } else {
@@ -966,21 +1262,23 @@ impl NativeVecEnv {
                     .zip(times_buf.par_iter_mut())
                     .enumerate()
                     .try_for_each(|(env_i, (env, t_slot))| -> Result<(), String> {
-                        let row = &actions_buf[env_i * n_in..(env_i + 1) * n_in];
-                        for (j, &idx) in in_indices.iter().enumerate() {
-                            let mut v = row[j];
-                            if !v.is_finite() {
-                                return Err(format!("env {env_i} input {j}: action is not finite"));
+                        omp_core::exec::with_thread_budget(Some(per_env_budget), || -> Result<(), String> {
+                            let row = &actions_buf[env_i * n_in..(env_i + 1) * n_in];
+                            for (j, &idx) in in_indices.iter().enumerate() {
+                                let mut v = row[j];
+                                if !v.is_finite() {
+                                    return Err(format!("env {env_i} input {j}: action is not finite"));
+                                }
+                                if clip_actions {
+                                    v = v.clamp(action_low[j], action_high[j]);
+                                }
+                                env.set_input(idx, v)?;
                             }
-                            if clip_actions {
-                                v = v.clamp(action_low[j], action_high[j]);
-                            }
-                            env.set_input(idx, v)?;
-                        }
-                        env.step_n(repeat)?;
-                        env.sample_selected_into(out_indices, &mut [])?;
-                        *t_slot = env.time();
-                        Ok(())
+                            env.step_n(repeat)?;
+                            env.sample_selected_into(out_indices, &mut [])?;
+                            *t_slot = env.time();
+                            Ok(())
+                        })
                     })
                     .map_err(StepErr::Runtime)?;
             }

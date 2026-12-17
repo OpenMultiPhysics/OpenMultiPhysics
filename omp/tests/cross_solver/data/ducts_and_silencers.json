@@ -53,6 +53,25 @@
     },
     "reference": {
       "comsol_cutoff_freqs_hz": [635.0, 1210.0, 1240.0, 1467.0]
+    },
+    "comsol62_stored_solution": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.2 (model saved with 6.2.0.260; evaluated with 6.2.0.339)",
+      "model": "Application Library model eigenmodes_in_muffler (also published at https://www.comsol.com/model/eigenmodes-in-a-muffler-8547)",
+      "date_read": "2026-12-17",
+      "quantity": "cut-on frequency sqrt(omega^2 - kz^2 c^2) / (2 pi) of each stored mode",
+      "out_of_plane_wavenumber_rad_m": 15.461108047002899,
+      "selected_mode_cutoff_hz": 1239.6683454154045,
+      "stored_modes_cutoff_hz_in_stored_order": [
+        1792.0548955114336, 1467.2961659762111, 1467.2961659762111, 1239.6683454154045,
+        1209.63795516054, 635.3059476468092, 0.0, 1792.0548955114336, 2256.900252357889,
+        1899.1874414514155, 1899.1874414514155, 2256.900252357889
+      ],
+      "distinct_nonzero_cutoff_hz_sorted": [
+        635.3059476468092, 1209.63795516054, 1239.6683454154045, 1467.2961659762111,
+        1792.0548955114336, 1899.1874414514155, 2256.900252357889
+      ],
+      "notes": "The 0.0 entry is the plane wave. Each value from 1467 Hz upward appears twice in the stored set with identical digits; they are counted once."
     }
   },
   "helmholtz_resonator": {

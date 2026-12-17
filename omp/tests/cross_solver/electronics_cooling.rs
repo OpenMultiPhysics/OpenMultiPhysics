@@ -35,6 +35,11 @@
 //!   (https://www.comsol.com/model/thermal-contact-resistance-between-an-electronic-package-and-a-heat-sink-14659).
 //!   Published performance (informational only, never asserted on): 2 x Intel Xeon Gold 6132 (2.60 GHz),
 //!   14 cores, 191.51 GB RAM; 1,239 unknowns (+ 1,084 internal DOFs); 17.848 s wall; 15.9 GB RAM.
+//! - COMSOL Multiphysics 6.2 Application Library model `chip_cooling`, stored solutions evaluated with
+//!   COMSOL 6.2.0.339 on 2026-12-17 (nothing re-solved); the same model is published at
+//!   https://www.comsol.com/model/electronic-chip-cooling-47721. Two stored solutions (without and with
+//!   surface-to-surface radiation) give maximum solid temperatures of 86.18665 and 76.61223 degC, recorded
+//!   under `comsol62_stored_solution` in the data file. The 50 um air-gap case is not stored.
 //! - Date read: 2026-12-17.
 
 use crate::common::*;
@@ -68,10 +73,19 @@ struct ChipCoolingRef {
     t_chip_with_radiation_c: f64,
 }
 
+/// Stored COMSOL 6.2 solutions of `chip_cooling`: maximum solid (chip) temperature without and with
+/// surface-to-surface radiation.
+#[derive(Deserialize)]
+struct ChipCoolingStored62 {
+    t_max_solid_no_radiation_c: f64,
+    t_max_solid_with_radiation_c: f64,
+}
+
 #[derive(Deserialize)]
 struct ChipCoolingSection {
     model: ChipCoolingModel,
     reference: ChipCoolingRef,
+    comsol62_stored_solution: ChipCoolingStored62,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +226,29 @@ fn comsol_chip_cooling_base_air_gap_and_radiation() {
         t_base - t_rad > 6.0 && t_base - t_rad < 16.0,
         "radiation cooling delta T = {:.2} K (COMSOL -10 K)",
         t_base - t_rad
+    );
+
+    // Stored COMSOL 6.2 solutions: maximum solid temperature 86.18665 degC without and 76.61223 degC with
+    // radiation (radiation lowers it by 9.574 K). Same 5 K tolerance on the temperatures as above: the lumped
+    // network uses one effective film coefficient for the 3D conjugate duct flow and the chip node is the
+    // chip mean, whereas COMSOL reports the maximum over the solid. The reduction by radiation is compared
+    // within 3 K, about 30% of 9.6 K, the uncertainty of the effective radiating envelope area chosen above.
+    let st = &ds.chip_cooling.comsol62_stored_solution;
+    println!(
+        "chip_cooling vs stored COMSOL 6.2: base {t_base:.2} C ({:.2} C), radiation {t_rad:.2} C ({:.2} C), \
+         reduction {:.2} K ({:.2} K)",
+        st.t_max_solid_no_radiation_c,
+        st.t_max_solid_with_radiation_c,
+        t_base - t_rad,
+        st.t_max_solid_no_radiation_c - st.t_max_solid_with_radiation_c
+    );
+    close(t_base, st.t_max_solid_no_radiation_c, 5.0, "chip_cooling base vs stored COMSOL 6.2 [C]");
+    close(t_rad, st.t_max_solid_with_radiation_c, 5.0, "chip_cooling radiation vs stored COMSOL 6.2 [C]");
+    close(
+        t_base - t_rad,
+        st.t_max_solid_no_radiation_c - st.t_max_solid_with_radiation_c,
+        3.0,
+        "chip_cooling radiation reduction vs stored COMSOL 6.2 [K]",
     );
 }
 

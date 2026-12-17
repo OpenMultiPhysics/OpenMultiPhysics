@@ -20,6 +20,19 @@
         "n_prime": 0.16
       },
       "comsol_neuber_swt_cycles": 4957.55,
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.259; evaluated with 6.2.0.339)",
+        "model": "Application Library model cylinder_with_hole_elastic (also published at https://www.comsol.com/model/13497)",
+        "date_read": "2026-12-17",
+        "performance": "none published for the stored solution",
+        "cycles_to_failure_neuber": 4957.316078230668,
+        "cycles_to_failure_location_mm": [9.998717658967836, 95.11139267588781, 49.8366410074316],
+        "cycles_to_failure_cap": 1.0e8,
+        "peak_von_mises_mpa": 662.92957,
+        "peak_von_mises_location_mm": [11.435337, 99.51878, 50.0],
+        "note": "The minimum cycles to failure and the maximum von Mises stress come from two separate stored plots and sit at different mesh vertices (plot vertices, not integration points)."
+      },
       "performance": "COMSOL 6.4: Intel 12th-gen Core (6 cores), 31,326 DOFs + 1,881 fatigue internal DOFs, ~1 s structural + ~1 s fatigue, 3.3 GB RAM"
     },
     "cylinder_with_hole_plastic": {
@@ -49,6 +62,27 @@
       ],
       "analytical_binned_damage": 0.184,
       "comsol_binned_damage": 0.182,
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.259; evaluated with 6.2.0.339)",
+        "model": "Application Library model cycle_counting_benchmark (also published at https://www.comsol.com/model/14519)",
+        "date_read": "2026-12-17",
+        "performance": "none published for the stored solution",
+        "fatigue_usage_factor": 0.18239355,
+        "load_history_mpa": [-20.0, 10.0, -30.0, 50.0, -10.0, 30.0, -40.0, 40.0, -20.0],
+        "sa_range_mpa": [15.0, 45.0],
+        "n_sa_bins": 7,
+        "sm_range_mpa": [-10.0, 10.0],
+        "n_sm_bins": 5,
+        "relative_usage_per_cycle": [
+          { "sa": 20.0, "sm": 10.0, "fraction": 0.22280595 },
+          { "sa": 30.0, "sm": 10.0, "fraction": 0.18872438 },
+          { "sa": 40.0, "sm": 10.0, "fraction": 0.46320802 },
+          { "sa": 45.0, "sm": 5.0, "fraction": 0.11733327 },
+          { "sa": 40.0, "sm": 0.0, "fraction": 0.00792838 }
+        ],
+        "note": "Relative fatigue usage of the counted bins (fractions of the usage factor, sum 1). The cycles (15, -5) and (20, -10) lie in bins of infinite life (above 1e8 cycles) and carry no usage. Bin edges: amplitude 15 to 45 MPa in 7 equal bins, mean stress -10 to 10 MPa in 5 equal bins."
+      },
       "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 846 DOFs + 83 internal DOFs, 0.82 s, 2.77 GB RAM"
     }
   }

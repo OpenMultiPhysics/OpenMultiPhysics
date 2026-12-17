@@ -22,6 +22,15 @@
 //!    - Reference results: COMSOL PCE Sobol first-order `[0.3023, 0.4432, 8.9e-5]`, total
 //!      `[0.5567, 0.4433, 0.2544]`, mean `3.5199`, std `3.6022`; exact analytic Sobol first-order
 //!      `[0.313905, 0.442411, 0.0]`, total `[0.557589, 0.442411, 0.243684]`, mean `3.5`, std `3.72083`.
+//! 3. **COMSOL Multiphysics 6.2 Application Library model `ishigami_function_uncertainty_quantification`**
+//!    (model saved with 6.2.0.260), stored solution evaluated with COMSOL 6.2.0.339 on 2026-12-17; the
+//!    same model is published at https://www.comsol.com/model/103131. The stored PCE Sobol indices
+//!    (first order `[0.30232, 0.44318, 8.9e-5]`, total `[0.55669, 0.44332, 0.25442]`) and moments
+//!    (mean `3.51994`, std `3.60217`) agree with the 6.4 values above to the digits published there.
+//!    The 6.2 model also stores a direct Monte Carlo study of 10,000 samples (mean `3.45382`, std
+//!    `3.69586`) and a screening study (MOAT mean `[7.704, 7.875, 6.249]`, std `[6.249, 7.875, 6.249]`).
+//!    The analytic indices stay the primary reference; the COMSOL estimates are reported beside them.
+//!    No run time is published for the stored solution.
 //!
 //! Tolerances:
 //! - `wb_mech_104`: `omp::pde::topopt` uses bilinear Q4 elements with modified SIMP ($p = 3$),
@@ -34,7 +43,12 @@
 //! - `ishigami_uq`: Legendre PCE (`N = 1024`, degree 9-11) agrees with exact analytic Sobol indices
 //!   within 0.002 and with COMSOL's surrogate estimates within 0.015 (COMSOL's own surrogate error
 //!   relative to analytic is 0.0116 on $S_1$ and 0.0107 on $S_{T3}$). Convergence is also checked
-//!   between `N = 256` and `N = 1024` (PCE) and `N_b = 1024` vs `4096` (Saltelli QMC).
+//!   between `N = 256` and `N = 1024` (PCE) and `N_b = 1024` vs `4096` (Saltelli QMC). The stored 6.2
+//!   PCE indices must themselves lie within 0.012 of the analytic ones (their observed error is
+//!   0.0116 at most), and the stored direct Monte Carlo mean and std are compared with the analytic
+//!   values and with the omp PCE moments within 3 standard errors of a 10,000-sample estimate
+//!   (`std / sqrt(N)` for the mean and `std * sqrt((kurtosis - 1) / (4 N))` for the std, with the
+//!   Ishigami kurtosis 3.5 from numerical integration).
 
 use crate::common::*;
 use omp::opt::engine::sobol_saltelli;
@@ -90,10 +104,35 @@ struct IshigamiRef {
     analytic_sobol_total: [f64; 3],
 }
 
+/// PCE results evaluated from the stored COMSOL 6.2 solution.
+#[derive(Deserialize)]
+struct Comsol62Pce {
+    mean: f64,
+    std: f64,
+    sobol_first: [f64; 3],
+    sobol_total: [f64; 3],
+}
+
+/// Direct Monte Carlo statistics evaluated from the stored COMSOL 6.2 solution.
+#[derive(Deserialize)]
+struct Comsol62DirectMc {
+    n_samples: usize,
+    mean: f64,
+    std: f64,
+}
+
+/// Values evaluated from the stored COMSOL 6.2 solution of the Ishigami model.
+#[derive(Deserialize)]
+struct Comsol62Ishigami {
+    pce: Comsol62Pce,
+    direct_mc: Comsol62DirectMc,
+}
+
 #[derive(Deserialize)]
 struct IshigamiCase {
     model: IshigamiModel,
     reference: IshigamiRef,
+    comsol62_stored_solution: Comsol62Ishigami,
 }
 
 #[derive(Deserialize)]
@@ -263,6 +302,32 @@ fn comsol_ishigami_sobol_indices_and_moments() {
     assert_rel_close(mean_fine, r.comsol_pce_mean, 0.01, "PCE mean vs COMSOL 6.4");
     assert_rel_close(std_fine, r.comsol_pce_std, 0.04, "PCE std vs COMSOL 6.4");
 
+    // Stored COMSOL 6.2 solution, reported beside the analytic values: its PCE estimates must sit
+    // within their own surrogate error of the analytic moments and indices (largest observed
+    // deviations: S_1 0.0116, S_T3 0.0107; mean 0.6 %, std 3.2 %), then omp is compared with them.
+    let c62 = &ds.ishigami_uq.comsol62_stored_solution;
+    assert_rel_close(c62.pce.mean, r.analytic_mean, 0.01, "COMSOL 6.2 stored PCE mean vs analytic");
+    assert_rel_close(c62.pce.std, r.analytic_std, 0.04, "COMSOL 6.2 stored PCE std vs analytic");
+    assert_rel_close(mean_fine, c62.pce.mean, 0.01, "PCE mean vs COMSOL 6.2 stored PCE mean");
+    assert_rel_close(std_fine, c62.pce.std, 0.04, "PCE std vs COMSOL 6.2 stored PCE std");
+    for j in 0..3 {
+        close(c62.pce.sobol_first[j], r.analytic_sobol_first[j], 0.012, &format!("COMSOL 6.2 stored S_{} vs analytic", j + 1));
+        close(c62.pce.sobol_total[j], r.analytic_sobol_total[j], 0.012, &format!("COMSOL 6.2 stored S_T{} vs analytic", j + 1));
+    }
+
+    // Stored direct Monte Carlo study (independent random samples, so its sampling error is
+    // statistical). 3 standard errors at N = 10,000: 3 * 3.72 / 100 = 0.112 on the mean and
+    // 3 * 3.72 * sqrt((3.5 - 1) / 40,000) = 0.088 on the std; the omp PCE moments are within 0.001 /
+    // 0.005 of the analytic values (checked above), so the same bounds apply to them.
+    let mc = &c62.direct_mc;
+    let n_mc = mc.n_samples as f64;
+    let se_mean = r.analytic_std / n_mc.sqrt();
+    let se_std = r.analytic_std * ((3.5 - 1.0) / (4.0 * n_mc)).sqrt();
+    close(mc.mean, r.analytic_mean, 3.0 * se_mean, "COMSOL 6.2 stored direct MC mean vs analytic");
+    close(mc.std, r.analytic_std, 3.0 * se_std, "COMSOL 6.2 stored direct MC std vs analytic");
+    close(mean_fine, mc.mean, 3.0 * se_mean, "PCE mean vs COMSOL 6.2 stored direct MC mean");
+    close(std_fine, mc.std, 3.0 * se_std, "PCE std vs COMSOL 6.2 stored direct MC std");
+
     let sobol_pce = pce_fine.sobol_indices();
     for j in 0..3 {
         let (s1, st) = sobol_pce[j];
@@ -271,6 +336,10 @@ fn comsol_ishigami_sobol_indices_and_moments() {
         // COMSOL 6.4 surrogate deviates from analytic by up to 0.0116 on S_1 and 0.0107 on S_T3.
         close(s1, r.comsol_sobol_first[j], 0.015, &format!("PCE S_{} vs COMSOL 6.4", j + 1));
         close(st, r.comsol_sobol_total[j], 0.015, &format!("PCE S_T{} vs COMSOL 6.4", j + 1));
+        // Same bound against the stored COMSOL 6.2 indices: 0.0116 (their error against analytic)
+        // + 0.002 (omp PCE error against analytic) = 0.0136 < 0.015.
+        close(s1, c62.pce.sobol_first[j], 0.015, &format!("PCE S_{} vs COMSOL 6.2 stored", j + 1));
+        close(st, c62.pce.sobol_total[j], 0.015, &format!("PCE S_T{} vs COMSOL 6.2 stored", j + 1));
     }
 
     // Independent Saltelli-Jansen QMC Sobol estimator at N_b = 1024 and N_b = 4096.

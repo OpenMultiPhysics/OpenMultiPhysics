@@ -56,6 +56,31 @@
       "analytic_std": 3.7208316192,
       "analytic_sobol_first": [0.313905, 0.442411, 0.0],
       "analytic_sobol_total": [0.557589, 0.442411, 0.243684]
+    },
+    "comsol62_stored_solution": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.2 (model saved with 6.2.0.260; evaluated with 6.2.0.339)",
+      "model": "Application Library model ishigami_function_uncertainty_quantification (also published at https://www.comsol.com/model/103131)",
+      "date_read": "2026-12-17",
+      "performance": "none published for the stored solution",
+      "note": "Ishigami function with a = 7, b = 0.1 and X1, X2, X3 uniform on (-pi, pi). The PCE surrogate and its Sobol indices, the screening (MOAT) study and the direct Monte Carlo study are stored in the model; nothing was re-solved.",
+      "pce": {
+        "mean": 3.5199397291999652,
+        "std": 3.6021674134172206,
+        "surrogate_training_error": 0.002441265338259868,
+        "sobol_first": [0.30231641196721065, 0.443182791580741, 8.896306160360149e-5],
+        "sobol_total": [0.5566928481741228, 0.4433213407684999, 0.25442063412387295]
+      },
+      "moat": {
+        "note": "Screening study with 16 model evaluations; this test runs no Morris screening, so these values are recorded only.",
+        "mean": [7.704054111593105, 7.875, 6.2487961033331185],
+        "std": [6.2487961033331185, 7.875, 6.248796103333118]
+      },
+      "direct_mc": {
+        "n_samples": 10000,
+        "mean": 3.453822175328607,
+        "std": 3.69586448611506
+      }
     }
   }
 }

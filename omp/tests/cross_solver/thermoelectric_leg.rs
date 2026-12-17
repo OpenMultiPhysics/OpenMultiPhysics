@@ -14,6 +14,11 @@
 //!
 //! Reference provenance:
 //! - Solver: COMSOL Multiphysics 6.4 (6.4.0.258).
+//! - Single leg, stored solution: COMSOL Multiphysics 6.2 Application Library model thermoelectric_leg,
+//!   evaluated with COMSOL 6.2.0.339 on 2026-12-17 (nothing re-solved); the same model is published at
+//!   https://www.comsol.com/model/thermoelectric-leg-16365. It gives 49.104378 mV at the top electrode and a
+//!   cold-end temperature of -60.919765 degC (bottom held at 0 degC), recorded under
+//!   `comsol62_stored_solution` in the data file.
 //! - Single leg: https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.thermoelectric_leg/models.heat.thermoelectric_leg.pdf
 //!   (https://www.comsol.com/model/thermoelectric-leg-16365).
 //! - 3D cooler: https://www.comsol.com/model/thermoelectric-cooler-30611
@@ -57,10 +62,19 @@ struct SingleLegRef {
     analytic_1d_voltage_range_mv: [f64; 2],
 }
 
+/// Stored COMSOL 6.2 solution of the single leg: voltage at the top electrode and the temperature at
+/// the cold (top) end, with the bottom held at 0 degC.
+#[derive(Deserialize)]
+struct SingleLegStored62 {
+    top_voltage_v: f64,
+    t_cold_end_degc: f64,
+}
+
 #[derive(Deserialize)]
 struct SingleLegSection {
     model: SingleLegModel,
     reference: SingleLegRef,
+    comsol62_stored_solution: SingleLegStored62,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +278,27 @@ fn thermoelectric_leg_agrees_with_comsol() {
         rel(v_eff_mv, rref.top_voltage_mv) < 0.025,
         "single-leg voltage with Cu Seebeck offset {v_eff_mv:.3} mV does not agree with COMSOL 6.4 ({:.1} mV) within 2.5%",
         rref.top_voltage_mv
+    );
+
+    // Stored COMSOL 6.2 solution: 49.104378 mV at the top electrode and a cold end at -60.919765 degC, i.e.
+    // a temperature difference of 60.919765 K across the leg (bottom at 0 degC). Same 1% tolerance as the
+    // printed voltage: the lumped leg is exact 1D conduction, Joule and Peltier heat, and the 0.1 mm copper
+    // electrodes (Seebeck 6.5 uV/K) are neglected, which the module header bounds at 1% for the Bi2Te3 core alone.
+    // The closed form for this leg gives dT = 60.892 K and V = 49.088 mV, both inside the tolerance.
+    let st = &ds.single_leg.comsol62_stored_solution;
+    let v_stored_mv = 1e3 * st.top_voltage_v;
+    let dt_stored_k = (m.t_hot_k - 273.15) - st.t_cold_end_degc; // bottom (hot) end is 0 degC
+    println!(
+        "stored COMSOL 6.2 single leg: V = {v_stored_mv:.4} mV (omp {v_fine_mv:.4} mV), \
+         dT = {dt_stored_k:.4} K (omp {dt_leg:.4} K)"
+    );
+    assert!(
+        rel(v_fine_mv, v_stored_mv) < 0.01,
+        "single-leg voltage {v_fine_mv:.4} mV does not agree with stored COMSOL 6.2 ({v_stored_mv:.4} mV) within 1%"
+    );
+    assert!(
+        rel(dt_leg, dt_stored_k) < 0.01,
+        "single-leg temperature difference {dt_leg:.4} K does not agree with stored COMSOL 6.2 ({dt_stored_k:.4} K) within 1%"
     );
 }
 

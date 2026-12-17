@@ -97,5 +97,66 @@
       "armor_loss_kw_km": 6.7678,
       "phase_r_ac_mohm_km": 59.146
     }
+  },
+  "comsol62_stored_solution": {
+    "solver": "COMSOL Multiphysics",
+    "version": "6.2 (models saved with 6.2.0.260; evaluated with 6.2.0.339)",
+    "model": "Application Library models submarine_cable_05_bonding_inductive and submarine_cable_06_thermal_effects (also published at https://www.comsol.com/model/cable-tutorial-series-43431)",
+    "date_read": "2026-12-17",
+    "part05_bonding_50hz": {
+      "units": "losses W/km, phase_r_ac mohm/km, phase_l mH/km, screen voltages V (abs of the coil voltage of screens 1, 2, 3)",
+      "solid": {
+        "phase_loss_w_km": 47043.640177097885,
+        "screen_loss_w_km": 12946.839267738975,
+        "phase_r_ac_mohm_km": 52.50692780897537,
+        "phase_l_mh_km": 0.4190979974149428
+      },
+      "single_point": {
+        "phase_loss_w_km": 47123.10986241424,
+        "screen_loss_w_km": 2934.4015555076744,
+        "phase_r_ac_mohm_km": 45.327560062424254,
+        "phase_l_mh_km": 0.43251535492745286,
+        "screen_voltage_v": [472.8902378094413, 472.88933088674014, 472.89070642084926]
+      },
+      "cross_bonding": {
+        "phase_loss_w_km": 47123.10986241418,
+        "screen_loss_w_km": 2934.4015555135197,
+        "phase_r_ac_mohm_km": 45.32756006241566,
+        "phase_l_mh_km": 0.4325153549274233,
+        "screen_voltage_v": [157.62999178394332, 157.62999054144186, 157.63010938009467]
+      }
+    },
+    "part06_thermal_effects": {
+      "units": "losses W/km, phase_r_ac mohm/km, phase_l mH/km, temperatures degC",
+      "variants_in_stored_order": ["plain 2D", "2.5D", "2.5D + Milliken", "one-way induction heating", "linear-resistivity phases", "coupled induction heating", "preset Rac"],
+      "phase_loss_w_km": [47042.610113835595, 47216.42117003003, 43190.436241610834, 47042.61011382737, 58434.949879202715, 58108.21826798352, 57807.383491159286],
+      "screen_loss_w_km": [12945.405281834246, 15038.361305338643, 15553.201875969917, 12945.405281740013, 13046.609955135993, 11246.266713131572, 11541.32324332004],
+      "armor_loss_w_km": [7588.892487252046, 358.7784672151039, 371.7618072191723, 7588.892487174013, 7658.714680279714, 6767.829161296835, 6970.771895097756],
+      "phase_r_ac_mohm_km": {
+        "plain 2D": 52.50753100701922,
+        "2.5D": 48.651924707023184,
+        "2.5D + Milliken": 45.934203791946544,
+        "coupled induction heating": 59.1460517946084,
+        "preset Rac": 59.30051768870206
+      },
+      "phase_r_dc_analytic_mohm_km": {
+        "20 degC": 33.55704697986577,
+        "90 degC": 42.639597315436234
+      },
+      "phase_l_mh_km": {
+        "plain 2D": 0.4190894617046383,
+        "2.5D": 0.43500354033562355,
+        "2.5D + Milliken": 0.4394877607987989,
+        "coupled induction heating": 0.42772410117771786,
+        "preset Rac": 0.4309843884999104
+      },
+      "temperature_degc": {
+        "phases": 89.40399780508868,
+        "screens": 82.65451940615975,
+        "armor": 70.12728011686212
+      },
+      "armor_average_temperature_degc_preset_rac": 70.30765167250497,
+      "notes": "The test asserts the plain 2D (solid bonding, 20 degC) values and the coupled induction heating values (losses, phase_r_ac, temperatures). The 2.5D variants use an axial twist treatment that the planar 2D solver does not have, and the one-way, linear-resistivity and preset Rac variants have no separate counterpart in the test, so they are recorded only."
+    }
   }
 }

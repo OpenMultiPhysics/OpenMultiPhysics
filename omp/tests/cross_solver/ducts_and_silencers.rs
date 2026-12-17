@@ -9,6 +9,15 @@
 //!    - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.eigenmodes_in_muffler/models.aco.eigenmodes_in_muffler.pdf
 //!    - Stadium chamber cross-section ($150\text{ mm}$ square + two $r = 75\text{ mm}$ semicircles).
 //!    - Cutoff modes: COMSOL `635, 1210, 1240, 1467 Hz`.
+//!    - Stored solution: COMSOL Multiphysics 6.2 Application Library model `eigenmodes_in_muffler`,
+//!      stored solution evaluated with COMSOL 6.2.0.339 on 2026-12-17; the same model is published at
+//!      https://www.comsol.com/model/eigenmodes-in-a-muffler-8547. The cut-on frequency
+//!      `sqrt(omega^2 - kz^2 c^2) / (2 pi)` evaluated over the stored modes (out-of-plane wavenumber
+//!      `kz = 15.4611 rad/m`) gives the distinct non-zero cross-section cut-on frequencies
+//!      `635.306, 1209.638, 1239.668, 1467.296, 1792.055, 1899.187, 2256.900 Hz`; the stored set also
+//!      holds the plane wave (0 Hz) and lists each value from `1467 Hz` upward twice (the duplicates are
+//!      identical to 16 digits, so they are repeated entries, not distinct modes). All seven distinct
+//!      values are compared; the first four are the values the model documentation prints.
 //! 2. **COMSOL `aco.helmholtz_resonator_solvers`** (6.4.0.257, gallery 20263):
 //!    - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.helmholtz_resonator_solvers/models.aco.helmholtz_resonator_solvers.pdf
 //!    - Neck $a = 0.01\text{ m}$, $L = 0.05\text{ m}$; spherical cavity $R_v = 0.05\text{ m}$;
@@ -74,9 +83,16 @@ struct MufflerModesRef {
 }
 
 #[derive(Deserialize)]
+struct MufflerModesStored {
+    /// Distinct non-zero transverse cut-on frequencies from the stored solution, ascending [Hz].
+    distinct_nonzero_cutoff_hz_sorted: Vec<f64>,
+}
+
+#[derive(Deserialize)]
 struct MufflerModesCase {
     model: MufflerModesModel,
     reference: MufflerModesRef,
+    comsol62_stored_solution: MufflerModesStored,
 }
 
 #[derive(Deserialize)]
@@ -231,9 +247,24 @@ fn comsol_muffler_cross_section_eigenmodes() {
         vec![],
     );
 
+    // Seven distinct non-zero cut-on frequencies are stored (the next Neumann mode of the stadium
+    // lies near 2370 Hz, well above the seventh at 2257 Hz).
+    let stored = &ds.eigenmodes_in_muffler.comsol62_stored_solution.distinct_nonzero_cutoff_hz_sorted;
+    assert_eq!(stored.len(), 7, "stored distinct cut-on frequency count");
+    // The rounded values printed in the model documentation agree with the stored values.
+    for k in 0..4 {
+        assert_rel_close(
+            stored[k],
+            r.comsol_cutoff_freqs_hz[k],
+            1e-3,
+            &format!("stored vs documented muffler cutoff mode {}", k + 1),
+        );
+    }
+
+    let n_modes = stored.len();
     let f_coarse = solve_2d_neumann_modes(&stadium, 0.015, m.sound_speed_m_s, 4);
-    let f_fine = solve_2d_neumann_modes(&stadium, 0.008, m.sound_speed_m_s, 4);
-    assert_eq!(f_fine.len(), 4, "expected 4 transverse cutoff modes");
+    let f_fine = solve_2d_neumann_modes(&stadium, 0.008, m.sound_speed_m_s, n_modes);
+    assert_eq!(f_fine.len(), n_modes, "expected {n_modes} transverse cutoff modes");
 
     for k in 0..4 {
         assert!(
@@ -243,12 +274,16 @@ fn comsol_muffler_cross_section_eigenmodes() {
             f_coarse[k],
             f_fine[k]
         );
-        // 1.5% tolerance covers P1 linear vs COMSOL quadratic elements and curved semicircle faceting.
+    }
+    // 1.5% tolerance covers P1 linear vs COMSOL quadratic elements and curved semicircle faceting.
+    // For P1 at h = 8 mm the eigenvalue error is about (k h)^2 / 12 (0.9% at the seventh mode,
+    // k = 41 rad/m), i.e. about 0.5% in frequency, so the same tolerance holds for all seven modes.
+    for k in 0..n_modes {
         assert_rel_close(
             f_fine[k],
-            r.comsol_cutoff_freqs_hz[k],
+            stored[k],
             0.015,
-            &format!("muffler cutoff mode {} vs COMSOL 6.4", k + 1),
+            &format!("muffler cutoff mode {} vs COMSOL 6.2 stored solution", k + 1),
         );
     }
 }

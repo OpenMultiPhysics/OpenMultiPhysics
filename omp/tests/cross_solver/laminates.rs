@@ -14,11 +14,15 @@
 //!     https://doc.comsol.com/6.4/doc/com.comsol.help.models.compmat.laminated_shell_material_characteristics/models.compmat.laminated_shell_material_characteristics.pdf
 //!   - `compmat.composite_cylinder_buckling`:
 //!     https://doc.comsol.com/6.4/doc/com.comsol.help.models.compmat.composite_cylinder_buckling/models.compmat.composite_cylinder_buckling.pdf
+//! - COMSOL Multiphysics 6.2 Application Library model `laminated_shell_material_characteristics`,
+//!   stored solution evaluated with COMSOL 6.2.0.339 on 2026-12-17; the same model is published at
+//!   https://www.comsol.com/model/67691 (model saved with 6.2.0.260). The stored extensional and
+//!   bending flexibility and stiffness matrices of the eight-ply laminate are compared in full.
 //! - Date read: 2026-12-17.
 //! - Published performance metrics (informational only; never asserted on): COMSOL
 //!   `composite_cylinder_buckling` 116 s / 20 GB (56,976 DOFs, 2x EPYC 7301, 16 cores);
 //!   `failure_prediction_in_a_layered_shell` 3.2 s; `laminated_shell_material_characteristics`
-//!   12.0 s; MAPDL VM82 none published.
+//!   12.0 s; MAPDL VM82 none published; the 6.2 stored solution has no run time.
 //!
 //! Note on failure criteria:
 //! `omp::comp::evaluate_ply_failure` evaluates Tsai-Wu, Tsai-Hill, Hashin 2D, Puck 2D, Max Stress,
@@ -65,9 +69,19 @@ struct FlexRef {
     a66: f64,
 }
 
+/// Matrices evaluated from the stored COMSOL 6.2 solution of the eight-ply laminate (SI units).
+#[derive(Deserialize)]
+struct Comsol62Laminate {
+    extensional_flexibility_m_per_n: [[f64; 3]; 3],
+    bending_flexibility_per_n_m: [[f64; 3]; 3],
+    extensional_stiffness_n_per_m: [[f64; 3]; 3],
+    bending_stiffness_n_m: [[f64; 3]; 3],
+}
+
 #[derive(Deserialize)]
 struct CharCaseRef {
     flexibility_m_per_n: FlexRef,
+    comsol62_stored_solution: Comsol62Laminate,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +135,46 @@ fn make_ply_mat(e1: f64, e2: f64, g12: f64, nu12: f64, xt: f64, xc: f64, yt: f64
         yield_stress: None,
         hardening_modulus: None,
         plasticity_kind: PlasticityKind::None,
+    }
+}
+
+/// Eight-ply `[0/60/-60/0]s` laminate of the COMSOL laminated-shell characteristics model:
+/// ply t = 0.1 mm, E1 = 213 GPa, E2 = 8.2 GPa, G12 = 3.2 GPa, nu12 = 0.3.
+fn eight_ply_laminate() -> LaminateLayup {
+    let mat = make_ply_mat(213.0e9, 8.2e9, 3.2e9, 0.3, 1e9, 1e9, 50e6, 200e6, 50e6);
+    let layers: Vec<PlyLayer> = [0.0, 60.0, -60.0, 0.0]
+        .iter()
+        .map(|&ang| PlyLayer { thickness: 1.0e-4, angle_deg: ang, material: mat.clone() })
+        .collect();
+    LaminateLayup { layers, symmetric: true, offset: 0.0 }
+}
+
+/// Upper-left (`r0 = 0`) or lower-right (`r0 = 3`) 3x3 block of a 6x6 laminate matrix.
+fn block3(m: &[[f64; 6]; 6], r0: usize) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = m[r0 + i][r0 + j];
+        }
+    }
+    out
+}
+
+/// Compares every entry of two 3x3 matrices against `rel_tol` times the largest reference entry,
+/// so that the zero in-plane coupling terms of a balanced laminate are checked too.
+fn assert_matrix_close(got: &[[f64; 3]; 3], exp: &[[f64; 3]; 3], rel_tol: f64, label: &str) {
+    let scale = exp.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+    for i in 0..3 {
+        for j in 0..3 {
+            let err = (got[i][j] - exp[i][j]).abs();
+            assert!(
+                got[i][j].is_finite() && err <= rel_tol * scale,
+                "{label}[{i}][{j}]: got = {:.12e}, expected = {:.12e}, err / max|entry| = {:.3e} > {rel_tol:.1e}",
+                got[i][j],
+                exp[i][j],
+                err / scale,
+            );
+        }
     }
 }
 
@@ -234,13 +288,7 @@ fn comsol_layered_shell_ply_stresses_and_failure_indices_match() {
 #[test]
 fn comsol_eight_ply_laminate_flexibility_matrix_matches() {
     let ds = load_dataset();
-    // 8-ply [0/60/-60/0]s, ply_t = 0.1 mm, E1 = 213 GPa, E2 = 8.2 GPa, G12 = 3.2 GPa, nu12 = 0.3.
-    let mat = make_ply_mat(213.0e9, 8.2e9, 3.2e9, 0.3, 1e9, 1e9, 50e6, 200e6, 50e6);
-    let layers: Vec<PlyLayer> = [0.0, 60.0, -60.0, 0.0]
-        .iter()
-        .map(|&ang| PlyLayer { thickness: 1.0e-4, angle_deg: ang, material: mat.clone() })
-        .collect();
-    let layup = LaminateLayup { layers, symmetric: true, offset: 0.0 };
+    let layup = eight_ply_laminate();
     let abd = compute_abd(&layup).expect("compute 8-ply ABD");
 
     let fref = &ds.comsol_laminated_shell_characteristics.flexibility_m_per_n;
@@ -248,6 +296,35 @@ fn comsol_eight_ply_laminate_flexibility_matrix_matches() {
     assert_rel_close(abd.compliance[0][1], fref.a12, 0.002, "8-ply flexibility a12 vs COMSOL -3.697e-9");
     assert_rel_close(abd.compliance[1][1], fref.a22, 0.002, "8-ply flexibility a22 vs COMSOL 2.010e-8");
     assert_rel_close(abd.compliance[2][2], fref.a66, 0.002, "8-ply flexibility a66 vs COMSOL 5.593e-8");
+}
+
+#[test]
+fn comsol62_eight_ply_laminate_full_matrices_agree_with_stored_solution() {
+    let ds = load_dataset();
+    let s = &ds.comsol_laminated_shell_characteristics.comsol62_stored_solution;
+    let layup = eight_ply_laminate();
+    let abd = compute_abd(&layup).expect("compute 8-ply ABD");
+
+    // Both codes evaluate the same closed-form classical laminate theory (reduced stiffness Q,
+    // rotated Q-bar, A = sum Q-bar t, D = sum Q-bar (z2^3 - z1^3) / 3 for the layup
+    // [0/60/-60/0]s stacked bottom to top), so the only difference is floating-point round-off in
+    // the 3x3 sums and inversions (condition number of A and D below 1e2). 1e-8 of the largest
+    // matrix entry bounds that round-off with a wide margin, and it also checks the entries that
+    // COMSOL stores as exact or round-off zeros (A13, A23, a13, a23).
+    let tol = 1e-8;
+    assert_matrix_close(&abd.a, &s.extensional_stiffness_n_per_m, tol, "A (N/m)");
+    assert_matrix_close(&abd.d, &s.bending_stiffness_n_m, tol, "D (N m)");
+    assert_matrix_close(&block3(&abd.compliance, 0), &s.extensional_flexibility_m_per_n, tol, "a (m/N)");
+    assert_matrix_close(&block3(&abd.compliance, 3), &s.bending_flexibility_per_n_m, tol, "d (1/(N m))");
+
+    // The layup is symmetric about the mid-plane: the bending-extension coupling B vanishes (COMSOL
+    // stores exactly 0). Its round-off scale is A * h * 1e-16 ~ 1e-11 N; allow 1e-9 of A * h.
+    let b_scale = abd.a.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs())) * abd.total_thickness;
+    for (i, row) in abd.b.iter().enumerate() {
+        for (j, &bij) in row.iter().enumerate() {
+            assert!(bij.abs() <= 1e-9 * b_scale, "B[{i}][{j}] = {bij:.3e} N should vanish for a symmetric layup");
+        }
+    }
 }
 
 #[test]

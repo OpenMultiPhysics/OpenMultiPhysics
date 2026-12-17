@@ -16,9 +16,13 @@
 //!     https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.frequency_shift_temperature_changes/models.sme.frequency_shift_temperature_changes.pdf
 //!   - Gallery 153011 (AGARD 445.6 wing — archived gap):
 //!     https://www.comsol.com/model/aeroelastic-simulations-of-an-agard-4456-wing-153011
+//! - COMSOL Multiphysics 6.2 Application Library model `random_vibration_deep_beam`, stored solution
+//!   evaluated with COMSOL 6.2.0.339 on 2026-12-17; the same model is published at
+//!   https://www.comsol.com/model/75611 (model saved with 6.2.0.260). Its first 12 eigenfrequencies and
+//!   the stored displacement PSD curve are compared (see the deep-beam test).
 //! - Date read: 2026-12-17.
 //! - Published performance metrics (informational only; never asserted on): recorded in
-//!   `data/modes_and_random_vibration.json`.
+//!   `data/modes_and_random_vibration.json`; none published for the 6.2 stored solution.
 //!
 //! Capability gap notes:
 //! - Rotating-frame modal spin-softening/Coriolis (`sme.rotating_blade` at 3000 rpm): `StudyKind::Modal`
@@ -44,12 +48,22 @@ struct Vm68Ref {
     target_modes_hz: [f64; 2],
 }
 
+/// Values evaluated from the stored COMSOL 6.2 solution of the deep beam.
+#[derive(Deserialize)]
+struct Comsol62DeepBeam {
+    eigenfrequencies_hz: Vec<f64>,
+    tabulated_max_disp_psd_mm2_hz: f64,
+    /// `[frequency Hz, displacement PSD mm^2/Hz]` rows of the stored PSD table.
+    psd_table_mm2_hz: Vec<[f64; 2]>,
+}
+
 #[derive(Deserialize)]
 struct DeepBeamRef {
     comsol_freq_hz: f64,
     target_freq_hz: f64,
     comsol_peak_disp_psd_mm2_hz: f64,
     target_peak_disp_psd_mm2_hz: f64,
+    comsol62_stored_solution: Comsol62DeepBeam,
 }
 
 #[derive(Deserialize)]
@@ -193,16 +207,56 @@ fn comsol_random_vibration_deep_beam_matches_mode_and_peak_psd() {
         (bld, bm)
     };
 
-    // 1. Modal frequency check against COMSOL 42.66 Hz / NAFEMS 42.65 Hz.
+    // 1. Modal frequency check against COMSOL 42.66 Hz / NAFEMS 42.65 Hz. Nine modes cover the
+    // first nine COMSOL eigenfrequencies (bending pair, torsion, axial, 2nd bending pair, 3rd
+    // torsion, 3rd bending pair).
     let (bld_m, _) = build_beam();
     let mut prj_m = bld_m.p;
     prj_m.study.kind = StudyKind::Modal;
     prj_m.study.gravity = [0.0; 3];
-    prj_m.study.n_modes = 4;
+    prj_m.study.n_modes = 9;
     let rm = run(&prj_m, 0);
-    let f1 = rm.modes.iter().map(|m| m.freq).find(|&f| f > 10.0).expect("deep beam mode 1");
+    let mut freqs: Vec<f64> = rm.modes.iter().map(|m| m.freq).filter(|&f| f > 10.0).collect();
+    freqs.sort_by(|a, b| a.total_cmp(b));
+    assert!(freqs.len() >= 9, "deep beam expected 9 modes above 10 Hz, got {freqs:?}");
+    let f1 = freqs[0];
     assert_rel_close(f1, ds.comsol_random_vibration_deep_beam.comsol_freq_hz, 0.025, "deep beam f1 vs COMSOL 42.66 Hz");
     assert_rel_close(f1, ds.comsol_random_vibration_deep_beam.target_freq_hz, 0.025, "deep beam f1 vs NAFEMS 42.65 Hz");
+
+    // Higher modes against the stored COMSOL 6.2 eigenfrequencies (sorted, so index k pairs with
+    // index k). Tolerances per mode family:
+    // - bending pair (y and z, 42.66 Hz): 2.5 %, as for f1 above.
+    // - first torsion 71.51 Hz and first axial 125.51 Hz: the closed forms
+    //   f = sqrt(G J / (rho I_p)) / (4 L) = 71.25 Hz (Saint-Venant J = 0.1408 a^4, as in the beam
+    //   section) and f = sqrt(E / rho) / (4 L) = 125.0 Hz (fixed-free rod) lie 0.4 % below COMSOL;
+    //   the discretization error of 50 linear elements for these long-wave modes is far smaller
+    //   than the remaining 1.1 %, so 1.5 % covers both.
+    // - second and third bending pairs (150.32 / 299.79 Hz): shear-deformable (Timoshenko, k = 5/6)
+    //   theory for the simply supported span gives 147.8 / 282.4 Hz, i.e. 1.7 % / 5.8 % below
+    //   COMSOL, so 3 % and 7.5 % keep about 1.3 % and 1.7 % of margin for the 50-element mesh.
+    // - the third torsion mode (221.62 Hz, index 6) is skipped: the 1D Saint-Venant torsion model
+    //   (3 x 71.25 = 213.8 Hz) lies 3.5 % below it, which is not a discretization effect, so
+    //   it would need a tolerance unrelated to those of the other modes.
+    let stored = &ds.comsol_random_vibration_deep_beam.comsol62_stored_solution;
+    assert!(stored.eigenfrequencies_hz.len() >= 9);
+    let mode_checks: [(usize, f64, &str); 8] = [
+        (0, 0.025, "bending 1 (plane 1)"),
+        (1, 0.025, "bending 1 (plane 2)"),
+        (2, 0.015, "torsion 1"),
+        (3, 0.015, "axial 1"),
+        (4, 0.03, "bending 2 (plane 1)"),
+        (5, 0.03, "bending 2 (plane 2)"),
+        (7, 0.075, "bending 3 (plane 1)"),
+        (8, 0.075, "bending 3 (plane 2)"),
+    ];
+    for (k, tol, what) in mode_checks {
+        assert_rel_close(
+            freqs[k],
+            stored.eigenfrequencies_hz[k],
+            tol,
+            &format!("deep beam mode {} ({what}) vs COMSOL 6.2 stored eigenfrequency", k + 1),
+        );
+    }
 
     // 2. Frequency-domain harmonic sweep with equivalent modal uniform load (total 1e6 * L = 1e7 N
     // distributed along the beam via `all` nodes; for first sine mode, uniform load q gives peak
@@ -242,6 +296,42 @@ fn comsol_random_vibration_deep_beam_matches_mode_and_peak_psd() {
         0.10,
         "deep beam peak displacement PSD vs NAFEMS 180.90 mm^2/Hz",
     );
+
+    // 3. Line shape of the displacement PSD against the stored COMSOL 6.2 table. The curve is
+    // compared as S(f) / S_peak against the detuning r = f / f1 of each model, so the amplitude
+    // scale (load distribution, 4 % above) and the small eigenfrequency difference between the two
+    // models drop out, and what remains is the damping (zeta = alpha / (2 w) + beta w / 2 = 0.02 at
+    // f1, with zero slope in w there, so the f1 offset does not change zeta at the peak) and the mode
+    // shape. A 5 % tolerance corresponds to a 5 % difference in the damping ratio away from the
+    // peak (S / S_peak is proportional to zeta there) and 7 % close to it; the contribution of
+    // the third bending mode at midspan is below 0.1 % of the first mode in this band.
+    let f1_c = stored.eigenfrequencies_hz[0];
+    let peak_c = stored.tabulated_max_disp_psd_mm2_hz;
+    let psd_omp: Vec<f64> = spec.data.iter().map(|d| (d * 1000.0).powi(2)).collect();
+    let peak_omp = psd_omp.iter().cloned().fold(0.0f64, f64::max);
+    let interp = |x: f64| -> f64 {
+        let fq = &spec.freq;
+        assert!(x >= fq[0] && x <= fq[fq.len() - 1], "frequency {x:.3} Hz outside the swept range");
+        let i = fq.partition_point(|&v| v <= x).clamp(1, fq.len() - 1);
+        let t = (x - fq[i - 1]) / (fq[i] - fq[i - 1]);
+        psd_omp[i - 1] + t * (psd_omp[i] - psd_omp[i - 1])
+    };
+    for f_c in [39.0, 40.0, 41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0] {
+        let row = stored
+            .psd_table_mm2_hz
+            .iter()
+            .find(|r| (r[0] - f_c).abs() < 1e-9)
+            .unwrap_or_else(|| panic!("stored PSD table has no row at {f_c} Hz"));
+        let r_detune = f_c / f1_c;
+        let ratio_c = row[1] / peak_c;
+        let ratio_omp = interp(r_detune * f1) / peak_omp;
+        assert_rel_close(
+            ratio_omp,
+            ratio_c,
+            0.05,
+            &format!("deep beam S/S_peak at f/f1 = {r_detune:.4} (COMSOL {f_c} Hz) vs COMSOL 6.2 stored PSD"),
+        );
+    }
 }
 
 #[test]

@@ -13,6 +13,11 @@
 //!   - `fatigue.cycle_counting_benchmark`:
 //!     https://doc.comsol.com/6.4/doc/com.comsol.help.models.fatigue.cycle_counting_benchmark/models.fatigue.cycle_counting_benchmark.pdf
 //!     (gallery: https://www.comsol.com/model/14519)
+//! - COMSOL Multiphysics 6.2 Application Library models `cylinder_with_hole_elastic` and
+//!   `cycle_counting_benchmark`, stored solutions evaluated with COMSOL 6.2.0.339 on 2026-12-17; the
+//!   same models are published at https://www.comsol.com/model/13497 and
+//!   https://www.comsol.com/model/14519 (both saved with 6.2.0.259). The stored Neuber cycles to
+//!   failure, peak von Mises stress, fatigue usage factor, and per-bin relative usage are compared.
 //! - Date read: 2026-12-17.
 //! - Published performance metrics: recorded in `data/strain_life_and_counting.json` (informational
 //!   only; never asserted on).
@@ -32,7 +37,9 @@
 //!    Verifies `omp::life::rainflow::rainflow` (three-point) and `rainflow_four_point` reproduce
 //!    all 7 `(sigma_a, sigma_m, n)` cycles identically against COMSOL Table 2, and that evaluating
 //!    the R-ratio S-N law over the 7x5 bin centers reproduces analytical damage `0.184` within
-//!    0.5% and agrees with COMSOL's `0.182` within 1.5%.
+//!    0.5% and agrees with COMSOL's `0.182` within 1.5%. With the exact COMSOL bin centers (7 amplitude
+//!    bins over 15 to 45 MPa, 5 mean bins over -10 to 10 MPa) the usage factor `0.18239355` and the
+//!    relative usage of every counted bin of the stored 6.2 solution are reproduced to 1e-5.
 
 use crate::common::*;
 use omp::life::rainflow::{rainflow, rainflow_four_point, total_count};
@@ -67,12 +74,20 @@ struct CylMat {
     n_prime: f64,
 }
 
+/// Values evaluated from the stored COMSOL 6.2 solution of `cylinder_with_hole_elastic`.
+#[derive(Deserialize)]
+struct Cyl62Ref {
+    cycles_to_failure_neuber: f64,
+    peak_von_mises_mpa: f64,
+}
+
 #[derive(Deserialize)]
 struct CylElasticRef {
     geometry_m: CylGeom,
     load_mpa: CylLoad,
     material: CylMat,
     comsol_neuber_swt_cycles: f64,
+    comsol62_stored_solution: Cyl62Ref,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +111,26 @@ struct CycleEntry {
     n: f64,
 }
 
+/// Share of the total fatigue usage that the stored 6.2 solution assigns to the counted bin
+/// holding the cycle `(sa, sm)` [MPa].
+#[derive(Deserialize)]
+struct UsageShare {
+    sa: f64,
+    sm: f64,
+    fraction: f64,
+}
+
+/// Values evaluated from the stored COMSOL 6.2 solution of `cycle_counting_benchmark`.
+#[derive(Deserialize)]
+struct Counting62Ref {
+    fatigue_usage_factor: f64,
+    sa_range_mpa: [f64; 2],
+    n_sa_bins: usize,
+    sm_range_mpa: [f64; 2],
+    n_sm_bins: usize,
+    relative_usage_per_cycle: Vec<UsageShare>,
+}
+
 #[derive(Deserialize)]
 struct CountingRef {
     unit_stress_mpa: f64,
@@ -107,6 +142,7 @@ struct CountingRef {
     expected_cycles_mpa: Vec<CycleEntry>,
     analytical_binned_damage: f64,
     comsol_binned_damage: f64,
+    comsol62_stored_solution: Counting62Ref,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +288,17 @@ fn cylinder_with_hole_neuber_swt_and_component_agree_with_comsol() {
         kt_f >= 2.8 && kt_f <= 3.9 && kt_f >= kt_c * 0.95,
         "unexpected 3D cylinder-with-hole SCF: coarse {kt_c:.3}, fine {kt_f:.3}"
     );
+    // Peak von Mises stress of the stored COMSOL 6.2 solution (662.93 MPa at 200 MPa nominal, Kt = 3.31).
+    // The hole rim is a free surface in uniaxial tension, so von Mises equals the maximum principal
+    // stress there. Both peaks are discretization-limited from below: COMSOL's value is 2.8 % under
+    // the converged Kt = 3.41 (682 MPa) used for the component check below and the omp fine-mesh
+    // trend (Kt 2.92 -> 3.22) ends 5.6 % under it, so 10 % bounds their difference with margin.
+    assert_rel_close(
+        vm_f,
+        el.comsol62_stored_solution.peak_von_mises_mpa * 1.0e6,
+        0.10,
+        "3D FE peak von Mises stress vs COMSOL 6.2 stored 662.93 MPa",
+    );
     // Element-centroid peak stress slightly under-samples the hole rim by a few percent, which
     // translates via Coffin-Manson slope (~5th power) into a ~35% life band on this fast mesh.
     assert!(
@@ -316,6 +363,13 @@ fn cylinder_with_hole_neuber_swt_and_component_agree_with_comsol() {
         err_comsol < 0.02,
         "Strain-Life LCF component Nf = {nf_comp:.2} does not agree with COMSOL Neuber {:.2} within 2%",
         el.comsol_neuber_swt_cycles
+    );
+    // Same comparison against the stored COMSOL 6.2 solution (4957.316 cycles; the published 6.4
+    // value 4957.55 differs by 5e-5), with the same 2 % tolerance.
+    let nf_c62 = el.comsol62_stored_solution.cycles_to_failure_neuber;
+    assert!(
+        rel(nf_comp, nf_c62) < 0.02,
+        "Strain-Life LCF component Nf = {nf_comp:.2} does not agree with COMSOL 6.2 stored Neuber {nf_c62:.3} within 2%"
     );
     // Neuber notch rule is conservative relative to full elastoplastic cyclic J2 shakedown
     assert!(
@@ -403,4 +457,85 @@ fn astm_e1049_cycle_counting_and_damage_agree_with_comsol() {
         cc.comsol_binned_damage,
         100.0 * err_comsol
     );
+}
+
+/// Per-cycle Palmgren-Miner damage `(sa, sm, damage)` [MPa, MPa, 1] over `cc.blocks` blocks, with
+/// each cycle moved to the nearest bin center of the given grids (R-ratio S-N law of the benchmark).
+fn binned_cycle_damage(
+    cycles: &[omp::life::rainflow::Cycle],
+    cc: &CountingRef,
+    sa_centers: &[f64],
+    sm_centers: &[f64],
+) -> Vec<(f64, f64, f64)> {
+    let nearest = |val: f64, grid: &[f64]| -> f64 {
+        *grid.iter().min_by(|a, b| (**a - val).abs().total_cmp(&(**b - val).abs())).unwrap()
+    };
+    let sn = &cc.sn_params;
+    cycles
+        .iter()
+        .map(|c| {
+            let sa_b = nearest(c.amplitude(), sa_centers);
+            let sm_b = nearest(c.mean, sm_centers);
+            let r_b = (sm_b - sa_b) / (sm_b + sa_b);
+            let s_coeff = sn.a_pa * (r_b / sn.r_ref).powf(sn.r_exp);
+            let n_fail = ((sa_b * 1.0e6) / s_coeff).powf(1.0 / sn.n_exp);
+            let damage = if n_fail < sn.n_cutoff { cc.blocks * c.count / n_fail } else { 0.0 };
+            (c.amplitude(), c.mean, damage)
+        })
+        .collect()
+}
+
+#[test]
+fn astm_e1049_damage_with_exact_bin_centers_agrees_with_comsol62_stored_solution() {
+    let data = load_dataset();
+    let cc = &data.cases.cycle_counting_benchmark;
+    let s = &cc.comsol62_stored_solution;
+
+    let hist_mpa: Vec<f64> = cc.load_history_units.iter().map(|&u| u * cc.unit_stress_mpa).collect();
+    let cycles = rainflow(&hist_mpa, 0.0);
+
+    // Bin centers of the stored histogram: equal-width bins between its edges (7 amplitude bins
+    // over 15..45 MPa of width 30/7 = 4.2857 MPa, 5 mean-stress bins over -10..10 MPa of width 4 MPa).
+    let centers = |range: [f64; 2], n: usize| -> Vec<f64> {
+        let w = (range[1] - range[0]) / n as f64;
+        (0..n).map(|k| range[0] + (k as f64 + 0.5) * w).collect()
+    };
+    let sa_centers = centers(s.sa_range_mpa, s.n_sa_bins);
+    let sm_centers = centers(s.sm_range_mpa, s.n_sm_bins);
+    let per_cycle = binned_cycle_damage(&cycles, cc, &sa_centers, &sm_centers);
+    let total: f64 = per_cycle.iter().map(|c| c.2).sum();
+
+    // Both sides evaluate the same closed-form S-N law and Palmgren-Miner sum on identical cycles
+    // and bins, so only floating-point representation differs: COMSOL stores the stresses in single
+    // precision (e.g. 9.999998 MPa) and the damage depends on stress^(1/|n_exp|) = stress^8.4, which
+    // amplifies that 2e-7 relative error to about 2e-6. 1e-5 leaves a factor of five over it.
+    assert_rel_close(total, s.fatigue_usage_factor, 1e-5, "binned usage factor vs COMSOL 6.2 stored 0.18239355");
+
+    // Share of the usage per counted bin. Cycles that the stored histogram does not list fall into
+    // bins with a life above the 1e8 cutoff and must carry no damage in omp either.
+    let mut listed = vec![false; per_cycle.len()];
+    for e in &s.relative_usage_per_cycle {
+        let mut dmg = 0.0;
+        for (k, c) in per_cycle.iter().enumerate() {
+            if (c.0 - e.sa).abs() < 1e-9 && (c.1 - e.sm).abs() < 1e-9 {
+                dmg += c.2;
+                listed[k] = true;
+            }
+        }
+        assert_rel_close(
+            dmg / total,
+            e.fraction,
+            1e-5,
+            &format!("usage share of cycle (sa = {}, sm = {}) vs COMSOL 6.2 stored bin", e.sa, e.sm),
+        );
+    }
+    for (c, was_listed) in per_cycle.iter().zip(&listed) {
+        assert!(
+            *was_listed || c.2 == 0.0,
+            "cycle (sa = {}, sm = {}) has damage {:.3e} in omp but no counted usage in the stored COMSOL histogram",
+            c.0,
+            c.1,
+            c.2
+        );
+    }
 }

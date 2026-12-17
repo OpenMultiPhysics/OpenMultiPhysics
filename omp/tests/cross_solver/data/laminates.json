@@ -56,6 +56,36 @@
       "a12": -3.697e-9,
       "a22": 2.010e-8,
       "a66": 5.593e-8
+    },
+    "comsol62_stored_solution": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.2 (model saved with 6.2.0.260; evaluated with 6.2.0.339)",
+      "model": "Application Library model laminated_shell_material_characteristics (also published at https://www.comsol.com/model/67691)",
+      "date_read": "2026-12-17",
+      "performance": "none published for the stored solution",
+      "note": "Eight-ply laminate [0/60/-60/0]s, ply thickness 0.1 mm. Entries that COMSOL stores as round-off zeros (about 1e-24) are given as 0. Bending-extension coupling stiffness and flexibility are exactly 0 (symmetric layup).",
+      "extensional_flexibility_m_per_n": [
+        [1.1315943653386264e-8, -3.697687318706072e-9, 0.0],
+        [-3.697687318706072e-9, 2.0105080467599945e-8, 0.0],
+        [0.0, 0.0, 5.593655264055405e-8]
+      ],
+      "bending_flexibility_per_n_m": [
+        [0.18072043467023605, -0.05859600189511101, -0.0014284498505349496],
+        [-0.05859600189511101, 0.5179431452573916, -0.3317315197641979],
+        [-0.0014284498505349496, -0.3317315197641979, 1.4707362642277921]
+      ],
+      "shear_flexibility_m_per_n": [3.3222591362126246e-7, 3.5335689045936394e-7],
+      "extensional_stiffness_n_per_m": [
+        [9.402143822257403e7, 1.7292240156033587e7, 0.0],
+        [1.7292240156033587e7, 5.291902705147411e7, 0.0],
+        [0.0, 0.0, 1.7877397744297154e7]
+      ],
+      "bending_stiffness_n_m": [
+        [5.784186850213421, 0.7690788308788202, 0.17908724809056756],
+        [0.7690788308788202, 2.3589859192884277, 0.5328273965287486],
+        [0.17908724809056756, 0.5328273965287486, 0.8002872355862105]
+      ],
+      "shear_stiffness_n_per_m": [3.01e6, 2.83e6]
     }
   }
 }

@@ -8,6 +8,17 @@
 //! - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.submarine_cable_06_thermal_effects/models.acdc.submarine_cable_06_thermal_effects.pdf
 //! - Gallery series page: https://www.comsol.com/model/cable-tutorial-series-43431
 //! - Date read: 2026-12-17.
+//! - Stored solutions: COMSOL Multiphysics 6.2 Application Library models `submarine_cable_05_bonding_inductive`
+//!   and `submarine_cable_06_thermal_effects`, stored solutions evaluated with COMSOL 6.2.0.339 on 2026-12-17;
+//!   the same models are published at https://www.comsol.com/model/cable-tutorial-series-43431. They give, at 50 Hz
+//!   per km, solidly bonded / single-point / cross bonded screens: phase loss `47043.64 / 47123.11 / 47123.11 W/km`,
+//!   screen loss `12946.84 / 2934.40 / 2934.40 W/km`, phase AC resistance `52.507 / 45.328 / 45.328 mOhm/km`,
+//!   phase inductance `0.41910 / 0.43252 / 0.43252 mH/km`, screen voltage `472.89 V` (single point) and `157.63 V`
+//!   (cross bonding). Cross bonding is recorded in `data/submarine_cable.json` only (the test has no
+//!   sectionalized screen connection).
+//!   The coupled induction-heating variant of the thermal model gives the hot values used in sub-case 3
+//!   (`58108.2 / 11246.3 / 6767.8 W/km`, `59.146 mOhm/km`, `89.404 / 82.655 / 70.127 degC`); the other variants
+//!   (2.5D, Milliken, linear-resistivity phases, preset AC resistance) are recorded in the data file only.
 //! - Published performance (informational only, never asserted on):
 //!   - Part 02 (capacitive 2D): Intel 12th-gen Core, 6 cores, 91,034 unknowns, 1.40 s wall, 3.17 GB RAM.
 //!   - Part 04 (inductive 2D): Intel 12th-gen Core, 6 cores, 97,968 unknowns, 2.20 s wall, 3.42 GB RAM.
@@ -76,6 +87,7 @@ struct CableModel {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct SolidBondRef {
     phase_loss_kw_km: f64,
     screen_loss_kw_km: f64,
@@ -85,6 +97,7 @@ struct SolidBondRef {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct SinglePointRef {
     screen_loss_kw_km: f64,
     screen_voltage_10km_v: f64,
@@ -101,6 +114,28 @@ struct ThermalCoupledRef {
     phase_r_ac_mohm_km: f64,
 }
 
+/// Per-bonding-scheme values of the stored 50 Hz solution (W/km, mOhm/km, mH/km, V).
+#[derive(Deserialize)]
+struct StoredBonding {
+    phase_loss_w_km: f64,
+    screen_loss_w_km: f64,
+    phase_r_ac_mohm_km: f64,
+    phase_l_mh_km: f64,
+    /// Voltage across each screen (single-point and cross bonding only).
+    screen_voltage_v: Option<[f64; 3]>,
+}
+
+#[derive(Deserialize)]
+struct StoredBonding05 {
+    solid: StoredBonding,
+    single_point: StoredBonding,
+}
+
+#[derive(Deserialize)]
+struct StoredSolution {
+    part05_bonding_50hz: StoredBonding05,
+}
+
 #[derive(Deserialize)]
 struct CableRef {
     capacitance_comsol_uf_km: f64,
@@ -115,6 +150,7 @@ struct CableRef {
 struct CableDataset {
     model: CableModel,
     reference: CableRef,
+    comsol62_stored_solution: StoredSolution,
 }
 
 fn load_dataset() -> CableDataset {
@@ -361,15 +397,16 @@ fn comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal() {
     let r_solid = &ds.reference.plain_2d_solid_bond;
     let r_sp = &ds.reference.single_point_bond;
     let r_th = &ds.reference.coupled_thermal_2d;
+    let st = &ds.comsol62_stored_solution.part05_bonding_50hz;
 
-    // 1. Plain 2D solidly bonded cable at 20 C (Part 04):
+    // 1. Plain 2D solidly bonded cable at 20 C (Part 04); reference values from the stored solution (W/km -> kW/km).
     let out_solid = solve_submarine_cable_2d_mqs(m, 20.0, 20.0, 20.0, false, 0.012);
     // Tolerance 12-15% accounts for homogenized armor ring vs 110 discrete steel wires and real mu_r = 100
     // (COMSOL uses complex permeability 100 - 50j for armor hysteresis loss).
-    assert_rel_close(out_solid.p_cond_kw_km, r_solid.phase_loss_kw_km, 0.12, "cable 2D phase loss [kW/km]");
-    assert_rel_close(out_solid.p_screen_kw_km, r_solid.screen_loss_kw_km, 0.15, "cable 2D screen loss [kW/km]");
-    assert_rel_close(out_solid.r_ac_mohm_km, r_solid.phase_r_ac_mohm_km, 0.12, "cable 2D phase R_ac [mOhm/km]");
-    assert_rel_close(out_solid.l_mh_km, r_solid.phase_l_mh_km, 0.12, "cable 2D phase L [mH/km]");
+    assert_rel_close(out_solid.p_cond_kw_km, st.solid.phase_loss_w_km * 1e-3, 0.12, "cable 2D phase loss [kW/km]");
+    assert_rel_close(out_solid.p_screen_kw_km, st.solid.screen_loss_w_km * 1e-3, 0.15, "cable 2D screen loss [kW/km]");
+    assert_rel_close(out_solid.r_ac_mohm_km, st.solid.phase_r_ac_mohm_km, 0.12, "cable 2D phase R_ac [mOhm/km]");
+    assert_rel_close(out_solid.l_mh_km, st.solid.phase_l_mh_km, 0.12, "cable 2D phase L [mH/km]");
     assert!(
         out_solid.p_armor_kw_km > 2.0 && out_solid.p_armor_kw_km < 16.0,
         "cable 2D armor loss = {:.2} kW/km (COMSOL {:.2} kW/km with complex mu)",
@@ -379,7 +416,9 @@ fn comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal() {
 
     // 2. Single-point bonded screens at 20 C (Part 05):
     let out_sp = solve_submarine_cable_2d_mqs(m, 20.0, 20.0, 20.0, true, 0.012);
-    assert_rel_close(out_sp.screen_v_10km_v, r_sp.screen_voltage_10km_v, 0.12, "single-point 10 km screen voltage [V]");
+    let v_sp_ref = st.single_point.screen_voltage_v.expect("stored single-point screen voltages");
+    let v_sp_mean = v_sp_ref.iter().sum::<f64>() / 3.0;
+    assert_rel_close(out_sp.screen_v_10km_v, v_sp_mean, 0.12, "single-point 10 km screen voltage [V]");
     assert!(
         out_sp.p_screen_kw_km < 0.4 * out_solid.p_screen_kw_km,
         "single-point bonding must slash screen loss: {:.2} vs solidly bonded {:.2} kW/km (COMSOL {:.2} kW/km)",
@@ -387,7 +426,22 @@ fn comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal() {
         out_solid.p_screen_kw_km,
         r_sp.screen_loss_kw_km
     );
-    assert_rel_close(out_sp.p_screen_kw_km, r_sp.screen_loss_kw_km, 0.30, "single-point screen eddy loss [kW/km]");
+    assert_rel_close(
+        out_sp.p_screen_kw_km,
+        st.single_point.screen_loss_w_km * 1e-3,
+        0.30,
+        "single-point screen eddy loss [kW/km]",
+    );
+    // Phase quantities with open screens: same homogenized-armor tolerance as the solidly bonded case (the
+    // screens carry no current, so the armor ring only sees the three phase currents).
+    assert_rel_close(
+        out_sp.p_cond_kw_km,
+        st.single_point.phase_loss_w_km * 1e-3,
+        0.12,
+        "single-point phase loss [kW/km]",
+    );
+    assert_rel_close(out_sp.r_ac_mohm_km, st.single_point.phase_r_ac_mohm_km, 0.12, "single-point phase R_ac [mOhm/km]");
+    assert_rel_close(out_sp.l_mh_km, st.single_point.phase_l_mh_km, 0.12, "single-point phase L [mH/km]");
 
     // 3. Coupled electro-thermal Picard loop (Part 06):
     //    IEC 60287 radial thermal resistances per meter of 3-core cable:
@@ -421,6 +475,9 @@ fn comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal() {
     close(t_arm, r_th.t_armor_c, 12.0, "coupled cable armor T [C]");
     assert_rel_close(out_hot.p_cond_kw_km, r_th.phase_loss_kw_km, 0.15, "coupled hot phase loss [kW/km]");
     assert_rel_close(out_hot.r_ac_mohm_km, r_th.phase_r_ac_mohm_km, 0.15, "coupled hot phase R_ac [mOhm/km]");
+    // Hot screen loss (stored coupled induction-heating value 11246.27 W/km): same 15% as the solidly bonded
+    // screen loss at 20 C, since the hot case differs only by the sigma(T) update of the same MQS model.
+    assert_rel_close(out_hot.p_screen_kw_km, r_th.screen_loss_kw_km, 0.15, "coupled hot screen loss [kW/km]");
     assert!(
         out_hot.p_cond_kw_km > 1.15 * r_solid.phase_loss_kw_km * 0.9
             && out_hot.p_screen_kw_km < r_solid.screen_loss_kw_km * 1.15

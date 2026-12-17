@@ -8,6 +8,12 @@
 //!    - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.rf.coaxial_cable_impedance/models.rf.coaxial_cable_impedance.pdf
 //!    - $r_i = 0.5\text{ mm}$, $r_o = 3.43\text{ mm}$, $\varepsilon_r = 2.4$.
 //!    - Reference: COMSOL `74.646 Ω` vs analytic `74.519 Ω`.
+//!    - Stored solution: COMSOL Multiphysics 6.2 Application Library model `coaxial_cable_impedance`,
+//!      stored solution evaluated with COMSOL 6.2.0.339 on 2026-12-17; the same model is published at
+//!      https://www.comsol.com/model/finding-the-impedance-of-a-coaxial-cable-12351. It gives
+//!      `Z0 = 74.64595 Ω` and an effective mode index `1.549198` (the TEM value `sqrt(eps_r) = 1.549193`).
+//!      The stored field norm (`17079.27 V/m` at the inner conductor, `2465.70 V/m` minimum) depends on the
+//!      excitation amplitude of the model and is recorded in the data file only.
 //! 2. **`rf.parallel_wires_impedance`** (gallery 12403):
 //!    - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.rf.parallel_wires_impedance/models.rf.parallel_wires_impedance.pdf
 //!    - Wire radius $a = 1\text{ mm}$, center-to-center distance $D = 8\text{ mm}$ ($x = \pm 4\text{ mm}$),
@@ -50,9 +56,16 @@ struct CoaxRef {
 }
 
 #[derive(Deserialize)]
+struct CoaxStored {
+    characteristic_impedance_ohm: f64,
+    effective_mode_index: f64,
+}
+
+#[derive(Deserialize)]
 struct CoaxCase {
     model: CoaxModel,
     reference: CoaxRef,
+    comsol62_stored_solution: CoaxStored,
 }
 
 #[derive(Deserialize)]
@@ -138,11 +151,12 @@ fn comsol_coaxial_cable_impedance() {
     let ds = load_dataset();
     let m = &ds.coaxial_cable.model;
     let r = &ds.coaxial_cable.reference;
+    let stored = &ds.coaxial_cable.comsol62_stored_solution;
 
     let (_, _, z0_coarse) =
         solve_coax_2d_fem(m.r_inner_mm * 1e-3, m.r_outer_mm * 1e-3, m.eps_r, 12, 36)
             .expect("coax coarse");
-    let (_, _, z0_fine) =
+    let (c_fine, l_fine, z0_fine) =
         solve_coax_2d_fem(m.r_inner_mm * 1e-3, m.r_outer_mm * 1e-3, m.eps_r, 24, 72)
             .expect("coax fine");
 
@@ -153,6 +167,19 @@ fn comsol_coaxial_cable_impedance() {
     );
     assert_rel_close(z0_fine, r.analytic_z0_ohm, 0.005, "coax Z0 vs analytic 74.519 ohm");
     assert_rel_close(z0_fine, r.comsol_z0_ohm, 0.005, "coax Z0 vs COMSOL 6.4 (74.646 ohm)");
+    assert_rel_close(
+        z0_fine,
+        stored.characteristic_impedance_ohm,
+        0.005,
+        "coax Z0 vs COMSOL 6.2 stored solution (74.646 ohm)",
+    );
+
+    // Effective TEM mode index n = c0 * sqrt(L' C') (1.549193 for eps_r = 2.4) against the stored
+    // eigenmode index. 1e-4 covers the discretization error of the stored solution
+    // (its index differs from sqrt(eps_r) by 3e-6 relative); omp's L'C' follows from the
+    // homogeneous-dielectric scaling and is exact to round-off.
+    let n_eff = C0 * (l_fine * c_fine).sqrt();
+    assert_rel_close(n_eff, stored.effective_mode_index, 1e-4, "coax effective mode index vs COMSOL 6.2 stored solution");
 }
 
 /// Solves 3D-extruded 2D electrostatic capacitance of two parallel circular wires of radius `a_m`,

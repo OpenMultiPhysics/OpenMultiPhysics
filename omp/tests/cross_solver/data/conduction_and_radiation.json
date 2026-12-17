@@ -1,6 +1,6 @@
 {
   "case": "conduction_and_radiation",
-  "solvers": ["COMSOL Multiphysics 6.4", "Ansys Mechanical APDL 2026 R1", "Ansys Fluent 2026 R1"],
+  "solvers": ["COMSOL Multiphysics 6.4", "COMSOL Multiphysics 6.2 (stored solutions, evaluated with 6.2.0.339)", "Ansys Mechanical APDL 2026 R1", "Ansys Fluent 2026 R1"],
   "date_read": "2026-12-17",
   "cases": {
     "comsol_heat_radiation_1d": {
@@ -11,7 +11,17 @@
       "benchmark": "NAFEMS T2 (1D steady conduction with surface radiation)",
       "target_k": 927.0,
       "solver_k": 926.967,
-      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 31 DOFs, 0.46 s, 3.49 GB RAM"
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 31 DOFs, 0.46 s, 3.49 GB RAM",
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.259; evaluated with 6.2.0.339)",
+        "model": "Application Library model heat_radiation_1d (also published at https://www.comsol.com/model/266)",
+        "date_read": "2026-12-17",
+        "t_x0p1_k": 926.9671622703399,
+        "curve_points": 136,
+        "curve_x_m": [0.0, 0.033333335, 0.06666667, 0.1],
+        "curve_t_k": [1000.0, 975.6557, 951.31146, 926.96716]
+      }
     },
     "comsol_heat_convection_2d": {
       "solver": "COMSOL Multiphysics",
@@ -21,7 +31,14 @@
       "benchmark": "NAFEMS T4 (2D steady conduction with convection)",
       "target_c": 18.25,
       "solver_c": 18.265,
-      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 589 DOFs (9x15 quadratic), 0.88 s, 3.52 GB RAM"
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 589 DOFs (9x15 quadratic), 0.88 s, 3.52 GB RAM",
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.259; evaluated with 6.2.0.339)",
+        "model": "Application Library model heat_convection_2d (also published at https://www.comsol.com/model/265)",
+        "date_read": "2026-12-17",
+        "t_0p6_0p2_degc": 18.265040746500574
+      }
     },
     "comsol_cylinder_conduction": {
       "solver": "COMSOL Multiphysics",
@@ -31,7 +48,16 @@
       "benchmark": "NAFEMS axisymmetric hollow cylinder conduction",
       "target_k": 332.97,
       "solver_k": 332.956,
-      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 771 DOFs, 0.72 s, 2.38 GB RAM"
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 771 DOFs, 0.72 s, 2.38 GB RAM",
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.260; evaluated with 6.2.0.339)",
+        "model": "Application Library model cylinder_conduction (also published at https://www.comsol.com/model/453)",
+        "date_read": "2026-12-17",
+        "t_0p04_0p04_k": 332.9559413964816,
+        "field_max_k": 478.20282,
+        "field_max_location_r_z_m": [0.02, 0.070857145]
+      }
     },
     "comsol_heat_transient_axi": {
       "solver": "COMSOL Multiphysics",
@@ -41,7 +67,24 @@
       "benchmark": "NAFEMS axisymmetric transient heat conduction (t = 190 s, r = 0.1 m, z = 0.3 m)",
       "target_c": 186.5,
       "solver_c": 186.473,
-      "performance": "COMSOL 6.4: Intel 12th-gen Core (6 cores), 909 DOFs, 2.13 s, 2.04 GB RAM"
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (6 cores), 909 DOFs, 2.13 s, 2.04 GB RAM",
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.259; evaluated with 6.2.0.339)",
+        "model": "Application Library model heat_transient_axi (also published at https://www.comsol.com/model/267)",
+        "date_read": "2026-12-17",
+        "t_190s_degc": 186.47348207933783,
+        "curve_point_r_z_m": [0.1, 0.3],
+        "curve_t0_s": 0.0,
+        "curve_dt_s": 10.0,
+        "curve_k": [
+          273.15005, 273.15244, 273.20648, 273.80978, 276.27972, 281.42166, 289.146, 298.9529,
+          310.29156, 322.68954, 335.7849, 349.316, 363.09836, 377.00583, 390.95175, 404.8744,
+          418.73013, 432.4878, 446.1246, 459.62347, 472.97168, 486.15945, 499.17935, 512.02594,
+          524.6955, 537.1851, 549.49304, 561.6184, 573.56085, 585.3208, 596.89905, 608.29675,
+          619.5155, 630.5571, 641.4236, 652.11707, 662.6398, 672.9941, 683.18243
+        ]
+      }
     },
     "comsol_shell_conduction": {
       "solver": "COMSOL Multiphysics",
@@ -51,7 +94,16 @@
       "benchmark": "NAFEMS curved shell conduction (R = 2/pi m, h = 0.6 m, t = 0.01 m)",
       "target_k": 291.40,
       "solver_k": 291.405,
-      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 735 DOFs, 1.29 s, 2.42 GB RAM"
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 735 DOFs, 1.29 s, 2.42 GB RAM",
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.260; evaluated with 6.2.0.339)",
+        "model": "Application Library model shell_conduction (also published at https://www.comsol.com/model/478)",
+        "date_read": "2026-12-17",
+        "t_point3_k": 291.404691035383,
+        "shell_field_min_k": 273.70413,
+        "shell_field_max_k": 373.15
+      }
     },
     "comsol_cavity_radiation": {
       "solver": "COMSOL Multiphysics",
@@ -65,7 +117,17 @@
       "solver_t3_k": 601.242,
       "target_q1_w_m": -11000.0,
       "solver_q1_w_m": -10999.6,
-      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 6,005 DOFs + 756 radiation DOFs, 2.41 s (doc: a few seconds), 3.12 GB RAM"
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 6,005 DOFs + 756 radiation DOFs, 2.41 s (doc: a few seconds), 3.12 GB RAM",
+      "comsol62_stored_solution": {
+        "solver": "COMSOL Multiphysics",
+        "version": "6.2 (model saved with 6.2.0.260; evaluated with 6.2.0.339)",
+        "model": "Application Library model cavity_radiation (also published at https://www.comsol.com/model/447)",
+        "date_read": "2026-12-17",
+        "q1_normal_flux_line_integral_w_m": -10999.636865956123,
+        "t2_line_integral_over_3_m_k": 645.075473674775,
+        "t3_line_integral_over_5_m_k": 601.2418973556628,
+        "field_max_k": 650.58
+      }
     },
     "mapdl_vm147_cone_radiation": {
       "solver": "Ansys Mechanical APDL",

@@ -1158,6 +1158,15 @@
       "scorecard": [],
       "demos": [],
       "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/tests/cross_solver/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["cross_solver"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
     }
   ]
 }

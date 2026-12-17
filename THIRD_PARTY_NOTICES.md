@@ -264,7 +264,10 @@ https://polyhaven.com/a/industrial_workshop_foundry), downloaded as
 `https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/<id>_1k.hdr`. CC0 asks for no attribution; it is
 given here as a courtesy.
 
-The user interface uses the fonts bundled with egui: Ubuntu Light (Ubuntu Font Licence 1.0), Noto
+The user interface bundles Ubuntu Regular, Medium, and Bold (`omp/assets/fonts/Ubuntu-*.ttf`,
+Copyright 2011 Canonical Ltd., Ubuntu Font Licence 1.0) and IBM Plex Mono Regular
+(`omp/assets/fonts/IBMPlexMono-Regular.ttf`, Copyright 2017 IBM Corp., SIL Open Font License 1.1),
+together with the fallback fonts bundled with egui: Ubuntu Light (Ubuntu Font Licence 1.0), Noto
 Emoji (SIL Open Font License 1.1), Hack (MIT and Bitstream Vera licenses) and emoji-icon-font (MIT)
 (licenses/fonts/).
 

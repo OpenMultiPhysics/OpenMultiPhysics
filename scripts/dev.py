@@ -1298,7 +1298,7 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
         "modules": [
             "units", "expr", "hash", "colormap", "platform", "versions",
             "demo_registry", "layout_flow", "geom2d",
-            "comp_types", "exec", "issue", "math", "result", "scene",
+            "comp_types", "exec", "issue", "math", "psd", "result", "scene",
         ],
     },
     {
@@ -1315,7 +1315,7 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
     {
         "name": "domains",
         "modules": [
-            "acoustics", "acoustics1d", "am", "apps", "audio", "bearing", "biomed",
+            "acoustics", "acoustics1d", "aero", "am", "apps", "audio", "bearing", "biomed",
             "cfd", "chem", "chrono", "circuit", "control", "control_blocks", "daq",
             "delphi_dc", "drivetrain", "electrochem", "fluids", "gas", "gears", "hyd",
             "hydro", "hydroelastic", "impact", "life", "mag", "mhd", "mpm", "optics",
@@ -1327,7 +1327,7 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
     {
         "name": "engine",
         "modules": [
-            "assemble", "cosim", "domain_registry", "domain_runtime", "run", "validate", "audit",
+            "assemble", "cosim", "cosim_energy", "domain_registry", "domain_runtime", "run", "validate", "audit",
             "preflight", "studies", "realtime", "realtime_async",
         ],
     },
@@ -1920,7 +1920,7 @@ DEFAULT_UNSAFE_ALLOWLIST: dict[str, str] = {
     "omp-core/src/preflight.rs": "os_platform",
     "omp-core/src/versions.rs": "os_platform",
     "omp-core/src/run.rs": "os_platform",
-    "omp-core/src/gas/nozzle_fv/mod.rs": "os_platform",
+    "omp-core/src/exec.rs": "os_platform",
     "omp/src/app/mod.rs": "os_platform",
     "omp/src/entrypoints/mcp.rs": "os_platform",
     "omp/src/entrypoints/stream.rs": "os_platform",

@@ -419,7 +419,7 @@ cargo run --release -p omp --bin omp-cli -- scorecard --md               # Run 1
 cargo run --release -p omp --bin omp-cli -- list --complexity flagship   # List 36 full-system multiphysics demos
 cargo run --release -p omp --bin omp-cli -- run cfd_drone                # Run a coupled system demo headless
 cargo run --release -p omp --bin omp-cli -- render cfd_drone --run --preset pt --out drone.png
-cargo run --release -p omp --bin omp-mcp                                 # Start MCP server on stdio (150 tools)
+cargo run --release -p omp --bin omp-mcp                                 # Start MCP server on stdio (151 tools)
 cargo run --release -p wbm --bin wbm                                     # Standalone WBM acoustics app
 ```
 

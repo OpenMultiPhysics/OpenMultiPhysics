@@ -6,10 +6,10 @@
     "omp-core/src/chem/mod.rs": "ffi",
     "omp-core/src/chem/reactor.rs": "temp_cancel_ptr",
     "omp-core/src/chrono.rs": "ffi",
+    "omp-core/src/exec.rs": "os_platform",
     "omp-core/src/fe/mod.rs": "temp_cancel_ptr",
     "omp-core/src/fmu_import.rs": "ffi",
     "omp-core/src/gas/cantera.rs": "ffi",
-    "omp-core/src/gas/nozzle_fv/mod.rs": "os_platform",
     "omp-core/src/gas/nozzle_fv/solver.rs": "perf_concurrency",
     "omp-core/src/opt/onnx_npu.rs": "ffi",
     "omp-core/src/pde/accel.rs": "ffi",
@@ -46,8 +46,12 @@
       "missing_safety": 0
     },
     "omp-core/src/chrono.rs": {
-      "total": 257,
-      "missing_safety": 256
+      "total": 265,
+      "missing_safety": 253
+    },
+    "omp-core/src/exec.rs": {
+      "total": 1,
+      "missing_safety": 0
     },
     "omp-core/src/fe/mod.rs": {
       "total": 2,
@@ -60,10 +64,6 @@
     "omp-core/src/gas/cantera.rs": {
       "total": 22,
       "missing_safety": 22
-    },
-    "omp-core/src/gas/nozzle_fv/mod.rs": {
-      "total": 1,
-      "missing_safety": 0
     },
     "omp-core/src/gas/nozzle_fv/solver.rs": {
       "total": 13,
